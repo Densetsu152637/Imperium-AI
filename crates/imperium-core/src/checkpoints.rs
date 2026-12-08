@@ -554,9 +554,6 @@ struct Pending {
 #[derive(Debug, Default)]
 struct Inner {
     caches: HashMap<PathBuf, HashCache>,
-    /// Where the session's conversation stood when the turn began, noted before the turn adds
-    /// to it (the files are recorded beside the turn, later).
-    begun: Option<Begun>,
     pending: Option<Pending>,
 }
 
@@ -577,6 +574,10 @@ pub(crate) struct SessionCheckpoints {
     journal: PathBuf,
     folders: Vec<PathBuf>,
     inner: Mutex<Inner>,
+    /// Where the session's conversation stood when the turn began, noted before the turn adds
+    /// to it (the files are recorded beside the turn, later). Apart from `inner`, so beginning
+    /// a turn on a runtime worker never waits for a merge or a slow checkpoint holding it.
+    begun: Mutex<Option<Begun>>,
     /// Whether a root turn is running: from [`begin_turn`](imperium_engine::TurnCheckpoints::begin_turn)
     /// until `after_turn` is done. Kept apart from `inner`, which the checkpoint of the files
     /// holds for as long as reading the folders takes.
@@ -615,6 +616,7 @@ impl SessionCheckpoints {
             journal,
             folders,
             inner: Mutex::default(),
+            begun: Mutex::default(),
             turn_active: AtomicBool::new(false),
             daemon,
         }
@@ -793,6 +795,77 @@ impl SessionCheckpoints {
         self.keep("rewind", taken, BTreeMap::new())
     }
 
+    /// Merges into the session's files while holding its checkpoint lock, so no turn records
+    /// its files meanwhile (one that begins waits until the merge is written, then records the
+    /// merged files). Refused while a turn is running. `check` runs first and writes nothing: an
+    /// error, or `None` (nothing to write), ends the merge with no checkpoint taken. Once it
+    /// passes, the files of `repos` are kept as a `merge` checkpoint (`prompt` says which branch
+    /// is merged in), so rewinding the files to it undoes the merge, and `write` writes. When
+    /// `write` fails, the files are put back from that checkpoint before the lock is let go.
+    /// Every error is worded for the user: "nothing was merged: ..." when the files are as they
+    /// were, or both errors and the checkpoint to rewind to when putting them back failed too.
+    pub(crate) fn merge_files<C, W>(
+        &self,
+        repos: &[PathBuf],
+        prompt: &str,
+        check: impl FnOnce() -> Result<Option<C>, String>,
+        write: impl FnOnce(C) -> Result<W, String>,
+    ) -> Result<Option<(SessionCheckpoint, W)>, String> {
+        let not_merged = |error: String| format!("nothing was merged: {error}");
+        let mut inner = self.lock();
+        if inner.pending.is_some() || self.turn_running() {
+            return Err(not_merged(
+                "a turn is running; wait for it to finish or stop it first".into(),
+            ));
+        }
+        let Some(checked) = check().map_err(not_merged)? else {
+            return Ok(None);
+        };
+        let mut snapshots = Vec::new();
+        for top in repos {
+            snapshots.push(self.snapshot(&mut inner, top).map_err(not_merged)?);
+        }
+        let before: Vec<(PathBuf, Files)> = snapshots
+            .iter()
+            .map(|snapshot| (snapshot.top.clone(), snapshot.files.clone()))
+            .collect();
+        let taken = Pending {
+            prompt: prompt.to_string(),
+            at_unix_ms: unix_ms(),
+            journal_offset: std::fs::metadata(&self.journal).map_or(0, |meta| meta.len()),
+            messages: None,
+            snapshots,
+            unwatched: 0,
+        };
+        let checkpoint = self
+            .keep("merge", taken, BTreeMap::new())
+            .map_err(not_merged)?;
+        let error = match write(checked) {
+            Ok(written) => return Ok(Some((checkpoint, written))),
+            Err(error) => error,
+        };
+        // Put back what was written, with the lock still held, so nothing sees half a merge.
+        let mut failed = Vec::new();
+        for (top, files) in &before {
+            let cache = inner.caches.entry(top.clone()).or_default();
+            if let Err(restoring) = restore(top, files, cache) {
+                failed.push(format!("{}: {restoring}", top.display()));
+            }
+        }
+        if failed.is_empty() {
+            Err(not_merged(format!(
+                "{error}; the files were put back as they were"
+            )))
+        } else {
+            Err(format!(
+                "the merge was only partly written ({error}), and putting the files back failed \
+                 too ({}); rewinding the files to checkpoint {} undoes whatever was written",
+                failed.join("; "),
+                checkpoint.number
+            ))
+        }
+    }
+
     /// The files the session's turns changed from checkpoint `since` on, by repository root.
     pub(crate) fn touched_since(&self, since: u32) -> HashMap<String, BTreeSet<String>> {
         let mut touched: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -862,7 +935,7 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
         self.turn_active.store(true, Ordering::SeqCst);
         let journal_offset = std::fs::metadata(&self.journal).map_or(0, |meta| meta.len());
         let messages = std::fs::read(imperium_engine::messages_path(&self.journal)).ok();
-        self.lock().begun = Some(Begun {
+        *self.begun.lock().unwrap_or_else(PoisonError::into_inner) = Some(Begun {
             at_unix_ms: unix_ms(),
             journal_offset,
             messages,
@@ -881,11 +954,16 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
                 }
             }
         }
-        let begun = inner.begun.take().unwrap_or_else(|| Begun {
-            at_unix_ms: unix_ms(),
-            journal_offset: std::fs::metadata(&self.journal).map_or(0, |meta| meta.len()),
-            messages: std::fs::read(imperium_engine::messages_path(&self.journal)).ok(),
-        });
+        let begun = self
+            .begun
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| Begun {
+                at_unix_ms: unix_ms(),
+                journal_offset: std::fs::metadata(&self.journal).map_or(0, |meta| meta.len()),
+                messages: std::fs::read(imperium_engine::messages_path(&self.journal)).ok(),
+            });
         inner.pending = Some(Pending {
             prompt: prompt.to_string(),
             at_unix_ms: begun.at_unix_ms,
@@ -1221,6 +1299,135 @@ mod tests {
         assert!(checkpoints.turn_running());
         checkpoints.after_turn();
         assert!(!checkpoints.turn_running(), "the turn is over");
+    }
+
+    #[test]
+    fn a_turn_that_begins_during_a_merge_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoints = Arc::new(SessionCheckpoints::new(
+            Weak::new(),
+            dir.path(),
+            "s",
+            dir.path().join("journal.jsonl"),
+            Vec::new(),
+        ));
+        let (began_tx, began_rx) = std::sync::mpsc::channel();
+        let (recorded_tx, recorded_rx) = std::sync::mpsc::channel();
+        let mut turn = None;
+        let merged = checkpoints
+            .merge_files(
+                &[],
+                "Merge of branch b",
+                || Ok(Some(())),
+                |()| {
+                    // A turn begins while the merge writes: it is running, and waits.
+                    let starting = Arc::clone(&checkpoints);
+                    turn = Some(std::thread::spawn(move || {
+                        starting.begin_turn();
+                        starting.before_turn("go");
+                        recorded_tx.send(()).unwrap();
+                    }));
+                    for _ in 0..200 {
+                        if checkpoints.turn_running() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    began_tx.send(checkpoints.turn_running()).unwrap();
+                    assert!(
+                        recorded_rx
+                            .recv_timeout(Duration::from_millis(300))
+                            .is_err(),
+                        "the turn recorded its files during the merge"
+                    );
+                    Ok("written")
+                },
+            )
+            .unwrap()
+            .expect("checked");
+        assert_eq!(merged.0.kind, "merge");
+        assert_eq!(merged.1, "written");
+        assert!(began_rx.recv().unwrap(), "the turn had begun");
+        turn.unwrap().join().unwrap();
+        recorded_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the turn goes on once the merge is written");
+        // And a merge is refused while that turn runs.
+        let refused = checkpoints
+            .merge_files(&[], "again", || Ok(Some(())), |()| Ok(()))
+            .unwrap_err();
+        assert!(refused.contains("a turn is running"), "{refused}");
+        checkpoints.after_turn();
+    }
+
+    #[test]
+    fn a_merge_with_nothing_to_write_or_a_failed_check_takes_no_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoints = SessionCheckpoints::new(
+            Weak::new(),
+            dir.path(),
+            "s",
+            dir.path().join("journal.jsonl"),
+            Vec::new(),
+        );
+        let nothing = checkpoints
+            .merge_files(&[], "m", || Ok(None::<()>), |()| Ok(()))
+            .unwrap();
+        assert!(nothing.is_none());
+        let refused = checkpoints
+            .merge_files(
+                &[],
+                "m",
+                || Err::<Option<()>, _>("moved".into()),
+                |()| Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(refused, "nothing was merged: moved");
+        assert!(checkpoints.list().is_empty(), "no checkpoint was kept");
+    }
+
+    #[test]
+    fn a_write_that_fails_partway_is_put_back_before_the_lock_is_let_go() {
+        let (_guard, repo) = changes_repo();
+        let data = tempfile::tempdir().unwrap();
+        let checkpoints = checkpoints_for(&repo, data.path());
+        let before = std::fs::read_to_string(repo.join("edit.txt")).unwrap();
+        let refused = checkpoints
+            .merge_files(
+                std::slice::from_ref(&repo),
+                "Merge of branch b",
+                || Ok(Some(())),
+                |()| -> Result<(), String> {
+                    // Half the merge is written, then a write fails.
+                    std::fs::write(repo.join("edit.txt"), "merged\n").unwrap();
+                    std::fs::write(repo.join("added.txt"), "merged\n").unwrap();
+                    std::fs::remove_file(repo.join("gone.txt")).unwrap();
+                    Err("deep/file.txt: the disk is full".into())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            refused.starts_with("nothing was merged: deep/file.txt: the disk is full"),
+            "{refused}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("edit.txt")).unwrap(),
+            before
+        );
+        assert!(!repo.join("added.txt").exists(), "the added file is gone");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("gone.txt")).unwrap(),
+            "bye\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join(".env")).unwrap(),
+            "SECRET=1\n",
+            "an ignored file is left alone"
+        );
+        // The lock was let go: a turn can record its files.
+        checkpoints.begin_turn();
+        checkpoints.before_turn("next");
+        checkpoints.after_turn();
     }
 
     // ---- the turn's changes (`turn.changes`) ----

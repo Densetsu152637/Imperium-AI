@@ -125,3 +125,86 @@ pub struct SessionComparePickResult {
     /// The branches archived.
     pub archived: Vec<String>,
 }
+
+/// `session.merge`: applies a branch's committed changes (its worktree's HEAD) to the session it
+/// was branched from, with a three-way merge against the files as they were at the branch point
+/// (a branch with uncommitted changes is refused, naming them; the branch needs its own
+/// worktree, `worktree: true` on `session.branch`, and a branch on its source's folders has
+/// nothing to merge). Files only: the branch's conversation is not spliced into the source's, which is
+/// told in a short note instead. Everything is merged in memory first, and nothing is written
+/// when any file conflicts or a file the safety floor covers (`.env`, keys) would change; a
+/// checkpoint of the source comes first, so `session.rewind` undoes a merge. Refused (a dry run
+/// too) while either session runs a turn or the source runs a background command, when the
+/// source keeps no checkpoints, for an archived source, and for a branch made before merging was
+/// possible. In a session that reaches further than a plain one (the branch or its source) it is
+/// the user's own call.
+#[derive(Debug)]
+pub struct SessionMerge;
+
+impl Method for SessionMerge {
+    const NAME: &'static str = "session.merge";
+    type Params = SessionMergeParams;
+    type Result = SessionMergeResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionMergeParams {
+    /// The branch to merge into the session it was branched from.
+    pub session_id: String,
+    /// Only report what would happen; nothing is written, checkpointed or announced.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Archive the branch after a clean merge.
+    #[serde(default)]
+    pub archive_branch: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionMergeResult {
+    /// Whether the source's files were changed (never for a dry run or a refusal to merge).
+    pub merged: bool,
+    /// Why there is nothing to merge: the branch shares its source's folders, or changed no file
+    /// the source does not already have.
+    #[serde(default)]
+    #[ts(optional)]
+    pub nothing_to_merge: Option<String>,
+    /// Each repository the two sessions share.
+    #[serde(default)]
+    pub repos: Vec<MergeRepo>,
+    /// The checkpoint of the source taken before the merge (`session.rewind` to it undoes the
+    /// merge); absent for a dry run or when nothing was written.
+    #[serde(default)]
+    #[ts(optional)]
+    pub checkpoint: Option<u32>,
+    /// Whether the branch was archived (`archive_branch`).
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// What a merge did, or would do, in one repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MergeRepo {
+    /// The repository's working tree in the source session.
+    pub repo: String,
+    /// Files written (or that a dry run would write), relative to the repository.
+    #[serde(default)]
+    pub changed: Vec<String>,
+    /// Files both sessions changed differently, or that the merge would write over a file git
+    /// does not see in the source (an ignored file): nothing is written when there is any.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    /// Files the safety floor covers that the branch changed: never merged, and they stop it.
+    #[serde(default)]
+    pub skipped_secrets: Vec<String>,
+    /// Submodules whose pointer the merge would move: never moved, and listed so the user
+    /// updates them by hand. They do not stop the merge.
+    #[serde(default)]
+    pub skipped_submodules: Vec<String>,
+    /// Why this repository could not be merged.
+    #[serde(default)]
+    #[ts(optional)]
+    pub error: Option<String>,
+}

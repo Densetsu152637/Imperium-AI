@@ -39,6 +39,7 @@ mod load;
 mod local;
 mod marketplaces;
 mod mcp;
+mod merge;
 mod mod_install;
 mod model_config;
 mod mods;

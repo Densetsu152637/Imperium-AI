@@ -125,6 +125,7 @@ mod extensions;
 pub(crate) use extensions::plugin_switch;
 mod lifetime;
 mod memory_migration;
+mod merge;
 mod model_awareness;
 mod session_search;
 mod sessions;
@@ -244,6 +245,9 @@ struct Placement {
     project_agent: bool,
     /// Branched from another session (`session.branch`); recorded in the meta file.
     branched_from: Option<imperium_protocol::methods::BranchOrigin>,
+    /// The files of each repository at the branch point, kept for merging the branch back
+    /// (`session.merge`); empty for a session that is not a branch with worktrees of its own.
+    branch_base: Vec<crate::merge::BranchBase>,
     /// The comparison a branch belongs to (`session.compare`).
     comparison_id: Option<String>,
     /// The folders are a read-only mount.

@@ -71,6 +71,9 @@ pub(crate) struct Controls {
     stop: watch::Sender<bool>,
     /// The id of the queued message whose turn the root agent is running, while it runs.
     turn_message: Mutex<Option<String>>,
+    /// Reports from the daemon for the root agent's next turn (see `Session::report`), already
+    /// framed, in the order they came.
+    reports: Mutex<Vec<String>>,
 }
 
 impl Controls {
@@ -83,7 +86,16 @@ impl Controls {
             run_now: RunNow::default(),
             stop: watch::Sender::new(false),
             turn_message: Mutex::new(None),
+            reports: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn push_report(&self, framed: String) {
+        lock(&self.reports).push(framed);
+    }
+
+    pub(crate) fn take_reports(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.reports))
     }
 
     /// The id of the message (as `send_message` returned it) whose turn the root agent is
