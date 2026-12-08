@@ -532,7 +532,22 @@ You review code. Report only problems you can point to ...
   with neither, ordinary routing applies.
 - **Clients.** `mcp.list` results carry `agents` (name, description, origin, path, tools, model)
   for the user's and enabled plugins' agents (protocol 0.42); a project's are loaded per session, for
-  trusted projects only. `imperium agents list` prints them. The desktop shows none yet.
+  trusted projects only. `imperium agents list` prints them. The desktop's Connectors window has an
+  *Agents* tab to list, view, create, edit and delete the user's and a project's files ([07](07-desktop-ui.md#connectors-implemented)),
+  through `agent_files.list`, `agent_files.save` and `agent_files.delete` (protocol 0.84). Listing is open to every
+  client but a paired phone, as `mcp.list` is, and shows a project's files with `loaded` false until the folder is in
+  `mcp.trusted_projects`, so the app can say that sessions skip them. Saving and deleting are the user's own
+  calls (`-32005` to an agent's command, a mod's page, a paired phone or a plain token holder, and to
+  everyone on a server, where nobody makes grants): an agent file shapes what a subagent is told and may use. A save is checked as a session would read
+  the file (front matter, kebab-case name, description, instructions, at most 64 KiB, no other file of the
+  folder with the name) and answers `saved: false` with the problems, writing nothing; the write is a sibling
+  file renamed over the target. Only the user's `agents` folder and a project's `.claude/agents` and
+  `.imperium/agents` can be written, file names are plain (up to three folders deep, ending in `.md`), and
+  nothing is listed, written or removed through a symbolic link or over anything but a regular file (a symlinked
+  agent file in the user's own `agents` folder still loads in sessions, but is not listed, so the app cannot
+  edit or delete it). The temporary file of a save has a unique name and is created without following a link.
+  Windows device names (`con`, `nul`, `com1`, ...) and names ending in a dot are refused for writing; a file
+  already so named is listed with `editable: false`. Editing a project's file does not trust the folder.
 
 ### Lazy skills and plugins (implemented)
 
