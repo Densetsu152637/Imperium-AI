@@ -4,7 +4,26 @@
 // Ctrl, or Cmd on macOS; the last part is the key. Settings keep only the bindings the user
 // changed, so a later version's changed default reaches everyone who has not rebound that action.
 
-export type ShortcutId = "palette.toggle" | "settings.toggle" | "session.stop";
+export type ShortcutId =
+  | "palette.toggle"
+  | "settings.toggle"
+  | "session.stop"
+  | "session.next"
+  | "session.previous"
+  | "panel.projects.toggle"
+  | "panel.sessions.toggle"
+  | "panel.review.toggle"
+  | "panel.models.toggle"
+  | "panel.usage.toggle";
+
+/** The panel each panel-toggle shortcut opens or closes, by the panel's id. */
+export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
+  projects: "panel.projects.toggle",
+  sessions: "panel.sessions.toggle",
+  review: "panel.review.toggle",
+  models: "panel.models.toggle",
+  usage: "panel.usage.toggle",
+};
 
 export type ShortcutAction = {
   id: ShortcutId;
@@ -18,6 +37,13 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "palette.toggle", label: "Command palette", description: "Open or close the command palette, in the main window and panel windows.", default: "Mod+K" },
   { id: "settings.toggle", label: "Settings", description: "Open or close Settings.", default: "Mod+," },
   { id: "session.stop", label: "Stop or resume session", description: "Stop the running session, or resume a stopped one.", default: "Mod+." },
+  { id: "session.next", label: "Next session", description: "Switch to the next open session in the list (archived ones are skipped).", default: "Mod+PageDown" },
+  { id: "session.previous", label: "Previous session", description: "Switch to the previous open session in the list.", default: "Mod+PageUp" },
+  { id: "panel.projects.toggle", label: "Environments panel", description: "Show or hide the Environments panel.", default: "Mod+Shift+E" },
+  { id: "panel.sessions.toggle", label: "Sessions panel", description: "Show or hide the Sessions panel.", default: "Mod+Shift+S" },
+  { id: "panel.review.toggle", label: "Review panel", description: "Show or hide the Review panel.", default: "Mod+Shift+D" },
+  { id: "panel.models.toggle", label: "Models panel", description: "Show or hide the Models panel.", default: "Mod+Shift+M" },
+  { id: "panel.usage.toggle", label: "Usage panel", description: "Show or hide the Usage panel.", default: "Mod+Shift+U" },
 ];
 
 /** What the user changed, by action; an action without an entry uses its default. */

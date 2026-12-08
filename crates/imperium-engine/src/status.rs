@@ -387,6 +387,7 @@ mod tests {
                 tool: "w".into(),
                 summary: "s".into(),
                 arguments: None,
+                parent_call_id: None,
             },
         });
         assert_eq!(controls.status().0, SessionStatus::Working);
