@@ -370,7 +370,7 @@ the queue, waits, tool calls, attachments, the transcript's follow-scroll and vo
 model configuration dialog and its forms, telemetry and budgets), `environments/` (the
 environment window, icons, the environments hook and the lookup by id), `settings/` (the
 Settings window, one file per section, the app settings and the shortcuts), `connectors/` (the
-Connectors window and its views and forms), `plugins/` (the Plugins window and its views, with `model.ts` holding its rules and daemon calls), `tour/` (the first-run tour and its hook), `review/`,
+Connectors window and its views and forms), `agentFiles/` (the Agents tab of Connectors: the custom agent files and `model.ts` with its rules and daemon calls), `plugins/` (the Plugins window and its views, with `model.ts` holding its rules and daemon calls), `tour/` (the first-run tour and its hook), `review/`,
 and `shared/` (the connection banner, the daemon cache, the windows hook, notifications, the
 store, panel windows and the icon registry), beside `panels/`, `components/`, `layout/`, `mods/`,
 `commands/` and `daemon/`. Pure rules live in `.ts` files, tested under `apps/desktop/test/` (for example
@@ -1103,7 +1103,7 @@ Esc in the composer or a menu keeps its own meaning. Tips are declarative (`FIRS
 **Connectors** (the plug icon in the title bar, the command palette, or Settings → Connectors) opens a window like Claude's and
 ChatGPT's connector directories. It is the shared `Dialog` (one column, a header, the scrolling body; below
 600 px wide it is the full-screen sheet, with no rule of its own for narrow windows), with `Tabs` (*Installed*
-with its count, and *Browse*) and a search box between the header and the body. Escape steps back from a form,
+with its count, *Browse* and *Agents*) and a search box between the header and the body. Escape steps back from a form,
 then closes the window. Failures show as a `Notice`; empty and loading states are the shared `EmptyState` and
 `LoadingState`.
 
@@ -1114,6 +1114,24 @@ then closes the window. Failures show as a `Notice`; empty and loading states ar
   switch to turn it off. Missing keychain secrets are flagged. Below them, plugins (skills,
   commands, hooks, and servers they bring, with an on/off switch) and skills; one an agent
   installed says where it came from (the URL and commit, or the folder).
+- **Agents:** the custom agent files ([named agents](06-extensibility.md#named-agents-implemented)): *Your
+  agents* (the files in the user's `agents` folder) and, for the selected environment's first folder, *This
+  project* (`.claude/agents` and `.imperium/agents`). Each row has the agent's name, its folder and file, badges
+  for its model and how many tools it lists, a one-line description, and *Edit* (*View and edit* for a project's
+  file) with a menu holding *Delete*. A file that cannot be read as an agent is listed with why, so it can be
+  fixed. A project's files come from the repository, so every row says *Not loaded* with the reason until the
+  folder is in `mcp.trusted_projects` (the daemon's `loaded`); they may still be edited, and saving a file
+  never trusts the folder. *New agent* opens the editor on a template (name, description, `tools`, then the
+  instructions) and a file name that defaults to the agent's name; a project's new file goes to
+  `.imperium/agents`. The editor is the whole file as text, so keys the app does not know are kept. Save
+  checks the text first (a kebab-case name, a description, instructions, a file name of letters, digits,
+  `.`, `_` and `-` ending in `.md`) and then asks the daemon, which checks it as a session would read it
+  (including a second file of the folder that already defines the name); what either finds is listed under
+  the text and nothing is written. *Delete* asks first (the file's path, and that it cannot be undone) and
+  removes only that file. Reads use the window's own connection; saves and deletes go through the app's own
+  (`agent_files.save`, `agent_files.delete`), because the daemon answers them only to the user's own
+  process. Escape closes the editor, not the window. `agentFiles/model.ts` holds the rules and calls,
+  tested in `test/agentFiles.test.ts`.
 - **Browse:** an even grid of `.card.interactive` cards (the whole card opens *Add*), filtered by category
   chips and search, each card with an icon, publisher, description, category, local or remote, and *Add* (or
   *Added*). *Add* opens a form for the connector's settings: a name, then its fields (folders,

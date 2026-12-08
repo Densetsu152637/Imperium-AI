@@ -51,8 +51,10 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod result;
 mod sampling;
 mod scoping;
+mod script;
 mod specs;
 mod tools;
 mod turn;
@@ -266,6 +268,9 @@ pub(crate) struct Agent {
     /// The loader sentence in the system prompt while reactive tool loading is on (its own
     /// swappable region, beside `harness_text`, in the same tail).
     loader_text: String,
+    /// The code-mode sentence of the system prompt while `run_script` is offered (its own
+    /// swappable region, after `loader_text`, in the same tail).
+    script_text: String,
     /// Where the system message's fixed part ends. What follows is the swappable tail (the
     /// harness paragraph, then the loader sentence), so a swap changes only the end of the
     /// prompt and the prefix a provider or a local runtime has cached stays as it was.
@@ -308,6 +313,11 @@ pub(crate) struct Agent {
     /// `with_schema_advice`.
     call_started: std::sync::atomic::AtomicBool,
     call_args_failed: std::sync::atomic::AtomicBool,
+    /// The `run_script` program running now, if any (see [`script`]).
+    program: Mutex<Option<script::Program>>,
+    /// The folders the file calls of the latest program worked in, which the turn loop loads
+    /// instruction files for once the program's own call is done.
+    program_touched: Mutex<Vec<PathBuf>>,
     /// The labels (Ratio's label bits) the conversation holds: set when a Ratio turn's reply or
     /// main conversation was labelled, and never cleared while the conversation keeps it. While
     /// set, no hosted model is given the conversation. Kept across restarts by the journal's
@@ -360,7 +370,9 @@ impl Agent {
         let mut system = if can_delegate {
             root_prompt(&root, shared.knowledge.enabled())
         } else {
-            subagent_prompt(&root)
+            let mut prompt = subagent_prompt(&root);
+            prompt.push_str(&format!(" Your task id is {id}."));
+            prompt
         };
         // An environment's further folders are also open to the tools, by absolute path.
         let others = workspace.folders_display().split_off(1);
@@ -555,6 +567,7 @@ impl Agent {
             finished_tasks: Vec::new(),
             harness_text: String::new(),
             loader_text: String::new(),
+            script_text: String::new(),
             fixed_len,
             can_ask: true,
             kind: AgentKind::Ordinary,
@@ -570,6 +583,8 @@ impl Agent {
             reported_tools: Mutex::new(HashSet::new()),
             call_started: std::sync::atomic::AtomicBool::new(false),
             call_args_failed: std::sync::atomic::AtomicBool::new(false),
+            program: Mutex::new(None),
+            program_touched: Mutex::new(Vec::new()),
             labelled: 0,
         }
     }
@@ -738,6 +753,7 @@ impl Agent {
         self.spans = HashMap::from([(0, spans)]);
         self.harness_text.clear();
         self.loader_text.clear();
+        self.script_text.clear();
         self.single_call = true;
         self.can_ask = false;
         self.kind = AgentKind::SingleCall;
@@ -1013,6 +1029,15 @@ mod prompt_tests {
             "list_models",
         ] {
             assert!(root.contains(rule), "{rule} missing");
+        }
+    }
+
+    /// "subagent" marks the subagent prompts (test endpoints route by it); the root's never says it.
+    #[test]
+    fn the_root_prompt_never_says_subagent() {
+        for knowledge in [false, true] {
+            let root = root_prompt("/work", knowledge);
+            assert!(!root.to_lowercase().contains("subagent"), "{root}");
         }
     }
 

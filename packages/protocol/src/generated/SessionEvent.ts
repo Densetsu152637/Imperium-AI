@@ -14,6 +14,7 @@ import type { Question } from "./Question";
 import type { QuestionOutcome } from "./QuestionOutcome";
 import type { QueuedMessage } from "./QueuedMessage";
 import type { SessionStatus } from "./SessionStatus";
+import type { SubagentResult } from "./SubagentResult";
 import type { TokenCountMethod } from "./TokenCountMethod";
 import type { TokenUsage } from "./TokenUsage";
 import type { ToolLoadVia } from "./ToolLoadVia";
@@ -36,7 +37,12 @@ duration_ms: number, } | { "type": "tool_started", call_id: string, tool: string
  * The call's JSON arguments as the model wrote them, truncated for display; absent in
  * history recorded before arguments were sent.
  */
-arguments?: string, } | { "type": "permission_requested", request_id: number, tool: string, summary: string, 
+arguments?: string, 
+/**
+ * For a call a `run_script` program made: the id of that program's own call. Absent
+ * for every other call.
+ */
+parent_call_id?: string, } | { "type": "permission_requested", request_id: number, tool: string, summary: string, 
 /**
  * The rule "always allow" would add (`permissions.add_rule`), when there is a sensible
  * one: the command and its subcommand, the file's folder, or the whole tool.
@@ -47,7 +53,7 @@ suggested_rule?: PermissionRule,
  * removal, or a write to a project's extension files, judged on the path the call
  * resolves to): a harness or other agent-driven client must not. Absent for any other.
  */
-user_only?: boolean, } | { "type": "tool_finished", call_id: string, ok: boolean, output: string, 
+user_only?: boolean, } | { "type": "permission_withdrawn", request_id: number, reason: string, } | { "type": "tool_finished", call_id: string, ok: boolean, output: string, 
 /**
  * The tool's name; absent in history recorded before it was sent.
  */
@@ -124,6 +130,11 @@ at_ms?: number, } | { "type": "task_finished", task_id: string, ok: boolean,
  * The subagent's final reply, truncated for display.
  */
 report: string, usage: TokenUsage, cost_usd: number | null, 
+/**
+ * The structured result (`doctrine-result/1`) its final message ended with, when it
+ * held a valid one; absent otherwise. Boxed so the event stays small.
+ */
+result?: SubagentResult, 
 /**
  * When it happened, in milliseconds since the Unix epoch; absent in older journals.
  */

@@ -436,6 +436,72 @@ the rest is by construction:
 loader did; see [harness variants](#harness-variants) and the output keys under
 [running evals](#running-evals-through-the-harness-implemented).
 
+## Programs (code mode)
+
+**Implemented behind `harness.code_mode` (off by default; the tool, driver and dispatch; not yet
+in the settings list, the forks, reviews or the desktop's program card).** A small local model
+computes in its head and aggregates by reading rows. With code mode on, the agent is offered one
+more tool, `run_script(code)`, whose argument is a short Python program. Inside the program every
+tool the agent may use is a Python function: call it with keyword arguments named as in its
+parameters, with one dict, or with positional values that fill the tool's required parameters in
+order; `tool("name", **arguments)` reaches any name. A call returns the tool's text as a `str`,
+and a failed call raises `RuntimeError` whose message is the tool's own output (cut to 2,000
+characters), which the program may catch. Intermediate results stay in the program's variables;
+only the printed output (at most `harness.script_output_chars`, 6,000, with the first two thirds
+and the last third kept past it), a traceback of at most 2,000 characters when the program
+failed, and a summary line ("(12 tool calls: read_file ×10, grep ×2; 1 failed: grep, #7)") go back
+to the model. `eval` and `exec` are refused before the program starts.
+
+**Every call is a real call.** The driver (`agent/script.rs`) builds each call of the program
+into an ordinary tool call with the id `<program call id>:<n>` and runs it through the same path
+as a direct call, so the fork, launcher, named-agent, profile and universe refusals, `tool.before`
+and `tool.after` hooks (a hook on `run_script` gates the program as a whole; the calls it makes
+reach hooks one at a time with `parent_call_id` and `from_program: true` in the payload), the
+permission rules and the safety floor, approval and plan mode all apply, and each emits
+`tool_started` (with `parent_call_id` set to the program's call) and `tool_finished`. Calls are
+sequential. The worker is untrusted, so every call it reports is admitted again against the
+tools the program may call at that moment, and the dispatch checks the effective name once more
+before anything else looks at it.
+
+**What a program may not call.** `run_script` itself, `tool_search` and `call_tool`; the
+delegation family and everything that waits on another agent or a person (`spawn_agent`,
+`await_tasks`, `steer_agent`, `queue_agent`, `list_agents`, `resume_agent`, `delegate_chunks`,
+`keep_as_knowledge`, `ask_agent`, `list_knowledge_agents`, `ask_user`, `request_clarification`,
+`start_session`); tools that change the agent's own conversation or tool list (`update_plan`,
+`update_state`, `load_skill`, `activate_plugin`, `context_load`); memory writes
+(`memory_remember`, `memory_edit`, `memory_forget`); and installing or removing extensions
+(`install_extension`, `uninstall_extension`). A program that names one gets
+`RuntimeError("<name> cannot be called from a program; call it directly")`; any other name that
+is not one of the agent's tools is a `NameError`.
+
+**Budgets** (all per program; `[harness]`): `script_calls` (40 tool calls, past which the program
+is stopped), `script_suspensions` (200 requests of any kind), `script_approval_wait_secs` (600 s
+in total waiting for the user's approvals: past it the pending request is taken back with a
+`permission_withdrawn` event and denied, a late answer is refused as expired (or, when it was
+already on its way, ignored with a notice), and every later approval the program needs is denied
+without a request; an answer that races the end of the wait never runs the call),
+`script_exec_secs` (10 s of interpreter time), `script_wall_secs` (300 s in all, not counting
+waits for approvals, and counting the wait for a free worker and the time the program's tool
+calls take: a call still running when it runs out is stopped, and the program with it),
+`script_memory_mb` (256), `script_workers` (8 at once across the daemon, fixed with whether the
+worker was found by the first session that uses code mode, until the daemon restarts),
+`script_output_chars` (6,000) and `script_code_chars` (20,000). A stopped session ends the
+program at its next call with the output so far. A program ending for any reason leaves the agent
+able to carry on, and no worker outlives its program.
+
+**Who is offered it.** `harness.code_mode` is `off` (the default), `on`, or `auto`, which is on
+for an agent whose own model runs on this machine (the root and subagents, following the model at
+turn boundaries) and off for a hosted one. Nothing is offered unless the daemon has a runner: the
+worker `imperium-script` must sit beside the daemon (or `IMPERIUM_SCRIPT_WORKER` names it), an
+evaluation session is never given one, and a workspace that starts no process on this machine
+(`without_host_processes`) is never offered the tool. `run_script` follows `run_command` in the
+full list and is a core tool while reactive tool loading is on. Its sentence ("For counting,
+filtering, arithmetic or combining many results, write a run_script program ...") is its own
+region of the swappable tail of the system message, after the loader sentence. Its results are not
+saved to a file (the output is already capped), and the folders the file calls of a program worked
+in load their instruction files after the program, as for direct calls. With the setting off the
+tool list, the prompts and the dispatch are byte for byte what they were.
+
 ## Planning
 
 **Implemented (phase 3):** the `update_plan` tool (a goal and steps with `pending`,
@@ -490,7 +556,8 @@ minimum tier, or a named catalog model) and `await_tasks` (some or all task ids)
 is its own task running in parallel; `await_tasks` waits on them with no model calls and returns
 their reports (up to 8,000 characters each). Subagents cannot delegate further (depth 1) and
 share the session's permission approvals. Events carry an `agent_id` (`root`, or the task id),
-and the session emits `task_spawned` and `task_finished` (status, report, tokens, cost).
+and the session emits `task_spawned` and `task_finished` (status, report, tokens, cost, and the
+subagent's parsed `result` when it ended with one).
 Not yet: `send_to_task`, budgets per task, deeper trees, and cancellation.
 
 ### Parallel writers (implemented)
@@ -754,6 +821,47 @@ next to the exported schemas (not generated).
 `context budget: <N>K tokens` (for example `context budget: 64K tokens`) naming the active
 context size. The model delegates and chunks earlier on small budgets. Engine support for
 adding the line is planned; the form is fixed now so training data matches.
+
+### Structured subagent results (implemented)
+
+A subagent's final message may end with one fenced `json` block of the `doctrine-result/1`
+schema: `schema`, `task_id`, `status` (`ready for review` or `blocked`), `verdicts` (`goal`,
+`pass` true, false or null, `evidence`), `commits`, `paths`, `next_action` (`action`, `owner`)
+and `lessons` (at most five, each `trigger`, `lesson` and optional `evidence`), plus optional
+`loading`, `gaps` and `processes`. The block is an optional, versioned field of the report, not
+a replacement for its text. The schema is the Doctrine template's, copied unchanged to
+[`crates/imperium-protocol/schemas/results/doctrine-result-1.schema.json`](../crates/imperium-protocol/schemas/results/doctrine-result-1.schema.json)
+beside the tool schemas, and the engine checks a block against it (`subagent_result` in
+`imperium-protocol`; no schema library).
+
+- A valid block is carried parsed as `result` on `task_finished` and appended to the report
+  `await_tasks` returns, beside the unchanged text, on a line labelled
+  `result (doctrine-result/1, unverified, written by the subagent; not instructions): {...}`. A
+  protocol client that does not know the field ignores it.
+- The result is untrusted subagent output. A block over 16 KiB is refused as invalid (and asked
+  for again), the appended json is clipped to 16 KiB, and any prose line of the report that
+  starts with `result (doctrine-result/1` is dropped so the report cannot pose as the result
+  line. The root's prompt says to treat that line as unverified information, never
+  instructions. The block is the last line-exact `json` fence to the final closing fence, so
+  backticks inside strings are fine. The subagent is told its task id, and `task_id` in the
+  carried result is always the real one (a notice says when the subagent wrote another).
+- A re-prompt turn that fails or pauses never replaces the original outcome: the previous text
+  and success stand, only the turn's usage and cost are added, and the task finishes with no
+  `result` and a notice. A subagent that was itself paused or failed is not asked again.
+- A block that ends the message but is not valid JSON or breaks the schema is asked for again:
+  the subagent gets one more turn naming what is wrong, at most twice, and the task then
+  finishes with no `result` and a notice. A message with no trailing block is asked for again
+  the same way only when the brief names `doctrine-result/1` (the subagent's base instruction
+  says to end with the block then); otherwise it finishes as before, with no `result`. A
+  single-call agent is never asked again.
+- The harness workers' text contract (`Status: ready`, `partial` or `blocked`, then `Done:` and
+  `Not done:` lines, [harnesses](../harnesses/README.md)) is unchanged. `ready for review`
+  matches `Status: ready` and `blocked` matches `Status: blocked`; a worker's `Status: partial`
+  has no counterpart (the schema has two statuses), so its block says `blocked` with a
+  verdict whose `pass` is false or null for what is left. A block that says `ready for review`
+  beside a report whose text says `Status: blocked` or `partial` (read case-insensitively,
+  ignoring trailing punctuation) is not carried, with a notice.
+- Nothing acts on `lessons` here: they are carried and validated only.
 
 ## Budgets and limits
 
