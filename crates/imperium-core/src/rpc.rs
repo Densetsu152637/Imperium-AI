@@ -117,7 +117,8 @@ use imperium_protocol::methods::{
 };
 use imperium_protocol::methods::{
     SessionBranch, SessionBranchParams, SessionBrowserAct, SessionBrowserControl, SessionCompare,
-    SessionCompareParams, SessionComparePick, SessionComparePickParams, SessionSuggestionRespond,
+    SessionCompareParams, SessionComparePick, SessionComparePickParams, SessionMerge,
+    SessionMergeParams, SessionSuggestionRespond,
 };
 use imperium_protocol::methods::{
     SessionCheckpoints, SessionCheckpointsParams, SessionReview, SessionReviewCommit,
@@ -1532,9 +1533,9 @@ mod tests {
 
     /// `session.compare` branches a session, copying its environment, agent and starter, and
     /// sends the message into every branch; `session.queue` `edit` and `steer` rewrite or promote
-    /// a turn's text. In a session that reaches further than a plain one each is the user's own
-    /// call like `session.send`: a token holder gets `-32005` and no branch is made. In a plain
-    /// session they stay open.
+    /// a turn's text; `session.merge` writes a branch's files into its source. In a session that
+    /// reaches further than a plain one each is the user's own call like `session.send`: a token
+    /// holder gets `-32005` and no branch is made. In a plain session they stay open.
     #[tokio::test]
     async fn comparing_and_queue_steering_in_a_wider_session_are_the_users_own() {
         let mut user = handshaken().as_desktop_app_for_tests();
@@ -1581,6 +1582,7 @@ mod tests {
                 SessionQueue::NAME,
                 json!({"session_id": session, "action": "steer", "id": "q1"}),
             ),
+            (SessionMerge::NAME, json!({"session_id": session})),
         ]) {
             let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
             assert_eq!(
@@ -1604,6 +1606,7 @@ mod tests {
                 SessionQueue::NAME,
                 json!({"session_id": plain, "action": "steer", "id": "q1"}),
             ),
+            (SessionMerge::NAME, json!({"session_id": plain})),
         ]) {
             let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
             assert_ne!(
