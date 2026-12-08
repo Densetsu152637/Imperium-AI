@@ -1,7 +1,8 @@
 //! Offline builders of the reference lookup packs.
 //!
 //! A builder turns a pinned upstream artifact (the WordNet database, the rustdoc JSON of the
-//! standard library, the plain-text Python documentation) into one pack file in the format of
+//! standard library, the plain-text Python documentation, the wiktextract extraction of the
+//! English Wiktionary, the MDN content repository) into one pack file in the format of
 //! `imperium-lookup`. Builders run in CI and in release jobs, never inside the app and never at
 //! query time. The only network access is the job's own download of an artifact; the builder
 //! reads files from a folder and refuses any artifact whose SHA-256 differs from the pin in
@@ -13,9 +14,11 @@
 pub mod artifact;
 pub mod error;
 pub mod lock;
+pub mod mdn;
 pub mod python_docs;
 pub mod rust_std;
 mod rust_types;
+pub mod wiktionary;
 pub mod wordnet;
 
 use std::path::{Path, PathBuf};
@@ -81,6 +84,7 @@ fn licence_text(pack: &str, members: &Members) -> Result<String> {
         "wordnet" => wordnet::licence(members),
         "rust-std" => rust_std::licence(members),
         "python-docs" => python_docs::licence(members),
+        "mdn" => mdn::licence(members),
         other => Err(Error::new(format!(
             "there is no builder for the pack {other:?}"
         ))),
@@ -104,25 +108,64 @@ pub fn build(
         "wordnet" => wordnet::wants,
         "rust-std" => rust_std::wants,
         "python-docs" => python_docs::wants,
+        "mdn" => mdn::wants,
+        "wiktionary-en" => |_| false,
         other => {
             return Err(Error::new(format!(
                 "there is no builder for the pack {other:?}"
             )));
         }
     };
-    let mut members = Members::new();
-    for upstream in &entry.upstream {
-        let path = input_dir.join(&upstream.name);
-        artifact::verify(&path, &upstream.sha256, upstream.size, &upstream.name)?;
-        members.extend(artifact::read_members(&path, &wanted)?);
+    if changes(&entry.name).is_some() && !(entry.share_alike && entry.licence_cleared) {
+        return Err(Error::new(format!(
+            "the pack {} is share-alike: its lock entry needs share_alike and licence_cleared",
+            entry.name
+        )));
     }
-    let entries = match entry.name.as_str() {
-        "wordnet" => wordnet::entries(&members)?,
-        "rust-std" => rust_std::entries(&members)?,
-        _ => python_docs::entries(&members, &entry.version)?,
-    };
+    // Every artifact is checked against its pin before any of them is read.
+    for upstream in &entry.upstream {
+        artifact::verify(
+            &input_dir.join(&upstream.name),
+            &upstream.sha256,
+            upstream.size,
+            &upstream.name,
+        )?;
+    }
     // The licence is read before anything is written, so a missing text leaves no pack behind.
-    let licence = licence_text(&entry.name, &members)?;
+    let (entries, licence) = if entry.name == "wiktionary-en" {
+        let mut entries = Vec::new();
+        let mut licences = Vec::new();
+        for upstream in &entry.upstream {
+            let path = input_dir.join(&upstream.name);
+            if wiktionary::wants_file(&upstream.name) {
+                entries.extend(wiktionary::entries_from_file(&path)?);
+            } else if wiktionary::licence_file(&upstream.name) {
+                licences.push((upstream.name.clone(), std::fs::read(&path)?));
+            } else {
+                return Err(Error::new(format!(
+                    "upstream {} is not a .jsonl, .jsonl.gz or licence .txt file",
+                    upstream.name
+                )));
+            }
+        }
+        let licence = wiktionary::licence(&licences)?;
+        (entries, licence)
+    } else {
+        let mut members = Members::new();
+        for upstream in &entry.upstream {
+            members.extend(artifact::read_members(
+                &input_dir.join(&upstream.name),
+                &wanted,
+            )?);
+        }
+        let entries = match entry.name.as_str() {
+            "wordnet" => wordnet::entries(&members)?,
+            "rust-std" => rust_std::entries(&members)?,
+            "mdn" => mdn::entries(&members)?,
+            _ => python_docs::entries(&members, &entry.version)?,
+        };
+        (entries, licence_text(&entry.name, &members)?)
+    };
     let dir = out_root.join(&entry.name).join(&entry.version);
     let mut built = write_pack(manifest, &entries, &dir)?;
     let licence_path = dir.join(&entry.licence_file);
@@ -130,6 +173,16 @@ pub fn build(
     built.licence_sha256 = imperium_lookup::hash::sha256_file(&licence_path)?;
     built.licence_path = licence_path;
     Ok(built)
+}
+
+/// The statement of what a share-alike pack changes from its upstream text, which its notice
+/// carries. `None` for a pack that is not share-alike.
+pub fn changes(pack: &str) -> Option<&'static str> {
+    match pack {
+        "wiktionary-en" => Some(wiktionary::CHANGES),
+        "mdn" => Some(mdn::CHANGES),
+        _ => None,
+    }
 }
 
 /// Runs one query against one pack file, as the server would.

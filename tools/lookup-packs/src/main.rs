@@ -6,20 +6,22 @@
 //! lookup-packs list <lock> [--pack <name>]...
 //! lookup-packs build <pack> --lock <lock> --input-dir <dir> --out <dir> --builder-commit <sha>
 //! lookup-packs probe <pack.db> <query>
+//! lookup-packs changes <pack>
 //! ```
 
 use std::path::Path;
 use std::process::ExitCode;
 
 use imperium_lookup_packs::lock::Lock;
-use imperium_lookup_packs::{Error, Result, artifact, build, probe};
+use imperium_lookup_packs::{Error, Result, artifact, build, changes, probe};
 
 const USAGE: &str = "usage:
   lookup-packs pin <file>...                 print the SHA-256 and size of each file
   lookup-packs check-lock [<lock>]           validate packs/lookup.lock
   lookup-packs list <lock> [--pack <name>]   print each upstream artifact: pack, file, URL, size
   lookup-packs build <pack> --lock <lock> --input-dir <dir> --out <dir> --builder-commit <sha>
-  lookup-packs probe <pack.db> <query>       print the passage ids a query returns";
+  lookup-packs probe <pack.db> <query>       print the passage ids a query returns
+  lookup-packs changes <pack>                print what a share-alike pack changes from its upstream";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -133,6 +135,14 @@ fn run(args: &[String]) -> Result<()> {
             for passage in &result.passages {
                 println!("{}", passage.id);
             }
+            Ok(())
+        }
+        "changes" => {
+            let name = rest.first().ok_or_else(usage)?;
+            let text = changes(name).ok_or_else(|| {
+                Error::new(format!("the pack {name:?} is not a share-alike pack"))
+            })?;
+            println!("{text}");
             Ok(())
         }
         _ => Err(usage()),
