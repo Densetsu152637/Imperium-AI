@@ -1495,7 +1495,7 @@ pub(super) fn refused(why: Refusal, summary: &str) -> String {
     match why {
         Refusal::Rule => denied_by_rule(summary),
         Refusal::Protected => format!(
-            "{summary} was refused: it changes something only the user may change (the trusted projects). Ask the user to do it themselves, with `imperium config set` from their own terminal."
+            "{summary} was refused: it changes something only the user may change (a permission, the isolation tier, a hook, an MCP server, the trusted projects or another setting that widens what agents may do). Ask the user to do it themselves, with `imperium config set` from their own terminal."
         ),
         Refusal::Configuration => format!(
             "{summary} was not run: {}.",

@@ -69,6 +69,19 @@ pub(super) fn terminal_setting_verdict(
 }
 
 impl Connection {
+    /// The gate of a setting only the user changes (`imperium_policy::settings::user_only`):
+    /// [`Self::user_only_widening`], refused with `USER_ONLY_SETTING` (`-32013`) so a client can
+    /// tell it from a missing scope. Also the gate of `workspaces.move` and of
+    /// `models.set_config`, which change such settings by other names. `what` finishes "only a
+    /// process of your own on the local socket may ...".
+    pub(super) fn user_only_setting_gate(&self, what: &str) -> Result<(), ErrorObject> {
+        self.user_only_widening(false, what)
+            .map_err(|refused| ErrorObject {
+                code: codes::USER_ONLY_SETTING,
+                ..refused
+            })
+    }
+
     /// Whether this connection may change the `terminal` settings (see
     /// [`terminal_setting_verdict`]).
     fn terminal_setting_admitted(&self) -> Result<(), ErrorObject> {
@@ -128,10 +141,14 @@ impl Connection {
                     Ok(self.state.workspaces_where())
                 })
             }
+            // Moving the working folders is `config.set` of `workspaces.root` by another name:
+            // the user's own call (see [`Connection::user_only_setting_gate`]).
             WorkspacesMove::NAME => {
+                let admitted = self.user_only_setting_gate("move the working folders");
                 call_later::<WorkspacesMove, _>(c.params.take(), c.later, |params| {
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         tokio::task::spawn_blocking(move || state.move_workspaces(&params.path))
                             .await
                             .map_err(|error| refused(error.to_string()))?
@@ -147,7 +164,8 @@ impl Connection {
             }),
             // Changing the working folders' place can move a lot of files: it runs off the
             // connection, so progress notifications go out while it works and other calls are
-            // answered meanwhile.
+            // answered meanwhile. It is a user-only setting like any other (an agent could point
+            // the folders at the configuration), so the gate is the same.
             ConfigSet::NAME
                 if c.params
                     .as_ref()
@@ -155,9 +173,14 @@ impl Connection {
                     .and_then(Value::as_str)
                     == Some(crate::state::WORKSPACES_ROOT_SETTING) =>
             {
+                let admitted = self.user_only_setting_gate(&format!(
+                    "change {}",
+                    crate::state::WORKSPACES_ROOT_SETTING
+                ));
                 call_later::<ConfigSet, _>(c.params.take(), c.later, |params| {
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         tokio::task::spawn_blocking(move || crate::config::set(&state, params))
                             .await
                             .map_err(|error| refused(error.to_string()))?
@@ -178,14 +201,14 @@ impl Connection {
             {
                 match self.peer {
                     None => call::<ConfigSet>(c.params.take(), |_: ConfigSetParams| {
-                        Err(ErrorObject::new(codes::INVALID_PARAMS, USER_ONLY))
+                        Err(ErrorObject::new(codes::USER_ONLY_SETTING, USER_ONLY))
                     }),
                     peer => call_later::<ConfigSet, _>(c.params.take(), c.later, |params| {
                         let state = Arc::clone(&self.state);
                         let daemon_pid = self.daemon_pid;
                         async move {
                             if !local_user(Arc::clone(&state), peer, daemon_pid).await {
-                                return Err(ErrorObject::new(codes::INVALID_PARAMS, USER_ONLY));
+                                return Err(ErrorObject::new(codes::USER_ONLY_SETTING, USER_ONLY));
                             }
                             tokio::task::spawn_blocking(move || crate::config::set(&state, params))
                                 .await
@@ -206,6 +229,17 @@ impl Connection {
                 }
                 if super::access::widening_setting(&params.key) {
                     self.user_only_widening(false, &format!("change {}", params.key))?;
+                }
+                // Every other setting an agent may not change (`imperium_policy::settings`: a key
+                // is the user's unless it is named as one an agent may set, so a new key fails
+                // closed): refused with its own error code, for a client to tell it from a
+                // missing scope.
+                // The terminal settings were admitted above by their own user's-process gate,
+                // which makes the same may-grant check this one would repeat.
+                if imperium_policy::settings::user_only(&params.key)
+                    && !is_terminal_setting(&params.key)
+                {
+                    self.user_only_setting_gate(&format!("change {}", params.key))?;
                 }
                 let key = params.key.clone();
                 let done = crate::config::set(&self.state, params)?;
@@ -588,5 +622,45 @@ mod tests {
         }
         assert!(is_terminal_setting("terminal") && is_terminal_setting("terminal.shell"));
         assert!(!is_terminal_setting("terminals") && !is_terminal_setting("pets.fidget"));
+    }
+
+    /// Every key of the settings table is classified on purpose: a user-only root, one of the
+    /// two groups (`limits`, `hardware`) the floor only asks about, or named as one an agent may set, never none. So a
+    /// setting added later that nobody classified is caught here (and is the user's until then),
+    /// and a name in the agents' list that is no setting any more is dropped.
+    #[test]
+    fn every_setting_is_user_only_or_named_as_the_agents() {
+        use imperium_policy::settings::{
+            AGENT_SETTABLE, agent_settable, user_only, user_only_class,
+        };
+        for def in imperium_config::SETTINGS {
+            let key = def.key;
+            let asked_about = key.starts_with("limits.") || key.starts_with("hardware.");
+            assert!(
+                user_only_class(key) || asked_about || AGENT_SETTABLE.contains(&key),
+                "{key} is in neither list: classify it in imperium-policy's settings.rs"
+            );
+            assert_eq!(user_only(key), !agent_settable(key), "{key}");
+        }
+        for key in AGENT_SETTABLE {
+            assert!(
+                imperium_config::SETTINGS.iter().any(|def| def.key == *key),
+                "{key} is no setting"
+            );
+        }
+        // What the other gates already kept to the user stays the user's.
+        for group in super::access::ACCESS_SETTINGS
+            .iter()
+            .chain(super::access::WIDENING_SETTINGS)
+        {
+            assert!(user_only(group), "{group}");
+        }
+        for def in imperium_config::SETTINGS {
+            let held_back = super::access::user_only_setting(def.key)
+                || super::access::widening_setting(def.key)
+                || imperium_policy::permissions::user_only_setting(def.key)
+                || is_terminal_setting(def.key);
+            assert!(!held_back || user_only(def.key), "{}", def.key);
+        }
     }
 }
