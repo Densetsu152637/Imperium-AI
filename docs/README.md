@@ -13,7 +13,7 @@ implemented behaviour and to mark anything still aspirational.
 | 05  | [Tools and isolation](05-tools-and-isolation.md)  | Tools, MCP, web, code execution, isolation tiers, SSH         |
 | 06  | [Extensibility](06-extensibility.md)              | Plugins, skills, hooks, UI mods, telemetry API, permissions   |
 | 07  | [Desktop interface](07-desktop-ui.md)             | Layout, scaling, ultrawide, theming                           |
-| 08  | [Agent policy](08-agent-policy.md)                | Agent-Custom-Workflow integration and overrides               |
+| 08  | [Agent policy](08-agent-policy.md)                | Imperium Doctrine integration and overrides                   |
 | 09  | [Media generation](09-media-generation.md)        | Image, video, and audio models                                |
 | 10  | [Configuration](10-configuration.md)              | Config layers, schema, secrets                                |
 | 11  | [CI/CD and releases](11-ci-cd.md)                 | Checks, release channels, bundles, runtime packs              |

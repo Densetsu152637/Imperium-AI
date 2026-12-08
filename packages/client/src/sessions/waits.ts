@@ -11,8 +11,11 @@ import type { AgentEvent, LocalWaitReason, ModelResidency, PauseCause, RuntimeIn
 
 /** What an agent waits on, when the session's events say. */
 export type WaitCause =
-  /** A local model call waits (`local_model_waiting`); `reason` may be one this version does not know. */
-  | { kind: "local"; reason: LocalWaitReason | (string & {}); model: string }
+  /**
+   * A local model call waits (`local_model_waiting`); `reason` may be one this version does not
+   * know. `slotsInUse` is how many of the model's slots calls hold, sent with the `slot` reason.
+   */
+  | { kind: "local"; reason: LocalWaitReason | (string & {}); model: string; slotsInUse?: number }
   /** Older messages are being summarised (`compaction_started` until `context_compacted`). */
   | { kind: "compacting"; model: string }
   /** A tool call waits for the user's approval. */
@@ -69,7 +72,17 @@ export function applyWait(waits: Waits, { agent_id: agentId, event }: AgentEvent
     case "task_resumed":
       return { ...waits, [event.task_id]: { since: now, cause: null } };
     case "local_model_waiting":
-      return waitOn(waits, event.agent_id || agentId, { kind: "local", reason: event.reason, model: event.model }, now);
+      return waitOn(
+        waits,
+        event.agent_id || agentId,
+        {
+          kind: "local",
+          reason: event.reason,
+          model: event.model,
+          ...(typeof event.slots_in_use === "number" ? { slotsInUse: event.slots_in_use } : {}),
+        },
+        now,
+      );
     case "compaction_started":
       return waitOn(waits, agentId, { kind: "compacting", model: event.model }, now);
     case "context_compacted":
@@ -100,11 +113,12 @@ export function applySent(sent: Sent | null, { agent_id: agentId, event }: Agent
 }
 
 /** What each local wait reason says about the model it waits for (by its alias); reasons a newer daemon adds are worded from their name. */
-const LOCAL_TEXT: Record<string, (model: string) => string> = {
+const LOCAL_TEXT: Record<string, (model: string, slotsInUse?: number) => string> = {
   loading: (model) => `Loading ${model}…`,
   growing_pool: (model) => `Growing ${model}'s context pool…`,
   kv_room: (model) => `Waiting for room in ${model}'s context cache…`,
-  slot: (model) => `Waiting for a free slot on ${model}…`,
+  slot: (model, slotsInUse) =>
+    slotsInUse === undefined ? `Waiting for a free slot on ${model}…` : `Waiting for a context slot on ${model}: ${slotsInUse} in use…`,
   other_model: (model) => `Waiting for another model before ${model}…`,
   making_room: (model) => `Making room on the GPU for ${model}…`,
   saving_context: (model) => `Saving other agents' context to make room for ${model}…`,
@@ -117,9 +131,12 @@ function fromName(reason: string): string | null {
   return words ? `${words[0].toUpperCase()}${words.slice(1)}…` : null;
 }
 
-/** A local wait reason in words: `loading` → "Loading Qwen 3…", `some_new_reason` → "Some new reason…". */
-export function localWaitText(reason: string, model = "the model"): string {
-  return LOCAL_TEXT[reason]?.(model) ?? fromName(reason) ?? "Waiting for the local model…";
+/**
+ * A local wait reason in words: `loading` → "Loading Qwen 3…", `some_new_reason` → "Some new reason…".
+ * A `slot` wait with the number of slots in use says so: "Waiting for a context slot on Qwen 3: 3 in use…".
+ */
+export function localWaitText(reason: string, model = "the model", slotsInUse?: number): string {
+  return LOCAL_TEXT[reason]?.(model, slotsInUse) ?? fromName(reason) ?? "Waiting for the local model…";
 }
 
 /** A `model.residency` move and when this window heard of it. */
@@ -166,6 +183,8 @@ export function residencyText(move: ModelResidency, model: string, name: (id: st
       return evicted ? `Swapping out ${other}, loaded longest, for ${model}…` : null;
     case "grow":
       return `Restarting ${model} with a larger context pool…`;
+    case "shrink":
+      return `Restarting ${model} with a smaller context pool…`;
     case "promote":
       return `Moving ${model} onto the GPU…`;
     case "config":
@@ -257,7 +276,7 @@ export function describeWait({
       const model = name(cause.model);
       const note = residency[cause.model];
       const moved = note && note.at >= since ? residencyText(note.move, model, name) : null;
-      return view(moved ?? localWaitText(cause.reason, model), "stop", cause.model);
+      return view(moved ?? localWaitText(cause.reason, model, cause.slotsInUse), "stop", cause.model);
     }
   }
   // Sent, and the core has not said what it is doing yet (preparing the message, measuring it).

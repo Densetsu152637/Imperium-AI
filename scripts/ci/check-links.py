@@ -11,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-SKIP_DIRS = {".git", "node_modules", "target", "policy", "dist"}
+SKIP_DIRS = {".git", "node_modules", "target", "policy", "dist", "skill-corpus"}
 LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
 REFERENCE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$", re.MULTILINE)
 INLINE_CODE = re.compile(r"`[^`\n]*`")

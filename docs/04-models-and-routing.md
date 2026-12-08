@@ -581,7 +581,7 @@ memory arbiter for every session (`crates/imperium-local/src/arbiter.rs` holds t
   [the residency controller](#residency-controller-implemented)), and `model.swapped_out` and
   `model.swapped_in` notifications
   (`ModelSwap`: `model_id`, `seconds`, `bytes`, `slots`, and a `reason`: `room`, `idle`, `config`,
-  `grow`, `promote` or `request` (`models.unload`) out, `swap` or `restore` in). Out counts the slot bytes written and the time to save and stop; in
+  `grow`, `shrink`, `promote` or `request` (`models.unload`) out, `swap` or `restore` in). Out counts the slot bytes written and the time to save and stop; in
   counts the memory taken and the time to start, and `slots` is how many saved slots wait for
   their agents.
 
@@ -679,25 +679,74 @@ model and the machine allow (`imperium-local/src/context.rs`):
 - **Growing with the work.** Besides one call that does not fit, a call that fits but finds the
   pool filled by the others' reservations (the high-water mark: it would have to wait) grows the
   pool, by doubling, towards `pool_max`, the same way: between calls, slots saved and restored.
-  So the pool follows how many agents work at once. It shrinks back when the model is unloaded
-  (after `idle_unload_s`, or swapped out for room), which is the hysteresis: it grows at once and
-  shrinks only when nothing has used it for a while. A full pool that cannot grow makes new calls
+  So the pool follows how many agents work at once. A full pool that cannot grow makes new calls
   wait their turn; llama-server itself purges idle slots' cells when the pool runs short.
+- **Shrinking and growing back (elastic pools).** A grown pool is reserved memory, so the
+  residency controller (`imperium_local::elastic`, looked at every 15 s at most) shrinks one
+  that stays nearly empty, and grows one that was cut to fit beside other models once they are
+  gone. Fill is read from the server itself: the supervisor asks each llama-server's `/slots`
+  on its own loopback port (all servers at once, one second at most each; nothing leaves the
+  machine) and adds up the tokens its slots hold (`n_prompt_tokens`). The pinned build (b12180)
+  has no KV usage metric on `/metrics` (`llamacpp:kv_cache_usage_ratio` is gone; its gauges are
+  throughput, requests and busy slots), so `/slots` is the closest count. That field is the
+  slot's cached sequence, which the server clears together with its cells (an erase, a purge
+  when the pool runs short, a failed decode) and keeps while they stay (an idle slot keeps its
+  cache; `--no-cache-idle-slots` keeps idle slots from being moved out). A slot reports it only
+  once it has run a task since the server started, so a slot filled by a restore and not used
+  since counts the tokens that restore read instead, until it is erased. Cells shared between
+  slots are counted once per slot, which can only overstate the fill. The fill counted is the
+  larger of that and the share of the pool the running calls have reserved, so a server whose
+  `/slots` cannot be read is judged by its reservations alone (the source is logged at debug
+  level).
+  - *Shrink* when the pool is above its starting pool, no call runs or waits on the model, no
+    agent is mid-turn on it (between its calls), the fill has stayed below a quarter for 5
+    minutes without a break, and the pool has had its size for at least 10 minutes (since the
+    load, a growth or a shrink). It restarts (swap and `model.residency` reason `shrink`, slots
+    saved and restored as for a growth) with at most half the pool, the least that keeps the
+    fill at or below half, never below the starting pool, and is loaded again at once with the
+    smaller pool: a shrink never unloads the model, and the reload does not count as use (the
+    `idle_unload_s` countdown still runs from the last real call). No shrink while the model is
+    due to idle-unload within 3 minutes: the restart would only put off an unload that is
+    coming anyway (with `idle_unload_s` at 0 a model unloads once idle, so it never shrinks). A
+    model in use, claimed by
+    an agent mid-turn, or a shrink asked while another model loads or unloads is refused
+    without changing anything, so no call is held back for it: it is looked at again later.
+  - *Hysteresis.* The thresholds do not meet: a shrink starts below 25 % and a halving lands
+    near 50 %, well under the 75 % at which a pool counts as busy, so a pool at the boundary does
+    not shrink and grow in turn; a fill that crosses 25 % even for one look starts the 5
+    minutes over; several halvings are 10 minutes apart. A call that needs more still grows the
+    pool at once, as before.
+  - *Grow back* a squeezed pool (below) when the room beside the models loaded now (the loader's
+    own placer, on the memory the other loaded models leave; never on memory they hold, so a
+    grow-back never swaps another model out) is at least one step larger than the pool, the
+    model has work (fill at or above 75 %, or a call queued), and the pool has kept its size for
+    a minute (10 minutes after a growth that did not take). It restarts with the pool it would be
+    loaded with now (swap reason `grow`): the queued call restarts it, or with none queued it is
+    loaded again at once.
+  - The thresholds are constants in `imperium_local::elastic`; no setting changes them. A pool
+    fixed by `pool_tokens`, and vLLM's own cache, are never resized this way. A model unloaded
+    (after `idle_unload_s`, or swapped out for room) still forgets its grown pool.
 - **Several models in parallel.** A model loaded beside others gets its weights on the GPU first
   and the KV pool from the VRAM left (the arbiter places it with the memory the loaded models
   hold already deducted): when its pool would push layers off the GPU, the pool is cut to fit,
   down to a working context, rather than offloading layers, and the model is marked squeezed (its
-  agents' ceiling is then its pool, and it does not grow until next loaded). Only when its
+  agents' ceiling is then its pool, and no call grows it; it grows back when the models beside
+  it leave, see above). Only when its
   weights and a working pool do not fit beside the loaded models do the usual choices apply:
   swapping a free model out, waiting, or partial offload as a last resort. The arbiter, use
   claims and KV pool code are the same; nothing runs beside them.
 - **Why a call waits.** While a model call waits for a local model the agent emits
-  `local_model_waiting` (`agent_id`, `model`, `reason`) each time the reason changes: `loading`,
-  `growing_pool`, `kv_room`, `slot`, `other_model` (another model's calls come first, or it
+  `local_model_waiting` (`agent_id`, `model`, `reason`, `slots_in_use`) each time the reason
+  changes: `loading`, `growing_pool`, `kv_room`, `slot` (every slot of the model is busy; it also
+  carries `slots_in_use`, how many calls hold one, and is sent again when that count changes
+  while the call waits), `other_model` (another model's calls come first, or it
   must unload to make room), `making_room` (models in the way finish before they give way, so
   the call does not run on the CPU), `saving_context` (the contexts on a model swapped out for
   it are saved), or `restoring_context` (its own context, saved while it waited, comes back).
-  The CLI prints it; the desktop does not show it yet.
+  The CLI prints it (*waiting for a context slot: 3 in use*), and the desktop shows it in the
+  waiting status line ([07](07-desktop-ui.md#waiting-status-line-implemented)). `slots_in_use` is
+  read from the supervisor's own count (`LocalModels::slots_in_use`), nothing is asked of the
+  server.
 - **What the lists show.** `models.local` rows carry the loader's own estimate for each model
   under its settings (the same placer and pool sizing, beside the models loaded now, against the
   budget now, which the residency controller refreshes): layers on the GPU (`gpu_layers` of `layers`), `vram_bytes`,
@@ -716,8 +765,10 @@ model and the machine allow (`imperium-local/src/context.rs`):
 
 A growth restart reads the prompts of agents whose slots could not be restored again, and costs a
 server start; doubling keeps restarts to a few per session. Not measured on hardware yet: the
-restore of a slot into a larger pool, and the compute buffers llama.cpp allocates for large
-contexts (the planner still counts a flat runtime overhead).
+restore of a slot into a larger or smaller pool, the compute buffers llama.cpp allocates for
+large contexts (the planner still counts a flat runtime overhead), and how closely the slots'
+token counts track the cells in use on real workloads (an unreadable `/slots` leaves shrinking
+to the reserved tokens).
 
 **Implemented: KV residency and the GPU rule.** What sits on the GPU follows who is working, at
 the grain of one agent's slot as well as one model:
@@ -778,7 +829,9 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   going on, settings changed) and at least every 15 s, the controller reads the loaded models
   and plans: a model whose settings changed restarts once no slot, queued call or mid-turn agent
   of any session holds it (`config`), and a model nobody has used for `idle_unload_s` unloads
-  (`idle`). The supervisor executes each action (`Supervisor::execute`) and refuses one that would
+  (`idle`); at most every 15 s it also measures the KV pools and resizes one that stayed nearly
+  empty (`shrink`) or that was squeezed and has room again (`grow`), see
+  the elastic pools item under the one KV pool. The supervisor executes each action (`Supervisor::execute`) and refuses one that would
   move a model or slot in use, or an idle unload of a model used again since it was planned. The
   supervisor no longer runs an idle-unload timer or a settings-restart task of its own.
 - **Calls ask it.** A call whose model is not loaded asks the installed `ResidencyPolicy` what to

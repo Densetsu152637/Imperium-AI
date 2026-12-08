@@ -569,8 +569,31 @@ Both are read-only, so they never ask (an ask rule still asks, a deny rule still
   output ends with the `offset` to page on; a walk stops after 200,000 entries and says so,
   and one call returns at most 100,000 characters.
 
-Remote runtimes do not have them yet (the model is told to use `run_command` with `find` or
-`grep` there).
+**In a remote runtime** (Docker, WSL, SSH) the runtime lists the files and the matching is done
+here: one call lists the folder's files, NUL-separated (inside a git work tree with `git`
+present, git's tracked entries with their modes, `git ls-files -z -s`, then its untracked ones,
+`git ls-files -z -o --exclude-standard`, so `.gitignore` is honoured the way git honours it;
+otherwise `find -type f`, with `.git` left out, and the result says ignore files were not
+applied; `include_ignored` always uses `find`), and `glob` matches, sorts, pages and applies
+permission rules exactly as it does on a local folder. Only files are listed: a submodule
+(git lists its gitlink, mode 160000) and a nested repository (git lists it as `dir/`) are left
+out, so neither `glob` nor `grep` sees inside them in git mode (`find` lists a nested
+repository's files one by one, each under the rules). A tracked symbolic link (mode 120000) is
+left out too, since `rg` and `grep` handed its name would read the file it points to, which the
+rules were never asked about; `find -type f` lists no symbolic links. An untracked symbolic
+link is still listed by git under its own name (`ls-files -o` does not say what it is).
+`grep` runs `rg --json` over the listed,
+filtered files when the runtime has `rg`, else `grep -E`; with `grep -E` the first line of the
+result says so, because its pattern syntax is the runtime's, not Rust's, and files over 10 MiB are not skipped (`rg` skips them).
+`rg` gets `--max-depth 0`, so a name that has become a folder is not walked, and any line it
+prints for a path that was not on the filtered list is dropped. Each file prints at most
+`offset + max_results` matching lines (`-m`), the runtime's output is cut at 1.6 MB (with
+`head -c` when it has it, and here in any case), and a cut result says so. Which programs the
+runtime has is asked once and kept. Two differences from a local search: a tracked file deleted
+from the work tree is still listed by git, and `rg` searches an explicitly named file even if
+it looks binary. Every command sent to the runtime is one quoted `sh -c` string; the pattern
+follows `-e` and the file names follow `--` or arrive on standard input, never inside the
+script.
 
 ### Background commands (implemented)
 
@@ -596,8 +619,27 @@ count as reads and never ask.
 A session runs at most 8 background commands at once and keeps the last 32 (finished ones are
 dropped oldest first); each keeps the last 1 MiB of output and says how much was dropped before
 it. Its processes are killed when the session is stopped, archived, or deleted, when its handle
-is dropped, and when the daemon shuts down (which waits up to 5 s for the kills). Remote
-runtimes do not run background commands yet.
+is dropped, and when the daemon shuts down (which waits up to 5 s for the kills).
+
+**In a remote runtime** the runtime's client (`docker exec`, `wsl.exe`, `ssh`) runs here as a
+capped local child, its output fills the same buffer, and `command_output`, completion notices and
+the limits above are unchanged. The command is started in the background of a shell as `sh -c
+'echo "<marker> $$"; exec sh -c <command>'` (under `setsid` when the runtime has it, so the
+command leads a process group of its own); that shell waits for it and then prints
+`<marker> end`. The first line, which carries the runtime's process id for the command, and the
+end line are taken and never shown. Stopping it (or the session) is a second, short call to the
+runtime, run from `/`, that sends TERM, gives it up to 3 s, sends KILL only if it is still
+there, and only then ends the local client: ending the client alone would leave the command
+running (`ssh` without a terminal passes no hangup, and `docker exec` leaves the process
+running). With `setsid` the whole group is signalled; without it only the command's own process
+is, so a child it started in the background can outlive `command_stop`. A process id of 1 or
+less is never signalled. A stop asked for before the id line has arrived waits up to 2 s for
+it and, if the id comes later, is made then. The stop script ends by printing a sentinel word,
+and only that word in its output counts as reaching the runtime (not the client's exit code);
+without it `command_stop` says the command may still be running there. When the local client
+ends first (a dropped connection) without the end line, the command is stopped in the runtime by
+its id, and how the command ended says whether that worked. Stops made when a session's table
+is dropped run off the async threads.
 
 **Completion notices.** The agent need not poll: when a background command ends on its own
 (an exit with any code, or a signal), the agent that started it is told once, at the same safe
@@ -624,7 +666,7 @@ through `command_output`. A finished command whose notice is still waiting is no
 the table to make room (unless the table has doubled). Nothing wakes an idle session: a command
 that ends between turns is reported at the first safe point of the next turn (the way a queued
 message waits for its turn). Not yet: a `notify_on` pattern that reports a matching output line
-while the command still runs, and remote runtimes (they run no background commands).
+while the command still runs.
 
 ### `ask_user`
 
@@ -2257,6 +2299,72 @@ follow the permission mode and the safety floor, not the worktree)
   "always use a container for `exec` from subagents running hosted models").
 - Container images are user-selectable; a default dev image ships with common toolchains.
 - GPU access inside containers uses the NVIDIA container toolkit / ROCm devices where available.
+
+## Throwaway sandbox (implemented in part)
+
+The throwaway sandbox runs a command against a private, disposable copy of a folder (crate
+`imperium-sandbox`). Unlike the `os` tier it starts from nothing: the system's program folders
+read-only, a minimal `/dev` and `/proc`, the run's own `workspace/` and `home/`, its `tmp/` as
+`/tmp`, and only the read grants the caller named. The caller's home, `~/.ssh`, Imperium's
+configuration and data folders, other runs' folders and the runtime folder do not exist in it.
+The network is off, the environment is built from nothing (no variable of the parent is
+inherited; secret-shaped names are refused), and the copy leaves out the files the safety floor
+guards as secrets. The run folder is deleted when the run ends; a crash leaves it for the next
+sweep.
+
+**Linux (bubblewrap, implemented).** `bwrap --unshare-all --die-with-parent --new-session
+--cap-drop ALL`, with the allow-list binds above; bubblewrap 0.8 and later also get
+`--unshare-user --disable-userns`. bubblewrap is taken from `/usr/bin/bwrap` or
+`/usr/local/bin/bwrap` before `PATH` (`IMPERIUM_SANDBOX_BWRAP` names it outright), and `status`
+says which. A bubblewrap inside the workspace, the current folder or the run root, or one that
+its group or others can change, is refused and never run, and the probe proves confinement (a
+file in the run folder must not be visible inside) rather than that something started. On x86_64
+and aarch64, every version runs the command under a seccomp program that fails `clone` and
+`unshare` asking for a new user namespace (`EPERM`; the only guard on bubblewrap older than 0.8),
+`clone3` (`ENOSYS`), the key store calls, `bpf`, `perf_event_open`, `userfaultfd` and
+`io_uring_setup` (`EPERM`), the `TIOCSTI` and `TIOCLINUX` `ioctl`s (`EPERM`), and on x86_64 every
+x32 call (`ENOSYS`), so none is reached under its x32 number. Bubblewrap is started through the
+host's `/bin/sh`, which sets `RLIMIT_FSIZE` to the disk cap (a write past it fails with `EFBIG`),
+ignores `SIGXFSZ`, and opens the seccomp program on the descriptor bubblewrap reads; every other
+descriptor above 2 is closed before it starts, so the command gets the standard streams alone. A
+read grant that is, holds or lies under `/proc`, `/sys`, `/dev`, `/run`, `/var/run` or `/tmp`, or
+that is a socket or another special file, is refused. The memory and process caps come from the
+cap unit the command starts in (above), and a timeout stops the whole tree. The disk cap bounds
+runaway growth rather than keeping an exact quota: one file is held to it as it is written, and
+the run folder's total is read every two seconds (`limit: disk`), counting at least 4 KiB for each
+file and folder, so a command can pass it by what it writes between two reads; a folder in the
+run the command made unreadable (`chmod 300`) counts as past the cap, and the folder's removal
+restores its owner's permissions first, without following a link. The run folder must not be under `/tmp`, which the
+sandbox replaces with the run's own `tmp/`; it defaults to `$XDG_CACHE_HOME/imperium-sandbox`
+(else `~/.cache/imperium-sandbox`). Without a delegated
+cgroup the fallback poll watches the unit's process group, which bubblewrap's new session leaves,
+so the process and task caps are enforced only with a delegated cgroup (the memory cap's
+`RLIMIT_DATA` holds either way). Windows and macOS backends are not written yet.
+
+```text
+imperium sandbox exec [--workspace <dir>] [--network off|on] [--read <path>]... [--env <NAME>]...
+                      [--exclude <glob>]... [--include-secret <path>]... [--max-copy-mb <N>]
+                      [--disk-mb <N>] [--memory-mb <N>] [--processes <N>] [--timeout-s <N>]
+                      [--backend auto|bwrap] [--apply] -- <program> [<arg>...]
+imperium sandbox status [--json]
+```
+
+`exec` runs one argv (no shell) in the current folder's place in a copy of `--workspace`. Standard
+input, output and error pass through; the exit code is the program's, 124 on a timeout, 125 when
+the sandbox could not be made (the reason on stderr, such as `bubblewrap missing`), 99 when a cap
+or the disk limit stopped it (as `imperium limit` reports a cap; not 137, which a command a person
+killed also ends with). A cap this machine cannot enforce, and why the caps fell back from a
+delegated cgroup, are said on stderr. `--network on` shares the host's network namespace whole,
+so the host's abstract Unix sockets (an X11 display's, a D-Bus bus's) become reachable too. `--apply` writes the copy's changes back, never under `.git/`, never
+a link, never a path the safety floor guards, and a file the host changed meanwhile is left alone
+and listed. The escape suite is `crates/imperium-sandbox/tests/escape.rs`; CI sets
+`IMPERIUM_REQUIRE_THROWAWAY=1` on Linux so a missing backend fails rather than skips. Ubuntu 24.04
+and later restrict unprivileged user namespaces through AppArmor
+(`kernel.apparmor_restrict_unprivileged_userns=1`), so bubblewrap cannot set up its namespaces
+there: `status` reports the backend unavailable with "user namespaces refused", and `exec` exits
+125. Setting that sysctl to 0 (or an AppArmor profile that allows `userns` for `bwrap`) makes it
+available; CI's `sandbox-noble` job runs the suite both ways. Headless runs do not use the
+sandbox yet.
 
 ## Resource caps (implemented in part)
 
