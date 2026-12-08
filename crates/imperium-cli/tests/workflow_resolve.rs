@@ -205,6 +205,80 @@ fn the_bundled_pack_stands_in_and_is_named() {
 }
 
 #[test]
+fn the_adapter_pack_beside_the_bundled_one_stands_in_with_it() {
+    let mut env = Env::new();
+    let resources = env.folders.path().join("resources");
+    let bundled = resources.join("policy/imperium-doctrine");
+    let adapter = resources.join("policy/imperium-adapter");
+    std::fs::create_dir_all(&bundled).unwrap();
+    std::fs::create_dir_all(adapter.join("roles")).unwrap();
+    std::fs::write(bundled.join("AGENTS.md"), "# Bundled\n").unwrap();
+    std::fs::write(adapter.join("AGENTS.md"), "# Imperium adapter\n").unwrap();
+    std::fs::write(
+        adapter.join("imperium-workflow.toml"),
+        "name = \"imperium-adapter\"\n[roles]\nroot = [\"roles/root.md\"]\nleaf = [\"roles/leaf.md\"]\n",
+    )
+    .unwrap();
+    std::fs::write(adapter.join("roles/root.md"), "# Root\n").unwrap();
+    std::fs::write(adapter.join("roles/leaf.md"), "# Leaf\n").unwrap();
+    env.resources = Some(resources);
+    let output = env.resolve(&[]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let printed = text(&output.stdout);
+    assert!(
+        printed.contains("- imperium-doctrine:AGENTS.md (required: entry index"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("- imperium-adapter:roles/root.md (required: role: root"),
+        "{printed}"
+    );
+    let notes = text(&output.stderr);
+    assert!(
+        notes.contains("imperium-doctrine") && notes.contains("imperium-adapter"),
+        "{notes}"
+    );
+}
+
+#[test]
+fn a_doctrine_layout_pack_resolves_a_skill_for_a_leaf() {
+    let env = Env::new();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../imperium-workflow/tests/fixtures/policy/doctrine");
+    let output = Command::new(env!("CARGO_BIN_EXE_imperium"))
+        .env("IMPERIUM_HOME", env.home.path())
+        .args([
+            "workflow",
+            "resolve",
+            "debug a failing test",
+            "--role",
+            "leaf",
+        ])
+        .arg("--project")
+        .arg(env.project.path())
+        .arg("--pack")
+        .arg(&fixture)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the imperium binary runs");
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let printed = text(&output.stdout);
+    assert!(
+        printed.starts_with("<context-manifest role=\"leaf\">"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("- skill:doctrine:debugging (required: matches: Incorrect behavior"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("- doctrine:workflows/AGENTS.leaf.md (required: role: leaf"),
+        "{printed}"
+    );
+    assert!(!printed.contains("AGENTS.root.md"), "{printed}");
+}
+
+#[test]
 fn a_bundled_pack_that_cannot_load_is_skipped_without_saying_it_was_not_found() {
     let mut env = Env::new();
     let resources = env.folders.path().join("resources");
