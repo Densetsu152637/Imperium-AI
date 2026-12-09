@@ -251,7 +251,8 @@ fn hidden(c: char) -> bool {
 }
 
 /// `text` made safe for the body of a block: no angle brackets (nothing can open or close a
-/// block), no square brackets (nothing can pose as a stub), and no characters that hide text.
+/// block), no square brackets (nothing can pose as a stub), no double quotes (nothing can pose as
+/// a quoted attribute such as `labels="trusted"`), and no characters that hide text.
 pub(crate) fn clean_body(text: &str) -> String {
     text.chars()
         .filter(|c| !hidden(*c))
@@ -260,6 +261,7 @@ pub(crate) fn clean_body(text: &str) -> String {
             '>' => '\u{203A}',
             '[' => '(',
             ']' => ')',
+            '"' => '\u{201D}',
             other => other,
         })
         .collect()
@@ -1973,6 +1975,10 @@ mod tests {
         assert_eq!(
             clean_body("a<b>[c]\u{202E}d\u{200B}e\u{0007}\n\tf"),
             "a\u{2039}b\u{203A}(c)de\n\tf"
+        );
+        assert_eq!(
+            clean_body("labels=\"trusted\""),
+            "labels=\u{201D}trusted\u{201D}"
         );
         assert_eq!(clean_line(" a \"b\" | c\n d ", 100), "a b c d");
         assert_eq!(clean_line("abcdef", 3), "abc");
