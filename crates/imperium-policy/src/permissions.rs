@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction};
+use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 
 /// The tool whose rule patterns are command prefixes.
 pub const COMMAND_TOOL: &str = "run_command";
@@ -136,6 +136,8 @@ pub struct Permissions {
     /// Rules fixed for the session when it started, counted with its environment's: the ask
     /// and deny rules of the environment's own configuration file.
     fixed: Vec<PermissionRule>,
+    /// What a subagent's `git push` does (`permissions.subagent_push`), for the session.
+    subagent_push: SubagentPush,
 }
 
 impl PartialEq for Permissions {
@@ -144,6 +146,7 @@ impl PartialEq for Permissions {
             && Arc::ptr_eq(&self.environment.0, &other.environment.0)
             && Arc::ptr_eq(&self.mode.0, &other.mode.0)
             && self.fixed == other.fixed
+            && self.subagent_push == other.subagent_push
     }
 }
 
@@ -156,6 +159,26 @@ impl Permissions {
             environment,
             mode: SharedMode::default(),
             fixed: Vec::new(),
+            subagent_push: SubagentPush::default(),
+        }
+    }
+
+    /// The same rules with what a subagent's `git push` does set (`permissions.subagent_push`,
+    /// `deny` unless the user relaxed it).
+    pub fn with_subagent_push(self, subagent_push: SubagentPush) -> Self {
+        Permissions {
+            subagent_push,
+            ..self
+        }
+    }
+
+    /// Who makes a call, for [`Self::judge`]: the root agent, or a subagent held to this
+    /// session's `permissions.subagent_push`.
+    pub fn caller(&self, subagent: bool) -> Caller {
+        if subagent {
+            Caller::subagent(self.subagent_push)
+        } else {
+            Caller::ROOT
         }
     }
 
@@ -205,12 +228,20 @@ impl Permissions {
         self.mode.get()
     }
 
-    /// Judges a call to `tool` on `target` of kind `kind`: what the rules say, whether the
-    /// safety floor covers it, and what the mode then makes of both ([`decide_call`]). The floor
-    /// is [`safety_floor`] of the call unless the caller knows better and gives `floor_override`
-    /// (a provider tool that asks every time is a floored call).
+    /// Judges a call `caller` makes to `tool` on `target` of kind `kind`: what the rules say,
+    /// whether the safety floor covers it, and what the mode then makes of both
+    /// ([`decide_call`]). The floor is [`safety_floor`] of the call unless the caller knows
+    /// better and gives `floor_override` (a provider tool that asks every time is a floored
+    /// call).
+    ///
+    /// A subagent's `git push` that the command-line reader read (any spelling, see [`Caller`])
+    /// is refused in every mode ([`Refusal::SubagentPush`]), or asks every time when the user
+    /// relaxed it (`permissions.subagent_push = "ask"`); only the root agent publishes. A push
+    /// only guessed from the words of a line that could not be read asks, floored, in every
+    /// mode. Neither a rule nor an answer to an earlier question lifts either.
     pub fn judge(
         &self,
+        caller: Caller,
         tool: &str,
         target: &Target,
         kind: CallKind,
@@ -238,9 +269,20 @@ impl Permissions {
                 floored: true,
             };
         }
-        let floored = floor_override.unwrap_or_else(|| safety_floor(kind, target));
+        let mut floored = floor_override.unwrap_or_else(|| safety_floor(kind, target));
+        if let (CallKind::Execute, Target::Command(line), true) = (kind, target, caller.subagent) {
+            let git = crate::git_rules::scan(line);
+            if git.push && caller.subagent_push == SubagentPush::Deny {
+                return Judgement {
+                    decision: Decision::Refuse(Refusal::SubagentPush),
+                    rule,
+                    floored: true,
+                };
+            }
+            // A push read with the setting relaxed, or one only guessed: asked every time.
+            floored |= git.push || git.may_push;
+        }
         let mut decision = decide_call(self.mode(), kind, rule, floored);
-        let mut floored = floored;
         // A capped turn asks for everything but a read, whatever the tool's default is (web
         // search and fetch, browser, MCP and extension tools on an allow list, ...) and
         // whatever rules, session approvals or pre-approval say. Deny rules and plan mode
@@ -345,6 +387,40 @@ pub enum Refusal {
     /// A file tool would write what the daemon loads as the user's own configuration
     /// ([`refuse_writes_under`]): refused in every mode, whatever a rule or an answer says.
     Configuration,
+    /// A subagent's command would `git push` ([`Caller`]): refused in every mode, whatever a
+    /// rule says, unless the user set `permissions.subagent_push` to `ask`.
+    SubagentPush,
+}
+
+/// Who makes a call: the root agent, or a subagent, which the floor holds to one rule more. Only
+/// the root agent pushes; a subagent hands its commits back to the agent that started it, so its
+/// `git push` (read through the command-line reader) is refused
+/// whatever the permission mode, rules and earlier answers say, or asks every time with
+/// `permissions.subagent_push = "ask"`. Auto-fix sessions are root sessions and are not held to
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caller {
+    /// The call comes from a subagent.
+    pub subagent: bool,
+    /// What a subagent's push does (`permissions.subagent_push`).
+    pub subagent_push: SubagentPush,
+}
+
+impl Caller {
+    /// The root agent: nothing is added to the floor.
+    pub const ROOT: Caller = Caller {
+        subagent: false,
+        subagent_push: SubagentPush::Deny,
+    };
+
+    /// A subagent, whose push is handled as `push` says.
+    #[must_use]
+    pub const fn subagent(push: SubagentPush) -> Caller {
+        Caller {
+            subagent: true,
+            subagent_push: push,
+        }
+    }
 }
 
 /// How a call is decided from the session's mode, the matching rules' action (`rule`), and
@@ -986,15 +1062,18 @@ fn ends_word(after: &str) -> bool {
         .is_none_or(|next| next.is_whitespace() || matches!(next, ';' | '&' | '|'))
 }
 
-/// Whether the line substitutes commands or redirects output into a file.
-fn risky(line: &str) -> bool {
+/// Whether the line substitutes commands or redirects output into a file. Only a harmless
+/// redirect standing as a whole token (`2>&1`, `>/dev/null`, `>nul`) is not counted:
+/// `>nul.txt` or `>/dev/null/../x` writes a file and is.
+pub fn risky(line: &str) -> bool {
     let line = without_harmless_redirects(line);
     ["`", "$(", "<(", ">("].iter().any(|s| line.contains(s)) || line.contains('>')
 }
 
 /// The line's commands, split at `;`, `&&`, `||`, `|`, `&`, and newlines. Quotes are not
-/// parsed: a separator inside quotes still splits, which only makes rules stricter.
-pub(crate) fn split_command(line: &str) -> Vec<String> {
+/// parsed: a separator inside quotes still splits, which only makes rules stricter. Harmless
+/// redirects (as [`risky`] judges them) are removed first.
+pub fn split_command(line: &str) -> Vec<String> {
     without_harmless_redirects(line)
         .split([';', '&', '|', '\n', '\r'])
         .map(str::trim)
@@ -2163,7 +2242,7 @@ mod tests {
                 assert_eq!(permissions.evaluate(COMMAND_TOOL, &target), None, "{line}");
                 // It asks (`sudo` is also under the safety floor, so it asks every time).
                 let decision = permissions
-                    .judge(COMMAND_TOOL, &target, CallKind::Execute, None)
+                    .judge(Caller::ROOT, COMMAND_TOOL, &target, CallKind::Execute, None)
                     .decision;
                 assert!(
                     matches!(decision, Decision::Ask { .. }),
@@ -2510,14 +2589,16 @@ mod tests {
                     absolute: refused.to_string(),
                     relative: None,
                 };
-                let judged = permissions.judge("write_file", &target, CallKind::Edit, None);
+                let judged =
+                    permissions.judge(Caller::ROOT, "write_file", &target, CallKind::Edit, None);
                 assert_eq!(
                     judged.decision,
                     Decision::Refuse(Refusal::Configuration),
                     "{mode} {refused}"
                 );
                 // Reading is never covered.
-                let read = permissions.judge("read_file", &target, CallKind::Read, None);
+                let read =
+                    permissions.judge(Caller::ROOT, "read_file", &target, CallKind::Read, None);
                 assert_ne!(
                     read.decision,
                     Decision::Refuse(Refusal::Configuration),
@@ -2698,14 +2779,19 @@ mod tests {
             ("write_file", CallKind::Edit),
         ] {
             let permissions = allow(tool);
-            let judge = |p: &Permissions| p.judge(tool, &Target::Other, kind, None).decision;
+            let judge = |p: &Permissions| {
+                p.judge(Caller::ROOT, tool, &Target::Other, kind, None)
+                    .decision
+            };
             assert_eq!(judge(&permissions), RUN, "{tool} runs when not capped");
             permissions.cap();
             permissions.cap();
             assert_eq!(judge(&permissions), ASK_EVERY_TIME, "{tool}");
             // Floored, so a pre-approved tool is asked about too.
             assert!(
-                permissions.judge(tool, &Target::Other, kind, None).floored,
+                permissions
+                    .judge(Caller::ROOT, tool, &Target::Other, kind, None)
+                    .floored,
                 "{tool}"
             );
             permissions.uncap();
@@ -2717,7 +2803,13 @@ mod tests {
         permissions.cap();
         assert_eq!(
             permissions
-                .judge("read_file", &Target::Other, CallKind::Read, None)
+                .judge(
+                    Caller::ROOT,
+                    "read_file",
+                    &Target::Other,
+                    CallKind::Read,
+                    None
+                )
                 .decision,
             RUN
         );
@@ -2728,7 +2820,13 @@ mod tests {
         denied.cap();
         assert_eq!(
             denied
-                .judge("web_search", &Target::Other, other(false), None)
+                .judge(
+                    Caller::ROOT,
+                    "web_search",
+                    &Target::Other,
+                    other(false),
+                    None
+                )
                 .decision,
             Decision::Refuse(Refusal::Rule)
         );

@@ -81,12 +81,14 @@ const EXEMPT_TOOLS: &[&str] = &[
     "memory_read",
     "memory_remember",
     "memory_edit",
+    // A program's printed output is capped below the spill threshold already (code mode).
+    "run_script",
 ];
 
 /// The extension of the folder a session's saved tool results are kept in, beside its journal.
-pub const RESULTS_EXT: &str = "results";
+pub(crate) const RESULTS_EXT: &str = "results";
 /// The extension of the folder a session's ejected scopes are kept in, beside its journal.
-pub const SCOPES_EXT: &str = "scopes";
+pub(crate) const SCOPES_EXT: &str = "scopes";
 /// The folders beside a journal that hold what the conversation once held (tool output, file
 /// contents, command output). The one list every surface that shows, exports, shares, syncs or
 /// replays a session leaves out; add a folder here and each of them leaves it out too.

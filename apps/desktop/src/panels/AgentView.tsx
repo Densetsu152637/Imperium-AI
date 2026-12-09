@@ -11,21 +11,31 @@ import { useEffect, useMemo, useState } from "react";
 
 import type { Attachment, PermissionDecision, PermissionRule, RuntimeInstallJob, SendMode } from "@imperium/protocol";
 
-import { RESUME_TEXT, agentComposerHint, formatElapsed, taskElapsed } from "../sessions/agentView";
 import { JumpToLatest } from "../components/JumpToLatest";
 import { ModelName } from "../components/ModelName";
 import { Menu } from "../components/Menu";
 import { Notice } from "../components/Notice";
 import { ToolGroup } from "../components/ToolGroup";
 import { WaitLine } from "../components/WaitLine";
-import type { DaemonClient } from "../daemon/client";
+import {
+  type DaemonClient,
+  RESUME_TEXT,
+  agentComposerHint,
+  formatElapsed,
+  taskElapsed,
+  agentName,
+  formatCost,
+  sessionTitle,
+  type SessionState,
+  type TaskState,
+  groupToolRuns,
+  describeWait,
+  type Residency,
+} from "@imperium/client";
 import type { QueueChange } from "../sessions/queue";
-import { agentName, formatCost, sessionTitle, type SessionState, type TaskState } from "../sessions/sessions";
 import { useSettings } from "../settings/settings";
 import { isStopped, shownTaskStatus } from "../sessions/stop";
-import { groupToolRuns } from "../sessions/toolCalls";
 import { useFollowScroll } from "../sessions/useFollowScroll";
-import { describeWait, type Residency } from "../sessions/waits";
 import { modelName, useModelNames } from "../models/modelNames";
 import { useNow } from "./AgentsPanel";
 import { Composer } from "./Composer";

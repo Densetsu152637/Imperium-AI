@@ -11,7 +11,7 @@ import re
 import sys
 from pathlib import Path
 
-SKIP_DIRS = {".git", "node_modules", "target", "policy", "dist"}
+SKIP_DIRS = {".git", "node_modules", "target", "policy", "dist", "skill-corpus"}
 LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
 REFERENCE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$", re.MULTILINE)
 INLINE_CODE = re.compile(r"`[^`\n]*`")
@@ -71,7 +71,8 @@ def main() -> int:
         text = strip_code(path.read_text(encoding="utf-8"))
         targets = LINK.findall(text) + REFERENCE.findall(text)
         for target in targets:
-            if EXTERNAL.match(target) or target.startswith("//"):
+            # `${CLAUDE_PLUGIN_ROOT}/...` and similar are resolved by the host when a plugin loads.
+            if EXTERNAL.match(target) or target.startswith("//") or target.startswith("${"):
                 continue
             file_part, _, fragment = target.partition("#")
             destination = path if not file_part else (path.parent / file_part).resolve()

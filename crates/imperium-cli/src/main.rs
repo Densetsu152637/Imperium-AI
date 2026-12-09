@@ -16,13 +16,16 @@ mod memory;
 mod mods;
 mod ncm;
 mod pack;
+mod permissions;
 mod phone;
 mod plugins;
 mod project;
 mod pull;
 mod remote;
 mod resources;
+mod sandbox;
 mod schedule;
+mod server;
 mod session;
 mod settings;
 mod thinking;
@@ -160,6 +163,11 @@ enum Command {
         #[command(subcommand)]
         command: RemoteCommand,
     },
+    /// The server package: facts about this machine's server daemon.
+    Server {
+        #[command(subcommand)]
+        command: ServerCommand,
+    },
     /// The daemon itself.
     Daemon {
         #[command(subcommand)]
@@ -169,6 +177,17 @@ enum Command {
     Limits {
         #[command(subcommand)]
         command: LimitsCommand,
+    },
+    /// What agents may do without asking: how saved permission rules convert to Claude Code's
+    /// rule lists.
+    Permissions {
+        #[command(subcommand)]
+        command: PermissionsCommand,
+    },
+    /// The throwaway sandbox: run one command in a disposable copy of a folder.
+    Sandbox {
+        #[command(subcommand)]
+        command: SandboxCommand,
     },
     /// Environments: named sets of folders sessions work in.
     Env {
@@ -389,6 +408,34 @@ enum LimitsCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum PermissionsCommand {
+    /// Show how your saved permission rules convert to Claude Code's allow, ask and deny lists,
+    /// which allow rules are held for review, what each repository's files add, and every change
+    /// to what runs unasked. Reads your configuration and writes nothing.
+    Migrate {
+        /// Print the report without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SandboxCommand {
+    /// Runs a program in a throwaway sandbox: a copy of the workspace, no network, a clean
+    /// environment, caps and a timeout. The copy is deleted afterwards; the exit code is the
+    /// program's, 124 on a timeout, 125 when the sandbox could not be made, 99 when a cap or the
+    /// disk cap stopped it (as `imperium limit` reports a cap). bubblewrap is taken from
+    /// /usr/bin or /usr/local/bin before `PATH`; `IMPERIUM_SANDBOX_BWRAP` names it outright.
+    Exec(Box<sandbox::ExecArgs>),
+    /// Which sandbox backend this machine has, and why not when it has none.
+    Status {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum DaemonCommand {
     /// Start imperium-core when you log in (enable, disable, or status).
     Autostart {
@@ -429,7 +476,12 @@ enum TokenCommand {
 #[derive(Debug, Subcommand)]
 enum PhoneCommand {
     /// Show a one-time code for pairing a phone.
-    Pair,
+    Pair {
+        /// Make a new key and certificate for the phone listener first (phone.allow_lan): every
+        /// paired phone must pair again.
+        #[arg(long)]
+        new_certificate: bool,
+    },
     /// List paired phones.
     Devices,
     /// Unpair a phone.
@@ -478,7 +530,20 @@ enum RemoteCommand {
         /// machine here) instead of its TCP port.
         #[arg(long)]
         socket: bool,
+        /// The host folder a server's socket is mounted in (an absolute path): reads its
+        /// `endpoint.json` with `cat` and forwards its `daemon.sock`. Nothing is started on the
+        /// host and `imperium` need not be installed there. Needs --socket.
+        #[arg(long, requires = "socket")]
+        server_dir: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServerCommand {
+    /// Show where this machine's server daemon listens: the socket folder, and whether its
+    /// endpoint file is there. Reads this machine's files only (so not with --remote); starts
+    /// nothing.
+    Info,
 }
 
 #[derive(Debug, Subcommand)]
@@ -993,6 +1058,14 @@ enum SecretCommand {
 }
 
 fn main() -> ExitCode {
+    // The unit launcher a sandboxed command's cap unit starts through (`imperium limit ...`).
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|argument| argument == "limit") {
+        std::process::exit(imperium_limits::cli::run(
+            args.collect(),
+            &[std::ffi::OsString::from("limit")],
+        ));
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1275,7 +1348,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             ApiCommand::Token { command } => api::token(command.is_some()),
         },
         Command::Phone { command } => match command {
-            PhoneCommand::Pair => phone::pair(),
+            PhoneCommand::Pair { new_certificate } => phone::pair(new_certificate),
             PhoneCommand::Devices => phone::devices(),
             PhoneCommand::Revoke { id } => phone::revoke(id),
         },
@@ -1292,8 +1365,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     name,
                     local_port,
                     socket,
+                    server_dir,
                 },
-        } => remote::connect(&destination, name, local_port, socket),
+        } => remote::connect(&destination, name, local_port, socket, server_dir),
+        Command::Server {
+            command: ServerCommand::Info,
+        } => {
+            if REMOTE.get().and_then(Option::as_deref).is_some() {
+                bail!(
+                    "`imperium server info` reads this machine's files only; it does not take --remote"
+                );
+            }
+            server::info()
+        }
         Command::Daemon {
             command: DaemonCommand::Start,
         } => remote::start_daemon(),
@@ -1316,6 +1400,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Limits {
             command: LimitsCommand::Status { json },
         } => limits::status(json),
+        Command::Permissions {
+            command: PermissionsCommand::Migrate { dry_run },
+        } => permissions::migrate(dry_run),
+        Command::Sandbox { command } => match command {
+            SandboxCommand::Exec(args) => std::process::exit(sandbox::exec(*args)?),
+            SandboxCommand::Status { json } => sandbox::status(json),
+        },
         Command::Project { command } => match command {
             ProjectCommand::List => project::list(),
             ProjectCommand::Tell { text, project } => project::tell(text, project),
@@ -1387,8 +1478,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 fn mcp_serve() -> anyhow::Result<()> {
     block_on(async {
         let (client, _) = connect_as(LeaseKind::Tool, true).await?;
-        imperium_cli::mcp_serve::serve(
+        imperium_cli::mcp_serve::serve_reconnecting(
             client,
+            reconnector(),
             tokio::io::BufReader::new(tokio::io::stdin()),
             tokio::io::stdout(),
         )
@@ -1400,13 +1492,28 @@ fn mcp_serve() -> anyhow::Result<()> {
 fn mcp_serve_tools(options: BridgeOptions) -> anyhow::Result<()> {
     block_on(async {
         let (client, _) = connect_as(LeaseKind::Tool, true).await?;
-        imperium_cli::mcp_serve::serve_tools(
+        imperium_cli::mcp_serve::serve_tools_reconnecting(
             client,
+            reconnector(),
             tokio::io::BufReader::new(tokio::io::stdin()),
             tokio::io::stdout(),
             options,
         )
         .await
+    })
+}
+
+/// How `mcp-serve` connects to the daemon again when the connection drops: the same endpoint
+/// file as the first connection (read again, so a restarted daemon's new address and token are
+/// used), and never starting a daemon, so one the user stopped stays stopped.
+fn reconnector() -> imperium_cli::mcp_serve::Reconnect {
+    std::sync::Arc::new(|| {
+        Box::pin(async {
+            connect_as(LeaseKind::Tool, false)
+                .await
+                .map(|(client, _)| client)
+                .map_err(|error| error.to_string())
+        })
     })
 }
 

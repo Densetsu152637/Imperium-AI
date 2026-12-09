@@ -381,7 +381,7 @@ left for later, if review capacity runs short; nothing else depends on it.
   version bump.
 - No config schema change, no change to files written on disk, no dependency upgrades.
 - No change to prompts or other model-visible text.
-- No work on `policy/agent-custom-workflow`, `pets/`, `mods/` content, or Emperor and Consul.
+- No work on `policy/imperium-doctrine`, `pets/`, `mods/` content, or Emperor and Consul.
 - No CI workflow change; only `scripts/check-rust.sh` gains the snapshot drift check.
 
 ## Acceptance

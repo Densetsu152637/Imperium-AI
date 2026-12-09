@@ -23,9 +23,12 @@
 //!   repository. `"./"` is the repository root itself.
 //! - Only `https://` Git URLs are accepted, without credentials in the URL; other schemes are
 //!   an invalid entry rather than an unsupported one, since they would reach the fetch step.
-//! - Any other `source` type (`npm`, `git-subdir`, ...) is [`Source::Unsupported`], listed but
-//!   not installable; so is a `url` source that carries a `path` (a folder of another
-//!   repository), which is never read as the whole repository.
+//! - A `git-subdir` source names a Git repository (an `https://` URL, or `owner/name` for GitHub)
+//!   and a `path` to one folder in it, with an optional `ref` and `sha`. The `path` is refused
+//!   when it is missing or empty, absolute, holds `..`, a drive or stream colon, a `.git` part or
+//!   a part Windows would alias; it is checked again against the real clone at install.
+//! - Any other `source` type (`npm`, ...) is [`Source::Unsupported`], listed but not installable;
+//!   so is a `url` source that carries a `path`, which is never read as the whole repository.
 //! - [`Entry::canonical_json`] writes the entry as it was given (unknown fields included), with
 //!   sorted keys and no insignificant whitespace, so the same entry always gives the same bytes.
 
@@ -98,7 +101,16 @@ pub enum Source {
         git_ref: Option<String>,
         sha: Option<String>,
     },
-    /// A source type this version does not install (`npm`, `git-subdir`, ...).
+    /// One folder of another Git repository (`git-subdir`).
+    GitSubdir {
+        /// The `https://` Git URL to clone (`owner/name` is turned into its GitHub URL).
+        url: String,
+        /// The folder inside the clone, normalised, never empty.
+        path: String,
+        git_ref: Option<String>,
+        sha: Option<String>,
+    },
+    /// A source type this version does not install (`npm`, `command`, ...).
     Unsupported(String),
 }
 
@@ -107,7 +119,7 @@ impl Source {
     pub fn clone_url(&self) -> Option<String> {
         match self {
             Source::Github { repo, .. } => Some(format!("https://github.com/{repo}.git")),
-            Source::Url { url, .. } => Some(url.clone()),
+            Source::Url { url, .. } | Source::GitSubdir { url, .. } => Some(url.clone()),
             Source::Path(_) | Source::Unsupported(_) => None,
         }
     }
@@ -115,7 +127,9 @@ impl Source {
     /// The pinned branch or tag, when the entry names one.
     pub fn git_ref(&self) -> Option<&str> {
         match self {
-            Source::Github { git_ref, .. } | Source::Url { git_ref, .. } => git_ref.as_deref(),
+            Source::Github { git_ref, .. }
+            | Source::Url { git_ref, .. }
+            | Source::GitSubdir { git_ref, .. } => git_ref.as_deref(),
             _ => None,
         }
     }
@@ -123,7 +137,17 @@ impl Source {
     /// The pinned commit, when the entry names one.
     pub fn sha(&self) -> Option<&str> {
         match self {
-            Source::Github { sha, .. } | Source::Url { sha, .. } => sha.as_deref(),
+            Source::Github { sha, .. }
+            | Source::Url { sha, .. }
+            | Source::GitSubdir { sha, .. } => sha.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The folder inside the clone, for a `git-subdir` source.
+    pub fn subdir(&self) -> Option<&str> {
+        match self {
+            Source::GitSubdir { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -303,6 +327,16 @@ fn parse_source(source: &Value, plugin_root: Option<&str>) -> Result<Source, Str
                         sha: optional_sha(text("sha"))?,
                     })
                 }
+                Some("git-subdir") => {
+                    let url = text("url").ok_or("the git-subdir source has no url")?;
+                    let path = text("path").ok_or("the git-subdir source has no path")?;
+                    Ok(Source::GitSubdir {
+                        url: check_git_location(url)?,
+                        path: check_subdir(path)?,
+                        git_ref: optional_ref(text("ref"))?,
+                        sha: optional_sha(text("sha"))?,
+                    })
+                }
                 // A folder inside another repository (as `git-subdir`): installing the root would
                 // not be what the marketplace lists, so it is not installable.
                 Some("url") if object.get("path").is_some_and(|path| !path.is_null()) => {
@@ -387,6 +421,36 @@ fn check_url(url: &str) -> Result<String, String> {
         ));
     }
     Ok(url.to_string())
+}
+
+/// The Git location of a `git-subdir` source: an `https://` URL, or `owner/name` (GitHub).
+fn check_git_location(location: &str) -> Result<String, String> {
+    let location = location.trim();
+    if location.contains("://") || location.starts_with("git@") {
+        check_url(location)
+    } else {
+        check_repo(location).map(|repo| format!("https://github.com/{repo}.git"))
+    }
+}
+
+/// The folder of a `git-subdir` source: relative, inside the repository, not the repository
+/// itself, and with no part that names Git's own folder (`.git`, or its Windows short name
+/// `GIT~1`) or that Windows would read as another name (a trailing dot or space).
+pub fn check_subdir(path: &str) -> Result<String, String> {
+    let normalised = normalise(path).map_err(|error| format!("the path {path:?} {error}"))?;
+    if normalised.is_empty() {
+        return Err(format!(
+            "the path {path:?} must name a folder inside the repository"
+        ));
+    }
+    let bad = normalised.split('/').any(|part| {
+        let lower = part.to_ascii_lowercase();
+        lower == ".git" || lower.starts_with("git~") || part.ends_with(['.', ' '])
+    });
+    if bad {
+        return Err(format!("the path {path:?} is not a plugin folder"));
+    }
+    Ok(normalised)
 }
 
 fn optional_ref(value: Option<&str>) -> Result<Option<String>, String> {
@@ -476,8 +540,8 @@ mod tests {
             Source::Unsupported("npm".into())
         );
         assert_eq!(
-            source_of(r#"{"source": "git-subdir", "url": "https://x.test/r.git"}"#),
-            Source::Unsupported("git-subdir".into())
+            source_of(r#"{"source": "command", "command": "x"}"#),
+            Source::Unsupported("command".into())
         );
         assert_eq!(
             source_of(r#"{"source": "url", "url": "https://x.test/r.git", "path": "plugins/p"}"#),
@@ -489,6 +553,79 @@ mod tests {
             Source::Unsupported("unknown".into())
         );
         assert_eq!(source_of("42").clone_url(), None);
+    }
+
+    #[test]
+    fn a_git_subdir_source_names_a_repository_and_a_folder() {
+        let subdir = source_of(
+            r#"{"source": "git-subdir", "url": "https://x.test/r.git", "path": "./plugins\\p/",
+                "ref": "v1", "sha": "0123456789ABCDEF0123456789abcdef01234567"}"#,
+        );
+        assert_eq!(
+            subdir,
+            Source::GitSubdir {
+                url: "https://x.test/r.git".into(),
+                path: "plugins/p".into(),
+                git_ref: Some("v1".into()),
+                sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            }
+        );
+        assert_eq!(subdir.clone_url().as_deref(), Some("https://x.test/r.git"));
+        assert_eq!(subdir.subdir(), Some("plugins/p"));
+        assert_eq!(subdir.git_ref(), Some("v1"));
+        assert!(subdir.sha().is_some());
+        // GitHub shorthand becomes its https URL; nothing else has a folder.
+        let short = source_of(r#"{"source": "git-subdir", "url": "acme/mono", "path": "p"}"#);
+        assert_eq!(
+            short.clone_url().as_deref(),
+            Some("https://github.com/acme/mono.git")
+        );
+        assert_eq!(source_of(r#""./p""#).subdir(), None);
+    }
+
+    #[test]
+    fn a_git_subdir_source_that_could_leave_its_folder_is_refused() {
+        let bad_paths = [
+            r#""../x""#,
+            r#""a/../../x""#,
+            r#""/etc""#,
+            r#""\\\\x""#,
+            r#""C:\\x""#,
+            r#""""#,
+            r#"".""#,
+            r#""./""#,
+            r#"".git""#,
+            r#"".GIT/hooks""#,
+            r#""a/.git/b""#,
+            r#""GIT~1""#,
+            r#""a.""#,
+            r#""a /b""#,
+            r#""a:b""#,
+            "42",
+            "null",
+        ];
+        for path in bad_paths {
+            let market = one(&format!(
+                r#"{{"source": "git-subdir", "url": "https://x.test/r.git", "path": {path}}}"#
+            ))
+            .unwrap();
+            assert!(market.plugins.is_empty(), "{path}");
+            assert_eq!(market.problems.len(), 1, "{path}");
+        }
+        for bad in [
+            r#"{"source": "git-subdir", "url": "https://x.test/r.git"}"#,
+            r#"{"source": "git-subdir", "path": "p"}"#,
+            r#"{"source": "git-subdir", "url": "file:///etc", "path": "p"}"#,
+            r#"{"source": "git-subdir", "url": "git@x.test:a/b.git", "path": "p"}"#,
+            r#"{"source": "git-subdir", "url": "https://u:p@x.test/r.git", "path": "p"}"#,
+            r#"{"source": "git-subdir", "url": "-x/y", "path": "p"}"#,
+            r#"{"source": "git-subdir", "url": "x/y", "path": "p", "ref": "--upload-pack=z"}"#,
+            r#"{"source": "git-subdir", "url": "x/y", "path": "p", "sha": "abc"}"#,
+        ] {
+            let market = one(bad).unwrap();
+            assert!(market.plugins.is_empty(), "{bad}");
+            assert_eq!(market.problems.len(), 1, "{bad}");
+        }
     }
 
     #[test]

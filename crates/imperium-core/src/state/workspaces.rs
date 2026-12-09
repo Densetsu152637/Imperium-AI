@@ -42,9 +42,11 @@ impl DaemonState {
 
     /// Deletes the session's scratch folder.
     pub(super) fn remove_session_scratch(&self, environment: &str, session: &str) {
-        if let Err(error) =
-            workspaces::remove_session_dir(&self.workspaces_root(), environment, session)
-        {
+        // The removal may retry with sleeps (Windows): off the async workers.
+        let root = self.workspaces_root();
+        if let Err(error) = super::archive::run_blocking(|| {
+            workspaces::remove_session_dir(&root, environment, session)
+        }) {
             tracing::warn!(%environment, %session, %error, "could not delete the session's scratch folder");
         }
     }
@@ -104,6 +106,22 @@ impl DaemonState {
             .collect()
     }
 
+    /// `session: command` for every background command still running in the given sessions.
+    fn background_commands(&self, affected: &[(String, SessionStatus)]) -> Vec<String> {
+        affected
+            .iter()
+            .filter_map(|(id, _)| self.session(id).map(|session| (id, session)))
+            .flat_map(|(id, session)| {
+                session
+                    .workspace()
+                    .processes()
+                    .active_commands()
+                    .into_iter()
+                    .map(move |command| format!("{id}: `{command}`"))
+            })
+            .collect()
+    }
+
     /// Moves the working folders to `target` (empty: the default) and makes it
     /// `workspaces.root`: the same as changing that setting.
     ///
@@ -142,6 +160,9 @@ impl DaemonState {
                     new.display()
                 ));
             }
+            if let Some(why) = overlaps_own_folders(&new, &default, &self.paths) {
+                return Err(why);
+            }
             let affected = self.sessions_with_scratch(&old);
             let busy: Vec<&str> = affected
                 .iter()
@@ -164,6 +185,27 @@ impl DaemonState {
                     busy.join(", ")
                 ));
             }
+            // A background command an agent started may be running in a scratch folder, which
+            // keeps the folder from being moved (Windows) and would be cut off by the restart
+            // below: say which and leave them running.
+            if new != old {
+                let running = self.background_commands(&affected);
+                if !running.is_empty() {
+                    return Err(format!(
+                        "these sessions have background commands running: {}. Stop them (ask the agent, or \
+                         stop the session; archiving a session ends its commands), then move \
+                         the folders",
+                        running.join("; ")
+                    ));
+                }
+            }
+            // Open directory handles of the file pane would block the move on Windows: they
+            // close, and nothing reopens until the move is over (the guard drops at the end of
+            // this block). The sessions restarted below register their folders again.
+            let _files_paused = (new != old).then(|| {
+                let ids: Vec<String> = affected.iter().map(|(id, _)| id.clone()).collect();
+                self.files.pause(&ids)
+            });
             // Code mode: no worker starts from here until the new place is labelled (Windows);
             // dropped if the move fails.
             let labelling = crate::code_mode::move_starting();
@@ -299,7 +341,24 @@ impl DaemonState {
             .unwrap_or_else(PoisonError::into_inner);
         let configured = self.workspaces_root();
         let default = imperium_config::default_workspaces_root(&self.paths);
-        let recorded = workspaces::recorded_root(self.paths.data_dir()).unwrap_or(default);
+        let recorded =
+            workspaces::recorded_root(self.paths.data_dir()).unwrap_or_else(|| default.clone());
+        // A root written into the file by hand is held to what `workspaces.move` refuses: the
+        // folders stay where they were (or go back to the default), with a warning.
+        if let Some(why) = overlaps_own_folders(&configured, &default, &self.paths) {
+            let place = if overlaps_own_folders(&recorded, &default, &self.paths).is_some() {
+                default
+            } else {
+                recorded
+            };
+            let message = format!(
+                "{ROOT_SETTING} is not used: {why}. The working folders stay at {}",
+                place.display()
+            );
+            tracing::warn!("{message}");
+            self.keep_old_root(&place, message);
+            return;
+        }
         // Nothing at the recorded place: a move that already finished (and only failed to
         // record itself), or a root chosen before anything was kept.
         if recorded != configured && recorded.is_dir() {
@@ -465,6 +524,88 @@ impl DaemonState {
     }
 }
 
+/// Why `new` may not hold the working folders: it is inside, or holds, Imperium's configuration
+/// or data folder. Commands may write in the working folders even where the folders around them
+/// are guarded (`imperium_tools::leave_writable_in_guards`), so a root there would open the
+/// settings, approvals, secrets and installed runtimes to them. The default root
+/// (`<data>/workspaces`) is the one place inside the data folder that is allowed. Compared as
+/// written (`.` and `..` resolved) and as resolved on disk (links, junctions and case followed),
+/// each against the same form of the other.
+pub(crate) fn overlaps_own_folders(
+    new: &Path,
+    default: &Path,
+    paths: &imperium_config::Paths,
+) -> Option<String> {
+    let forms = |path: &Path| [lexical(path), lexical(&resolved(path))];
+    let [new_written, new_resolved] = forms(new);
+    let [default_written, default_resolved] = forms(default);
+    if new_written == default_written || new_resolved == default_resolved {
+        return None;
+    }
+    let overlap = |a: &[String], b: &[String]| a.starts_with(b) || b.starts_with(a);
+    for (what, dir) in [
+        ("configuration", paths.config_dir()),
+        ("data", paths.data_dir()),
+    ] {
+        let [dir_written, dir_resolved] = forms(dir);
+        if overlap(&new_written, &dir_written) || overlap(&new_resolved, &dir_resolved) {
+            return Some(format!(
+                "{} is inside or holds Imperium's {what} folder ({}), whose files commands in the \
+                 working folders must not write; choose a folder outside it, or the default",
+                new.display(),
+                dir.display()
+            ));
+        }
+    }
+    None
+}
+
+/// `path`'s parts with `.` and `..` resolved, folded to lower case where the file system usually
+/// ignores case (Windows and macOS).
+fn lexical(path: &Path) -> Vec<String> {
+    use std::path::Component;
+    let mut parts: Vec<String> = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            other => {
+                let text = other.as_os_str().to_string_lossy().replace('\\', "/");
+                parts.push(if cfg!(any(windows, target_os = "macos")) {
+                    text.to_lowercase()
+                } else {
+                    text
+                });
+            }
+        }
+    }
+    parts
+}
+
+/// `path` with its nearest existing ancestor made canonical and the rest appended: where it is on
+/// disk, whether or not it exists yet. `path` itself when nothing of it exists.
+fn resolved(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(existing) {
+            return rest
+                .iter()
+                .rev()
+                .fold(real, |acc: PathBuf, part| acc.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// A folder that is one itself, not a link to one.
 fn real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
@@ -514,4 +655,66 @@ fn open_with_system(path: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|error| format!("could not open {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A root inside, or holding, the configuration or data folder is refused; the default and
+    /// any folder beside them are not.
+    #[test]
+    fn a_root_in_or_around_the_own_folders_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = imperium_config::Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::create_dir_all(paths.data_dir()).unwrap();
+        let default = imperium_config::default_workspaces_root(&paths);
+        for refused in [
+            paths.config_dir().to_path_buf(),
+            paths.config_dir().join("plugins"),
+            paths.data_dir().to_path_buf(),
+            paths.data_dir().join("runtimes"),
+            default.join("nested"),
+            home.path().to_path_buf(),
+            // Spelt with `..`, it is still inside.
+            home.path()
+                .join("elsewhere")
+                .join("..")
+                .join("config")
+                .join("x"),
+        ] {
+            assert!(
+                overlaps_own_folders(&refused, &default, &paths).is_some(),
+                "{}",
+                refused.display()
+            );
+        }
+        for allowed in [
+            default.clone(),
+            home.path().join("elsewhere"),
+            home.path().join("configuration"),
+            home.path().join("data-moved").join("w"),
+        ] {
+            assert_eq!(
+                overlaps_own_folders(&allowed, &default, &paths),
+                None,
+                "{}",
+                allowed.display()
+            );
+        }
+    }
+
+    /// A link to the configuration folder is followed: it is the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_configuration_folder_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = imperium_config::Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let link = home.path().join("link");
+        std::os::unix::fs::symlink(paths.config_dir(), &link).unwrap();
+        let default = imperium_config::default_workspaces_root(&paths);
+        assert!(overlaps_own_folders(&link.join("w"), &default, &paths).is_some());
+    }
 }

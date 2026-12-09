@@ -1,0 +1,436 @@
+//! Reading one file through a held directory: what is in it decides how it is shown.
+//!
+//! Only regular files are served. The file is opened without blocking and `fstat`ed before any
+//! read, so a pipe, socket or device (a link inside the folder can lead to one) is refused
+//! without a read that could wait for ever.
+
+use std::io::{self, Read, Seek, SeekFrom};
+
+use base64::Engine;
+use cap_std::fs::{Dir, OpenOptions};
+use imperium_protocol::methods::{FileContent, FileImage, FileKind};
+use sha2::{Digest, Sha256};
+
+use super::FilesError;
+
+/// Most text bytes in one read.
+pub const MAX_TEXT: u64 = 1024 * 1024;
+/// The shortest read that always makes progress (the longest UTF-8 character is 4 bytes).
+const MIN_TEXT: u64 = 4;
+/// Largest image sent whole.
+pub const MAX_IMAGE: u64 = 10 * 1024 * 1024;
+/// How much of the start decides binary or text.
+const SNIFF: usize = 8 * 1024;
+/// How much of the start goes into the etag (and is read first).
+const ETAG_HEAD: usize = 64 * 1024;
+
+/// Reads `names` (checked spellings) below `dir`.
+pub(super) fn read(
+    dir: &Dir,
+    names: &[&str],
+    offset: u64,
+    length: u64,
+) -> Result<FileContent, FilesError> {
+    if names.is_empty() {
+        return Err(FilesError::NotAFile);
+    }
+    let relative: std::path::PathBuf = names.iter().collect();
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // O_NONBLOCK: opening a FIFO must not wait for a writer. It does nothing to a regular
+        // file, and the file is checked below before anything is read.
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let mut file = dir
+        .open_with(&relative, &options)
+        .map_err(|error| open_error(dir, &relative, &error))?;
+    let metadata = file.metadata().map_err(FilesError::Io)?;
+    if !metadata.is_file() {
+        return Err(FilesError::NotAFile);
+    }
+    let size = metadata.len();
+    let modified_ms = metadata
+        .modified()
+        .ok()
+        .map(cap_std::time::SystemTime::into_std)
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
+    let head = read_up_to(&mut file, ETAG_HEAD)?;
+    let etag = etag(size, modified_ms, &head);
+    let whole = |kind, note: Option<String>| FileContent {
+        kind,
+        size,
+        modified_ms,
+        etag: etag.clone(),
+        encoding: None,
+        text: None,
+        offset: 0,
+        next_offset: None,
+        note,
+        image: None,
+    };
+
+    if let Some(mime) = image_mime(&head) {
+        if size > MAX_IMAGE {
+            return Ok(whole(
+                FileKind::Binary,
+                Some(format!(
+                    "an image of {} MiB; images over 10 MiB are not shown",
+                    size.div_ceil(1024 * 1024)
+                )),
+            ));
+        }
+        // The file may have grown since it was measured: never read past the limit.
+        let Some(bytes) = read_image(&mut file, head)? else {
+            return Ok(whole(
+                FileKind::Binary,
+                Some("an image over 10 MiB; images that large are not shown".to_owned()),
+            ));
+        };
+        let mut content = whole(FileKind::Image, None);
+        content.image = Some(FileImage {
+            mime: mime.to_owned(),
+            data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        });
+        return Ok(content);
+    }
+
+    let encoding = Encoding::of(&head);
+    if !encoding.wide() && head[..head.len().min(SNIFF)].contains(&0) {
+        return Ok(whole(FileKind::Binary, Some("a binary file".to_owned())));
+    }
+    let length = length.clamp(MIN_TEXT, MAX_TEXT);
+    let bom = encoding.bom_len();
+    let mut start = offset.max(bom).min(size);
+    if encoding.wide() {
+        start = (start + start % 2).min(size);
+    }
+    file.seek(SeekFrom::Start(start)).map_err(FilesError::Io)?;
+    let want = usize::try_from(length.min(size - start)).unwrap_or(usize::MAX);
+    let bytes = read_up_to(&mut file, want)?;
+    let at_end = start + bytes.len() as u64 >= size;
+    let decoded = encoding.decode(&bytes, offset > 0, at_end);
+    let first = start + decoded.skipped as u64;
+    let end = first + decoded.consumed as u64;
+    let mut content = whole(
+        FileKind::Text,
+        decoded.invalid.then(|| encoding.invalid_note()),
+    );
+    content.encoding = Some(encoding.name().to_owned());
+    content.text = Some(decoded.text);
+    content.offset = first;
+    content.next_offset = (end < size).then_some(end);
+    Ok(content)
+}
+
+/// The rest of an image after its `head`, or `None` when it is over [`MAX_IMAGE`] bytes in all.
+fn read_image(file: &mut impl Read, head: Vec<u8>) -> Result<Option<Vec<u8>>, FilesError> {
+    let mut bytes = head;
+    let room = (MAX_IMAGE + 1).saturating_sub(bytes.len() as u64);
+    file.take(room)
+        .read_to_end(&mut bytes)
+        .map_err(FilesError::Io)?;
+    Ok((bytes.len() as u64 <= MAX_IMAGE).then_some(bytes))
+}
+
+/// The words for a failed open.
+fn open_error(dir: &Dir, relative: &std::path::Path, error: &io::Error) -> FilesError {
+    match error.kind() {
+        io::ErrorKind::NotFound => FilesError::Missing,
+        // cap-std's answer to a link that leaves the folder.
+        io::ErrorKind::PermissionDenied if error.to_string().contains("outside") => {
+            FilesError::Outside
+        }
+        // Windows refuses to open a folder as a file.
+        _ if dir.metadata(relative).is_ok_and(|found| found.is_dir()) => FilesError::NotAFile,
+        _ => FilesError::Open(error.to_string()),
+    }
+}
+
+/// Reads until `limit` bytes or the end of the file.
+fn read_up_to(file: &mut impl Read, limit: usize) -> Result<Vec<u8>, FilesError> {
+    let mut bytes = Vec::with_capacity(limit.min(ETAG_HEAD));
+    file.take(limit as u64)
+        .read_to_end(&mut bytes)
+        .map_err(FilesError::Io)?;
+    Ok(bytes)
+}
+
+/// Size, modification time and a hash of the first 64 KiB.
+fn etag(size: u64, modified_ms: u64, head: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(size.to_le_bytes());
+    hash.update(modified_ms.to_le_bytes());
+    hash.update(&head[..head.len().min(ETAG_HEAD)]);
+    let digest = hash.finalize();
+    let mut text = String::with_capacity(16);
+    for byte in &digest[..8] {
+        text.push_str(&format!("{byte:02x}"));
+    }
+    format!("{size:x}-{modified_ms:x}-{text}")
+}
+
+/// The picture format a file starts with, if it is one the pane shows.
+fn image_mime(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if is_bmp(head) {
+        Some("image/bmp")
+    } else if is_ico(head) {
+        Some("image/x-icon")
+    } else {
+        None
+    }
+}
+
+/// `BM`, the file size, two reserved words that are zero, the pixel offset and a known size of
+/// the info header: more than two letters, so a text file that starts with "BM" is not one.
+fn is_bmp(head: &[u8]) -> bool {
+    head.len() >= 18
+        && head.starts_with(b"BM")
+        && head[6..10] == [0, 0, 0, 0]
+        && matches!(
+            u32::from_le_bytes([head[14], head[15], head[16], head[17]]),
+            12 | 40 | 52 | 56 | 64 | 108 | 124
+        )
+}
+
+/// `00 00 01 00`, the number of pictures and, for the first, a directory entry with its reserved
+/// byte zero and one colour plane at most.
+fn is_ico(head: &[u8]) -> bool {
+    head.len() >= 22
+        && head[..4] == [0, 0, 1, 0]
+        && u16::from_le_bytes([head[4], head[5]]) >= 1
+        && head[9] == 0
+        && matches!(u16::from_le_bytes([head[10], head[11]]), 0 | 1)
+}
+
+/// How a text file's bytes are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Utf8,
+    /// UTF-8 with a byte-order mark, which is not part of the text.
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+/// A chunk of text decoded.
+struct Decoded {
+    text: String,
+    /// Bytes skipped at the start (the rest of a character the offset fell inside).
+    skipped: usize,
+    /// Bytes of the chunk the text stands for.
+    consumed: usize,
+    invalid: bool,
+}
+
+impl Encoding {
+    fn of(head: &[u8]) -> Self {
+        if head.starts_with(&[0xef, 0xbb, 0xbf]) {
+            Self::Utf8Bom
+        } else if head.starts_with(&[0xff, 0xfe]) {
+            Self::Utf16Le
+        } else if head.starts_with(&[0xfe, 0xff]) {
+            Self::Utf16Be
+        } else {
+            Self::Utf8
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Utf8 | Self::Utf8Bom => "utf-8",
+            Self::Utf16Le => "utf-16le",
+            Self::Utf16Be => "utf-16be",
+        }
+    }
+
+    fn bom_len(self) -> u64 {
+        match self {
+            Self::Utf8 => 0,
+            Self::Utf8Bom => 3,
+            Self::Utf16Le | Self::Utf16Be => 2,
+        }
+    }
+
+    fn wide(self) -> bool {
+        matches!(self, Self::Utf16Le | Self::Utf16Be)
+    }
+
+    fn invalid_note(self) -> String {
+        format!(
+            "some bytes are not valid {}; they are shown as U+FFFD",
+            if self.wide() { "UTF-16" } else { "UTF-8" }
+        )
+    }
+
+    /// `bytes` as text. `mid` says the read may start inside a character (an offset was given).
+    /// A character cut off at the end is left for the next read unless the file ends there.
+    fn decode(self, bytes: &[u8], mid: bool, at_end: bool) -> Decoded {
+        if self.wide() {
+            return self.decode_wide(bytes, at_end);
+        }
+        let skipped = if mid {
+            bytes
+                .iter()
+                .take(3)
+                .take_while(|byte| **byte & 0xc0 == 0x80)
+                .count()
+        } else {
+            0
+        };
+        let mut text = String::with_capacity(bytes.len());
+        let mut invalid = false;
+        let mut at = skipped;
+        while at < bytes.len() {
+            match std::str::from_utf8(&bytes[at..]) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    at = bytes.len();
+                }
+                Err(error) => {
+                    let good = error.valid_up_to();
+                    text.push_str(std::str::from_utf8(&bytes[at..at + good]).unwrap_or_default());
+                    at += good;
+                    match error.error_len() {
+                        Some(bad) => {
+                            text.push('\u{fffd}');
+                            invalid = true;
+                            at += bad;
+                        }
+                        None if at_end => {
+                            text.push('\u{fffd}');
+                            invalid = true;
+                            at = bytes.len();
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        Decoded {
+            text,
+            skipped,
+            consumed: at - skipped,
+            invalid,
+        }
+    }
+
+    fn decode_wide(self, bytes: &[u8], at_end: bool) -> Decoded {
+        let le = self == Self::Utf16Le;
+        let whole = bytes.len() - bytes.len() % 2;
+        let mut units: Vec<u16> = bytes[..whole]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                if le {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                }
+            })
+            .collect();
+        let mut invalid = false;
+        let mut consumed = whole;
+        // A pair cut in two at the end waits for the next read.
+        if !at_end
+            && units
+                .last()
+                .is_some_and(|unit| (0xd800..0xdc00).contains(unit))
+        {
+            units.pop();
+            consumed -= 2;
+        } else if at_end && bytes.len() % 2 == 1 {
+            invalid = true;
+            consumed = bytes.len();
+        }
+        let mut text = String::with_capacity(units.len());
+        for unit in char::decode_utf16(units) {
+            text.push(unit.unwrap_or_else(|_| {
+                invalid = true;
+                '\u{fffd}'
+            }));
+        }
+        if at_end && bytes.len() % 2 == 1 {
+            text.push('\u{fffd}');
+        }
+        Decoded {
+            text,
+            skipped: 0,
+            consumed,
+            invalid,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_character_cut_at_the_end_waits_for_the_next_read() {
+        // "é" is c3 a9: only c3 is in this chunk.
+        let decoded = Encoding::Utf8.decode(b"ab\xc3", false, false);
+        assert_eq!((decoded.text.as_str(), decoded.consumed), ("ab", 2));
+        let decoded = Encoding::Utf8.decode(b"ab\xc3", false, true);
+        assert_eq!(decoded.text, "ab\u{fffd}");
+        assert!(decoded.invalid);
+    }
+
+    #[test]
+    fn an_offset_inside_a_character_starts_at_the_next_one() {
+        let decoded = Encoding::Utf8.decode("é!".as_bytes().get(1..).unwrap(), true, true);
+        assert_eq!((decoded.text.as_str(), decoded.skipped), ("!", 1));
+        assert!(!decoded.invalid);
+    }
+
+    #[test]
+    fn invalid_bytes_in_the_middle_are_replaced() {
+        let decoded = Encoding::Utf8.decode(b"a\xffb", false, true);
+        assert_eq!(decoded.text, "a\u{fffd}b");
+        assert!(decoded.invalid);
+    }
+
+    #[test]
+    fn utf16_pairs_are_not_split() {
+        // U+1F600 is d83d de00; only the first half is in this chunk.
+        let bytes = [b'a', 0, 0x3d, 0xd8];
+        let decoded = Encoding::Utf16Le.decode(&bytes, false, false);
+        assert_eq!((decoded.text.as_str(), decoded.consumed), ("a", 2));
+        let decoded = Encoding::Utf16Be.decode(&[0, b'a', 0xd8, 0x3d, 0xde, 0x00], false, true);
+        assert_eq!(decoded.text, "a\u{1f600}");
+    }
+
+    #[test]
+    fn an_image_that_grew_past_the_limit_is_not_read_whole() {
+        let size = MAX_IMAGE;
+        let mut over = std::io::repeat(7).take(size + 1000);
+        assert!(read_image(&mut over, vec![1; 100]).unwrap().is_none());
+        let mut exact = std::io::repeat(7).take(size - 100);
+        let bytes = read_image(&mut exact, vec![1; 100]).unwrap().unwrap();
+        assert_eq!(bytes.len() as u64, size);
+    }
+
+    #[test]
+    fn only_real_headers_are_images() {
+        assert_eq!(image_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(image_mime(b"BMW is a car maker."), None);
+        assert_eq!(image_mime(b"just text"), None);
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
+        ico.resize(22, 0);
+        assert_eq!(image_mime(&ico), Some("image/x-icon"));
+    }
+}

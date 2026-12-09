@@ -123,7 +123,7 @@ async fn attachments_reach_the_model_and_the_journal() {
         attachment(&image, AttachmentKind::Image, "image/png", true),
     ];
     session
-        .send_with_attachments(String::new(), attached.clone(), SendMode::Queue, None)
+        .send_with_attachments(String::new(), attached.clone(), SendMode::Queue, None, true)
         .unwrap();
     let mut started = None;
     let mut breakdown = None;

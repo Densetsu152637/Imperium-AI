@@ -17,6 +17,12 @@ jobs:
   detect:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # checks and pull-requests: base-green.sh reads the CI gate of the commit a docs-only change
+    # branched from, or of the pull request that produced it (read only).
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
     outputs:
       rust: ${{ steps.detect.outputs.rust }}
       web: ${{ steps.detect.outputs.web }}
@@ -24,19 +30,33 @@ jobs:
       python_cas: ${{ steps.detect.outputs.python_cas }}
       presence: ${{ steps.detect.outputs.presence }}
       harnesses: ${{ steps.detect.outputs.harnesses }}
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+      base_green: ${{ steps.detect.outputs.base_green }}
+      # false only for a docs-only change whose base passed CI; the build and test jobs gate on it.
       code: ${{ steps.detect.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # detect.sh's change detection, tested on a scratch repository (a rename of a watched file).
-      - name: Test the change detection
-        run: bash scripts/ci/test-detect.sh
+      # detect.sh's change detection and its bootstrap, tested on scratch repositories, and the CI
+      # gate's verdict on hand-made results.
+      - name: Test the change detection and the gate
+        run: |
+          bash scripts/ci/test-detect.sh
+          bash scripts/ci/test-detect-bootstrap.sh
+          bash scripts/ci/test-gate.sh
       - id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
           DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
-        run: bash scripts/ci/detect.sh
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+        # On a pull request or merge group the change's own detect.sh reports what exists and the
+        # presence answer, and the base commit's detect.sh and base-green.sh decide code, docs_only
+        # and base_green, so a change cannot rewrite its own classification (detect-bootstrap.sh).
+        run: bash scripts/ci/detect-bootstrap.sh
 
   docs:
     runs-on: ubuntu-latest
@@ -72,8 +92,15 @@ jobs:
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 70
     steps:
+      # The hosted Linux runner's disk fills during the workspace build ("No space left on
+      # device"). Drop preinstalled SDKs this job never uses; Docker and Chrome stay.
+      - if: runner.os == 'Linux'
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup             /usr/share/swift /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -92,8 +119,14 @@ jobs:
         env:
           # The OS isolation tier's tests must run here (bubblewrap, Seatbelt), not skip.
           IMPERIUM_REQUIRE_OS_SANDBOX: ${{ runner.os == 'Windows' && '0' || '1' }}
-          # The Landlock backend's tests must run on the Linux runner, not skip.
+          # The CAS confinement profile's tests (and Landlock's execve rule on Linux) likewise.
+          IMPERIUM_REQUIRE_CONFINE: ${{ runner.os == 'Windows' && '0' || '1' }}
           IMPERIUM_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # The throwaway sandbox's escape suite must run on the Linux runner, not skip.
+          IMPERIUM_REQUIRE_THROWAWAY: ${{ runner.os == 'Linux' && '1' || '0' }}
+          # The real-browser tests (the proxy's, an `off` context's own proxy among them) use the
+          # Chrome the hosted runners have installed, and fail rather than skip without it.
+          IMPERIUM_REQUIRE_BROWSER: '1'
         run: bash scripts/check-rust.sh
 
   web:
@@ -111,7 +144,29 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The browsers the end-to-end checks drive, cached by Playwright's version, the runner's
+      # OS, architecture and image, and the browsers installed.
+      - id: playwright
+        run: |
+          echo "version=$(pnpm --filter @imperium/desktop exec playwright --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+          echo "image=${ImageOS:-unknown}-${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.image }}-${{ steps.playwright.outputs.version }}-chromium-webkit
+      - if: steps.browsers.outputs.cache-hit != 'true'
+        run: pnpm --filter @imperium/desktop exec playwright install --with-deps chromium webkit
+      - if: steps.browsers.outputs.cache-hit == 'true'
+        run: pnpm --filter @imperium/desktop exec playwright install-deps chromium webkit
       - run: bash scripts/check-web.sh
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-traces
+          path: apps/desktop/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   python:
     needs: detect
@@ -134,7 +189,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -166,10 +221,15 @@ jobs:
       - name: SearXNG pin
         env:
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/check-searxng-pin.sh
       # The lock pins every requirement of the pinned commit (fetches that commit's requirements.txt).
       - name: SearXNG lock covers the pinned commit
         run: bash scripts/searxng-spike.sh lock-check
+      # The pin script on recorded API answers: ancestry, merge-time age, the engine lists and the
+      # review section.
+      - name: SearXNG pin script
+        run: bash scripts/ci/test-searxng-pin.sh
       # One Ratio pin for the harnesses and the daemon.
       - name: Ratio pin
         env:
@@ -240,8 +300,21 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
+          # None of the Linux cap tests may skip here: the cgroup subtree, the Landlock and
+          # bubblewrap tiers in a unit, and the container tier's flags and admission (Docker).
           IMPERIUM_REQUIRE_CGROUP: "1"
+          IMPERIUM_REQUIRE_LANDLOCK: "1"
+          IMPERIUM_REQUIRE_OS_SANDBOX: "1"
+          IMPERIUM_REQUIRE_DOCKER: "1"
         run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-limits -- --nocapture --test-threads=1 2>&1 | tee limits.log
+      # The throwaway sandbox's caps tests (a fork bomb, a memory hog) need the delegated subtree.
+      - name: Sandbox caps tests (delegated cgroup)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          IMPERIUM_REQUIRE_CGROUP: "1"
+          IMPERIUM_REQUIRE_THROWAWAY: "1"
+        run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-sandbox --test escape -- --nocapture --test-threads=1
       - name: Cap tests
         if: runner.os != 'Linux'
         shell: bash
@@ -254,6 +327,68 @@ jobs:
         if: always()
         shell: bash
         run: grep MEASURE limits.log | tee -a "$GITHUB_STEP_SUMMARY" || true
+
+  # The CAS confinement profile on a second Linux kernel and userland. Ubuntu 24.04 restricts
+  # unprivileged user namespaces through AppArmor, so bubblewrap may not run there: the test then
+  # asserts that the profile either works or reports `Unavailable` with a reason, and never runs
+  # the program unconfined (`IMPERIUM_REQUIRE_CONFINE=0`; the `rust` job requires it on 22.04).
+  confine-24:
+    name: confine (ubuntu-24.04)
+    needs: detect
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install bubblewrap
+        run: sudo timeout 300 apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap
+      - name: Confinement tests
+        env:
+          IMPERIUM_REQUIRE_CONFINE: "0"
+        run: cargo test --locked -p imperium-tools --test confine -- --nocapture --test-threads=1
+
+  # The throwaway sandbox on Ubuntu 24.04, whose bubblewrap (0.9) takes --disable-userns (with
+  # --unshare-user), where the `rust` job's 22.04 has 0.6. The suite must run here, not skip.
+  sandbox-noble:
+    needs: detect
+    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - run: bash scripts/ci/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Host facts
+        shell: bash
+        run: |
+          bwrap --version
+          sysctl kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true
+      # Noble's default AppArmor setting refuses unprivileged user namespaces their capabilities,
+      # so bubblewrap cannot set up its namespaces: the backend must report itself unavailable
+      # with that reason, and the tests skip rather than run unconfined.
+      - name: Throwaway sandbox tests (AppArmor restricting user namespaces)
+        shell: bash
+        run: cargo test --locked -p imperium-sandbox -- --nocapture --test-threads=1
+      # With the restriction lifted, as a user does to use the throwaway sandbox on 24.04, it
+      # must be available and every escape test must run.
+      - name: Throwaway sandbox tests (user namespaces allowed)
+        shell: bash
+        env:
+          IMPERIUM_REQUIRE_THROWAWAY: "1"
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo test --locked -p imperium-sandbox -- --nocapture --test-threads=1
 
   # The daemon's cgroup setup against a real systemd user manager: a transient scope over D-Bus
   # from a root-owned cgroup, an already delegated cgroup, a root-owned scope with --uid, and no
@@ -344,11 +479,16 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, web, python, python-cas, presence-e2e, harnesses, source]
+    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Fail if any check failed
-        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1
-      - run: echo "All required checks passed or were not applicable."
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A failed or cancelled job fails it, and so does a skipped build or test job unless its
+      # code does not exist or detect chose the documentation fast path (scripts/ci/gate.sh).
+      - name: Fail if any check failed or was skipped without a reason
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: bash scripts/ci/gate.sh

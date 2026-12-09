@@ -17,6 +17,32 @@ pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + 
 /// A provider's start-up: notices for the user about anything that is unavailable.
 pub type StartFuture<'a> = Pin<Box<dyn Future<Output = Vec<String>> + Send + 'a>>;
 
+/// A prompt's reply: the text of its messages, already framed as untrusted when it came from
+/// outside, or why it could not be had.
+pub type PromptFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>>;
+
+/// One argument a prompt template declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptArgument {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+}
+
+/// A prompt template a provider offers the user as a slash command (an MCP server's prompt).
+/// Everything in it comes from outside, so it is untrusted data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptInfo {
+    /// What follows the `/`: `mcp__<server>__<prompt>`.
+    pub command: String,
+    /// The server's name in the configuration.
+    pub server: String,
+    /// The prompt's own name on the server.
+    pub name: String,
+    pub description: String,
+    pub arguments: Vec<PromptArgument>,
+}
+
 /// Where a provider's tools sit among those offered to the model.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ToolGroup {
@@ -178,6 +204,23 @@ pub trait ToolProvider: Send + Sync + fmt::Debug {
     /// Instructions added to the system prompt while the tools are offered.
     fn instructions(&self) -> Option<&str> {
         None
+    }
+
+    /// The prompt templates the user may invoke as slash commands, as listed when the provider
+    /// started. None unless overridden.
+    fn prompts(&self) -> Vec<PromptInfo> {
+        Vec::new()
+    }
+
+    /// Fills in the prompt `command` (one of [`prompts`](Self::prompts)) with `arguments`
+    /// (declared name, value) and returns its messages as text for the user's turn, framed as
+    /// untrusted. Never runs a tool.
+    fn get_prompt<'a>(
+        &'a self,
+        _command: &'a str,
+        _arguments: Vec<(String, String)>,
+    ) -> PromptFuture<'a> {
+        Box::pin(async { Err("this provider has no prompts".to_string()) })
     }
 
     /// The tool definitions, in the order the model sees them.

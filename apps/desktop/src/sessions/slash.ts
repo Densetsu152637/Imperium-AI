@@ -2,8 +2,19 @@
 // rather than as text, so the daemon owns what it does: `session.builtin` sends the command's
 // built-in prompt as an ordinary user message (`/init` writes the project's instruction file,
 // `/code-review` and `/security-review` ask for a report of findings and edit nothing).
+//
+// A skill is invoked the way a user invokes one in Claude Code: `/<skill> [arguments]` (or
+// `/<plugin>:<skill>`) sent as an ordinary message, which the daemon expands to the skill's
+// instructions. Typing `/` offers the built-in commands and the session's skills
+// (`session.skills`); a built-in keeps its name over a skill that has the same one.
+//
+// A prompt of a connected MCP server is a slash command too, `/mcp__<server>__<prompt> [arguments]`
+// (`session.skills` lists them with `kind: "mcp_prompt"`, the declared arguments as the hint). It
+// is sent as an ordinary message as well: the daemon fills the prompt's arguments from the words
+// that follow and sends what the server returns as the turn, framed as untrusted. A built-in
+// command and a skill keep their names over a prompt.
 
-import type { BuiltinCommand, SessionBuiltinParams } from "@imperium/protocol";
+import type { BuiltinCommand, SessionBuiltinParams, SessionSkill } from "@imperium/protocol";
 
 export type SlashCommand = {
   name: "init" | "code-review" | "security-review";
@@ -55,4 +66,75 @@ export function builtinParams(sessionId: string, builtin: BuiltinCommand, args: 
 /** The daemon's name for a command the composer recognised. */
 export function builtinOf(name: SlashCommand["name"]): BuiltinCommand {
   return SLASH_COMMANDS.find((candidate) => candidate.name === name)!.builtin;
+}
+
+/** One choice the `/` picker offers: a built-in command or a skill. */
+export type SlashOption = {
+  /** What follows the `/`. */
+  name: string;
+  description: string;
+  argumentHint: string;
+  kind: "builtin" | "skill" | "mcp-prompt";
+};
+
+/** The name typed after a `/` that starts the message, while the caret is still in it; null otherwise. */
+export function activeSlash(text: string, caret: number): string | null {
+  const match = /^\/(\S*)$/.exec(text.slice(0, caret));
+  return match ? match[1] : null;
+}
+
+/** Whether a built-in command takes `name`, so a skill of that name is neither offered nor invoked by it. */
+const isBuiltin = (name: string) => SLASH_COMMANDS.some((command) => command.name === name);
+
+const isPrompt = (skill: SessionSkill) => skill.kind === "mcp_prompt";
+
+/**
+ * The choices for what was typed after `/`, built-ins first, then skills, then MCP prompts: each
+ * whose name starts with it, or whose part after the plugin (or, for a prompt, after the server)
+ * does (`deb` finds `doctrine:debugging`, `rev` finds `mcp__docs__review`). A skill or prompt
+ * whose name a built-in takes is left out, and a prompt whose name a skill has.
+ */
+export function slashOptions(query: string, skills: SessionSkill[], limit = 8): SlashOption[] {
+  const wanted = query.toLowerCase();
+  const matches = (name: string) => {
+    const lower = name.toLowerCase();
+    return (
+      lower.startsWith(wanted) ||
+      lower.slice(lower.indexOf(":") + 1).startsWith(wanted) ||
+      (lower.startsWith("mcp__") && lower.split("__").slice(2).join("__").startsWith(wanted))
+    );
+  };
+  const taken = new Set(skills.filter((skill) => !isPrompt(skill)).map((skill) => skill.name));
+  const builtins: SlashOption[] = SLASH_COMMANDS.filter((command) => matches(command.name)).map((command) => ({
+    name: command.name,
+    description: command.description,
+    argumentHint: command.argumentHint,
+    kind: "builtin",
+  }));
+  const found: SlashOption[] = skills
+    .filter((skill) => !isPrompt(skill) && !isBuiltin(skill.name) && matches(skill.name))
+    .map((skill) => ({ name: skill.name, description: skill.description, argumentHint: skill.argument_hint ?? "", kind: "skill" }));
+  const prompts: SlashOption[] = skills
+    .filter((skill) => isPrompt(skill) && !isBuiltin(skill.name) && !taken.has(skill.name) && matches(skill.name))
+    .map((skill) => ({ name: skill.name, description: skill.description, argumentHint: skill.argument_hint ?? "", kind: "mcp-prompt" }));
+  return [...builtins, ...found, ...prompts].slice(0, limit);
+}
+
+/** The message after choosing `option`: `/name ` in place of the typed name, the caret after the space. */
+export function insertSlash(text: string, option: SlashOption): { text: string; caret: number } {
+  const rest = text.replace(/^\/\S*\s?/, "");
+  const head = `/${option.name} `;
+  return { text: head + rest, caret: head.length };
+}
+
+/**
+ * The skill or MCP prompt a message invokes (`/<skill> [arguments]`), or null. It is sent as an
+ * ordinary message, which the daemon expands; a built-in command's name never invokes one, and a
+ * skill comes before a prompt of the same name.
+ */
+export function skillInvocation(text: string, skills: SessionSkill[]): SessionSkill | null {
+  const match = /^\/(\S+)(?:\s|$)/.exec(text.trim());
+  if (!match || isBuiltin(match[1])) return null;
+  const named = skills.filter((skill) => skill.name === match[1]);
+  return named.find((skill) => !isPrompt(skill)) ?? named[0] ?? null;
 }

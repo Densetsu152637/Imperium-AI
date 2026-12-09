@@ -47,6 +47,7 @@ mod scope_eject;
 )]
 mod scope_store;
 mod session;
+mod skill_invocation;
 mod spill;
 mod status;
 mod title;
@@ -78,6 +79,7 @@ pub use session::{
     BridgeError, Session, SessionClosed, SessionConfig, SessionMemory, SessionOptions,
     new_session_id,
 };
+pub use skill_invocation::BUILTIN_SLASH_COMMANDS;
 pub use spill::{RESULT_LIKE_DIRS, SAVED_TO, SPILL_MARKER, is_result_like, results_dir};
 pub use status::next_attempt;
 pub use title::task_title;

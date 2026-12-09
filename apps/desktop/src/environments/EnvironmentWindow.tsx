@@ -46,7 +46,7 @@ import { PermissionsEditor, samePermissions } from "../components/PermissionsEdi
 import { Select } from "../components/Select";
 import { DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { Row, RowNote } from "../components/SettingsRow";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { pickFolder } from "../daemon/connection";
 import {
@@ -430,7 +430,7 @@ export function EnvironmentWindow({
           return;
         }
         // Ctrl+S (Cmd+S on macOS) saves, like the model editor.
-        if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        if ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === "s") {
           event.preventDefault();
           saveNow();
         }

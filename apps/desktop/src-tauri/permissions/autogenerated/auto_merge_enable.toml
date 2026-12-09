@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-auto-merge-enable"
+description = "Enables the auto_merge_enable command without any pre-configured scope."
+commands.allow = ["auto_merge_enable"]
+
+[[permission]]
+identifier = "deny-auto-merge-enable"
+description = "Denies the auto_merge_enable command without any pre-configured scope."
+commands.deny = ["auto_merge_enable"]

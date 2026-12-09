@@ -36,6 +36,6 @@ pub use driver::{Call, Launcher, Limits, ScriptError, ScriptEvent, ScriptRun};
 pub use fake::{FakeAnswer, FakeRunner, FakeStep};
 pub use handles::{Admission, HandleTable};
 pub use locate::{WORKER_NAME, worker_beside};
-pub use monty_types::MontyObject;
+pub use monty_types::{MontyObject, ObjectRef};
 pub use runner::{BoxFuture, ScriptProgram, ScriptRunner};
 pub use scan::dynamic_code;

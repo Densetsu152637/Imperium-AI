@@ -24,7 +24,7 @@ pub use activation::{Activation, LazyPlugin, PluginTools};
 pub use agents::{AgentDef, AgentFolder};
 pub use commands::SlashCommand;
 pub use hooks::{ConfiguredHook, Hook, HookEvent, Hooks, Rewriting, Verdict};
-pub use skills::Skill;
+pub use skills::{Skill, SkillSource};
 
 /// Where a session's extensions come from.
 #[derive(Debug, Clone)]
@@ -162,6 +162,25 @@ impl Extensions {
     pub fn agent(&self, name: &str) -> Option<&AgentDef> {
         self.agents.iter().find(|agent| agent.name == name)
     }
+
+    /// The skills of the plugin folders in `dirs` (each a plugin, or a folder of plugins) and
+    /// nothing else of them: no hooks, commands, agents or servers, and none of the user's or a
+    /// project's skills. What an evaluation run's `--plugin-dir` gives its session, so a run
+    /// that invokes a plugin's skill is the same on every machine. Problems are in `notices`.
+    pub fn plugin_skills(dirs: &[PathBuf]) -> Extensions {
+        let (plugins, mut notices) = plugins::discover(dirs, Duration::from_secs(5), &[]);
+        let sources: Vec<SkillSource> = plugins
+            .iter()
+            .map(|plugin| SkillSource::new(plugin.skills_dir(), plugin.origin()))
+            .collect();
+        let (skills, problems) = skills::discover_sources(&sources, &[], &[]);
+        notices.extend(problems);
+        Extensions {
+            skills,
+            notices,
+            ..Extensions::default()
+        }
+    }
 }
 
 /// Loads skills, commands, hooks, and plugins. Skills and commands come from the user's
@@ -285,12 +304,15 @@ pub fn load_with_secrets(
         }
         Some(dir)
     };
-    let mut skill_dirs = vec![(sources.config_dir.join("skills"), "user".to_string())];
+    let mut skill_dirs = vec![skills::SkillSource::new(
+        sources.config_dir.join("skills"),
+        "user".to_string(),
+    )];
     skill_dirs.extend(
         [".imperium/skills", ".claude/skills"]
             .into_iter()
             .filter_map(&mut project_folder)
-            .map(|dir| (dir, "project".to_string())),
+            .map(|dir| skills::SkillSource::new(dir, "project".to_string())),
     );
     let mut command_dirs = vec![(
         sources.config_dir.join("commands"),
@@ -318,7 +340,10 @@ pub fn load_with_secrets(
         for dir in &plugin.extra_agents {
             agent_folders.push(AgentFolder::new(dir.clone(), plugin.origin()));
         }
-        skill_dirs.push((plugin.skills_dir(), plugin.origin()));
+        skill_dirs.push(skills::SkillSource::new(
+            plugin.skills_dir(),
+            plugin.origin(),
+        ));
         for dir in
             std::iter::once(plugin.commands_dir()).chain(plugin.extra_commands.iter().cloned())
         {
@@ -337,13 +362,25 @@ pub fn load_with_secrets(
             });
         }
     }
-    let (mut skills, mut skill_problems) = skills::discover_gated(
+    let (mut skills, mut skill_problems) = skills::discover_sources(
         &skill_dirs,
         &sources.skill_gate.withheld,
         &sources.skill_gate.agent,
     );
-    for skill in &mut skills {
-        skill.eager = eager(&skill.name);
+    // A namespaced skill matches by its full name, or by its bare name only while no other
+    // skill has it, so an eager name never pulls in a same-named skill of another plugin.
+    let bare_counts: Vec<usize> = skills
+        .iter()
+        .map(|skill| {
+            skills
+                .iter()
+                .filter(|other| other.name == skill.name)
+                .count()
+        })
+        .collect();
+    for (skill, count) in skills.iter_mut().zip(bare_counts) {
+        skill.eager = eager(&skill.full_name())
+            || (eager(&skill.name) && (skill.prefix.is_none() || count == 1));
     }
     notices.append(&mut skill_problems);
     agent_folders.push(AgentFolder::new(sources.config_dir.join("agents"), "user"));
@@ -619,7 +656,12 @@ body
         let sources = sources(config.path(), project.path(), true, &[]);
         let refused = load_with(&sources, &|plugin| plugin != "lint");
         assert!(refused.hooks.is_empty());
-        assert!(refused.index().unwrap().contains("- style: House style"));
+        assert!(
+            refused
+                .index()
+                .unwrap()
+                .contains("- lint:style: House style")
+        );
         assert!(!load_with(&sources, &|_| true).hooks.is_empty());
     }
 
@@ -684,7 +726,7 @@ body
             index.contains("- pdf: Fill PDF forms (use when: a form arrives as a PDF)"),
             "{index}"
         );
-        assert!(index.contains("- style: House style"), "{index}");
+        assert!(index.contains("- lint:style: House style"), "{index}");
         assert!(
             index.contains("- lint: Linters (servers: lint_server)"),
             "{index}"
@@ -707,8 +749,8 @@ body
         ));
         let index = extensions.index().unwrap();
         assert!(!index.contains("- pdf:"), "{index}");
-        assert!(!index.contains("- lint:"), "{index}");
-        assert!(index.contains("- style:"), "{index}");
+        assert!(!index.contains("- lint: "), "{index}");
+        assert!(index.contains("- lint:style:"), "{index}");
         let eager = skills::eager_instructions(&extensions.skills).unwrap();
         assert!(eager.contains("SECRET PDF STEPS"), "{eager}");
         assert!(!eager.contains("SECRET STYLE RULES"), "{eager}");
@@ -833,5 +875,37 @@ body
             "{:?}",
             loaded.notices
         );
+    }
+
+    #[test]
+    fn an_eager_bare_name_matches_a_namespaced_skill_only_while_it_is_unique() {
+        let config = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        for plugin in ["a", "b"] {
+            let root = config.path().join("plugins").join(plugin);
+            write(
+                &root.join(".claude-plugin/plugin.json"),
+                &format!(r#"{{"name": "{plugin}"}}"#),
+            );
+            write(
+                &root.join("skills/style/SKILL.md"),
+                "---
+name: style
+description: Style
+---
+body
+",
+            );
+        }
+        let bare = load(&sources(config.path(), project.path(), true, &["style"]));
+        assert!(bare.skills.iter().all(|skill| !skill.eager));
+        let full = load(&sources(config.path(), project.path(), true, &["a:style"]));
+        let eager: Vec<String> = full
+            .skills
+            .iter()
+            .filter(|skill| skill.eager)
+            .map(Skill::full_name)
+            .collect();
+        assert_eq!(eager, ["a:style"]);
     }
 }
