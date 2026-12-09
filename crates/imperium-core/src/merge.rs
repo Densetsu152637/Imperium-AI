@@ -4,11 +4,13 @@
 //! repository's config names (everything goes through [`crate::safe_git`]). Each side is
 //! snapshotted the way a checkpoint is (every file git would see, hashed as it is, into a tree
 //! of the daemon's own temporary index, then a commit on no branch), and `git merge-tree
-//! --write-tree --merge-base=<base>` merges the three commits in memory. Only a clean answer is
-//! applied, in two phases: [`check`] reads every file about to change again (it must be as it
-//! was when the merge was worked out) and refuses a path where something the merge does not
-//! know stands on disk (an ignored file); [`write`] then removes files, the deepest first, and
-//! writes the rest. Conflict markers are never written, and submodules are never moved.
+//! --write-tree --merge-base=<base>` merges the three commits in memory. A working tree merged
+//! with a base and a tip that are git commits (the worktrees pane) is taken as git would commit
+//! it ([`as_committed`]), so line endings converted on checkout are not changes. Only a clean
+//! answer is applied, in two phases: [`check`] reads every file about to change again (it must
+//! be as it was when the merge was worked out) and refuses a path where something the merge
+//! does not know stands on disk (an ignored file); [`write`] then removes files, the deepest
+//! first, and writes the rest. Conflict markers are never written, and submodules are never moved.
 //!
 //! This module knows tops and commits, not sessions: `session.merge` (`state/merge.rs`) and the
 //! worktrees pane use it.
@@ -154,6 +156,171 @@ pub(crate) fn uncommitted(top: &Path) -> Result<Vec<String>, String> {
         .map(|path| String::from_utf8_lossy(path).into_owned())
         .collect();
     Ok(paths.into_iter().collect())
+}
+
+/// The paths where the snapshot `files` of the working tree at `top` is not what its HEAD
+/// commits: a file added, removed, or with other content. Content is compared as git would
+/// commit it: a file whose bytes differ from HEAD's blob only by the repository's own
+/// conversions (line endings) is the same when the file on disk is still the bytes the
+/// snapshot took and git, applying those conversions, hashes it to HEAD's blob. Empty when the
+/// snapshot is HEAD's state, so only committed work is merged.
+pub(crate) fn differs_from_head(top: &Path, files: &Files) -> Result<Vec<String>, String> {
+    against_head(top, files).map(|(_, differ)| differ)
+}
+
+/// HEAD's files at `top`, and the paths where `files` differ from them as
+/// [`differs_from_head`] counts it.
+fn against_head(top: &Path, files: &Files) -> Result<(Files, Vec<String>), String> {
+    let head = checkpoints::commit_files(top, "HEAD")?;
+    let mut differ: Vec<String> = Vec::new();
+    let mut convert: Vec<(&String, &str, &str)> = Vec::new();
+    let paths: BTreeSet<&String> = head.keys().chain(files.keys()).collect();
+    for path in paths {
+        match (head.get(path), files.get(path)) {
+            (Some(committed), Some(taken)) if committed.sha == taken.sha => {}
+            // A submodule's commit or a link's target is not file content git converts, and
+            // hashing the path would read the folder or follow the link: it differs.
+            (Some(committed), Some(taken))
+                if [committed, taken]
+                    .iter()
+                    .any(|entry| entry.mode == "160000" || entry.mode == "120000") =>
+            {
+                differ.push(path.clone())
+            }
+            (Some(committed), Some(taken)) => {
+                convert.push((path, committed.sha.as_str(), taken.sha.as_str()))
+            }
+            _ => differ.push(path.clone()),
+        }
+    }
+    for batch in convert.chunks(256) {
+        let mut input = Vec::new();
+        for (path, ..) in batch {
+            input.extend_from_slice(path.as_bytes());
+            input.push(b'\n');
+        }
+        let hash = |filters: bool| -> Result<Vec<String>, String> {
+            let mut git = command(top);
+            git.arg("hash-object");
+            if !filters {
+                git.arg("--no-filters");
+            }
+            let out = safe_git::run_with_input(git.arg("--stdin-paths"), input.clone())?;
+            let shas: Vec<String> = String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if shas.len() == batch.len() {
+                Ok(shas)
+            } else {
+                Err("git hash-object returned the wrong number of ids".into())
+            }
+        };
+        let (raw, committed) = (hash(false)?, hash(true)?);
+        for ((path, head_sha, taken_sha), (raw, converted)) in
+            batch.iter().zip(raw.iter().zip(&committed))
+        {
+            if raw != taken_sha || converted != head_sha {
+                differ.push((*path).clone());
+            }
+        }
+    }
+    differ.sort();
+    Ok((head, differ))
+}
+
+/// The snapshot `ours` of the working tree at `top` as git would commit it: a file that differs
+/// from HEAD's blob only by the repository's own conversions (a text file checked out with CRLF
+/// under `core.autocrlf=true`, whose blob holds LF) takes HEAD's blob. Merged against a base
+/// and a tip that are git commits, the bytes on disk would otherwise make every such file a
+/// change of this side, and a file the other side changed a conflict. Other files are kept as
+/// they are: a file edited and not committed keeps its bytes (CRLF), so where the other side
+/// changed it too, the merge reports a conflict git would have merged (a known limit, on the
+/// safe side; a sync refuses uncommitted work anyway), and a file a filter cleans (git-lfs) is
+/// merged as it is on disk. `index` is a temporary index for the commit, when one is needed.
+pub(crate) fn as_committed(top: &Path, ours: &Snapshot, index: &Path) -> Result<Snapshot, String> {
+    let same = || Snapshot {
+        commit: ours.commit.clone(),
+        files: ours.files.clone(),
+    };
+    if safe_git::head(top).is_none() {
+        return Ok(same());
+    }
+    let (head, differ) = against_head(top, &ours.files)?;
+    let differ: BTreeSet<&String> = differ.iter().collect();
+    let converted: Vec<&String> = ours
+        .files
+        .iter()
+        .filter(|(path, entry)| {
+            !differ.contains(path)
+                && head
+                    .get(*path)
+                    .is_some_and(|committed| committed.sha != entry.sha)
+        })
+        .map(|(path, _)| path)
+        .collect();
+    // A file a filter cleans (git-lfs) would have its committed form, not its content, written
+    // back by a merge that changes it: it is merged as it is on disk, as before.
+    let filtered = with_filter(top, &converted)?;
+    let mut files = ours.files.clone();
+    for path in converted {
+        if filtered.contains(path) {
+            continue;
+        }
+        if let (Some(entry), Some(committed)) = (files.get_mut(path), head.get(path)) {
+            entry.sha.clone_from(&committed.sha);
+        }
+    }
+    if files == ours.files {
+        return Ok(same());
+    }
+    let tree = checkpoints::write_tree(top, &files, index)?;
+    let commit = checkpoints::commit_tree(top, &tree, None, "Imperium merge snapshot")?;
+    Ok(Snapshot { commit, files })
+}
+
+/// The paths among `paths` that a `filter` attribute names a filter for (`git check-attr`).
+fn with_filter(top: &Path, paths: &[&String]) -> Result<BTreeSet<String>, String> {
+    let mut found = BTreeSet::new();
+    for batch in paths.chunks(256) {
+        let mut input = Vec::new();
+        for path in batch {
+            input.extend_from_slice(path.as_bytes());
+            input.push(0);
+        }
+        let out = safe_git::run_with_input(
+            command(top).args(["check-attr", "-z", "--stdin", "filter"]),
+            input,
+        )?;
+        // Records of three fields: the path, the attribute's name, its value.
+        let fields: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
+        for record in fields.chunks(3) {
+            if let [path, _, value] = record
+                && !matches!(*value, b"unspecified" | b"unset")
+            {
+                found.insert(String::from_utf8_lossy(path).into_owned());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The files the working tree should hold after a merge worked out from `committed` (the disk's
+/// snapshot `disk` as git would commit it, [`as_committed`]) gave `merged`: the disk's files with
+/// only the merge's own changes made, so a file it does not change keeps its bytes on disk.
+pub(crate) fn onto_disk(disk: &Files, committed: &Files, merged: &Files) -> Files {
+    let mut target = disk.clone();
+    for path in checkpoints::differing(committed, merged) {
+        match merged.get(&path) {
+            Some(entry) => {
+                target.insert(path, entry.clone());
+            }
+            None => {
+                target.remove(&path);
+            }
+        }
+    }
+    target
 }
 
 /// Deletes the base refs of branch session `branch` in the repository at `top`.
@@ -909,5 +1076,121 @@ mod tests {
         assert!(uncommitted(&top).unwrap().is_empty());
         std::fs::write(top.join("a.txt"), "edited\n").unwrap();
         assert_eq!(uncommitted(&top).unwrap(), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_tree_checked_out_with_crlf_merges_a_commit_as_git_would_commit_it() {
+        let (dir, top) = repo();
+        let index = dir.path().join("merge-index.tmp");
+        let base = git(&top, &["rev-parse", "HEAD"]);
+        // The other side changes a.txt in a commit.
+        std::fs::write(top.join("a.txt"), "a moved on\n").unwrap();
+        git(&top, &["commit", "-q", "-am", "moved on"]);
+        let theirs = git(&top, &["rev-parse", "HEAD"]);
+        git(&top, &["reset", "-q", "--hard", &base]);
+        // This side is HEAD, checked out with CRLF: its bytes are not HEAD's blobs.
+        git(&top, &["config", "core.autocrlf", "true"]);
+        for name in ["a.txt", "b.txt"] {
+            std::fs::remove_file(top.join(name)).unwrap();
+        }
+        git(&top, &["checkout", "--", "a.txt", "b.txt"]);
+        assert_eq!(std::fs::read(top.join("a.txt")).unwrap(), b"a.txt base\r\n");
+        let ours = snapshot(&top, &index).unwrap();
+        assert!(matches!(
+            three_way(&top, &base, &ours.commit, &theirs).unwrap(),
+            Outcome::Conflicts(_)
+        ));
+
+        let committed = as_committed(&top, &ours, &index).unwrap();
+        assert_eq!(
+            committed.files,
+            checkpoints::commit_files(&top, &base).unwrap()
+        );
+        let Outcome::Clean { tree, changed, .. } =
+            three_way(&top, &base, &committed.commit, &theirs).unwrap()
+        else {
+            panic!("a clean merge");
+        };
+        assert_eq!(changed, ["a.txt"]);
+        // Only the merge's own change is written; b.txt keeps its CRLF.
+        let merged = checkpoints::commit_files(&top, &tree).unwrap();
+        let target = onto_disk(&ours.files, &committed.files, &merged);
+        assert_eq!(checkpoints::differing(&ours.files, &target), ["a.txt"]);
+        let tree = checkpoints::write_tree(&top, &target, &index).unwrap();
+        assert_eq!(apply(&top, &ours.files, &tree).unwrap(), ["a.txt"]);
+        assert_eq!(std::fs::read(top.join("a.txt")).unwrap(), b"a moved on\n");
+        assert_eq!(std::fs::read(top.join("b.txt")).unwrap(), b"b.txt base\r\n");
+    }
+
+    #[test]
+    fn a_staged_submodule_bump_is_a_difference_and_is_not_hashed() {
+        let (dir, top) = repo();
+        let index = dir.path().join("merge-index.tmp");
+        let one = git(&top, &["rev-parse", "HEAD"]);
+        // A submodule's folder on disk: hashing its path would fail.
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        std::fs::write(top.join("sub/x.txt"), "x\n").unwrap();
+        let link = |commit: &str| format!("160000,{commit},sub");
+        git(&top, &["update-index", "--add", "--cacheinfo", &link(&one)]);
+        git(&top, &["commit", "-q", "-m", "sub"]);
+        let two = git(&top, &["rev-parse", "HEAD"]);
+        git(&top, &["update-index", "--cacheinfo", &link(&two)]);
+
+        let ours = snapshot(&top, &index).unwrap();
+        assert_eq!(ours.files["sub"].sha, two);
+        assert_eq!(differs_from_head(&top, &ours.files).unwrap(), ["sub"]);
+        let committed = as_committed(&top, &ours, &index).unwrap();
+        assert_eq!(committed.files, ours.files);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_pointed_elsewhere_is_a_difference_and_is_not_hashed() {
+        let (dir, top) = repo();
+        let index = dir.path().join("merge-index.tmp");
+        std::os::unix::fs::symlink("a.txt", top.join("l")).unwrap();
+        git(&top, &["add", "l"]);
+        git(&top, &["commit", "-q", "-m", "link"]);
+        // Now to a folder: hashing the path would follow the link and fail.
+        std::fs::create_dir_all(top.join("d")).unwrap();
+        std::fs::write(top.join("d/x.txt"), "x\n").unwrap();
+        std::fs::remove_file(top.join("l")).unwrap();
+        std::os::unix::fs::symlink("d", top.join("l")).unwrap();
+
+        let ours = snapshot(&top, &index).unwrap();
+        assert!(
+            differs_from_head(&top, &ours.files)
+                .unwrap()
+                .contains(&"l".to_string())
+        );
+        let committed = as_committed(&top, &ours, &index).unwrap();
+        assert_eq!(committed.files["l"], ours.files["l"]);
+    }
+
+    #[test]
+    fn a_file_a_filter_cleans_is_merged_as_it_is_on_disk() {
+        let (dir, top) = repo();
+        let index = dir.path().join("merge-index.tmp");
+        // As git-lfs marks its files. A filter no config defines (git-lfs would turn the file
+        // into a pointer here, which differs anyway) leaves only the line endings converted.
+        std::fs::write(top.join(".gitattributes"), "a.txt filter=unconfigured\n").unwrap();
+        git(&top, &["add", ".gitattributes"]);
+        git(&top, &["commit", "-q", "-m", "attributes"]);
+        let head = checkpoints::commit_files(&top, "HEAD").unwrap();
+        git(&top, &["config", "core.autocrlf", "true"]);
+        for name in ["a.txt", "b.txt"] {
+            std::fs::remove_file(top.join(name)).unwrap();
+        }
+        git(&top, &["checkout", "--", "a.txt", "b.txt"]);
+        assert_eq!(std::fs::read(top.join("b.txt")).unwrap(), b"b.txt base\r\n");
+
+        let ours = snapshot(&top, &index).unwrap();
+        let committed = as_committed(&top, &ours, &index).unwrap();
+        assert_eq!(committed.files["b.txt"], head["b.txt"], "converted back");
+        assert_eq!(
+            committed.files["a.txt"], ours.files["a.txt"],
+            "kept as on disk"
+        );
+        assert_ne!(committed.files["a.txt"], head["a.txt"]);
     }
 }

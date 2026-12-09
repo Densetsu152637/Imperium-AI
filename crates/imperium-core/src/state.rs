@@ -131,6 +131,7 @@ mod session_search;
 mod sessions;
 mod titles;
 mod workspaces;
+mod worktree_pane;
 pub(crate) use archive::ArchiveError;
 pub(crate) use workspaces::ROOT_SETTING as WORKSPACES_ROOT_SETTING;
 

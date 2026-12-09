@@ -46,6 +46,7 @@ mod session_control;
 mod sessions;
 mod system;
 mod terminal;
+mod worktrees;
 
 pub use agent_files::*;
 pub use api::*;
@@ -73,3 +74,4 @@ pub use session_control::*;
 pub use sessions::*;
 pub use system::*;
 pub use terminal::*;
+pub use worktrees::*;

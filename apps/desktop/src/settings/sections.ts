@@ -1,6 +1,6 @@
 // The sections of the Settings window, their order and icons.
 
-import { Archive, Bell, Bot, Brain, Clock, Cpu, Download, Feather, Gauge, Globe, HardDrive, Image, Info, Keyboard, KeyRound, LayoutGrid, MemoryStick, MessageSquare, Network, Palette, PawPrint, Plug, Puzzle, Route, Server, Shield, ShieldCheck, SlidersHorizontal, Smartphone, Boxes, GitPullRequest, History, Workflow, type LucideIcon } from "lucide-react";
+import { Archive, Bell, Bot, Brain, Clock, Cpu, Download, Feather, Gauge, GitBranch, Globe, HardDrive, Image, Info, Keyboard, KeyRound, LayoutGrid, MemoryStick, MessageSquare, Network, Palette, PawPrint, Plug, Puzzle, Route, Server, Shield, ShieldCheck, SlidersHorizontal, Smartphone, Boxes, GitPullRequest, History, Workflow, type LucideIcon } from "lucide-react";
 
 export const CONFIG_SECTIONS: Record<string, string> = {
   agents: "Agents",
@@ -22,6 +22,7 @@ export const CONFIG_SECTIONS: Record<string, string> = {
   resume: "Resuming",
   sessions: "Sessions",
   workspaces: "Working folders",
+  worktrees: "Worktrees",
   daemon: "Network",
 };
 
@@ -91,6 +92,7 @@ export const SECTION_ICONS: Record<string, LucideIcon> = {
   "config:phone": Smartphone,
   "config:resume": Clock,
   "config:sessions": Archive,
+  "config:worktrees": GitBranch,
   "config:daemon": Network,
 };
 

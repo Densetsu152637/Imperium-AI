@@ -385,6 +385,13 @@ impl DaemonState {
         {
             tracing::warn!(path = %results.display(), %error, "could not delete the session's saved tool results");
         }
+        // So do the ejected scopes it kept (the same lifetime as the saved results).
+        let scopes = imperium_engine::scopes_dir(&sessions.join(format!("{id}.jsonl")));
+        if scopes.exists()
+            && let Err(error) = std::fs::remove_dir_all(&scopes)
+        {
+            tracing::warn!(path = %scopes.display(), %error, "could not delete the session's ejected scopes");
+        }
         let mut result = SessionDeleteResult::default();
         // The worktrees of its writer subagents go first (they were made from the session's
         // folders, which may be its own worktrees), on the same terms; branches stay.
@@ -521,6 +528,7 @@ impl DaemonState {
         for path in [
             imperium_engine::agents_dir(&journal),
             imperium_engine::results_dir(&journal),
+            imperium_engine::scopes_dir(&journal),
         ] {
             note(&path, std::fs::remove_dir_all(&path));
         }
@@ -838,7 +846,27 @@ impl DaemonState {
             .map_err(|error| format!("could not copy the session's saved tool results: {error}"))
     }
 
-    /// Deletes the folder of the tool results a session saved.
+    /// Gives `child` its own copy of the ejected scopes of session `parent` that `referenced`
+    /// names (see [`imperium_engine::inherit_scopes`]): the paths in the copies name the
+    /// child's saved results, so a recall in the child reads the child's own folder.
+    pub(crate) fn inherit_saved_scopes(
+        &self,
+        parent: &str,
+        child: &str,
+        referenced: &[&str],
+    ) -> Result<(), String> {
+        let sessions = self.paths.data_dir().join("sessions");
+        imperium_engine::inherit_scopes(
+            &sessions.join(format!("{parent}.jsonl")),
+            &sessions.join(format!("{child}.jsonl")),
+            parent,
+            child,
+            referenced,
+        )
+        .map_err(|error| format!("could not copy the session's ejected scopes: {error}"))
+    }
+
+    /// Deletes the folders of the tool results and the ejected scopes a session saved.
     pub(crate) fn forget_saved_results(&self, id: &str) {
         let journal = self
             .paths
@@ -846,6 +874,7 @@ impl DaemonState {
             .join("sessions")
             .join(format!("{id}.jsonl"));
         let _ = std::fs::remove_dir_all(imperium_engine::results_dir(&journal));
+        let _ = std::fs::remove_dir_all(imperium_engine::scopes_dir(&journal));
     }
 
     /// Starts a new session from session `id` as it was when its journal was `journal_bytes`
@@ -895,6 +924,7 @@ impl DaemonState {
                 referenced.push(given);
             }
             self.inherit_saved_results(id, &new_id, &referenced)?;
+            self.inherit_saved_scopes(id, &new_id, &referenced)?;
             if let Some(messages) = messages {
                 let messages = match String::from_utf8(messages) {
                     Ok(text) => rewrite_results_prefix(&text, id, &new_id).into_bytes(),

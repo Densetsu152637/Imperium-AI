@@ -698,3 +698,60 @@ async fn a_branch_keeps_its_own_copy_of_the_tool_results_its_conversation_points
     assert!(!parent_results.exists());
     assert!(child_results.join("1-grep.txt").is_file());
 }
+
+#[tokio::test]
+async fn a_branch_keeps_its_own_copy_of_the_ejected_scopes_its_conversation_names() {
+    let url = serve().await;
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), &url);
+    let mut connection = connect(&state).await;
+    let (session, _) = state
+        .create_session(&folder.path().display().to_string(), None)
+        .unwrap();
+    let id = session.id().to_string();
+    let sessions = imperium_config::Paths::under(home.path())
+        .data_dir()
+        .join("sessions");
+    let parent_scopes = sessions.join(format!("{id}.scopes"));
+    std::fs::create_dir_all(&parent_scopes).unwrap();
+    let file = |scope: u32, content: &str| {
+        serde_json::json!({
+            "v": 1, "id": scope, "kind": "explicit", "title": "t", "state": "ejected",
+            "opened_at_message": 1, "closed_at_message": 2, "untrusted": false,
+            "parts": [{"role": "tool", "tool_name": "grep", "arguments": null,
+                "content": content, "category": "tool_results",
+                "label": "workspace_file", "untrusted": false}],
+            "written_at": 1,
+        })
+        .to_string()
+    };
+    // Scope 1 holds a spill notice into the parent's results folder; scope 2 is ejected later.
+    let notice = format!("Full output saved to {id}.results/1-grep.txt");
+    std::fs::write(parent_scopes.join("1.json"), file(1, &notice)).unwrap();
+    std::fs::write(parent_scopes.join("2.json"), file(2, "after the branch")).unwrap();
+    // A message that carries the stub of scope 1, as an ejected conversation does.
+    session.send("[ejected: scope 1]".to_string()).unwrap();
+    after_turns(&state, &id, 1).await;
+
+    let branched: SessionBranchResult = serde_json::from_value(
+        call(&mut connection, "session.branch", json!({"session_id": id}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let child = branched.session_id;
+    let child_scopes = sessions.join(format!("{child}.scopes"));
+    let copied = std::fs::read_to_string(child_scopes.join("1.json")).unwrap();
+    assert!(
+        copied.contains(&format!("{child}.results/1-grep.txt")),
+        "{copied}"
+    );
+    assert!(!copied.contains(&format!("{id}.results")), "{copied}");
+    assert!(!child_scopes.join("2.json").exists());
+
+    // The parent can go: the branch's copy stays.
+    state.delete_session(&id, false).unwrap();
+    assert!(!parent_scopes.exists());
+    assert!(child_scopes.join("1.json").is_file());
+}
