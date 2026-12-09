@@ -625,7 +625,7 @@ pub fn substitute_arguments(text: &str, arguments: &str) -> String {
 
 /// `arguments` split into words as a shell would: on whitespace, with single or double quotes
 /// grouping words (the quotes are dropped).
-fn split_arguments(arguments: &str) -> Vec<String> {
+pub fn split_arguments(arguments: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;

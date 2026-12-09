@@ -182,6 +182,15 @@ pub struct SessionBuiltinParams {
 /// arguments filled in, and the skill's `allowed-tools` limit the turn. Skills hidden from slash
 /// commands (`user-invocable: false`), and those whose bare name a built-in command takes, are
 /// left out. Empty while the session is starting. Added in 0.87.
+///
+/// Since 0.88 the list also holds the prompts of the session's connected MCP servers, each named
+/// `mcp__<server>__<prompt>` with `kind` `mcp_prompt` and its declared arguments as the hint
+/// (`<required> [optional]`). A message that starts with one is sent as written too, and when
+/// the user typed it (`typed`, as for a skill) the daemon asks the server for the prompt
+/// (`prompts/get`), filling its arguments from the words that follow in order; what the server
+/// returns is the user's turn, framed as untrusted server content. A message not marked `typed`
+/// reaches the model as written and the server is not asked. A built-in command and a skill the
+/// user may invoke keep their names over a prompt of the same one, so that prompt is left out.
 #[derive(Debug)]
 pub struct SessionSkills;
 
@@ -214,8 +223,24 @@ pub struct SessionSkill {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub argument_hint: Option<String>,
-    /// Where it came from: `user`, `project`, `plugin:<name>`, ...
+    /// Where it came from: `user`, `project`, `plugin:<name>`, ... or `mcp:<server>` for an MCP
+    /// prompt.
     pub origin: String,
+    /// What it is; absent (an older daemon, or a skill) means a skill. Added in 0.88.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kind: Option<SessionSkillKind>,
+}
+
+/// What a `session.skills` entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum SessionSkillKind {
+    /// A skill.
+    Skill,
+    /// A prompt of a connected MCP server.
+    McpPrompt,
 }
 
 /// `voice.transcribe`: turns recorded speech into text through `[media.transcription]` (an

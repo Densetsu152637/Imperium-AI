@@ -708,6 +708,20 @@ impl Session {
             .unwrap_or_default()
     }
 
+    /// The MCP prompts the user may invoke here as `/mcp__<server>__<prompt>`, for completion;
+    /// empty until the session's task has started and its servers have connected. A prompt
+    /// whose name a built-in command or a skill the user may invoke has is left out, as is all
+    /// but the first of several prompts with one name.
+    pub fn slash_prompts(&self) -> Vec<imperium_api::PromptInfo> {
+        self.shared
+            .0
+            .get()
+            .map(|shared| {
+                crate::skill_invocation::slash_prompts(&shared.tools, &shared.extensions.skills)
+            })
+            .unwrap_or_default()
+    }
+
     /// The id of the message (as [`send_message`](Self::send_message) returned it) the root
     /// agent is handling now, from when it leaves the queue until its turn ends; `None` between
     /// turns.
@@ -2347,16 +2361,17 @@ impl Shared {
             self.emitter
                 .emit(ROOT_AGENT, SessionEvent::Notice { message });
         };
-        // A skill the user invokes by name (`/<skill>`) comes before a command file of the
-        // same name, as in Claude Code. Only the user's own message is expanded: a brief or
-        // suggestion an agent wrote that starts with `/` reaches the model as written, so it
-        // can neither invoke a user-only skill nor narrow the session's tools.
-        let slash = if user_typed {
-            crate::skill_invocation::invoked(&self.extensions.skills, &text)
-        } else {
-            None
-        };
-        let invoked = match slash {
+        // Only the user's own message is expanded: a brief or suggestion an agent wrote that
+        // starts with `/` reaches the model as written, so it can neither invoke a user-only
+        // skill, narrow the session's tools, nor have an MCP server's prompt fetched and framed
+        // as the task the user chose.
+        if !user_typed {
+            return self.submit_prompt(text, None).await;
+        }
+        // A skill the user invokes by name (`/<skill>`) comes before an MCP server's prompt
+        // (`/mcp__<server>__<prompt>`), and both before a command file of the same name, as in
+        // Claude Code.
+        let invoked = match crate::skill_invocation::invoked(&self.extensions.skills, &text) {
             Some(Ok(invoked)) => Some(invoked),
             Some(Err(error)) => {
                 notice(error);
@@ -2364,17 +2379,51 @@ impl Shared {
             }
             None => None,
         };
-        let text = match &invoked {
-            Some(invoked) => invoked.prompt.clone(),
-            None if !user_typed => text,
-            None => match imperium_extensions::commands::expand(&self.extensions.commands, &text) {
-                Some(Ok(expanded)) => expanded,
+        let prompted = if invoked.is_none() {
+            match crate::skill_invocation::invoked_prompt(
+                &self.tools,
+                &self.extensions.skills,
+                &text,
+            )
+            .await
+            {
+                Some(Ok(turn)) => Some(turn),
                 Some(Err(error)) => {
                     notice(error);
                     return None;
                 }
-                None => text,
-            },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let text = match (&invoked, prompted) {
+            (Some(invoked), _) => invoked.prompt.clone(),
+            (None, Some(turn)) => turn,
+            (None, None) => {
+                match imperium_extensions::commands::expand(&self.extensions.commands, &text) {
+                    Some(Ok(expanded)) => expanded,
+                    Some(Err(error)) => {
+                        notice(error);
+                        return None;
+                    }
+                    None => text,
+                }
+            }
+        };
+        self.submit_prompt(text, invoked).await
+    }
+
+    /// Runs `prompt.submit` hooks on the (expanded) message, and applies the skill the user
+    /// invoked when the message goes on. `None` when a hook blocked it; the user is told why.
+    async fn submit_prompt(
+        &self,
+        text: String,
+        invoked: Option<crate::skill_invocation::Invoked>,
+    ) -> Option<String> {
+        let notice = |message: String| {
+            self.emitter
+                .emit(ROOT_AGENT, SessionEvent::Notice { message });
         };
         let outcome = self
             .hook_rewriting_in(

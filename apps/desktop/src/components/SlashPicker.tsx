@@ -3,7 +3,7 @@
 // drives it (arrow keys, Enter or Tab, Esc), so this is a listbox the field points at with
 // `aria-activedescendant`, like the `@` mention picker.
 
-import { BookOpen, Play } from "lucide-react";
+import { BookOpen, Play, Plug } from "lucide-react";
 
 import type { SlashOption } from "../sessions/slash";
 
@@ -19,7 +19,7 @@ export const slashOptionId = (id: string, index: number) => `${id}-slash-${index
 
 export function SlashPicker({ id, options, index, onChoose, onHover }: Props) {
   return (
-    <ul className="mention-picker" id={id} role="listbox" aria-label="Commands and skills">
+    <ul className="mention-picker" id={id} role="listbox" aria-label="Commands, skills and MCP prompts">
       {options.map((option, position) => (
         <li
           key={`${option.kind}:${option.name}`}
@@ -35,7 +35,13 @@ export function SlashPicker({ id, options, index, onChoose, onHover }: Props) {
           }}
           onMouseMove={() => position !== index && onHover(position)}
         >
-          {option.kind === "skill" ? <BookOpen aria-label="Skill" /> : <Play aria-label="Command" />}
+          {option.kind === "skill" ? (
+            <BookOpen aria-label="Skill" />
+          ) : option.kind === "mcp-prompt" ? (
+            <Plug aria-label="MCP prompt" />
+          ) : (
+            <Play aria-label="Command" />
+          )}
           <span className="mention-name">
             /{option.name}
             {option.argumentHint && <span className="muted"> {option.argumentHint}</span>}

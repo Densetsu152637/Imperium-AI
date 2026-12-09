@@ -1132,7 +1132,28 @@ fn slash_skills(
                 description: skill.description,
                 argument_hint: skill.argument_hint,
                 origin: skill.origin,
+                kind: None,
             })
+            .chain(session.slash_prompts().into_iter().map(|prompt| {
+                let hint: Vec<String> = prompt
+                    .arguments
+                    .iter()
+                    .map(|argument| {
+                        if argument.required {
+                            format!("<{}>", argument.name)
+                        } else {
+                            format!("[{}]", argument.name)
+                        }
+                    })
+                    .collect();
+                imperium_protocol::methods::SessionSkill {
+                    name: prompt.command,
+                    description: prompt.description,
+                    argument_hint: (!hint.is_empty()).then(|| hint.join(" ")),
+                    origin: format!("mcp:{}", prompt.server),
+                    kind: Some(imperium_protocol::methods::SessionSkillKind::McpPrompt),
+                }
+            }))
             .collect(),
     }
 }

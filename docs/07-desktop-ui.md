@@ -1973,6 +1973,7 @@ queued (even with Ctrl+Shift+Enter), since it starts a turn of its own: the daem
 the skill's instructions with the arguments filled in, and the skill's `allowed-tools` limit that
 turn. A built-in command keeps its name over a skill of the same one; see
 [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented).
+The picker also lists the prompts of the session's connected MCP servers after the skills, as `/mcp__<server>__<prompt>` with the prompt's declared arguments as the hint (a plug icon); they are sent as ordinary messages and queued the same way, and the daemon fills the prompt's arguments from the words that follow and sends what the server returns as the turn, framed as untrusted (see [06](06-extensibility.md#mcp-prompts-as-slash-commands-implemented)). A built-in command and a skill keep their names over a prompt.
 
 #### Images for a model that cannot see them (implemented)
 
