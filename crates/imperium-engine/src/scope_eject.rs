@@ -270,7 +270,7 @@ pub(crate) fn clean_body(text: &str) -> String {
 /// `text` as one line for an attribute or an index line: cleaned, without quotes, bars or
 /// backslashes, its whitespace collapsed, at most `max` characters.
 pub(crate) fn clean_line(text: &str, max: usize) -> String {
-    let cleaned: String = clean_body(text)
+    let cleaned: String = clean_body(&text.replace('"', " "))
         .chars()
         .map(|c| {
             if matches!(c, '"' | '|' | '\\') || c.is_whitespace() {
