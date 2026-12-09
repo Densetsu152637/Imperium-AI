@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::subagent_result::SubagentResult;
+
 /// Notification method carrying [`SessionEventParams`].
 pub const SESSION_EVENT: &str = "session.event";
 
@@ -70,6 +72,11 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         arguments: Option<String>,
+        /// For a call a `run_script` program made: the id of that program's own call. Absent
+        /// for every other call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        parent_call_id: Option<String>,
     },
     /// A tool call needs the user's approval; answer with `session.respond`.
     PermissionRequested {
@@ -88,6 +95,14 @@ pub enum SessionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         user_only: Option<bool>,
+    },
+    /// The daemon took a permission request back unanswered (a `run_script` program waited too
+    /// long for it): the call was denied, and a `session.respond` for the request is now
+    /// refused as expired.
+    PermissionWithdrawn {
+        #[ts(type = "number")]
+        request_id: u64,
+        reason: String,
     },
     /// A tool call finished, failed, or was denied. `output` is truncated for display.
     ToolFinished {
@@ -187,6 +202,11 @@ pub enum SessionEvent {
         report: String,
         usage: TokenUsage,
         cost_usd: Option<f64>,
+        /// The structured result (`doctrine-result/1`) its final message ended with, when it
+        /// held a valid one; absent otherwise. Boxed so the event stays small.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        result: Option<Box<SubagentResult>>,
         /// When it happened, in milliseconds since the Unix epoch; absent in older journals.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(as = "Option<f64>", optional)]
@@ -336,6 +356,12 @@ pub enum SessionEvent {
         agent_id: String,
         model: String,
         reason: LocalWaitReason,
+        /// For `slot`: how many of the model's slots calls hold now, so a client can say
+        /// "waiting for a context slot: 3 in use". Sent again when the count changes while the
+        /// call still waits. Absent for any other reason, and from an older daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        slots_in_use: Option<u32>,
     },
     /// The wait ended and the turn continues.
     Resumed {},
@@ -526,6 +552,13 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<Attachment>>", optional)]
     pub attachments: Vec<Attachment>,
+    /// A person typed it in one of their own clients (`session.send` with `typed`), so a
+    /// leading `/<skill>` or `/<command>` is expanded when it starts a turn. False for text
+    /// the daemon or an agent wrote (a brief for a session an agent starts, an initiative
+    /// suggestion, a message to a persistent agent), which reaches the model as written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub user_typed: bool,
 }
 
 /// A file attached to a user message: staged with `session.attach`, then sent with
@@ -942,7 +975,7 @@ mod tests {
         );
         let old: QueuedMessage =
             serde_json::from_value(json!({"id": "q1", "text": "hi", "steer": false})).unwrap();
-        assert!(old.attachments.is_empty());
+        assert!(old.attachments.is_empty() && !old.user_typed);
         let minimal: Attachment = serde_json::from_value(json!({
             "id": "a2", "name": "notes.txt", "kind": "text", "mime": "text/plain",
             "size": 3, "path": "/p/notes.txt"
@@ -960,6 +993,7 @@ mod tests {
             agent_id: None,
             confirm_budget: None,
             attachments: vec![attachment()],
+            typed: true,
         };
         let wire = serde_json::to_value(&params).unwrap();
         assert_eq!(wire["attachments"][0]["id"], "a1");
@@ -970,6 +1004,43 @@ mod tests {
         let bare: crate::methods::SessionSendParams =
             serde_json::from_value(json!({"session_id": "s1", "text": "hi"})).unwrap();
         assert!(bare.attachments.is_empty());
+        // Left out, a message is not one a person typed: no `/` expansion.
+        assert!(!bare.typed);
+    }
+
+    #[test]
+    fn a_program_calls_parent_and_a_withdrawn_request_are_additive() {
+        let started = SessionEvent::ToolStarted {
+            call_id: "c1:1".into(),
+            tool: "read_file".into(),
+            summary: "read a.txt".into(),
+            arguments: None,
+            parent_call_id: Some("c1".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&started).unwrap(),
+            json!({"type":"tool_started","call_id":"c1:1","tool":"read_file","summary":"read a.txt","parent_call_id":"c1"})
+        );
+        // History recorded before the field existed reads back without it.
+        let old: SessionEvent = serde_json::from_value(
+            json!({"type":"tool_started","call_id":"c","tool":"t","summary":"s"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            SessionEvent::ToolStarted {
+                parent_call_id: None,
+                ..
+            }
+        ));
+        let withdrawn = SessionEvent::PermissionWithdrawn {
+            request_id: 7,
+            reason: "the program waited too long for approval".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&withdrawn).unwrap(),
+            json!({"type":"permission_withdrawn","request_id":7,"reason":"the program waited too long for approval"})
+        );
     }
 
     #[test]

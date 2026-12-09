@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 
 use crate::ResolvedModel;
 use crate::agent::effective_call;
-use crate::agents::{AgentKind, Frozen};
+use crate::agents::{AgentKind, Frozen, ProgramCall};
 use crate::breakdown::estimate_tokens;
 use crate::session::{Shared, lock};
 
@@ -259,8 +259,14 @@ fn failed_result(content: &str) -> bool {
         || content.starts_with("The session is in plan mode")
 }
 
-/// The tool calls of `conversation` with their results, in order.
-fn tool_calls(conversation: &[ChatMessage]) -> Vec<(String, serde_json::Value, bool)> {
+/// The tool calls of `conversation` with their results, in order. The calls a `run_script`
+/// program made (`programs`, from [`crate::agents::AgentStore::program_calls`]) follow the
+/// program's own call; those of a program no longer in the conversation (compacted away) are
+/// left out, as the direct calls compacted with it are.
+fn tool_calls(
+    conversation: &[ChatMessage],
+    programs: &[ProgramCall],
+) -> Vec<(String, serde_json::Value, bool)> {
     let results: HashMap<&str, &str> = conversation
         .iter()
         .filter_map(|message| match message {
@@ -285,16 +291,25 @@ fn tool_calls(conversation: &[ChatMessage]) -> Vec<(String, serde_json::Value, b
                 .get(call.id.as_str())
                 .is_some_and(|content| !failed_result(content));
             calls.push((call.function.name.clone(), arguments, worked));
+            calls.extend(
+                programs
+                    .iter()
+                    .filter(|inner| inner.parent == call.id)
+                    .map(|inner| (inner.tool.clone(), inner.arguments.clone(), inner.ok)),
+            );
         }
     }
     calls
 }
 
 /// Whether outside material is in the conversation: web results, and results of MCP or plugin
-/// tools.
-pub(crate) fn untrusted_of(conversation: &[ChatMessage]) -> KnowledgeUntrusted {
+/// tools, whether called directly or by a program (`programs`).
+pub(crate) fn untrusted_of(
+    conversation: &[ChatMessage],
+    programs: &[ProgramCall],
+) -> KnowledgeUntrusted {
     let mut untrusted = KnowledgeUntrusted::default();
-    for (name, _, _) in tool_calls(conversation) {
+    for (name, _, _) in tool_calls(conversation, programs) {
         if name == "web_search" || name == "web_fetch" || name.starts_with("browser_") {
             untrusted.web = true;
         }
@@ -305,17 +320,18 @@ pub(crate) fn untrusted_of(conversation: &[ChatMessage]) -> KnowledgeUntrusted {
     untrusted
 }
 
-/// What the agent read, from the conversation's successful tool calls, newest first, at most
-/// 50; and how many more there were. Files carry the size and modified time they have now; one
+/// What the agent read, from the conversation's successful tool calls and those its programs
+/// made (`programs`), newest first, at most 50; and how many more there were. Files carry the size and modified time they have now; one
 /// modified after `since_ms` (when the agent's last turn started) may have changed after it was
 /// read, so it is marked stale from the start.
 pub(crate) fn sources_of(
     workspace: &Workspace,
     conversation: &[ChatMessage],
+    programs: &[ProgramCall],
     since_ms: u64,
 ) -> (Vec<KnowledgeSource>, u32) {
     let mut found: Vec<KnowledgeSource> = Vec::new();
-    for (name, arguments, worked) in tool_calls(conversation).into_iter().rev() {
+    for (name, arguments, worked) in tool_calls(conversation, programs).into_iter().rev() {
         if !worked {
             continue;
         }
@@ -561,9 +577,11 @@ pub(crate) fn promote(
         ));
     }
     check_slot_share(shared, &cards, &model, context)?;
+    let programs = shared.agents.program_calls(agent_id);
     let (sources, more_sources) = sources_of(
         &shared.workspace,
         &conversation,
+        &programs,
         shared.agents.turn_started_ms(agent_id),
     );
     let stale_fraction = stale_share(&sources);
@@ -575,7 +593,7 @@ pub(crate) fn promote(
         topic: topic.to_string(),
         sources,
         more_sources,
-        untrusted: untrusted_of(&conversation),
+        untrusted: untrusted_of(&conversation, &programs),
         context_tokens: context,
         context_window: Some(window),
         est_question_cost: question_cost(context, None, &model, false),
@@ -817,13 +835,15 @@ pub(crate) fn finished(shared: &Arc<Shared>, agent_id: &str, ok: bool) {
         ));
         return;
     }
+    let programs = shared.agents.program_calls(agent_id);
     let (sources, more_sources) = sources_of(
         &shared.workspace,
         &conversation,
+        &programs,
         shared.agents.turn_started_ms(agent_id),
     );
     let stale_fraction = stale_share(&sources);
-    let untrusted = untrusted_of(&conversation);
+    let untrusted = untrusted_of(&conversation, &programs);
     shared.agents.refreeze(agent_id, frozen);
     lane.busy.send_replace(false);
     let updated = shared.agents.update_knowledge(agent_id, |card| {
@@ -1671,19 +1691,76 @@ mod read_back_tests {
     fn a_call_tool_call_counts_as_the_tool_it_ran() {
         let args = serde_json::json!({"url": "https://example.com"});
         for result in ["page text", "error: no route"] {
-            let proxied = tool_calls(&conversation(
-                test_proxied("c1", "web_fetch", args.clone()),
-                result,
-            ));
-            let direct = tool_calls(&conversation(
-                test_call("c1", "web_fetch", &args.to_string()),
-                result,
-            ));
+            let proxied = tool_calls(
+                &conversation(test_proxied("c1", "web_fetch", args.clone()), result),
+                &[],
+            );
+            let direct = tool_calls(
+                &conversation(test_call("c1", "web_fetch", &args.to_string()), result),
+                &[],
+            );
             assert_eq!(proxied, direct);
             assert_eq!(proxied[0].0, "web_fetch");
             assert_eq!(proxied[0].2, !result.starts_with("error:"));
         }
         let web = conversation(test_proxied("c1", "web_fetch", args), "page text");
-        assert!(untrusted_of(&web).web);
+        assert!(untrusted_of(&web, &[]).web);
+    }
+
+    #[test]
+    fn the_calls_a_program_made_count_as_what_the_agent_read() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("notes.txt"), "kept").unwrap();
+        let workspace = Workspace::new(project.path()).unwrap();
+        // The conversation holds only the program's own call; what it read is recorded apart.
+        let program = conversation(
+            test_call("c1", "run_script", r#"{"code":"print(1)"}"#),
+            "(2 tool calls: web_fetch ×1, read_file ×1)",
+        );
+        let inner = |tool: &str, arguments: serde_json::Value, ok: bool| ProgramCall {
+            parent: "c1".into(),
+            tool: tool.into(),
+            arguments,
+            ok,
+        };
+        let programs = vec![
+            inner(
+                "web_fetch",
+                serde_json::json!({"url": "https://example.com"}),
+                true,
+            ),
+            inner("read_file", serde_json::json!({"path": "notes.txt"}), true),
+            // A call that failed was not read.
+            inner(
+                "read_file",
+                serde_json::json!({"path": "missing.txt"}),
+                false,
+            ),
+            // A program no longer in the conversation (compacted away) counts for nothing.
+            ProgramCall {
+                parent: "gone".into(),
+                ..inner("mcp__server__tool", serde_json::json!({}), true)
+            },
+        ];
+        // Without the program's calls the agent read nothing from outside.
+        assert!(!untrusted_of(&program, &[]).web);
+        let untrusted = untrusted_of(&program, &programs);
+        assert!(untrusted.web);
+        assert!(!untrusted.tools);
+        let (sources, more) = sources_of(&workspace, &program, &programs, 0);
+        assert_eq!(more, 0);
+        let targets: Vec<(KnowledgeSourceKind, &str)> = sources
+            .iter()
+            .map(|source| (source.kind, source.target.as_str()))
+            .collect();
+        // Newest first: the read came after the fetch.
+        assert_eq!(
+            targets,
+            vec![
+                (KnowledgeSourceKind::File, "notes.txt"),
+                (KnowledgeSourceKind::Url, "https://example.com"),
+            ]
+        );
+        assert_eq!(sources[0].size, Some(4));
     }
 }

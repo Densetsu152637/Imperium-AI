@@ -780,6 +780,10 @@ fn links_in_every_form_are_defanged() {
         assert!(!out.contains(bad), "{bad} in {out}");
     }
     assert!(out.contains("Vec<T> and a < b > c stay."));
+    // A one-letter generic is not a scheme (CommonMark needs two to 32 characters).
+    let generic = "pub fn split<P: Pattern>(&self, pat: P)";
+    assert_eq!(text::sanitise(generic), generic);
+    assert!(!text::sanitise("<ab:x>").contains("<ab:"));
 }
 
 #[test]

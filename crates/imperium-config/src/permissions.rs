@@ -11,6 +11,21 @@
 //!   { tool = "*", pattern = "**/.env", action = "deny" },
 //! ]
 //! ```
+//!
+//! The same table also takes Claude Code's three rule lists and its folder list, read in every
+//! scope beside the older `rules`:
+//!
+//! ```toml
+//! [permissions]
+//! allow = ["Bash(cargo test *)", "Read(~/.cargo/**)", "WebFetch(domain:docs.rs)"]
+//! ask = ["Bash(git push *)"]
+//! deny = ["Read(./.env)", "Bash(cargo publish *)"]
+//! additionalDirectories = ["~/.rustup"]
+//! ```
+//!
+//! The lists are kept as the text written. They are checked and matched by `imperium-policy`,
+//! which this crate does not depend on. Evaluation does not use them yet: the older `rules` still
+//! decide, and `imperium permissions migrate --dry-run` reports what the lists would be.
 
 use imperium_api::{PathGrant, PathMode, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 use serde::{Deserialize, Serialize};
@@ -25,6 +40,20 @@ use crate::{Paths, SetError};
 pub struct PermissionSettings {
     pub grants: Vec<PathGrant>,
     pub rules: Vec<PermissionRule>,
+    /// Claude Code's `allow` list (`Bash(cargo test *)`), as written.
+    pub allow: Vec<String>,
+    /// Claude Code's `ask` list, as written.
+    pub ask: Vec<String>,
+    /// Claude Code's `deny` list, as written.
+    pub deny: Vec<String>,
+    /// Folders the agent may read and write beside the environment's own (`~` is the home
+    /// folder), as Claude Code's `additionalDirectories`.
+    #[serde(rename = "additionalDirectories", alias = "additional_directories")]
+    pub additional_directories: Vec<String>,
+    /// Allow rules converted from an older `rules` entry that would allow more than the entry did,
+    /// or let a command run any code: kept, shown in the migration report, and not applied until
+    /// the user moves one to `allow`.
+    pub needs_review: Vec<String>,
     /// The permission mode new sessions start in (`ask`, `default`, `auto`, `accept_edits`,
     /// `plan`, `full`); each session can change its own.
     pub mode: PermissionMode,
@@ -88,6 +117,55 @@ pub fn save_permissions(
                 table.remove(key);
             } else {
                 table.insert(key, Item::Value(Value::Array(multiline(list))));
+            }
+        }
+        if table.is_empty() {
+            document.remove("permissions");
+        }
+        Ok(())
+    })?;
+    Ok(config.settings().map_err(SetError::Rejected)?.permissions)
+}
+
+/// The keys of the new-shape lists, in the order they are written.
+const LIST_KEYS: [&str; 5] = [
+    "allow",
+    "ask",
+    "deny",
+    "additionalDirectories",
+    "needs_review",
+];
+
+/// Replaces the user file's `[permissions]` rule lists (`allow`, `ask`, `deny`,
+/// `additionalDirectories`, `needs_review`; an empty list removes its key) and nothing else:
+/// grants, the older `rules`, the mode, `[permissions.auto]`, comments and unknown keys stay as
+/// they are. Returns the permissions as loaded back.
+pub fn save_permission_lists(
+    paths: &Paths,
+    permissions: &PermissionSettings,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<PermissionSettings, SetError> {
+    let config = edit_user_file(paths, env, |document| {
+        if document.get("permissions").is_none() {
+            document.insert("permissions", Item::Table(Table::new()));
+        }
+        let table = document
+            .get_mut("permissions")
+            .and_then(Item::as_table_like_mut)
+            .ok_or("permissions in the user config is not a table")?;
+        let lists = [
+            &permissions.allow,
+            &permissions.ask,
+            &permissions.deny,
+            &permissions.additional_directories,
+            &permissions.needs_review,
+        ];
+        for (key, list) in LIST_KEYS.into_iter().zip(lists) {
+            if list.is_empty() {
+                table.remove(key);
+            } else {
+                let array: Array = list.iter().map(|text| Value::from(text.trim())).collect();
+                table.insert(key, Item::Value(Value::Array(multiline(array))));
             }
         }
         if table.is_empty() {
@@ -168,6 +246,7 @@ mod tests {
             mode: PermissionMode::Default,
             subagent_push: SubagentPush::Deny,
             auto: AutoPermissionSettings::default(),
+            ..PermissionSettings::default()
         };
         let saved = save_permissions(&paths, &wanted, Vec::new()).unwrap();
         assert_eq!(saved, wanted);
@@ -180,5 +259,68 @@ mod tests {
         assert_eq!(cleared, PermissionSettings::default());
         let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
         assert!(!text.contains("[permissions]"), "{text}");
+    }
+
+    #[test]
+    fn both_shapes_round_trip_keeping_comments_and_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "# my settings\n[permissions]\n# my rules\nmode = \"plan\"\nrules = [\n  { tool = \"run_command\", pattern = \"cargo test\", action = \"allow\" },\n]\n",
+        )
+        .unwrap();
+
+        // The new lists load beside the older rules.
+        let lists = PermissionSettings {
+            allow: vec!["Bash(cargo test *)".into(), "Read(~/.cargo/**)".into()],
+            ask: vec!["Bash(git push *)".into()],
+            deny: vec!["Read(./.env)".into()],
+            additional_directories: vec!["~/.rustup".into()],
+            needs_review: vec!["Bash(npm run test*)".into()],
+            ..PermissionSettings::default()
+        };
+        let saved = save_permission_lists(&paths, &lists, Vec::new()).unwrap();
+        assert_eq!(saved.allow, lists.allow);
+        assert_eq!(saved.ask, lists.ask);
+        assert_eq!(saved.deny, lists.deny);
+        assert_eq!(saved.additional_directories, lists.additional_directories);
+        assert_eq!(saved.needs_review, lists.needs_review);
+        assert_eq!(saved.rules.len(), 1, "the older rules are untouched");
+        assert_eq!(saved.mode, PermissionMode::Plan);
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(text.contains("# my settings"), "{text}");
+        assert!(text.contains("# my rules"), "{text}");
+        assert!(text.contains("additionalDirectories"), "{text}");
+
+        // Saving the older shape leaves the lists alone.
+        let again = save_permissions(&paths, &saved, Vec::new()).unwrap();
+        assert_eq!(again, saved);
+
+        // Emptying the lists removes their keys and keeps the rest.
+        let emptied = PermissionSettings {
+            allow: Vec::new(),
+            ask: Vec::new(),
+            deny: Vec::new(),
+            additional_directories: Vec::new(),
+            needs_review: Vec::new(),
+            ..saved
+        };
+        let cleared = save_permission_lists(&paths, &emptied, Vec::new()).unwrap();
+        assert_eq!(cleared.rules.len(), 1);
+        assert!(cleared.allow.is_empty() && cleared.deny.is_empty());
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(!text.contains("allow ="), "{text}");
+        assert!(text.contains("# my rules"), "{text}");
+        assert!(text.contains("mode = \"plan\""), "{text}");
+    }
+
+    #[test]
+    fn the_folder_list_also_reads_its_snake_case_name() {
+        let settings: PermissionSettings =
+            toml::from_str("additional_directories = [\"~/a\"]\nallow = [\"Read\"]").unwrap();
+        assert_eq!(settings.additional_directories, ["~/a"]);
+        assert_eq!(settings.allow, ["Read"]);
     }
 }

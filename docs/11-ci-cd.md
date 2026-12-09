@@ -15,7 +15,9 @@ updates.
 | `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Pushes to `experimental`, weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
+| `skill-corpus.yml`  | Weekly, manual run, same-repository pull requests that change the skill loader or its tests | Runs the skill loader over a fresh checkout of the public skills repository (needs the network; informational) |
 | `searxng-live.yml`  | Manual run, same-repository pull requests that change the SearXNG pin, launcher, install code or scripts | The managed local SearXNG on three operating systems: the spike against a fake engine, and the real install (informational) |
+| `lookup-packs.yml`  | Weekly, manual run, same-repository pull requests that change the lock, the builders or the workflow | Builds the real lookup packs from their pinned upstream artifacts, twice, and checks they are identical and answer lookups (informational) |
 
 ### Checks (`ci.yml`)
 
@@ -63,8 +65,8 @@ fails or leaves one of the three out, the appended lines are `code=true`, `docs_
 open to more checks. `detect` prints the classification and the first non-docs change in the log
 and the step summary.
 
-With `code=false`, `rust`, `deny`, `script-worker`, `limits`, `limits-dbus`, `web`, `python`,
-`python-cas`, `harnesses` and `presence-e2e` do not run; `docs`, `workflows`, `source branch` and
+With `code=false`, `rust`, `deny`, `script-worker`, `limits`, `limits-dbus`, `confine (ubuntu-24.04)`, `web`,
+`python`, `python-cas`, `harnesses` and `presence-e2e` do not run; `docs`, `workflows`, `source branch` and
 the `CI gate` always do. The `CI gate` (`scripts/ci/gate.sh`, given `toJSON(needs)`) fails when
 `detect`, `docs`, `workflows` or `source branch` did not succeed, when `detect` gave `code=false`
 without both `docs_only=true` and `base_green=true`, and when a build or test job did not succeed
@@ -84,6 +86,7 @@ tests code must gate on `needs.detect.outputs.code == 'true'` and be added to th
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
 | `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch: the probe runs in the worker's AppContainer and checks that it cannot read a user-only file, a labelled file, the CI runner's own test Credential Manager entry or a loopback port, cannot start a second process or break away from its job, and holds no handle it was not given; the labels cover new and renamed files, and a file moved in keeps its old descriptor, so a user-only file moved in stays closed and one moved from a folder open to containers is logged as the residual), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
 | `limits` | `Cargo.toml` exists | The resource-cap probes (`imperium-limits`) on Linux, Windows and macOS, Linux inside a delegated cgroup v2 subtree that `sudo` creates with a hard ceiling of its own (`scripts/ci/limits-cgroup.sh`); then, on Linux, the peak tasks and processes of a workspace build and a headless Chromium session (`scripts/ci/limits-measure.sh`). `MEASURE` lines go to the step summary |
+| `confine (ubuntu-24.04)` | `Cargo.toml` exists | The CAS confinement profile's tests (`imperium-tools --test confine`) on Ubuntu 24.04, where AppArmor may restrict unprivileged user namespaces: the profile must either work or report `Unavailable` with a reason, never run unconfined. The `rust` job runs the same tests with `IMPERIUM_REQUIRE_CONFINE=1` on Ubuntu 22.04 and macOS |
 | `web`       | `package.json` exists | pnpm install (frozen), browsers, lint, typecheck, test, build, then the end-to-end checks in Chromium and WebKit (`apps/desktop/e2e`) |
 | `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked), ruff, pytest              |
 | `python-cas` | `sidecars/cas/pyproject.toml` exists | uv sync (locked, no build), ruff check and format, pytest on Linux, Windows, macOS |
@@ -482,3 +485,21 @@ engine, is informational, and is replaced by the real workflow when the install 
   pin pull request. The `deny` job runs `scripts/ci/test-searxng-pin.sh` on recorded API answers.
 - **Still to remove:** `IMPERIUM_SPIKE_NO_WORKING_DIR` from the launcher (the spike's second Granian
   run uses it), and the `pwd` stub once the pinned commit no longer imports `pwd` at module level.
+
+### Lookup packs (`lookup-packs.yml`)
+
+The pull-request checks build each reference lookup pack (`tools/lookup-packs`) from a tiny
+fixture in the real upstream format. This job runs `scripts/ci/lookup-packs-verify.sh --real`:
+it downloads every upstream artifact pinned in `packs/lookup.lock` over HTTPS (curl stops a
+download larger than the pinned size), refuses one whose size or SHA-256 differs from its pin,
+builds each real pack twice, requires the two `pack.db` files to be byte-identical, prints each
+pack's size, row count and licence file, and checks that lookups such as `Vec::push` and
+`os.path.join` find the expected entries. Each build also writes the licence text taken from the
+upstream archive next to `pack.db`, and fails when the archive does not hold it.
+
+It needs the upstream hosts (princeton.edu, static.rust-lang.org, python.org), so it does not
+gate merges and its job is `continue-on-error`: it runs weekly, by hand, and on a pull request
+from this repository that changes the lock file, `tools/lookup-packs/**`, the script or the
+workflow. It never runs on a pull request from a fork, and its token is read-only
+(`permissions: contents: read`). A scheduled failure is a prompt to look at an upstream host or
+a changed artifact, not at a pull request.

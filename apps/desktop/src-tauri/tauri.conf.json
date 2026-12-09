@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src imperium-mod: http://imperium-mod.localhost https://imperium-mod.localhost http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*"
+      "csp": "default-src 'self'; script-src 'self' imperium-mod://localhost/trusted/ http://imperium-mod.localhost/trusted/ https://imperium-mod.localhost/trusted/; connect-src 'self' ipc: http://ipc.localhost ws://127.0.0.1:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src imperium-mod: http://imperium-mod.localhost https://imperium-mod.localhost http://localhost:* http://127.0.0.1:* https://localhost:* https://127.0.0.1:*"
     }
   },
   "bundle": {
@@ -45,12 +45,14 @@
     },
     "linux": {
       "deb": {
+        "depends": ["bubblewrap"],
         "files": {
           "/usr/share/polkit-1/actions/org.imperium.plugins.approve.policy": "linux/org.imperium.plugins.approve.policy",
           "/usr/share/polkit-1/actions/org.imperium.mods.trust.policy": "linux/org.imperium.mods.trust.policy"
         }
       },
       "rpm": {
+        "depends": ["bubblewrap"],
         "files": {
           "/usr/share/polkit-1/actions/org.imperium.plugins.approve.policy": "linux/org.imperium.plugins.approve.policy",
           "/usr/share/polkit-1/actions/org.imperium.mods.trust.policy": "linux/org.imperium.mods.trust.policy"

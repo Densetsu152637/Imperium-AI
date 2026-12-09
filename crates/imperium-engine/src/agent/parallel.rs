@@ -157,6 +157,15 @@ impl Agent {
         let target = invocation
             .path()
             .map_or(Target::Other, |path| self.workspace.rule_target(path));
+        // A path an active skill's `allowed-tools` leaves out is refused in turn, not read ahead.
+        if self
+            .shared
+            .skill_limits
+            .call_refusal(&self.id, tool, &target)
+            .is_some()
+        {
+            return None;
+        }
         let judged =
             self.workspace
                 .permissions()

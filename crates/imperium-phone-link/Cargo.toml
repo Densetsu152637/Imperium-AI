@@ -17,12 +17,15 @@ rustls-platform-verifier = "0.7.1"
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["net", "rt", "sync", "time", "macros"] }
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 tokio-tungstenite = "0.30.0"
 
 [dev-dependencies]
+imperium-config = { path = "../imperium-config" }
+imperium-core = { path = "../imperium-core" }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "test-util"] }
 
 [lints]

@@ -354,9 +354,19 @@ impl DaemonState {
         // Files copied into its attachments folder go with it.
         let _ = std::fs::remove_dir_all(crate::attachments::store_dir(self.paths.data_dir(), id));
         let sessions = self.paths.data_dir().join("sessions");
+        // The branch point it recorded, read before its record goes.
+        let recorded_base = std::fs::read_to_string(sessions.join(format!("{id}.meta.json")))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|meta| {
+                serde_json::from_value::<Vec<crate::merge::BranchBase>>(meta["base"].clone()).ok()
+            })
+            .unwrap_or_default();
         let _ = std::fs::remove_file(sessions.join(format!("{id}.meta.json")));
         // So do its checkpoints: their refs in each repository and their records.
         crate::checkpoints::forget(self.paths.data_dir(), id);
+        // And the branch point it kept for merging back.
+        self.forget_branch_base(id, &placement, &recorded_base);
         // So does its scratch folder.
         if let Some(environment) = &placement.environment_id {
             self.remove_session_scratch(environment, id);

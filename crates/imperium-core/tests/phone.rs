@@ -662,3 +662,385 @@ async fn a_rebound_host_is_not_answered() {
         .insert("Authorization", format!("Bearer {token}").parse().unwrap());
     assert!(tokio_tungstenite::connect_async(request).await.is_err());
 }
+
+/// A stream that keeps every byte that crosses it, in both directions.
+struct Tap {
+    inner: tokio::net::TcpStream,
+    wire: Arc<Mutex<Vec<u8>>>,
+}
+
+impl AsyncRead for Tap {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if polled.is_ready() {
+            let fresh = buf.filled()[before..].to_vec();
+            self.wire.lock().unwrap().extend_from_slice(&fresh);
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for Tap {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(written)) = &polled {
+            self.wire
+                .lock()
+                .unwrap()
+                .extend_from_slice(&data[..*written]);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// A daemon whose phone listener serves TLS (`phone.allow_lan`), on the loopback address so the
+/// test can reach it.
+async fn tls_daemon(
+    home: &std::path::Path,
+) -> (
+    Arc<imperium_core::DaemonState>,
+    std::net::SocketAddr,
+    String,
+) {
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home),
+        settings("127.0.0.1:0", "allow_lan = true"),
+        None,
+    );
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let fingerprint = daemon
+        .phone_fingerprint()
+        .expect("a TLS listener has a fingerprint");
+    (daemon, address, fingerprint)
+}
+
+/// With `allow_lan` the listener serves HTTPS and WSS only. A client that pins the certificate's
+/// fingerprint pairs and connects, and the token appears nowhere in the ciphertext on the wire.
+#[tokio::test]
+async fn a_tls_client_pinning_the_fingerprint_pairs_and_connects() {
+    let home = tempfile::tempdir().unwrap();
+    let (daemon, address, fingerprint) = tls_daemon(home.path()).await;
+    assert_eq!(daemon.phone_url().unwrap(), format!("https://{address}/"));
+    let pinned = imperium_core::tls_listener::pinned_client_config(&fingerprint);
+
+    // Pairing over HTTPS.
+    let http = reqwest::Client::builder()
+        .tls_backend_preconfigured((*pinned).clone())
+        .build()
+        .unwrap();
+    let page = http
+        .get(format!("https://{address}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("imperium.phone.token"));
+    let code = daemon.devices().new_code().code;
+    let paired: Value = http
+        .post(format!("https://{address}/pair"))
+        .json(&json!({"code": code, "name": "Phone"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = paired["token"].as_str().unwrap().to_string();
+
+    // A WSS connection, with every byte on the wire (under the TLS, both ways) kept.
+    let wire = Arc::new(Mutex::new(Vec::new()));
+    let tcp = Tap {
+        inner: tokio::net::TcpStream::connect(address).await.unwrap(),
+        wire: Arc::clone(&wire),
+    };
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let tls = tokio_rustls::TlsConnector::from(pinned)
+        .connect(name, tcp)
+        .await
+        .unwrap();
+    let mut request = format!("wss://{address}/rpc")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        format!("imperium.v0, imperium.token.{token}")
+            .parse()
+            .unwrap(),
+    );
+    let (mut phone, _) = tokio_tungstenite::client_async(request, tls).await.unwrap();
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    send(&mut phone, 2, "session.list", json!({})).await;
+    assert!(next(&mut phone, Some(2), None).await["result"].is_object());
+    let wire = wire.lock().unwrap().clone();
+    assert!(wire.len() > 100);
+    let text = String::from_utf8_lossy(&wire);
+    assert!(
+        !text.contains(token.as_str()),
+        "the token crossed in the clear"
+    );
+    assert!(
+        !text.contains("HTTP/1.1"),
+        "an HTTP response crossed in the clear"
+    );
+    assert!(
+        !text.contains("imperium.v0"),
+        "a protocol name crossed in the clear"
+    );
+}
+
+/// A plain-HTTP request to a listener that serves TLS is not answered, and a client that expects
+/// another certificate is refused.
+#[tokio::test]
+async fn plain_http_to_a_network_bind_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let (_daemon, address, _fingerprint) = tls_daemon(home.path()).await;
+    let refused = reqwest::get(format!("http://{address}/")).await;
+    assert!(refused.is_err(), "plain HTTP was answered: {refused:?}");
+
+    // The same bytes, by hand: nothing that looks like an HTTP answer comes back.
+    let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    tokio::io::AsyncWriteExt::write_all(
+        &mut tcp,
+        b"POST /pair HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut reply = Vec::new();
+    let _ = tokio::io::AsyncReadExt::read_to_end(&mut tcp, &mut reply).await;
+    assert!(
+        !String::from_utf8_lossy(&reply).starts_with("HTTP/"),
+        "{reply:?}"
+    );
+
+    // Not the certificate the user compared.
+    let other = imperium_core::tls_listener::pinned_client_config(&"00:".repeat(32));
+    let wrong = reqwest::Client::builder()
+        .tls_backend_preconfigured((*other).clone())
+        .build()
+        .unwrap()
+        .get(format!("https://{address}/"))
+        .send()
+        .await;
+    assert!(wrong.is_err());
+}
+
+/// The certificate is kept across restarts and can be replaced; its key sits under the data
+/// folder.
+#[tokio::test]
+async fn the_certificate_survives_a_restart_and_can_be_replaced() {
+    let home = tempfile::tempdir().unwrap();
+    let (daemon, _address, first) = tls_daemon(home.path()).await;
+    let paths = imperium_config::Paths::under(home.path());
+    assert!(paths.data_dir().join("phone-tls").join("key.pem").exists());
+    let second = daemon.regenerate_phone_certificate().unwrap().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(daemon.phone_fingerprint().unwrap(), second);
+    drop(daemon);
+    let (_again, _address, third) = tls_daemon(home.path()).await;
+    assert_eq!(third, second, "the new certificate is the one kept");
+}
+
+/// `phone.pair` as the user's own process, with `new_certificate` when asked.
+async fn pair_over_rpc(daemon: &Arc<imperium_core::DaemonState>, new_certificate: bool) -> Value {
+    use imperium_protocol::jsonrpc::Outcome;
+    let mut connection =
+        imperium_core::Connection::new(Arc::clone(daemon)).as_desktop_app_for_tests();
+    let mut answer = |id: u64, method: &str, params: Value| {
+        let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let handled = connection.handle_text(&frame.to_string());
+        (handled.response, handled.deferred)
+    };
+    let handshake = json!({"client": {"name": "test", "version": "0"},
+                           "protocol": PROTOCOL_VERSION});
+    let response = match answer(1, "system.handshake", handshake) {
+        (Some(response), _) => response,
+        (None, Some(deferred)) => deferred.await,
+        (None, None) => panic!("no reply"),
+    };
+    assert!(matches!(response.outcome, Outcome::Result(_)));
+    let params = if new_certificate {
+        json!({"new_certificate": true})
+    } else {
+        json!({})
+    };
+    let response = match answer(2, "phone.pair", params) {
+        (Some(response), _) => response,
+        (None, Some(deferred)) => deferred.await,
+        (None, None) => panic!("no reply"),
+    };
+    match response.outcome {
+        Outcome::Result(value) => value,
+        Outcome::Error(error) => panic!("{error:?}"),
+    }
+}
+
+/// SHA-256 as lowercase hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The certificate the listener at `address` serves, read from a handshake.
+async fn served_certificate(address: std::net::SocketAddr, fingerprint: &str) -> Vec<u8> {
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let stream = tokio_rustls::TlsConnector::from(
+        imperium_core::tls_listener::pinned_client_config(fingerprint),
+    )
+    .connect(name, tcp)
+    .await
+    .unwrap();
+    stream.get_ref().1.peer_certificates().unwrap()[0].to_vec()
+}
+
+/// The SHA-256 of the SubjectPublicKeyInfo of the key on disk, encoded by rcgen from the key
+/// alone (not read out of a certificate).
+fn spki_of_key_on_disk(home: &std::path::Path) -> String {
+    use rcgen::PublicKeyData;
+    let paths = imperium_config::Paths::under(home);
+    let pem = std::fs::read_to_string(paths.data_dir().join("phone-tls").join("key.pem")).unwrap();
+    sha256_hex(
+        &rcgen::KeyPair::from_pem(&pem)
+            .unwrap()
+            .subject_public_key_info(),
+    )
+}
+
+/// `phone.pair` returns the SHA-256 of the served certificate's SubjectPublicKeyInfo, normalised
+/// (lowercase hex, no colons). It survives a restart and a damaged certificate file, and only
+/// `new_certificate` changes it.
+#[tokio::test]
+async fn phone_pair_returns_the_spki_hash_a_phone_pins() {
+    let home = tempfile::tempdir().unwrap();
+    let (daemon, address, fingerprint) = tls_daemon(home.path()).await;
+    let paired = pair_over_rpc(&daemon, false).await;
+    let spki = paired["spki_sha256"].as_str().unwrap().to_string();
+    assert_eq!(spki.len(), 64);
+    assert!(
+        spki.chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+    assert_eq!(paired["fingerprint"], json!(fingerprint));
+
+    // The hash of what the listener serves, read two ways: out of the served certificate, and
+    // from the key on disk.
+    let served = served_certificate(address, &fingerprint).await;
+    let from_certificate =
+        imperium_core::tls_listener::spki_sha256_of_certificate(&served).unwrap();
+    assert_eq!(
+        imperium_core::tls_listener::normalise_fingerprint(&from_certificate),
+        spki
+    );
+    assert_eq!(spki_of_key_on_disk(home.path()), spki);
+
+    // A restart keeps it; so does a certificate file that no longer loads, which is made again
+    // with the same key.
+    drop(daemon);
+    let paths = imperium_config::Paths::under(home.path());
+    std::fs::write(
+        paths.data_dir().join("phone-tls").join("cert.pem"),
+        "damaged",
+    )
+    .unwrap();
+    let (daemon, address, renewed) = tls_daemon(home.path()).await;
+    assert_ne!(renewed, fingerprint, "a new certificate");
+    let again = pair_over_rpc(&daemon, false).await;
+    assert_eq!(again["spki_sha256"], json!(spki), "the same key");
+    let served = served_certificate(address, &renewed).await;
+    assert_eq!(
+        imperium_core::tls_listener::normalise_fingerprint(
+            &imperium_core::tls_listener::spki_sha256_of_certificate(&served).unwrap()
+        ),
+        spki
+    );
+
+    // `--new-certificate` makes a new key: the hash changes, and the listener serves it.
+    let rotated = pair_over_rpc(&daemon, true).await;
+    let new_spki = rotated["spki_sha256"].as_str().unwrap().to_string();
+    assert_ne!(new_spki, spki);
+    let new_fingerprint = rotated["fingerprint"].as_str().unwrap().to_string();
+    assert_ne!(new_fingerprint, renewed);
+    let served = served_certificate(address, &new_fingerprint).await;
+    assert_eq!(
+        imperium_core::tls_listener::normalise_fingerprint(
+            &imperium_core::tls_listener::spki_sha256_of_certificate(&served).unwrap()
+        ),
+        new_spki
+    );
+    assert_eq!(spki_of_key_on_disk(home.path()), new_spki);
+}
+
+/// The phone listener speaks TLS 1.3 only: a client that offers only TLS 1.2, and would accept
+/// the certificate, is refused.
+#[tokio::test]
+async fn a_tls_1_2_client_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let (_daemon, address, fingerprint) = tls_daemon(home.path()).await;
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let only_12 = imperium_core::tls_listener::pinned_client_config_for(
+        &fingerprint,
+        &[&rustls::version::TLS12],
+    );
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let refused = tokio_rustls::TlsConnector::from(only_12)
+        .connect(name.clone(), tcp)
+        .await;
+    assert!(refused.is_err(), "a TLS 1.2 client was served");
+
+    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let served = tokio_rustls::TlsConnector::from(
+        imperium_core::tls_listener::pinned_client_config(&fingerprint),
+    )
+    .connect(name, tcp)
+    .await
+    .unwrap();
+    assert_eq!(
+        served.get_ref().1.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+}
+
+/// Without `allow_lan` there is no certificate and the listener is plain HTTP on loopback.
+#[tokio::test]
+async fn a_loopback_listener_without_allow_lan_stays_plain() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings("127.0.0.1:0", ""),
+        None,
+    );
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    assert!(daemon.phone_fingerprint().is_none());
+    assert_eq!(daemon.phone_url().unwrap(), format!("http://{address}/"));
+    let paths = imperium_config::Paths::under(home.path());
+    assert!(!paths.data_dir().join("phone-tls").exists());
+}

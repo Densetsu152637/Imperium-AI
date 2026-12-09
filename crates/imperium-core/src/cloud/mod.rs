@@ -45,9 +45,12 @@ use tokio::task::JoinHandle;
 
 use crate::DaemonState;
 
+mod catalogue;
 mod log;
+mod money;
 mod sign_in;
 
+pub(crate) use catalogue::{add_model, catalogue};
 pub use log::Redacting;
 
 /// How long a sign-in waits for the browser (or the device code) and then for the user to
@@ -150,6 +153,8 @@ struct Timing {
     sign_in: Duration,
     notices: Duration,
     revoke_first: Duration,
+    /// The shortest wait between two catalogue fetches, whoever asks.
+    catalogue_gap: Duration,
 }
 
 impl Default for Timing {
@@ -158,6 +163,7 @@ impl Default for Timing {
             sign_in: SIGN_IN_TIMEOUT,
             notices: NOTICE_INTERVAL,
             revoke_first: REVOKE_RETRY_FIRST,
+            catalogue_gap: catalogue::MIN_GAP,
         }
     }
 }
@@ -179,6 +185,10 @@ pub struct Cloud {
     usage: Mutex<Option<(std::time::Instant, CloudUsageParams, CloudUsageResult)>>,
     /// Serialises what stores or deletes the key (a confirmed sign-in, a sign-out).
     keys: tokio::sync::Mutex<()>,
+    /// Serialises catalogue fetches, so two callers opening the picker together make one request.
+    /// Holds the last attempt (when it began and the error it ended in, if any), so a fetch that
+    /// failed is not retried inside the gap either.
+    catalogue: tokio::sync::Mutex<Option<catalogue::Attempt>>,
 }
 
 impl Cloud {
@@ -194,6 +204,7 @@ impl Cloud {
             timing: Mutex::default(),
             usage: Mutex::default(),
             keys: tokio::sync::Mutex::new(()),
+            catalogue: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -245,11 +256,19 @@ impl Cloud {
     /// tests.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_timing_for_tests(&self, sign_in: Duration, notices: Duration, revoke: Duration) {
-        *lock(&self.timing) = Timing {
+        let mut timing = lock(&self.timing);
+        *timing = Timing {
             sign_in,
             notices,
             revoke_first: revoke,
+            ..*timing
         };
+    }
+
+    /// Sets the shortest wait between two catalogue fetches. For tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_catalogue_gap_for_tests(&self, gap: Duration) {
+        lock(&self.timing).catalogue_gap = gap;
     }
 
     fn timing(&self) -> Timing {
@@ -786,6 +805,7 @@ pub(crate) async fn sign_out(state: Arc<DaemonState>) -> Result<CloudSignOutResu
     imperium_config::remove_imperium_endpoint(state.paths(), std::env::vars())
         .map_err(|error| internal(error.to_string()))?;
     let _ = std::fs::remove_file(account_file(&state));
+    *state.cloud().catalogue.lock().await = None;
     crate::onboarding::apply_saved(&state, |next, fresh| {
         next.endpoints.clone_from(&fresh.endpoints);
     })?;

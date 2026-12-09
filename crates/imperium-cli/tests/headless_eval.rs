@@ -888,6 +888,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             harness: None,
             model_aliases: Vec::new(),
             ratio_tape: None,
+            plugin_dirs: Vec::new(),
         },
     }
 }
@@ -1197,6 +1198,7 @@ async fn a_run_leaves_no_environment_and_no_listed_session_behind() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();
@@ -1259,6 +1261,7 @@ async fn the_daemon_stops_a_session_at_its_deadline() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();
@@ -2531,4 +2534,81 @@ async fn meta_setting_comes_from_the_users_config_and_replays_from_the_tape() {
         .json;
     assert_eq!(out["final_reply"], "yes hi", "{out:#}");
     assert!(asked.lock().unwrap().is_empty(), "a replay calls no model");
+}
+
+/// The Imperium Doctrine plugin as the skill conformance corpus holds it.
+fn doctrine_plugin() -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../imperium-extensions/tests/fixtures/skill-corpus/doctrine")
+        .display()
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_headless_task_invokes_a_plugin_skill_by_name() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = endpoint(vec![text_body("Reproduced it.")]).await;
+    let plugin = doctrine_plugin();
+    let outcome = daemon
+        .run(&run_args(
+            "/doctrine:debugging the parser test fails on empty input",
+            workspace.path(),
+            &url,
+            &["--json", "--plugin-dir", &plugin],
+        ))
+        .await;
+    assert_eq!(outcome.code, 0, "{:#}", outcome.json);
+    let first = seen.lock().unwrap()[0].clone();
+    let messages = first["messages"].as_array().unwrap();
+    // The plugin's skills are in the index, under the plugin's name.
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("- doctrine:debugging: Use when investigating"),
+        "{system}"
+    );
+    // The task's `/doctrine:debugging` became the skill's instructions, with the plugin root
+    // filled in and the arguments after them (the skill has no placeholder for them).
+    let user = messages.last().unwrap()["content"].to_string();
+    for expected in [
+        "/doctrine:debugging the parser test fails on empty input",
+        "# Skill: doctrine:debugging",
+        "Debugging and Incident Investigation Workflow",
+        "ARGUMENTS: the parser test fails on empty input",
+    ] {
+        assert!(user.contains(expected), "{expected} in {user}");
+    }
+    assert!(!user.contains("${CLAUDE_PLUGIN_ROOT}"), "{user}");
+
+    // Without the folder the run has no skills, and the task is plain text.
+    let (url, seen) = endpoint(vec![text_body("Done.")]).await;
+    let outcome = daemon
+        .run(&run_args(
+            "/doctrine:debugging the parser test fails",
+            workspace.path(),
+            &url,
+            &["--json"],
+        ))
+        .await;
+    assert_eq!(outcome.code, 0, "{:#}", outcome.json);
+    let first = seen.lock().unwrap()[0].clone();
+    let user = first["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(!user.contains("# Skill:"), "{user}");
+
+    // A folder that does not exist is refused before the session starts.
+    let missing = workspace
+        .path()
+        .join("no-such-plugin")
+        .display()
+        .to_string();
+    let refused = Wrap::try_parse_from(["run".to_string()].into_iter().chain(run_args(
+        "x",
+        workspace.path(),
+        &url,
+        &["--plugin-dir", &missing],
+    )))
+    .unwrap();
+    let mut client = daemon.client().await;
+    let error = run(&mut client, refused.args).await.unwrap_err();
+    assert!(error.to_string().contains("is not a folder"), "{error:#}");
 }

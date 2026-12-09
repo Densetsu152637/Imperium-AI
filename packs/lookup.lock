@@ -1,0 +1,83 @@
+# Pinned reference lookup packs.
+#
+# Each [[pack]] names the upstream artifacts a pack is built from (`upstream`, pinned by SHA-256
+# and size) and the published pack file (`release`). `lookup-packs check-lock` validates this file;
+# `lookup-packs build` refuses an upstream artifact whose hash differs from its pin.
+#
+# `licence_file` is the licence text a build writes next to `pack.db`, taken from the upstream
+# archive (a build fails when the archive does not hold it); `release.licence_sha256` pins it once
+# the pack is published.
+#
+# `release.state = "pending"` means the pack has not been built and published yet: its `url`,
+# `size`, `sha256` and `redirect_hosts` are filled when it is, and an installer treats a pending
+# entry as not installable. A share-alike pack is listed only with `licence_cleared = true`.
+#
+# `built_at` is part of the pack manifest, so it is pinned here: the same inputs and the same
+# builder commit give the same pack bytes. Change it together with an upstream pin.
+schema = 1
+
+[[pack]]
+name = "wordnet"
+version = "3.1"
+kind = "dictionary"
+tier = "core"
+licence = "LicenseRef-WordNet-3.1"
+licence_url = "https://wordnet.princeton.edu/license-and-commercial-use"
+attribution = "WordNet 3.1 Copyright 2011 by Princeton University. All rights reserved. Used under the WordNet licence; this pack is an adaptation (re-indexed, with generated word forms)."
+share_alike = false
+licence_file = "LICENSE"
+upstream_note = "https://wordnet.princeton.edu/ WordNet 3.1 database files, wn3.1.dict.tar.gz"
+built_at = "2026-12-06T00:00:00Z"
+
+[[pack.upstream]]
+name = "wn3.1.dict.tar.gz"
+url = "https://wordnetcode.princeton.edu/wn3.1.dict.tar.gz"
+sha256 = "3f7d8be8ef6ecc7167d39b10d66954ec734280b5bdcd57f7d9eafe429d11c22a"
+size = 16358468
+
+[pack.release]
+state = "pending"
+
+[[pack]]
+name = "rust-std"
+version = "1.102.0-nightly-2026-11-25"
+kind = "api"
+tier = "core"
+licence = "MIT OR Apache-2.0"
+licence_url = "https://www.rust-lang.org/policies/licenses"
+attribution = "Rust standard library documentation, (c) The Rust Project Developers, MIT OR Apache-2.0, https://www.rust-lang.org/policies/licenses"
+share_alike = false
+licence_file = "LICENSE"
+upstream_note = "https://static.rust-lang.org/dist/2026-11-25/ rust-docs-json-nightly-x86_64-unknown-linux-gnu (rustdoc JSON format 61, rustc 1.102.0-nightly 739adecd4 2026-11-24)"
+built_at = "2026-12-06T00:00:00Z"
+
+[[pack.upstream]]
+name = "rust-docs-json-nightly-x86_64-unknown-linux-gnu.tar.gz"
+url = "https://static.rust-lang.org/dist/2026-11-25/rust-docs-json-nightly-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "c91ce6cfe7db61a2dd6d26091c12e91ffd912ffbc7ecde3cd303df0b31b2b7b9"
+size = 15649219
+
+[pack.release]
+state = "pending"
+
+[[pack]]
+name = "python-docs"
+version = "3.14.10"
+kind = "api"
+tier = "core"
+licence = "Python-2.0"
+licence_url = "https://docs.python.org/3/license.html"
+attribution = "Python documentation, (c) Python Software Foundation, Python-2.0, https://docs.python.org/3/license.html"
+share_alike = false
+licence_file = "LICENSE"
+upstream_note = "https://www.python.org/ftp/python/doc/3.14.10/ python-3.14.10-docs-text.zip"
+built_at = "2026-12-06T00:00:00Z"
+
+[[pack.upstream]]
+name = "python-3.14.10-docs-text.zip"
+url = "https://www.python.org/ftp/python/doc/3.14.10/python-3.14.10-docs-text.zip"
+sha256 = "e80365e43bfe9a933fcd5411b5e3d911e9444eed02a2f32e63cbae33f313edc6"
+size = 4687304
+
+[pack.release]
+state = "pending"
