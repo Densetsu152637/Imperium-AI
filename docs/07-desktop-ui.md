@@ -1948,6 +1948,17 @@ dependencies, and each finding carries exploitability reasoning. Examples: `/cod
 `/code-review 123`, `/code-review high feat/x`, `/security-review max src/auth`. The registry
 (`sessions/slash.ts`) holds each command's description and argument hint.
 
+**Skills (`/<skill>`).** Typing `/` at the start of the message opens a picker: the built-in
+commands first, then the session's skills (`session.skills`: the user's, the project's and its
+plugins' skills that the user may invoke), each with its argument hint and description, matched by
+full name or by the part after the plugin (`deb` finds `doctrine:debugging`). Arrow keys move,
+Tab or Enter completes the name (Enter on a name already complete sends), Esc closes it. A
+message that invokes a skill, `/<skill> [arguments]`, is sent as an ordinary message, and always
+queued (even with Ctrl+Shift+Enter), since it starts a turn of its own: the daemon expands it to
+the skill's instructions with the arguments filled in, and the skill's `allowed-tools` limit that
+turn. A built-in command keeps its name over a skill of the same one; see
+[invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented).
+
 #### Images for a model that cannot see them (implemented)
 
 When the session's model has no vision, an attached image (and the page images of a PDF with

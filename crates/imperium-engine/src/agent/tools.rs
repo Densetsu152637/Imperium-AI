@@ -447,6 +447,10 @@ impl Agent {
         }
         let args: Args = parse(arguments)?;
         let skill = imperium_extensions::skills::find(&self.shared.extensions.skills, &args.name)?;
+        let key = (self.id.clone(), skill.full_name());
+        // `disable-model-invocation` (unless the user already invoked it here) and the limits
+        // of `allowed-tools` (see `skill_invocation`).
+        crate::skill_invocation::model_loads(&self.shared, &self.id, skill, &key)?;
         let file = args.file.as_deref().filter(|file| !file.is_empty());
         // A workflow pack the user also enabled as a plugin offers its skills here too: an agent
         // other than the root is served them as context_load serves the pack's reference, so
@@ -467,7 +471,6 @@ impl Agent {
             return imperium_extensions::skills::load(skill, file);
         }
         // Each skill's instructions enter a conversation once.
-        let key = (self.id.clone(), skill.full_name());
         if skill.eager || lock(&self.shared.loaded_skills).contains(&key) {
             return Ok(format!(
                 "The {} skill is already loaded: its instructions are earlier in this \
@@ -1019,6 +1022,10 @@ impl Agent {
         if let Some(why) = self.named_refusal(name) {
             return Some(format!("error: {why}"));
         }
+        // The `allowed-tools` of a skill active in this turn.
+        if let Some(why) = self.shared.skill_limits.refusal(&self.id, name) {
+            return Some(why);
+        }
         if announce {
             self.enforce_lock();
         }
@@ -1287,6 +1294,14 @@ impl Agent {
             (_, Some(path)) => self.workspace.rule_target(path),
             (_, None) => Target::Other,
         };
+        // An active skill's `allowed-tools` entry with a command or path pattern.
+        if let Some(why) = self
+            .shared
+            .skill_limits
+            .call_refusal(&self.id, tool, &target)
+        {
+            return finish(false, why);
+        }
         let kind = match invocation.access() {
             Access::Read => CallKind::Read,
             Access::Write => CallKind::Edit,

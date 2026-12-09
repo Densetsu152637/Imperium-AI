@@ -153,6 +153,7 @@ method session.rewind
 method session.run_tool
 method session.search
 method session.send
+method session.skills
 method session.subscribe
 method session.suggestion_respond
 method session.tool_result

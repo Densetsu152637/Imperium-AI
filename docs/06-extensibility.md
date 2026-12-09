@@ -38,8 +38,10 @@ permissions, UI mod entry points, and router hints.
   [lazy skills and plugins](#lazy-skills-and-plugins-implemented).
 - **Slash commands:** Markdown templates in `<config>/commands/`, the project's
   `.imperium/commands/` and `.claude/commands/`, and plugins' `commands/` (also reachable as
-  `/<plugin>:<name>`; subfolders give `/<folder>:<name>`). A message starting with
-  `/<name> args` is replaced by the template with `$ARGUMENTS` and `$1`, `$2`, ... filled in.
+  `/<plugin>:<name>`; subfolders give `/<folder>:<name>`). A message the user typed starting
+  with `/<name> args` is replaced by the template with `$ARGUMENTS` and `$1`, `$2`, ... filled
+  in; text an agent or the daemon wrote is not
+  ([only the user's own message](#invoking-skills-and-their-tool-limits-implemented)).
 - **Plugins:** folders with `.claude-plugin/plugin.json` in `<config>/plugins/` or
   `extensions.plugin_dirs` contribute skills, commands, `hooks/hooks.json`, and `.mcp.json`
   servers (named `<plugin>_<server>`), with `${CLAUDE_PLUGIN_ROOT}` expanded. A plugin's
@@ -565,9 +567,13 @@ reported once per skill (`front matter field(s) ... are not supported and ignore
 | ----- | ------ |
 | `name` (defaults to the folder name), `description` (required), `when_to_use` | Supported: shown in the skill index |
 | `license`, `compatibility`, `metadata`, `version` | Read and ignored without a report: they only describe the skill |
-| `allowed-tools` (string or list) | Reported and not enforced: the tools of an agent do not change while a skill is active |
-| `disable-model-invocation`, `user-invocable`, `argument-hint` | Reported and not honoured: the skill stays listed for the model, and `/<skill>` invocation by the user is not available |
+| `allowed-tools` (a list, or a string separated by commas or spaces) | Supported, as a limit: while the skill is active the agent may use only the tools it lists ([invoking skills](#invoking-skills-and-their-tool-limits-implemented)) |
+| `disable-model-invocation: true` | Supported: the skill is left out of the model's index, and its instructions are not in the system prompt even when it is eager (`extensions.eager`, or `extensions.lazy = false`); `load_skill` refuses it; the user may still invoke it as `/<skill>` |
+| `user-invocable: false` | Supported: the skill is not offered or run as `/<skill>`; the model may still load it |
+| `argument-hint` | Supported: shown when the desktop composer completes `/<skill>` |
 | `model`, `context`, `agent`, `hooks` | Reported and not honoured |
+
+A flag that is neither `true` nor `false` keeps its default and is reported.
 
 Other behaviour, each covered by the conformance tests in `crates/imperium-extensions/tests`
 (`skill_conformance.rs`, over the Imperium Doctrine plugin's skills and synthetic skills that use
@@ -590,6 +596,77 @@ the layout of public skills):
 - Public skills whose licence does not allow copying are not stored in the repository: the
   `Skill corpus (network)` workflow clones the public skills repository and runs the same loader
   checks over it.
+
+### Invoking skills and their tool limits (implemented)
+
+A skill is invoked by name, with Claude Code's semantics as the reference:
+
+- **By the model**, with `load_skill` (see [lazy skills](#lazy-skills-and-plugins-implemented)). A
+  skill with `disable-model-invocation: true` is not in the model's index and its instructions
+  are not in the system prompt, in every loading mode (eager or lazy), and `load_skill` refuses
+  it (`invoked only by the user`) unless the user already invoked it in that conversation.
+- **By the user**, by sending `/<skill> [arguments]` (or `/<plugin>:<skill>`; a plugin skill's
+  bare name works while no other skill has it) as a message that starts a turn: in
+  `imperium chat`, in a headless `imperium run` (its `--task`; the run has only the skills of
+  its `--plugin-dir` folders, see [03](03-agent-engine.md#running-evals-through-the-harness-implemented)),
+  and in the desktop composer, where `/` completes the built-in commands and the session's skills
+  (`session.skills`). The daemon replaces the message with the line the user typed, then the
+  skill's instructions with the arguments filled in: `$ARGUMENTS` is everything after the name,
+  `$ARGUMENTS[N]` and its shorthand `$N` the N-th argument from 0 (quotes group words, as in a
+  shell), an indexed placeholder with no argument stays as written, and when no placeholder took
+  the arguments they follow as `ARGUMENTS: <arguments>`. The skill then counts as loaded in the
+  root agent's conversation. A skill with `user-invocable: false` is not offered, and its
+  `/<skill>` is sent as written. A skill comes before a command file (`commands/<name>.md`) of the
+  same name. A `/<skill>` steered into a running turn is plain text: it is expanded only when it
+  starts a turn (the desktop composer always queues one).
+- **Only the user's own message.** A `/<skill>` or `/<command>` is expanded only in a message
+  the user typed: `session.send` with `typed: true`, which `imperium chat`, the desktop composer
+  and a headless run's `--task` set; a paired phone client may set it when a person typed the
+  text. `session.compare` takes the same `typed` for the message it sends to every branch
+  (`imperium chat`'s `/compare` and the desktop set it); `session.branch` sends no message (the
+  branch's prompt comes back to the client, which sends it with `session.send`). Text an agent
+  or the daemon wrote reaches the model as written, even when it starts with `/`: the brief of
+  a session an agent starts (`start_session`), an initiative suggestion, a message to a
+  persistent or project agent, the prompt of `imperium mcp-serve`'s `start_session` and
+  `send_message`, a built-in command's prompt, and any `session.send` or `session.compare`
+  without `typed`. Clients older than protocol 0.87 send no `typed`, so their `/<command>` and
+  `/<skill>` messages reach the model as written. Such a message invokes no skill, marks none loaded and brings
+  no limit, so an agent cannot reach a user-only skill by writing its name. The flag travels with
+  the queued message (`user_typed`), so a message that waits in the queue, or across a restart,
+  keeps its origin.
+- **Built-in commands keep their names.** A slash command Imperium's clients run themselves
+  (`/init`, `/code-review`, `/security-review`, and `imperium chat`'s `/model`, `/compact`,
+  `/diff` and the others) is never a skill: a skill with that bare name is reached only as
+  `/<plugin>:<skill>`, and is not offered for completion. This differs from Claude Code, where
+  a user's skill replaces a built-in command of its name.
+
+**`allowed-tools` only narrows.** Claude Code uses a skill's `allowed-tools` to let the listed
+tools run without asking; Imperium never lets a skill's own file grant a permission, so it uses
+the list the other way round. While the skill is active, a tool it does not list is refused
+(`<tool> is not allowed while the skill <skill> is active (its allowed-tools: ...)`); a tool it
+lists is still judged like any other call, by the agent's permission profile, the permission
+rules, the safety floor and approval.
+
+- **Active** means what it does for Claude Code's grant: from the moment the skill is invoked (by
+  `load_skill`, including a second call for a skill already loaded, or by the user's `/<skill>`)
+  until the end of that turn. The next turn starts with every tool available. The limit belongs
+  to the agent that invoked the skill; a subagent it starts has its own tools. An eager skill is
+  never invoked and limits nothing.
+- **Several skills** active in one turn each narrow: a call must be allowed by every one of
+  them, so loading another skill never widens the list. `load_skill` itself is never refused.
+- **Names.** Claude Code's tool names map to Imperium's (`Bash` is `run_command`,
+  `command_output` and `command_stop`; `Read` is `read_file`; `Write`, `Edit`, `Glob`, `Grep`,
+  `LS`, `WebFetch`, `WebSearch`, `Task`, `TodoWrite`, `AskUserQuestion`), and Imperium's own names
+  and `*` patterns (`mcp__docs_*`) work as written.
+- **Patterns.** `Bash(git diff *)` (or the older `Bash(git diff:*)`) allows only the commands it
+  matches: `*` stands for any text and a pattern ending in a space and `*` also matches its prefix alone.
+  The line is split and judged as the permission rules split and judge it: every command of a
+  compound line must match, and a line with command substitution or output redirection into a
+  file matches nothing. Only a redirect that merges or discards output (`2>&1`, `>/dev/null`,
+  `2>nul`, `>NUL`) and stands as a whole token is ignored; `git status >nul.txt` or
+  `git status >/dev/null/../x` writes a file and matches nothing. A path pattern (`Read(./src/**)`, `Edit(docs/*.md)`) is matched
+  as a permission rule's pattern is. A pattern on a tool whose call has no command or path to
+  check (`WebFetch(domain:...)`, or `Grep(...)` with no path) allows nothing.
 
 ### Lazy skills and plugins (implemented)
 
@@ -624,7 +701,7 @@ when an agent first uses it, keeping context and start-up cost low.
   must see every call, and hooks cost no context and run nothing until their event.
   Slash commands are expanded by the daemon, never shown to the model, so they need no index.
 - **Eager loading.** `extensions.eager` names skills and plugins to load up front (an eager
-  skill's instructions are in the system prompt; an eager plugin's servers start with the
+  skill's instructions are in the system prompt, except a `disable-model-invocation` skill's; an eager plugin's servers start with the
   session); `extensions.lazy = false` makes everything eager ([10](10-configuration.md)).
 - **Cost.** Context breakdowns count the index as `system_skills` ("Skill and plugin index"),
   loaded skill instructions (eager ones and `load_skill` results) as `skills_loaded`, and

@@ -644,8 +644,10 @@ impl DaemonState {
         };
         notices.extend(mcp_notices);
         // Plugins' servers are not among `mcp`: they start when an agent activates the plugin.
-        let mut extensions = if eval.is_some() {
-            imperium_extensions::Extensions::default()
+        // An evaluation has none of the user's extensions, only the skills of its
+        // `--plugin-dir` folders (none when it names no folder).
+        let mut extensions = if let Some(eval) = &eval {
+            imperium_extensions::Extensions::plugin_skills(&eval.plugin_dirs)
         } else {
             self.extensions(
                 project_dir_path,

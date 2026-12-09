@@ -176,6 +176,48 @@ pub struct SessionBuiltinParams {
     pub confirm_budget: Option<bool>,
 }
 
+/// `session.skills`: the skills the user may invoke in a session by typing `/<skill>` (or
+/// `/<plugin>:<skill>`), for a composer's completion. A message that starts with one is sent with
+/// `session.send` as written: the daemon replaces it with the skill's instructions, its
+/// arguments filled in, and the skill's `allowed-tools` limit the turn. Skills hidden from slash
+/// commands (`user-invocable: false`), and those whose bare name a built-in command takes, are
+/// left out. Empty while the session is starting. Added in 0.87.
+#[derive(Debug)]
+pub struct SessionSkills;
+
+impl Method for SessionSkills {
+    const NAME: &'static str = "session.skills";
+    type Params = SessionSkillsParams;
+    type Result = SessionSkillsResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionSkillsParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionSkillsResult {
+    pub skills: Vec<SessionSkill>,
+}
+
+/// A skill the user may invoke as a slash command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct SessionSkill {
+    /// What follows the `/`: `<plugin>:<skill>` for a plugin's skill, else the skill's name.
+    pub name: String,
+    pub description: String,
+    /// What may follow the name (front matter `argument-hint`), such as `[environment]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub argument_hint: Option<String>,
+    /// Where it came from: `user`, `project`, `plugin:<name>`, ...
+    pub origin: String,
+}
+
 /// `voice.transcribe`: turns recorded speech into text through `[media.transcription]` (an
 /// OpenAI-compatible `/audio/transcriptions` endpoint). The text is returned, not sent.
 #[derive(Debug)]

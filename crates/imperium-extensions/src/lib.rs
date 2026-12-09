@@ -162,6 +162,25 @@ impl Extensions {
     pub fn agent(&self, name: &str) -> Option<&AgentDef> {
         self.agents.iter().find(|agent| agent.name == name)
     }
+
+    /// The skills of the plugin folders in `dirs` (each a plugin, or a folder of plugins) and
+    /// nothing else of them: no hooks, commands, agents or servers, and none of the user's or a
+    /// project's skills. What an evaluation run's `--plugin-dir` gives its session, so a run
+    /// that invokes a plugin's skill is the same on every machine. Problems are in `notices`.
+    pub fn plugin_skills(dirs: &[PathBuf]) -> Extensions {
+        let (plugins, mut notices) = plugins::discover(dirs, Duration::from_secs(5), &[]);
+        let sources: Vec<SkillSource> = plugins
+            .iter()
+            .map(|plugin| SkillSource::new(plugin.skills_dir(), plugin.origin()))
+            .collect();
+        let (skills, problems) = skills::discover_sources(&sources, &[], &[]);
+        notices.extend(problems);
+        Extensions {
+            skills,
+            notices,
+            ..Extensions::default()
+        }
+    }
 }
 
 /// Loads skills, commands, hooks, and plugins. Skills and commands come from the user's

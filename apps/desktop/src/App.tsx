@@ -765,7 +765,8 @@ export function App() {
     setSelected(created.session_id);
     setEnvId(env.id);
     if (text) {
-      const send: SessionSendParams = { session_id: created.session_id, text, mode: "queue" };
+      // `typed`: the user wrote it, so a leading `/<skill>` is expanded.
+      const send: SessionSendParams = { session_id: created.session_id, text, mode: "queue", typed: true };
       void sendWithBudget(client, send);
     }
   };
@@ -823,7 +824,8 @@ export function App() {
   const compareModels = async (models: string[], message: string) => {
     const source = selected ? sessionsRef.current[selected] : null;
     if (!client || !source) throw new Error("Not connected to imperium-core.");
-    const params: SessionCompareParams = { session_id: source.summary.session_id, message, models };
+    // `typed`: the user wrote the message, so a leading `/<skill>` is expanded in each branch.
+    const params: SessionCompareParams = { session_id: source.summary.session_id, message, models, typed: true };
     // Every branch copies the session's reach: the daemon answers only the user's own process then.
     const made = await turnCaller(source.summary.session_id, client).call<SessionCompareResult>("session.compare", params);
     const at = Math.max(0, source.eventCount - 1);
@@ -890,6 +892,7 @@ export function App() {
       session_id: selected,
       text,
       mode,
+      typed: true,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
     void sendWithBudget(client, params);
@@ -957,7 +960,7 @@ export function App() {
       return;
     }
     changeSession(id, (session) => updateSent(session, null));
-    const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true };
+    const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true, typed: true };
     turnCaller(id, client).call("session.send", params).catch((error: unknown) => {
       changeSession(id, (session) => updateSent(session, undefined));
       report(error);
@@ -999,6 +1002,7 @@ export function App() {
       text,
       mode: delivery.mode,
       agent_id: agentId,
+      typed: true,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
     turnCaller(selected, client).call("session.send", params).catch((error: unknown) => {

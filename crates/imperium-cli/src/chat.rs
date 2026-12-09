@@ -590,6 +590,8 @@ impl Chat {
                         message,
                         models,
                         worktree: None,
+                        // The user typed it at the prompt.
+                        typed: true,
                     })
                     .await;
                 match result {
@@ -809,6 +811,8 @@ impl Chat {
                 agent_id: None,
                 confirm_budget: None,
                 attachments,
+                // The user typed it at the prompt: a leading `/<skill>` is expanded.
+                typed: true,
             })
             .await?;
         if !self.busy {
@@ -2120,6 +2124,16 @@ mod tests {
         assert_eq!(command("/initialise"), None);
     }
 
+    /// A skill is invoked by sending `/<skill>` as an ordinary message (the daemon expands it);
+    /// a built-in command keeps its name, so `/init` stays the built-in.
+    #[test]
+    fn a_skill_name_is_sent_as_a_message_and_a_built_in_keeps_its_name() {
+        assert_eq!(command("/doctrine:debugging the parser fails"), None);
+        assert_eq!(command("/deploy staging"), None);
+        assert_eq!(control_command("/doctrine:debugging"), None);
+        assert_eq!(command("/init"), Some(Command::Init(None)));
+    }
+
     #[test]
     fn review_commands_take_their_arguments() {
         assert_eq!(
@@ -2447,12 +2461,14 @@ mod tests {
                 text: "then add tests\nmore".into(),
                 steer: false,
                 attachments: Vec::new(),
+                user_typed: true,
             },
             QueuedMessage {
                 id: "q2".into(),
                 text: "use tabs".into(),
                 steer: true,
                 attachments: Vec::new(),
+                user_typed: true,
             },
         ];
         assert_eq!(

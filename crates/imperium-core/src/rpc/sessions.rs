@@ -158,6 +158,12 @@ impl Connection {
                     }
                 })
             }
+            imperium_protocol::methods::SessionSkills::NAME => {
+                call::<imperium_protocol::methods::SessionSkills>(c.params.take(), |params| {
+                    let session = self.session(&params.session_id)?;
+                    Ok(slash_skills(&session))
+                })
+            }
             // `session.init` is what `session.builtin` does for `init`, kept for older clients.
             SessionInit::NAME => call::<SessionInit>(c.params.take(), |params| {
                 self.send_builtin(
@@ -1050,6 +1056,8 @@ impl Connection {
             agent_id: None,
             confirm_budget,
             attachments: Vec::new(),
+            // A built-in prompt, not one the user wrote: nothing in it is expanded.
+            typed: false,
         })
     }
 
@@ -1082,6 +1090,10 @@ impl Connection {
                 attachments,
                 params.mode.unwrap_or_default(),
                 params.agent_id.as_deref(),
+                // The client says a person typed it (the chat, the desktop composer, a headless
+                // run's task, and a paired phone client may); left out (`mcp-serve`, a mod, an
+                // older client, any other caller) the text reaches the model as written.
+                params.typed,
             )
             .map_err(queue_error)?;
         Ok(SessionSendResult { id })
@@ -1104,6 +1116,24 @@ pub(super) fn builtin_text(command: BuiltinCommand, args: &str) -> String {
         BuiltinCommand::SecurityReview => {
             imperium_engine::review_prompt(imperium_engine::ReviewKind::Security, args)
         }
+    }
+}
+
+/// `session.skills`: what `/` completes to in the session.
+fn slash_skills(
+    session: &imperium_engine::Session,
+) -> imperium_protocol::methods::SessionSkillsResult {
+    imperium_protocol::methods::SessionSkillsResult {
+        skills: session
+            .slash_skills()
+            .into_iter()
+            .map(|skill| imperium_protocol::methods::SessionSkill {
+                name: skill.full_name(),
+                description: skill.description,
+                argument_hint: skill.argument_hint,
+                origin: skill.origin,
+            })
+            .collect(),
     }
 }
 

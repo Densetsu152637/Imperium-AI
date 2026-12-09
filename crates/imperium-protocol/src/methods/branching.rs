@@ -79,6 +79,12 @@ pub struct SessionCompareParams {
     #[serde(default)]
     #[ts(optional)]
     pub worktree: Option<bool>,
+    /// A person typed the message in one of their own clients, so a leading `/<skill>` or
+    /// `/<command>` in it is expanded in each branch, as for `session.send`'s `typed`; without it
+    /// (the default) the message reaches every branch as written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub typed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
