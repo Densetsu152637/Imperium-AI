@@ -57,6 +57,18 @@ struct Tree {
     base: String,
 }
 
+/// A writer's worktree as recorded, as the Worktrees pane lists it.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedWriter {
+    pub(crate) task: String,
+    /// The worktree's top folder, as recorded.
+    pub(crate) root: String,
+    /// The delegator's checkout the writer's branch merges into.
+    pub(crate) repo: String,
+    /// The commit the branch was made from.
+    pub(crate) base: String,
+}
+
 /// Where the worktrees every session records are listed, asked afresh for each writer.
 #[derive(Clone)]
 pub struct RecordedPaths(std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>);
@@ -312,6 +324,38 @@ impl GitWriterTrees {
             tracing::warn!(path = %registry.display(), %error, "could not cut down the writers' worktree record");
         }
         total
+    }
+
+    /// The writers' worktrees recorded beside `journal`, for the Worktrees pane.
+    pub(crate) fn listed(journal: &Path) -> Vec<RecordedWriter> {
+        load(&registry_path(journal))
+            .into_iter()
+            .flat_map(|entry| {
+                let Entry { task, trees, .. } = entry;
+                trees.into_iter().map(move |tree| RecordedWriter {
+                    task: task.clone(),
+                    root: tree.root,
+                    repo: tree.repo,
+                    base: tree.base,
+                })
+            })
+            .collect()
+    }
+
+    /// Drops the worktree whose recorded folder is `root` from the record beside `journal` (it
+    /// was removed from the Worktrees pane); a writer left with no worktree goes with it.
+    pub(crate) fn forget_tree(journal: &Path, root: &str) {
+        let registry = registry_path(journal);
+        let mut entries = load(&registry);
+        for entry in &mut entries {
+            entry.trees.retain(|tree| tree.root != root);
+        }
+        entries.retain(|entry| !entry.trees.is_empty());
+        if entries.is_empty() {
+            Self::forget(journal);
+        } else if let Err(error) = save_entries(&registry, &entries) {
+            tracing::warn!(path = %registry.display(), %error, "could not cut down the writers' worktree record");
+        }
     }
 
     /// Forgets the record beside `journal` (the session was deleted).
