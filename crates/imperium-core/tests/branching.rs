@@ -714,7 +714,9 @@ async fn a_branch_keeps_its_own_copy_of_the_ejected_scopes_its_conversation_name
         .data_dir()
         .join("sessions");
     let parent_scopes = sessions.join(format!("{id}.scopes"));
-    std::fs::create_dir_all(&parent_scopes).unwrap();
+    // The scope store keeps one folder per agent; the root agent's is `root`.
+    let parent_root = parent_scopes.join("root");
+    std::fs::create_dir_all(&parent_root).unwrap();
     let file = |scope: u32, content: &str| {
         serde_json::json!({
             "v": 1, "id": scope, "kind": "explicit", "title": "t", "state": "ejected",
@@ -728,8 +730,8 @@ async fn a_branch_keeps_its_own_copy_of_the_ejected_scopes_its_conversation_name
     };
     // Scope 1 holds a spill notice into the parent's results folder; scope 2 is ejected later.
     let notice = format!("Full output saved to {id}.results/1-grep.txt");
-    std::fs::write(parent_scopes.join("1.json"), file(1, &notice)).unwrap();
-    std::fs::write(parent_scopes.join("2.json"), file(2, "after the branch")).unwrap();
+    std::fs::write(parent_root.join("1.json"), file(1, &notice)).unwrap();
+    std::fs::write(parent_root.join("2.json"), file(2, "after the branch")).unwrap();
     // A message that carries the stub of scope 1, as an ejected conversation does.
     session.send("[ejected: scope 1]".to_string()).unwrap();
     after_turns(&state, &id, 1).await;
@@ -741,7 +743,7 @@ async fn a_branch_keeps_its_own_copy_of_the_ejected_scopes_its_conversation_name
     )
     .unwrap();
     let child = branched.session_id;
-    let child_scopes = sessions.join(format!("{child}.scopes"));
+    let child_scopes = sessions.join(format!("{child}.scopes")).join("root");
     let copied = std::fs::read_to_string(child_scopes.join("1.json")).unwrap();
     assert!(
         copied.contains(&format!("{child}.results/1-grep.txt")),
