@@ -1099,7 +1099,7 @@ mod tests {
             .flatten()
             .map(|entry| entry.metadata().unwrap().len())
             .sum();
-        let store = ScopeStore::at(store.dir().to_path_buf()).with_limits(used + 100, 1_000);
+        let store = ScopeStore::at(dir.path().join("s.scopes")).with_limits(used + 100, 1_000);
         let before = names(store.dir());
         let error = store.put(&stored(3, &"y".repeat(300))).unwrap_err();
         assert!(error.to_string().contains("would pass"), "{error}");
