@@ -1143,13 +1143,13 @@ mod tests {
     #[test]
     fn ejecting_keeps_every_call_paired_and_frees_the_tokens() {
         let mut messages = conversation();
-        let material = material(&messages, &[3, 5, 6, 8], false, false, &PLAIN);
+        let found = material(&messages, &[3, 5, 6, 8], false, false, &PLAIN);
         // The plan result stays: it is never the scope's material.
-        assert_eq!(material.indices, [5, 6, 8]);
-        assert_eq!(material.files, ["src/a.rs", "src/b.rs", "src"]);
+        assert_eq!(found.indices, [5, 6, 8]);
+        assert_eq!(found.files, ["src/a.rs", "src/b.rs", "src"]);
         let before = tokens(&messages);
-        let block = block_for(&material, 7, "Read a.rs and b.rs; grep found x.");
-        apply(&mut messages, &material.indices, &block, &root(7));
+        let block = block_for(&found, 7, "Read a.rs and b.rs; grep found x.");
+        apply(&mut messages, &found.indices, &block, &root(7));
         openai_pairing(&messages).unwrap();
         template_pairing(&messages).unwrap();
         let after = tokens(&messages);
