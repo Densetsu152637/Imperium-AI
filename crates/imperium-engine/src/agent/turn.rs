@@ -369,6 +369,12 @@ impl Agent {
         attachments: Vec<Attachment>,
         context: Option<String>,
     ) -> TurnOutcome {
+        // A skill's tool limits last until the end of the turn that invoked it (a question's
+        // fork runs no turn of its agent's own).
+        let _skill_turn = self
+            .fork
+            .is_none()
+            .then(|| crate::skill_invocation::SkillTurn::begin(&self.shared, &self.id));
         // A budget stop belongs to the turn it ended.
         self.budget_stopped = false;
         self.turn_cost = TurnCost::default();

@@ -2,8 +2,13 @@
 // rather than as text, so the daemon owns what it does: `session.builtin` sends the command's
 // built-in prompt as an ordinary user message (`/init` writes the project's instruction file,
 // `/code-review` and `/security-review` ask for a report of findings and edit nothing).
+//
+// A skill is invoked the way a user invokes one in Claude Code: `/<skill> [arguments]` (or
+// `/<plugin>:<skill>`) sent as an ordinary message, which the daemon expands to the skill's
+// instructions. Typing `/` offers the built-in commands and the session's skills
+// (`session.skills`); a built-in keeps its name over a skill that has the same one.
 
-import type { BuiltinCommand, SessionBuiltinParams } from "@imperium/protocol";
+import type { BuiltinCommand, SessionBuiltinParams, SessionSkill } from "@imperium/protocol";
 
 export type SlashCommand = {
   name: "init" | "code-review" | "security-review";
@@ -55,4 +60,62 @@ export function builtinParams(sessionId: string, builtin: BuiltinCommand, args: 
 /** The daemon's name for a command the composer recognised. */
 export function builtinOf(name: SlashCommand["name"]): BuiltinCommand {
   return SLASH_COMMANDS.find((candidate) => candidate.name === name)!.builtin;
+}
+
+/** One choice the `/` picker offers: a built-in command or a skill. */
+export type SlashOption = {
+  /** What follows the `/`. */
+  name: string;
+  description: string;
+  argumentHint: string;
+  kind: "builtin" | "skill";
+};
+
+/** The name typed after a `/` that starts the message, while the caret is still in it; null otherwise. */
+export function activeSlash(text: string, caret: number): string | null {
+  const match = /^\/(\S*)$/.exec(text.slice(0, caret));
+  return match ? match[1] : null;
+}
+
+/** Whether a built-in command takes `name`, so a skill of that name is neither offered nor invoked by it. */
+const isBuiltin = (name: string) => SLASH_COMMANDS.some((command) => command.name === name);
+
+/**
+ * The choices for what was typed after `/`, built-ins first, then skills: each whose name starts with
+ * it, or whose part after the plugin does (`deb` finds `doctrine:debugging`). A skill whose name a
+ * built-in takes is left out.
+ */
+export function slashOptions(query: string, skills: SessionSkill[], limit = 8): SlashOption[] {
+  const wanted = query.toLowerCase();
+  const matches = (name: string) => {
+    const lower = name.toLowerCase();
+    return lower.startsWith(wanted) || lower.slice(lower.indexOf(":") + 1).startsWith(wanted);
+  };
+  const builtins: SlashOption[] = SLASH_COMMANDS.filter((command) => matches(command.name)).map((command) => ({
+    name: command.name,
+    description: command.description,
+    argumentHint: command.argumentHint,
+    kind: "builtin",
+  }));
+  const found: SlashOption[] = skills
+    .filter((skill) => !isBuiltin(skill.name) && matches(skill.name))
+    .map((skill) => ({ name: skill.name, description: skill.description, argumentHint: skill.argument_hint ?? "", kind: "skill" }));
+  return [...builtins, ...found].slice(0, limit);
+}
+
+/** The message after choosing `option`: `/name ` in place of the typed name, the caret after the space. */
+export function insertSlash(text: string, option: SlashOption): { text: string; caret: number } {
+  const rest = text.replace(/^\/\S*\s?/, "");
+  const head = `/${option.name} `;
+  return { text: head + rest, caret: head.length };
+}
+
+/**
+ * The skill a message invokes (`/<skill> [arguments]`), or null. It is sent as an ordinary message,
+ * which the daemon expands; a built-in command's name never invokes a skill.
+ */
+export function skillInvocation(text: string, skills: SessionSkill[]): SessionSkill | null {
+  const match = /^\/(\S+)(?:\s|$)/.exec(text.trim());
+  if (!match || isBuiltin(match[1])) return null;
+  return skills.find((skill) => skill.name === match[1]) ?? null;
 }

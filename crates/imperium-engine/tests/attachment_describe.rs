@@ -225,7 +225,13 @@ async fn turn(
     attached: Vec<Attachment>,
 ) -> Vec<String> {
     session
-        .send_with_attachments("what is this?".into(), attached, SendMode::Queue, None)
+        .send_with_attachments(
+            "what is this?".into(),
+            attached,
+            SendMode::Queue,
+            None,
+            true,
+        )
         .unwrap();
     let mut notices = Vec::new();
     loop {

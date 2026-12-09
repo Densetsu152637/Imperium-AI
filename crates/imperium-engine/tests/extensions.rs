@@ -144,7 +144,8 @@ async fn skills_commands_and_hooks_shape_a_turn() {
     })
     .unwrap();
     let mut events = session.subscribe();
-    session.send("/greet Ada".into()).unwrap();
+    // The user typed it, so the command file expands it.
+    session.send_typed("/greet Ada".into()).unwrap();
     let mut started = None;
     let mut finished = Vec::new();
     loop {

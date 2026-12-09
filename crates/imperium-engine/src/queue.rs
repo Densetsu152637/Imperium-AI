@@ -321,11 +321,13 @@ impl Inboxes {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(QueueError::Empty);
         }
+        // A subagent's message is never expanded as a slash command.
         let message = QueuedMessage {
             id,
             text,
             steer,
             attachments,
+            user_typed: false,
         };
         self.get(agent_id)?.push(message.clone())?;
         Ok(message)
@@ -418,6 +420,7 @@ mod tests {
             text: text.into(),
             steer,
             attachments: Vec::new(),
+            user_typed: false,
         }
     }
 

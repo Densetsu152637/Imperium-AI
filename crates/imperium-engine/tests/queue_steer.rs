@@ -314,12 +314,14 @@ async fn messages_sent_during_a_turn_wait_and_run_in_order() {
                 text: "first".into(),
                 steer: false,
                 attachments: Vec::new(),
+                user_typed: false,
             },
             QueuedMessage {
                 id: second.clone(),
                 text: "second, edited".into(),
                 steer: false,
                 attachments: Vec::new(),
+                user_typed: false,
             },
         ]
     );
