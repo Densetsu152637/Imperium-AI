@@ -38,6 +38,11 @@ mod sampling_summary;
 mod scope;
 #[allow(
     dead_code,
+    reason = "the recall and pin stages use what ejection only records"
+)]
+mod scope_eject;
+#[allow(
+    dead_code,
     reason = "the ejection stage uses what this stage only stores"
 )]
 mod scope_store;

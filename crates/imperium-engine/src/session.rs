@@ -1003,6 +1003,9 @@ pub(crate) struct Shared {
     /// Where tool results too large for the conversation are saved (`harness.result_spill`);
     /// `None` when they stay in it.
     pub spill_dir: Option<PathBuf>,
+    /// The scope store, beside the journal: where a scope's results go when it is ejected
+    /// (`harness.task_scope`). Made when the first scope is stored.
+    pub scopes_dir: PathBuf,
     pub catalog: Vec<CatalogModel>,
     pub routing: RoutingSettings,
     pub local: Option<Arc<dyn LocalModels>>,
@@ -1298,6 +1301,7 @@ async fn run(
         clients: config.clients,
         workspace: config.workspace,
         spill_dir,
+        scopes_dir: crate::scope_store::scopes_dir(&config.journal_path),
         catalog: config.catalog,
         routing: config.routing,
         local: config.local,

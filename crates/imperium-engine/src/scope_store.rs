@@ -209,6 +209,10 @@ pub(crate) struct StoredPart {
     pub(crate) label: Label,
     /// Whether the text may carry instructions from someone other than the user.
     pub(crate) untrusted: bool,
+    /// Whether only a model that runs on this machine may read it (it came from a conversation
+    /// holding labelled data). Files written before this field read as `false`.
+    #[serde(default)]
+    pub(crate) local_only: bool,
 }
 
 /// A scope as it is kept on disk.
@@ -326,7 +330,7 @@ pub(crate) fn referenced_ids(texts: &[&str]) -> BTreeSet<ScopeRef> {
 
 /// The scope a marker's tail starts with: `7`, or `<agent>/7`, up to the first character that is
 /// not part of one. `None` for scope 0, a key that is not one the store makes and anything else.
-fn read_ref(tail: &str) -> Option<ScopeRef> {
+pub(crate) fn read_ref(tail: &str) -> Option<ScopeRef> {
     let word: String = tail.chars().take_while(|c| is_key_char(*c)).collect();
     let (agent, digits) = if tail[word.len()..].starts_with('/') {
         let digits: String = tail[word.len() + 1..]
@@ -513,6 +517,17 @@ impl ScopeStore {
         let mut ids: Vec<ScopeId> = self.entry_ids(false).into_iter().collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// The ids of the scopes stored as ejected: their results left the conversation (or were
+    /// about to, when a crash came between the store's write and the conversation's).
+    pub(crate) fn ejected_ids(&self) -> BTreeSet<ScopeId> {
+        let ejected = state_name(ScopeState::Ejected);
+        self.index()
+            .into_iter()
+            .filter(|entry| entry.state == ejected)
+            .map(|entry| entry.id)
+            .collect()
     }
 
     /// The largest id with a file in the folder, a `.tmp` and a file the index does not name
@@ -843,6 +858,7 @@ mod tests {
             category: "tool_results".into(),
             label,
             untrusted,
+            local_only: false,
         }
     }
 

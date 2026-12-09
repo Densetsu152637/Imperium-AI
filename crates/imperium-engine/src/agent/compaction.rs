@@ -119,7 +119,9 @@ impl Agent {
             return false;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let stale = compact::stale_results(&self.messages, keep);
+        let stale = compact::stale_results(&self.messages, keep, &|content| {
+            self.already_ejected(content)
+        });
         let freed: u64 = stale.iter().map(|result| result.freed_tokens).sum();
         let after = tokens.saturating_sub(freed);
         if stale.is_empty() || after >= trigger * compact::BELOW_TRIGGER_PERCENT / 100 {
@@ -369,7 +371,9 @@ impl Agent {
         });
         let (mut summary, mut summary_model) = self.summarise(target, cut, allowance).await?;
         for _ in 0..compact::MAX_ATTEMPTS {
-            let block = compact::summary_block(&summary, &loaded);
+            // The summary is written from the conversation's material: it may not pose as a
+            // scope's summary, stub or index either.
+            let block = compact::summary_block(&self.defang_incoming(summary.clone()), &loaded);
             let pinned = compact::pinned_context(&self.messages, &self.spans, cut);
             let (mut messages, mut spans) =
                 compact::rebuild(&self.messages, &self.spans, cut, &block, &pinned);
@@ -377,16 +381,20 @@ impl Agent {
                 reattach_state(&mut messages, &mut spans, &self.state);
             }
             crate::plan::reattach(&mut messages, &mut spans, lock(&self.plan).as_ref());
+            if self.scopes.enabled() {
+                crate::scope_eject::reattach_index(&mut messages, &mut spans, self.scopes.index());
+            }
             let after = self
                 .measure_for(target, &messages, &spans, &tools, scale)
                 .await?;
             let after_tokens = after.total();
             if after_tokens <= budget {
                 let summarised_messages = u32::try_from(cut - 1).unwrap_or(u32::MAX);
+                let merged = compact::merges(&self.messages, cut);
                 self.messages = messages;
                 self.spans = spans;
                 // The tags were by message index, which the rebuild moved.
-                self.scopes.truncate(0);
+                self.scopes.rebuilt(cut, merged);
                 self.last_reported = None;
                 self.last_call = None;
                 // The earlier `tool_search` results are gone: parameters are advised again.
@@ -473,7 +481,6 @@ impl Agent {
             candidates.push(target);
         }
         let mut failures = Vec::new();
-        let holder = self.holder();
         for model in candidates {
             // A conversation holding labelled (secret) data is never read by a hosted model,
             // to summarise it included.
@@ -485,65 +492,77 @@ impl Agent {
                 ));
                 continue;
             }
-            if let Some(message) = self.budget_stop_for(&model.spec).await {
-                failures.push(format!("{}: {message}", model.spec));
-                continue;
-            }
-            let (client, lease) = match self
-                .until_stopped(self.client_for(model, &holder, None, false))
-                .await?
-            {
-                Ok(client) => client,
-                Err(error) => {
-                    failures.push(format!("{}: {error}", model.spec));
-                    continue;
-                }
-            };
-            let mut ignore = |_: &str| {};
-            let started = Instant::now();
-            let completion = self
-                .until_stopped(client.stream(
-                    ChatRequest {
-                        model: &model.model,
-                        messages: &request,
-                        tools: &[],
-                        slot: lease.as_ref().and_then(|lease| lease.slot),
-                        max_tokens: lease.as_ref().and_then(|lease| lease.max_tokens),
-                        // A summary needs no deliberation: no reasoning control is sent.
-                        effort: None,
-                    },
-                    &mut ignore,
-                ))
-                .await;
-            drop(lease);
-            let completion = completion?;
-            if let Err(error) = &completion {
-                self.book_failed_call(error, &model.spec);
-            }
-            // The summary was a paid call: it counts toward budgets like any other.
-            if let Ok(done) = &completion
-                && let Some(usage) = &done.usage
-            {
-                self.emit(SessionEvent::ModelCallCompleted {
-                    model: model.spec.clone(),
-                    usage: token_usage(usage),
-                    duration_ms: millis(started.elapsed()),
-                    queue_wait_ms: None,
-                    time_to_first_token_ms: None,
-                    tokens_per_sec: None,
-                    cost_usd: usage.cost(model.pricing.as_ref()),
-                    cost_currency: currency_of(usage),
-                });
-            }
-            match completion {
-                Ok(completion) if !completion.text.trim().is_empty() => {
-                    return Ok((completion.text.trim().to_string(), model.spec.clone()));
-                }
-                Ok(_) => failures.push(format!("{} wrote no summary", model.spec)),
+            match self.complete_summary(model, &request).await? {
+                Ok(summary) => return Ok((summary, model.spec.clone())),
                 Err(error) => failures.push(format!("{}: {error}", model.spec)),
             }
         }
         Err(SwitchError::Summary(failures.join("; ")))
+    }
+
+    /// One summary call: `request` to `model`, with no tools and no reasoning control. The
+    /// summary, or why there is none (a budget stop, an unreachable model, a failed call, an
+    /// empty reply). The call counts toward budgets like any other. Fails only when the user
+    /// stops the session.
+    pub(super) async fn complete_summary(
+        &self,
+        model: &ResolvedModel,
+        request: &[ChatMessage],
+    ) -> Result<Result<String, String>, SwitchError> {
+        if let Some(message) = self.budget_stop_for(&model.spec).await {
+            return Ok(Err(message));
+        }
+        let holder = self.holder();
+        let (client, lease) = match self
+            .until_stopped(self.client_for(model, &holder, None, false))
+            .await?
+        {
+            Ok(client) => client,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let mut ignore = |_: &str| {};
+        let started = Instant::now();
+        let completion = self
+            .until_stopped(client.stream(
+                ChatRequest {
+                    model: &model.model,
+                    messages: request,
+                    tools: &[],
+                    slot: lease.as_ref().and_then(|lease| lease.slot),
+                    max_tokens: lease.as_ref().and_then(|lease| lease.max_tokens),
+                    // A summary needs no deliberation: no reasoning control is sent.
+                    effort: None,
+                },
+                &mut ignore,
+            ))
+            .await;
+        drop(lease);
+        let completion = completion?;
+        if let Err(error) = &completion {
+            self.book_failed_call(error, &model.spec);
+        }
+        // The summary was a paid call: it counts toward budgets like any other.
+        if let Ok(done) = &completion
+            && let Some(usage) = &done.usage
+        {
+            self.emit(SessionEvent::ModelCallCompleted {
+                model: model.spec.clone(),
+                usage: token_usage(usage),
+                duration_ms: millis(started.elapsed()),
+                queue_wait_ms: None,
+                time_to_first_token_ms: None,
+                tokens_per_sec: None,
+                cost_usd: usage.cost(model.pricing.as_ref()),
+                cost_currency: currency_of(usage),
+            });
+        }
+        Ok(match completion {
+            Ok(completion) if !completion.text.trim().is_empty() => {
+                Ok(completion.text.trim().to_string())
+            }
+            Ok(_) => Err("wrote no summary".to_string()),
+            Err(error) => Err(error.to_string()),
+        })
     }
 
     /// Measures `messages` as `model` would read them.

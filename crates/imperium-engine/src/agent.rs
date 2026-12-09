@@ -47,6 +47,7 @@ mod compaction;
 mod delegation;
 mod edits;
 mod effort_policy;
+mod ejection;
 mod fork;
 mod memory;
 mod parallel;
