@@ -1,0 +1,32 @@
+[package]
+name = "imperium-phone-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The phone's link to a computer's daemon: transports, pinned TLS, credentials and reconnection"
+publish = false
+
+[dependencies]
+futures-util = "0.3.34"
+imperium-protocol = { version = "0.2.0", path = "../imperium-protocol" }
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "0.7.1"
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-tungstenite = "0.30.0"
+
+[dev-dependencies]
+imperium-config = { path = "../imperium-config" }
+imperium-core = { path = "../imperium-core" }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "test-util"] }
+
+[lints]
+workspace = true

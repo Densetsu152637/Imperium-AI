@@ -20,6 +20,8 @@ imperium-memory = { version = "0.2.0", path = "../imperium-memory" }
 imperium-models = { version = "0.2.0", path = "../imperium-models" }
 imperium-protocol = { version = "0.2.0", path = "../imperium-protocol" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
+# The interface code mode drives programs through; the engine uses the traits, the daemon builds the runner.
+imperium-script = { version = "0.2.0", path = "../imperium-script" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
 # Ratio, the language the harnesses are written in, at the shared pin: the release tag whose
@@ -54,7 +56,7 @@ imperium-extensions = { path = "../imperium-extensions" }
 imperium-mcp = { path = "../imperium-mcp" }
 imperium-media = { path = "../imperium-media" }
 imperium-memory = { path = "../imperium-memory" }
-imperium-web = { path = "../imperium-web" }
+imperium-web = { path = "../imperium-web", features = ["test-support"] }
 imperium-workflow = { path = "../imperium-workflow" }
 # Ratio's host contract suite (`ratio::host_tests`), run against `RatioHost`.
 ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.6.0", features = ["host-tests"] }

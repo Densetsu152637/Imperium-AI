@@ -13,7 +13,7 @@ pub const DEFAULT_PERSONALITY: &str = "marcus_aurelius";
 
 /// The default personality's text, so it resolves without any pack on disk.
 const BUILT_IN_DEFAULT: &str =
-    include_str!("../../../policy/agent-custom-workflow/personalities/marcus_aurelius.md");
+    include_str!("../../../policy/imperium-doctrine/personalities/marcus_aurelius.md");
 
 /// The folder, inside a pack and inside the config folder, that holds personalities.
 pub const FOLDER: &str = "personalities";
@@ -167,7 +167,7 @@ impl Sources {
     pub fn list_with_warnings(&self, warnings: &mut Vec<String>) -> Vec<PersonalityInfo> {
         let mut found: Vec<PersonalityInfo> = Vec::new();
         for (folder, origin, root) in self.folders() {
-            for id in ids_in(&folder) {
+            for id in ids_in(&folder, root.as_deref(), warnings) {
                 if let Some(winner) = found.iter_mut().find(|info| info.id == id) {
                     if winner.origin == Origin::Local {
                         winner.overrides = true;
@@ -219,6 +219,10 @@ impl Sources {
         }
         let mut found: Option<Personality> = None;
         for (folder, origin, root) in self.folders() {
+            // A reserved or unlinked file is not a personality in this folder.
+            if !is_selectable(id, &linked_in(&folder, root.as_deref(), &mut Vec::new())) {
+                continue;
+            }
             let path = folder.join(format!("{id}.md"));
             let text = match read_text(&path, root.as_deref()) {
                 Ok(text) => text,
@@ -286,7 +290,7 @@ impl Sources {
         warnings.insert(
             0,
             format!(
-                "personality \"{id}\" was not found in {}/ or a workflow pack; using {}",
+                "policy.personality \"{id}\" is not a listed personality (not found in {}/ or a workflow pack, or not linked by its catalogue); using {}",
                 FOLDER, fallback.info.name
             ),
         );
@@ -322,12 +326,100 @@ fn built_in_default() -> Personality {
     }
 }
 
+/// Folder files that are never personalities.
+const RESERVED_STEMS: [&str; 3] = ["readme", "catalogue", "voice"];
+
+/// Decodes `%XX` escapes in a link target.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The lowercase file stems a `catalogue.md` links, as `[text](stem.md)` Markdown links. A
+/// link may carry a title (`x.md "T"`), angle brackets (`<x.md>`), percent-encoding, and an
+/// anchor. Links to other folders (`../x.md`, absolute paths, URLs) are ignored.
+fn catalogue_stems(text: &str) -> Vec<String> {
+    let mut stems = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("](") {
+        rest = &rest[at + 2..];
+        let (target, consumed) = match rest.strip_prefix('<') {
+            Some(inner) => match inner.find('>') {
+                Some(end) => (&inner[..end], end + 2),
+                None => break,
+            },
+            None => match rest.find(')') {
+                Some(end) => (rest[..end].split_whitespace().next().unwrap_or(""), end),
+                None => break,
+            },
+        };
+        let target = percent_decode(target.split(['#', '?']).next().unwrap_or(""));
+        let target = target.strip_prefix("./").unwrap_or(&target);
+        if !target.contains(['/', '\\', ':'])
+            && target.len() > 3
+            && target[target.len() - 3..].eq_ignore_ascii_case(".md")
+        {
+            let stem = &target[..target.len() - 3];
+            if is_valid_id(stem) {
+                stems.push(stem.to_ascii_lowercase());
+            }
+        }
+        rest = &rest[consumed.min(rest.len())..];
+    }
+    stems
+}
+
+/// The personalities a folder's `catalogue.md` links, lowercase; `None` when there is no
+/// catalogue, or when it links nothing parsable (then the folder is not hidden, with a
+/// warning).
+fn linked_in(
+    folder: &Path,
+    root: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    let text = read_text(&folder.join("catalogue.md"), root).ok()?;
+    let stems = catalogue_stems(&text);
+    if stems.is_empty() {
+        warnings.push(format!(
+            "{} links no personality; listing every file in the folder",
+            folder.join("catalogue.md").display()
+        ));
+        return None;
+    }
+    Some(stems)
+}
+
+/// Whether a file stem can be a personality: not README, catalogue or voice, and linked by the
+/// folder's catalogue when it has one.
+fn is_selectable(stem: &str, linked: &Option<Vec<String>>) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    is_valid_id(stem)
+        && !RESERVED_STEMS.contains(&lower.as_str())
+        && linked.as_ref().is_none_or(|linked| linked.contains(&lower))
+}
+
 /// The ids of the personality files in `folder`: `*.md` files with a valid stem, except the
-/// folder's README.
-fn ids_in(folder: &Path) -> Vec<String> {
+/// README, catalogue and voice files; when `catalogue.md` links personalities, only those.
+fn ids_in(folder: &Path, root: Option<&Path>, warnings: &mut Vec<String>) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
+    let linked = linked_in(folder, root, warnings);
     let mut ids: Vec<String> = entries
         .flatten()
         .filter(|entry| entry.path().is_file())
@@ -337,7 +429,7 @@ fn ids_in(folder: &Path) -> Vec<String> {
                 return None;
             }
             let stem = path.file_stem()?.to_str()?.to_string();
-            (is_valid_id(&stem) && !stem.eq_ignore_ascii_case("readme")).then_some(stem)
+            is_selectable(&stem, &linked).then_some(stem)
         })
         .collect();
     ids.sort();
@@ -369,6 +461,181 @@ mod tests {
     fn write(dir: &Path, id: &str, text: &str) {
         std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
         std::fs::write(dir.join(FOLDER).join(format!("{id}.md")), text).unwrap();
+    }
+
+    #[test]
+    fn a_catalogue_limits_the_list_to_linked_personalities() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "alpha",
+            "# Alpha
+",
+        );
+        write(
+            dir.path(),
+            "beta",
+            "# Beta
+",
+        );
+        write(
+            dir.path(),
+            "stray",
+            "# Stray
+",
+        );
+        write(
+            dir.path(),
+            "README",
+            "# Readme
+",
+        );
+        write(
+            dir.path(),
+            "voice",
+            "# Voice
+",
+        );
+        write(
+            dir.path(),
+            "catalogue",
+            "# Catalogue
+
+- [Alpha](alpha.md)
+- [Beta](./beta.md)
+- [Voice](voice.md)
+",
+        );
+        let sources = Sources {
+            packs: vec![dir.path().to_path_buf()],
+            ..Sources::default()
+        };
+        let ids: Vec<String> = sources.list().into_iter().map(|i| i.id).collect();
+        assert!(ids.contains(&"alpha".into()) && ids.contains(&"beta".into()));
+        for gone in ["stray", "catalogue", "voice", "README", "readme"] {
+            assert!(!ids.contains(&gone.into()), "{gone} listed: {ids:?}");
+        }
+    }
+
+    fn catalogue_pack(rows: &str, files: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for file in files {
+            write(
+                dir.path(),
+                file,
+                &format!(
+                    "# {file}
+"
+                ),
+            );
+        }
+        write(dir.path(), "catalogue", rows);
+        dir
+    }
+
+    fn ids_of(dir: &tempfile::TempDir) -> Vec<String> {
+        ids_in(&dir.path().join(FOLDER), None, &mut Vec::new())
+    }
+
+    #[test]
+    fn the_upstream_table_format_is_parsed() {
+        let dir = catalogue_pack(
+            "# Personality catalogue
+
+| Personality | Archetype | Source |
+| ----------- | --------- | ------ |
+| [C-3PO](c_3po.md) | Anxious pessimist | Star Wars |
+| [Captain Jack Sparrow](jack_sparrow.md) | Chaotic rogue | Pirates of the Caribbean |
+",
+            &["c_3po", "jack_sparrow", "gandalf", "voice"],
+        );
+        assert_eq!(ids_of(&dir), vec!["c_3po", "jack_sparrow"]);
+    }
+
+    #[test]
+    fn catalogue_links_take_titles_brackets_encoding_anchors_and_any_case() {
+        let dir = catalogue_pack(
+            "[a](alpha.md \"Title\")
+[b](<beta.md>)
+[c](g%61mma.md)
+[d](Delta.MD#top)
+[e](#anchor)
+[f](../outside.md)
+[g](/abs.md)
+[h](https://example.com/web.md)
+",
+            &[
+                "alpha", "beta", "gamma", "delta", "outside", "abs", "web", "stray",
+            ],
+        );
+        assert_eq!(ids_of(&dir), vec!["alpha", "beta", "delta", "gamma"]);
+    }
+
+    #[test]
+    fn a_linked_but_missing_file_is_not_listed() {
+        let dir = catalogue_pack(
+            "[a](alpha.md)
+[m](missing.md)
+",
+            &["alpha"],
+        );
+        assert_eq!(ids_of(&dir), vec!["alpha"]);
+    }
+
+    #[test]
+    fn an_empty_catalogue_hides_nothing_and_warns() {
+        let dir = catalogue_pack(
+            "# Catalogue
+
+Nothing yet.
+",
+            &["alpha", "beta", "voice"],
+        );
+        let mut warnings = Vec::new();
+        let ids = ids_in(&dir.path().join(FOLDER), None, &mut warnings);
+        assert_eq!(ids, vec!["alpha", "beta"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn find_refuses_voice_catalogue_and_unlinked_stems() {
+        let dir = catalogue_pack(
+            "[a](alpha.md)
+",
+            &["alpha", "stray", "voice"],
+        );
+        let sources = Sources {
+            packs: vec![dir.path().to_path_buf()],
+            ..Sources::default()
+        };
+        assert!(sources.find("alpha").is_some());
+        for id in ["stray", "voice", "catalogue", "README"] {
+            assert!(sources.find(id).is_none(), "{id} was loaded");
+        }
+        let selection = sources.select("voice");
+        assert_eq!(selection.personality.unwrap().info.id, DEFAULT_PERSONALITY);
+        assert!(selection.warning.unwrap().contains("policy.personality"));
+    }
+
+    #[test]
+    fn without_a_catalogue_catalogue_and_voice_names_are_still_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "alpha",
+            "# Alpha
+",
+        );
+        write(
+            dir.path(),
+            "voice",
+            "# Voice
+",
+        );
+        assert_eq!(
+            ids_in(&dir.path().join(FOLDER), None, &mut Vec::new()),
+            vec!["alpha".to_string()]
+        );
     }
 
     #[cfg(unix)]
@@ -519,8 +786,7 @@ Pack voice.
 
     #[test]
     fn the_bundled_pack_lists_marcus_aurelius_as_built_in() {
-        let bundled =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/agent-custom-workflow");
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine");
         let sources = Sources {
             built_in: Some(bundled),
             ..Sources::default()

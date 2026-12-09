@@ -1,6 +1,12 @@
 // The Imperium UI mod SDK. A mod is an ES module that calls `defineMod`; the desktop app runs
 // it in a sandboxed frame (one per panel it contributes) and passes it a context through a
 // message bridge. A mod never sees the daemon token, the filesystem, or other mods.
+//
+// A mod whose `mod.json` asks for `"main_context": true`, and which the user trusted at install
+// with the operating system's confirmation, runs once in the app's own window instead, after the
+// daemon checks it again at load (docs/06-extensibility.md). It gets the same context, answered
+// directly; behaviours stay unavailable there. Its entry must be self-contained: bundle this
+// package into it, since `import "@imperium/mod-sdk"` by name does not resolve in the app's window.
 
 /** Telemetry for one finished model call (`telemetry:read`). */
 export type CallCompleted = {
@@ -119,6 +125,15 @@ export type Permission = "telemetry:read" | "sessions:read" | "pets:read" | "sto
 
 export type PanelContribution = { id: string; title: string; slot?: string };
 
+/**
+ * A command the mod adds to the app's command palette, declared in `mod.json` under
+ * `contributes.commands`. `id`: 1-64 letters, digits, `.`, `_` or `-`; `title`: one line of at most
+ * 80 characters; at most 32 commands. The palette offers it while the mod is on and one of its
+ * panels (or, for a trusted mod, the mod itself) is running; picking it calls the handler given
+ * to `ctx.commands.onRun(id, ...)`, in every open panel of a sandboxed mod.
+ */
+export type CommandContribution = { id: string; title: string };
+
 export type ModContext = {
   /** The panel this frame renders. */
   panelId: string;
@@ -147,6 +162,11 @@ export type ModContext = {
   };
   /** WebAssembly pet behaviours. Needs no permission: a module can touch nothing but its own memory. */
   behaviours: Behaviours;
+  /** The mod's palette commands (`contributes.commands`). Needs no permission. */
+  commands: {
+    /** Runs `handler` when the person picks command `id` in the command palette. */
+    onRun(id: string, handler: () => void): void;
+  };
   /** Renders into a panel; only the frame's own panel renders, other ids are ignored. */
   panel(id: string): { render(content: string | Node): void };
 };
@@ -154,7 +174,7 @@ export type ModContext = {
 export type ModDefinition = {
   id: string;
   permissions?: Permission[];
-  contributes?: { panels?: PanelContribution[] };
+  contributes?: { panels?: PanelContribution[]; commands?: CommandContribution[] };
   activate(ctx: ModContext): void;
 };
 

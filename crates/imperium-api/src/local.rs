@@ -237,6 +237,12 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn wait_reason(&self, _holder: &str) -> Option<LocalWait> {
         None
     }
+    /// How many of `model`'s slots calls hold now, so a call waiting for one can say how busy
+    /// they are ([`LocalWait::Slot`]); `None` when the model is not loaded or the runtime does
+    /// not say.
+    fn slots_in_use(&self, _model: &str) -> Option<u32> {
+        None
+    }
     /// Whether `holder`'s context was saved and its cells freed while it waited (see
     /// [`LocalModels::waiting`]): its next [`LocalModels::acquire`] restores it before the call,
     /// so whoever wakes it (subagents done, a steer) needs nothing else.
@@ -334,6 +340,13 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     /// any call finished. Slow models, such as one pinned to the CPU, are judged by it.
     fn tokens_per_s(&self, _model: &str) -> Option<f64> {
         None
+    }
+    /// How long, in seconds, loading `model` would take now: its last measured load, else an
+    /// estimate from its size; `0` when it is already loaded, unknown, or the runtime cannot
+    /// tell. Routing weighs it in the cost score (`routing.cost_score`) and against a task's
+    /// deadline.
+    fn load_s(&self, _model: &str) -> u32 {
+        0
     }
     /// How long, in seconds, a call for `model` made now is expected to wait for a slot behind
     /// the calls already running and queued, not counting loading it; `0` when a slot is free,

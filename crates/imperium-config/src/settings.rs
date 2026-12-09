@@ -21,6 +21,12 @@ socket = true
 # config.toml overrides): the desktop-only features (plugin approvals, turning auto-merge on,
 # trust and prompt grants of mods) and the container tier are refused, and clients are told.
 server = false
+# Where the local socket's folder is, on Unix (unset: `<data>/ipc`). A folder you choose must
+# already be yours, a real folder (not a link) and mode 0700, or the daemon refuses to start; it
+# then also holds `endpoint.json`, which `imperium remote connect --server-dir` reads. The server
+# image sets it (IMPERIUM_DAEMON__SOCKET_DIR). Read only from your own config.toml and the
+# environment.
+# socket_dir = "/run/imperium"
 
 [secrets]
 # Where secrets are kept: "auto" (the OS keychain, or the encrypted file where there is none) or
@@ -194,6 +200,10 @@ pub struct Settings {
     pub initiative: InitiativeSettings,
     #[serde(default)]
     pub sessions: SessionSettings,
+    /// `[worktrees]`: where git worktrees go, what they are named and made from, and when they
+    /// are cleaned up (see docs/14-projects-and-automation.md#worktrees).
+    #[serde(default)]
+    pub worktrees: WorktreeSettings,
     /// `[workspaces]`: where each environment's working folder lives (see docs/10).
     #[serde(default)]
     pub workspaces: WorkspacesSettings,
@@ -314,6 +324,8 @@ impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
         self.limits.validate()?;
+        self.worktrees.validate()?;
+        self.sessions.validate_worktree_dir()?;
         if let Some((id, _)) = self
             .endpoints
             .iter()
@@ -430,6 +442,16 @@ impl Settings {
                 return Err(format!(
                     "models.catalog: {:?} and {:?} name the same model {:?} with different parallel, context, or max_wait_s; a model is served once, so set them the same",
                     pinned.id, other.id, pinned.spec
+                ));
+            }
+        }
+        for (key, value) in [
+            ("routing.score_mtok", self.routing.score_mtok),
+            ("routing.wait_usd_per_min", self.routing.wait_usd_per_min),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "{key} must be zero or more (a finite number), not {value}"
                 ));
             }
         }
@@ -875,6 +897,33 @@ pub struct HarnessSettings {
     /// run at the same time; 0 or 1 runs every call one after another. Results always go back
     /// in call order. Capped at 8.
     pub parallel_reads: u32,
+    /// Offer the agent `run_script`: a short Python program whose functions are the agent's
+    /// own tools, so it counts, filters and computes in a sandbox and only what it prints
+    /// comes back. `auto` is on for an agent whose own model runs on this machine; a hosted
+    /// model gets it only with `on`. Off by default, and not in the settings list yet.
+    pub code_mode: HarnessMode,
+    /// Most tool calls one program makes.
+    pub script_calls: u32,
+    /// Most requests of any kind (tool calls, name lookups, OS calls) one program makes.
+    pub script_suspensions: u32,
+    /// Seconds in all a program may wait for the user to answer its approval requests; the
+    /// pending request and every later one in the program are then denied.
+    pub script_approval_wait_secs: u64,
+    /// Seconds of interpreter time a program may use (time spent waiting on tools is not
+    /// counted).
+    pub script_exec_secs: u32,
+    /// Seconds a program may run in all, not counting its waits for approvals; the time its
+    /// tool calls take counts, and a call still running when it runs out is stopped.
+    pub script_wall_secs: u64,
+    /// Memory limit of a program's interpreter, in MiB.
+    pub script_memory_mb: u32,
+    /// Programs that run at once across the daemon; others wait for a free worker. Read once,
+    /// when the first session uses code mode: a change takes effect after a daemon restart.
+    pub script_workers: u32,
+    /// Most characters of a program's printed output that go back to the model.
+    pub script_output_chars: u32,
+    /// Longest program the engine accepts, in characters.
+    pub script_code_chars: u32,
     /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
     /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
     /// configuration only. The rest of `[harness]` is the
@@ -903,6 +952,16 @@ impl Default for HarnessSettings {
             clear_stale_results: true,
             clear_after_turns: 2,
             parallel_reads: 4,
+            code_mode: HarnessMode::Off,
+            script_calls: 40,
+            script_suspensions: 200,
+            script_approval_wait_secs: 600,
+            script_exec_secs: 10,
+            script_wall_secs: 300,
+            script_memory_mb: 256,
+            script_workers: 8,
+            script_output_chars: 6000,
+            script_code_chars: 20_000,
             settings: BTreeMap::new(),
         }
     }
@@ -965,6 +1024,10 @@ pub struct RatioSettings {
 pub struct SessionSettings {
     /// Where sessions started on a git worktree put it: `<worktree_dir>/<repo>/<branch>`. When
     /// unset, worktrees go in `<repo>/.worktrees/<branch>` (excluded from git).
+    ///
+    /// Deprecated in favour of `worktrees.location`: while `worktrees.location` is left at its
+    /// default, a set `worktree_dir` still applies, as [`WorktreeSettings::effective_location`]
+    /// says.
     pub worktree_dir: Option<PathBuf>,
     /// Archive an idle session after this many days without activity; 0 turns it off.
     pub auto_archive_after_days: u32,
@@ -980,6 +1043,45 @@ pub struct SessionSettings {
     pub attachment_max_mib: u32,
 }
 
+impl SessionSettings {
+    /// Forgets a `worktree_dir` that [`Self::validate_worktree_dir`] would refuse, so a bad value
+    /// in the user's file costs only that setting. Returns the warning, if any.
+    pub(crate) fn drop_invalid_worktree_dir(&mut self) -> Option<String> {
+        let message = self.validate_worktree_dir().err()?;
+        self.worktree_dir = None;
+        Some(format!(
+            "ignored sessions.worktree_dir: {message}; worktrees go in the repository"
+        ))
+    }
+
+    /// Checks the deprecated `worktree_dir`: it stands in for `worktrees.custom_path`
+    /// ([`WorktreeSettings::effective_location`]), so it must be absolute and must not hold a
+    /// brace, which the template would read as a placeholder.
+    pub fn validate_worktree_dir(&self) -> Result<(), String> {
+        let Some(dir) = self
+            .worktree_dir
+            .as_ref()
+            .filter(|dir| !dir.as_os_str().is_empty())
+        else {
+            return Ok(());
+        };
+        if !dir.is_absolute() {
+            return Err(format!(
+                "sessions.worktree_dir {} must be an absolute path",
+                dir.display()
+            ));
+        }
+        if dir.to_string_lossy().contains(['{', '}']) {
+            return Err(format!(
+                "sessions.worktree_dir {} must not contain {{ or }}: use worktrees.custom_path \
+                 for a template",
+                dir.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for SessionSettings {
     fn default() -> Self {
         SessionSettings {
@@ -990,6 +1092,243 @@ impl Default for SessionSettings {
             checkpoints: true,
             attachment_max_mib: 10,
         }
+    }
+}
+
+/// When sessions start on worktrees (`worktrees.mode`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeMode {
+    /// A request for a worktree shares the folders instead, with a notice, as outside git.
+    Off,
+    /// A session asks for a worktree (`worktree: true`), and a writer subagent has one
+    /// (`access: "write"`): today's behaviour.
+    #[default]
+    OnRequest,
+    /// Every new session in a git environment starts on a worktree unless it asks not to.
+    PerSession,
+}
+
+/// Where worktrees are made (`worktrees.location`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeLocation {
+    /// `<repo>/.worktrees/<branch>`, excluded from git: today's place.
+    #[default]
+    InRepo,
+    /// `<data>/worktrees/<repo name>-<8 hex of the repository path's hash>/<branch>`.
+    Data,
+    /// `<repo>/../<repo name>.worktrees/<branch>`.
+    Sibling,
+    /// `worktrees.custom_path`, with `{repo}`, `{branch}`, `{session}` and `{task}` filled in.
+    Custom,
+}
+
+/// When a session's worktrees are removed on their own (`worktrees.cleanup`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeCleanup {
+    /// Only `session.delete` with `remove_worktrees` removes them: today's behaviour.
+    #[default]
+    Manual,
+    /// Archiving a session removes its and its writers' worktrees.
+    OnArchive,
+    /// A clean merge of a session's branch removes the merged worktree.
+    OnMerge,
+}
+
+/// The `{repo}`-style template of `worktrees.custom_path` when `sessions.worktree_dir` is
+/// migrated: today's layout, `<worktree_dir>/<repo>/<branch>`.
+const MIGRATED_CUSTOM_SUFFIX: &str = "{repo}/{branch}";
+
+/// The worktree place that applies once `sessions.worktree_dir` is taken into account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveWorktreeLocation {
+    pub location: WorktreeLocation,
+    /// The template when `location` is [`WorktreeLocation::Custom`], else empty.
+    pub custom_path: String,
+}
+
+/// `[worktrees]`: how git worktrees are made and cleaned up. Every key is the user's to set: an
+/// environment's `.imperium/config.toml` cannot change them. The defaults keep the behaviour
+/// from before the section existed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct WorktreeSettings {
+    pub mode: WorktreeMode,
+    pub location: WorktreeLocation,
+    /// The template for `location = "custom"`: an absolute path with `{repo}`, `{branch}`,
+    /// `{session}` and `{task}`.
+    pub custom_path: String,
+    /// What a session's or writer's branch name starts with.
+    pub branch_prefix: String,
+    /// What new worktrees start from: `head` (the repository's current HEAD), `default` (the
+    /// remote's default branch, else HEAD) or a ref name.
+    pub base: String,
+    pub cleanup: WorktreeCleanup,
+    /// Automatic cleanup never removes a worktree with uncommitted changes or commits its
+    /// base lacks.
+    pub keep_unmerged: bool,
+    /// Most worktrees the daemon makes per repository; a new one is refused above it.
+    pub max_worktrees: u32,
+    /// Most gigabytes the worktrees the daemon made may take per repository.
+    pub max_disk_gb: u32,
+}
+
+impl Default for WorktreeSettings {
+    fn default() -> Self {
+        WorktreeSettings {
+            mode: WorktreeMode::OnRequest,
+            location: WorktreeLocation::InRepo,
+            custom_path: String::new(),
+            branch_prefix: "imperium/".into(),
+            base: "head".into(),
+            cleanup: WorktreeCleanup::Manual,
+            keep_unmerged: true,
+            max_worktrees: 20,
+            max_disk_gb: 50,
+        }
+    }
+}
+
+impl WorktreeSettings {
+    /// The place worktrees go: `location`, except that a set `sessions.worktree_dir` stands in
+    /// for a `location` left at its default as `custom` with today's layout
+    /// (`<worktree_dir>/<repo>/<branch>`). To put worktrees in the repository again, clear
+    /// `sessions.worktree_dir`.
+    pub fn effective_location(&self, sessions: &SessionSettings) -> EffectiveWorktreeLocation {
+        if self.location == WorktreeLocation::InRepo
+            && let Some(dir) = sessions
+                .worktree_dir
+                .as_ref()
+                .filter(|dir| !dir.as_os_str().is_empty())
+        {
+            let dir = dir.to_string_lossy();
+            let dir = dir.trim_end_matches(['/', '\\']);
+            return EffectiveWorktreeLocation {
+                location: WorktreeLocation::Custom,
+                custom_path: format!("{dir}/{MIGRATED_CUSTOM_SUFFIX}"),
+            };
+        }
+        EffectiveWorktreeLocation {
+            location: self.location,
+            custom_path: self.custom_path.clone(),
+        }
+    }
+
+    /// Whether `prefix` can start a branch name: git accepts `<prefix>x` as a branch (the check
+    /// `git check-ref-format --branch` makes), the folder made for the branch is a valid name
+    /// on Windows too (no `"`, `<`, `>` or `|`, no part ending in a dot), and the prefix ends
+    /// in `/` or `-` (or is empty).
+    pub fn valid_branch_prefix(prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return true;
+        }
+        if !(prefix.ends_with('/') || prefix.ends_with('-')) {
+            return false;
+        }
+        if prefix.starts_with('-') || prefix.starts_with('/') || prefix.starts_with('.') {
+            return false;
+        }
+        let forbidden = |c: char| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '"' | '<' | '>' | '|'
+                )
+        };
+        if prefix.chars().any(forbidden)
+            || prefix.contains("..")
+            || prefix.contains("@{")
+            || prefix.contains("//")
+            || prefix == "@"
+        {
+            return false;
+        }
+        // No path component of the prefix may start with a dot, or end in a dot or `.lock`.
+        prefix
+            .split('/')
+            .all(|part| !part.starts_with('.') && !part.ends_with('.') && !part.ends_with(".lock"))
+    }
+
+    /// Checks the keys that span or constrain each other.
+    pub fn validate(&self) -> Result<(), String> {
+        if !Self::valid_branch_prefix(&self.branch_prefix) {
+            return Err(format!(
+                "worktrees.branch_prefix {:?} is not a valid start for a git branch name",
+                self.branch_prefix
+            ));
+        }
+        self.validate_custom_path()?;
+        if self.base.trim().is_empty()
+            || self.base.starts_with('-')
+            || self
+                .base
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!(
+                "worktrees.base {:?} must be \"head\", \"default\" or a ref name",
+                self.base
+            ));
+        }
+        if self.max_worktrees == 0 {
+            return Err("worktrees.max_worktrees must be at least 1".into());
+        }
+        if self.max_disk_gb == 0 {
+            return Err("worktrees.max_disk_gb must be at least 1".into());
+        }
+        Ok(())
+    }
+
+    /// Checks `location = "custom"` and the `custom_path` template.
+    fn validate_custom_path(&self) -> Result<(), String> {
+        let custom = self.custom_path.trim();
+        if self.location == WorktreeLocation::Custom && custom.is_empty() {
+            return Err("worktrees.location = \"custom\" needs worktrees.custom_path".into());
+        }
+        if !custom.is_empty() && !Path::new(custom).is_absolute() {
+            return Err(format!(
+                "worktrees.custom_path {custom:?} must be an absolute path"
+            ));
+        }
+        // Without one of these every worktree would be made at the same folder.
+        if !custom.is_empty()
+            && !["{branch}", "{session}", "{task}"]
+                .iter()
+                .any(|placeholder| custom.contains(placeholder))
+        {
+            return Err(format!(
+                "worktrees.custom_path {custom:?} must contain {{branch}}, {{session}} or \
+                 {{task}}, so each worktree gets its own folder"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Puts back the defaults for a branch prefix or a custom path template that
+    /// [`Self::validate`] would refuse, so a bad value in the user's file costs only that
+    /// setting and not the daemon's start. A `custom` location with no usable template goes
+    /// back to `in-repo`. Returns one warning per value ignored, for [`crate::Config::warnings`].
+    pub(crate) fn drop_invalid(&mut self) -> Vec<String> {
+        let defaults = WorktreeSettings::default();
+        let mut warnings = Vec::new();
+        if !Self::valid_branch_prefix(&self.branch_prefix) {
+            warnings.push(format!(
+                "ignored worktrees.branch_prefix {:?}: it is not a valid start for a git branch name; using {:?}",
+                self.branch_prefix, defaults.branch_prefix
+            ));
+            self.branch_prefix = defaults.branch_prefix;
+        }
+        if let Err(message) = self.validate_custom_path() {
+            warnings.push(format!(
+                "ignored worktrees.custom_path and worktrees.location: {message}; worktrees go in the repository"
+            ));
+            self.custom_path = String::new();
+            self.location = WorktreeLocation::InRepo;
+        }
+        warnings
     }
 }
 
@@ -1050,14 +1389,15 @@ impl Default for ResumeSettings {
 /// The phone listener (see docs/15-mobile-and-remote.md). Off unless `bind` is set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PhoneSettings {
-    /// Address to serve phones on, such as `127.0.0.1:7681`. The listener speaks plain HTTP and
-    /// WebSocket, so only a loopback address is accepted unless
-    /// `allow_lan` is set; reach it from a phone through an encrypting proxy such as
-    /// `tailscale serve`.
+    /// Address to serve phones on, such as `127.0.0.1:7681`. Without `allow_lan` the listener
+    /// speaks plain HTTP and WebSocket, so only a loopback address is accepted; reach it from a
+    /// phone through an encrypting proxy such as `tailscale serve`.
     #[serde(default)]
     pub bind: Option<String>,
-    /// Allows a `bind` that other computers can reach. Risky: pairing codes, device tokens and
-    /// everything the phone is shown cross that network unencrypted.
+    /// Allows a `bind` that other computers can reach, and makes the listener serve HTTPS and WSS
+    /// only, with a self-signed certificate whose fingerprint `imperium phone pair` prints. Risky
+    /// on a shared network: a phone must accept the certificate warning, so compare the
+    /// fingerprint first.
     #[serde(default)]
     pub allow_lan: bool,
 }
@@ -1406,6 +1746,11 @@ pub struct InitiativeSettings {
     pub poll_s: u64,
     /// Seconds a review may take before the agent is stopped.
     pub review_timeout_s: u64,
+    /// Whether a review is shown the open issues and pull requests of the environment's GitHub
+    /// repositories (read with the daemon's GitHub access; their text is untrusted).
+    pub read_forge: bool,
+    /// Most issues and pull requests a review is shown, from all the environment's repositories.
+    pub forge_max_items: u32,
 }
 
 impl Default for InitiativeSettings {
@@ -1419,6 +1764,8 @@ impl Default for InitiativeSettings {
             max_concurrent: 1,
             poll_s: 60,
             review_timeout_s: 1800,
+            read_forge: true,
+            forge_max_items: 15,
         }
     }
 }
@@ -1549,10 +1896,10 @@ pub struct ActionSettings {
 pub struct WorkflowSettings {
     /// Off turns off workflow packs and project instruction files entirely.
     pub enabled: bool,
-    /// Workflow folders, such as a clone of Agent-Custom-Workflow.
+    /// Workflow folders, such as a clone of Imperium Doctrine.
     pub packs: Vec<PathBuf>,
     pub enforce: Enforce,
-    /// With no `packs`, use the bundled Agent-Custom-Workflow snapshot.
+    /// With no `packs`, use the bundled Imperium Doctrine snapshot.
     pub default_pack: bool,
 }
 
@@ -1901,6 +2248,13 @@ pub struct DaemonSettings {
     /// capabilities.
     #[serde(default)]
     pub server: bool,
+    /// The folder of the local socket (`daemon.sock`), on Unix; unset means `<data>/ipc`. The
+    /// server image sets it to a folder bind-mounted from the host, which the daemon accepts
+    /// only if it is its own, a real folder and mode 0700, and where it also writes
+    /// `endpoint.json` for `imperium remote connect --server-dir`. Read only from the user's own
+    /// `config.toml` and the environment.
+    #[serde(default)]
+    pub socket_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -2514,7 +2868,7 @@ impl std::str::FromStr for Location {
 }
 
 /// How subagents are assigned to models.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct RoutingSettings {
     /// Tie-breaker among suitable models: the cheapest, or local or cloud models first.
     #[serde(default)]
@@ -2536,6 +2890,23 @@ pub struct RoutingSettings {
     /// only by a rule or a name (the CPU lane) are never skipped for this. Default 120.
     #[serde(default = "default_max_queue_wait_s")]
     pub max_queue_wait_s: u32,
+    /// Whether routing weighs load latency against price (docs/04): rows are ranked by
+    /// `price x score_mtok + wait_usd_per_min x delay`, ties within a cent going to local,
+    /// instead of by price alone. Default false.
+    #[serde(default)]
+    pub cost_score: bool,
+    /// Millions of tokens a task is priced at in the cost score (price per million tokens, in
+    /// and out, times this). Default 0.02 (about 20,000 tokens).
+    #[serde(default = "default_score_mtok")]
+    pub score_mtok: f64,
+    /// What a minute of waiting (loading a model, then queueing for a slot) costs in the cost
+    /// score, in US dollars. Default 0.05.
+    #[serde(default = "default_wait_usd_per_min")]
+    pub wait_usd_per_min: f64,
+    /// Tokens a task is assumed to generate when a `deadline_s` is checked against a local
+    /// model's measured speed. Default 2000.
+    #[serde(default = "default_deadline_tokens")]
+    pub deadline_tokens: u32,
     /// Tokens of context a model needs to count as `long_context` for a task that requires it.
     /// Default 100000.
     #[serde(default = "default_long_context_tokens")]
@@ -2559,6 +2930,18 @@ fn default_max_queue_wait_s() -> u32 {
     120
 }
 
+fn default_score_mtok() -> f64 {
+    0.02
+}
+
+fn default_wait_usd_per_min() -> f64 {
+    0.05
+}
+
+fn default_deadline_tokens() -> u32 {
+    2_000
+}
+
 fn default_long_context_tokens() -> u32 {
     100_000
 }
@@ -2579,6 +2962,10 @@ impl Default for RoutingSettings {
             builtin_rules: true,
             builtin_cpu_lane: true,
             max_queue_wait_s: default_max_queue_wait_s(),
+            cost_score: false,
+            score_mtok: default_score_mtok(),
+            wait_usd_per_min: default_wait_usd_per_min(),
+            deadline_tokens: default_deadline_tokens(),
             long_context_tokens: default_long_context_tokens(),
             escalation_attempts: default_escalation_attempts(),
             knowledge_model: String::new(),

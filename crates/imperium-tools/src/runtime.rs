@@ -9,10 +9,9 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::AsyncRead;
 use tokio::process::Command;
 
 use crate::ToolError;
@@ -73,6 +72,113 @@ impl Remote {
                 }
             }
         }
+    }
+
+    /// The script that runs `command` in the background inside the runtime: it prints
+    /// `<marker> <pid>` first (the harness takes that line as the command's remote process id
+    /// and never shows it), then becomes `sh -c <command>`, and once that has ended the shell
+    /// around it prints `<marker> end` (also taken), so a client that ends without that line is
+    /// known to have left the command behind. With `setsid` the command leads a process group
+    /// of its own (the id is the group's), so [`Remote::stop_script`] reaches everything it
+    /// started; without it the id is the command's own process, and only that is signalled.
+    /// The command is one quoted word at each level, so nothing in it is read by the shells
+    /// around it. `marker` keeps only letters, digits and `-`.
+    pub fn background_script(command: &str, marker: &str, setsid: bool) -> String {
+        let marker: String = marker
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let inner = format!("echo \"{marker} $$\"; exec sh -c {}", sh_quote(command));
+        // Started in the background, so it is not a group leader and `setsid` does not fork:
+        // the shell that prints `$$` (and then becomes the command) is the group's leader.
+        let leader = if setsid { "setsid " } else { "" };
+        format!(
+            "{leader}sh -c {} & wait $!; echo \"{marker} end\"",
+            sh_quote(&inner)
+        )
+    }
+
+    /// The script that stops `pid` in the runtime: the process group it leads when `group`
+    /// (the command was started under `setsid`), else that process alone. TERM, up to three
+    /// seconds for it to end, then KILL only if it is still there; last it prints
+    /// [`STOP_SENTINEL`], which is how the caller knows the runtime ran the script (a client
+    /// that fails, or exits without that word, did not reach it). `None` for a pid of 1 or
+    /// less, which names no command of ours (`kill -1` would signal everything).
+    ///
+    /// A group is named as `-<pid>` straight after the signal, never after `--`: dash (the
+    /// `/bin/sh` of Debian and Ubuntu) reads `--` as a process id, fails with "Illegal number",
+    /// and signals nothing. After a signal option every shell's `kill` reads `-<pid>` as a
+    /// process group.
+    pub fn stop_script(pid: u32, group: bool) -> Option<String> {
+        if pid <= 1 {
+            return None;
+        }
+        let target = if group {
+            format!("-{pid}")
+        } else {
+            pid.to_string()
+        };
+        Some(format!(
+            "kill -TERM {target} 2>/dev/null; i=0; \
+             while [ \"$i\" -lt 3 ] && kill -0 {target} 2>/dev/null; do sleep 1; i=$((i+1)); done; \
+             if kill -0 {target} 2>/dev/null; then kill -KILL {target} 2>/dev/null; fi; \
+             echo {STOP_SENTINEL}"
+        ))
+    }
+}
+
+/// The word a stop script prints last: its presence in the call's output, not the client's exit
+/// code, says the runtime was reached.
+pub const STOP_SENTINEL: &str = "imperium-stop-done";
+
+/// Whether a stop call's output shows the runtime ran the whole stop script.
+pub fn stop_reached(stdout: &[u8]) -> bool {
+    decode(stdout)
+        .lines()
+        .any(|line| line.trim() == STOP_SENTINEL)
+}
+
+/// A started process: what it writes, and the controls to wait for it and end it.
+pub struct Spawned {
+    pub stdout: Option<Box<dyn AsyncRead + Send + Unpin>>,
+    pub stderr: Option<Box<dyn AsyncRead + Send + Unpin>>,
+    pub child: Box<dyn SpawnedChild>,
+}
+
+/// How a started process ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnEnd {
+    /// It exited (`None`: a signal ended it).
+    Exited(Option<i32>),
+    /// A resource cap stopped it; the text says which.
+    Limited(String),
+    /// It was stopped.
+    Stopped,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The controls of a [`Spawned`] process.
+pub trait SpawnedChild: Send {
+    /// Waits for the process to end.
+    fn wait(&mut self) -> BoxFuture<'_, SpawnEnd>;
+
+    /// Ends the process and waits for it.
+    fn kill(&mut self) -> BoxFuture<'_, ()>;
+
+    /// Waits until nothing the process started is left (a cap unit keeps them until then).
+    fn finished(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// The process id on this machine, when it has one.
+    fn id(&self) -> Option<u32> {
+        None
+    }
+
+    /// The cap unit it runs in, when it runs in one.
+    fn unit(&self) -> Option<imperium_limits::UnitHandle> {
+        None
     }
 }
 
@@ -156,13 +262,160 @@ pub trait Runner: Send + Sync + fmt::Debug {
         stdin: Option<&'a [u8]>,
         timeout: Duration,
     ) -> RunFuture<'a>;
+
+    /// Starts `spec` and returns it running, its output still to be read: the client of a
+    /// background command, which lives as long as the command does.
+    ///
+    /// # Errors
+    /// When the program cannot start, or this runner starts nothing that outlives a call (the
+    /// default).
+    fn spawn(&self, _spec: &ProcessSpec) -> Result<Spawned, ToolError> {
+        Err(ToolError::Invalid(
+            "this runner cannot start a background command".into(),
+        ))
+    }
+
+    /// Runs `spec` to its end without async support and gives up after `timeout`: the short
+    /// call that stops a background command's remote process group, made where nothing can be
+    /// awaited. Only standard output is kept, and it is waited for no longer than `timeout`.
+    ///
+    /// # Errors
+    /// When the program cannot start, times out, or this runner cannot make such a call (the
+    /// default).
+    fn run_blocking(
+        &self,
+        _spec: &ProcessSpec,
+        _timeout: Duration,
+    ) -> Result<RunOutput, ToolError> {
+        Err(ToolError::Invalid(
+            "this runner cannot make a blocking call".into(),
+        ))
+    }
 }
+
+/// Most bytes of standard output a [`Runner::run_blocking`] call keeps.
+const BLOCKING_OUTPUT: u64 = 64 * 1024;
 
 /// Starts real processes.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcessRunner;
 
+/// The command that starts a remote runtime's client (`docker exec`, `wsl.exe`, `ssh`): it
+/// inherits nothing beyond stdio.
+fn client_command(spec: &ProcessSpec) -> Command {
+    let mut command = Command::new(&spec.program);
+    imperium_ipc::close_inherited_on_exec(command.as_std_mut());
+    command.args(&spec.args);
+    command
+}
+
+/// A background command's client, started by `caps::Capped::spawn`.
+struct CappedChild(crate::caps::Capped);
+
+impl SpawnedChild for CappedChild {
+    fn wait(&mut self) -> BoxFuture<'_, SpawnEnd> {
+        Box::pin(async move {
+            match self.0.wait().await {
+                crate::caps::Outcome::Exited(code) => SpawnEnd::Exited(code),
+                crate::caps::Outcome::Limited(text) => SpawnEnd::Limited(text),
+                crate::caps::Outcome::Stopped => SpawnEnd::Stopped,
+            }
+        })
+    }
+
+    fn kill(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.0.kill().await })
+    }
+
+    fn finished(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move { self.0.finished().await })
+    }
+
+    fn id(&self) -> Option<u32> {
+        self.0.id()
+    }
+
+    fn unit(&self) -> Option<imperium_limits::UnitHandle> {
+        self.0.handle()
+    }
+}
+
 impl Runner for ProcessRunner {
+    fn spawn(&self, spec: &ProcessSpec) -> Result<Spawned, ToolError> {
+        let command = client_command(spec);
+        // Counted against the session and environment of the workspace that asked
+        // ([`crate::caps::with_scope_sync`]), as a call is.
+        let scope = crate::caps::current_scope();
+        let label = format!("{} {}", spec.program, spec.args.join(" "));
+        let run = crate::caps::RunSpec::new(crate::caps::CapClass::Command, &label, &scope, None);
+        let mut capped =
+            crate::caps::Capped::spawn(command, run, false, None).map_err(|error| match error {
+                ToolError::Io(message) => ToolError::Io(format!("{}: {message}", spec.program)),
+                other => other,
+            })?;
+        let stdout = capped
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn AsyncRead + Send + Unpin>);
+        let stderr = capped
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn AsyncRead + Send + Unpin>);
+        Ok(Spawned {
+            stdout,
+            stderr,
+            child: Box::new(CappedChild(capped)),
+        })
+    }
+
+    fn run_blocking(&self, spec: &ProcessSpec, timeout: Duration) -> Result<RunOutput, ToolError> {
+        use std::io::Read;
+        let failed = |error: std::io::Error| ToolError::Io(format!("{}: {error}", spec.program));
+        let mut command = client_command(spec);
+        let plain = command.as_std_mut();
+        // Standard error is not read (a client's banners and warnings say nothing the caller
+        // uses), so it cannot fill a pipe and hold the call up.
+        plain
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        // A stop call acts only on a command that already started, so it is not under a cap
+        // (as `caps::quietly` is not).
+        let mut child = plain.spawn().map_err(failed)?;
+        let deadline = std::time::Instant::now() + timeout;
+        // Standard output is read on a thread of its own while the call runs, and waited for
+        // only until the deadline: a process the client left behind can hold the pipe open.
+        let (sender, read) = std::sync::mpsc::channel();
+        if let Some(pipe) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut stdout = Vec::new();
+                let _ = pipe.take(BLOCKING_OUTPUT).read_to_end(&mut stdout);
+                let _ = sender.send(stdout);
+            });
+        }
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ToolError::Timeout(timeout.as_secs()));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(error) => return Err(failed(error)),
+            }
+        };
+        let left = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .max(Duration::from_millis(500));
+        let stdout = read.recv_timeout(left).unwrap_or_default();
+        Ok(RunOutput {
+            code: status.code(),
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
+
     fn run<'a>(
         &'a self,
         spec: &'a ProcessSpec,
@@ -170,36 +423,32 @@ impl Runner for ProcessRunner {
         timeout: Duration,
     ) -> RunFuture<'a> {
         Box::pin(async move {
-            let mut command = Command::new(&spec.program);
-            // A remote runtime's client (`docker exec`, `ssh`) inherits nothing beyond stdio.
-            imperium_ipc::close_inherited_on_exec(command.as_std_mut());
-            let mut child = command
-                .args(&spec.args)
-                .stdin(if stdin.is_some() {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| {
-                    ToolError::Io(format!("could not start {}: {error}", spec.program))
-                })?;
-            if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
-                pipe.write_all(bytes)
-                    .await
-                    .map_err(|error| ToolError::Io(format!("{}: {error}", spec.program)))?;
-                // Closing the pipe ends the input.
-                drop(pipe);
-            }
-            let output = tokio::time::timeout(timeout, child.wait_with_output())
+            let command = client_command(spec);
+            // A command cap applies to the client process, counted against the session and
+            // environment of the workspace that asked ([`crate::caps::with_scope`]); the
+            // runtime's own limits are its own (the container's, the remote host's).
+            let scope = crate::caps::current_scope();
+            let label = format!("{} {}", spec.program, spec.args.join(" "));
+            let run =
+                crate::caps::RunSpec::new(crate::caps::CapClass::Command, &label, &scope, None);
+            let output = crate::caps::run_capped(command, run, stdin, timeout)
                 .await
-                .map_err(|_| ToolError::Timeout(timeout.as_secs()))?
-                .map_err(|error| ToolError::Io(format!("{}: {error}", spec.program)))?;
+                .map_err(|error| match error {
+                    ToolError::Io(message) => ToolError::Io(format!("{}: {message}", spec.program)),
+                    other => other,
+                })?;
+            // A client that left processes behind (it should not) does not keep them.
+            if let Some(left) = &output.lingering {
+                left.stop();
+            }
+            if let Some(limited) = output.limited {
+                return Err(ToolError::Io(format!(
+                    "{}: stopped: {limited}",
+                    spec.program
+                )));
+            }
             Ok(RunOutput {
-                code: output.status.code(),
+                code: output.code,
                 stdout: output.stdout,
                 stderr: output.stderr,
             })
@@ -384,6 +633,142 @@ mod tests {
         assert_eq!(normalize_posix("/").as_deref(), Some("/"));
         assert_eq!(normalize_posix("/.."), None);
         assert_eq!(normalize_posix("relative"), None);
+    }
+
+    #[test]
+    fn a_background_script_prints_its_marker_and_quotes_the_command_at_each_level() {
+        let command = "x'; touch /tmp/pwn; echo '$(id)`id`";
+        let inner = format!(
+            "echo \"imperium-pid-1 $$\"; exec sh -c {}",
+            sh_quote(command)
+        );
+        let plain = Remote::background_script(command, "imperium-pid-1", false);
+        assert_eq!(
+            plain,
+            format!(
+                "sh -c {} & wait $!; echo \"imperium-pid-1 end\"",
+                sh_quote(&inner)
+            )
+        );
+        let leader = Remote::background_script(command, "imperium-pid-1", true);
+        assert_eq!(
+            leader,
+            format!(
+                "setsid sh -c {} & wait $!; echo \"imperium-pid-1 end\"",
+                sh_quote(&inner)
+            )
+        );
+        // Whatever the marker holds, only letters, digits and `-` get into the script.
+        let odd = Remote::background_script("true", "a b';c\"$(x)", false);
+        assert_eq!(
+            odd,
+            format!(
+                "sh -c {} & wait $!; echo \"abcx end\"",
+                sh_quote("echo \"abcx $$\"; exec sh -c 'true'")
+            )
+        );
+        // Through the runtime's client the script stays one argument or one quoted word.
+        let spec = Remote::Docker {
+            container: "web".into(),
+        }
+        .command("/app", &plain);
+        assert_eq!(spec.args.last().unwrap(), &plain);
+        let ssh = Remote::Ssh {
+            host: "devbox".into(),
+        }
+        .command("/app", &plain);
+        // The client's own `sh -c`, then the script's two: the command added none.
+        assert_eq!(
+            ssh.args.last().unwrap().matches("sh -c").count(),
+            3,
+            "{ssh}"
+        );
+    }
+
+    #[test]
+    fn a_stop_script_signals_the_group_or_the_process_and_ends_with_its_sentinel() {
+        let group = Remote::stop_script(4242, true).unwrap();
+        assert!(
+            group.starts_with("kill -TERM -4242 2>/dev/null;"),
+            "{group}"
+        );
+        assert!(
+            group.contains("if kill -0 -4242 2>/dev/null; then kill -KILL -4242 2>/dev/null; fi"),
+            "KILL only while the group is still there: {group}"
+        );
+        assert!(group.ends_with(&format!("echo {STOP_SENTINEL}")), "{group}");
+        // A group stop never falls back to the lone process, and the reverse.
+        assert!(!group.contains("kill -TERM 4242"), "{group}");
+        let lone = Remote::stop_script(4242, false).unwrap();
+        assert!(lone.starts_with("kill -TERM 4242 2>/dev/null;"), "{lone}");
+        assert!(!lone.contains("-4242"), "{lone}");
+        assert!(
+            lone.contains("then kill -KILL 4242 2>/dev/null; fi"),
+            "{lone}"
+        );
+        let term = lone.find("-TERM").unwrap();
+        let kill = lone.find("-KILL").unwrap();
+        assert!(term < kill, "{lone}");
+        // 1 and 0 name no command of ours (`kill -1` would reach every process).
+        assert_eq!(Remote::stop_script(1, true), None);
+        assert_eq!(Remote::stop_script(0, false), None);
+    }
+
+    /// The group stop run by this machine's `sh` (dash on Debian and Ubuntu, whose `kill` takes
+    /// no `--`) ends every process of the group, the leader and what it started.
+    #[cfg(unix)]
+    #[test]
+    fn a_group_stop_run_by_the_system_sh_ends_the_whole_group() {
+        use std::os::unix::process::CommandExt;
+        let alive = |pid: u32| {
+            std::process::Command::new("sh")
+                .args(["-c", &format!("kill -0 -{pid} 2>/dev/null")])
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let mut leader = std::process::Command::new("sh")
+            .args(["-c", "sleep 30.4127 & sleep 30.4128; wait"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = leader.id();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(alive(pid), "the group runs");
+        // Reaped as soon as it ends, so a zombie leader does not keep the group alive.
+        let reaped = std::thread::spawn(move || leader.wait());
+        let script = Remote::stop_script(pid, true).unwrap();
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(stop_reached(&output.stdout), "{output:?}");
+        let mut gone = false;
+        for _ in 0..50 {
+            if !alive(pid) {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !gone {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .status();
+        }
+        let _ = reaped.join();
+        assert!(gone, "the group outlived its stop: {output:?}");
+    }
+
+    #[test]
+    fn only_the_sentinel_says_a_stop_call_reached_the_runtime() {
+        assert!(stop_reached(format!("{STOP_SENTINEL}\n").as_bytes()));
+        assert!(stop_reached(
+            format!("motd\r\n{STOP_SENTINEL}\r\n").as_bytes()
+        ));
+        assert!(!stop_reached(b""));
+        assert!(!stop_reached(
+            b"ssh: connect to host devbox: No route to host\n"
+        ));
     }
 
     #[test]

@@ -18,7 +18,7 @@ import { matches, DialogNavGroup, DialogNavItem, Dialog } from "../components/Di
 import { Row } from "../components/SettingsRow";
 import { ShortcutsSection } from "../components/ShortcutsSection";
 import { Switch as Toggle } from "../components/Switch";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { type Daemon, DaemonSettings } from "../shared/DaemonControl";
 import { addModelFolder } from "../panels/ModelSetup";
 import { preview } from "../shared/notify";
@@ -65,6 +65,8 @@ type Props = {
   onStartTour: () => void;
   /** The model folders changed: refresh the model lists. */
   onModelsChanged?: () => void;
+  /** The install dialog installed a mod: list the mods again. */
+  onModsChanged?: () => void;
   onResetLayout: () => void;
   onClose: () => void;
   /** A section to show, as asked for (by the command palette); each new request switches to it. */
@@ -133,8 +135,7 @@ export function SettingsWindow(props: Props) {
     if (!client) return;
     setConfigError(null);
     try {
-      // The phone listener, API, terminal and runtime settings and the trusted projects are the
-      // user's own to change: the daemon
+      // Every setting but the few an agent may set is the user's own to change: the daemon
       // answers them only on the app's own connection (`runtime_user_call`), not the webview's.
       const result = userOnlySetting(key)
         ? await userCaller.call<ConfigSetResult>("config.set", { key, value })
@@ -243,7 +244,7 @@ export function SettingsWindow(props: Props) {
           </>
         );
       case "mods":
-        return <ModsSection mods={props.mods} settings={settings} onChange={onChange} />;
+        return <ModsSection mods={props.mods} settings={settings} onChange={onChange} client={client} onInstalled={props.onModsChanged} />;
       case "shortcuts":
         return <ShortcutsSection settings={settings} onChange={onChange} />;
       case "daemon":

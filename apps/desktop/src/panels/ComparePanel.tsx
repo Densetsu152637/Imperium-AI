@@ -20,8 +20,7 @@ import {
 } from "../sessions/branches";
 import { ModelName } from "../components/ModelName";
 import { Notice } from "../components/Notice";
-import { formatCost, formatTokens } from "../sessions/sessions";
-import { formatElapsed } from "../sessions/agentView";
+import { formatCost, formatTokens, formatElapsed } from "@imperium/client";
 
 /** The models a comparison can use: enabled table rows, then local models found in the model folders. */
 function choices(models: ModelRow[], local: LocalModelRow[]): { spec: string; label: string }[] {
@@ -119,13 +118,18 @@ export function CompareForm({
   );
 }
 
-export type CompareColumn = BranchRun & { title: string };
+export type CompareColumn = BranchRun & {
+  title: string;
+  /** The branch has a worktree of its own, so its files can be merged back (`session.merge`). */
+  worktree?: boolean;
+};
 
 export function ComparePanel({
   message,
   columns,
   open,
   onKeep,
+  onKeepAndMerge,
   onOpen,
   onBack,
 }: {
@@ -136,6 +140,8 @@ export function ComparePanel({
   open: boolean;
   /** Keeps a branch and archives the others (`session.compare_pick`). */
   onKeep: (sessionId: string) => void;
+  /** Keeps a branch, then offers to merge its files into the session it was compared from (`session.merge`). */
+  onKeepAndMerge?: (sessionId: string) => void;
   /** Opens a branch as an ordinary session. */
   onOpen: (sessionId: string) => void;
   onBack: () => void;
@@ -202,6 +208,17 @@ export function ComparePanel({
                   >
                     <Check aria-hidden="true" /> Keep this one
                   </button>
+                  {onKeepAndMerge && column.worktree && (
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={!open || column.state === "running" || column.state === "waiting"}
+                      onClick={() => onKeepAndMerge(column.sessionId)}
+                      title="Keep this branch, archive the others, and merge its files back"
+                    >
+                      Pick and merge
+                    </button>
+                  )}
                   <button type="button" className="ghost" onClick={() => onOpen(column.sessionId)}>
                     Open
                   </button>

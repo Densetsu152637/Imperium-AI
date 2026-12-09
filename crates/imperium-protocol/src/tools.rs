@@ -74,6 +74,7 @@ pub fn all() -> Vec<ToolDefinition> {
         uninstall_extension(),
         tool_search(),
         call_tool(),
+        run_script(),
     ]
 }
 
@@ -90,6 +91,7 @@ pub fn spawn_agent() -> ToolDefinition {
             "location": {"type": "string", "enum": ["local", "cloud"], "description": "Restrict to models on this machine or at hosted providers"},
             "tags": {"type": "array", "items": {"type": "string"}, "description": "Labels such as code or vision that delegation rules match. Task classes route by default: refactor, tests, ui, format, docs prefer small local models; architecture, math, proof, algorithm, design prefer cloud frontier models."},
             "single_call": {"type": "boolean", "description": "The subagent gets the brief and no tools, answers in exactly one model call, and its reply is the report. Use for hard, self-contained questions; put everything it needs in the brief. Default false."},
+            "deadline_s": {"type": "integer", "minimum": 10, "maximum": 86400, "description": "The longest you can wait for this task's report, in seconds (10 to 86400). A local model that would load, queue and generate too slowly to make it (judged from its measured speed) is passed over for the next route, with a notice, so a deadline can move the task to a hosted model (a paid one, when the hosted row has a price) or the session's model, and the notice says so. A model you name in `model` is never passed over; an agent file's model is kept, with a notice. Leave it out when the task can take as long as it needs."},
             "effort": {"type": "string", "enum": ["low", "medium", "high", "max"], "description": "How hard the subagent's model thinks, if it can reason. Default: the session's effort."},
             "knowledge": {"type": "string", "description": "A topic (up to 300 characters) that keeps this read-only subagent as a knowledge agent when its first turn finishes, so you and other subagents can ask it questions with ask_agent instead of reading what it read again. Use it for research whose results several later tasks will need, such as reading a module, a specification or a set of pages; it runs on Emperor when that model is installed. Not for writers or single_call subagents."},
             "access": {"type": "string", "enum": ["read", "write"], "description": "Set \"write\" for a subagent that will edit files while other writers run at the same time: it gets a git worktree of its own on its own branch (made from the project's last commit), its file tools and commands work there, and when it finishes its changes are committed on that branch and its report says whether the branch merges cleanly; merge it yourself. Outside a repository it shares your folders. Leave it out for a lone writer that should edit your folders directly, and for subagents that only read (they always share your folders). Default read."},
@@ -430,6 +432,19 @@ pub fn call_tool() -> ToolDefinition {
             "name": {"type": "string", "description": "The tool's exact name"},
             "arguments": {"type": "object", "description": "The tool's arguments, as its parameters describe them"}
         }, "required": ["name", "arguments"]}),
+        status: ToolStatus::Available,
+    }
+}
+
+/// Run a short Python program in a sandbox whose functions are the agent's own tools (code mode;
+/// offered only with `harness.code_mode`).
+pub fn run_script() -> ToolDefinition {
+    ToolDefinition {
+        name: "run_script",
+        description: "Run a short Python program in a sandbox. Each of your tools is a Python function there: call it with keyword arguments named as in its parameters, and it returns the tool's text. Only what the program prints comes back to you, so use it to count, filter, compute or combine results instead of reading them all. The program has no files, network or modules except through your tools; json, re, math, statistics, csv and datetime are built in.",
+        parameters: json!({"type": "object", "properties": {
+            "code": {"type": "string", "description": "The Python program. Print what you need back; nothing else is returned."}
+        }, "required": ["code"]}),
         status: ToolStatus::Available,
     }
 }

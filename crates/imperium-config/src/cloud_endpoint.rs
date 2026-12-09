@@ -26,10 +26,12 @@ use std::collections::BTreeMap;
 
 use imperium_api::cloud_host;
 
-use toml_edit::{InlineTable, Item, Table, value};
+use toml_edit::{Array, ArrayOfTables, InlineTable, Item, Table, value};
 
 use crate::registry::edit_user_file;
-use crate::{CLOUD_KEY_SECRET, EndpointSettings, Paths, SecretName, SetError, reserved_secret};
+use crate::{
+    CLOUD_KEY_SECRET, CatalogEntry, EndpointSettings, Paths, SecretName, SetError, reserved_secret,
+};
 
 /// The only id an endpoint of kind [`IMPERIUM_KIND`] may have.
 pub const IMPERIUM_ENDPOINT: &str = "imperium";
@@ -129,6 +131,61 @@ pub fn save_imperium_endpoint(
         })
 }
 
+/// Appends `entry` to `[[models.catalog]]` in the user's `config.toml` (the model picker's add of
+/// an Imperium Cloud model): `id`, `spec`, `location`, `tier`, `tags` and `context_window` only.
+/// The file's comments and other rows stay; the edit is undone when the configuration no longer
+/// loads, which includes an `id` the table already has. Returns the row as loaded back.
+pub fn save_catalog_entry(
+    paths: &Paths,
+    entry: &CatalogEntry,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<CatalogEntry, SetError> {
+    let config = edit_user_file(paths, env, |document| {
+        let models = document
+            .entry("models")
+            .or_insert_with(|| {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            })
+            .as_table_mut()
+            .ok_or("models is not a table")?;
+        let catalog = models
+            .entry("catalog")
+            .or_insert_with(|| Item::ArrayOfTables(ArrayOfTables::new()))
+            .as_array_of_tables_mut()
+            .ok_or("models.catalog is not a list of tables")?;
+        let mut row = Table::new();
+        row["id"] = value(entry.id.as_str());
+        row["spec"] = value(entry.spec.as_str());
+        row["location"] = value(entry.location.as_str());
+        row["tier"] = value(entry.tier.as_str());
+        if !entry.tags.is_empty() {
+            let mut tags = Array::new();
+            for tag in &entry.tags {
+                tags.push(tag.as_str());
+            }
+            row["tags"] = value(tags);
+        }
+        if let Some(window) = entry.context_window {
+            row["context_window"] = value(i64::from(window));
+        }
+        catalog.push(row);
+        Ok(())
+    })?;
+    config
+        .settings()
+        .map_err(SetError::Rejected)?
+        .models
+        .catalog
+        .into_iter()
+        .find(|row| row.id == entry.id)
+        .ok_or_else(|| SetError::InvalidValue {
+            key: "models.catalog".into(),
+            message: "the row did not load back".into(),
+        })
+}
+
 /// Removes `[endpoints.imperium]` from the user's `config.toml` (sign-out). Returns whether there
 /// was one.
 pub fn remove_imperium_endpoint(
@@ -218,6 +275,43 @@ mod tests {
             Layer::new(Source::User("test".into()), text.parse().unwrap()),
         ])
         .secret_reference_warnings()
+    }
+
+    fn row(id: &str, spec: &str) -> CatalogEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "spec": spec, "location": "cloud", "tier": "strong",
+            "tags": ["vision", "no-tools"], "context_window": 200000,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_catalogue_row_is_appended_keeping_the_file_and_read_back() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let before = "# mine
+[[models.catalog]]
+id = \"a\"
+spec = \"x:y\"
+location = \"cloud\"
+tier = \"basic\"
+";
+        std::fs::write(paths.user_config_file(), before).unwrap();
+        let saved = save_catalog_entry(&paths, &row("m", "imperium:p/m"), []).unwrap();
+        assert_eq!(saved.spec, "imperium:p/m");
+        assert_eq!(saved.context_window, Some(200_000));
+        assert_eq!(saved.tags, ["vision", "no-tools"]);
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(text.starts_with(before), "{text}");
+        assert!(text.contains("location = \"cloud\""), "{text}");
+        // A used id is refused and the file is exactly as it was.
+        let refused = save_catalog_entry(&paths, &row("m", "imperium:p/other"), []);
+        assert!(refused.is_err());
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            text
+        );
     }
 
     #[test]

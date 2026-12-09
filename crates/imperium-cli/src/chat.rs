@@ -15,10 +15,11 @@ use imperium_protocol::methods::{
     SessionCheckpointsParams, SessionCheckpointsResult, SessionCompare, SessionCompareParams,
     SessionComparePick, SessionComparePickParams, SessionControl, SessionControlParams,
     SessionCreate, SessionCreateParams, SessionFile, SessionFiles, SessionFilesParams, SessionInit,
-    SessionInitParams, SessionQueue, SessionQueueParams, SessionRespond, SessionRespondParams,
-    SessionReview, SessionReviewParams, SessionReviewResult, SessionRewind, SessionRewindParams,
-    SessionRewindResult, SessionSend, SessionSendParams, SessionSubscribe, SessionSubscribeParams,
-    SessionSuggestionRespond, SuggestionRespondParams,
+    SessionInitParams, SessionMerge, SessionMergeParams, SessionMergeResult, SessionQueue,
+    SessionQueueParams, SessionRespond, SessionRespondParams, SessionReview, SessionReviewParams,
+    SessionReviewResult, SessionRewind, SessionRewindParams, SessionRewindResult, SessionSend,
+    SessionSendParams, SessionSubscribe, SessionSubscribeParams, SessionSuggestionRespond,
+    SuggestionRespondParams,
 };
 use imperium_protocol::session::{
     AgentEvent, AgentStatus, AgentSummary, Attachment, ContextCategory, ExtensionKind,
@@ -120,7 +121,8 @@ pub fn run(
              checkpoints and puts files and the conversation back to one, /diff [n] shows what \
              the session changed (since checkpoint n); /branch continues in a copy of this \
              conversation, /compare <model> <model> -- <message> runs a message on several \
-             models and /pick <n> keeps one; /download, /dismiss, or /never answer a \
+             models and /pick <n> keeps one; /merge [--dry-run] merges a branch made with a \
+             worktree back into its source; /download, /dismiss, or /never answer a \
              model download suggestion; /init has the agent write or update the project's \
              AGENTS.md; /code-review and /security-review [low|medium|high|max] [PR number, \
              branch or path] review the pending changes, or that target, and report findings; \
@@ -208,6 +210,8 @@ enum Asking {
         questions: Vec<Question>,
         answers: Vec<String>,
     },
+    /// A `/merge` dry run that came out clean: the next line says whether to merge it.
+    Merge { branch: String },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -272,6 +276,11 @@ impl Chat {
                     print!("   [Enter = {}]: ", question.recommended);
                 }
             }
+            Some(Asking::Merge { .. }) => {
+                print!(
+                    "\nMerge these changes into the session this was branched from? [y]es / [n]o: "
+                );
+            }
             None if !self.busy => print!("\n> "),
             None => {}
         }
@@ -317,6 +326,27 @@ impl Chat {
                             answers,
                         })
                         .await?;
+                }
+                self.prompt();
+                return Ok(Flow::Continue);
+            }
+            Some(Asking::Merge { branch }) => {
+                let branch = branch.clone();
+                self.asking.pop_front();
+                if matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+                    let result = client
+                        .call::<SessionMerge>(SessionMergeParams {
+                            session_id: branch,
+                            dry_run: false,
+                            archive_branch: false,
+                        })
+                        .await;
+                    match result {
+                        Ok(result) => print!("{}", describe_merge(&result, false)),
+                        Err(error) => println!("{error}"),
+                    }
+                } else {
+                    println!("Not merged.");
                 }
                 self.prompt();
                 return Ok(Flow::Continue);
@@ -533,6 +563,26 @@ impl Chat {
                     Err(error) => println!("{error}"),
                 }
             }
+            Some(Command::Merge { dry_run }) => {
+                let result = client
+                    .call::<SessionMerge>(SessionMergeParams {
+                        session_id: session_id.to_string(),
+                        dry_run: true,
+                        archive_branch: false,
+                    })
+                    .await;
+                match result {
+                    Ok(result) => {
+                        print!("{}", describe_merge(&result, true));
+                        if !dry_run && mergeable(&result) {
+                            self.asking.push_back(Asking::Merge {
+                                branch: session_id.to_string(),
+                            });
+                        }
+                    }
+                    Err(error) => println!("{error}"),
+                }
+            }
             Some(Command::Compare(models, message)) => {
                 let result = client
                     .call::<SessionCompare>(SessionCompareParams {
@@ -540,6 +590,8 @@ impl Chat {
                         message,
                         models,
                         worktree: None,
+                        // The user typed it at the prompt.
+                        typed: true,
                     })
                     .await;
                 match result {
@@ -759,6 +811,8 @@ impl Chat {
                 agent_id: None,
                 confirm_budget: None,
                 attachments,
+                // The user typed it at the prompt: a leading `/<skill>` is expanded.
+                typed: true,
             })
             .await?;
         if !self.busy {
@@ -869,6 +923,23 @@ impl Chat {
                 self.asking.retain(|asking| {
                     !matches!(asking, Asking::Questions { request_id: id, .. } if *id == request_id)
                 });
+                if was_first {
+                    self.prompt();
+                }
+            }
+            // The daemon took the request back unanswered: stop asking, and say why.
+            SessionEvent::PermissionWithdrawn { request_id, reason } => {
+                let was_first = matches!(
+                    self.asking.front(),
+                    Some(Asking::Permission { request_id: id, .. }) if *id == request_id
+                );
+                let had = self.asking.len();
+                self.asking.retain(|asking| {
+                    !matches!(asking, Asking::Permission { request_id: id, .. } if *id == request_id)
+                });
+                if self.asking.len() != had {
+                    println!("\n{tag}Permission request withdrawn: {reason}");
+                }
                 if was_first {
                     self.prompt();
                 }
@@ -1003,18 +1074,28 @@ impl Chat {
                 println!("\n{tag}· usage limit; waiting until {until} ({reason})");
             }
             SessionEvent::Resumed {} => println!("\n{tag}· resuming"),
-            SessionEvent::LocalModelWaiting { model, reason, .. } => {
+            SessionEvent::LocalModelWaiting {
+                model,
+                reason,
+                slots_in_use,
+                ..
+            } => {
                 let why = match reason {
                     LocalWaitReason::Loading => "loading it",
                     LocalWaitReason::GrowingPool => "growing its KV cache",
                     LocalWaitReason::KvRoom => "waiting for room in its KV cache",
-                    LocalWaitReason::Slot => "waiting for a free slot",
+                    LocalWaitReason::Slot => "waiting for a context slot",
                     LocalWaitReason::OtherModel => "waiting for another model",
                     LocalWaitReason::MakingRoom => "making room on the GPU",
                     LocalWaitReason::SavingContext => "saving the context of a model swapped out",
                     LocalWaitReason::RestoringContext => "restoring its context",
                 };
-                println!("\n{tag}· {model}: {why}");
+                match slots_in_use {
+                    Some(count) if reason == LocalWaitReason::Slot => {
+                        println!("\n{tag}· {model}: {why}: {count} in use");
+                    }
+                    _ => println!("\n{tag}· {model}: {why}"),
+                }
             }
             SessionEvent::StatusChanged { .. } => {}
             SessionEvent::MediaCreated { path, kind, .. } => {
@@ -1180,6 +1261,11 @@ enum Command {
     Rewind(Option<(u32, RewindMode)>),
     /// `/branch [title]`: continue in a copy of the conversation as it is now.
     Branch(Option<String>),
+    /// `/merge [--dry-run]`: in a branch with a worktree of its own, show what merging it into
+    /// the session it was branched from would change, then (without `--dry-run`) ask.
+    Merge {
+        dry_run: bool,
+    },
     /// `/compare <model> <model> [...] -- <message>`: the message on each model.
     Compare(Vec<String>, String),
     /// `/pick <n>`: keep branch `n` of the latest comparison.
@@ -1197,6 +1283,7 @@ const ASK_USAGE: &str =
 const KEEP_USAGE: &str =
     "Usage: /keep <id> <topic> (keeps a finished read-only subagent as a knowledge agent)";
 const RETIRE_USAGE: &str = "Usage: /retire <id> (a knowledge agent)";
+const MERGE_USAGE: &str = "Usage: /merge [--dry-run] (in a branch made with a worktree)";
 const PICK_USAGE: &str = "Usage: /pick <n> (the number of a branch from the latest /compare)";
 
 /// `/compare <model> <model> [...] -- <message>`: two to four models, then the message.
@@ -1274,6 +1361,54 @@ fn describe_rewind(result: &SessionRewindResult) -> String {
     out
 }
 
+/// Whether a dry run found files to merge and nothing in the way.
+fn mergeable(result: &SessionMergeResult) -> bool {
+    result.nothing_to_merge.is_none()
+        && result.repos.iter().any(|repo| !repo.changed.is_empty())
+        && result.repos.iter().all(|repo| {
+            repo.conflicts.is_empty() && repo.skipped_secrets.is_empty() && repo.error.is_none()
+        })
+}
+
+/// What `/merge` prints: per repository the files that change, conflict, or are secrets, and
+/// for a merge that was made, how to undo it.
+fn describe_merge(result: &SessionMergeResult, dry_run: bool) -> String {
+    let mut out = String::new();
+    if let Some(reason) = &result.nothing_to_merge {
+        out.push_str(&format!("Nothing to merge: {reason}.\n"));
+    }
+    for repo in &result.repos {
+        out.push_str(&format!("{}\n", repo.repo));
+        if let Some(error) = &repo.error {
+            out.push_str(&format!("  could not be merged: {error}\n"));
+        }
+        for (label, files) in [
+            ("changes", &repo.changed),
+            ("conflicts", &repo.conflicts),
+            ("secret file, never merged", &repo.skipped_secrets),
+            ("submodule, not moved", &repo.skipped_submodules),
+        ] {
+            for file in files {
+                out.push_str(&format!("  {label}: {file}\n"));
+            }
+        }
+    }
+    if dry_run && !mergeable(result) && result.nothing_to_merge.is_none() {
+        out.push_str("Nothing was written: resolve the above first.\n");
+    }
+    if result.merged {
+        let files: usize = result.repos.iter().map(|repo| repo.changed.len()).sum();
+        out.push_str(&format!("Merged {files} files."));
+        if let Some(checkpoint) = result.checkpoint {
+            out.push_str(&format!(
+                " /rewind {checkpoint} files in the source session undoes it."
+            ));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// The session's changes as `/diff` prints them: a unified diff per file.
 fn describe_review(review: &SessionReviewResult) -> String {
     if !review.available {
@@ -1320,6 +1455,13 @@ fn command(text: &str) -> Option<Command> {
         return Some(Command::Branch(
             (!title.is_empty()).then(|| title.to_string()),
         ));
+    }
+    if text == "/merge" || text.starts_with("/merge ") {
+        return Some(match text["/merge".len()..].trim() {
+            "" => Command::Merge { dry_run: false },
+            "--dry-run" => Command::Merge { dry_run: true },
+            _ => Command::Usage(MERGE_USAGE),
+        });
     }
     if text == "/compare" || text.starts_with("/compare ") {
         return Some(
@@ -1982,6 +2124,16 @@ mod tests {
         assert_eq!(command("/initialise"), None);
     }
 
+    /// A skill is invoked by sending `/<skill>` as an ordinary message (the daemon expands it);
+    /// a built-in command keeps its name, so `/init` stays the built-in.
+    #[test]
+    fn a_skill_name_is_sent_as_a_message_and_a_built_in_keeps_its_name() {
+        assert_eq!(command("/doctrine:debugging the parser fails"), None);
+        assert_eq!(command("/deploy staging"), None);
+        assert_eq!(control_command("/doctrine:debugging"), None);
+        assert_eq!(command("/init"), Some(Command::Init(None)));
+    }
+
     #[test]
     fn review_commands_take_their_arguments() {
         assert_eq!(
@@ -2089,6 +2241,14 @@ mod tests {
             "/compare fake:a fake:b",
         ] {
             assert_eq!(command(bad), Some(Command::Usage(COMPARE_USAGE)), "{bad}");
+        }
+        assert_eq!(command("/merge"), Some(Command::Merge { dry_run: false }));
+        assert_eq!(
+            command("/merge --dry-run"),
+            Some(Command::Merge { dry_run: true })
+        );
+        for bad in ["/merge now", "/merge --dry-run x"] {
+            assert_eq!(command(bad), Some(Command::Usage(MERGE_USAGE)), "{bad}");
         }
         assert_eq!(command("/pick #2"), Some(Command::Pick(2)));
         for bad in ["/pick", "/pick x"] {
@@ -2301,12 +2461,14 @@ mod tests {
                 text: "then add tests\nmore".into(),
                 steer: false,
                 attachments: Vec::new(),
+                user_typed: true,
             },
             QueuedMessage {
                 id: "q2".into(),
                 text: "use tabs".into(),
                 steer: true,
                 attachments: Vec::new(),
+                user_typed: true,
             },
         ];
         assert_eq!(

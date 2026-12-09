@@ -9,6 +9,7 @@
 //! connection (`Target.attachToTarget` with `flatten`). Other sessions' tabs in the same
 //! process are never listed, switched to or closed.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,10 +17,15 @@ use imperium_protocol::methods::BrowserAction;
 use serde_json::{Value, json};
 
 use super::conn::{Conn, LiveGuard};
+use super::find::{self, FindModel};
 use super::host::{ProcessHost, refuse_downloads_in};
+use super::page_model::{
+    self, DEFAULT_DEPTH, Filter, MAX_DEPTH, MAX_OUTPUT, Page, RefMap, STYLES, TreeRequest, Viewport,
+};
+use super::proxy::{Proxy, ProxyConfig};
 use super::{
-    DOWNLOAD_POLL, LOAD_TIMEOUT, MAX_PENDING_DOWNLOADS, MAX_TABS, MAX_TEXT, PendingDownload,
-    REQUEST_TIMEOUT, TabInfo, View,
+    DOWNLOAD_POLL, LOAD_TIMEOUT, MAX_PENDING_DOWNLOADS, MAX_TABS, PendingDownload, REQUEST_TIMEOUT,
+    TabInfo, View,
 };
 use crate::tabs::{self, Listed, TabRec};
 
@@ -43,6 +49,16 @@ pub struct Browser {
     /// The last URL the browser listed for each open tab (by label), for the approval rules.
     tab_urls: Vec<(u32, String)>,
     pending_downloads: Vec<PendingDownload>,
+    /// The refs each tab has given out (by tab label), while it stays on the document they were
+    /// made for.
+    refs: HashMap<u32, RefMap>,
+    /// The isolated world scripts run in, for the active tab's current document: its debugger
+    /// session, the main frame's loader id, and the execution context's never-reused id.
+    world: Option<(String, String, String)>,
+    /// The debugger sessions on which the runtime reports its execution contexts.
+    runtime_on: Vec<String>,
+    /// The proxy of a context of its own, which ends with it.
+    _proxy: Option<Proxy>,
     /// When a tool last used this browser, for closing it when idle.
     last_used: Instant,
     /// The tabs and context are already closed.
@@ -63,22 +79,35 @@ impl Drop for Browser {
 }
 
 impl Browser {
-    /// A session's browser in `host`: a context of its own when `isolated` (nothing of it is
-    /// kept when it ends), else the profile's default one; with a first blank tab.
+    /// A session's browser in `host`: a context of its own when `isolated` gives its proxy
+    /// (nothing of it is kept when it ends, and its traffic goes through that proxy, which ends
+    /// with it), else the profile's default one; with a first blank tab.
     pub(crate) async fn start(
         host: Arc<ProcessHost>,
-        isolated: bool,
+        isolated: Option<ProxyConfig>,
         live: LiveGuard,
     ) -> Result<Self, String> {
         let conn = Arc::clone(&host.conn);
-        if !isolated {
+        let Some(proxy) = isolated else {
             let context = host.default_context.clone();
             let mut browser = Browser::assemble(host, context, false, live);
             browser.create_tab().await?;
             return Ok(browser);
-        }
+        };
+        // Before the context, which is told where it is: loopback included, as for the process.
+        let proxy = Proxy::start(&proxy).await.map_err(|error| {
+            format!("could not start the browser context's network proxy: {error}")
+        })?;
         let made = conn
-            .call(LOAD_TIMEOUT, None, "Target.createBrowserContext", json!({}))
+            .call(
+                LOAD_TIMEOUT,
+                None,
+                "Target.createBrowserContext",
+                json!({
+                    "proxyServer": format!("http://{}", proxy.address()),
+                    "proxyBypassList": "<-loopback>",
+                }),
+            )
             .await
             .map_err(|error| format!("could not open a browser context: {error}"))?;
         let id = made["browserContextId"]
@@ -89,6 +118,7 @@ impl Browser {
         // From here the context is the browser's, so it is ended with it however this goes
         // (an error, or the caller giving up and dropping this future).
         let mut browser = Browser::assemble(host, id.clone(), true, live);
+        browser._proxy = Some(proxy);
         // A context of its own refuses downloads on its own account.
         refuse_downloads_in(&conn, Some(&id)).await?;
         browser.create_tab().await?;
@@ -114,6 +144,10 @@ impl Browser {
             opened_by_pages: Vec::new(),
             tab_urls: Vec::new(),
             pending_downloads: Vec::new(),
+            refs: HashMap::new(),
+            world: None,
+            runtime_on: Vec::new(),
+            _proxy: None,
             last_used: Instant::now(),
             closed: false,
             _live: live,
@@ -215,51 +249,134 @@ impl Browser {
         self.evaluate_as(expression, false).await
     }
 
+    /// The isolated world of the active tab's main frame: scripts there share the page's DOM
+    /// but none of its JavaScript, so a page that replaces `JSON.stringify`, a DOM method or a
+    /// getter cannot change what they do or see. Made once per document.
+    ///
+    /// The world is named by the id the browser never reuses (`uniqueContextId`, from the
+    /// `Runtime.executionContextCreated` it reports), not by its number, which a later document
+    /// or process may give another context.
+    async fn world(&mut self) -> Result<String, String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        let frame = &tree["frameTree"]["frame"];
+        let id = frame["id"]
+            .as_str()
+            .ok_or("the browser did not say which frame the tab shows")?
+            .to_string();
+        let loader = frame["loaderId"].as_str().unwrap_or_default().to_string();
+        if let Some((session, known, context)) = &self.world
+            && *session == self.session
+            && *known == loader
+        {
+            return Ok(context.clone());
+        }
+        if !self.runtime_on.contains(&self.session) {
+            self.call("Runtime.enable", json!({})).await?;
+            self.runtime_on.push(self.session.clone());
+            if self.runtime_on.len() > MAX_TABS * 4 {
+                self.runtime_on.remove(0);
+            }
+        }
+        let made = self
+            .call(
+                "Page.createIsolatedWorld",
+                json!({"frameId": id, "worldName": WORLD_NAME, "grantUniveralAccess": false}),
+            )
+            .await?;
+        // The browser reports the new context before it answers, so it is known by now.
+        let context = made["executionContextId"]
+            .as_i64()
+            .and_then(|number| {
+                self.conn
+                    .unique_context(&self.session, number, &id, WORLD_NAME)
+            })
+            .ok_or("the browser made no world to run the script in")?;
+        self.world = Some((self.session.clone(), loader, context.clone()));
+        Ok(context)
+    }
+
     /// `evaluate`, where `gesture` makes the script count as something the user did, as a click
     /// does: a link that opens a new window is then allowed to, where a script alone would be
     /// blocked as a pop-up. The number of tabs stays bounded either way.
+    ///
+    /// The script runs in the isolated world ([`Browser::world`]), and when it throws the error
+    /// says only that it failed: an exception's message can carry text the page chose.
     async fn evaluate_as(&mut self, expression: &str, gesture: bool) -> Result<Value, String> {
-        let result = self
-            .call(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true,
-                    "userGesture": gesture,
-                }),
-            )
-            .await?;
-        if let Some(exception) = result.get("exceptionDetails") {
-            return Err(format!(
-                "the page script failed: {}",
-                exception["exception"]["description"]
-                    .as_str()
-                    .unwrap_or("error")
-            ));
+        let mut retried = false;
+        loop {
+            let context = self.world().await?;
+            let result = self
+                .call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression,
+                        "uniqueContextId": context,
+                        "returnByValue": true,
+                        "awaitPromise": true,
+                        "userGesture": gesture,
+                    }),
+                )
+                .await;
+            match result {
+                // The world went with its document (a navigation the loader id did not show
+                // yet): make a new one, once.
+                Err(_) if !retried => {
+                    retried = true;
+                    self.world = None;
+                }
+                Err(error) => return Err(error),
+                Ok(result) if result.get("exceptionDetails").is_some() => {
+                    return Err("the page script failed".into());
+                }
+                Ok(result) => return Ok(result["result"]["value"].clone()),
+            }
         }
-        Ok(result["result"]["value"].clone())
     }
 
+    /// Waits until the active page has loaded. A page that is between documents (a world that
+    /// cannot be made yet) is waited for too, within the limit.
     async fn wait_until_loaded(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + LOAD_TIMEOUT;
         while Instant::now() < deadline {
-            if self.evaluate("document.readyState").await?.as_str() == Some("complete") {
-                return Ok(());
+            match self.evaluate("document.readyState").await {
+                Ok(state) if state.as_str() == Some("complete") => return Ok(()),
+                // A browser that is gone will not load anything.
+                Err(error) if self.conn.closed() => return Err(error),
+                _ => {}
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         Err("the page did not finish loading".into())
     }
 
+    /// The active tab's URL and title as the browser itself lists them (not as page script
+    /// reports them).
+    async fn target_info(&mut self) -> Result<(String, String), String> {
+        let target = self
+            .tabs
+            .iter()
+            .find(|tab| tab.label == self.active)
+            .map(|tab| tab.target.clone())
+            .ok_or("that tab is not open")?;
+        let reply = self
+            .conn
+            .call(
+                REQUEST_TIMEOUT,
+                None,
+                "Target.getTargetInfo",
+                json!({"targetId": target}),
+            )
+            .await?;
+        let info = &reply["targetInfo"];
+        Ok((
+            info["url"].as_str().unwrap_or_default().to_string(),
+            info["title"].as_str().unwrap_or_default().to_string(),
+        ))
+    }
+
     /// The current URL, title, and a screenshot.
     pub async fn view(&mut self) -> Result<View, String> {
-        let info = self
-            .evaluate("JSON.stringify([location.href, document.title])")
-            .await?;
-        let [url, title]: [String; 2] =
-            serde_json::from_str(info.as_str().unwrap_or("[\"\",\"\"]"))
-                .map_err(|error| error.to_string())?;
+        let (url, title) = self.target_info().await?;
         let shot = self
             .call(
                 "Page.captureScreenshot",
@@ -279,8 +396,16 @@ impl Browser {
     }
 
     /// Opens `url` in the active tab, or in a new tab (which becomes the active one) with
-    /// `new_tab`; returns the page's text.
+    /// `new_tab`; returns the page's text, unframed (the tests' shortcut: the tools read through
+    /// the page model).
+    #[cfg(test)]
     pub async fn open(&mut self, url: &str, new_tab: bool) -> Result<String, String> {
+        self.open_page(url, new_tab).await?;
+        self.read().await
+    }
+
+    /// `open`, without reading the page.
+    pub(crate) async fn open_page(&mut self, url: &str, new_tab: bool) -> Result<(), String> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(format!("{url} is not an http or https URL"));
         }
@@ -290,8 +415,7 @@ impl Browser {
             self.create_tab().await?;
         }
         self.navigate(url).await?;
-        self.wait_until_loaded().await?;
-        self.read().await
+        self.wait_until_loaded().await
     }
 
     async fn navigate(&mut self, url: &str) -> Result<(), String> {
@@ -574,6 +698,7 @@ impl Browser {
             .position(|tab| tab.label == label)
             .ok_or("that tab is not open")?;
         let rec = self.tabs.remove(position);
+        self.refs.remove(&rec.label);
         self.close_target(&rec.target).await;
         if label == self.active {
             let next = self.tabs[position.saturating_sub(1).min(self.tabs.len() - 1)].label;
@@ -780,7 +905,9 @@ impl Browser {
             .filter(|name| !name.is_empty())
     }
 
-    /// The page's title, URL, and visible text.
+    /// The page's title, URL, and visible text, unframed (the tests' shortcut: the tools read
+    /// through the page model).
+    #[cfg(test)]
     pub async fn read(&mut self) -> Result<String, String> {
         let text = self
             .evaluate("document.title + '\\nURL: ' + location.href + '\\n\\n' + (document.body ? document.body.innerText : '')")
@@ -789,8 +916,239 @@ impl Browser {
             .as_str()
             .unwrap_or_default()
             .chars()
-            .take(MAX_TEXT)
+            .take(super::MAX_TEXT)
             .collect())
+    }
+
+    // ---- Reading the page as an agent does ----
+
+    /// The label of the active tab, as `browser_tabs` names it.
+    pub(crate) fn active_tab(&self) -> String {
+        self.active.to_string()
+    }
+
+    /// Which document the active tab shows: its main frame's loader id, which the browser
+    /// gives each navigation (a new site's process included), and no page script can set.
+    async fn loader(&mut self) -> Result<String, String> {
+        let tree = self.call("Page.getFrameTree", json!({})).await?;
+        tree["frameTree"]["frame"]["loaderId"]
+            .as_str()
+            .filter(|loader| !loader.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "the browser did not say which page the tab shows".to_string())
+    }
+
+    /// The active page as the browser's accessibility tree and layout describe it. Its URL and
+    /// title come from the same layout snapshot (what the browser recorded, not what page script
+    /// says), and it is read again if the tab navigated while it was being read.
+    ///
+    /// A page with shadow roots also has the slot each host's child is drawn in read, before
+    /// and after the snapshot; the two must agree (a script can move a child between slots at
+    /// any moment), or it is read again. After three tries without agreement it is read with no
+    /// slot map, which the page model treats with its fail-safe backstop. The first read of a
+    /// page with shadow roots only finds that out, so it can have its map from before.
+    async fn capture(&mut self) -> Result<Page, String> {
+        // The slot map read since the last snapshot (`None` if the browser would not say), once
+        // the page is known to have shadow roots.
+        let mut slots_before: Option<Option<HashMap<i64, i64>>> = None;
+        let mut last = None;
+        for _ in 0..4 {
+            let before = self.loader().await?;
+            let tree = self.call("Accessibility.getFullAXTree", json!({})).await?;
+            let snapshot = self
+                .call(
+                    "DOMSnapshot.captureSnapshot",
+                    json!({"computedStyles": STYLES, "includePaintOrder": true}),
+                )
+                .await?;
+            let metrics = self.call("Page.getLayoutMetrics", json!({})).await?;
+            let shadow = page_model::has_shadow_roots(&snapshot);
+            let slots_after = if shadow { self.slot_map().await } else { None };
+            if self.loader().await? != before {
+                // Nothing read of the old document may be returned for the new one.
+                slots_before = None;
+                last = None;
+                continue;
+            }
+            let nodes = tree["nodes"].as_array().cloned().unwrap_or_default();
+            let view = Viewport::from_metrics(&metrics);
+            if !shadow {
+                return Page::build(&nodes, &snapshot, view, before, None);
+            }
+            if slots_before.as_ref() == Some(&slots_after) {
+                return Page::build(&nodes, &snapshot, view, before, slots_after.as_ref());
+            }
+            slots_before = Some(slots_after);
+            last = Some((nodes, snapshot, view, before));
+        }
+        match last {
+            // The slots kept moving: no map, so the backstop decides (fails safe).
+            Some((nodes, snapshot, view, loader)) => {
+                Page::build(&nodes, &snapshot, view, loader, None)
+            }
+            None => Err("the page kept navigating while it was being read; read it again".into()),
+        }
+    }
+
+    /// Which slot each shadow host's child is drawn in, as the browser assigned it (by backend
+    /// id), or `None` if the browser will not say. The DOM domain the call turns on is turned
+    /// off again straight after.
+    async fn slot_map(&mut self) -> Option<HashMap<i64, i64>> {
+        let document = self
+            .call("DOM.getDocument", json!({"depth": -1, "pierce": true}))
+            .await;
+        let _ = self
+            .call_within(REQUEST_TIMEOUT, "DOM.disable", json!({}))
+            .await;
+        document
+            .ok()
+            .map(|document| page_model::assigned_slots(&document))
+    }
+
+    /// The refs the active tab has given out.
+    fn refs_mut(&mut self) -> &mut RefMap {
+        let live: Vec<u32> = self.tabs.iter().map(|tab| tab.label).collect();
+        self.refs.retain(|label, _| live.contains(label));
+        self.refs.entry(self.active).or_default()
+    }
+
+    /// `browser_read_page`: the active page's tree (or what is inside one node), with refs.
+    pub(crate) async fn read_page(
+        &mut self,
+        filter: Filter,
+        depth: Option<usize>,
+        within: Option<&str>,
+    ) -> Result<Reading, String> {
+        let depth = depth.unwrap_or(DEFAULT_DEPTH);
+        if !(1..=MAX_DEPTH).contains(&depth) {
+            return Err(format!("depth must be from 1 to {MAX_DEPTH}"));
+        }
+        let page = self.capture().await?;
+        let request = TreeRequest {
+            filter,
+            depth,
+            within,
+        };
+        let tree = page.tree(self.refs_mut(), request)?;
+        let mut notes = Vec::new();
+        if tree.truncated {
+            notes.push(format!(
+                "The tree was cut at {MAX_OUTPUT} characters. Read less of the page: pass ref to \
+                 read inside one node, filter \"interactive\", or a smaller depth."
+            ));
+        }
+        let body = if tree.lines == 0 {
+            notes.push(match filter {
+                Filter::All | Filter::InteractiveAll => "No visible nodes matched.".to_string(),
+                _ => "Nothing matched inside the viewport; scroll, or read with filter \"all\"."
+                    .to_string(),
+            });
+            String::new()
+        } else {
+            tree.text
+        };
+        Ok(self.reading(&page, body, notes))
+    }
+
+    /// `browser_get_text`: the active page's visible text.
+    pub(crate) async fn get_text(&mut self) -> Result<Reading, String> {
+        let page = self.capture().await?;
+        let (text, truncated) = page.text(Filter::All);
+        let notes = if truncated {
+            vec![format!("The text was cut at {MAX_OUTPUT} characters.")]
+        } else {
+            Vec::new()
+        };
+        Ok(self.reading(&page, text, notes))
+    }
+
+    /// `browser_find`: nodes whose role, name or value contains `query`; failing that, the ones
+    /// `model` picks from the page's interactive elements.
+    pub(crate) async fn find(
+        &mut self,
+        query: &str,
+        model: Option<&Arc<dyn FindModel>>,
+        limit: Duration,
+    ) -> Result<Reading, String> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err("name what to find".into());
+        }
+        if query.chars().count() > 200 {
+            return Err("the query is at most 200 characters".into());
+        }
+        let page = self.capture().await?;
+        let hits = page.find(query);
+        if !hits.is_empty() {
+            let body = page.lines(self.refs_mut(), &hits, "substring");
+            return Ok(self.reading(&page, body, Vec::new()));
+        }
+        let tab = self.active_tab();
+        let no_match = |why: &str| {
+            vec![format!(
+                "No element matches {query:?}{why}. Read the page with browser_read_page instead."
+            )]
+        };
+        let Some(model) = model else {
+            return Ok(self.reading(&page, String::new(), no_match("")));
+        };
+        // What the model is shown: every interactive element on the page, framed as data.
+        let tree = page.tree(
+            self.refs_mut(),
+            TreeRequest {
+                filter: Filter::InteractiveAll,
+                depth: MAX_DEPTH,
+                within: None,
+            },
+        )?;
+        if tree.lines == 0 {
+            return Ok(self.reading(&page, String::new(), no_match("")));
+        }
+        let asked = find::request(query, &page_model::frame(&tab, &page.url, &tree.text));
+        let reply = match tokio::time::timeout(limit, model.pick(asked)).await {
+            Err(_) => {
+                return Ok(self.reading(
+                    &page,
+                    String::new(),
+                    no_match(" (the model took too long)"),
+                ));
+            }
+            Ok(Err(error)) => {
+                let why = format!(
+                    " (the model could not be asked: {})",
+                    tabs::one_line(&error, 120)
+                );
+                return Ok(self.reading(&page, String::new(), no_match(&why)));
+            }
+            Ok(Ok(reply)) => reply,
+        };
+        let Some(named) = find::parse_reply(&reply) else {
+            return Ok(self.reading(
+                &page,
+                String::new(),
+                no_match(" (the model did not answer with refs)"),
+            ));
+        };
+        // Only refs the model was shown count: one it makes up, or one the tab gave out
+        // earlier for something else (a hidden node, plain text), is dropped.
+        let kept = page.nodes_of_refs(self.refs_mut(), &named, &tree.refs);
+        if kept.is_empty() {
+            return Ok(self.reading(&page, String::new(), no_match("")));
+        }
+        let body = page.lines(self.refs_mut(), &kept, "model");
+        Ok(self.reading(&page, body, Vec::new()))
+    }
+
+    /// A read's result: where it was taken (from the page's snapshot), its text and the notes to
+    /// say after it.
+    fn reading(&self, page: &Page, body: String, notes: Vec<String>) -> Reading {
+        Reading {
+            tab: self.active_tab(),
+            url: page.url.clone(),
+            title: page.title.clone(),
+            body,
+            notes,
+        }
     }
 
     /// Clicks the first element matching a CSS selector.
@@ -927,6 +1285,21 @@ impl Browser {
     }
 }
 
+/// The name of the isolated world the browser's own scripts run in.
+const WORLD_NAME: &str = "imperium";
+
+/// What a read of the page returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reading {
+    pub tab: String,
+    pub url: String,
+    pub title: String,
+    /// The page-derived text.
+    pub body: String,
+    /// What the browser itself has to say about the read (never page text).
+    pub notes: Vec<String>,
+}
+
 /// A debugger session made for a moment: detached, and what attached under it forgotten, when
 /// this is dropped, a call that is given up on half way included.
 struct TransientSession {
@@ -1029,11 +1402,10 @@ mod tests {
         program: &std::path::Path,
         profile: &std::path::Path,
     ) -> (Arc<BrowserService>, Browser) {
-        let service = BrowserService::new(BrowserConfig::new(
-            program.to_path_buf(),
-            profile.to_path_buf(),
-            true,
-        ));
+        let mut config = BrowserConfig::new(program.to_path_buf(), profile.to_path_buf(), true);
+        // The fixtures are served from loopback.
+        config.proxy.loopback_for_tests = true;
+        let service = BrowserService::new(config);
         let browser = service.open(ProfileMode::Shared, "test").await.unwrap();
         (service, browser)
     }
@@ -1474,7 +1846,15 @@ mod tests {
         browser.open(&format!("{base}/"), false).await.unwrap();
         assert!(browser.last_download().is_none());
         browser.click("#dl").await.unwrap();
-        let notices = browser.notices().await;
+        // The browser reports the download when its response arrives, which under the load of
+        // many browsers at once can take longer than one look waits; look again for a while.
+        let mut notices = Vec::new();
+        for _ in 0..50 {
+            notices = browser.notices().await;
+            if !notices.is_empty() {
+                break;
+            }
+        }
         assert!(
             notices
                 .iter()

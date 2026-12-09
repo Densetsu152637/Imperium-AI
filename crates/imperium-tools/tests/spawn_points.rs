@@ -27,40 +27,89 @@ const RUN_CALLS: [&str; 2] = [".status()", ".output()"];
 /// the check (or the reason it needs none) before adding the line.
 const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
     (
-        "exec.rs",
-        "Command::new(",
+        "caps.rs",
+        ".spawn()",
         2,
-        "shell(): builds `cmd /C` or `sh -c` for a tier or a daemon helper; tool calls reach it \
-         only through Sandbox::workspace_command, which checks the flag",
+        "Capped::spawn, the one start of every command (plain, or in its cap unit): reached only \
+         from run_command and Processes::start, which check the flag first and build through \
+         Sandbox::workspace_command, from ProcessRunner (below), and from the daemon's own \
+         scheduler, which is no workspace's",
+    ),
+    (
+        "caps.rs",
+        "Command::new(",
+        3,
+        "quietly() (`rm -f` of a container by the ID its own run wrote, or taskkill and kill of \
+         a background command, which only stop what already started), the container runtime's \
+         read-only `info` probe and the `stats` poll of a container this run started: \
+         container_run is reached only from run_command and Processes::start after the flag \
+         check",
+    ),
+    ("caps.rs", ".status()", 1, "quietly(), as above"),
+    (
+        "caps.rs",
+        ".output()",
+        2,
+        "the `info` probe and the `stats` poll, as above",
+    ),
+    (
+        "confine/linux.rs",
+        ".output()",
+        1,
+        "run_probe: the availability probe runs `bwrap -- /usr/bin/true` with an empty environment and no workspace; it is reached only from confine::available, which no workspace path calls yet",
+    ),
+    (
+        "confine/linux.rs",
+        "Command::new(",
+        1,
+        "run_probe, as above",
+    ),
+    (
+        "confine/macos.rs",
+        ".output()",
+        1,
+        "run_probe: the availability probe runs `sandbox-exec` on `/usr/bin/true` under a deny-network profile with an empty environment and no workspace; reached only from confine::available",
+    ),
+    (
+        "confine/macos.rs",
+        "Command::new(",
+        1,
+        "run_probe, as above",
+    ),
+    (
+        "confine/mod.rs",
+        "Command::new(",
+        1,
+        "Launch::into_command builds the confined command and starts nothing; no caller in this crate starts it yet, and the one that does must check Workspace::check_host_processes first and add its own line here",
     ),
     (
         "exec.rs",
-        ".spawn()",
-        1,
-        "run_command: checks the flag first, and builds through Sandbox::workspace_command",
-    ),
-    (
-        "processes.rs",
         "Command::new(",
-        1,
-        "quietly(): taskkill, kill or docker rm, which only stop a background command that \
-         already started",
-    ),
-    ("processes.rs", ".status()", 1, "quietly(), as above"),
-    (
-        "processes.rs",
-        ".spawn()",
-        1,
-        "Processes::start: checks the flag first, and builds through Sandbox::workspace_command",
+        4,
+        "shell(): builds `cmd /C` or `sh -c` for a tier or a daemon helper; tool calls reach it \
+         only through Sandbox::workspace_command, which checks the flag. program(): an argument \
+         list with no shell, called only by the daemon's hook runner (imperium-extensions \
+         hooks.rs) for a hook the user configured or approved; no tool call reaches it",
     ),
     (
         "runtime.rs",
         "Command::new(",
         1,
-        "ProcessRunner, a remote runtime's client: reached only through remote_files, whose \
-         remote() checks the flag before the runner is asked",
+        "client_command, the one place ProcessRunner builds a remote runtime's client, started \
+         by caps::run_capped (a call) or caps::Capped::spawn (a background command): a workspace \
+         reaches those only through remote_files, whose remote() checks the flag before the \
+         runner is asked, and Processes::start_remote, which checks it before anything is \
+         built; the daemon's own runtime checks also call it, and those belong to no workspace",
     ),
-    ("runtime.rs", ".spawn()", 1, "ProcessRunner, as above"),
+    (
+        "runtime.rs",
+        ".spawn()",
+        1,
+        "ProcessRunner::run_blocking, the short call that stops a remote background command's \
+         process group: it acts only on a command Processes::start_remote already started \
+         (after the flag check), runs the client built by client_command, and is not made for \
+         anything else",
+    ),
     (
         "sandbox.rs",
         "Command::new(",
@@ -358,6 +407,18 @@ async fn a_remote_runtime_is_never_asked_to_start_its_client() {
     .unwrap()
     .without_host_processes();
     assert_refused(call(&workspace, "run_command", r#"{"command":"cargo test"}"#).await);
+    // The search tools and a background command reach the runtime the same way.
+    assert_refused(call(&workspace, "glob", r#"{"pattern":"*.rs"}"#).await);
+    assert_refused(call(&workspace, "grep", r#"{"pattern":"main"}"#).await);
+    assert_refused(
+        call(
+            &workspace,
+            "run_command",
+            r#"{"command":"cargo watch","background":true}"#,
+        )
+        .await,
+    );
+    assert_eq!(workspace.processes().running(), 0);
     assert_refused(call(&workspace, "read_file", r#"{"path":"src/main.rs"}"#).await);
     assert_refused(
         call(

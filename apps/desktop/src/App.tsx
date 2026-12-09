@@ -36,6 +36,8 @@ import type {
   SessionCompareParams,
   SessionCompareResult,
   SessionComparePickParams,
+  SessionMergeParams,
+  SessionMergeResult,
   SessionCreateResult,
   InitiativeNotice,
   AutofixEventParams,
@@ -51,9 +53,30 @@ import type {
   SessionListResult,
   SessionSummary,
   SessionSubscribeResult,
+  WorktreeInfo,
 } from "@imperium/protocol";
 
-import { DaemonClient, type DaemonConnection } from "./daemon/client";
+import {
+  DaemonClient,
+  type DaemonConnection,
+  agentDelivery,
+  finishedMeanwhile,
+  followUpText,
+  applyEvent,
+  DEFAULT_RESUME_POLICY,
+  markAnswered,
+  markQuestionsAnswered,
+  markSent,
+  newSession,
+  sessionTitle,
+  snapshotSessions,
+  updateSent,
+  type SessionOptions,
+  type SessionState,
+  applyResidency,
+  type Residency,
+  useSessionStore,
+} from "@imperium/client";
 import { findDaemon, rememberDevConnection } from "./daemon/connection";
 import { addColumn, reconcile, removeColumn, sameArrangement, visibleColumns, type Arrangement, type DropTarget } from "./layout/arrangement";
 import { classifyColumns, foldColumns, isNarrow } from "./layout/fold";
@@ -65,7 +88,9 @@ import { getLayout, resetLayout, updateLayout, type DetachedPanel } from "./layo
 import { applyMove, panelMoves } from "./layout/moves";
 import { activeModules, canHost, dropPanel, sameModules, type Modules } from "./layout/placement";
 import { makePreset, missingMods, parsePreset, presetFileName, presetText, type LayoutPreset } from "./layout/presets";
-import { activeShape, clearOverride, DEFAULT_SHAPE, editShape, hasOverride, saveOverride, type Shapes } from "./layout/shapes";
+import { activeShape, clearOverride, DEFAULT_SHAPE, editShape, hasOverride, saveOverride, usingRepoLayout, type Shapes } from "./layout/shapes";
+import { RepoLayoutBadge } from "./layout/RepoLayoutBadge";
+import { useRepoLayout } from "./layout/useRepoLayout";
 import { downloadNotice, initiativeNotice, sessionNotice, updateNotice } from "./shared/attention";
 import { budgetNotice, budgetStop } from "./models/budgets";
 import { focusMainWindow, notify, onNoticeOpened } from "./shared/notify";
@@ -76,6 +101,7 @@ import {
   SessionSortSelect,
   SessionsPanel,
   environmentOf,
+  groupSessions,
   type EnvironmentActions,
   type SessionSort,
 } from "./panels/NavigationPanels";
@@ -85,40 +111,32 @@ import { DeleteSessionDialog } from "./panels/DeleteSessionDialog";
 import { SessionPanel } from "./panels/SessionPanel";
 import { ComparePanel } from "./panels/ComparePanel";
 import { branchRun, comparisonMembers, comparisonOpen } from "./sessions/branches";
+import { MergeDialog } from "./sessions/MergeDialog";
 import type { Effort, PermissionMode } from "./panels/ModelSelect";
 import { NewSessionPanel, type NewSessionOptions } from "./panels/NewSessionPanel";
 import { AgentsPanel } from "./panels/AgentsPanel";
 import { ReviewPanel } from "./panels/ReviewPanel";
 import { AgentView } from "./panels/AgentView";
-import { agentDelivery, finishedMeanwhile, followUpText } from "./sessions/agentView";
 import { queueParams, type QueueChange } from "./sessions/queue";
 import { builtinParams } from "./sessions/slash";
 import { ModBus, ModFrame } from "./mods/ModFrame";
+import { MainContextPanel, useMainContextMods } from "./mods/MainContextHost";
+import { modCommandEntries } from "./mods/modCommands";
 import { ApprovalsPanel } from "./panels/ApprovalsPanel";
 import { BrowserPanel } from "./panels/BrowserPanel";
 import { PreviewPanel } from "./panels/PreviewPanel";
 import { LocalModelsPanel } from "./panels/LocalModelsPanel";
 import { localEnabled } from "./models/localModels";
+import { CloudModelPicker } from "./panels/CloudModelPicker";
 import { ModelsPanel } from "./panels/ModelsPanel";
 import { TelemetryPanel } from "./panels/TelemetryPanel";
 import { ResourcesPanel } from "./panels/ResourcesPanel";
 import { UsagePanel } from "./panels/UsagePanel";
+import { WorktreesPanel } from "./panels/WorktreesPanel";
 import { cleanName } from "./sessions/agents";
 import { environmentById } from "./environments/byId";
 import { useEnvironments } from "./environments/useEnvironments";
 import { projectName, sameFolder, useProjectIcons, type ProjectIcons } from "./environments/projectIcons";
-import {
-  applyEvent,
-  DEFAULT_RESUME_POLICY,
-  markAnswered,
-  markQuestionsAnswered,
-  markSent,
-  newSession,
-  sessionTitle,
-  snapshotSessions,
-  updateSent,
-  type SessionState,
-} from "./sessions/sessions";
 import {
   applySettings,
   ChangeSettingsContext,
@@ -135,10 +153,14 @@ import type { LayoutNotice } from "./settings/LayoutRows";
 import { PANELS_ICON, SETTINGS_SECTIONS } from "./settings/sections";
 import { appCommands } from "./commands/appCommands";
 import { formatShortcut } from "./commands/registry";
-import { bindingFor } from "./settings/shortcuts";
+import { anyModalOpen } from "./tour/tourSteps";
+import { adjacentSession, listedIds } from "./sessions/cycle";
+import { bindingFor, isCapturing, PANEL_SHORTCUTS, triggers, type ShortcutId } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
 import { splashDone } from "./shared/boot";
+import { FirstUseTips } from "./tour/FirstUseTips";
 import { Tour } from "./tour/Tour";
+import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
 import { emitPanelEvent, detachedPanelId, listenPanelEvents, openPanelWindow } from "./shared/panelWindows";
 import { ConnectorsWindow } from "./connectors/ConnectorsWindow";
@@ -147,18 +169,19 @@ import { EnvironmentWindow } from "./environments/EnvironmentWindow";
 import { setDoc, subscribeDoc } from "./shared/store";
 import { useDaemon } from "./shared/DaemonControl";
 import { ModelConfigDialog } from "./models/ModelConfigDialog";
-import { setModelAliases } from "./models/modelNames";
-import { applyResidency, type Residency } from "./sessions/waits";
+import { modelAliases, modelName, setModelAliases } from "./models/modelNames";
 import { hiddenSpecs } from "./models/modelPrefs";
 import { UpdateControl, useUpdates } from "./shared/UpdateControl";
-import type { Cache } from "./shared/cache";
+import { cachedSessions, type Cache } from "./shared/cache";
 import { ConnectionBanner, type Status } from "./shared/ConnectionBanner";
-import { useSessionStore } from "./sessions/useSessionStore";
 import { useLaunchFocus, useWindows } from "./shared/useWindows";
 import { Badge } from "./components/Badge";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { attachDaemon, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+
+/** What the shared session logic takes from the app: models are named by their aliases (modelNames.ts). */
+const sessionOptions: SessionOptions = { modelName: (model) => modelName(modelAliases(), model) };
 
 let migrating: Promise<EnvironmentInfo[]> | null = null;
 
@@ -222,7 +245,7 @@ export function App() {
     session,
     openAgent,
     viewedTask,
-  } = useSessionStore(restore ? saved.session : null);
+  } = useSessionStore(restore ? saved.session : null, cachedSessions);
   const {
     environments,
     setEnvironments,
@@ -248,6 +271,7 @@ export function App() {
   const shape = activeShape(shapes, envId);
   const { arrangement, hidden, modules } = shape;
   const projectLayout = hasOverride(shapes, envId);
+  const repoLayout = useRepoLayout(status.kind === "connected" ? status.client : null, envId, selected, allSessions, setShapes);
   /** Panel edits go to the selected environment's own layout when it has one, else the global layout. */
   const setArrangement = (next: Arrangement | null) => setShapes((all) => editShape(all, envIdRef.current, { arrangement: next }));
   const setHidden = (update: (all: string[]) => string[]) =>
@@ -286,6 +310,8 @@ export function App() {
   const [pendingPreset, setPendingPreset] = useState<LayoutPreset | null>(null);
   const updates = useUpdates();
   const [modelTable, setModelTable] = useState<ModelListResult | null>(null);
+  // The Imperium Cloud model picker (opened from the Models panel).
+  const [cloudPicker, setCloudPicker] = useState(false);
   const [localModels, setLocalModels] = useState<LocalModelListResult | null>(null);
   // Every view shows a model by its alias (modelNames.ts).
   useEffect(() => setModelAliases(modelTable?.models ?? [], localModels?.models ?? []), [modelTable, localModels]);
@@ -353,7 +379,7 @@ export function App() {
         setStatus({ kind: "failed", message: "Enter the daemon's URL and token to connect." });
         return;
       }
-      const client = await DaemonClient.connect(target);
+      const client = await DaemonClient.connect(target, { client: { name: "imperium-desktop", version: "0.2.0" } });
       if (attempt !== generation.current) {
         client.close();
         return;
@@ -367,7 +393,7 @@ export function App() {
       const apply = ({ session_id, agent_id, event }: SessionEventParams) =>
         setSessions((all) =>
           all[session_id]
-            ? { ...all, [session_id]: { ...applyEvent(all[session_id], { agent_id, event }), updatedAt: Date.now() } }
+            ? { ...all, [session_id]: { ...applyEvent(all[session_id], { agent_id, event }, Date.now(), sessionOptions), updatedAt: Date.now() } }
             : all,
         );
       client.onNotification((notification) => {
@@ -444,7 +470,7 @@ export function App() {
             });
             setSessions((all) => ({
               ...all,
-              [summary.session_id]: history.reduce((state, event) => applyEvent(state, event), newSession(summary, Date.now())),
+              [summary.session_id]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
             }));
           }, 500);
           return;
@@ -493,7 +519,7 @@ export function App() {
             session_id: summary.session_id,
           });
           // Restored sessions keep the daemon's order (later ones first) until they change here.
-          return [summary.session_id, history.reduce((state, event) => applyEvent(state, event), newSession(summary, index))] as const;
+          return [summary.session_id, history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, index))] as const;
         }),
       );
       known.current = new Set(restored.map(([id]) => id));
@@ -580,6 +606,8 @@ export function App() {
   }, [connect]);
 
   const client = status.kind === "connected" ? status.client : null;
+  // One caller per connection, so the picker is not handed a new function on every render.
+  const cloudCall = useMemo(() => (client ? <T,>(method: string, params?: unknown) => client.call<T>(method, params) : null), [client]);
 
   // The daemon keeps a copy of the hidden models (`models.hidden`), so agents' list_models
   // leaves them out too. Only the main window writes it, and only when it differs.
@@ -593,7 +621,8 @@ export function App() {
       .then((config) => {
         if (!live || [...(config.hidden ?? [])].sort().join("\n") === hiddenKey) return;
         const params: ModelSetConfigParams = { local: [], table: [], hidden, disabled: null, dry_run: false };
-        return client.call("models.set_config", params);
+        // Saved model settings are the user's own: the app's own connection.
+        return callAsUser(client, "models.set_config", params);
       })
       .catch(() => {});
     return () => {
@@ -602,9 +631,11 @@ export function App() {
   }, [client, isDetached, hiddenKey]);
 
   const modHost = useMemo(
-    () => ({ sessions: snapshotSessions(allSessions, environments), selected, client }),
+    () => ({ sessions: snapshotSessions(allSessions, environments, environmentById), selected, client }),
     [allSessions, environments, selected, client],
   );
+  // Trusted mods the daemon vouches for at load run in this window; the rest keep their frames.
+  const mainMods = useMainContextMods(mods, (mod) => modEnabled(settings, mod), modBus, modHost);
 
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   const report = (error: unknown) => window.alert(message(error));
@@ -661,6 +692,14 @@ export function App() {
   const setSessionArchived = (sessionId: string, archived: boolean) => {
     if (!archived) known.current.delete(sessionId);
     control(sessionId, { action: archived ? "archive" : "unarchive" }).catch(report);
+  };
+
+  /** Starts a session on a worktree's folder (the Worktrees panel's Open); `session.created` brings it into the list. */
+  const openWorktree = (row: WorktreeInfo) => {
+    if (!client) return;
+    callAsUser<SessionCreateResult>(client, "session.create", { project_dir: row.path })
+      .then((created) => window.setTimeout(() => setSelected(created.session_id), 1000))
+      .catch(report);
   };
 
   /** Deletes the session being asked about: only the app's own shell may ask the daemon to (`session_erase`). */
@@ -736,7 +775,8 @@ export function App() {
     setSelected(created.session_id);
     setEnvId(env.id);
     if (text) {
-      const send: SessionSendParams = { session_id: created.session_id, text, mode: "queue" };
+      // `typed`: the user wrote it, so a leading `/<skill>` is expanded.
+      const send: SessionSendParams = { session_id: created.session_id, text, mode: "queue", typed: true };
       void sendWithBudget(client, send);
     }
   };
@@ -771,7 +811,7 @@ export function App() {
     const { history } = await daemon.call<SessionSubscribeResult>("session.subscribe", { session_id: sessionId });
     setSessions((all) => ({
       ...all,
-      [sessionId]: history.reduce((state, event) => applyEvent(state, event), newSession(summary, Date.now())),
+      [sessionId]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
     }));
   };
 
@@ -794,7 +834,8 @@ export function App() {
   const compareModels = async (models: string[], message: string) => {
     const source = selected ? sessionsRef.current[selected] : null;
     if (!client || !source) throw new Error("Not connected to imperium-core.");
-    const params: SessionCompareParams = { session_id: source.summary.session_id, message, models };
+    // `typed`: the user wrote the message, so a leading `/<skill>` is expanded in each branch.
+    const params: SessionCompareParams = { session_id: source.summary.session_id, message, models, typed: true };
     // Every branch copies the session's reach: the daemon answers only the user's own process then.
     const made = await turnCaller(source.summary.session_id, client).call<SessionCompareResult>("session.compare", params);
     const at = Math.max(0, source.eventCount - 1);
@@ -808,8 +849,8 @@ export function App() {
     setCompareView(made.comparison_id);
   };
 
-  /** Keeps one branch of a comparison and archives the others, then continues in it. */
-  const keepBranch = (comparisonId: string, sessionId: string) => {
+  /** Keeps one branch of a comparison and archives the others, then continues in it (and, with `merge`, offers to merge it back). */
+  const keepBranch = (comparisonId: string, sessionId: string, merge = false) => {
     if (!client) return;
     const params: SessionComparePickParams = { comparison_id: comparisonId, session_id: sessionId };
     client
@@ -817,8 +858,38 @@ export function App() {
       .then(() => {
         setCompareView(null);
         setSelected(sessionId);
+        if (merge) openMerge(sessionId);
       })
       .catch(report);
+  };
+
+  /** The merge dialog's state: the branch, the daemon's dry run (then the merge's own result) and why it refused. */
+  const [merging, setMerging] = useState<{ branch: string; result: SessionMergeResult | null; error: string | null; busy: boolean } | null>(
+    null,
+  );
+
+  /** Asks the daemon what merging a branch into its source would do (`session.merge`, a dry run) and opens the dialog. */
+  const openMerge = (branch: string) => {
+    if (!client) return;
+    setMerging({ branch, result: null, error: null, busy: true });
+    const params: SessionMergeParams = { session_id: branch, dry_run: true, archive_branch: false };
+    // A branch of a session that reaches further is merged on the app's own connection (the daemon answers only the user's own process there).
+    turnCaller(branch, client)
+      .call<SessionMergeResult>("session.merge", params)
+      .then((result) => setMerging((now) => (now?.branch === branch ? { ...now, result, busy: false } : now)))
+      .catch((error: unknown) => setMerging((now) => (now?.branch === branch ? { ...now, error: message(error), busy: false } : now)));
+  };
+
+  /** Merges the branch the dialog shows, after the user confirmed the dry run. */
+  const runMerge = (archiveBranch: boolean) => {
+    const open = merging;
+    if (!client || !open) return;
+    setMerging({ ...open, busy: true, error: null });
+    const params: SessionMergeParams = { session_id: open.branch, dry_run: false, archive_branch: archiveBranch };
+    turnCaller(open.branch, client)
+      .call<SessionMergeResult>("session.merge", params)
+      .then((result) => setMerging((now) => (now?.branch === open.branch ? { ...now, result, busy: false } : now)))
+      .catch((error: unknown) => setMerging((now) => (now?.branch === open.branch ? { ...now, error: message(error), busy: false } : now)));
   };
 
   /** Opens the new-session composer in the middle panel. */
@@ -831,6 +902,7 @@ export function App() {
       session_id: selected,
       text,
       mode,
+      typed: true,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
     void sendWithBudget(client, params);
@@ -898,7 +970,7 @@ export function App() {
       return;
     }
     changeSession(id, (session) => updateSent(session, null));
-    const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true };
+    const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true, typed: true };
     turnCaller(id, client).call("session.send", params).catch((error: unknown) => {
       changeSession(id, (session) => updateSent(session, undefined));
       report(error);
@@ -940,6 +1012,7 @@ export function App() {
       text,
       mode: delivery.mode,
       agent_id: agentId,
+      typed: true,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
     turnCaller(selected, client).call("session.send", params).catch((error: unknown) => {
@@ -1174,7 +1247,11 @@ export function App() {
         .map((panel) => ({
           id: `mod:${mod.id}:${panel.id}`,
           title: panel.title,
-          body: <ModFrame mod={mod} panelId={panel.id} bus={modBus} host={modHost} />,
+          body: mainMods[mod.id] ? (
+            <MainContextPanel modId={mod.id} panelId={panel.id} load={mainMods[mod.id]} />
+          ) : (
+            <ModFrame mod={mod} panelId={panel.id} bus={modBus} host={modHost} />
+          ),
         })),
     );
 
@@ -1266,9 +1343,14 @@ export function App() {
         return (
           <ComparePanel
             message={message}
-            columns={members.map((member) => ({ ...branchRun(member, message), title: sessionTitle(member) }))}
+            columns={members.map((member) => ({
+              ...branchRun(member, message),
+              title: sessionTitle(member),
+              worktree: member.summary.worktrees.length > 0,
+            }))}
             open={comparisonOpen(members)}
             onKeep={(id) => keepBranch(compareView, id)}
+            onKeepAndMerge={(id) => keepBranch(compareView, id, true)}
             onOpen={selectSession}
             onBack={() => setCompareView(null)}
           />
@@ -1327,6 +1409,7 @@ export function App() {
         onCompare={client ? compareModels : undefined}
         onOpenSession={selectSession}
         onViewComparison={() => setCompareView(session.summary.comparison_id ?? null)}
+        onMerge={client ? () => openMerge(session.summary.session_id) : undefined}
         prefill={prefill && prefill.sessionId === session.summary.session_id ? prefill : null}
         titleOf={(id) => (sessionsRef.current[id] ? sessionTitle(sessionsRef.current[id]) : null)}
       />
@@ -1368,7 +1451,7 @@ export function App() {
       title: "Review",
       body: <ReviewPanel session={session} client={client} onOpenSession={selectSession} />,
     },
-    { id: "models", title: "Models", body: <ModelsPanel table={modelTable} localOn={localEnabled(localModels)} onConfigure={() => setModelDialog({ tab: "table" })} /> },
+    { id: "models", title: "Models", body: <ModelsPanel table={modelTable} localOn={localEnabled(localModels)} onConfigure={() => setModelDialog({ tab: "table" })} onAddCloudModel={client ? () => setCloudPicker(true) : undefined} /> },
     {
       id: "local-models",
       title: "Local models",
@@ -1389,6 +1472,7 @@ export function App() {
     { id: "telemetry", title: "Telemetry", body: <TelemetryPanel sessions={allSessions} models={modelTable?.models ?? []} /> },
     { id: "resources", title: "Resources", body: <ResourcesPanel client={client} /> },
     { id: "usage", title: "Usage", body: <UsagePanel client={client} /> },
+    { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={envView ? envId : null} onOpen={openWorktree} /> },
     { id: "preview", title: "Preview", body: <PreviewPanel session={session} /> },
     { id: "browser", title: "Browser", body: <BrowserPanel session={session} client={client} /> },
     ...modPanels("right"),
@@ -1468,6 +1552,28 @@ export function App() {
     forget(id);
   };
 
+  // Mods' own palette commands, while the mod is on and running.
+  useRegisterCommands("mods", () => modCommandEntries(mods?.mods ?? [], (mod) => modEnabled(settings, mod)));
+
+  const openPanel = (id: string) => {
+    const spec = findPanel(id);
+    if (detached[id] && spec) void openPanelWindow(id, spec.title, detached[id], () => forget(id));
+    else togglePanel(id, true);
+  };
+  /** Opens the session a step from the open one, in the order the Sessions panel lists them. */
+  const cycleSession = (delta: 1 | -1) => {
+    const scope = envView ? environment : null;
+    const open = allSessions.filter((s) => !s.summary.archived && (!scope || environmentOf(s, environments)?.id === scope.id));
+    const order = listedIds(groupSessions(open, environments, scope && sessionSort === "environment" ? "recent" : sessionSort));
+    const next = adjacentSession(order, selected, delta);
+    if (next) selectSession(next);
+  };
+  /** Shows a hidden or detached panel, or hides a docked one. */
+  const toggleShortcutPanel = (id: string) => {
+    if (detached[id] || hidden.includes(id)) openPanel(id);
+    else closePanel(id);
+  };
+
   // The command palette's commands, run with the handlers above. A panel window's own copy of
   // the layout state goes stale, so it reads where panels are from the shared layout.
   useRegisterCommands("app", () => {
@@ -1523,11 +1629,8 @@ export function App() {
       openConnectors: () => setShowConnectors(true),
       openPlugins: () => setShowPlugins(true),
       configureModels: () => setModelDialog({ tab: "local" }),
-      openPanel: (id) => {
-        const spec = findPanel(id);
-        if (detached[id] && spec) void openPanelWindow(id, spec.title, detached[id], () => forget(id));
-        else togglePanel(id, true);
-      },
+      openPanel,
+      cycleSession,
       closePanel,
       detachPanel: detach,
       dockPanel: dock,
@@ -1536,6 +1639,32 @@ export function App() {
       startTour,
     });
   });
+
+  // The rebindable shortcuts for switching sessions and showing panels, in the main window (the
+  // palette and Settings shortcuts are handled where they open). The handler is kept current in a
+  // ref, so the listener is added once.
+  const shortcutRun = useRef<(id: ShortcutId) => void>(() => undefined);
+  shortcutRun.current = (id) => {
+    if (id === "session.next") cycleSession(1);
+    else if (id === "session.previous") cycleSession(-1);
+    else {
+      const panel = Object.entries(PANEL_SHORTCUTS).find(([, action]) => action === id)?.[0];
+      if (panel) toggleShortcutPanel(panel);
+    }
+  };
+  useEffect(() => {
+    if (isDetached) return;
+    const actions: ShortcutId[] = ["session.next", "session.previous", ...Object.values(PANEL_SHORTCUTS)];
+    const onKey = (event: KeyboardEvent) => {
+      if (event.repeat || isCapturing() || event.defaultPrevented || anyModalOpen()) return;
+      const id = actions.find((action) => triggers(event, settings.shortcuts, action));
+      if (!id) return;
+      event.preventDefault();
+      shortcutRun.current(id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isDetached, settings.shortcuts]);
 
   // Open the windows of detached panels: at startup, once their panel exists, and on detaching.
   useEffect(() => {
@@ -1685,6 +1814,7 @@ export function App() {
             Project layout
           </Badge>
         )}
+        <RepoLayoutBadge state={repoLayout} environment={envId} using={usingRepoLayout(shapes, envId)} />
         <span className="muted connection" data-state={status.kind}>
           {status.kind === "connected"
             ? `${status.client.daemon?.daemon.name} ${status.client.daemon?.daemon.version}`
@@ -1704,6 +1834,7 @@ export function App() {
           />
         )}
         <div className="titlebar-tools">
+          <HelpMenu onTour={startTour} onSettings={(section) => { setSettingsRequest({ section }); setShowSettings(true); }} />
           <IconButton
             icon={Plug}
             onClick={() => setShowConnectors((open) => !open)}
@@ -1741,6 +1872,7 @@ export function App() {
       {showConnectors && (
         <ConnectorsWindow
           client={client}
+          environment={envId}
           onClose={() => setShowConnectors(false)}
           onManagePlugins={() => {
             setShowConnectors(false);
@@ -1776,6 +1908,7 @@ export function App() {
           }}
           onStartTour={startTour}
           onModelsChanged={refreshModels}
+          onModsChanged={() => client?.call<ModListResult>("mods.list").then(setMods, report)}
           onResetLayout={() => {
             // The layout that applies here goes back to the default: the global one, or this environment's own.
             const next = editShape(shapes, envId, DEFAULT_SHAPE);
@@ -1803,6 +1936,18 @@ export function App() {
         />
       )}
       <CommandPalette detached={false} />
+      {merging && sessions[merging.branch] && (
+        <MergeDialog
+          key={merging.branch}
+          branchTitle={sessionTitle(sessions[merging.branch])}
+          result={merging.result}
+          error={merging.error}
+          busy={merging.busy}
+          onMerge={runMerge}
+          onClose={() => setMerging(null)}
+        />
+      )}
+      {!touring && !isDetached && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
       {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
       {deleting && sessions[deleting] && (
         <DeleteSessionDialog
@@ -1811,6 +1956,14 @@ export function App() {
           archived={!!sessions[deleting].summary.archived}
           onConfirm={eraseAsked}
           onClose={() => setDeleting(null)}
+        />
+      )}
+      {cloudPicker && cloudCall && (
+        <CloudModelPicker
+          call={cloudCall}
+          callAsUser={(method, params) => userCaller.call(method, params ?? {})}
+          onClose={() => setCloudPicker(false)}
+          onAdded={refreshModels}
         />
       )}
       {modelDialog && (
@@ -1905,6 +2058,7 @@ const PANELS: { id: string; title: string }[] = [
   { id: "telemetry", title: "Telemetry" },
   { id: "resources", title: "Resources" },
   { id: "usage", title: "Usage" },
+  { id: "worktrees", title: "Worktrees" },
   { id: "preview", title: "Preview" },
   { id: "browser", title: "Browser" },
 ];

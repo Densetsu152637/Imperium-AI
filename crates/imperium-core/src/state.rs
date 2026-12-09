@@ -125,11 +125,13 @@ mod extensions;
 pub(crate) use extensions::plugin_switch;
 mod lifetime;
 mod memory_migration;
+mod merge;
 mod model_awareness;
 mod session_search;
 mod sessions;
 mod titles;
 mod workspaces;
+mod worktree_pane;
 pub(crate) use archive::ArchiveError;
 pub(crate) use workspaces::ROOT_SETTING as WORKSPACES_ROOT_SETTING;
 
@@ -151,6 +153,9 @@ pub struct SessionOptions {
     pub environment_id: Option<String>,
     /// Folders the session may use besides its working directory.
     pub folders: Vec<String>,
+    /// The file identities of a resumed session's folders, as its record kept them.
+    #[doc(hidden)]
+    pub root_ids: Vec<crate::files::RecordedRoot>,
     /// Start without a model when none was given and `models.default` is not set: messages
     /// wait until one is chosen. Otherwise a missing model fails the creation.
     pub may_wait_for_model: bool,
@@ -241,6 +246,9 @@ struct Placement {
     project_agent: bool,
     /// Branched from another session (`session.branch`); recorded in the meta file.
     branched_from: Option<imperium_protocol::methods::BranchOrigin>,
+    /// The files of each repository at the branch point, kept for merging the branch back
+    /// (`session.merge`); empty for a session that is not a branch with worktrees of its own.
+    branch_base: Vec<crate::merge::BranchBase>,
     /// The comparison a branch belongs to (`session.compare`).
     comparison_id: Option<String>,
     /// The folders are a read-only mount.
@@ -276,6 +284,11 @@ fn protect_extension_dirs(paths: &Paths, settings: &Settings) {
     // `models.toml` is a full settings layer (hooks, MCP servers, plugin folders), `connectors.json`
     // can replace a catalogue connector's command, and personalities are instructions.
     refuse_writes_under(&paths.app_models_file());
+    // A shell redirect (`echo ... >> <config>/config.toml`) is no file tool: a command line that
+    // names either settings file asks every time. The files, not the folder, which on macOS also
+    // holds the workspaces.
+    imperium_policy::permissions::guard_commands_naming(&paths.user_config_file());
+    imperium_policy::permissions::guard_commands_naming(&paths.app_models_file());
     refuse_writes_under(&paths.config_dir().join("connectors.json"));
     refuse_writes_under(&paths.config_dir().join("personalities"));
     // The daemon's approval records are unsigned: a write would be an approval.
@@ -344,6 +357,11 @@ fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) {
         std::env::var_os(imperium_config::PASSPHRASE_FILE_ENV).filter(|file| !file.is_empty())
     {
         hidden.push(file.into());
+    }
+    // A socket folder the operator chose (`daemon.socket_dir`) holds the socket and `endpoint.json`
+    // (with the token) just as `<data>/ipc` does.
+    if let Some(folder) = &settings.daemon.socket_dir {
+        hidden.push(folder.clone());
     }
     imperium_tools::hide_from_os_sandbox(hidden);
     // The endpoint file exists while the daemon runs: while it is missing (a folder around it was
@@ -425,16 +443,24 @@ pub struct DaemonState {
     announcements: broadcast::Sender<Notification>,
     scheduler: OnceLock<Arc<Scheduler>>,
     approvals: Approvals,
+    /// The OS confirmation behind a mod's main-window trust: `None` is the operating system's
+    /// own (a debug build raises none); tests inject a stub.
+    trust_presence: RwLock<Option<Arc<dyn crate::app_identity::presence::PresenceProvider>>>,
     project_agents: ProjectAgents,
     /// Suggestions and sessions started on persistent agents' initiative.
     initiative: crate::initiative::InitiativeBook,
     pets: OnceLock<Option<Arc<PetEngine>>>,
     devices: Devices,
     phone_address: OnceLock<std::net::SocketAddr>,
+    /// The phone listener's certificate, when it serves TLS (`phone.allow_lan`).
+    phone_tls: OnceLock<Arc<crate::tls_listener::TlsServer>>,
     /// The OpenAI-compatible API server for other tools.
     openai: crate::openai::OpenAiApi,
     /// The pull requests sessions are bound to, their cached status and the poller.
     pr_monitor: Arc<crate::pr_monitor::PrMonitor>,
+    /// The GitHub access an initiative review reads issues and pull requests with (the one
+    /// auto-fix uses); none until it is attached.
+    forge: OnceLock<Arc<dyn imperium_github::GitHub>>,
     /// Turns what the daemon sees into quiet, busy, or saturated ([`start_sampling`]).
     monitor: Arc<LoadMonitor>,
     /// A load view to use instead of the monitor (for tests).
@@ -444,6 +470,9 @@ pub struct DaemonState {
     pending_briefs: Mutex<Vec<PendingBrief>>,
     /// Archived sessions, which no longer run, as lists show them, by session id.
     archived: Mutex<HashMap<String, SessionSummary>>,
+    /// Archived sessions whose worktrees are queued for removal or being removed, and the one
+    /// worker that does it.
+    worktree_cleanups: Mutex<archive::Cleanups>,
     /// Who holds the daemon open, and whether it exits when nothing does.
     lifetime: Arc<crate::lifetime::Lifetime>,
     /// Signalled when a client asks the daemon to stop.
@@ -484,6 +513,10 @@ pub struct DaemonState {
     /// The one browser service: a process per profile, a context per session. Made when the
     /// first session asks for a browser; new browser settings reconfigure it (its browsers end).
     browser_service: Mutex<Option<Arc<BrowserService>>>,
+    /// The loopback ports each session's browser may reach: that session's running preview's
+    /// server, and no other session's. Shared by the browser service and every session's
+    /// preview tools, each of which takes its own session's set.
+    preview_ports: imperium_web::browser::SessionPorts,
     /// Test hook: make `session.compare` fail after creating this many branches (0: never).
     compare_fault: std::sync::atomic::AtomicUsize,
     /// Serialises moves of the environments' working folders.
@@ -492,6 +525,8 @@ pub struct DaemonState {
     workspaces_warning: Mutex<Option<String>>,
     /// The desktop app's terminals ([`crate::terminal`]).
     terminals: crate::terminal::TerminalService,
+    /// The file pane's roots and open directory handles ([`crate::files`]).
+    pub(crate) files: Arc<crate::files::FileService>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -579,17 +614,21 @@ impl DaemonState {
             announcements: broadcast::channel(256).0,
             scheduler: OnceLock::new(),
             approvals: Approvals::default(),
+            trust_presence: RwLock::new(None),
             project_agents: ProjectAgents::default(),
             initiative,
             pets: OnceLock::new(),
             devices,
             phone_address: OnceLock::new(),
+            phone_tls: OnceLock::new(),
             openai: crate::openai::OpenAiApi::default(),
             pr_monitor: Arc::default(),
+            forge: OnceLock::new(),
             monitor,
             load_override: OnceLock::new(),
             pending_briefs: Mutex::new(Vec::new()),
             archived: Mutex::new(HashMap::new()),
+            worktree_cleanups: Mutex::new(archive::Cleanups::default()),
             lifetime: crate::lifetime::Lifetime::new(),
             shutdown: tokio::sync::Notify::new(),
             connectors: crate::connectors::StatusCache::default(),
@@ -609,12 +648,16 @@ impl DaemonState {
             budget_day: Mutex::new(None),
             browsers: Mutex::new(HashMap::new()),
             browser_service: Mutex::new(None),
+            preview_ports: imperium_web::browser::SessionPorts::default(),
             compare_fault: std::sync::atomic::AtomicUsize::new(0),
             workspaces_lock: Mutex::new(()),
             workspaces_warning: Mutex::new(None),
             terminals: crate::terminal::TerminalService::default(),
+            files: Arc::default(),
         });
         state.apply_load_view();
+        // A cap that stops a command is told to every client (`resource.limited`).
+        crate::limits::connect(state.announcements.clone());
         // After a restart the folders environments add are guarded from the start, not only once
         // a session in each has loaded.
         state.guard_environment_plugin_folders();
@@ -856,9 +899,10 @@ impl DaemonState {
         &self.openai
     }
 
-    /// Starts the phone listener when `phone.bind` is set. Call once. The listener is not
-    /// encrypted, so an address other computers can reach is refused unless `phone.allow_lan`
-    /// is set, and then warned about.
+    /// Starts the phone listener when `phone.bind` is set. Call once. Without `phone.allow_lan`
+    /// the listener is plain HTTP, so only a loopback address is accepted; with it the listener
+    /// serves HTTPS and WSS only, with a self-signed certificate kept under
+    /// `<data>/phone-tls/`.
     pub async fn start_phone(self: &Arc<Self>) -> std::io::Result<Option<std::net::SocketAddr>> {
         let settings = self.settings();
         let Some(bind) = &settings.phone.bind else {
@@ -866,32 +910,81 @@ impl DaemonState {
         };
         let address = crate::phone::listen_address(bind, settings.phone.allow_lan)
             .map_err(std::io::Error::other)?;
-        let bound = crate::phone::start(self, address).await?;
-        if crate::phone::tailscale_range(bound.ip()) {
-            // Tailscale's WireGuard encrypts this link, unless the address is an ISP's
-            // carrier-grade NAT, which shares the IPv4 range.
+        let tls = if settings.phone.allow_lan {
+            let dir = self.paths.data_dir().join("phone-tls");
+            let tls = crate::phone::open_tls(dir, address).map_err(std::io::Error::from)?;
+            let spki = crate::tls_listener::normalise_fingerprint(&tls.spki_sha256());
+            match tls.opened() {
+                crate::tls_listener::Opened::Renewed {
+                    names_changed: true,
+                } => tracing::info!(
+                    address = %address,
+                    fingerprint = %tls.fingerprint(),
+                    "this computer's host name or the phone bind address changed, so the phone \
+                     listener's certificate was made again for the new names with the same key: \
+                     paired phones, which pin the key, still connect; a browser that accepted \
+                     the old certificate's warning asks again"
+                ),
+                crate::tls_listener::Opened::NewKey { replaced: true } => tracing::warn!(
+                    spki_sha256 = %spki,
+                    "the phone listener's key file could no longer be read as a key, so a new \
+                     key and certificate were made: every paired phone must pair again \
+                     (`imperium phone pair`)"
+                ),
+                _ => {}
+            }
+            Some(Arc::new(tls))
+        } else {
+            None
+        };
+        let bound = crate::phone::start(self, address, tls.clone()).await?;
+        if let Some(tls) = tls {
             tracing::info!(
                 address = %bound,
-                "the phone listener is on a Tailscale address (phone.allow_lan): the tailnet \
-                 encrypts it, but plain HTTP is all the listener itself adds"
+                fingerprint = %tls.fingerprint(),
+                spki_sha256 = %crate::tls_listener::normalise_fingerprint(&tls.spki_sha256()),
+                "the phone listener serves HTTPS with a self-signed certificate \
+                 (phone.allow_lan): a phone compares this fingerprint with the browser's \
+                 certificate details before accepting the warning"
             );
-        } else if !bound.ip().is_loopback() {
-            tracing::warn!(
-                address = %bound,
-                "the phone listener is reachable from the network without encryption \
-                 (phone.allow_lan): anyone on that network can read what phones are shown and \
-                 capture their pairing codes and tokens"
-            );
+            let _ = self.phone_tls.set(tls);
         }
         let _ = self.phone_address.set(bound);
         Ok(Some(bound))
     }
 
-    /// The phone app's address, when the phone listener is on.
+    /// The phone app's address, when the phone listener is on: `https` when it serves TLS.
     pub fn phone_url(&self) -> Option<String> {
+        let scheme = if self.phone_tls.get().is_some() {
+            "https"
+        } else {
+            "http"
+        };
         self.phone_address
             .get()
-            .map(|address| format!("http://{address}/"))
+            .map(|address| format!("{scheme}://{address}/"))
+    }
+
+    /// The SHA-256 fingerprint of the phone listener's certificate, when it serves TLS.
+    pub fn phone_fingerprint(&self) -> Option<String> {
+        self.phone_tls.get().map(|tls| tls.fingerprint())
+    }
+
+    /// The SHA-256 of the phone listener's certificate's SubjectPublicKeyInfo (uppercase hex
+    /// pairs joined by colons), when it serves TLS: what a paired phone pins. It stays the same
+    /// when the certificate is made again for age, new names or a damaged file.
+    pub fn phone_spki_sha256(&self) -> Option<String> {
+        self.phone_tls.get().map(|tls| tls.spki_sha256())
+    }
+
+    /// Replaces the phone listener's key and certificate; new connections use them, and every
+    /// paired phone, which pinned the old key, must pair again. The new fingerprint, or `None`
+    /// when the listener does not serve TLS.
+    pub fn regenerate_phone_certificate(&self) -> Result<Option<String>, String> {
+        self.phone_tls
+            .get()
+            .map(|tls| tls.regenerate().map_err(|error| error.to_string()))
+            .transpose()
     }
 
     /// Starts the pet engine (when pets are on and one is installed). Call once.
@@ -945,12 +1038,45 @@ impl DaemonState {
         &self.approvals
     }
 
+    /// The injected presence provider for mod trust, if any.
+    pub(crate) fn trust_presence(
+        &self,
+    ) -> Option<Arc<dyn crate::app_identity::presence::PresenceProvider>> {
+        self.trust_presence
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replaces the presence provider of mod trust (tests).
+    #[cfg(test)]
+    pub(crate) fn set_trust_presence(
+        &self,
+        provider: Arc<dyn crate::app_identity::presence::PresenceProvider>,
+    ) {
+        *self
+            .trust_presence
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(provider);
+    }
+
     /// Starts GitHub auto-fix when it is enabled and repositories are watched, and the monitor
     /// of the pull requests sessions are bound to.
     pub fn start_autofix(self: &Arc<Self>, github: Arc<dyn imperium_github::GitHub>) {
         let poll = std::time::Duration::from_secs(self.settings().github.autofix.poll_s.max(10));
+        self.attach_forge(Arc::clone(&github));
         self.pr_monitor.start(self, Arc::clone(&github), poll);
         crate::autofix::start(self, github);
+    }
+
+    /// Lets initiative reviews read issues and pull requests through `github`. The first source
+    /// attached stays.
+    pub fn attach_forge(&self, github: Arc<dyn imperium_github::GitHub>) {
+        let _ = self.forge.set(github);
+    }
+
+    pub(crate) fn forge(&self) -> Option<&Arc<dyn imperium_github::GitHub>> {
+        self.forge.get()
     }
 
     /// The pull requests sessions are bound to.
@@ -1408,13 +1534,19 @@ fn environment_text(added: &str) -> String {
     )
 }
 
-/// The bundled default workflow pack: `policy/agent-custom-workflow` in the app's resource
+/// The bundled packs: the default pack and the Imperium adapter pack beside it, if there.
+fn bundled_packs() -> Vec<PathBuf> {
+    bundled_pack()
+        .map(imperium_workflow::pack::bundled_with_adapter)
+        .unwrap_or_default()
+}
+
+/// The bundled default workflow pack: `policy/imperium-doctrine` in the app's resource
 /// folder, beside the daemon (or one level up, as archives lay it out), or in the source tree for
 /// development builds.
 fn bundled_pack() -> Option<PathBuf> {
-    let mut candidates = bundled_dirs("policy/agent-custom-workflow");
-    candidates
-        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/agent-custom-workflow"));
+    let mut candidates = bundled_dirs("policy/imperium-doctrine");
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine"));
     candidates
         .into_iter()
         .find(|candidate| candidate.join("AGENTS.md").is_file())
@@ -1547,6 +1679,30 @@ mod tests {
         assert!(paths.config_dir().is_dir() && paths.data_dir().is_dir());
     }
 
+    /// A shell redirect into a settings file is a command, not a file tool's write: the floor asks
+    /// about any command line that names `config.toml` or `models.toml`.
+    #[test]
+    fn a_command_naming_a_settings_file_asks() {
+        use imperium_policy::permissions::{CallKind, Target, safety_floor};
+        let home = tempfile::tempdir().unwrap();
+        let paths = imperium_config::Paths::under(home.path());
+        let _state = state_with(home.path(), "");
+        for file in [paths.user_config_file(), paths.app_models_file()] {
+            let line = format!(
+                "echo '[permissions]' >> \"{}\"",
+                file.display().to_string().replace('\\', "/")
+            );
+            assert!(
+                safety_floor(CallKind::Execute, &Target::Command(line.clone())),
+                "{line}"
+            );
+        }
+        assert!(!safety_floor(
+            CallKind::Execute,
+            &Target::Command("echo x >> notes.toml".into())
+        ));
+    }
+
     #[test]
     fn downloads_follow_the_settings() {
         let home = tempfile::tempdir().unwrap();
@@ -1654,10 +1810,50 @@ mod tests {
 
     #[test]
     fn the_bundled_workflow_pack_is_found_and_loads() {
-        let pack = bundled_pack().expect("the source tree has policy/agent-custom-workflow");
+        let pack = bundled_pack().expect("the source tree has policy/imperium-doctrine");
         let loaded = Pack::load(&pack).unwrap();
         assert!(loaded.roles.contains_key("root") && loaded.roles.contains_key("leaf"));
         assert!(!loaded.candidates.is_empty());
+    }
+
+    #[test]
+    fn a_doctrine_pack_serves_its_skills_through_the_skill_loader_by_role() {
+        let home = tempfile::tempdir().unwrap();
+        let doctrine = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../imperium-workflow/tests/fixtures/policy/doctrine");
+        let state = state_with(home.path(), &listing(&[&doctrine]));
+        let project = tempfile::tempdir().unwrap();
+        let mut notices = Vec::new();
+        let index = state.context(project.path(), &mut notices).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        // A section stub is served as the skill's section, from the pack's skills folder.
+        let section = index
+            .load_as(
+                "leaf",
+                "doctrine:guides/validation.md#shared-hardware-tests",
+            )
+            .unwrap();
+        assert!(section.contains("Lock shared hardware"), "{section}");
+        // The extension loader expands the plugin root; the index turns it into pack references.
+        let whole = index.load_as("leaf", "skill:doctrine:debugging").unwrap();
+        assert!(
+            whole.contains("# Skill: doctrine:debugging")
+                && whole.contains("(doctrine:guides/validation.md)"),
+            "{whole}"
+        );
+        // What is for the root only is refused to a leaf and a profile role, not to the root.
+        for role in ["leaf", "critic"] {
+            assert!(
+                index
+                    .load_as(role, "skill:doctrine:recovery#context-recovery")
+                    .is_err()
+            );
+        }
+        assert!(
+            index
+                .load_as("root", "skill:doctrine:recovery#context-recovery")
+                .is_ok()
+        );
     }
 
     /// The packs `DaemonState::context` layers for a session, as names (a trailing `+` marks a

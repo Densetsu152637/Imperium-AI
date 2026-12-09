@@ -20,6 +20,7 @@ fn yes() -> bool {
     true
 }
 
+mod agent_files;
 mod api;
 mod attachments;
 mod branching;
@@ -31,6 +32,7 @@ mod connectors;
 mod environments;
 mod eval;
 mod export;
+mod files;
 mod models;
 mod mods;
 mod pets;
@@ -44,7 +46,9 @@ mod session_control;
 mod sessions;
 mod system;
 mod terminal;
+mod worktrees;
 
+pub use agent_files::*;
 pub use api::*;
 pub use attachments::*;
 pub use branching::*;
@@ -56,6 +60,7 @@ pub use connectors::*;
 pub use environments::*;
 pub use eval::*;
 pub use export::*;
+pub use files::*;
 pub use models::*;
 pub use mods::*;
 pub use pets::*;
@@ -69,3 +74,4 @@ pub use session_control::*;
 pub use sessions::*;
 pub use system::*;
 pub use terminal::*;
+pub use worktrees::*;

@@ -164,6 +164,19 @@ fn start_with(
     catalog: Vec<CatalogModel>,
     attachments: AttachmentSettings,
 ) -> Session {
+    start_at(dir, None, model, local, gate, catalog, attachments)
+}
+
+/// [`start_with`], resuming the session journalled at `journal` when it is given.
+fn start_at(
+    dir: &std::path::Path,
+    journal: Option<std::path::PathBuf>,
+    model: ResolvedModel,
+    local: Option<Arc<dyn LocalModels>>,
+    gate: Option<Arc<dyn BudgetGate>>,
+    catalog: Vec<CatalogModel>,
+    attachments: AttachmentSettings,
+) -> Session {
     // Each session has its own journal, so sessions started in one folder do not share one.
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -183,7 +196,7 @@ fn start_with(
         enforce: imperium_config::Enforce::Warn,
         pre_approved: Vec::new(),
         launcher: None,
-        resume: false,
+        resume: journal.is_some(),
         resume_policy: imperium_engine::default_resume_policy(),
         instructions: None,
         personality: None,
@@ -200,7 +213,7 @@ fn start_with(
         keep_agent_state: false,
         effort: Default::default(),
         knowledge: Default::default(),
-        journal_path: dir.join(format!(".journal-{number}.jsonl")),
+        journal_path: journal.unwrap_or_else(|| dir.join(format!(".journal-{number}.jsonl"))),
     })
     .unwrap()
 }
@@ -212,7 +225,13 @@ async fn turn(
     attached: Vec<Attachment>,
 ) -> Vec<String> {
     session
-        .send_with_attachments("what is this?".into(), attached, SendMode::Queue, None)
+        .send_with_attachments(
+            "what is this?".into(),
+            attached,
+            SendMode::Queue,
+            None,
+            true,
+        )
         .unwrap();
     let mut notices = Vec::new();
     loop {
@@ -767,4 +786,231 @@ async fn descriptions_are_cached_by_content_and_by_describing_model() {
     assert!(fresh.iter().any(|n| n.contains("describing")), "{fresh:?}");
     let again = turn(&session, &mut events, same).await;
     assert!(!again.iter().any(|n| n.contains("describing")), "{again:?}");
+}
+
+/// A local runtime that has `blind` and `eyes` loaded, both served at `url`.
+#[derive(Debug)]
+struct BlindAndEyes {
+    url: String,
+}
+
+impl LocalModels for BlindAndEyes {
+    fn availability(&self, model: &str) -> Availability {
+        if model == "blind" || model == "eyes" {
+            Availability::Loaded
+        } else {
+            Availability::Unavailable
+        }
+    }
+
+    fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
+        Box::pin(async move { Ok(LocalLease::new(self.url.clone(), Some(0), None, ())) })
+    }
+}
+
+fn local_row(id: &str, spec: &str, tags: &[&str]) -> CatalogModel {
+    let mut entry = row(id, spec, "", tags);
+    entry.model.local = true;
+    entry.location = Location::Local;
+    entry
+}
+
+/// The composer's chip asks the session whether an image would be described
+/// (`Session::describer_available`). That answer must be what the agent does when the message
+/// is sent, in every setup: hosted and local sessions (llama.cpp and vLLM), a vision row that is
+/// not in the table the session was started with (a disabled or unresolvable row never reaches
+/// it), `describe` off, and `describe_with` naming a missing row.
+#[tokio::test]
+async fn the_chip_agrees_with_what_the_agent_does_on_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, main_log) = fake("seen").await;
+    let (eyes, _) = fake("a description").await;
+    let hosted_eyes = row("eyes", "cloud:eyes", &eyes, &["vision"]);
+    let hosted_blind = row("blind", "main:blind", &main, &[]);
+    let local_runtime =
+        || -> Option<Arc<dyn LocalModels>> { Some(Arc::new(BlindAndEyes { url: main.clone() })) };
+    let local_session = |spec: &str| {
+        let mut model = resolved(spec, "");
+        model.local = true;
+        model
+    };
+    // (name, session model, local runtime, catalog, attachment settings, expected)
+    type Case<'a> = (
+        &'a str,
+        ResolvedModel,
+        Option<Arc<dyn LocalModels>>,
+        Vec<CatalogModel>,
+        AttachmentSettings,
+        bool,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "a hosted session with a vision row",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone(), hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            true,
+        ),
+        (
+            "a hosted session that is not a table row (models.default) with a hosted vision row",
+            resolved("main:unlisted", &main),
+            None,
+            vec![hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            true,
+        ),
+        (
+            "no vision row",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone()],
+            AttachmentSettings::default(),
+            false,
+        ),
+        (
+            "describe off",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone(), hosted_eyes.clone()],
+            AttachmentSettings {
+                describe: false,
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "describe_with names a row the table no longer holds (disabled or unresolvable)",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone()],
+            AttachmentSettings {
+                describe_with: Some("eyes".into()),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "a vision row left out of the table (disabled) leaves nothing to describe",
+            resolved("main:blind", &main),
+            None,
+            vec![hosted_blind.clone()],
+            AttachmentSettings::default(),
+            false,
+        ),
+        (
+            "a llama.cpp session does not use a hosted row unasked",
+            local_session("llamacpp:blind"),
+            local_runtime(),
+            vec![hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            false,
+        ),
+        (
+            "a llama.cpp session naming the hosted row asks for it",
+            local_session("llamacpp:blind"),
+            local_runtime(),
+            vec![hosted_eyes.clone()],
+            AttachmentSettings {
+                describe_with: Some("eyes".into()),
+                ..Default::default()
+            },
+            true,
+        ),
+        (
+            "a vLLM session (not a table row) with a local vision row",
+            local_session("vllm:blind"),
+            local_runtime(),
+            vec![local_row("eyes", "vllm:eyes", &["vision"])],
+            AttachmentSettings::default(),
+            true,
+        ),
+        (
+            "a vLLM session with only a hosted vision row",
+            local_session("vllm:blind"),
+            local_runtime(),
+            vec![hosted_eyes.clone()],
+            AttachmentSettings::default(),
+            false,
+        ),
+    ];
+    for (number, (name, model, local, catalog, attachments, expected)) in
+        cases.into_iter().enumerate()
+    {
+        let session = start_with(dir.path(), model, local, None, catalog, attachments);
+        let mut events = session.subscribe();
+        turn(
+            &session,
+            &mut events,
+            vec![image(dir.path(), &format!("p{number}.png"), number as u8)],
+        )
+        .await;
+        let described = last_user(&main_log)
+            .0
+            .contains("Machine-generated description");
+        assert_eq!(described, expected, "the agent, for {name}");
+        assert_eq!(
+            session.describer_available(),
+            described,
+            "the chip, for {name}"
+        );
+    }
+}
+
+/// An image attached in a conversation holding labelled (secret) data is never sent to a
+/// hosted describing model, even one `describe_with` names: the model is told it has not seen
+/// the image, and the user why.
+#[tokio::test]
+async fn a_labelled_conversation_sends_no_image_to_a_hosted_describer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (main, main_log) = fake("seen").await;
+    let (eyes, eyes_log) = fake("a hosted description").await;
+    let mut blind = resolved("llamacpp:blind", "");
+    blind.local = true;
+    let local: Arc<dyn LocalModels> = Arc::new(OnlyBlind { url: main.clone() });
+    let catalog = vec![row("eyes", "cloud:eyes", &eyes, &["vision"])];
+    let settings = || AttachmentSettings {
+        describe_with: Some("eyes".into()),
+        ..Default::default()
+    };
+    let journal = dir.path().join(".labelled.jsonl");
+    {
+        // A Ratio turn that read a secret leaves this on the root's main conversation.
+        let first = start_at(
+            dir.path(),
+            Some(journal.clone()),
+            blind.clone(),
+            Some(Arc::clone(&local)),
+            None,
+            catalog.clone(),
+            settings(),
+        );
+        first.notify(SessionEvent::ConversationLabelled {
+            conversation: 1,
+            message: 1,
+            labels: 1,
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let session = start_at(
+        dir.path(),
+        Some(journal),
+        blind,
+        Some(local),
+        None,
+        catalog,
+        settings(),
+    );
+    let mut events = session.subscribe();
+    let notices = turn(&session, &mut events, vec![image(dir.path(), "a.png", 1)]).await;
+    assert!(
+        eyes_log.lock().unwrap().is_empty(),
+        "the hosted describer received nothing"
+    );
+    let (text, _) = last_user(&main_log);
+    assert!(text.contains("labelled"), "{text}");
+    assert!(
+        notices.iter().any(|notice| notice.contains("labelled")),
+        "{notices:?}"
+    );
 }

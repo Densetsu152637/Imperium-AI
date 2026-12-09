@@ -148,7 +148,9 @@ def test_a_blocking_sleep_ends_with_the_wall_clock(pools):
         "message": "limit: wall clock (2 s)",
         "limit": "wall clock",
     }
-    assert 2 <= elapsed <= 2 + 1 + SLACK, elapsed
+    # The pool stops at `monotonic() >= started + 2`, but `started + 2` rounds down when it
+    # crosses a power of two (started 255.1 gives 1.9999999999999716), hence the millisecond.
+    assert 2 - 0.001 <= elapsed <= 2 + 1 + SLACK, elapsed
     MEASUREMENTS.append(f"sleep, wall clock 2 s ({sys.platform}): stopped after {elapsed:.2f} s")
 
 

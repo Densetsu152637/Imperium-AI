@@ -158,6 +158,12 @@ impl Connection {
                     }
                 })
             }
+            imperium_protocol::methods::SessionSkills::NAME => {
+                call::<imperium_protocol::methods::SessionSkills>(c.params.take(), |params| {
+                    let session = self.session(&params.session_id)?;
+                    Ok(slash_skills(&session))
+                })
+            }
             // `session.init` is what `session.builtin` does for `init`, kept for older clients.
             SessionInit::NAME => call::<SessionInit>(c.params.take(), |params| {
                 self.send_builtin(
@@ -246,6 +252,27 @@ impl Connection {
                             .compare(params)
                             .await
                             .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+                    }
+                },
+            ),
+            SessionMerge::NAME => call_later::<SessionMerge, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionMergeParams| {
+                    // The merge writes into the source's files and tells its agent: when the
+                    // branch or its source reaches further than a plain session it is the user's
+                    // own call, like a turn there. Both are gated, as either may have been
+                    // widened since the branch was made.
+                    let admitted = self
+                        .steering_gate(&params.session_id, "merge a branch")
+                        .and_then(|()| match self.state.branch_source(&params.session_id) {
+                            Some(source) => self.steering_gate(&source, "merge a branch"),
+                            None => Ok(()),
+                        });
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        blocking(move || state.merge_branch(&params)).await
                     }
                 },
             ),
@@ -523,7 +550,19 @@ impl Connection {
                     if params.decision != imperium_protocol::session::PermissionDecision::Deny {
                         self.user_only_widening(false, "allow a permission request")?;
                     }
-                    self.session(&params.session_id)?
+                    let session = self.session(&params.session_id)?;
+                    // A request a program waited too long for was taken back (it was denied
+                    // and a `permission_withdrawn` event said so): the answer comes too late.
+                    if session.request_expired(params.request_id) {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            format!(
+                                "permission request {} expired: it was withdrawn before it was answered",
+                                params.request_id
+                            ),
+                        ));
+                    }
+                    session
                         .respond(params.request_id, params.decision)
                         .map_err(stopped)?;
                     Ok(Accepted {})
@@ -632,6 +671,7 @@ impl Connection {
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
+                warnings: Vec::new(),
             },
             events,
         ))
@@ -656,7 +696,10 @@ impl Connection {
                 .flatten(),
             (None, None) => self.state.environments().get(crate::environments::HOME_ID),
         };
-        if target.is_some_and(|env| widening_permissions(&env.permissions)) {
+        if target
+            .as_ref()
+            .is_some_and(|env| widening_permissions(&env.permissions))
+        {
             self.user_only_widening(
                 false,
                 "start a session in an environment whose own permissions allow more",
@@ -671,10 +714,19 @@ impl Connection {
                 .check_selectable(&resolved)
                 .map_err(|error| ErrorObject::new(codes::MODEL_UNAVAILABLE, error))?;
         }
+        // With `worktrees.mode = "per-session"`, a session in an environment with local folders
+        // starts on worktrees unless it says `worktree: false`.
+        let per_session = self.state.worktrees_per_session()
+            && params.subfolder.is_none()
+            && !params.read_only.unwrap_or(false)
+            && match &target {
+                Some(env) => !env.folders.is_empty() && !env.runtime.is_remote(),
+                None => params.project_dir.is_some(),
+            };
         // Without a model (and no models.default) the session still starts; it waits for one.
         let options = || SessionOptions {
             may_wait_for_model: true,
-            worktree: params.worktree.unwrap_or(false),
+            worktree: params.worktree.unwrap_or(per_session),
             worktree_branch: params.worktree_branch.clone(),
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),
@@ -720,6 +772,15 @@ impl Connection {
             ErrorObject::new(code, error.to_string())
         })?;
         let summary = self.state.summary(&session);
+        // A request the settings overrule is answered, not silently dropped.
+        let mut warnings = Vec::new();
+        if params.worktree == Some(true) && self.state.worktrees_off() {
+            warnings.push(
+                "worktrees.mode is off: the session shares the environment's folders instead of \
+                 starting on a worktree"
+                    .to_string(),
+            );
+        }
         Ok((
             SessionCreateResult {
                 session_id: session.id().to_string(),
@@ -728,6 +789,7 @@ impl Connection {
                 environment_id: summary.environment_id,
                 folders: summary.folders,
                 worktrees: summary.worktrees,
+                warnings,
             },
             events,
         ))
@@ -994,6 +1056,8 @@ impl Connection {
             agent_id: None,
             confirm_budget,
             attachments: Vec::new(),
+            // A built-in prompt, not one the user wrote: nothing in it is expanded.
+            typed: false,
         })
     }
 
@@ -1026,6 +1090,10 @@ impl Connection {
                 attachments,
                 params.mode.unwrap_or_default(),
                 params.agent_id.as_deref(),
+                // The client says a person typed it (the chat, the desktop composer, a headless
+                // run's task, and a paired phone client may); left out (`mcp-serve`, a mod, an
+                // older client, any other caller) the text reaches the model as written.
+                params.typed,
             )
             .map_err(queue_error)?;
         Ok(SessionSendResult { id })
@@ -1048,6 +1116,24 @@ pub(super) fn builtin_text(command: BuiltinCommand, args: &str) -> String {
         BuiltinCommand::SecurityReview => {
             imperium_engine::review_prompt(imperium_engine::ReviewKind::Security, args)
         }
+    }
+}
+
+/// `session.skills`: what `/` completes to in the session.
+fn slash_skills(
+    session: &imperium_engine::Session,
+) -> imperium_protocol::methods::SessionSkillsResult {
+    imperium_protocol::methods::SessionSkillsResult {
+        skills: session
+            .slash_skills()
+            .into_iter()
+            .map(|skill| imperium_protocol::methods::SessionSkill {
+                name: skill.full_name(),
+                description: skill.description,
+                argument_hint: skill.argument_hint,
+                origin: skill.origin,
+            })
+            .collect(),
     }
 }
 

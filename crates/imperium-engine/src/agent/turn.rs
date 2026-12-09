@@ -369,6 +369,12 @@ impl Agent {
         attachments: Vec<Attachment>,
         context: Option<String>,
     ) -> TurnOutcome {
+        // A skill's tool limits last until the end of the turn that invoked it (a question's
+        // fork runs no turn of its agent's own).
+        let _skill_turn = self
+            .fork
+            .is_none()
+            .then(|| crate::skill_invocation::SkillTurn::begin(&self.shared, &self.id));
         // A budget stop belongs to the turn it ended.
         self.budget_stopped = false;
         self.turn_cost = TurnCost::default();
@@ -394,6 +400,8 @@ impl Agent {
         } else {
             text
         };
+        // A program left behind by a cancelled turn ends before this turn looks at anything.
+        self.end_program();
         let shown = self.shown.take().unwrap_or_else(|| text.clone());
         self.note_user_request(&text);
         let rendered = self.render_attachments(&attachments).await;
@@ -844,6 +852,10 @@ impl Agent {
             // Reads in a row run at the same time (`harness.parallel_reads`), up to the call
             // this index reaches; each call below still goes through `run_tool` in call order.
             let mut ahead_until = 0;
+            // A program whose call was dropped mid-way (a cancelled turn) left its state behind;
+            // it is ended before anything of this round looks at it (`prefetch_reads` asks
+            // whether a program is running).
+            self.end_program();
             for (index, call) in calls.iter().enumerate() {
                 if index >= ahead_until {
                     ahead_until = index + self.prefetch_reads(&calls[index..]).await;
@@ -882,6 +894,12 @@ impl Agent {
                     && !touched.contains(&dir)
                 {
                     touched.push(dir);
+                }
+                // The folders a program's file calls worked in count as the turn's own.
+                for dir in self.take_program_touched() {
+                    if !touched.contains(&dir) {
+                        touched.push(dir);
+                    }
                 }
                 // The schemas in a `tool_search` result are counted by their tools' sources.
                 if searched && let Some(parts) = self.search_result_spans(&output) {
@@ -1033,22 +1051,25 @@ impl Agent {
             },
         );
         tokio::pin!(acquire);
-        // Says why the call waits, each time the reason changes, so clients can show it.
-        let mut told = None;
+        // Says why the call waits, each time the reason changes (or, for a slot, how many are
+        // in use), so clients can show it.
+        let mut told: (Option<imperium_api::LocalWait>, Option<u32>) = (None, None);
         let lease = loop {
             tokio::select! {
                 lease = &mut acquire => break lease,
                 () = tokio::time::sleep(WAIT_REASON_POLL) => {
                     let reason = local.wait_reason(holder);
-                    if reason != told {
+                    let in_use = slot_wait_in_use(reason, local.slots_in_use(&model.model));
+                    if (reason, in_use) != told {
                         if let Some(reason) = reason {
                             self.emit(SessionEvent::LocalModelWaiting {
                                 agent_id: self.id.clone(),
                                 model: model.model.clone(),
                                 reason: wait_reason(reason),
+                                slots_in_use: in_use,
                             });
                         }
-                        told = reason;
+                        told = (reason, in_use);
                     }
                 }
             }
@@ -1209,10 +1230,13 @@ impl Agent {
     /// the system message, after the harness paragraph.
     pub(super) fn refresh_loader_text(&mut self) {
         let text = self.loader_prompt();
-        if text == self.loader_text {
+        // The code-mode sentence follows the mode and the model the same way, in the same tail.
+        let script = self.script_prompt();
+        if text == self.loader_text && script == self.script_text {
             return;
         }
         self.loader_text = text;
+        self.script_text = script;
         self.set_tail();
     }
 
@@ -1240,7 +1264,7 @@ impl Agent {
                 content,
                 spans,
                 fixed,
-                &[&self.harness_text, &self.loader_text],
+                &[&self.harness_text, &self.loader_text, &self.script_text],
             );
         }
     }
@@ -1344,6 +1368,14 @@ impl Agent {
         }
         harness::parse_dereference(&completion.text, text).unwrap_or_default()
     }
+}
+
+/// The slots in use a wait for a slot reports: only that wait has a count.
+pub(super) fn slot_wait_in_use(
+    reason: Option<imperium_api::LocalWait>,
+    in_use: Option<u32>,
+) -> Option<u32> {
+    in_use.filter(|_| reason == Some(imperium_api::LocalWait::Slot))
 }
 
 /// A local runtime's wait reason as the protocol says it.

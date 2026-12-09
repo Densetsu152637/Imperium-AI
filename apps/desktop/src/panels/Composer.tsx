@@ -8,7 +8,10 @@
 // cancels. Typing `@` opens a picker over the session's files (`session.files`): the chosen path goes
 // into the message and the file becomes a chip, staged like any attachment but refused by the daemon
 // when it is outside the session's folders. A slash command (`/init`, `/code-review`,
-// `/security-review`) is not sent as text but asks the daemon to run it (`onCommand`).
+// `/security-review`) is not sent as text but asks the daemon to run it (`onCommand`). Typing `/` at
+// the start opens a picker over those commands and the session's skills (`session.skills`); a skill
+// (`/<skill> [arguments]`) is sent as an ordinary message, which the daemon expands, and always
+// queued, since it starts a turn of its own.
 
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ArrowUp, ListPlus, Mic, Paperclip, X } from "lucide-react";
@@ -21,6 +24,8 @@ import type {
   SessionAttachResult,
   SessionFile,
   SessionFilesResult,
+  SessionSkill,
+  SessionSkillsResult,
   VoiceTranscribeResult,
 } from "@imperium/protocol";
 
@@ -40,12 +45,21 @@ import {
 } from "../sessions/attachments";
 import { ComposerChips } from "../components/AttachmentChips";
 import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
+import { SlashPicker, slashOptionId } from "../components/SlashPicker";
 import { IconButton } from "../components/IconButton";
-import type { DaemonClient } from "../daemon/client";
+import type { DaemonClient } from "@imperium/client";
 import { insideTauri } from "../daemon/connection";
 import { useSettings } from "../settings/settings";
 import { activeMention, composeMessage, insertMention, mentionToken, syncMentions, withoutMention } from "../sessions/mentions";
-import { builtinOf, parseSlash } from "../sessions/slash";
+import {
+  activeSlash,
+  builtinOf,
+  insertSlash,
+  parseSlash,
+  skillInvocation,
+  slashOptions,
+  type SlashOption,
+} from "../sessions/slash";
 import {
   Recorder,
   formatElapsed,
@@ -102,11 +116,18 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
   const root = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
 
+  // The session's skills, for `/`: fetched when a message first starts with `/`.
+  const [skills, setSkills] = useState<SessionSkill[] | null>(null);
+  const [slashPicked, setSlashPicked] = useState(0);
+  // Esc closed the `/` picker; it opens again once the message no longer starts with a name.
+  const [slashDismissed, setSlashDismissed] = useState(false);
+
   // A different session starts with an empty composer.
   useEffect(() => {
     setDraft("");
     setChips([]);
     setFound({ files: [], truncated: false });
+    setSkills(null);
   }, [sessionId]);
 
   // ---- @ mentions ----
@@ -136,6 +157,40 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
     };
   }, [client, sessionId, query]);
   const pickerOpen = mention !== null && dismissed !== mention.start && found.files.length > 0;
+
+  // ---- / commands and skills ----
+
+  const slashQuery = activeSlash(draft, caret);
+  const slashWanted = slashQuery !== null;
+  useEffect(() => {
+    if (!slashWanted) {
+      setSlashDismissed(false);
+      return;
+    }
+    if (skills !== null || !client) return;
+    let current = true;
+    client
+      .call<SessionSkillsResult>("session.skills", { session_id: sessionId })
+      .then((result) => current && setSkills(result.skills))
+      // An older daemon has no `session.skills`: only the built-in commands are offered.
+      .catch(() => current && setSkills([]));
+    return () => {
+      current = false;
+    };
+  }, [client, sessionId, slashWanted, skills]);
+  const slashChoices = slashQuery === null ? [] : slashOptions(slashQuery, skills ?? []);
+  const slashOpen = !pickerOpen && !slashDismissed && slashChoices.length > 0;
+  useEffect(() => setSlashPicked(0), [slashQuery]);
+
+  const chooseSlash = (option: SlashOption) => {
+    const next = insertSlash(draft, option);
+    setDraft(next.text);
+    setCaret(next.caret);
+    requestAnimationFrame(() => {
+      field.current?.focus();
+      field.current?.setSelectionRange(next.caret, next.caret);
+    });
+  };
 
   const chooseMention = (file: SessionFile) => {
     if (!mention) return;
@@ -368,7 +423,9 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
     if (slash && onCommand) {
       onCommand(builtinOf(slash.command), slash.rest);
     } else {
-      onSend(composeMessage(draft, chips), mode, readyAttachments(chips));
+      // A skill starts a turn of its own, so it is queued even when asked to steer.
+      const invokes = skillInvocation(draft, skills ?? []) !== null;
+      onSend(composeMessage(draft, chips), invokes ? "queue" : mode, readyAttachments(chips));
     }
     setDraft("");
     setChips([]);
@@ -444,6 +501,15 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
             event.target.value = "";
           }}
         />
+        {slashOpen && (
+          <SlashPicker
+            id={pickerId}
+            options={slashChoices}
+            index={Math.min(slashPicked, slashChoices.length - 1)}
+            onChoose={chooseSlash}
+            onHover={setSlashPicked}
+          />
+        )}
         {pickerOpen && (
           <MentionPicker
             id={pickerId}
@@ -459,10 +525,16 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
           value={draft}
           aria-label="Message"
           placeholder={placeholder}
-          role={pickerOpen ? "combobox" : undefined}
-          aria-expanded={pickerOpen || undefined}
-          aria-controls={pickerOpen ? pickerId : undefined}
-          aria-activedescendant={pickerOpen ? mentionOptionId(pickerId, picked) : undefined}
+          role={pickerOpen || slashOpen ? "combobox" : undefined}
+          aria-expanded={pickerOpen || slashOpen || undefined}
+          aria-controls={pickerOpen || slashOpen ? pickerId : undefined}
+          aria-activedescendant={
+            pickerOpen
+              ? mentionOptionId(pickerId, picked)
+              : slashOpen
+                ? slashOptionId(pickerId, Math.min(slashPicked, slashChoices.length - 1))
+                : undefined
+          }
           onChange={(event) => {
             setDraft(event.target.value);
             setCaret(event.target.selectionStart);
@@ -475,6 +547,27 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
             attachFiles(files);
           }}
           onKeyDown={(event) => {
+            if (slashOpen) {
+              const last = slashChoices.length - 1;
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                setSlashPicked((index) => (index + step < 0 ? last : index + step > last ? 0 : index + step));
+                return;
+              }
+              // Tab completes; Enter completes too unless the name is already whole, which sends it.
+              const chosen = slashChoices[Math.min(slashPicked, last)];
+              if (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && chosen.name !== slashQuery)) {
+                event.preventDefault();
+                chooseSlash(chosen);
+                return;
+              }
+              if (event.key === "Escape") {
+                event.preventDefault();
+                setSlashDismissed(true);
+                return;
+              }
+            }
             if (pickerOpen && mention) {
               const last = found.files.length - 1;
               if (event.key === "ArrowDown" || event.key === "ArrowUp") {

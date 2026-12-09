@@ -30,20 +30,6 @@ import type {
 
 import { ProjectIcon, projectName, type ProjectIcons } from "../environments/projectIcons";
 import { entryForEvent } from "../sessions/sessionSearch";
-import {
-  ROOT,
-  agentName,
-  breakdownUsed,
-  describeUse,
-  formatCost,
-  formatCount,
-  formatResumeTime,
-  formatTokens,
-  sessionTitle,
-  totals,
-  type Entry,
-  type SessionState,
-} from "../sessions/sessions";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 import { describeRule } from "../components/PermissionsEditor";
 import { Badge } from "../components/Badge";
@@ -57,11 +43,27 @@ import { ToolCall } from "../components/ToolCall";
 import { JumpToLatest } from "../components/JumpToLatest";
 import { ToolGroup } from "../components/ToolGroup";
 import { useFollowScroll } from "../sessions/useFollowScroll";
-import { groupToolRuns, itemForEntry } from "../sessions/toolCalls";
 import { WaitLine } from "../components/WaitLine";
-import { describeWait, type Residency } from "../sessions/waits";
 import { modelName, useModelNames } from "../models/modelNames";
-import type { DaemonClient } from "../daemon/client";
+import {
+  type DaemonClient,
+  ROOT,
+  agentName,
+  breakdownUsed,
+  describeUse,
+  formatCost,
+  formatCount,
+  formatResumeTime,
+  formatTokens,
+  sessionTitle,
+  totals,
+  type Entry,
+  type SessionState,
+  groupToolRuns,
+  itemForEntry,
+  describeWait,
+  type Residency,
+} from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { reasoningAvailable } from "../sessions/effort";
 import { Composer } from "./Composer";
@@ -143,6 +145,8 @@ type Props = {
   onOpenSession?: (sessionId: string) => void;
   /** Opens the side-by-side view of the comparison this session is a branch of. */
   onViewComparison?: () => void;
+  /** Opens the merge dialog for this branch (`session.merge`): shown for a branch with a worktree of its own. */
+  onMerge?: () => void;
   /** Text to put in the composer (a branched-from message to edit); `nonce` repeats it. */
   prefill?: { text: string; nonce: number } | null;
   /** The title of a session, for naming the one this was branched from. */
@@ -183,6 +187,7 @@ export function SessionPanel({
   onCompare,
   onOpenSession,
   onViewComparison,
+  onMerge,
   prefill = null,
   titleOf = () => null,
 }: Props) {
@@ -314,6 +319,11 @@ export function SessionPanel({
           {session.summary.comparison_id && onViewComparison && (
             <button type="button" className="link" onClick={onViewComparison}>
               Compare side by side
+            </button>
+          )}
+          {onMerge && !archived && session.summary.worktrees.length > 0 && (
+            <button type="button" className="link" onClick={onMerge} disabled={session.busy} title="Apply this branch's file changes to the session it was branched from">
+              Merge into source…
             </button>
           )}
         </p>

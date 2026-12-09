@@ -1,6 +1,12 @@
 use super::*;
 
 impl Agent {
+    /// Who this agent is for the permission floor: the root agent, or a subagent, whose `git
+    /// push` is refused (or asked about, with `permissions.subagent_push = "ask"`).
+    pub(super) fn caller(&self) -> imperium_policy::permissions::Caller {
+        self.workspace.permissions().caller(!self.can_delegate)
+    }
+
     /// The tool providers in `group` this agent is offered, in the order they were given:
     /// subagents leave out the ones kept to the root agent.
     pub(super) fn providers(
@@ -84,6 +90,14 @@ impl Agent {
         let mut tools = specs();
         if !profile.allows_shell() {
             tools.retain(|tool| !SHELL_TOOLS.contains(&tool.name.as_str()));
+        }
+        // Code mode: `run_script` follows `run_command` in the full list.
+        if self.code_mode() {
+            let at = tools
+                .iter()
+                .position(|tool| tool.name == "run_command")
+                .map_or(tools.len(), |index| index + 1);
+            tools.insert(at, run_script_spec());
         }
         // The outside tools (MCP servers', activated plugins') come last, MCP first, so a
         // server that connects or lists more tools and a plugin that is activated add to the
@@ -235,12 +249,32 @@ impl Agent {
         });
     }
 
+    /// `payload` with the fields that say which agent a hook fires in, as Claude Code sends
+    /// them: `agent_id` and `agent_type` for a subagent, neither for the main agent (a hook
+    /// reads their absence as "the main agent"). `agent_type` is the named agent's name, else
+    /// `general-purpose`.
+    pub(super) fn hook_payload(&self, payload: serde_json::Value) -> serde_json::Value {
+        let named = self.named.as_ref().map(|named| named.name.as_str());
+        with_agent_fields(payload, &self.id, named)
+    }
+
+    /// What a `SubagentStop` hook is sent: Claude Code's fields that Imperium has
+    /// (`session_id`, `agent_id`, `agent_type`, `stop_hook_active`, `last_assistant_message`;
+    /// `cwd` and `hook_event_name` are added with every hook's payload) and Imperium's own
+    /// `task_id`, `ok` and `report`. The fields Claude Code sends that Imperium does not are
+    /// `imperium_extensions::hooks::SUBAGENT_STOP_MISSING`.
+    pub(super) fn subagent_stop_payload(&self, ok: bool, report: &str) -> serde_json::Value {
+        let named = self.named.as_ref().map(|named| named.name.as_str());
+        stop_payload(&self.shared.session_id, &self.id, named, ok, report)
+    }
+
     /// Runs `tool.before` hooks: the call may run, be blocked (with the message for the model),
     /// or be rewritten. A call a hook already rewrote is not rewritten again, so hooks cannot
     /// loop; they can still block it.
     pub(super) async fn before_tool(&self, tool: &str, arguments: &str) -> Hooked {
         let original = tool_input(arguments);
-        let payload = json!({"agent_id": self.id, "tool_input": original});
+        let mut payload = self.hook_payload(json!({"tool_input": original}));
+        self.mark_program_call(&mut payload);
         let rewritten = lock(&self.rewritten_from).is_some();
         if rewritten {
             return match self
@@ -291,12 +325,12 @@ impl Agent {
         ok: bool,
         output: String,
     ) -> String {
-        let payload = json!({
-            "agent_id": self.id,
+        let mut payload = self.hook_payload(json!({
             "tool_input": tool_input(arguments),
             "ok": ok,
             "tool_output": truncate(&output, REPORT_CHARS),
-        });
+        }));
+        self.mark_program_call(&mut payload);
         let outcome = self
             .shared
             .hook_rewriting_in(&self.workspace, HookEvent::ToolAfter, Some(tool), payload)
@@ -345,7 +379,9 @@ impl Agent {
         let mut out = String::new();
         let mut loaded = Vec::new();
         for reference in &args.references {
-            match index.load(reference) {
+            // Served as this agent's role is: what is for the root agent only is refused to
+            // any other role.
+            match index.load_as(&self.role, reference) {
                 Ok(text) => {
                     out.push_str(&format!(
                         "<loaded reference=\"{reference}\">\n{text}\n</loaded>\n"
@@ -410,31 +446,43 @@ impl Agent {
             file: Option<String>,
         }
         let args: Args = parse(arguments)?;
-        let skill = self
-            .shared
-            .extensions
-            .skills
-            .iter()
-            .find(|skill| skill.name == args.name)
-            .ok_or_else(|| format!("no skill named {:?}", args.name))?;
+        let skill = imperium_extensions::skills::find(&self.shared.extensions.skills, &args.name)?;
+        let key = (self.id.clone(), skill.full_name());
+        // `disable-model-invocation` (unless the user already invoked it here) and the limits
+        // of `allowed-tools` (see `skill_invocation`).
+        crate::skill_invocation::model_loads(&self.shared, &self.id, skill, &key)?;
         let file = args.file.as_deref().filter(|file| !file.is_empty());
+        // A workflow pack the user also enabled as a plugin offers its skills here too: an agent
+        // other than the root is served them as context_load serves the pack's reference, so
+        // what is for the root agent only is withheld whichever way the skill is asked for.
+        if self.role != imperium_workflow::ROOT
+            && let Some(index) = &self.shared.context
+            && let Some(reference) = index.pack_skill(&skill.full_name(), &skill.dir)
+        {
+            let reference = match file {
+                Some(file) => format!("{reference}/{file}"),
+                None => reference,
+            };
+            return index
+                .load_as(&self.role, &reference)
+                .map_err(|error| error.to_string());
+        }
         if file.is_some() {
             return imperium_extensions::skills::load(skill, file);
         }
         // Each skill's instructions enter a conversation once.
-        let key = (self.id.clone(), skill.name.clone());
         if skill.eager || lock(&self.shared.loaded_skills).contains(&key) {
             return Ok(format!(
                 "The {} skill is already loaded: its instructions are earlier in this \
                  conversation. Follow them.",
-                skill.name
+                skill.full_name()
             ));
         }
         let text = imperium_extensions::skills::load(skill, None)?;
         lock(&self.shared.loaded_skills).insert(key);
         self.emit(SessionEvent::ExtensionLoaded {
             kind: ExtensionKind::Skill,
-            name: skill.name.clone(),
+            name: skill.full_name(),
             tools: Vec::new(),
         });
         Ok(text)
@@ -540,6 +588,43 @@ impl Agent {
         .await
     }
 
+    /// A program's time for approvals ran out while request `request_id` waited: the request is
+    /// taken back and the call denied.
+    ///
+    /// The user's answer can race the timeout. The answer travels through the session's
+    /// commands to [`crate::session::PermissionBroker`], so either the broker withdraws the
+    /// request first (a later answer is refused as expired, or ignored with a notice) or the
+    /// answer took the request first and may already be in `answer`. The outcome is fail-safe
+    /// both ways: the call is denied, never run on an answer given after the budget ended, and
+    /// in the second case a notice tells the user their answer came too late.
+    fn withdraw_request(
+        &self,
+        request_id: u64,
+        answer: &mut tokio::sync::oneshot::Receiver<PermissionDecision>,
+    ) {
+        if self.shared.broker.cancel(request_id) {
+            self.emit(SessionEvent::PermissionWithdrawn {
+                request_id,
+                reason: "the program waited too long for approval".into(),
+            });
+            return;
+        }
+        // Lost the race: the request was answered as the time ran out.
+        let late = matches!(
+            answer.try_recv(),
+            Ok(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+        );
+        if late {
+            self.emit(SessionEvent::Notice {
+                message: format!(
+                    "Permission request {request_id} was approved just as the program's time \
+                     for approvals (harness.script_approval_wait_secs) ran out; the call was \
+                     denied."
+                ),
+            });
+        }
+    }
+
     /// [`Self::approve_with`], marking the request `user_only` when the daemon's own judgement
     /// says only the user may answer it: the floor covers the call and it installs or removes an
     /// extension, or writes a project's extension files at the path it resolves to. `target` is
@@ -561,14 +646,27 @@ impl Agent {
         {
             return true;
         }
+        // A program that has used up its time for waiting on approvals asks nothing more.
+        if self
+            .program_approval_left()
+            .is_some_and(|left| left.is_zero())
+        {
+            return false;
+        }
         // An "always allow" rule would not lift the cap, so none is offered.
         let suggested = suggested.filter(|_| !self.workspace.permissions().is_capped());
         let (request_id, answer) = self.shared.broker.request();
+        // A call a program made says so, after the bridge's marker when there is one.
+        let summary = if self.in_program() {
+            format!("{}{summary}", script::SUMMARY_PREFIX)
+        } else {
+            summary.to_string()
+        };
         // A bridged call's request is marked: it is the user's to answer, not the harness's.
         let summary = if self.bridged.load(Ordering::SeqCst) {
             format!("{}{summary}", crate::bridge::SUMMARY_PREFIX)
         } else {
-            summary.to_string()
+            summary
         };
         let summary = summary.as_str();
         self.emit(SessionEvent::PermissionRequested {
@@ -584,14 +682,31 @@ impl Agent {
             &self.workspace,
             HookEvent::PermissionRequested,
             Some(tool),
-            json!({"agent_id": self.id, "tool": tool, "summary": summary}),
+            self.hook_payload(json!({"tool": tool, "summary": summary})),
         );
         // Asleep until the person answers: the local runtime may swap the model out meanwhile.
         let waiting = self
             .local_models()
             .map(|local| local.waiting(&self.model.model, &self.holder()));
         let capped_when_asked = self.workspace.permissions().is_capped();
-        let decision = answer.await.unwrap_or(PermissionDecision::Deny);
+        let waited = Instant::now();
+        let mut answer = answer;
+        // A program's total wait is bounded: past it the request is taken back and denied.
+        let decision = match self.program_approval_left() {
+            Some(left) => {
+                // The program's wall budget leaves this wait out (`script.rs`).
+                self.program_wait_begins();
+                match tokio::time::timeout(left, &mut answer).await {
+                    Ok(answer) => answer.unwrap_or(PermissionDecision::Deny),
+                    Err(_) => {
+                        self.withdraw_request(request_id, &mut answer);
+                        PermissionDecision::Deny
+                    }
+                }
+            }
+            None => answer.await.unwrap_or(PermissionDecision::Deny),
+        };
+        self.note_program_wait(waited.elapsed());
         drop(waiting);
         match decision {
             PermissionDecision::Allow => true,
@@ -649,10 +764,13 @@ impl Agent {
         };
         let Judgement {
             decision, floored, ..
-        } = self
-            .workspace
-            .permissions()
-            .judge(rule_tool, &target, kind, floor_override);
+        } = self.workspace.permissions().judge(
+            self.caller(),
+            rule_tool,
+            &target,
+            kind,
+            floor_override,
+        );
         if let Decision::Refuse(why) = decision {
             return finish(false, refused(why, &summary));
         }
@@ -679,7 +797,7 @@ impl Agent {
             // In auto mode a classifier may settle a call that would ask; what it leaves
             // open (or a floored call) is asked as before, with its reason.
             let gate = self
-                .auto_gate(decision, floored, rule_tool, &target, name, &|| {
+                .auto_gate(decision, floored, rule_tool, &target, name, false, &|| {
                     provider_input(check.command.as_deref(), arguments)
                 })
                 .await;
@@ -742,6 +860,7 @@ impl Agent {
             tool: tool.to_string(),
             summary,
             arguments: Some(truncate(&call.function.arguments, EVENT_TOOL_CHARS)),
+            parent_call_id: self.program_parent(),
         });
         Instant::now()
     }
@@ -821,6 +940,15 @@ impl Agent {
     /// permission rules and the safety floor, then approval), and the user is shown both
     /// versions. It stays the same tool: a hook cannot turn a call into another tool's.
     pub(super) async fn run_tool(&mut self, call: &ToolCall) -> String {
+        // A program whose call was dropped mid-way (the turn was cancelled) left its state
+        // behind; a call that starts afresh ends it.
+        self.end_program();
+        self.run_call(call).await
+    }
+
+    /// [`Agent::run_tool`] without ending a running program: the path of a direct call, which
+    /// the calls of a `run_script` program take as well.
+    pub(super) async fn run_call(&mut self, call: &ToolCall) -> String {
         // A call through `call_tool` becomes the call it stands for before anything else looks
         // at it, so hooks, refusals, approvals and events all see the inner tool.
         let (effective, proxied) = match self.unwrap_call(call) {
@@ -865,7 +993,7 @@ impl Agent {
         let output = self.run_tool_once(&rewritten).await;
         *lock(&self.rewritten_from) = None;
         *lock(&self.pending_rewrite) = None;
-        format!("(A hook rewrote this call's arguments before it ran.)\n{output}")
+        format!("{REWRITE_NOTE}{output}")
     }
 
     /// What `run_tool_once` checks before a call is looked at any further, in this order: a
@@ -893,6 +1021,10 @@ impl Agent {
         }
         if let Some(why) = self.named_refusal(name) {
             return Some(format!("error: {why}"));
+        }
+        // The `allowed-tools` of a skill active in this turn.
+        if let Some(why) = self.shared.skill_limits.refusal(&self.id, name) {
+            return Some(why);
         }
         if announce {
             self.enforce_lock();
@@ -934,6 +1066,11 @@ impl Agent {
         };
         let name = call.function.name.as_str();
         let arguments = call.function.arguments.as_str();
+        // A call a program made is checked against what programs may call before anything else
+        // looks at it, whatever the program's worker said about it (the worker is untrusted).
+        if let Some(why) = self.program_refusal(name) {
+            return self.tool_finished(call, name, false, format!("error: {why}"), None);
+        }
         // The files as they were before the turn are being recorded beside the model call; no
         // tool runs (and so none changes a file) until they are.
         if !self.shared.snapshot_ready().await {
@@ -951,6 +1088,9 @@ impl Agent {
         }
         if let Some(refusal) = self.early_refusal(name, true) {
             return self.tool_finished(call, name, false, refusal, None);
+        }
+        if name == script::RUN_SCRIPT {
+            return self.run_script_call(call, name, arguments).await;
         }
         let tool = match name {
             "update_plan" => AgentTool::UpdatePlan,
@@ -1154,6 +1294,14 @@ impl Agent {
             (_, Some(path)) => self.workspace.rule_target(path),
             (_, None) => Target::Other,
         };
+        // An active skill's `allowed-tools` entry with a command or path pattern.
+        if let Some(why) = self
+            .shared
+            .skill_limits
+            .call_refusal(&self.id, tool, &target)
+        {
+            return finish(false, why);
+        }
         let kind = match invocation.access() {
             Access::Read => CallKind::Read,
             Access::Write => CallKind::Edit,
@@ -1167,12 +1315,23 @@ impl Agent {
         {
             return finish(false, format!("error: {error}"));
         }
+        // A file tool does not hand an agent other than the root a workflow pack's file that
+        // context_load would withhold from it, in whole or in part.
+        if invocation.access() == Access::Read
+            && self.role != imperium_workflow::ROOT
+            && let Some(index) = &self.shared.context
+            && let Some(path) = invocation.path()
+            && let Ok(resolved) = self.workspace.resolve(path)
+            && let Some(why) = index.withheld_file(&self.role, &resolved)
+        {
+            return finish(false, format!("error: {why}"));
+        }
         let Judgement {
             decision, floored, ..
         } = self
             .workspace
             .permissions()
-            .judge(tool, &target, kind, None);
+            .judge(self.caller(), tool, &target, kind, None);
         if let Decision::Refuse(why) = decision {
             return finish(false, refused(why, &summary));
         }
@@ -1199,9 +1358,15 @@ impl Agent {
             // In auto mode a classifier may settle a call that would ask; what it leaves
             // open (or a floored call) is asked as before, with its reason.
             let gate = self
-                .auto_gate(decision, floored, tool, &target, tool, &|| {
-                    builtin_input(&invocation)
-                })
+                .auto_gate(
+                    decision,
+                    floored,
+                    tool,
+                    &target,
+                    tool,
+                    invocation.access() == Access::Read,
+                    &|| builtin_input(&invocation),
+                )
                 .await;
             if gate == AutoGate::Stopped {
                 return finish(false, STOPPED_BEFORE_RUNNING.into());
@@ -1310,6 +1475,9 @@ pub(super) enum AgentTool {
     ListKnowledgeAgents,
 }
 
+/// What a call a hook rewrote starts its result with.
+pub(super) const REWRITE_NOTE: &str = "(A hook rewrote this call's arguments before it ran.)\n";
+
 /// What a `tool.before` hook decided about a call.
 pub(super) enum Hooked {
     Run,
@@ -1370,11 +1538,17 @@ pub(super) fn refused(why: Refusal, summary: &str) -> String {
     match why {
         Refusal::Rule => denied_by_rule(summary),
         Refusal::Protected => format!(
-            "{summary} was refused: it changes something only the user may change (the trusted projects). Ask the user to do it themselves, with `imperium config set` from their own terminal."
+            "{summary} was refused: it changes something only the user may change (a permission, the isolation tier, a hook, an MCP server, the trusted projects or another setting that widens what agents may do). Ask the user to do it themselves, with `imperium config set` from their own terminal."
         ),
         Refusal::Configuration => format!(
             "{summary} was not run: {}.",
             imperium_policy::permissions::REFUSED_WRITE_ADVICE
+        ),
+        Refusal::SubagentPush => format!(
+            "{summary} was refused: only the root agent pushes. Commit your work in your \
+             worktree and report the commit to the agent that started you; it publishes. Do \
+             not retry the push in another form. (The user can let subagents ask first with \
+             `permissions.subagent_push = \"ask\"`.)"
         ),
         Refusal::Plan => format!(
             "The session is in plan mode, which only reads: {summary} was not run. Read and \
@@ -1441,4 +1615,95 @@ pub(super) fn narrow_tools(
         .zip(categories)
         .filter(|(tool, _)| allowed.contains(&tool.name))
         .unzip()
+}
+
+/// `payload` with `agent_id` and `agent_type` when `id` is a subagent's; the main agent's hooks
+/// get neither, as in Claude Code.
+fn with_agent_fields(
+    mut payload: serde_json::Value,
+    id: &str,
+    named: Option<&str>,
+) -> serde_json::Value {
+    if id != ROOT_AGENT
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("agent_id".into(), id.into());
+        object.insert(
+            "agent_type".into(),
+            named.unwrap_or("general-purpose").into(),
+        );
+    }
+    payload
+}
+
+/// [`Agent::subagent_stop_payload`] for the subagent `id`.
+fn stop_payload(
+    session_id: &str,
+    id: &str,
+    named: Option<&str>,
+    ok: bool,
+    report: &str,
+) -> serde_json::Value {
+    let mut payload = with_agent_fields(
+        json!({
+            "session_id": session_id,
+            "stop_hook_active": false,
+            "last_assistant_message": report,
+            "task_id": id,
+            "ok": ok,
+            "report": report,
+        }),
+        id,
+        named,
+    );
+    if let Some(object) = payload.as_object_mut() {
+        object
+            .entry("agent_id")
+            .or_insert_with(|| id.to_string().into());
+    }
+    payload
+}
+
+#[cfg(test)]
+mod hook_payload_tests {
+    use super::*;
+
+    #[test]
+    fn a_subagents_tool_event_carries_agent_id_and_type_and_the_main_agents_does_not() {
+        let base = json!({"tool_input": {"command": "ls"}});
+        let sub = with_agent_fields(base.clone(), "t7", None);
+        assert_eq!(sub["agent_id"], "t7");
+        assert_eq!(sub["agent_type"], "general-purpose");
+        assert_eq!(sub["tool_input"]["command"], "ls");
+        let named = with_agent_fields(base.clone(), "t8", Some("reviewer"));
+        assert_eq!(named["agent_type"], "reviewer");
+        let root = with_agent_fields(base.clone(), ROOT_AGENT, None);
+        assert_eq!(root, base);
+        assert!(root.get("agent_id").is_none());
+    }
+
+    #[test]
+    fn a_subagent_stop_payload_has_each_documented_field() {
+        let payload = stop_payload("s1", "t7", Some("reviewer"), true, "all done");
+        let mut keys: Vec<&str> = payload
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        // `cwd` and `hook_event_name` are added by the hook runner, not here.
+        let mut documented: Vec<&str> = imperium_extensions::hooks::SUBAGENT_STOP_FIELDS
+            .iter()
+            .copied()
+            .filter(|field| !matches!(*field, "cwd" | "hook_event_name"))
+            .collect();
+        documented.sort_unstable();
+        assert_eq!(keys, documented);
+        assert_eq!(payload["agent_id"], "t7");
+        assert_eq!(payload["agent_type"], "reviewer");
+        assert_eq!(payload["last_assistant_message"], "all done");
+        assert_eq!(payload["stop_hook_active"], false);
+        assert_eq!(payload["session_id"], "s1");
+    }
 }

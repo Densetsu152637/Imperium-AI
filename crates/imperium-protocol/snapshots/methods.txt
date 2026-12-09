@@ -1,3 +1,6 @@
+method agent_files.delete
+method agent_files.list
+method agent_files.save
 method api.get
 method api.set
 method api.token
@@ -6,6 +9,8 @@ method approvals.respond
 method budgets.get
 method budgets.set
 method budgets.usage
+method cloud.add_model
+method cloud.catalogue
 method cloud.open_top_up
 method cloud.set_limits
 method cloud.sign_in_poll
@@ -31,6 +36,8 @@ method environments.test_runtime
 method environments.update
 method events.subscribe
 method events.unsubscribe
+method files.read
+method files.roots
 method initiative.dismiss
 method initiative.get
 method initiative.review
@@ -65,6 +72,7 @@ method models.use
 method mods.inspect
 method mods.install
 method mods.list
+method mods.load_trusted
 method permissions.add_rule
 method permissions.get
 method permissions.set
@@ -133,6 +141,7 @@ method session.export
 method session.files
 method session.init
 method session.list
+method session.merge
 method session.prompt_preview
 method session.queue
 method session.respond
@@ -144,6 +153,7 @@ method session.rewind
 method session.run_tool
 method session.search
 method session.send
+method session.skills
 method session.subscribe
 method session.suggestion_respond
 method session.tool_result
@@ -166,6 +176,10 @@ method voice.transcribe
 method workspaces.move
 method workspaces.open
 method workspaces.where
+method worktrees.list
+method worktrees.merge
+method worktrees.remove
+method worktrees.sync
 notification approval.requested
 notification autofix.event
 notification budgets.alert
@@ -181,6 +195,7 @@ notification models.bench_progress
 notification models.download_progress
 notification pet.state
 notification pull_requests.changed
+notification resource.limited
 notification runtime.install_progress
 notification runtime.update_progress
 notification schedule.event

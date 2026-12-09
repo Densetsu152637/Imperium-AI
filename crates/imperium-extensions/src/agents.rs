@@ -377,6 +377,22 @@ fn front_matter(text: &str) -> Result<(Fields, &str), String> {
     Ok((fields, &rest[body_start..]))
 }
 
+/// Front matter for files that are not agents (a skill's `SKILL.md`): the same YAML subset, with
+/// every field as text (a list is joined with `, `, which is how `allowed-tools` is written
+/// either way) and the body without its leading blank lines. An error means the front matter
+/// is missing or is not the subset, and the caller may fall back to a lenient reading.
+pub(crate) fn text_front_matter(text: &str) -> Result<(BTreeMap<String, String>, &str), String> {
+    let (fields, body) = front_matter(text)?;
+    let fields = fields
+        .into_iter()
+        .map(|(key, value)| match value {
+            Value::Text(text) => (key, text.trim().to_string()),
+            Value::List(items) => (key, items.join(", ")),
+        })
+        .collect();
+    Ok((fields, body.trim_start_matches(['\r', '\n'])))
+}
+
 fn parse_yaml(yaml: &str) -> Result<Fields, String> {
     let lines: Vec<&str> = yaml.lines().collect();
     let mut fields: Fields = Vec::new();
