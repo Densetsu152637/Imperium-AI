@@ -3,10 +3,11 @@
 //! The crate holds everything about reaching a daemon that does not depend on a particular
 //! network path: the [`Transport`] trait, two TLS transports ([`PinnedTls`], which trusts one
 //! public key, and [`SystemTls`], which trusts the platform's roots), device credentials, the
-//! `system.handshake` exchange with protocol-skew handling, and reconnection with capped
-//! backoff. It has no UI or Tauri dependency, so later transports (an encrypted-channel
-//! transport, a relay client) implement [`Transport`] in their own crates and the app's
-//! connection logic does not change. [`fake`] is an in-memory transport for tests.
+//! `system.handshake` exchange with protocol-skew handling, reconnection with capped backoff,
+//! and pairing: [`PairingUri`] (what a computer shows) and [`PinnedTls::pair`] (the one-time
+//! code exchanged for a device token over the pinned connection). It has no UI or Tauri
+//! dependency, so later transports (an encrypted-channel transport, a relay client) implement
+//! [`Transport`] in their own crates and the app's connection logic does not change. [`fake`] is an in-memory transport for tests.
 //!
 //! Both TLS transports speak TLS 1.3 only. Nothing that identifies the device (the token) is
 //! written until the TLS handshake, including the server's proof that it holds the key it
@@ -27,6 +28,7 @@ mod connection;
 mod credential;
 mod error;
 pub mod fake;
+mod pairing;
 mod reconnect;
 mod spki;
 mod tls;
@@ -35,7 +37,8 @@ mod transport;
 pub use connection::Connection;
 pub use credential::{Credential, CredentialError, MemoryCredential, Token};
 pub use error::LinkError;
+pub use pairing::{PAIRING_URI_PREFIX, PairingUri, PairingUriError};
 pub use reconnect::{Backoff, connect_with_retry, random_unit};
 pub use spki::spki_of_certificate;
-pub use tls::{PinError, PinnedTls, SpkiPin, SystemTls, is_tailnet_host};
+pub use tls::{Paired, PinError, PinnedTls, SpkiPin, SystemTls, is_tailnet_host};
 pub use transport::{Duplex, Transport};

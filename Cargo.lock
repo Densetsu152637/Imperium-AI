@@ -3233,16 +3233,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "imperium-phone-harness"
+version = "0.2.0"
+dependencies = [
+ "imperium-config",
+ "imperium-core",
+ "imperium-phone-link",
+ "imperium-protocol",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "imperium-phone-link"
 version = "0.2.0"
 dependencies = [
  "futures-util",
+ "imperium-config",
+ "imperium-core",
  "imperium-protocol",
  "ring",
  "rustls",
  "rustls-platform-verifier",
  "serde_json",
  "sha2 0.11.3",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
