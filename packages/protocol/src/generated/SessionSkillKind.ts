@@ -3,12 +3,4 @@
 /**
  * What a `session.skills` entry is.
  */
-export type SessionSkillKind = 
-/**
- * A skill.
- */
-"skill" | 
-/**
- * A prompt of a connected MCP server.
- */
-"mcp_prompt";
+export type SessionSkillKind = "skill" | "mcp_prompt";
