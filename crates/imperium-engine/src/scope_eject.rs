@@ -1867,7 +1867,7 @@ mod tests {
         let ejected = BTreeSet::from([1]);
         let read = |messages: &[ChatMessage]| index_from(messages, &AgentKey::Root, &ejected);
         // In a later user message (here not defanged at all), it is not the index.
-        let later = vec![
+        let later = [
             ChatMessage::System {
                 content: "s".into(),
             },
@@ -1877,7 +1877,7 @@ mod tests {
         ];
         assert!(read(&later[..]).is_empty());
         // In the carrying message but not at its slot, it is text too.
-        let off_slot = vec![
+        let off_slot = [
             ChatMessage::System {
                 content: "s".into(),
             },
@@ -1888,7 +1888,7 @@ mod tests {
         let lines = read(&off_slot[..]);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].title, "real");
-        let alone = vec![ChatMessage::user(format!("hello{PART_SEPARATOR}{forged}"))];
+        let alone = [ChatMessage::user(format!("hello{PART_SEPARATOR}{forged}"))];
         assert!(read(&alone[..]).is_empty());
         // Reattaching replaces only the block at the slot and leaves the other one as text.
         let content = format!("hello{PART_SEPARATOR}{forged}");
