@@ -2,7 +2,7 @@
 // first and hidden models last, in a collapsed group (modelPrefs.ts). A row's favourite and hide
 // toggles show on hover or focus (and stay shown while set).
 
-import { ChevronDown, ChevronUp, SlidersHorizontal } from "lucide-react";
+import { ChevronDown, ChevronUp, CloudDownload, SlidersHorizontal } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import type { ModelListResult, ModelRow } from "@imperium/protocol";
@@ -11,6 +11,7 @@ import { Badge } from "../components/Badge";
 import { EmptyState } from "../components/EmptyState";
 import { IconButton } from "../components/IconButton";
 import { Notice } from "../components/Notice";
+import { isCloudSpec } from "../models/cloudCatalogue";
 import { arrangeModels, markOf } from "../models/modelPrefs";
 import { useModelMarks } from "../settings/settings";
 import { HiddenGroupRow, ModelMarkButtons } from "./ModelMarks";
@@ -34,18 +35,25 @@ function compare(a: ModelRow, b: ModelRow, key: SortKey): number {
   }
 }
 
+// An Imperium Cloud row has no local price: the gateway's charge is the cost, in the account's
+// currency, shown in the picker and the Usage panel, not as a bare-dollar figure here.
 const formatPrice = (row: ModelRow): string =>
-  row.input_usd_per_mtok === null && row.output_usd_per_mtok === null
+  isCloudSpec(row.spec)
+    ? "billed by Imperium Cloud"
+    : row.input_usd_per_mtok === null && row.output_usd_per_mtok === null
     ? "free"
-    : `$${row.input_usd_per_mtok ?? 0} / $${row.output_usd_per_mtok ?? 0}`;
+    : `US$${row.input_usd_per_mtok ?? 0} / US$${row.output_usd_per_mtok ?? 0}`;
 
 export function ModelsPanel({
   table,
   onConfigure,
+  onAddCloudModel,
   localOn = true,
 }: {
   table: ModelListResult | null;
   onConfigure: () => void;
+  /** Opens the Imperium Cloud model picker. */
+  onAddCloudModel?: () => void;
   /** `models.local.enabled`: while off, local rows show as off and a note says why. */
   localOn?: boolean;
 }) {
@@ -70,8 +78,16 @@ export function ModelsPanel({
         title="No model table yet"
         body={
           <>
-            Add <code>[[models.catalog]]</code> entries (id, spec, location, tier) to your config.
+            Add <code>[[models.catalog]]</code> entries (id, spec, location, tier) to your config
+            {onAddCloudModel ? ", or pick a model from Imperium Cloud" : ""}.
           </>
+        }
+        action={
+          onAddCloudModel && (
+            <button className="small" onClick={onAddCloudModel}>
+              <CloudDownload aria-hidden="true" /> Add a cloud model
+            </button>
+          )
         }
       />
     );
@@ -135,6 +151,15 @@ export function ModelsPanel({
         <span className="muted">
           prefer {table.prefer} · {table.rules} rule{table.rules === 1 ? "" : "s"}
         </span>
+        {onAddCloudModel && (
+          <IconButton
+            icon={CloudDownload}
+            className="panel-tool"
+            onClick={onAddCloudModel}
+            label="Add an Imperium Cloud model"
+            tooltip="Add a model from the Imperium Cloud catalogue to the model table"
+          />
+        )}
         <IconButton
           icon={SlidersHorizontal}
           className="panel-tool"
@@ -149,7 +174,7 @@ export function ModelsPanel({
             {header("id", "Id")}
             {header("location", "Where")}
             {header("tier", "Tier")}
-            {header("price", "$/Mtok in/out")}
+            {header("price", "US$/Mtok in/out")}
             <th>Tags</th>
             <th>
               <span className="visually-hidden">Favourite or hide</span>

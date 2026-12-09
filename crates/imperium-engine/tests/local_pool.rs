@@ -3,14 +3,15 @@
 //! overflow) once without a cap. The local runtime and the model are scripted fakes.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest};
+use imperium_api::{AcquireFuture, Availability, LocalLease, LocalModels, LocalRequest, LocalWait};
 use imperium_api::{FunctionCall, ToolCall, Usage};
 use imperium_engine::{ChatClient, ChatClients, ResolvedModel, Session, SessionConfig};
 use imperium_models::{ChatFuture, ChatRequest, Completion, Endpoint, ModelError};
-use imperium_protocol::session::SessionEvent;
+use imperium_protocol::session::{LocalWaitReason, SessionEvent};
 use imperium_tools::Workspace;
 
 /// The `max_tokens` every capped lease carries.
@@ -108,7 +109,11 @@ fn overflow() -> Result<Completion, ModelError> {
 }
 
 /// A session on a local model whose server is `script`, behind `pool`.
-fn start(pool: &Arc<Pool>, script: &Arc<Script>, dir: &std::path::Path) -> Session {
+fn start<P: LocalModels + 'static>(
+    pool: &Arc<P>,
+    script: &Arc<Script>,
+    dir: &std::path::Path,
+) -> Session {
     let mut clients = ChatClients::default();
     let shared = Arc::clone(script);
     clients.register("scripted", move |_http, _endpoint| {
@@ -361,4 +366,84 @@ async fn a_pool_overflow_is_retried_once_uncapped_and_a_second_failure_is_not() 
     let seen = turn(&session, &mut events, "go").await;
     assert!(matches!(seen.last(), Some(SessionEvent::TurnFailed { .. })));
     assert_eq!(pool.requests.lock().unwrap().len(), 1);
+}
+
+/// A runtime whose model `m` has every slot busy: calls wait until `released`, and say why.
+#[derive(Debug, Default)]
+struct Crowded {
+    released: AtomicBool,
+}
+
+impl LocalModels for Crowded {
+    fn availability(&self, _model: &str) -> Availability {
+        Availability::Loaded
+    }
+
+    fn acquire<'a>(&'a self, model: &'a str, holder: &'a str) -> AcquireFuture<'a> {
+        self.acquire_with(model, holder, LocalRequest::default())
+    }
+
+    fn acquire_with<'a>(
+        &'a self,
+        _model: &'a str,
+        _holder: &'a str,
+        _request: LocalRequest,
+    ) -> AcquireFuture<'a> {
+        Box::pin(async move {
+            while !self.released.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok(LocalLease::new("http://fake/v1".into(), Some(0), None, ()))
+        })
+    }
+
+    fn wait_reason(&self, _holder: &str) -> Option<LocalWait> {
+        (!self.released.load(Ordering::SeqCst)).then_some(LocalWait::Slot)
+    }
+
+    fn slots_in_use(&self, model: &str) -> Option<u32> {
+        (model == "m").then_some(3)
+    }
+}
+
+#[tokio::test]
+async fn a_call_waiting_for_a_slot_says_so_and_how_many_are_in_use() {
+    let runtime = Arc::new(Crowded::default());
+    let script = Arc::new(Script::default());
+    script
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(reply("done", "stop"));
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&runtime, &script, dir.path());
+    let mut events = session.subscribe();
+    session.send("hello".into()).unwrap();
+    let mut told = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event within 10 s")
+            .unwrap()
+            .event;
+        match event {
+            SessionEvent::LocalModelWaiting {
+                model,
+                reason,
+                slots_in_use,
+                ..
+            } => {
+                told.push((model, reason, slots_in_use));
+                runtime.released.store(true, Ordering::SeqCst);
+            }
+            SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => break,
+            _ => {}
+        }
+    }
+    // Said once, with the count; nothing else said about the wait.
+    assert_eq!(
+        told,
+        [("m".to_string(), LocalWaitReason::Slot, Some(3))],
+        "{told:?}"
+    );
 }

@@ -19,6 +19,7 @@ pub mod methods;
 pub mod patterns;
 pub mod permissions;
 pub mod session;
+pub mod subagent_result;
 pub mod tools;
 pub mod workspaces;
 
@@ -28,7 +29,7 @@ use ts_rs::TS;
 /// The protocol version this build speaks.
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion {
     major: 0,
-    minor: 88,
+    minor: 99,
 };
 
 /// Protocol version exchanged in the handshake. Peers are compatible when majors match.

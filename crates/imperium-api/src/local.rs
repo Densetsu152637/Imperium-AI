@@ -237,6 +237,12 @@ pub trait LocalModels: Send + Sync + fmt::Debug {
     fn wait_reason(&self, _holder: &str) -> Option<LocalWait> {
         None
     }
+    /// How many of `model`'s slots calls hold now, so a call waiting for one can say how busy
+    /// they are ([`LocalWait::Slot`]); `None` when the model is not loaded or the runtime does
+    /// not say.
+    fn slots_in_use(&self, _model: &str) -> Option<u32> {
+        None
+    }
     /// Whether `holder`'s context was saved and its cells freed while it waited (see
     /// [`LocalModels::waiting`]): its next [`LocalModels::acquire`] restores it before the call,
     /// so whoever wakes it (subagents done, a steer) needs nothing else.

@@ -206,7 +206,9 @@ session turns out to need a model). The line reads, from the session's events
 
 - `local_model_waiting` by reason, one sentence naming the model by its alias: *Loading
   Qwen 3…*, *Growing Qwen 3's context pool…*, *Waiting for room in Qwen 3's context cache…*,
-  *Waiting for a free slot on Qwen 3…* (queued behind other agents' calls on the model),
+  *Waiting for a context slot on Qwen 3: 3 in use…* (queued behind other agents' calls on the
+  model; the count is the event's `slots_in_use`, which follows it while the call waits, and
+  without one the line reads *Waiting for a free slot on Qwen 3…*),
   *Waiting for another model before Qwen 3…*, *Making room on the GPU for Qwen 3…*, *Saving
   other agents' context to make room for Qwen 3…*, *Restoring this agent's context on Qwen 3…*;
   a reason a newer daemon adds is worded from its name. While a model waits to load and
@@ -219,7 +221,8 @@ session turns out to need a model). The line reads, from the session's events
   3 fits on the GPU…*, `swap_gain` *Swapping out Gemma to give Qwen 3 more of the GPU…*,
   `gpu_rule` *Making room on the GPU for Qwen 3…*, `critic` *Giving the GPU to Qwen 3 while
   its review runs…*, `aged` *Swapping out Gemma, loaded longest, for Qwen 3…*, `grow`
-  *Restarting Qwen 3 with a larger context pool…*, `promote` *Moving Qwen 3 onto the GPU…*,
+  *Restarting Qwen 3 with a larger context pool…*, `shrink` *Restarting Qwen 3 with a smaller
+  context pool…*, `promote` *Moving Qwen 3 onto the GPU…*,
   `config` *Restarting Qwen 3 with its new settings…*, `resume` *Bringing Qwen 3 back for this
   agent…*, `yield` *Saving a waiting agent's context on Qwen 3…*, `stopped` *Saving a stopped
   session's context on Qwen 3…*, `idle` and `request` *Reloading Qwen 3 after it was unloaded
@@ -370,7 +373,7 @@ the queue, waits, tool calls, attachments, the transcript's follow-scroll and vo
 model configuration dialog and its forms, telemetry and budgets), `environments/` (the
 environment window, icons, the environments hook and the lookup by id), `settings/` (the
 Settings window, one file per section, the app settings and the shortcuts), `connectors/` (the
-Connectors window and its views and forms), `plugins/` (the Plugins window and its views, with `model.ts` holding its rules and daemon calls), `tour/` (the first-run tour and its hook), `review/`,
+Connectors window and its views and forms), `agentFiles/` (the Agents tab of Connectors: the custom agent files and `model.ts` with its rules and daemon calls), `plugins/` (the Plugins window and its views, with `model.ts` holding its rules and daemon calls), `tour/` (the first-run tour and its hook), `review/`,
 and `shared/` (the connection banner, the daemon cache, the windows hook, notifications, the
 store, panel windows and the icon registry), beside `panels/`, `components/`, `layout/`, `mods/`,
 `commands/` and `daemon/`. Pure rules live in `.ts` files, tested under `apps/desktop/test/` (for example
@@ -672,8 +675,22 @@ layout outside it. It also adds, on the same pure rules (`layout/placement.ts`,
   *Project layout* marker, and *Use global layout* removes it. Overrides are stored in the local
   `layout` document as `overrides`, keyed by environment id; an environment without one, or
   whose id is gone, uses the global layout. Sizes, folded panels and detached windows are about
-  the screen and stay global. Settings → *Reset layout* resets the layout that applies. A
-  project layout file in the repository (`.imperium/layout.json`) is not built.
+  the screen and stay global. Settings → *Reset layout* resets the layout that applies.
+- **Repository layout file.** A repository may carry `.imperium/layout.json`, a layout preset in
+  the same format as an export (below: version 1, strict, at most 65,536 characters, the limit of an import), so everyone who opens
+  the project gets the same arrangement. The desktop reads it through `files.read` from the first
+  folder of a session of the environment (the open session when it belongs to the environment,
+  else its latest), when the connection, the environment or that session changes; it is not
+  watched, and nothing is written to it. A layout applies in this order: the environment's own
+  project layout, then the repository's file, then the global layout. While the file is in use
+  the title bar shows a *Repo layout* marker; changing the panels then makes a project layout of
+  your own from the file's (which then wins), and *Use global layout* removes it. A file that is
+  missing, unreadable or from a session-less environment changes nothing, and the file does
+  not apply while the app is attached to a remote daemon (the repository layout is cleared);
+  a repository cannot close the *Approvals* panel, so that entry in its list is dropped; one that
+  is not a valid preset is ignored, with a *Repo layout ignored* marker whose tooltip gives the reason. Panels
+  of mods that are not installed stay out of sight, as for an import, and nothing is installed or
+  run (`layout/projectFile.ts`, `layout/useRepoLayout.ts`, tested in `test/projectLayoutFile.test.ts`).
 - **Layout presets.** Settings → Panels has *Export…* (the layout that applies now, saved as
   `imperium-layout-<name>.json` through the save dialog) and *Import…* (a file picker). A preset
   is data only:
@@ -934,7 +951,11 @@ top of the window) with one search box over:
 
 - **Actions:** new session, new session in each environment, new environment, Open Settings,
   Open Connectors, Open Plugins, Configure models, switch to the light or dark theme, check for updates, and
-  for the open session: compact the conversation, archive or unarchive, pin or unpin.
+  for the open session: compact the conversation, archive or unarchive, pin or unpin. Mods'
+  own commands are listed here too, titled `Mod <mod name>: <title>` (the name cleaned to one line of at most
+  80 characters) so they cannot pose as the app's own, while the mod is on and one
+  of its panels (or the trusted mod itself) is running
+  ([palette commands](06-extensibility.md#palette-commands-implemented)).
 - **Sessions** by title (with the environment's name), and **Archived sessions** in a group of
   their own; choosing one opens it.
 - **Environments:** show one (its sessions and new sessions there), or edit it.
@@ -970,7 +991,12 @@ rebindable, under Settings → Keyboard ([below](#rebindable-shortcuts-implement
 Settings → Keyboard is a table of the shortcuts: the action, its binding drawn as one `Kbd` chip per
 key, and **Change** and **Reset** after a 24 px gap, followed by the fixed shortcuts. **Change** waits for the next key
 combination; **Reset** returns one to its default. The rebindable ones are the command palette
-(Ctrl+K), Settings (Ctrl+,), and stop or resume the session (Ctrl+.); on macOS Cmd stands for
+(Ctrl+K), Settings (Ctrl+,), stop or resume the session (Ctrl+.), the next and previous session
+(Ctrl+PageDown, Ctrl+PageUp; the open sessions in the order the Sessions panel lists them, wrapping,
+archived ones skipped), and showing or hiding the Environments (Ctrl+Shift+E), Sessions
+(Ctrl+Shift+S), Review (Ctrl+Shift+D), Models (Ctrl+Shift+M) and Usage (Ctrl+Shift+U) panels (a
+hidden or detached panel is brought forward, a docked one closed); the session and panel
+shortcuts work in the main window (not while a dialog is open, and not on a held key), and the palette lists them beside their commands. Every binding here is rebindable; Ctrl+S in the environment and model dialogs saves only without Shift, so Ctrl+Shift+S still reaches the Sessions panel. On macOS Cmd stands for
 Ctrl, and a chord is stored as "Mod+Shift+K" so a binding means the same everywhere. Sending
 (Enter, Ctrl+Enter), New line, Esc and the palette's own keys are fixed, and the push-to-talk
 key keeps its own setting under Chat.
@@ -1084,7 +1110,7 @@ Esc in the composer or a menu keeps its own meaning. Tips are declarative (`FIRS
 **Connectors** (the plug icon in the title bar, the command palette, or Settings → Connectors) opens a window like Claude's and
 ChatGPT's connector directories. It is the shared `Dialog` (one column, a header, the scrolling body; below
 600 px wide it is the full-screen sheet, with no rule of its own for narrow windows), with `Tabs` (*Installed*
-with its count, and *Browse*) and a search box between the header and the body. Escape steps back from a form,
+with its count, *Browse* and *Agents*) and a search box between the header and the body. Escape steps back from a form,
 then closes the window. Failures show as a `Notice`; empty and loading states are the shared `EmptyState` and
 `LoadingState`.
 
@@ -1095,6 +1121,24 @@ then closes the window. Failures show as a `Notice`; empty and loading states ar
   switch to turn it off. Missing keychain secrets are flagged. Below them, plugins (skills,
   commands, hooks, and servers they bring, with an on/off switch) and skills; one an agent
   installed says where it came from (the URL and commit, or the folder).
+- **Agents:** the custom agent files ([named agents](06-extensibility.md#named-agents-implemented)): *Your
+  agents* (the files in the user's `agents` folder) and, for the selected environment's first folder, *This
+  project* (`.claude/agents` and `.imperium/agents`). Each row has the agent's name, its folder and file, badges
+  for its model and how many tools it lists, a one-line description, and *Edit* (*View and edit* for a project's
+  file) with a menu holding *Delete*. A file that cannot be read as an agent is listed with why, so it can be
+  fixed. A project's files come from the repository, so every row says *Not loaded* with the reason until the
+  folder is in `mcp.trusted_projects` (the daemon's `loaded`); they may still be edited, and saving a file
+  never trusts the folder. *New agent* opens the editor on a template (name, description, `tools`, then the
+  instructions) and a file name that defaults to the agent's name; a project's new file goes to
+  `.imperium/agents`. The editor is the whole file as text, so keys the app does not know are kept. Save
+  checks the text first (a kebab-case name, a description, instructions, a file name of letters, digits,
+  `.`, `_` and `-` ending in `.md`) and then asks the daemon, which checks it as a session would read it
+  (including a second file of the folder that already defines the name); what either finds is listed under
+  the text and nothing is written. *Delete* asks first (the file's path, and that it cannot be undone) and
+  removes only that file. Reads use the window's own connection; saves and deletes go through the app's own
+  (`agent_files.save`, `agent_files.delete`), because the daemon answers them only to the user's own
+  process. Escape closes the editor, not the window. `agentFiles/model.ts` holds the rules and calls,
+  tested in `test/agentFiles.test.ts`.
 - **Browse:** an even grid of `.card.interactive` cards (the whole card opens *Add*), filtered by category
   chips and search, each card with an icon, publisher, description, category, local or remote, and *Add* (or
   *Added*). *Add* opens a form for the connector's settings: a name, then its fields (folders,
@@ -1223,7 +1267,11 @@ every setting:
   plugins, and skills installed or removed with their folder and source. Each has **Undo**
   (`config.undo`); undone ones are marked. See
   [agents manage the app config](06-extensibility.md#agents-manage-the-app-config-implemented).
-- **Mods** lists each mod's source when an agent installed it; such a mod is off until turned on.
+- **Mods** lists each mod's version, panels, commands, permissions and source (an agent's
+  install is off until turned on), where a trusted mod runs (in the app's own window, being
+  checked, or sandboxed because it was not trusted), why a trusted mod was not loaded, and
+  behaviour faults and load problems. **Install a mod…** opens the install dialog
+  ([below](#installing-a-mod-implemented)).
 - **Data and storage** shows where everything is kept and resets app settings or the layout.
 
 App settings, the layout (panel sizes, closed panels, the selected environment and session),
@@ -1231,6 +1279,37 @@ and the last-known sessions are files in `desktop/` inside Imperium's config fol
 daemon's `config.toml`, so they persist across updates and reinstalls. The workspace is always
 shown: while the daemon is away, a bar above it offers to start or reach it and the lists show
 the sessions as last seen.
+
+### Installing a mod (implemented)
+
+Settings → Mods → **Install a mod…** is the desktop's `imperium mods install`
+([06](06-extensibility.md#installing-and-updating-mods-implemented)), shown in place in the
+section (not a second dialog over Settings, so Escape still closes Settings as a whole):
+
+1. **Source.** A git URL or a folder on the daemon's machine, with an optional branch, tag or
+   commit and a folder inside it. **Inspect** asks the daemon (`mods.inspect`), which fetches it
+   into a staging folder and runs nothing.
+2. **What it is.** The dialog shows only the daemon's words: the mod's name, id and version; the
+   source and the commit fetched; the **staged content hash** in full; the permissions it asks
+   for (with `+` and `-` against what was approved, for an update) and what each lets it read;
+   the **contribution points** it requests (panels and palette commands); and whether it asks for
+   the app's own window. The source fields are locked while it is shown; **Back** changes them.
+3. **Install.** **Install** (or **Update**) installs exactly that content (`mods.install` with
+   the hash, which the daemon checks again after fetching) through the app's own connection on
+   the local socket (`runtime_user_call`), so the click counts as an approval given at a prompt
+   and the mod is on. A mod that asks for the app's window gets the trust warning and two
+   buttons: **Install sandboxed**, and **Trust and install**, which sends `trusted` on the same
+   install. The daemon then raises the **operating system's confirmation** (Windows Hello, Touch
+   ID or the device password, polkit) before anything is installed; while it waits the dialog
+   says so. A refusal, a cancel, or a system with no such check installs nothing: the dialog
+   shows the reason and leaves **Install sandboxed** to the person (it does not fall back by
+   itself, as the command does). The result says what the daemon counted (trusted or not, on or
+   off, and its notes), and the list of mods is read again.
+
+A trusted mod then runs in the app's own window once the daemon vouches for it again at load
+([the loader](06-extensibility.md#trusted-main-context-mods-implemented)): its panels show
+"Checking this mod with imperium-core…" until then, and the reason if it was refused (it does
+not run then, in the window or a frame). Every other mod keeps its sandboxed frames.
 
 ## Permissions (implemented)
 
@@ -1595,6 +1674,8 @@ ceiling, not near the current reservation. The Local models panel shows the laye
 fit the GPU. A local model that cannot run here (a vLLM folder off Linux, or on Windows before `imperium runtime vllm setup --wsl`) is
 listed but cannot be chosen. The new-session composer's model list is the same.
 
+**Imperium Cloud model picker (implemented):** the Models panel's cloud button opens a picker over the catalogue of Imperium Cloud models. The daemon fetches the catalogue only while signed in (signed out the picker says so and nothing is asked of the cloud), each time the picker opens and otherwise at most once an hour, and keeps it in `<data>/cloud/catalogue.json`; if a refresh fails the last catalogue is shown with the reason. Each model shows its context window, its prices per million tokens in the account's currency with `A$` or `US$` (never a bare `$`; the daemon formats them, the app formats no amount), its capabilities and the data policy of every provider route (whether the provider trains on API data, how long it keeps it, zero data retention, regions). **Add to model table** writes a `[[models.catalog]]` row with `location = "cloud"`, the tier chosen in the picker (suggested from the model's output price), the tags `vision`, `reasoning` and `no-tools` from its capabilities, and its `context_window`; the add is the user's own call (`cloud.add_model`, through the app's own connection). A catalogue model is never routable, offered to agents or used by `prefer = "cloud"` until it has been added; added rows show in the table as *billed by Imperium Cloud*.
+
 **Favourite and hidden models (implemented):** every row of the Models panel (the model table,
 hosted and local) and of the Local models panel has a star (favourite) and an eye (hide). A
 model has one mark at most, so favouriting a hidden model shows it again. Marks are kept by the
@@ -1636,8 +1717,13 @@ list at once, and replaces the session panel with the compare view: one column p
 its alias, tokens in and out, cost, and model time for the turn, and its reply as it streams
 (the quickest and cheapest finished columns are tinted). *Keep this one* calls
 `session.compare_pick`, which keeps that branch and archives the others (they stay in the
-archive); *Open* shows a column's branch as an ordinary session, whose note links back to the
-side-by-side view. The column state, standouts and form rules are in
+archive); *Pick and merge* (for a branch with a worktree) keeps it and opens the merge dialog;
+*Open* shows a column's branch as an ordinary session, whose note links back to the
+side-by-side view. A branch with a worktree of its own also has *Merge into source…* in its
+note: the merge dialog (`session.merge`, [14](14-projects-and-automation.md#branching-and-comparison))
+first shows the daemon's dry run (files that change, conflicts, secret files that stop it), and
+*Merge* (with *Archive the branch after merging*) writes it; the wording and when *Merge* is
+offered are in `apps/desktop/src/sessions/merge.ts` (tested in `test/merge.test.ts`). The column state, standouts and form rules are in
 `apps/desktop/src/sessions/branches.ts` (tested in `test/branches.test.ts`).
 
 ### Pull-request card (implemented)
@@ -1761,7 +1847,11 @@ name) and where it is:
   multimodal projector (`mmproj`) beside it. For a model without vision see
   [images for a model that cannot see them](#images-for-a-model-that-cannot-see-them-implemented):
   another model describes the image, or, when none can, the agent is told it could not be seen
-  and given the image's path to use with its tools (the chip still says *path only*).
+  and given the image's path to use with its tools. The composer chip says which: *described*
+  when `attachments.describe` is on and a model could describe it (the daemon's `session.attach`
+  answer says so), *path only* when none can; the tooltip repeats it. Whether the model is up
+  when the message is sent is not known earlier, so a description that then fails is reported in
+  the message's notice.
 - **PDFs**: the text is extracted (the `pdf-extract` crate) and included, up to 100,000
   characters with a truncation marker; for a vision model the JPEG page images embedded in the
   PDF (what scanned pages usually are) go along as images, up to eight. For a model without

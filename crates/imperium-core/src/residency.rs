@@ -22,11 +22,12 @@
 //! - **Every move says why.** The runtime reports each move with its reason; the daemon sends
 //!   them to clients as `model.residency`.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use imperium_config::HardwareSettings;
 use imperium_local::arbiter::Decision;
+use imperium_local::elastic::{Clock, PoolGovernor, ResizeKind, SystemClock};
 use imperium_local::hardware::{Hardware, probe};
 use imperium_local::planner::Budget;
 use imperium_local::residency::{Action, LoadAsk, Reason, ResidencyPolicy, Standard};
@@ -36,6 +37,9 @@ use imperium_local::supervisor::{LoadedStatus, Supervisor};
 pub const TICK: Duration = Duration::from_secs(15);
 /// How often the free memory is measured again.
 pub const BUDGET_CHECK: Duration = Duration::from_secs(30);
+/// How often the loaded models' KV pools are measured (each reads the server's own `/slots` on
+/// its loopback port), whatever else signals a change.
+pub const POOL_CHECK: Duration = Duration::from_secs(15);
 /// The least change in free memory that moves the budget, so measurement noise does not.
 pub const BUDGET_STEP: u64 = 512 * 1024 * 1024;
 
@@ -172,16 +176,34 @@ pub struct ResidencyController {
     /// Reads free memory; `None` keeps the budget measured at start (tests).
     probe: Option<Arc<dyn MemoryProbe>>,
     ram_headroom_bytes: u64,
+    /// The time pools are measured against; a test moves its own.
+    clock: Arc<dyn Clock>,
+    /// Decides when pools shrink and grow back ([`imperium_local::elastic`]).
+    governor: Mutex<PoolGovernor>,
+    /// When the pools were last measured.
+    pools_checked: Mutex<Option<Duration>>,
 }
 
 impl ResidencyController {
     /// A controller for `supervisor`, which from now on asks it how calls make room.
     pub fn new(supervisor: &Arc<Supervisor>, probe: Option<Arc<dyn MemoryProbe>>) -> Arc<Self> {
+        Self::with_clock(supervisor, probe, Arc::new(SystemClock::new()))
+    }
+
+    /// [`ResidencyController::new`] with its own clock, so timing can be tested.
+    pub fn with_clock(
+        supervisor: &Arc<Supervisor>,
+        probe: Option<Arc<dyn MemoryProbe>>,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
         supervisor.set_policy(Arc::new(CorePolicy));
         Arc::new(ResidencyController {
             supervisor: Arc::downgrade(supervisor),
             probe,
             ram_headroom_bytes: supervisor.settings().ram_headroom_mb * 1024 * 1024,
+            clock,
+            governor: Mutex::default(),
+            pools_checked: Mutex::new(None),
         })
     }
 
@@ -233,6 +255,51 @@ impl ResidencyController {
                 // Taken up again meanwhile: the next look decides afresh.
                 Err(error) => {
                     tracing::debug!(action = ?planned.action, reason = planned.reason.name(), %error, "a planned move did not happen");
+                }
+            }
+        }
+        done.extend(self.resize_pools(&supervisor).await);
+        done
+    }
+
+    /// Measures the loaded models' KV pools (at most every [`POOL_CHECK`]) and carries out the
+    /// resizes the governor asks for: a pool that stayed nearly empty restarts smaller, and one
+    /// that was cut to fit beside other models restarts larger once they are gone. Either way
+    /// the model is loaded again at once with its new pool. A shrink happens only while nobody
+    /// uses the model and no load or unload is in flight; a refused one is looked at again
+    /// later.
+    async fn resize_pools(&self, supervisor: &Arc<Supervisor>) -> Vec<Planned> {
+        let now = self.clock.now();
+        {
+            let mut checked = self
+                .pools_checked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if checked.is_some_and(|at| now.saturating_sub(at) < POOL_CHECK) {
+                return Vec::new();
+            }
+            *checked = Some(now);
+        }
+        let samples = supervisor.pool_samples().await;
+        let moves = self
+            .governor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .step(now, &samples);
+        let mut done = Vec::new();
+        for resize in moves {
+            let reason = match resize.kind {
+                ResizeKind::Shrink => Reason::Shrink,
+                ResizeKind::Grow => Reason::Grow,
+            };
+            let action = Action::ResizePool {
+                model: resize.model,
+                tokens: resize.tokens,
+            };
+            match supervisor.execute(action.clone(), reason).await {
+                Ok(()) => done.push(Planned { action, reason }),
+                Err(error) => {
+                    tracing::debug!(?action, reason = reason.name(), %error, "a pool resize did not happen");
                 }
             }
         }
@@ -316,6 +383,8 @@ mod tests {
             context: 8192,
             pool_tokens: 8192,
             pool_reserved_tokens: 0,
+            pool_elastic: true,
+            squeezed: false,
             stale: false,
             draft: None,
             draft_notice: None,
@@ -487,8 +556,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use imperium_api::LocalModels;
-    use imperium_config::{LlamaCppSettings, LocalModelSettings};
+    use imperium_api::{LocalModels, LocalRequest};
+    use imperium_config::{ContextLimit, LlamaCppSettings, LocalModelSettings};
+    use imperium_local::elastic::ManualClock;
     use imperium_local::gguf::GgufInfo;
     use imperium_local::residency::Move;
     use imperium_local::scan::{Format, LocalModel};
@@ -649,6 +719,61 @@ mod tests {
                 ("unload a".to_string(), Reason::Crashed),
                 ("load a".to_string(), Reason::Call),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_controller_shrinks_an_idle_grown_pool_after_the_wait_and_says_why() {
+        let launcher = Arc::new(FakeLauncher::default());
+        let mut config = settings(900);
+        config.context = ContextLimit::Auto;
+        let supervisor = Supervisor::start(
+            vec![model("a")],
+            config,
+            Runtimes::default(),
+            &machine(10, 0),
+            launcher,
+        );
+        let clock = Arc::new(ManualClock::default());
+        let controller = ResidencyController::with_clock(&supervisor, None, clock.clone());
+        // A call too big for the starting pool: the model starts with a larger one.
+        let request = LocalRequest {
+            prompt_tokens: Some(20_000),
+            ..LocalRequest::default()
+        };
+        drop(
+            supervisor
+                .acquire_with("a", "s/root", request)
+                .await
+                .unwrap(),
+        );
+        let grown = supervisor.loaded()[0].pool_tokens;
+        assert!(grown > 16_384, "{grown}");
+        // The fill is low from the first look, but the wait and the dwell are not up.
+        assert!(controller.tick().await.is_empty());
+        clock.advance(Duration::from_secs(599));
+        assert!(controller.tick().await.is_empty());
+        // The dwell is up at 600 s, but the pools were measured a second ago: they are
+        // measured at most every `POOL_CHECK`, so the shrink waits for the next measurement.
+        clock.advance(Duration::from_secs(1));
+        assert!(controller.tick().await.is_empty());
+        clock.advance(POOL_CHECK - Duration::from_secs(1));
+        let done = controller.tick().await;
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(done[0].reason, Reason::Shrink);
+        assert!(
+            matches!(&done[0].action, Action::ResizePool { model, tokens } if model == "a" && *tokens < grown),
+            "{done:?}"
+        );
+        // It restarted (nothing ran on it) and is loaded again at once with the smaller pool:
+        // a shrink never unloads the model ahead of `idle_unload_s`.
+        let loaded = supervisor.loaded();
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+        assert_eq!(loaded[0].model_id, "a");
+        assert!(loaded[0].pool_tokens < grown, "{loaded:?}");
+        assert!(
+            matches!(&done[0].action, Action::ResizePool { tokens, .. } if *tokens == loaded[0].pool_tokens),
+            "{done:?}"
         );
     }
 

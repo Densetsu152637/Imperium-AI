@@ -45,6 +45,24 @@ impl Agent {
                     })
             })
             .transpose()?;
+        // The root role is the top-level agent's own: a subagent given it would be served the
+        // workflow's instructions for the root agent only. Refused before anything starts.
+        let role = match args
+            .role
+            .as_deref()
+            .map(str::trim)
+            .filter(|role| !role.is_empty())
+        {
+            Some(role) if role.eq_ignore_ascii_case(imperium_workflow::ROOT) => {
+                return Err(
+                    "role \"root\" is the top-level agent's own; give the subagent another role, \
+                     such as leaf, or a profile name such as critic"
+                        .into(),
+                );
+            }
+            Some(role) => role.to_string(),
+            None => "leaf".to_string(),
+        };
         // A named agent (an agent file): found before anything starts, so a wrong name costs
         // nothing. Its file may narrow the tools and pick the model; it never widens either.
         let named_def = match args
@@ -389,7 +407,6 @@ impl Agent {
                 message: format!("{task_id}: {note}"),
             });
         }
-        let role = args.role.unwrap_or_else(|| "leaf".into());
         // A failed task is retried on a stronger route, except a writer: its half-finished
         // edits stay in its worktree, and a second model would start over on top of them.
         let retry = (!isolated && !writes).then(|| Retry {
@@ -1439,6 +1456,7 @@ pub(super) async fn run_subagent(
                 report: truncate(&answer.report, EVENT_OUTPUT_CHARS),
                 usage: TokenUsage::default(),
                 cost_usd: None,
+                result: super::result::parsed(&answer.report).map(Box::new),
                 at_ms: Some(imperium_api::time::unix_ms()),
             },
         );
@@ -1470,6 +1488,7 @@ pub(super) async fn run_subagent(
             }),
         }
     }
+    let wants_result = super::result::requested(&text);
     let mut outcome = agent.run_turn(text, None).await;
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.
@@ -1487,6 +1506,8 @@ pub(super) async fn run_subagent(
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
     }
+    // A structured result the final message ends with is read, and asked for again while broken.
+    let result = super::result::settle(&mut agent, &mut outcome, wants_result).await;
     if outcome.paused {
         // Paused for the user's steering message to the root: what still waited for it goes
         // back to the root in its status, and its state is kept to resume from.
@@ -1560,9 +1581,15 @@ pub(super) async fn run_subagent(
             report: truncate(&outcome.text, EVENT_OUTPUT_CHARS),
             usage: token_usage(&outcome.usage),
             cost_usd: outcome.cost_usd,
+            result: result.clone().map(Box::new),
             at_ms: Some(imperium_api::time::unix_ms()),
         },
     );
+    // Lessons the result reports are proposed for memory in a task of their own (the report
+    // does not wait for the user), saved only if the user approves.
+    if let Some(result) = &result {
+        agent.propose_lessons(&result.lessons);
+    }
     // A knowledge agent resumed for more work takes its new prefix, or is retired; a subagent
     // spawned with `knowledge` is kept now that its first turn succeeded.
     crate::knowledge::finished(&shared, &id, outcome.ok);
@@ -1574,7 +1601,7 @@ pub(super) async fn run_subagent(
         model: spec,
         ok: outcome.ok,
         paused: false,
-        report: truncate(&outcome.text, REPORT_CHARS),
+        report: super::result::with_result(truncate(&outcome.text, REPORT_CHARS), result.as_ref()),
         budget_stopped: agent.budget_stopped,
     }
 }
@@ -1591,6 +1618,7 @@ pub(crate) fn cancel_subagent(shared: &Arc<Shared>, agent_id: &str) -> Result<()
             report: "Cancelled before it finished.".into(),
             usage: TokenUsage::default(),
             cost_usd: None,
+            result: None,
             at_ms: Some(imperium_api::time::unix_ms()),
         },
     );

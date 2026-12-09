@@ -201,6 +201,8 @@ impl DaemonState {
                 "status",
                 "status_detail",
                 "pull_request",
+                // A branch's own branch point is recorded below, once it has worktrees.
+                "base",
             ] {
                 fields.remove(key);
             }
@@ -227,11 +229,19 @@ impl DaemonState {
                         .into(),
                 );
             }
-            if let Err(error) =
-                self.files_into_worktrees(source, &source_worktrees, &records, turn_end)
+            match self.files_into_worktrees(&new_id, source, &source_worktrees, &records, turn_end)
             {
-                let _ = self.delete_session(&new_id, true);
-                return Err(error);
+                Ok(base) => self.record_branch_base(&new_id, base),
+                Err(error) => {
+                    // Refs made before the failure go with the session.
+                    for record in &records {
+                        if let Some(top) = safe_git::toplevel(Path::new(&record.path)) {
+                            crate::merge::forget_base(&top, &new_id);
+                        }
+                    }
+                    let _ = self.delete_session(&new_id, true);
+                    return Err(error);
+                }
             }
             made_worktree = true;
         }
@@ -244,15 +254,19 @@ impl DaemonState {
 
     /// Writes the source's files as they were at journal position `journal_bytes` into the
     /// branch's new worktrees: from the first later checkpoint, else the files as they are now
-    /// (no turn since changed them). The source's own working tree is only read.
+    /// (no turn since changed them). The source's own working tree is only read. Each
+    /// worktree's files, as they stand once written, are kept as a commit on a private ref of
+    /// branch session `branch` (the base `session.merge` merges against), and returned.
     fn files_into_worktrees(
         &self,
+        branch: &str,
         source: &str,
         source_worktrees: &[imperium_protocol::methods::SessionWorktree],
         records: &[imperium_protocol::methods::SessionWorktree],
         journal_bytes: u64,
-    ) -> Result<(), String> {
-        for record in records {
+    ) -> Result<Vec<crate::merge::BranchBase>, String> {
+        let mut bases = Vec::new();
+        for (k, record) in records.iter().enumerate() {
             let source_dir = source_worktrees
                 .iter()
                 .find(|tree| tree.folder == record.folder)
@@ -275,9 +289,43 @@ impl DaemonState {
                     checkpoints::working_files(&source_top, &mut checkpoints::HashCache::default())?
                 }
             };
-            checkpoints::restore(&new_top, &files, &mut checkpoints::HashCache::default())?;
+            let mut cache = checkpoints::HashCache::default();
+            checkpoints::restore(&new_top, &files, &mut cache)?;
+            // What the worktree holds now is the branch point, quirks of writing included, so
+            // a branch that changes nothing merges nothing.
+            let written = checkpoints::working_files(&new_top, &mut cache)?;
+            let index = self
+                .paths
+                .data_dir()
+                .join("sessions")
+                .join(format!("{branch}.merge-index.tmp"));
+            let commit = crate::merge::keep_base(&new_top, branch, k, &written, &index)?;
+            bases.push(crate::merge::BranchBase {
+                folder: record.folder.clone(),
+                repo: new_top.display().to_string(),
+                commit,
+            });
         }
-        Ok(())
+        Ok(bases)
+    }
+
+    /// Remembers the branch point of branch `id`, in memory and in its record, so it survives a
+    /// restart and an archive.
+    fn record_branch_base(&self, id: &str, base: Vec<crate::merge::BranchBase>) {
+        if let Some(placement) = self
+            .placements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(id)
+        {
+            placement.branch_base.clone_from(&base);
+        }
+        self.update_meta(id, |meta| {
+            meta.insert(
+                "base".into(),
+                serde_json::to_value(&base).unwrap_or_default(),
+            );
+        });
     }
 
     /// `session.branch`.

@@ -569,8 +569,31 @@ Both are read-only, so they never ask (an ask rule still asks, a deny rule still
   output ends with the `offset` to page on; a walk stops after 200,000 entries and says so,
   and one call returns at most 100,000 characters.
 
-Remote runtimes do not have them yet (the model is told to use `run_command` with `find` or
-`grep` there).
+**In a remote runtime** (Docker, WSL, SSH) the runtime lists the files and the matching is done
+here: one call lists the folder's files, NUL-separated (inside a git work tree with `git`
+present, git's tracked entries with their modes, `git ls-files -z -s`, then its untracked ones,
+`git ls-files -z -o --exclude-standard`, so `.gitignore` is honoured the way git honours it;
+otherwise `find -type f`, with `.git` left out, and the result says ignore files were not
+applied; `include_ignored` always uses `find`), and `glob` matches, sorts, pages and applies
+permission rules exactly as it does on a local folder. Only files are listed: a submodule
+(git lists its gitlink, mode 160000) and a nested repository (git lists it as `dir/`) are left
+out, so neither `glob` nor `grep` sees inside them in git mode (`find` lists a nested
+repository's files one by one, each under the rules). A tracked symbolic link (mode 120000) is
+left out too, since `rg` and `grep` handed its name would read the file it points to, which the
+rules were never asked about; `find -type f` lists no symbolic links. An untracked symbolic
+link is still listed by git under its own name (`ls-files -o` does not say what it is).
+`grep` runs `rg --json` over the listed,
+filtered files when the runtime has `rg`, else `grep -E`; with `grep -E` the first line of the
+result says so, because its pattern syntax is the runtime's, not Rust's, and files over 10 MiB are not skipped (`rg` skips them).
+`rg` gets `--max-depth 0`, so a name that has become a folder is not walked, and any line it
+prints for a path that was not on the filtered list is dropped. Each file prints at most
+`offset + max_results` matching lines (`-m`), the runtime's output is cut at 1.6 MB (with
+`head -c` when it has it, and here in any case), and a cut result says so. Which programs the
+runtime has is asked once and kept. Two differences from a local search: a tracked file deleted
+from the work tree is still listed by git, and `rg` searches an explicitly named file even if
+it looks binary. Every command sent to the runtime is one quoted `sh -c` string; the pattern
+follows `-e` and the file names follow `--` or arrive on standard input, never inside the
+script.
 
 ### Background commands (implemented)
 
@@ -596,8 +619,27 @@ count as reads and never ask.
 A session runs at most 8 background commands at once and keeps the last 32 (finished ones are
 dropped oldest first); each keeps the last 1 MiB of output and says how much was dropped before
 it. Its processes are killed when the session is stopped, archived, or deleted, when its handle
-is dropped, and when the daemon shuts down (which waits up to 5 s for the kills). Remote
-runtimes do not run background commands yet.
+is dropped, and when the daemon shuts down (which waits up to 5 s for the kills).
+
+**In a remote runtime** the runtime's client (`docker exec`, `wsl.exe`, `ssh`) runs here as a
+capped local child, its output fills the same buffer, and `command_output`, completion notices and
+the limits above are unchanged. The command is started in the background of a shell as `sh -c
+'echo "<marker> $$"; exec sh -c <command>'` (under `setsid` when the runtime has it, so the
+command leads a process group of its own); that shell waits for it and then prints
+`<marker> end`. The first line, which carries the runtime's process id for the command, and the
+end line are taken and never shown. Stopping it (or the session) is a second, short call to the
+runtime, run from `/`, that sends TERM, gives it up to 3 s, sends KILL only if it is still
+there, and only then ends the local client: ending the client alone would leave the command
+running (`ssh` without a terminal passes no hangup, and `docker exec` leaves the process
+running). With `setsid` the whole group is signalled; without it only the command's own process
+is, so a child it started in the background can outlive `command_stop`. A process id of 1 or
+less is never signalled. A stop asked for before the id line has arrived waits up to 2 s for
+it and, if the id comes later, is made then. The stop script ends by printing a sentinel word,
+and only that word in its output counts as reaching the runtime (not the client's exit code);
+without it `command_stop` says the command may still be running there. When the local client
+ends first (a dropped connection) without the end line, the command is stopped in the runtime by
+its id, and how the command ended says whether that worked. Stops made when a session's table
+is dropped run off the async threads.
 
 **Completion notices.** The agent need not poll: when a background command ends on its own
 (an exit with any code, or a signal), the agent that started it is told once, at the same safe
@@ -624,7 +666,7 @@ through `command_output`. A finished command whose notice is still waiting is no
 the table to make room (unless the table has doubled). Nothing wakes an idle session: a command
 that ends between turns is reported at the first safe point of the next turn (the way a queued
 message waits for its turn). Not yet: a `notify_on` pattern that reports a matching output line
-while the command still runs, and remote runtimes (they run no background commands).
+while the command still runs.
 
 ### `ask_user`
 
@@ -669,6 +711,27 @@ recommendation. The root's prompt says when to call it (confidence below
 root's [session state](03-agent-engine.md#harness-aids-for-small-models) and returns the new
 state. Offered to the root when `harness.state` is on; not a permission matter (it changes no
 files) and allowed in plan mode.
+
+### Programs (code mode)
+
+`run_script` runs a short Python program in a confined worker process, one per program (see
+[03](03-agent-engine.md#programs-code-mode) for the tool and its budgets). The program has no
+file, network, environment or process capability of its own: it reaches the world only by
+calling the agent's tools, and each such call goes through the agent's real dispatch, so the same
+refusals, hooks, permission rules, safety floor, approvals and plan mode judge it on its own name
+and its actual arguments. The program itself needs no approval, and is allowed in plan mode (its
+inner writes are refused there as direct ones are).
+
+An approval a call from a program asks for is marked "From a program: " (after the MCP bridge's
+marker when there is one), so the person knows the call came from code. Auto mode is stricter for
+such calls: a command, a file write or edit, or any call to a provider's or an MCP server's tool
+(an activated plugin's included) is not given to the classifier but decided as in default mode (a
+rule or a session allowance, otherwise the user is asked; in a headless run nobody answers, so it
+is denied and the program gets `RuntimeError("The user denied this action.")`), because a value
+from an earlier result can reach a later call's arguments without the model reading it. Inner
+reads are classified as direct ones are, with the program's code (cut to 4,000 characters) in the
+classifier's input as data. A program's total wait for approvals is bounded
+(`harness.script_approval_wait_secs`).
 
 ## MCP
 
@@ -823,7 +886,8 @@ without copying the rule, and the daemon announces an environment's sessions aga
 (`session.updated`) when its own permissions change; a plain session, which
 starts in the configured mode under the user's rules, stays open, and a mode or profile named in
 `session.create` is ignored), the triggers that run agents' work (`initiative.start`,
-`schedules.run`, `projects.message`), confirming a commit or a pull request the permission rules
+`schedules.run`, `projects.message`), adding an Imperium Cloud catalogue model to the model
+table (`cloud.add_model`: a paid model is reached only through a row the user made), confirming a commit or a pull request the permission rules
 do not already allow (`session.review_commit` or `session.review_pull_request` with `confirmed`:
 the commit, or the push and the pull request opened with the user's `gh` login; asking, with
 `confirmed` false, stays open and answers `needs_confirmation`), the permission rules (`permissions.set`, and `permissions.add_rule` of an
@@ -1347,8 +1411,7 @@ checks are and are not):
   the Local models panel's downloads, its *Update* of a package manager's install and "Use this
   llama-server", and the model dialog's save make these calls through the app's own
   `runtime_user_call` command, which sends them over the local socket (only the user-only calls,
-  these included, and `config.set` only of the runtime, phone, API and terminal settings and the
-  trusted projects; only from the app's own windows). `runtime.check_update` only
+  these included, and `config.set` only of the user-only settings; only from the app's own windows). `runtime.check_update` only
   reads the latest release and stays open; `imperium runtime status` runs its daily, cached
   check.
 - `imperium env set-runtime …`, which changes an environment's isolation and pulls images.
@@ -1412,6 +1475,86 @@ Under the `policy` tier the command-text part of the floor (the command lines it
 The floor is a **best-effort guard against an agent's mistakes, not a security boundary**: it
 reads the command line, so a script, an alias, or a program that deletes files itself passes
 it. The folder sandbox and the isolation tiers are what confine commands.
+
+#### User-only settings
+
+No agent changes a setting that widens what agents may do. The daemon's settings have a
+`user_only` class, and a key is `user_only` **unless it is named** in the list of settings an
+agent may set (`AGENT_SETTABLE` in `imperium-policy`'s `settings.rs`), so a setting added later
+and not yet classified fails closed. The list is matched exactly (case and spelling are not
+normalised), and a test in `imperium-core` fails when a key of the settings table is in neither
+the class nor that list.
+
+- **The class:** every key under `permissions.*`, `isolation.*`, `hooks`, `mcp.*`, `extensions.*`,
+  `web.*`, `browser.*`, `runtime.*`, `models.local.*`, `daemon.*`, `phone.*`, `api.*`,
+  `terminal.*`, `harness.*`, `ratio.*`, `secrets.*`, `github.autofix.*`, `workflow.*`,
+  `memory.write.*`, `resume.*` and the repository trust records, plus `github.session_gh`,
+  `github.automerge.allowed`, `github.token_source`; where files are kept (`workspaces.root`,
+  `worktrees.*`, `sessions.worktree_dir`, `sessions.checkpoints`, `models.folders`,
+  `models.download_dir`);
+  which model runs (`models.default`, `routing.prefer`, `routing.knowledge_model`,
+  `attachments.describe_with`, `memory.embedding_model`); how long and how widely agents run
+  (`agents.max_steps` and the `knowledge.*` caps: `max_per_session`, `parallel_answers`,
+  `answer_max_steps`, `max_questions_per_turn`, `answer_reserve`, `default_timeout_s`);
+  `memory.session_search_scope`; and what the voice and image services launch, fetch or call
+  (`voice.local.binary`, `extra_args`, `model_repo`, `model_file`, `download`;
+  `media.image.comfyui_url`, `endpoint`, `workflow`).
+- **`limits.*` and `hardware.*`** are user-only at the daemon; the floor asks. `config.set` of
+  them is answered only to the user's own process, as for the class, but an agent's
+  `imperium config set` of one is asked about rather than refused (except `limits.mode`, which is
+  refused), and an `IMPERIUM_LIMITS__*` variable or `IMPERIUM_HARDWARE__RAM_MB` may only lower a
+  cap.
+- **What agents may set** is short: display preferences (`pets.*`), the reasoning effort, the
+  routing and context thresholds, the knowledge and memory switches and their token budgets, the
+  personality, the auto-merge method, the voice and image model choices, the archive and
+  attachment-description limits. The desktop app keeps a copy of the list (`userOnlySettings.ts`
+  and `runtime_call.rs`) and sends every other key through its own connection; a test keeps the
+  three copies the same.
+- **`config.set` and `config.unset`** (a `null` value) of a `user_only` key are answered only to
+  the user's own process on the local socket: the desktop app through its own connection, or
+  `imperium config set` run by the user. From the MCP bridge, a harness client, an agent's
+  command, a paired phone or a client over TCP the daemon answers `-32013`
+  (`USER_ONLY_SETTING`), the runtime binary keys and `mcp.trusted_projects` included. The older
+  gates of the permissions, isolation, phone, API and terminal settings answer first with
+  `-32005` (`FORBIDDEN`). On a server the callers cannot be told apart (see
+  [server mode](02-architecture.md#server-mode-implemented)).
+- **The same settings by other names:** `workspaces.move` (which is `config.set` of
+  `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
+  models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,
+  `models.remove_folder` and `models.add_endpoint` (they write `models.default`,
+  `models.folders` or an endpoint's `base_url` and key) take the same gate and answer `-32013`;
+  a `models.set_config` dry run saves nothing and stays open. **Model cards are the exception:**
+  an agent writes what a model is good at with its `set_model_card` tool, which asks as the
+  rules say, is recorded, and is undone with `config.undo`; it does not go through
+  `models.set_config`.
+- **The working folders** never go inside, or around, Imperium's configuration or data folder:
+  commands may write in the working folders where the folders around them are guarded, so
+  `workspaces.root` (and `workspaces.move`) refuses such a place for anyone, the default
+  `<data>/workspaces` excepted. Compared as written and as resolved on disk. A root written into
+  `config.toml` by hand that is such a place is not used: the folders stay where they were, with
+  a warning.
+- **Inherited variables:** a daemon (or CLI) started by a command an agent ran carries the spawn
+  mark (`IMPERIUM_SPAWNED_BY_DAEMON`) and so whatever `IMPERIUM_*` variables the agent set. Such a
+  process ignores a variable for a `user_only` key (`IMPERIUM_PERMISSIONS__MODE`,
+  `IMPERIUM_DAEMON__SERVER`, ...) and names it among the configuration warnings; variables for
+  the agents' settings, and the caps a variable can only lower, still apply. **Best effort:** the
+  filter reads the mark from the process's own environment, so an agent that unsets
+  `IMPERIUM_SPAWNED_BY_DAEMON` before starting the daemon is not caught (it checks no process
+  ancestry, unlike the daemon's caller check); the `os` isolation tier, which keeps agents'
+  commands from starting a daemon of the user's with the user's configuration, is the boundary.
+- **An agent's shell:** the floor refuses (it does not ask, in any mode, `bypassPermissions`
+  included) an `imperium config set|unset` of a key of the class, and asks every time for the
+  same of any other key. It reads the line as the rest of the floor does (quotes and escapes
+  removed, `{a,b}` lists and globs expanded, `--remote x` between the words, a quoted program
+  path with spaces as one word), and a line whose `imperium` arguments it cannot read, or
+  `xargs imperium`, asks. An option before the key (`--format x hooks ...`) may or may not take a
+  value, so every word that could be the key is judged, and a false alarm refuses. A command line
+  that names `config.toml` or `models.toml` by its path (a shell redirect into it) asks every
+  time.
+- **The limit:** in the `policy` tier a command runs with the user's rights, so it can write
+  `config.toml` from the shell or call the daemon with the token in the endpoint file; the floor
+  is a best effort there. The `os` tier hides the endpoint file and socket and makes the
+  configuration folder read-only, which is what makes this hold.
 
 ### Git rules (implemented)
 
@@ -2010,6 +2153,50 @@ runs a real sandbox in CI (Linux and macOS) to show that the endpoint file is un
 sockets cannot be opened, a hidden file cannot be renamed or linked out, and a workspace of the
 home folder cannot write `<config>` or `<data>`.
 
+### The CAS confinement profile (implemented in part)
+
+`imperium_tools::confine` runs a built-in server that touches no workspace (the CAS maths
+server) under a fixed allowlist profile. It is OS-sandbox technology, but it ignores the
+session's `isolation.tier`, `isolation.network` and folders and starts from nothing, unlike the
+commands' OS tier above, which starts from the whole filesystem read-only. The server and every
+process it starts get read and execute access to one environment folder, a private temporary
+folder and a minimal environment (`PATH` with the environment's own `bin` folder, `LANG`,
+`TMPDIR`). They get no workspace, no network, no home folder, no `<config>` or `<data>` beyond the
+environment folder and none of the launcher's environment.
+
+- **Linux.** `bwrap` is found by absolute path only (`/usr/bin/bwrap`, then `/bin/bwrap`, never
+  `PATH`). It runs with `--unshare-all` (network, PID, IPC, UTS, cgroup and, where allowed, user),
+  `--die-with-parent`, `--new-session` and `--clearenv`, with the minimal variables set after
+  that. The environment folder is bound read-only at its own absolute path, `/usr`, `/lib`,
+  `/lib64` and `/lib32` are bound as they exist (or recreated as the links of a merged `/usr`),
+  `/proc` and `/dev` are fresh and `/tmp` is empty. Nothing from `/home` or `/etc` is mounted,
+  and the working folder is `/`. A process can still run the programs in `/usr`; the CAS front
+  narrows that with a Landlock rule on `execve` where the kernel has Landlock.
+- **macOS.** `/usr/bin/env -i <minimal variables> /usr/bin/sandbox-exec -p <profile> -- <program>`,
+  both by absolute path. The Seatbelt profile denies by default and allows `process-exec` and
+  reads under the environment folder, reads of `/usr/lib` and `/System`, metadata of the folders
+  above the environment and temporary folders (each as a `literal`), writes under the private
+  temporary folder (and `/dev/null`), `process-fork`, `sysctl-read`, and signals and process
+  information for processes in the same sandbox. Network access is denied. Seatbelt is inherited
+  by every child, and `process-exec` outside the environment folder is denied.
+- **Fails closed.** `available()` runs a trivial program in the sandbox and returns `Unavailable`
+  with the reason when the launcher is missing or cannot unshare (Ubuntu 24.04 restricts
+  unprivileged user namespaces through AppArmor unless `bwrap` has a profile). `launch()` never
+  returns an unconfined command, and there is no setting that runs the server without the
+  sandbox. The desktop `deb` and `rpm` packages depend on `bubblewrap`.
+- **Tests.** `crates/imperium-tools/tests/confine.rs` runs a probe program under the profile
+  (Linux and macOS, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
+  probe and a copy of itself that it starts must fail to read a canary in the home folder, the
+  workspace or the data folder, to write outside the temporary folder (the environment folder
+  included), to connect to a loopback or
+  internet TCP port, to open the daemon's socket and to see a canary environment variable, and
+  must fail to start `/usr/bin/env` (on Linux where Landlock is enforced). The same probe run
+  without the sandbox succeeds at all of them except the internet connection, which the baseline
+  does not try (loopback is covered). The `confine (ubuntu-24.04)` job runs the same test
+  on Ubuntu 24.04, where it must either work or report `Unavailable` with a reason.
+
+Windows (an AppContainer launcher) is not implemented yet.
+
 ### Programs (`run_script`): the interpreter worker (implemented in part)
 
 Code mode is **not reachable yet**: there is no
@@ -2156,6 +2343,72 @@ follow the permission mode and the safety floor, not the worktree)
   "always use a container for `exec` from subagents running hosted models").
 - Container images are user-selectable; a default dev image ships with common toolchains.
 - GPU access inside containers uses the NVIDIA container toolkit / ROCm devices where available.
+
+## Throwaway sandbox (implemented in part)
+
+The throwaway sandbox runs a command against a private, disposable copy of a folder (crate
+`imperium-sandbox`). Unlike the `os` tier it starts from nothing: the system's program folders
+read-only, a minimal `/dev` and `/proc`, the run's own `workspace/` and `home/`, its `tmp/` as
+`/tmp`, and only the read grants the caller named. The caller's home, `~/.ssh`, Imperium's
+configuration and data folders, other runs' folders and the runtime folder do not exist in it.
+The network is off, the environment is built from nothing (no variable of the parent is
+inherited; secret-shaped names are refused), and the copy leaves out the files the safety floor
+guards as secrets. The run folder is deleted when the run ends; a crash leaves it for the next
+sweep.
+
+**Linux (bubblewrap, implemented).** `bwrap --unshare-all --die-with-parent --new-session
+--cap-drop ALL`, with the allow-list binds above; bubblewrap 0.8 and later also get
+`--unshare-user --disable-userns`. bubblewrap is taken from `/usr/bin/bwrap` or
+`/usr/local/bin/bwrap` before `PATH` (`IMPERIUM_SANDBOX_BWRAP` names it outright), and `status`
+says which. A bubblewrap inside the workspace, the current folder or the run root, or one that
+its group or others can change, is refused and never run, and the probe proves confinement (a
+file in the run folder must not be visible inside) rather than that something started. On x86_64
+and aarch64, every version runs the command under a seccomp program that fails `clone` and
+`unshare` asking for a new user namespace (`EPERM`; the only guard on bubblewrap older than 0.8),
+`clone3` (`ENOSYS`), the key store calls, `bpf`, `perf_event_open`, `userfaultfd` and
+`io_uring_setup` (`EPERM`), the `TIOCSTI` and `TIOCLINUX` `ioctl`s (`EPERM`), and on x86_64 every
+x32 call (`ENOSYS`), so none is reached under its x32 number. Bubblewrap is started through the
+host's `/bin/sh`, which sets `RLIMIT_FSIZE` to the disk cap (a write past it fails with `EFBIG`),
+ignores `SIGXFSZ`, and opens the seccomp program on the descriptor bubblewrap reads; every other
+descriptor above 2 is closed before it starts, so the command gets the standard streams alone. A
+read grant that is, holds or lies under `/proc`, `/sys`, `/dev`, `/run`, `/var/run` or `/tmp`, or
+that is a socket or another special file, is refused. The memory and process caps come from the
+cap unit the command starts in (above), and a timeout stops the whole tree. The disk cap bounds
+runaway growth rather than keeping an exact quota: one file is held to it as it is written, and
+the run folder's total is read every two seconds (`limit: disk`), counting at least 4 KiB for each
+file and folder, so a command can pass it by what it writes between two reads; a folder in the
+run the command made unreadable (`chmod 300`) counts as past the cap, and the folder's removal
+restores its owner's permissions first, without following a link. The run folder must not be under `/tmp`, which the
+sandbox replaces with the run's own `tmp/`; it defaults to `$XDG_CACHE_HOME/imperium-sandbox`
+(else `~/.cache/imperium-sandbox`). Without a delegated
+cgroup the fallback poll watches the unit's process group, which bubblewrap's new session leaves,
+so the process and task caps are enforced only with a delegated cgroup (the memory cap's
+`RLIMIT_DATA` holds either way). Windows and macOS backends are not written yet.
+
+```text
+imperium sandbox exec [--workspace <dir>] [--network off|on] [--read <path>]... [--env <NAME>]...
+                      [--exclude <glob>]... [--include-secret <path>]... [--max-copy-mb <N>]
+                      [--disk-mb <N>] [--memory-mb <N>] [--processes <N>] [--timeout-s <N>]
+                      [--backend auto|bwrap] [--apply] -- <program> [<arg>...]
+imperium sandbox status [--json]
+```
+
+`exec` runs one argv (no shell) in the current folder's place in a copy of `--workspace`. Standard
+input, output and error pass through; the exit code is the program's, 124 on a timeout, 125 when
+the sandbox could not be made (the reason on stderr, such as `bubblewrap missing`), 99 when a cap
+or the disk limit stopped it (as `imperium limit` reports a cap; not 137, which a command a person
+killed also ends with). A cap this machine cannot enforce, and why the caps fell back from a
+delegated cgroup, are said on stderr. `--network on` shares the host's network namespace whole,
+so the host's abstract Unix sockets (an X11 display's, a D-Bus bus's) become reachable too. `--apply` writes the copy's changes back, never under `.git/`, never
+a link, never a path the safety floor guards, and a file the host changed meanwhile is left alone
+and listed. The escape suite is `crates/imperium-sandbox/tests/escape.rs`; CI sets
+`IMPERIUM_REQUIRE_THROWAWAY=1` on Linux so a missing backend fails rather than skips. Ubuntu 24.04
+and later restrict unprivileged user namespaces through AppArmor
+(`kernel.apparmor_restrict_unprivileged_userns=1`), so bubblewrap cannot set up its namespaces
+there: `status` reports the backend unavailable with "user namespaces refused", and `exec` exits
+125. Setting that sysctl to 0 (or an AppArmor profile that allows `userns` for `bwrap`) makes it
+available; CI's `sandbox-noble` job runs the suite both ways. Headless runs do not use the
+sandbox yet.
 
 ## Resource caps (implemented in part)
 

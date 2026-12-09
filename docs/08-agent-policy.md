@@ -4,7 +4,7 @@
 
 **Status:** packs load from folders listed in `workflow.packs` through the
 [workflow contract](18-workflow-contract.md). With no packs listed, the bundled snapshot of
-Imperium Doctrine in `policy/agent-custom-workflow` (pinned commit in its `PINNED` file,
+Imperium Doctrine in `policy/imperium-doctrine` (pinned commit in its `PINNED` file,
 MIT, shipped beside the daemon) is used; `workflow.default_pack = false` turns that off, and
 `workflow.enabled = false` turns off packs and project instruction files entirely. Root
 personality selection is implemented ([Personalities](#personalities)), with Marcus Aurelius as
@@ -22,6 +22,19 @@ git, research, debugging, and other workflows, plus personalities.
 - Upstream adds an **Imperium host adapter** section alongside its Claude Code and Codex
   adapters, mapping its concepts to Imperium tools (`spawn_agent`, `await_tasks`, routing
   hints, telemetry).
+
+### Migrating a clone of the old workflow
+
+The workflow was renamed Imperium Doctrine and moved its domain procedures into skills
+(`skills/<name>/SKILL.md`), its triggers into tables in `workflows/AGENTS.root.md` and
+`workflows/AGENTS.leaf.md`, and left stubs ("Moved to skill ...") at the old paths. If a folder
+in `workflow.packs` is a clone of the old workflow and you pull the new layout, Imperium reads
+it through IWC 1.1 ([18](18-workflow-contract.md#iwc-11-the-imperium-doctrine-layout)): table
+rows are triggers, skills are served through `context_load`, stubs lead to their skill, and
+root-only text is kept from other roles. An older Imperium reads such a folder as entry-index
+links only and would serve role files and nothing matched to tasks; this version says so at
+load time if a pack still yields only role files. A pack pinned with `imperium pack` shows the
+change in `imperium pack diff`, including the items it stops offering, before you accept it.
 
 ## Pack updates
 
@@ -269,7 +282,7 @@ retrieval that serves pack files to agents are defined in
 A pack is a directory or Git repository with an `imperium-pack.toml`:
 
 ```toml
-name = "agent-custom-workflow"
+name = "imperium-doctrine"
 version = "git:<commit>"
 entry = "AGENTS.md"                 # always-loaded index
 roles = { root = "workflows/AGENTS.root.md", manager = "workflows/AGENTS.manager.md",

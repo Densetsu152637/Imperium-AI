@@ -70,8 +70,10 @@ fn main() {
         .manage(browser_takeover::Takeover::default())
         // The relay that carries terminal traffic for the windows (see `terminal`).
         .manage(terminal::Relay::new())
-        .register_uri_scheme_protocol(mod_frames::SCHEME, |_context, request| {
-            mod_frames::serve(request)
+        // The trusted mods' modules the daemon vouched for in this run (see `mod_frames`).
+        .manage(mod_frames::TrustedMods::default())
+        .register_uri_scheme_protocol(mod_frames::SCHEME, |context, request| {
+            mod_frames::serve(context.app_handle(), request)
         })
         .setup(move |app| {
             // The window is made here rather than from the configuration, so the login run
@@ -150,6 +152,7 @@ fn main() {
             terminal::terminal_resize,
             terminal::terminal_close,
             terminal::terminal_list,
+            mod_frames::mod_load_trusted,
         ])
         .build(context())
         .expect("the Imperium window could not start")

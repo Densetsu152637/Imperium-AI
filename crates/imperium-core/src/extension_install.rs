@@ -287,6 +287,11 @@ async fn install_in(
              it in the Imperium desktop app (Plugins, Installed)."
         ));
     } else {
+        if request.kind == ExtensionKind::Mod {
+            // A mod an agent installs never loads in the app's window on a confirmation the user
+            // gave earlier in this run for whatever had its id.
+            crate::mod_install::forget_load_confirmed(state, &name);
+        }
         move_tree(&out, &dest)?;
     }
     let mut sha256 = None;

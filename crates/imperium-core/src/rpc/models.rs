@@ -45,7 +45,7 @@ impl Connection {
                 match self.peer {
                     None => call::<ModelSetConfig>(c.params.take(), |_: ModelSetConfigParams| {
                         Err(ErrorObject::new(
-                            codes::INVALID_PARAMS,
+                            codes::USER_ONLY_SETTING,
                             super::config::USER_ONLY,
                         ))
                     }),
@@ -60,7 +60,7 @@ impl Connection {
                                     .await
                                 {
                                     return Err(ErrorObject::new(
-                                        codes::INVALID_PARAMS,
+                                        codes::USER_ONLY_SETTING,
                                         super::config::USER_ONLY,
                                     ));
                                 }
@@ -78,8 +78,17 @@ impl Connection {
                     ),
                 }
             }
+            // Every other saved model setting is the user's too: the model a session runs on
+            // and what it may use (`hidden`, `disabled`, a row's endpoint, context and launch
+            // settings) are what `models.*` settings say, which only the user changes. A dry run
+            // saves nothing and stays open. Model cards are the exception: an agent writes them
+            // with its `set_model_card` tool (recorded, and undone with `config.undo`), which does
+            // not come through here.
             ModelSetConfig::NAME => {
                 call::<ModelSetConfig>(c.params.take(), |params: ModelSetConfigParams| {
+                    if !params.dry_run {
+                        self.user_only_setting_gate("save model settings")?;
+                    }
                     crate::model_config::set_config(&self.state, params)
                         .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
                 })
@@ -89,24 +98,42 @@ impl Connection {
                     Ok(self.state.local_models())
                 })
             }
+            // `models.add_folder`, `models.remove_folder` and `models.use` write `models.folders`
+            // and `models.default`, settings only the user changes: the same gate as
+            // `config.set` of them (`-32013`).
             ModelFolderAdd::NAME => {
+                let admitted = self.user_only_setting_gate("change models.folders");
                 call_later::<ModelFolderAdd, _>(c.params.take(), c.later, |params| {
-                    crate::onboarding::add_folder(Arc::clone(&self.state), params)
+                    let work = crate::onboarding::add_folder(Arc::clone(&self.state), params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             ModelFolderRemove::NAME => {
+                let admitted = self.user_only_setting_gate("change models.folders");
                 call_later::<ModelFolderRemove, _>(c.params.take(), c.later, |params| {
-                    crate::onboarding::remove_folder(Arc::clone(&self.state), params)
+                    let work = crate::onboarding::remove_folder(Arc::clone(&self.state), params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             ModelRescan::NAME => call_later::<ModelRescan, _>(c.params.take(), c.later, |_| {
                 crate::onboarding::rescan_models(Arc::clone(&self.state))
             }),
             ModelUse::NAME => call::<ModelUse>(c.params.take(), |params: ModelUseParams| {
+                self.user_only_setting_gate("change models.default")?;
                 crate::onboarding::use_model(&self.state, params)
             }),
+            // Adding an endpoint writes the user's settings whether or not it becomes the
+            // default (`models.default`): an endpoint of the same name has its `base_url` and its
+            // `<id>-api-key` secret replaced, which would send the user's work and key elsewhere.
             ModelAddEndpoint::NAME => {
                 call::<ModelAddEndpoint>(c.params.take(), |params: ModelAddEndpointParams| {
+                    self.user_only_setting_gate("add or change a model endpoint")?;
                     crate::onboarding::add_endpoint(&self.state, params)
                 })
             }

@@ -255,6 +255,27 @@ impl Connection {
                     }
                 },
             ),
+            SessionMerge::NAME => call_later::<SessionMerge, _>(
+                c.params.take(),
+                c.later,
+                |params: SessionMergeParams| {
+                    // The merge writes into the source's files and tells its agent: when the
+                    // branch or its source reaches further than a plain session it is the user's
+                    // own call, like a turn there. Both are gated, as either may have been
+                    // widened since the branch was made.
+                    let admitted = self
+                        .steering_gate(&params.session_id, "merge a branch")
+                        .and_then(|()| match self.state.branch_source(&params.session_id) {
+                            Some(source) => self.steering_gate(&source, "merge a branch"),
+                            None => Ok(()),
+                        });
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        blocking(move || state.merge_branch(&params)).await
+                    }
+                },
+            ),
             SessionComparePick::NAME => {
                 call::<SessionComparePick>(c.params.take(), |params: SessionComparePickParams| {
                     self.state
@@ -529,7 +550,19 @@ impl Connection {
                     if params.decision != imperium_protocol::session::PermissionDecision::Deny {
                         self.user_only_widening(false, "allow a permission request")?;
                     }
-                    self.session(&params.session_id)?
+                    let session = self.session(&params.session_id)?;
+                    // A request a program waited too long for was taken back (it was denied
+                    // and a `permission_withdrawn` event said so): the answer comes too late.
+                    if session.request_expired(params.request_id) {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            format!(
+                                "permission request {} expired: it was withdrawn before it was answered",
+                                params.request_id
+                            ),
+                        ));
+                    }
+                    session
                         .respond(params.request_id, params.decision)
                         .map_err(stopped)?;
                     Ok(Accepted {})
