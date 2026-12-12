@@ -1216,6 +1216,72 @@ impl WorktreeSettings {
         }
     }
 
+    /// The warning for a `sessions.worktree_dir` that `location` supersedes: set alongside a
+    /// `location` other than the default, it no longer applies ([`Self::effective_location`]).
+    /// The key is kept; the warning names it so the user can remove it.
+    pub fn superseded_worktree_dir(&self, sessions: &SessionSettings) -> Option<String> {
+        let dir = sessions
+            .worktree_dir
+            .as_ref()
+            .filter(|dir| !dir.as_os_str().is_empty())?;
+        (self.location != WorktreeLocation::InRepo).then(|| {
+            format!(
+                "sessions.worktree_dir {} is superseded by worktrees.location = {:?} and has no \
+                 effect; remove it (Settings → Worktrees, or imperium config set \
+                 sessions.worktree_dir with no value)",
+                dir.display(),
+                self.location.as_str()
+            )
+        })
+    }
+
+    /// The folders that hold worktrees whatever the repository, for checks of where agents may
+    /// write: `<data>/worktrees` for `data`, and for `custom` (a migrated `sessions.worktree_dir`
+    /// included) the template's static part, up to the folder before its first placeholder.
+    /// `in-repo` and `sibling` put worktrees inside or beside each repository, so they name no
+    /// fixed folder. An environment's own worktree folder is not included: it is per environment.
+    pub fn worktree_roots(&self, sessions: &SessionSettings, data_dir: &Path) -> Vec<PathBuf> {
+        let effective = self.effective_location(sessions);
+        match effective.location {
+            WorktreeLocation::InRepo | WorktreeLocation::Sibling => Vec::new(),
+            WorktreeLocation::Data => vec![data_dir.join("worktrees")],
+            WorktreeLocation::Custom => template_root(&effective.custom_path)
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
+/// The folder a `custom_path` template's worktrees all go under: the text before the first
+/// placeholder, cut back to its last path separator. `None` when nothing fixed is left.
+fn template_root(template: &str) -> Option<PathBuf> {
+    let fixed = template.split('{').next().unwrap_or_default();
+    let end = fixed.rfind(['/', '\\'])?;
+    let root = &fixed[..=end];
+    let trimmed = root.trim_end_matches(['/', '\\']);
+    // A root folder (`/` or `C:\`) keeps its separator.
+    let root = if trimmed.is_empty() || trimmed.ends_with(':') {
+        root
+    } else {
+        trimmed
+    };
+    Some(PathBuf::from(root))
+}
+
+impl WorktreeLocation {
+    /// The value as written in the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorktreeLocation::InRepo => "in-repo",
+            WorktreeLocation::Data => "data",
+            WorktreeLocation::Sibling => "sibling",
+            WorktreeLocation::Custom => "custom",
+        }
+    }
+}
+
+impl WorktreeSettings {
+
     /// Whether `prefix` can start a branch name: git accepts `<prefix>x` as a branch (the check
     /// `git check-ref-format --branch` makes), the folder made for the branch is a valid name
     /// on Windows too (no `"`, `<`, `>` or `|`, no part ending in a dot), and the prefix ends

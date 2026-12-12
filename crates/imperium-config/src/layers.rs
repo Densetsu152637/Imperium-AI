@@ -250,6 +250,21 @@ impl Config {
         warnings
     }
 
+    /// The warning for a `sessions.worktree_dir` that a non-default `worktrees.location`
+    /// supersedes (`WorktreeSettings::superseded_worktree_dir`). Kept apart from
+    /// [`Self::worktree_warnings`], which a write refuses to add to: setting
+    /// `worktrees.location` while the old key is still there is allowed, and only reported.
+    pub fn superseded_worktree_warnings(&self) -> Vec<String> {
+        let Ok(settings) = self.settings() else {
+            return Vec::new();
+        };
+        settings
+            .worktrees
+            .superseded_worktree_dir(&settings.sessions)
+            .into_iter()
+            .collect()
+    }
+
     /// [`Self::settings`], except that a worktree setting that would be ignored with a warning
     /// is an error instead: for checking a value as it is written.
     pub fn settings_strict(&self) -> Result<Settings, ConfigError> {
@@ -504,6 +519,7 @@ pub fn load(
     let mut config = Config::from_layers(layers);
     warnings.extend(config.secret_reference_warnings());
     warnings.extend(config.worktree_warnings());
+    warnings.extend(config.superseded_worktree_warnings());
     config.warnings = warnings;
     Ok(config)
 }
@@ -1301,6 +1317,95 @@ max_wait_s = 9",
                 location: WorktreeLocation::InRepo,
                 custom_path: String::new(),
             }
+        );
+    }
+
+    #[test]
+    fn a_sessions_worktree_dir_from_any_layer_resolves_to_the_same_folders() {
+        let trees = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        let expected = format!("{trees}/{{repo}}/{{branch}}");
+        let file = format!("[sessions]\nworktree_dir = '{trees}/'");
+        let layers = [
+            layer(Source::User("u".into()), &file),
+            layer(Source::App("a".into()), &file),
+            layer(Source::Project("p".into()), &file),
+        ]
+        .into_iter()
+        .chain(Layer::from_env([(
+            "IMPERIUM_SESSIONS__WORKTREE_DIR".to_string(),
+            format!("{trees}/"),
+        )]));
+        for legacy in layers {
+            let source = legacy.source().kind();
+            let config = Config::from_layers([Layer::defaults(), legacy]);
+            let settings = config.settings().unwrap();
+            let effective = settings.worktrees.effective_location(&settings.sessions);
+            assert_eq!(effective.location, WorktreeLocation::Custom, "{source}");
+            assert_eq!(effective.custom_path, expected, "{source}");
+            // Nothing supersedes it, so nothing is reported.
+            assert!(config.superseded_worktree_warnings().is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_sessions_worktree_dir_beside_a_chosen_location_is_reported_and_kept() {
+        let trees = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        let config = Config::from_layers([
+            Layer::defaults(),
+            layer(
+                Source::User("u".into()),
+                &format!("[sessions]\nworktree_dir = '{trees}'\n[worktrees]\nlocation = 'data'"),
+            ),
+        ]);
+        let warnings = config.superseded_worktree_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("sessions.worktree_dir"), "{warnings:?}");
+        assert!(warnings[0].contains("\"data\""), "{warnings:?}");
+        // The key is kept as it was: only reported.
+        let settings = config.settings().unwrap();
+        assert_eq!(
+            settings.sessions.worktree_dir,
+            Some(PathBuf::from(trees))
+        );
+        assert_eq!(
+            settings
+                .worktrees
+                .effective_location(&settings.sessions)
+                .location,
+            WorktreeLocation::Data
+        );
+        // And it is not one of the warnings a write refuses to add.
+        assert!(config.worktree_warnings().is_empty());
+    }
+
+    #[test]
+    fn the_worktree_roots_are_the_fixed_part_of_where_worktrees_go() {
+        let (trees, data) = if cfg!(windows) {
+            ("C:/trees", "C:/data")
+        } else {
+            ("/trees", "/data")
+        };
+        let data = Path::new(data);
+        let roots = |toml: &str| {
+            let settings = worktree_settings(toml).unwrap();
+            settings.worktrees.worktree_roots(&settings.sessions, data)
+        };
+        assert!(roots("").is_empty());
+        assert!(roots("[worktrees]\nlocation = 'sibling'").is_empty());
+        assert_eq!(
+            roots("[worktrees]\nlocation = 'data'"),
+            [data.join("worktrees")]
+        );
+        assert_eq!(
+            roots(&format!(
+                "[worktrees]\nlocation = 'custom'\ncustom_path = '{trees}/team/wt-{{repo}}/{{branch}}'"
+            )),
+            [PathBuf::from(format!("{trees}/team"))]
+        );
+        // The deprecated folder is the custom location's fixed part.
+        assert_eq!(
+            roots(&format!("[sessions]\nworktree_dir = '{trees}/'")),
+            [PathBuf::from(trees)]
         );
     }
 

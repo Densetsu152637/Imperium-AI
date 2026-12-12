@@ -219,3 +219,55 @@ pub struct WorktreesSyncResult {
     #[serde(default)]
     pub repos: Vec<MergeRepo>,
 }
+
+/// `worktrees.move_legacy_dir`: reports the deprecated `sessions.worktree_dir` (the folder, the
+/// layer that sets it, whether it still decides where worktrees go) and, unless `dry_run`, moves
+/// it into `[worktrees]` in the user's `config.toml`: while it is in effect it becomes
+/// `worktrees.location = "custom"` with `worktrees.custom_path = "<dir>/{repo}/{branch}"`, so
+/// worktrees keep going to the same folders, and the old key is removed; when a set
+/// `worktrees.location` supersedes it, it is only removed. Only the user file is written: a value
+/// from an environment variable or the app settings file is refused (`refused` says where to
+/// change it), as is a move whose `[worktrees]` keys another layer overrides. Nothing is moved
+/// on load; this is the user's own call, like the Worktrees pane's other methods.
+#[derive(Debug)]
+pub struct WorktreesMoveLegacyDir;
+
+impl Method for WorktreesMoveLegacyDir {
+    const NAME: &'static str = "worktrees.move_legacy_dir";
+    type Params = WorktreesMoveLegacyDirParams;
+    type Result = WorktreesMoveLegacyDirResult;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WorktreesMoveLegacyDirParams {
+    /// Only report; nothing is written.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WorktreesMoveLegacyDirResult {
+    /// The folder `sessions.worktree_dir` sets; absent when no layer sets it.
+    #[serde(default)]
+    #[ts(optional)]
+    pub dir: Option<String>,
+    /// The layer that sets it.
+    #[serde(default)]
+    #[ts(optional, type = "\"user\" | \"app\" | \"project\" | \"env\"")]
+    pub source: Option<String>,
+    /// Whether it decides where worktrees go today (valid, and `worktrees.location` is
+    /// `in-repo`).
+    pub in_effect: bool,
+    /// The `worktrees.custom_path` it becomes when it is in effect.
+    #[serde(default)]
+    #[ts(optional)]
+    pub custom_path: Option<String>,
+    /// Why it cannot be moved from here; absent when it can.
+    #[serde(default)]
+    #[ts(optional)]
+    pub refused: Option<String>,
+    /// Whether the user file was rewritten.
+    pub moved: bool,
+}

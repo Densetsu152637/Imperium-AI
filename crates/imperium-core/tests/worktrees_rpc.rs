@@ -673,6 +673,7 @@ async fn every_action_is_the_users_own_and_a_token_holder_gets_forbidden() {
         ("worktrees.remove", json!({"path": by_hand, "force": true})),
         ("worktrees.merge", json!({"path": by_hand})),
         ("worktrees.sync", json!({"path": by_hand})),
+        ("worktrees.move_legacy_dir", json!({"dry_run": true})),
     ] {
         let (code, message) = call_code(&mut holder, method, params).await.unwrap_err();
         assert_eq!(code, codes::FORBIDDEN, "{method}: {message}");
@@ -867,4 +868,57 @@ async fn a_writers_worktree_is_not_removed_while_its_delegator_works_even_with_f
             .all(|row| row["owner"]["kind"] != "writer"),
         "{list}"
     );
+}
+
+/// Settings → Worktrees' "Move to Worktrees settings": the old `sessions.worktree_dir` in the
+/// user file is reported, then rewritten as `[worktrees]`, and new worktrees keep going to the
+/// same folder before and after.
+#[tokio::test]
+async fn moving_the_legacy_worktree_dir_keeps_new_worktrees_in_the_same_folder() {
+    let mut world = world("").await;
+    let trees = tempfile::tempdir().unwrap();
+    let trees_dir = trees.path().canonicalize().unwrap();
+    let file = world.state.paths().user_config_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "[sessions]
+worktree_dir = {:?}
+",
+            trees.path().display().to_string()
+        ),
+    )
+    .unwrap();
+    let repo_name = world.repo.path().file_name().unwrap().to_owned();
+    let under_trees = |tree: &Path| {
+        let tree = tree.canonicalize().unwrap();
+        tree.starts_with(trees_dir.join(&repo_name))
+    };
+    let (_, before, _) = world.on_worktree().await;
+    assert!(under_trees(&before), "{}", before.display());
+
+    let report = call(
+        &mut world.user,
+        "worktrees.move_legacy_dir",
+        json!({"dry_run": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report["source"], "user", "{report}");
+    assert_eq!(report["in_effect"], true, "{report}");
+    assert_eq!(report["moved"], false, "{report}");
+    assert!(report.get("refused").is_none(), "{report}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("worktree_dir"));
+
+    let moved = call(&mut world.user, "worktrees.move_legacy_dir", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(moved["moved"], true, "{moved}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!text.contains("worktree_dir"), "{text}");
+    assert!(text.contains("location = \"custom\""), "{text}");
+
+    let (_, after, _) = world.on_worktree().await;
+    assert!(under_trees(&after), "{}", after.display());
 }

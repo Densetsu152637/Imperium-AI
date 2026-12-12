@@ -70,7 +70,7 @@ pub use permissions::{
 };
 pub use registry::{
     SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe, describe_key,
-    migrate_local_switch, set_user_setting, setting,
+    LegacyWorktreeDir, migrate_local_switch, move_legacy_worktree_dir, set_user_setting, setting,
 };
 pub use secret_owners::{
     CLOUD_KEY_SECRET, RESERVED_SECRET_PREFIX, SecretUser, cloud_secret, connector_owns,
