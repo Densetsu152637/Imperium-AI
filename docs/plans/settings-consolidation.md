@@ -1,29 +1,29 @@
 # Plan: settings consolidation
 
-Revision: 2026-12-12 (revision 1)
+Revision: 2026-12-12 (revision 2: plan gate findings F1 to F6 applied)
 
 Goals:
-- G1: a worktree location has one global home (Settings → Worktrees, `worktrees.*`). `sessions.worktree_dir` no longer appears in any settings UI, is migrated once into `worktrees.location = custom` / `worktrees.custom_path`, and is still read as a fallback for configs not yet migrated (test: a config with only `sessions.worktree_dir` set resolves to the same folder before and after migration; a config with `worktrees.location` other than `in-repo` and a stale `sessions.worktree_dir` no longer silently ignores it: migration leaves `worktrees.*` as set and clears the stale key with a log line).
+- G1: a worktree location has one global home (Settings → Worktrees, `worktrees.*`). `sessions.worktree_dir` no longer appears in any settings UI. Nothing is rewritten on load: the existing read-time fallback (`settings.rs` `effective_location`, `layers.rs` normalisation) keeps resolving a config that only sets the legacy key to the same folder as today (test, including the `IMPERIUM_SESSIONS__WORKTREE_DIR` env var, project and daemon layers). When the legacy key is set alongside a non-default `worktrees.location`, a config warning names the superseded key (test), and the key is kept. Settings → Worktrees shows a notice while the legacy key is in effect, with a user-initiated "Move to Worktrees settings" action that rewrites the user layer only, disabled with a reason when the key comes from another layer (UI test).
 - G2: the environment's worktree folder is shown as an explicit override: labelled as such, placeholder showing the inherited effective location, hint pointing at Settings → Worktrees (not Sessions); a remote runtime shows a notice instead of silently dropping a typed folder (UI test).
-- G3: every consumer of the worktree location calls one effective-location function (`imperium runtime ncm use` included; `rg "sessions.worktree_dir" crates apps --type rust --type ts` shows only the registry entry, the migration and tests).
+- G3: every consumer of the worktree location calls one resolver: session and writer-subagent worktrees, and `imperium runtime ncm use` (`crates/imperium-cli/src/ncm.rs` `agent_folders`), which gets the resolver's folder set (static prefix of a `custom_path` template, plus environment overrides). `rg -n "sessions.worktree_dir" crates apps` shows only the registry entry, the read-time fallback, protocol docs that now point at `worktrees.*`, and tests.
 - G4: no settings key is editable from two settings panes: MCP and extensions appear only under Connectors; Daemon and Network are one Daemon section that also holds the auto-start option (UI test over the section map).
 - G5: every registry key reaches a sidebar section: `limits`, knowledge, harness, attachments, terminal, voice and context keys get sections or are folded into Agents, Sessions or Media and Voice as the layout below says; `routing.knowledge_model` shows under Knowledge (test: no registry key maps to no section).
-- G6: the three worktree on/off controls (`worktrees.mode`, the new-session "Start in a worktree" switch, the environment's `project_worktrees`) have labels and hints that say what each does and do not share a name; the two download-folder labels match.
+- G6: the three worktree on/off controls have distinct labels and hints that state their effect: the new-session switch "Start in a new worktree", the environment's `project_worktrees` "Use the repositories' existing worktrees", and `worktrees.mode` a label naming it as the default for new sessions (test asserts the three labels are distinct); the two download-folder labels match.
 - G7: docs (`docs/14-projects-and-automation.md` worktrees section, the settings docs) match the code; CI green on the PR.
 
 Scope / non-goals: UI placement, labels, the worktree-location migration and its one resolver. Not in scope: renaming registry keys or unit suffixes (a breaking config change; listed as a later item), making auto-fix worktrees configurable (documented in the Worktrees section hint instead), the environment permissions pane versus the environment config file (both kept; labelled user-private versus repo-shared).
 
 Assumptions: base `origin/experimental` at `734611c4`; settings UI sections come from `apps/desktop/src/settings/sections.ts` (`CONFIG_SECTIONS`) and registry keys in `crates/imperium-config/src/registry.rs`; the audit inventory (root's scratch, summarised below) is accurate for that base.
 
-Relevant paths: `crates/imperium-config/src/{registry.rs,settings.rs}`, `crates/imperium-core/src/{worktrees.rs,state/sessions.rs,autofix.rs}`, `crates/imperium-cli/src/ncm.rs`, `apps/desktop/src/settings/{sections.ts,SettingsWindow.tsx,fields.ts}`, `apps/desktop/src/panels/{EnvironmentRuntimeFields.tsx,NewSessionPanel.tsx}`, `apps/desktop/src/environments/{EnvironmentWindow.tsx,environmentSections.ts}`, `docs/14-projects-and-automation.md`.
+Relevant paths: `crates/imperium-config/src/{registry.rs,settings.rs,layers.rs}`, `crates/imperium-protocol/src/methods/{environments.rs,export.rs}`, `crates/imperium-core/src/{worktrees.rs,state/sessions.rs,autofix.rs}`, `crates/imperium-cli/src/ncm.rs`, `apps/desktop/src/settings/{sections.ts,SettingsWindow.tsx,fields.ts}`, `apps/desktop/src/panels/{EnvironmentRuntimeFields.tsx,NewSessionPanel.tsx}`, `apps/desktop/src/environments/{EnvironmentWindow.tsx,environmentSections.ts}`, `docs/14-projects-and-automation.md`.
 
 ## Node table
 
 | ID | Status | Depends on | Owner | Paths |
 | -- | ------ | ---------- | ----- | ----- |
-| S1 | pending | none | implementer | `crates/imperium-config/src/{registry.rs,settings.rs}`, `crates/imperium-core/src/{worktrees.rs,state/sessions.rs}`, `crates/imperium-cli/src/ncm.rs`, their tests |
-| S2 | pending | S1 | implementer | `apps/desktop/src/panels/{EnvironmentRuntimeFields.tsx,NewSessionPanel.tsx}`, `apps/desktop/src/environments/**`, their tests |
-| S3 | pending | S1 | implementer | `apps/desktop/src/settings/**`, `crates/imperium-config/src/registry.rs` (labels and section hints only), their tests |
+| S1 | pending | none | implementer | `crates/imperium-config/src/{registry.rs,settings.rs,layers.rs}`, `crates/imperium-core/src/{worktrees.rs,state/sessions.rs,environments.rs}`, `crates/imperium-cli/src/ncm.rs`, `crates/imperium-protocol/src/methods/{environments.rs,export.rs}` (docs), their tests |
+| S2 | pending | S1 | implementer | `apps/desktop/src/panels/{EnvironmentRuntimeFields.tsx,NewSessionPanel.tsx}`, `apps/desktop/src/environments/**`, `crates/imperium-protocol/**` and its daemon handler if the inherited location needs a field, their tests |
+| S3 | pending | S1 | implementer | `apps/desktop/src/settings/**`, `crates/imperium-config/src/registry.rs` (labels only), their tests |
 | S4 | pending | S2, S3 | implementer | `docs/**` |
 
 S2 and S3 run in sequence under one implementer (one implementer per feature); the edge set allows either order.
@@ -42,24 +42,24 @@ Ready set: S1. Critical path: S1, S2 or S3, S4.
 
 ## Node S1: one worktree-location resolver and the migration
 
-- Objective: a single `effective_worktree_location(config, environment)` (or the existing `worktrees.rs` function, extended) that every caller uses: session worktrees, writer-subagent worktrees, `imperium runtime ncm use`. Precedence: environment override, then `worktrees.*`, then the migrated `sessions.worktree_dir` fallback, then `<repo>/.worktrees/<branch>`. A one-time migration on config load: when `sessions.worktree_dir` is set and `worktrees.location` is the default `in-repo`, write `worktrees.location = custom` and `worktrees.custom_path = <dir>/{repo}/{branch}`, then clear `sessions.worktree_dir`; when `worktrees.location` is already non-default, clear the stale key and log that it was superseded. Mark `sessions.worktree_dir` hidden in the registry (no UI) with a deprecation description.
-- Acceptance checks: G1, G3; unit tests for each precedence branch and both migration cases; `cargo test -p imperium-config -p imperium-core` covered by CI.
+- Objective: one resolver (extend `worktrees.rs` / `settings.rs` `effective_location`) that every caller uses: session worktrees, writer-subagent worktrees, and `ncm.rs` `agent_folders` (which needs the set of folders agents may write to: the static prefix of a `custom_path` template, plus each environment's override). Precedence: environment override (keeps its own `<dir>/<repo>/<branch>` layout and its `valid_worktree_dir` check; it does not take `worktrees.location` templates; document this), then `worktrees.*`, then the existing read-time `sessions.worktree_dir` fallback (only while `worktrees.location` is the default `in-repo`), then `<repo>/.worktrees/<branch>`. No write on load. Hide `sessions.worktree_dir` from the settings UI (registry flag or the UI's exclusion list) with a deprecation description; emit a config warning, through the existing config-warning path, when it is set alongside a non-default `worktrees.location`; add the user-initiated move action's backend (rewrite the user layer only; report which layer supplies the key so the UI can disable it). Update the protocol method docs that still name the global `sessions.worktree_dir`.
+- Acceptance checks: G1, G3; unit tests for each precedence branch, the warning, the move action (user layer, and refused for env-var, project and daemon layers), and `agent_folders` with a templated `custom_path` and an environment override; `cargo test -p imperium-config -p imperium-core -p imperium-cli` covered by CI.
 - Outcome:
-- Handoff notes: user-only settings stay user-only (`userOnlySettings.ts`); the migration must not write project config.
+- Handoff notes: user-only settings stay user-only (`userOnlySettings.ts`); nothing writes project or daemon config; `{trees}/` and trailing-slash normalisation in `layers.rs` must keep working.
 
 ## Node S2: environment window and new-session labels
 
 - Objective: the environment's folder becomes "Worktree folder override" with the effective inherited location as placeholder (from S1's resolver, through whatever protocol field already carries environment info, or a small addition) and a hint naming Settings → Worktrees; remote runtime shows a notice instead of dropping a typed value on create. Rename "Project worktrees" to a label that says it lets sessions use the repositories' existing worktrees; make the new-session switch's hint say it creates a new worktree for this session.
 - Acceptance checks: G2, G6 (environment and new-session parts); component tests.
 - Outcome:
-- Handoff notes: if the inherited location needs a protocol change, bump the protocol minor version per the repository's convention and note it.
+- Handoff notes: if the inherited location needs a protocol change (for example an `effective_worktree_dir` on environment info), add it in `imperium-protocol` with its daemon handler and bump the protocol minor version per the repository's convention.
 
 ## Node S3: settings sections
 
-- Objective: rework `CONFIG_SECTIONS` and the settings sidebar to this layout: General (appearance, chat), Notifications, Keyboard, Daemon (merged with Network, plus auto-start), Sessions (archive, resume, checkpoints, attachments, terminal), Worktrees, Agents (steps, harness, context, limits), Knowledge (including `routing.knowledge_model`), Models (models, routing, runtimes, hardware), Memory, Connectors (MCP, extensions, plugins; remove their separate sections), Permissions and Budgets, GitHub, Media and Voice, Pets, API, Data. Align the two download-folder labels. Add a test that every registry key maps to exactly one section.
+- Objective: today a registry key's section is its first key segment (`registry.rs` `SettingDef::section()`), and `SettingsWindow.tsx` filters entries by `entry.section === id`. Add a UI-side pane map in `sections.ts` (registry section → pane id, many to one) and make the sidebar, the pane filter and search use it, so keys keep their names and sections. Panes: General (appearance, chat), Notifications, Keyboard, Daemon (daemon and network sections, plus the auto-start app setting), Sessions (sessions, resume, checkpoints, attachments, terminal), Worktrees, Agents (agents, steps, harness, context, limits), Knowledge (knowledge, plus `routing.knowledge_model` through a per-key override in the same map), Models (models, routing, runtimes, hardware), Memory, Connectors (mcp, extensions, plugins; their separate panes removed), Permissions and Budgets, GitHub, Media and Voice (media, voice), Pets, API, Data. Align the two download-folder labels in the registry. Add a TypeScript test over the full registry key list (the entries payload fixture) that every key maps to exactly one pane and that search finds it.
 - Acceptance checks: G4, G5, G6 (download labels); settings tests.
 - Outcome:
-- Handoff notes: keys are not renamed; only their section and labels change. Settings search must still find every key.
+- Handoff notes: keys and their registry sections are not renamed; only the UI mapping and labels change. Settings search (`SettingsWindow.tsx` search over `CONFIG_SECTIONS[entry.section]`) must resolve through the pane map.
 
 ## Node S4: documentation
 
