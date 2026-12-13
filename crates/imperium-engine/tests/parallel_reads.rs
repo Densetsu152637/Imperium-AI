@@ -1014,8 +1014,7 @@ async fn run_web(
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
     to_the_end(&mut events).await;
-    let results = tool_messages(&fake.requests.lock().unwrap()[1]);
-    results
+    tool_messages(&fake.requests.lock().unwrap()[1])
 }
 
 #[tokio::test]
@@ -1159,14 +1158,13 @@ async fn run_fetches(
                 if let Some(check) = at_question.take() {
                     check(&arrivals.lock().unwrap());
                 }
-                session.respond(request_id, answer.clone()).unwrap();
+                session.respond(request_id, answer).unwrap();
             }
             SessionEvent::TurnCompleted { .. } => break,
             _ => {}
         }
     }
-    let results = tool_messages(&fake.requests.lock().unwrap()[1]);
-    results
+    tool_messages(&fake.requests.lock().unwrap()[1])
 }
 
 /// `localhost` is not an allowed domain (`127.0.0.1` is) but reaches the same local site.
