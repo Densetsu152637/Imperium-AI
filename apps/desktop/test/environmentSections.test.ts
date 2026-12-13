@@ -16,7 +16,10 @@ import {
   saveTarget,
   sectionsFor,
   type EnvironmentSectionId,
+  WORKTREE_LABELS,
+  remoteWorktreeNotice,
   worktreeDirDraft,
+  worktreeOverridePlaceholder,
 } from "../src/environments/environmentSections.ts";
 
 const ids = (kind: { creating: boolean; builtin: boolean }) => sectionsFor(kind).map((section) => section.id);
@@ -161,9 +164,37 @@ test("the worktrees folder is trimmed, and a change is only what differs from th
   assert.deepEqual(worktreeDirDraft("/work/trees", ""), { changed: true, value: "" });
 });
 
-test("the environment window shows and sends the worktrees folder beside the project worktrees switch", () => {
+test("the environment window shows and sends the worktree folder override beside the existing-worktrees switch", () => {
   const fields = read("panels/EnvironmentRuntimeFields.tsx");
-  assert.ok(fields.indexOf('label="Project worktrees"') < fields.indexOf('label="Worktrees folder"'));
+  assert.ok(fields.indexOf("label={WORKTREE_LABELS.projectWorktrees}") < fields.indexOf("label={WORKTREE_LABELS.override}"));
+  assert.match(fields, /placeholder=\{worktreeOverridePlaceholder\(inheritedWorktreePath\)\}/);
+  assert.match(fields, /remoteWorktreeNotice\(isRemote\(draft\), worktreeDir\)/);
   const window = read("environments/EnvironmentWindow.tsx");
   assert.match(window, /worktree_dir: worktreeDir\.trim\(\)/);
+  // The placeholder is the location the daemon's resolver reports.
+  assert.match(window, /"worktrees\.location"/);
+  assert.match(window, /inheritedWorktreePath=\{inheritedWorktreePath\}/);
+  const newSession = read("panels/NewSessionPanel.tsx");
+  assert.match(newSession, /label=\{WORKTREE_LABELS\.newSession\}/);
+});
+
+test("the worktree folder override is labelled as one, inherits Settings → Worktrees, and says so on a remote runtime", () => {
+  assert.equal(WORKTREE_LABELS.override, "Worktree folder override");
+  assert.match(WORKTREE_LABELS.overrideHint, /Settings → Worktrees/);
+  assert.doesNotMatch(WORKTREE_LABELS.overrideHint, /Settings → Sessions/);
+  assert.equal(worktreeOverridePlaceholder("<repo>/.worktrees/<branch>"), "Inherited: <repo>/.worktrees/<branch>");
+  assert.match(worktreeOverridePlaceholder(null), /Settings → Worktrees/);
+  assert.equal(remoteWorktreeNotice(false, "/trees"), null);
+  assert.match(remoteWorktreeNotice(true, " /trees ") ?? "", /\/trees is not saved/);
+  assert.ok(remoteWorktreeNotice(true, ""));
+});
+
+test("the three worktree controls have distinct labels that say what each does", () => {
+  const registry = readFileSync(new URL("../../../crates/imperium-config/src/registry.rs", import.meta.url), "utf8");
+  const mode = /choice\("worktrees\.mode", "([^"]+)"/.exec(registry)?.[1];
+  assert.ok(mode && /new sessions/.test(mode), mode);
+  assert.equal(WORKTREE_LABELS.newSession, "Start in a new worktree");
+  assert.equal(WORKTREE_LABELS.projectWorktrees, "Use the repositories' existing worktrees");
+  assert.match(WORKTREE_LABELS.newSessionHint, /new git worktree/);
+  assert.equal(new Set([mode, WORKTREE_LABELS.newSession, WORKTREE_LABELS.projectWorktrees]).size, 3);
 });

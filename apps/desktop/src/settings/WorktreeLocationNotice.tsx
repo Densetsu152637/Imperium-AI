@@ -6,21 +6,21 @@ import { useCallback, useEffect, useState } from "react";
 import type { WorktreesLocationResult } from "@imperium/protocol";
 import { Notice } from "../components/Notice";
 import { Row } from "../components/SettingsRow";
-import { userCaller } from "../daemon/userCall";
+import type { DaemonClient } from "@imperium/client";
+import { callAsUser } from "../daemon/userCall";
 import { legacyNotice } from "./worktreeLocation";
 
-export function WorktreeLocationNotice({ onMoved }: { onMoved: () => void }) {
+export function WorktreeLocationNotice({ client, onMoved }: { client: DaemonClient; onMoved: () => void }) {
   const [result, setResult] = useState<WorktreesLocationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [moving, setMoving] = useState(false);
 
   const load = useCallback((move: boolean) => {
     setError(null);
-    return userCaller
-      .call<WorktreesLocationResult>("worktrees.location", { move_legacy: move })
+    return callAsUser<WorktreesLocationResult>(client, "worktrees.location", { move_legacy: move })
       .then(setResult)
       .catch((reason: unknown) => setError(String(reason instanceof Error ? reason.message : reason)));
-  }, []);
+  }, [client]);
   useEffect(() => void load(false), [load]);
 
   const notice = legacyNotice(result);

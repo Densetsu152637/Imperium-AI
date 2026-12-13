@@ -197,7 +197,7 @@ export function SettingsWindow(props: Props) {
       if (id === "worktrees")
         return (
           <>
-            <WorktreeLocationNotice onMoved={loadConfig} />
+            <WorktreeLocationNotice client={client} onMoved={loadConfig} />
             {rows}
           </>
         );
