@@ -198,6 +198,16 @@ pub struct LocalModelRow {
     /// this model off. A model runs when `own_enabled` and the global switch are both on.
     #[serde(default = "yes")]
     pub own_enabled: bool,
+    /// The runtime's overhead beside the weights and the KV cache, as the planner works it out
+    /// at a context of `n` tokens: `max(512 MiB, overhead_base_bytes + overhead_bytes_per_token
+    /// × n)`. Absent when the header gives neither the embedding width nor the vocabulary (the
+    /// overhead is then a flat 512 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub overhead_base_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub overhead_bytes_per_token: Option<u64>,
     /// Layers whose expert tensors stay in RAM (`--n-cpu-moe`): what the loaded server uses, or
     /// what loading it now would (its `cpu_moe_layers` setting, `auto` resolved). Absent for
     /// none.
@@ -888,6 +898,16 @@ pub struct HfVariant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub context_trained: Option<u32>,
+    /// The runtime's overhead beside the weights and the KV cache, as the planner works it out
+    /// at a context of `n` tokens: `max(512 MiB, overhead_base_bytes + overhead_bytes_per_token
+    /// × n)`. Absent when the header gives neither the embedding width nor the vocabulary (the
+    /// overhead is then a flat 512 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub overhead_base_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub overhead_bytes_per_token: Option<u64>,
     /// Estimated KV cache, in bytes, at `kv_context` tokens with an f16 cache; absent when it
     /// could not be worked out (`kv_reason` says why).
     #[serde(default, skip_serializing_if = "Option::is_none")]

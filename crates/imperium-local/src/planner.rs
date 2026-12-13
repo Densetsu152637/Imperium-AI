@@ -29,17 +29,26 @@ const CONTEXT_BUFFER_BYTES: u64 = 2 * 4;
 /// embedding width nor the vocabulary. [`Footprint::calibrated`] corrects it per model and
 /// split from measurements.
 pub fn runtime_overhead(context: u64, embedding: Option<u64>, vocab: Option<u64>) -> u64 {
-    let (Some(embedding), Some(vocab)) = (embedding, vocab) else {
+    let Some((base, per_token)) = overhead_terms(embedding, vocab) else {
         return RUNTIME_OVERHEAD_BYTES;
     };
-    let logits = UBATCH_TOKENS.saturating_mul(vocab).saturating_mul(4);
-    let buffers = context
-        .saturating_mul(embedding)
-        .saturating_mul(CONTEXT_BUFFER_BYTES);
-    BASE_OVERHEAD_BYTES
-        .saturating_add(logits)
-        .saturating_add(buffers)
+    base.saturating_add(context.saturating_mul(per_token))
         .max(RUNTIME_OVERHEAD_BYTES)
+}
+
+/// The two terms of [`runtime_overhead`], for a client to work it out at any context as
+/// `max(RUNTIME_OVERHEAD_BYTES, base + per_token × context)`: the base (the fixed part and the
+/// logits of one step) and the bytes each token of context adds. `None` when the header gives
+/// neither the embedding width nor the vocabulary (the overhead is then the flat figure).
+pub fn overhead_terms(embedding: Option<u64>, vocab: Option<u64>) -> Option<(u64, u64)> {
+    let (Some(embedding), Some(vocab)) = (embedding, vocab) else {
+        return None;
+    };
+    let logits = UBATCH_TOKENS.saturating_mul(vocab).saturating_mul(4);
+    Some((
+        BASE_OVERHEAD_BYTES.saturating_add(logits),
+        embedding.saturating_mul(CONTEXT_BUFFER_BYTES),
+    ))
 }
 
 /// Assumed when a header lacks what the KV estimate needs: a fifth of the weights.
@@ -599,6 +608,20 @@ mod tests {
             Footprint::of(&model, &launch(32_768)).overhead_bytes,
             RUNTIME_OVERHEAD_BYTES
         );
+    }
+
+    #[test]
+    fn the_overhead_terms_reproduce_the_runtime_overhead() {
+        let (embedding, vocab) = (Some(2048), Some(151_936));
+        let (base, per_token) = overhead_terms(embedding, vocab).unwrap();
+        for context in [4096, 65_536] {
+            assert_eq!(
+                (base + per_token * context).max(RUNTIME_OVERHEAD_BYTES),
+                runtime_overhead(context, embedding, vocab),
+                "{context}"
+            );
+        }
+        assert_eq!(overhead_terms(Some(2048), None), None);
     }
 
     #[test]
