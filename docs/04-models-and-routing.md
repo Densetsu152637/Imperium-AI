@@ -405,6 +405,16 @@ everyone reads, instead of one private copy per user:
   `<machine>/runtimes/llama.cpp/<ref>` for every user, with an administrator prompt to follow
   that names the release and that folder (`runtime.check_update`'s `target` is `machine`), or
   for this user only and why.
+- **Rollback only when asked.** A release older than the machine-wide build in use (the pinned
+  release an older Imperium installs, say) goes machine-wide only when the user asked to roll
+  that build back for every user: `imperium runtime install --rollback` (`runtime.install` with
+  `rollback: true`), whose approval says *rolls the machine-wide llama.cpp back from (newer) to
+  (release) ... for every user* and whose administrator prompt shows `--rollback`. Without it
+  the build is installed for this user only, no administrator is asked, and the message says
+  *the machine-wide build (newer) is newer*; the approval says so before anything is downloaded.
+  The same rule holds when the daemon may write the machine-wide folder itself, and the elevated
+  run refuses an older release without `--rollback` (exit 3). `runtime.update` and the app only
+  ever install a newer release.
 - **Install and update.** `runtime.install` and `runtime.update` (Imperium's own build) download,
   verify and smoke-test the build as the user, exactly as above, in
   `<data>/runtimes/machine-staging`, keeping the verified release archives. The build then goes
@@ -427,15 +437,20 @@ everyone reads, instead of one private copy per user:
 - **What the elevated run trusts: nothing from the user's side.** Its command line names only
   the release (`b<digits>`), the build (`<os>-<arch>-<backend>`), the machine-wide folder, which
   must be exactly the one it works out itself (never the `ProgramFiles` variable), and the folder
-  the archives were downloaded to, plus `--rollback` when the release is older than the
-  machine-wide build in use: without it such a release is refused (exit 3), so an older build
-  with a known flaw is never put in place for every account without the prompt saying so (the
-  daemon adds the flag, and logs a warning, only when the install asks for an older release). It
+  the archives were downloaded to, plus `--rollback` when the user asked to roll the machine-wide
+  build back to this older release: without it such a release is refused (exit 3), so an older
+  build with a known flaw is never put in place for every account without the user asking and
+  the prompt saying so (the daemon adds the flag, and logs a warning, only for a rollback the
+  user asked for, never because the release happens to be older). It
   reads the release's asset list and SHA-256 digests from GitHub's API itself, over TLS with a
   client that takes nothing from the user's settings, which a program of the same account could
   change: no proxy (neither the `*_PROXY` variables nor the system setting), only the certificate
   authorities built into Imperium (never the user's or the system's certificate stores), `https`
-  only, redirects only to `api.github.com` (at most three), and time limits. It picks the build's
+  only, redirects only to `api.github.com` (at most three), and time limits. So behind a proxy
+  that blocks direct connections, or offline, the elevated run cannot read the release (exit 6)
+  and nothing goes machine-wide: the install says *the elevated install could not read
+  llama.cpp's release from GitHub (it contacts api.github.com directly and ignores proxies...)*
+  and keeps the build for this user only. It picks the build's
   assets from that list, copies each archive (opened without following a link at its name, and checked to be that file once open) into an
   administrators-only staging folder beside the releases while hashing it, refuses any whose
   digest differs from the release's, and unpacks the build there from those copies itself, with

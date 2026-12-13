@@ -793,6 +793,12 @@ pub struct RuntimeInstallParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pack: Option<String>,
+    /// The user asked to roll the machine-wide llama.cpp back for every user of the computer
+    /// (`imperium runtime install --rollback`). Without it, a release older than the
+    /// machine-wide build in use is installed for this user only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub rollback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -205,7 +205,7 @@ mod tests {
         Place, Verdict, activate, fetch_approved, fetch_latest, install_first_working,
         install_first_working_at, installed_refs, pack_dir_in, read_active, server_path, use_build,
     };
-    use crate::runtime_shared::{Elevation, Placed, Promotion, install_for_machine};
+    use crate::runtime_shared::{Elevation, Placed, PromoteError, Promotion, install_for_machine};
 
     fn exe() -> String {
         format!("llama-server{}", std::env::consts::EXE_SUFFIX)
@@ -876,6 +876,17 @@ mod tests {
         marker: &str,
         elevate: Elevation,
     ) -> Placed {
+        install_machine_wide_as(roots, tag, marker, elevate, false).await
+    }
+
+    /// [`install_machine_wide`], saying whether the user asked for a rollback.
+    async fn install_machine_wide_as(
+        roots: &Roots,
+        tag: &str,
+        marker: &str,
+        elevate: Elevation,
+        rollback: bool,
+    ) -> Placed {
         let (_, release) = serve_cpu(tag, marker).await;
         install_for_machine(
             &reqwest::Client::new(),
@@ -885,9 +896,70 @@ mod tests {
             &accept_all,
             &|_, _, _| {},
             elevate,
+            rollback,
         )
         .await
         .unwrap()
+    }
+
+    /// An older release goes machine-wide only when the user asked to roll the machine-wide
+    /// build back; otherwise it is installed for this user only and says why, and no
+    /// administrator is asked.
+    #[tokio::test]
+    async fn an_older_release_goes_machine_wide_only_as_a_rollback_the_user_asked_for() {
+        let data = tempfile::tempdir().unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            shared: Some(machine.path().to_path_buf()),
+            shared_trusted: true,
+            user: data.path().to_path_buf(),
+        };
+        install_machine_wide(&roots, "b12900", "new", NEVER_ELEVATE()).await;
+        let placed = install_machine_wide(&roots, "b12180", "old", NEVER_ELEVATE()).await;
+        assert!(!placed.shared, "{}", placed.note);
+        assert!(
+            placed.note.contains("for this user only"),
+            "{}",
+            placed.note
+        );
+        assert!(
+            placed.note.contains("machine-wide build b12900 is newer"),
+            "{}",
+            placed.note
+        );
+        assert!(placed.installed.server.starts_with(data.path()));
+        assert_eq!(read_active(machine.path()).unwrap().release, "b12900");
+        assert_eq!(read_active(data.path()).unwrap().release, "b12180");
+        // Asked for, the machine-wide build is rolled back (here without a prompt: the folder
+        // is writable).
+        let placed = install_machine_wide_as(&roots, "b12180", "old", NEVER_ELEVATE(), true).await;
+        assert!(placed.shared, "{}", placed.note);
+        assert_eq!(read_active(machine.path()).unwrap().release, "b12180");
+        assert_eq!(std::fs::read(&placed.installed.server).unwrap(), b"old");
+    }
+
+    fn github_unreachable(_: &Promotion) -> Result<(), String> {
+        Err(PromoteError::describe_exit(6))
+    }
+
+    /// When the elevated run cannot reach GitHub (a proxy, offline), the install says that it
+    /// contacts api.github.com directly, ignoring proxies, and that it stayed this user's.
+    #[tokio::test]
+    async fn an_elevated_run_without_github_says_it_ignores_proxies() {
+        let data = tempfile::tempdir().unwrap();
+        let blocker = data.path().join("not-a-folder");
+        std::fs::write(&blocker, "").unwrap();
+        let roots = Roots {
+            shared: Some(blocker.join("Imperium")),
+            shared_trusted: false,
+            user: data.path().to_path_buf(),
+        };
+        let placed =
+            install_machine_wide(&roots, "b12900", "mine", elevation(github_unreachable)).await;
+        assert!(!placed.shared);
+        for said in ["api.github.com", "ignores proxies", "for this user only"] {
+            assert!(placed.note.contains(said), "{said}: {}", placed.note);
+        }
     }
 
     #[tokio::test]
@@ -989,6 +1061,7 @@ mod tests {
             &accept_all,
             &|_, _, _| {},
             NEVER_ELEVATE(),
+            false,
         )
         .await
         .unwrap_err();

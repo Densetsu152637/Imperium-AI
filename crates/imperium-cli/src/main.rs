@@ -880,6 +880,11 @@ enum RuntimeCommand {
         /// Approve the download without asking.
         #[arg(long)]
         yes: bool,
+        /// Roll the machine-wide llama.cpp back to this (older) release for every user of the
+        /// computer, after an administrator prompt. Without it, a release older than the
+        /// machine-wide build in use is installed for you only.
+        #[arg(long)]
+        rollback: bool,
     },
     /// Update llama.cpp to its latest release: downloads it beside the build in use, verified
     /// against the release's SHA-256 digests, checks that it starts and sees the GPU, then
@@ -1242,8 +1247,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Command::Runtime {
-            command: RuntimeCommand::Install { pack, yes },
-        } => local::install_runtime(pack, yes),
+            command:
+                RuntimeCommand::Install {
+                    pack,
+                    yes,
+                    rollback,
+                },
+        } => local::install_runtime(pack, yes, rollback),
         Command::Runtime {
             command: RuntimeCommand::Update { yes },
         } => local::update_runtime(yes),

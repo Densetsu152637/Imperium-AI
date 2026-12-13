@@ -730,6 +730,8 @@ async fn run_update(
                 &verify,
                 &progress,
                 ELEVATE_WITH_HELPER,
+                // An update installs only a newer release: never a rollback.
+                false,
             )
             .await
             .map_err(|error| error.to_string())?;

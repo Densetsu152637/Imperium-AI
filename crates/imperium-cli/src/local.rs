@@ -464,7 +464,9 @@ fn approve_release(
     release: &imperium_local::runtime::Release,
     packs: &[String],
     destination: &Result<std::path::PathBuf, String>,
+    machine_wide_newer: &dyn Fn(&str) -> Option<String>,
     yes: bool,
+    rollback: bool,
 ) -> anyhow::Result<bool> {
     let planned = plan(release, packs, GITHUB_API)
         .with_context(|| format!("llama.cpp {} cannot be installed here", release.tag_name))?;
@@ -479,29 +481,62 @@ fn approve_release(
     for digest in &planned.digests {
         println!("  {digest}");
     }
-    match destination {
-        Ok(dir) => println!(
-            "It goes machine-wide in {}, for every user of this computer: an administrator              prompt follows, naming llama.cpp {} and that folder (declined, it is installed for              you only)",
-            dir.join(&planned.release).display(),
-            planned.release
-        ),
-        Err(why) => println!("It is installed for you only ({why})"),
-    }
+    println!(
+        "{}",
+        where_it_goes(
+            &planned.release,
+            destination,
+            machine_wide_newer(&planned.release).as_deref(),
+            rollback
+        )
+    );
     crate::vllm::confirm("Download and install it?", yes)
+}
+
+/// Where installing `release` puts it, for the approval: machine-wide in `destination` (after an
+/// administrator prompt), as a rollback of the machine-wide build for every user when that
+/// build (`machine_newer`) is newer and the user asked for one (`rollback`), else for this user
+/// only and why.
+fn where_it_goes(
+    release: &str,
+    destination: &Result<std::path::PathBuf, String>,
+    machine_newer: Option<&str>,
+    rollback: bool,
+) -> String {
+    match (destination, machine_newer) {
+        (Err(why), _) => format!("It is installed for you only ({why})"),
+        (Ok(dir), Some(newer)) if rollback => format!(
+            "It rolls the machine-wide llama.cpp back from {newer} to {release} in {}, for every \
+             user of this computer: an administrator prompt follows, naming llama.cpp {release}, \
+             that folder and --rollback (declined, it is installed for you only)",
+            dir.join(release).display()
+        ),
+        (Ok(_), Some(newer)) => format!(
+            "The machine-wide build {newer} is newer, so it is installed for you only (to roll \
+             the machine-wide build back for every user, add --rollback)"
+        ),
+        (Ok(dir), None) => format!(
+            "It goes machine-wide in {}, for every user of this computer: an administrator \
+             prompt follows, naming llama.cpp {release} and that folder (declined, it is \
+             installed for you only)",
+            dir.join(release).display()
+        ),
+    }
 }
 
 /// `imperium runtime install`: shows what would be downloaded and asks here, then the daemon
 /// downloads, verifies, installs and switches to it (`runtime.install`, answered only to a
 /// process of the user's own on its local socket), so nothing is written by this command itself.
-pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
+pub fn install_runtime(pack: Option<String>, yes: bool, rollback: bool) -> anyhow::Result<()> {
     refuse_for_agents("installing the llama.cpp runtime")?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     refuse_while_local_off(&settings, "installing the llama.cpp runtime")?;
     let hardware = probe(&settings.hardware);
-    let destination = imperium_local::runtime_shared::machine_wide_offer(
-        &imperium_local::runtime::Roots::of(&paths),
-    );
+    let roots = imperium_local::runtime::Roots::of(&paths);
+    let destination = imperium_local::runtime_shared::machine_wide_offer(&roots);
+    let machine_wide_newer =
+        |release: &str| imperium_local::runtime_shared::machine_wide_newer(&roots, release);
     let packs = match &pack {
         Some(pack) => vec![pack.clone()],
         None => update_packs(&settings.runtime.llamacpp.backend, &hardware),
@@ -511,14 +546,22 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()?;
         let release = offered_release(&http).await?;
-        if !approve_release(&release, &packs, &destination, yes)? {
+        if !approve_release(
+            &release,
+            &packs,
+            &destination,
+            &machine_wide_newer,
+            yes,
+            rollback,
+        )? {
             println!("Nothing was downloaded.");
             return Ok(());
         }
         let (mut client, _) = connect().await?;
         // Exactly the release that was shown is installed. When the latest has no build that
         // runs here, the pinned release is a different download: it is shown and asked again.
-        let mut job = install_in_daemon(&mut client, &release.tag_name, pack.clone()).await?;
+        let mut job =
+            install_in_daemon(&mut client, &release.tag_name, pack.clone(), rollback).await?;
         if job.state == "failed" && release.tag_name != llama_cpp_ref() {
             println!(
                 "llama.cpp {} could not be installed here: {}",
@@ -528,11 +571,18 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
             let pinned = fetch_release(&http, GITHUB_API, llama_cpp_ref())
                 .await
                 .context("could not read llama.cpp's pinned release from GitHub")?;
-            if !approve_release(&pinned, &packs, &destination, yes)? {
+            if !approve_release(
+                &pinned,
+                &packs,
+                &destination,
+                &machine_wide_newer,
+                yes,
+                rollback,
+            )? {
                 println!("Nothing more was downloaded.");
                 return Ok(());
             }
-            job = install_in_daemon(&mut client, &pinned.tag_name, pack).await?;
+            job = install_in_daemon(&mut client, &pinned.tag_name, pack, rollback).await?;
         }
         if job.state == "failed" {
             anyhow::bail!(
@@ -559,11 +609,13 @@ async fn install_in_daemon(
     client: &mut imperium_client::Client,
     release: &str,
     pack: Option<String>,
+    rollback: bool,
 ) -> anyhow::Result<RuntimeInstallJob> {
     let job = client
         .call::<RuntimeInstall>(RuntimeInstallParams {
             release: release.to_string(),
             pack,
+            rollback,
         })
         .await?;
     follow(client, job).await
@@ -608,7 +660,9 @@ pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
         }
         match (check.target.as_str(), &check.target_dir) {
             ("machine", Some(dir)) => println!(
-                "It goes machine-wide in {dir}, for every user of this computer: an administrator                  prompt follows, naming llama.cpp {latest} and that folder (declined, it is                  installed for you only); the build in use is kept for rollback"
+                "It goes machine-wide in {dir}, for every user of this computer: an administrator \
+                 prompt follows, naming llama.cpp {latest} and that folder (declined, it is \
+                 installed for you only); the build in use is kept for rollback"
             ),
             ("beside", Some(dir)) => println!(
                 "It goes in a new folder beside yours ({dir}); your folder is left as it is and \
@@ -682,6 +736,26 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The approval says a rollback rolls the machine-wide build back for every user, and that
+    /// an older release without one is installed for this user only.
+    #[test]
+    fn the_approval_names_a_machine_wide_rollback() {
+        let dir: Result<std::path::PathBuf, String> = Ok("machine".into());
+        let text = where_it_goes("b100", &dir, Some("b200"), true);
+        assert!(text.contains("rolls the machine-wide llama.cpp back from b200 to b100"));
+        assert!(text.contains("for every user") && text.contains("--rollback"));
+        let text = where_it_goes("b100", &dir, Some("b200"), false);
+        assert!(text.contains("b200 is newer, so it is installed for you only"));
+        let text = where_it_goes("b300", &dir, None, false);
+        assert!(text.starts_with("It goes machine-wide in"), "{text}");
+        assert!(!text.contains("  "), "{text}");
+        let none: Result<std::path::PathBuf, String> = Err("per-user Imperium".into());
+        assert_eq!(
+            where_it_goes("b100", &none, Some("b200"), true),
+            "It is installed for you only (per-user Imperium)"
+        );
+    }
 
     #[test]
     fn installs_and_setups_are_refused_while_local_models_are_off() {

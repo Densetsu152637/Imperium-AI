@@ -1002,6 +1002,7 @@ pub(crate) async fn install_runtime(
     state: Arc<DaemonState>,
     approved: String,
     pack: Option<String>,
+    rollback: bool,
 ) -> Result<RuntimeInstallJob, ErrorObject> {
     require_local_on(&state, "installing the llama.cpp runtime")?;
     if !valid_ref(&approved) {
@@ -1068,7 +1069,9 @@ pub(crate) async fn install_runtime(
             .unwrap_or_default();
         let result = match fetch_approved(&http, GITHUB_API, &approved).await {
             Ok(release) => {
-                // Machine-wide after one administrator prompt, else for this user only.
+                // Machine-wide after one administrator prompt, else for this user only; a
+                // release older than the machine-wide build only when the user asked to roll
+                // it back.
                 install_for_machine(
                     &http,
                     &release,
@@ -1077,6 +1080,7 @@ pub(crate) async fn install_runtime(
                     &smoke_test(&hardware, false),
                     &progress,
                     ELEVATE_WITH_HELPER,
+                    rollback,
                 )
                 .await
             }

@@ -56,7 +56,10 @@ pub enum PromoteError {
     Mismatch(String),
     #[error("{0}: {1}")]
     Io(String, std::io::Error),
-    #[error("llama.cpp's release could not be read: {0}")]
+    #[error(
+        "llama.cpp's release could not be read from api.github.com (contacted directly, \
+         ignoring proxies): {0}"
+    )]
     Release(String),
     #[error("the machine-wide folder is not administrators-only: {0}")]
     Untrusted(String),
@@ -89,7 +92,10 @@ impl PromoteError {
                   machine-wide"
                 .into(),
             5 => "the elevated install could not write the machine-wide folder".into(),
-            6 => "the elevated install could not read llama.cpp's release from GitHub".into(),
+            6 => "the elevated install could not read llama.cpp's release from GitHub (it \
+                  contacts api.github.com directly and ignores proxies, so behind a proxy or \
+                  offline nothing can be installed machine-wide)"
+                .into(),
             7 => "the machine-wide folder can be changed by accounts other than administrators"
                 .into(),
             code => format!("the elevated install failed (exit code {code})"),
@@ -360,13 +366,16 @@ fn not_plain(path: &Path) -> std::io::Error {
 /// unless it matches the digest `selection` gives (the release's, as GitHub lists it), and the
 /// build is unpacked there from those copies. Nothing else from `archives` is read. A build of
 /// the same release already there is kept when identical, else replaced atomically
-/// ([`place_build`]). On any failure the staging folder is removed and the build in use (and
-/// `active.json`) is left as it was.
+/// ([`place_build`]). A release older than the machine-wide build in use is refused unless
+/// `rollback` says the user asked to roll it back (read once the folder is secured, so from a
+/// file only administrators could have written). On any failure the staging folder is removed
+/// and the build in use (and `active.json`) is left as it was.
 pub fn promote(
     selection: &Selection,
     archives: &Path,
     machine_dir: &Path,
     secure: Secure,
+    rollback: bool,
 ) -> Result<PathBuf, PromoteError> {
     check_selection(selection)?;
     if !archives.is_absolute() {
@@ -378,6 +387,12 @@ pub fn promote(
     let runtimes = machine_dir.join("runtimes");
     create_dirs(&runtimes)?;
     secure(&runtimes).map_err(PromoteError::Untrusted)?;
+    if !rollback && let Some(active) = older_than_active(machine_dir, release) {
+        return Err(PromoteError::Request(format!(
+            "{release} is older than the machine-wide llama.cpp in use ({active}); an older \
+             release goes machine-wide only as a rollback ({ROLLBACK_ARG})"
+        )));
+    }
     let releases = releases_root(machine_dir);
     create_dirs(&releases)?;
     let target = pack_dir_in(machine_dir, release, pack);
@@ -513,7 +528,8 @@ fn readable_by_all(file: &Path) -> Result<(), PromoteError> {
 /// What one elevated run puts machine-wide: `pack` of `release` into the machine-wide folder
 /// `to`, from the downloaded archives in `archives`. This is the whole command line, so the
 /// administrator prompt's details name the release and where it goes, and say `--rollback`
-/// when `release` is older than the machine-wide build in use (refused without it).
+/// when the user asked to roll the machine-wide build back to the older `release` (an older
+/// release is refused without it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Promotion {
     pub release: String,
@@ -581,6 +597,12 @@ pub const ROLLBACK_ARG: &str = "--rollback";
 /// The number of a `b<digits>` release ([`valid_ref`]), which orders releases.
 fn release_number(release: &str) -> Option<u64> {
     release.strip_prefix('b')?.parse().ok()
+}
+
+/// The machine-wide build in use when it is newer than `release`: installing `release` then
+/// goes machine-wide only as a rollback the user asked for, else for this user only.
+pub fn machine_wide_newer(roots: &Roots, release: &str) -> Option<String> {
+    older_than_active(roots.readable_shared()?, release)
 }
 
 /// The machine-wide build in use in `machine_dir` when `release` is older than it.
@@ -695,24 +717,10 @@ fn helper(
             machine_dir.display()
         )));
     }
-    // A release older than the one in use (a build with a known flaw, say) only with
-    // `--rollback`, which the administrator prompt shows. The folder is secured first, so the
-    // build in use is read from a file only administrators could have written.
-    let runtimes = machine_dir.join("runtimes");
-    if runtimes.is_dir() {
-        secure(&runtimes).map_err(PromoteError::Untrusted)?;
-    }
-    if let Some(active) = older_than_active(&machine_dir, &promotion.release) {
-        if !promotion.rollback {
-            return Err(PromoteError::Request(format!(
-                "{} is older than the machine-wide llama.cpp in use ({active}); an older \
-                 release is installed only with {ROLLBACK_ARG}",
-                promotion.release
-            )));
-        }
+    if promotion.rollback {
         eprintln!(
-            "imperium-core {HELPER_ARG}: rolling the machine-wide llama.cpp back from {active} \
-             to {} ({ROLLBACK_ARG})",
+            "imperium-core {HELPER_ARG}: rolling the machine-wide llama.cpp back to {} \
+             ({ROLLBACK_ARG})",
             promotion.release
         );
     }
@@ -729,7 +737,15 @@ fn helper(
             promotion.release, promotion.pack
         ))
     })?;
-    promote(&selection, &promotion.archives, &machine_dir, secure)
+    // A release older than the one in use (a build with a known flaw, say) only with
+    // `--rollback`, which the administrator prompt shows ([`promote`] refuses it otherwise).
+    promote(
+        &selection,
+        &promotion.archives,
+        &machine_dir,
+        secure,
+        promotion.rollback,
+    )
 }
 
 /// How a build is put machine-wide when this process may not write there.
@@ -835,6 +851,9 @@ pub struct Placed {
 /// folder and this process may write it or `elevation` succeeds, otherwise in the user's data
 /// folder. The build is downloaded, verified and smoke-tested as the user in
 /// `<data>/runtimes/machine-staging` first. Nothing the user had installed before is removed.
+/// A release older than the machine-wide build in use goes machine-wide only when `rollback`
+/// says the user asked to roll that build back for every user; otherwise it is the user's own.
+#[allow(clippy::too_many_arguments)]
 pub async fn install_for_machine(
     http: &reqwest::Client,
     release: &Release,
@@ -843,6 +862,7 @@ pub async fn install_for_machine(
     verify: Verify<'_>,
     progress: Progress<'_>,
     elevation: Elevation,
+    rollback: bool,
 ) -> Result<Placed, InstallError> {
     let Some(machine_dir) = roots.shared.clone() else {
         let installed =
@@ -877,7 +897,14 @@ pub async fn install_for_machine(
             let archives = kept_archives(&staging, &installed.pack);
             let (build, machine_dir) = (build.clone(), machine_dir.clone());
             tokio::task::spawn_blocking(move || {
-                promote_or_elevate(&build, &selection, &archives, &machine_dir, elevation)
+                promote_or_elevate(
+                    &build,
+                    &selection,
+                    &archives,
+                    &machine_dir,
+                    elevation,
+                    rollback,
+                )
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()))
@@ -955,28 +982,41 @@ fn keep_for_user(
 
 /// Puts `selection`'s build machine-wide from the verified `archives`: in this process when it
 /// may write there, else through `elevation`, and only when the program it would run elevated
-/// is administrators-only. Afterwards the build in place must hold exactly the files of the
-/// `build` this user verified and smoke-tested, and be the one `active.json` names.
+/// is administrators-only. A release older than the machine-wide build in use goes there only
+/// when `rollback` says the user asked for it, and then the elevated command line says so.
+/// Afterwards the build in place must hold exactly the files of the `build` this user verified
+/// and smoke-tested, and be the one `active.json` names.
 fn promote_or_elevate(
     build: &Path,
     selection: &Selection,
     archives: &Path,
     machine_dir: &Path,
     elevation: Elevation,
+    rollback: bool,
 ) -> Result<PathBuf, String> {
-    match promote(selection, archives, machine_dir, elevation.secure) {
+    let older_than = older_than_active(machine_dir, &selection.release);
+    if let Some(active) = &older_than
+        && !rollback
+    {
+        return Err(format!(
+            "the machine-wide build {active} is newer than {} (to roll it back for every user, \
+             install with --rollback)",
+            selection.release
+        ));
+    }
+    match promote(selection, archives, machine_dir, elevation.secure, rollback) {
         Ok(server) => return Ok(server),
         Err(error) if error.needs_elevation() => {}
         Err(error) => return Err(error.to_string()),
     }
     (elevation.program_trusted)().map_err(|why| format!("{PER_MACHINE} ({why})"))?;
-    let older_than = older_than_active(machine_dir, &selection.release);
     if let Some(active) = &older_than {
         tracing::warn!(
             "asking an administrator to roll the machine-wide llama.cpp back from {active} to {}",
             selection.release
         );
     }
+    // `--rollback` only for a release that is older (and so only when the user asked for it).
     let promotion = Promotion {
         release: selection.release.clone(),
         pack: selection.pack.clone(),
@@ -1091,7 +1131,14 @@ mod tests {
         let machine = dir.path().join("machine");
         let bytes = official("one");
         let archives = downloads(dir.path(), RELEASE, &bytes);
-        let server = promote(&selection(RELEASE, &bytes), &archives, &machine, trust).unwrap();
+        let server = promote(
+            &selection(RELEASE, &bytes),
+            &archives,
+            &machine,
+            trust,
+            false,
+        )
+        .unwrap();
         assert_eq!(server, server_in(&pack_dir_in(&machine, RELEASE, PACK)));
         assert_eq!(server_text(&machine, RELEASE), "server one");
         assert!(
@@ -1115,6 +1162,7 @@ mod tests {
             &downloads(dir.path(), "b100", &old),
             &machine,
             trust,
+            false,
         )
         .unwrap();
         let new = official("new");
@@ -1123,6 +1171,7 @@ mod tests {
             &downloads(dir.path(), "b200", &new),
             &machine,
             trust,
+            false,
         )
         .unwrap();
         let active = read_active(&machine).unwrap();
@@ -1230,6 +1279,7 @@ mod tests {
             &downloads(dir.path(), "b200", &new),
             &machine,
             trust,
+            false,
         )
         .unwrap();
         let old = official("old");
@@ -1436,6 +1486,7 @@ mod tests {
             &downloads(dir.path(), RELEASE, &bytes),
             &machine,
             distrust,
+            false,
         )
         .unwrap_err();
         assert!(matches!(error, PromoteError::Untrusted(_)), "{error}");
@@ -1484,6 +1535,7 @@ mod tests {
             &downloads(dir.path(), RELEASE, &bytes),
             &machine,
             trust,
+            false,
         );
         let files = tree_digests(&target).unwrap();
         let names: Vec<&str> = files.iter().map(|(path, _, _)| path.as_str()).collect();
@@ -1516,6 +1568,7 @@ mod tests {
             &downloads(dir.path(), RELEASE, &bytes),
             &machine,
             trust,
+            false,
         )
         .unwrap();
         assert_eq!(server_text(&machine, RELEASE), "server new");
@@ -1561,8 +1614,14 @@ mod tests {
         let linked = std::os::windows::fs::symlink_file(&secret, &archive);
         match linked {
             Ok(()) => {
-                let error =
-                    promote(&selection(RELEASE, &bytes), &archives, &machine, trust).unwrap_err();
+                let error = promote(
+                    &selection(RELEASE, &bytes),
+                    &archives,
+                    &machine,
+                    trust,
+                    false,
+                )
+                .unwrap_err();
                 assert!(matches!(error, PromoteError::Io(..)), "{error}");
                 assert!(read_active(&machine).is_none());
             }
@@ -1580,12 +1639,119 @@ mod tests {
                     .output()
                     .unwrap();
                 assert!(made.status.success(), "{made:?}");
-                let error =
-                    promote(&selection(RELEASE, &bytes), &archives, &machine, trust).unwrap_err();
+                let error = promote(
+                    &selection(RELEASE, &bytes),
+                    &archives,
+                    &machine,
+                    trust,
+                    false,
+                )
+                .unwrap_err();
                 assert!(matches!(error, PromoteError::Mismatch(_)), "{error}");
                 assert!(read_active(&machine).is_none());
             }
         }
+    }
+
+    /// The in-process path (a daemon that may write the machine-wide folder) refuses an older
+    /// release as the elevated run does, unless the user asked for a rollback.
+    #[test]
+    fn promoting_in_process_rolls_back_only_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let new = official("new");
+        promote(
+            &selection("b200", &new),
+            &downloads(dir.path(), "b200", &new),
+            &machine,
+            trust,
+            false,
+        )
+        .unwrap();
+        let old = official("old");
+        let archives = downloads(dir.path(), "b100", &old);
+        let error =
+            promote(&selection("b100", &old), &archives, &machine, trust, false).unwrap_err();
+        assert!(matches!(error, PromoteError::Request(_)), "{error}");
+        assert_eq!(read_active(&machine).unwrap().release, "b200");
+        assert!(!releases_root(&machine).join("b100").exists());
+        promote(&selection("b100", &old), &archives, &machine, trust, true).unwrap();
+        assert_eq!(read_active(&machine).unwrap().release, "b100");
+        assert_eq!(server_text(&machine, "b100"), "server old");
+    }
+
+    static ROLLBACK_ASKED: AtomicUsize = AtomicUsize::new(0);
+    static ROLLBACK_SHOWN: std::sync::Mutex<Vec<Vec<OsString>>> = std::sync::Mutex::new(Vec::new());
+
+    fn record_rollback(promotion: &Promotion) -> Result<(), String> {
+        ROLLBACK_ASKED.fetch_add(1, Ordering::SeqCst);
+        ROLLBACK_SHOWN.lock().unwrap().push(promotion.args());
+        Err("declined".into())
+    }
+
+    /// An older release is not offered to an administrator unless the user asked for a
+    /// rollback; when they did, the elevated command line (what the prompt shows) says
+    /// `--rollback`.
+    #[test]
+    fn only_a_rollback_the_user_asked_for_is_put_to_an_administrator() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let new = official("new");
+        promote(
+            &selection("b200", &new),
+            &downloads(dir.path(), "b200", &new),
+            &machine,
+            trust,
+            false,
+        )
+        .unwrap();
+        let old = official("old");
+        let archives = downloads(dir.path(), "b100", &old);
+        // This process cannot stage the build (a file is in the way), so it would need an
+        // administrator.
+        std::fs::write(
+            releases_root(&machine).join(format!(".staging-b100-{PACK}")),
+            "",
+        )
+        .unwrap();
+        let elevation = Elevation {
+            program_trusted: || Ok(()),
+            run: record_rollback,
+            secure: trust,
+        };
+        let build = dir.path().join("build");
+        let why = promote_or_elevate(
+            &build,
+            &selection("b100", &old),
+            &archives,
+            &machine,
+            elevation,
+            false,
+        )
+        .unwrap_err();
+        assert!(why.contains("machine-wide build b200 is newer"), "{why}");
+        assert_eq!(ROLLBACK_ASKED.load(Ordering::SeqCst), 0);
+        let why = promote_or_elevate(
+            &build,
+            &selection("b100", &old),
+            &archives,
+            &machine,
+            elevation,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(why, "declined");
+        assert_eq!(ROLLBACK_ASKED.load(Ordering::SeqCst), 1);
+        let shown = ROLLBACK_SHOWN.lock().unwrap();
+        assert_eq!(shown[0].last().unwrap(), ROLLBACK_ARG);
+        assert_eq!(read_active(&machine).unwrap().release, "b200");
+    }
+
+    #[test]
+    fn a_failed_github_read_says_the_elevated_run_ignores_proxies() {
+        let why = PromoteError::describe_exit(PromoteError::Release("x".into()).exit_code().into());
+        assert!(why.contains("api.github.com"), "{why}");
+        assert!(why.contains("ignores proxies"), "{why}");
     }
 
     static ELEVATED: AtomicUsize = AtomicUsize::new(0);
@@ -1624,6 +1790,7 @@ mod tests {
             &archives,
             &machine,
             elevation,
+            false,
         )
         .unwrap_err();
         assert!(why.contains("per-machine"), "{why}");
@@ -1639,6 +1806,7 @@ mod tests {
             &archives,
             &machine,
             elevation,
+            false,
         )
         .unwrap_err();
         assert_eq!(why, "declined");
