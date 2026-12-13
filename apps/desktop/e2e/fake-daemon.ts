@@ -27,9 +27,12 @@ import type {
   FilesRootsResult,
   ConfigDescribeResult,
   ConfigEntry,
+  EnvironmentCreateParams,
   HandshakeResult,
   LocalModelListResult,
   ModelRow,
+  PermissionsResult,
+  PetListResult,
   SessionControlParams,
   SessionControlResult,
   SessionCreateParams,
@@ -384,6 +387,18 @@ export class FakeDaemon {
       }),
     );
     this.on("environments.list", (): EnvironmentListResult => ({ environments: this.environments, git: [] }));
+    // A new environment: listed and announced (`environments.changed`). The window that makes one
+    // also asks for the pets and the global permissions.
+    this.on("environments.create", (params): EnvironmentInfo => {
+      const { name, icon, color, folders } = params as EnvironmentCreateParams;
+      const id = `env-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+      const environment = { ...fakeEnvironment(id, name, folders[0] ?? ""), folders, icon: icon ?? null, color: color ?? null };
+      this.environments = [...this.environments, environment];
+      this.notify("environments.changed", { environments: this.environments, git: [] });
+      return environment;
+    });
+    this.on("pet.list", (): PetListResult => ({ pets: [], selected: null, state: null }));
+    this.on("permissions.get", (): PermissionsResult => ({ global: { grants: [], rules: [] }, presets: [] }));
     // The panels beside the session ask for these as soon as they are shown.
     this.on(
       "models.config",
