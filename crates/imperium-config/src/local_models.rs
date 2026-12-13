@@ -202,7 +202,7 @@ impl<'de> Deserialize<'de> for CpuMoeLayers {
 /// The expert offload a model's `extra_args` set themselves, the last one counting:
 /// `--n-cpu-moe N` / `-ncmoe N` (also written `=N`) as that many layers, `--cpu-moe` / `-cmoe`
 /// as every layer. `None` when they set none, or the count does not read.
-pub fn user_cpu_moe(args: &[String]) -> Option<CpuMoeLayers> {
+pub(crate) fn user_cpu_moe(args: &[String]) -> Option<CpuMoeLayers> {
     let mut found = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
