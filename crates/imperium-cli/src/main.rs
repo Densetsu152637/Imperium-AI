@@ -264,6 +264,10 @@ enum Command {
         /// refuses at once (use it when nobody is watching).
         #[arg(long, requires = "tools", default_value_t = 120)]
         approval_timeout_s: u64,
+        /// Offer the model tools that spend bandwidth or disk (download_model, remove_model);
+        /// without it they say how to turn them on. Not with --tools.
+        #[arg(long, conflicts_with = "tools")]
+        allow_models: bool,
     },
     /// Remote MCP servers that use OAuth: sign in and out.
     Mcp {
@@ -1309,6 +1313,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             model,
             allow_write,
             approval_timeout_s,
+            allow_models,
         } => {
             // A server the daemon started for a session must not serve Imperium back to it. A
             // remote daemon is another daemon, so `--remote` is not a loop.
@@ -1331,7 +1336,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     approval_timeout: Duration::from_secs(approval_timeout_s),
                 })
             } else {
-                mcp_serve()
+                mcp_serve(imperium_cli::mcp_serve::HarnessOptions { allow_models })
             }
         }
         Command::Mcp { command } => match command {
@@ -1475,12 +1480,14 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 
 /// Serves the Claude harness on standard input and output until the caller closes it. Only
 /// protocol messages go to standard output; errors go to standard error.
-fn mcp_serve() -> anyhow::Result<()> {
+fn mcp_serve(options: imperium_cli::mcp_serve::HarnessOptions) -> anyhow::Result<()> {
     block_on(async {
         let (client, _) = connect_as(LeaseKind::Tool, true).await?;
-        imperium_cli::mcp_serve::serve_reconnecting(
+        imperium_cli::mcp_serve::serve_harness(
             client,
-            reconnector(),
+            Some(reconnector()),
+            imperium_cli::mcp_serve::ReconnectPolicy::default(),
+            options,
             tokio::io::BufReader::new(tokio::io::stdin()),
             tokio::io::stdout(),
         )
