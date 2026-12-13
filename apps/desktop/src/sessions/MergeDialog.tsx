@@ -5,7 +5,7 @@
 import { useState } from "react";
 
 import { Dialog } from "../components/Dialog";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { canMerge, mergeOutcome } from "./merge";
 import type { SessionMergeResult } from "@imperium/protocol";
 

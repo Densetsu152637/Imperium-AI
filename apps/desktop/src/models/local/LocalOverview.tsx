@@ -12,11 +12,9 @@ import { useRef, useState } from "react";
 import type { LocalModelListResult, LocalModelRow, ModelTestResult, ModelUseResult } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
-import { Badge } from "../../components/Badge";
-import { EmptyState } from "../../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../../components/IconButton";
 import { Spinner } from "../../components/LoadingState";
-import { Notice } from "../../components/Notice";
 import { Switch } from "../../components/Switch";
 import { Tooltip } from "../../components/Tooltip";
 import { callAsUser } from "../../daemon/userCall";

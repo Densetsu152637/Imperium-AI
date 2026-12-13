@@ -30,11 +30,9 @@ import {
   permissionsOfDraft,
   suggestionsLabel,
 } from "../sessions/agents";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { Field } from "../components/Field";
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
 import { Switch } from "../components/Switch";

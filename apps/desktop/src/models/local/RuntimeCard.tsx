@@ -6,8 +6,7 @@ import { useEffect, useRef, useState } from "react";
 import type { RuntimeInstallJob, RuntimeStatusResult, RuntimeUpdateCheck, RuntimeUpdateJob } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
-import { Badge } from "../../components/Badge";
-import { Notice } from "../../components/Notice";
+import { Badge, Notice } from "@imperium/ui";
 import { Select } from "../../components/Select";
 import { Spinner } from "../../components/LoadingState";
 import { Tooltip } from "../../components/Tooltip";

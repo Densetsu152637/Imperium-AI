@@ -39,10 +39,9 @@ import type {
   WorkspacesWhereResult,
 } from "@imperium/protocol";
 
-import { Badge } from "../components/Badge";
+import { Badge, Notice } from "@imperium/ui";
 import { Field } from "../components/Field";
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
 import { PermissionsEditor, samePermissions } from "../components/PermissionsEditor";
 import { Select } from "../components/Select";
 import { DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";

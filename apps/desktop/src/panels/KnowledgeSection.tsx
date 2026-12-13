@@ -24,9 +24,8 @@ import {
   type SessionState,
   type TaskState,
 } from "@imperium/client";
-import { Badge, type BadgeTone } from "../components/Badge";
+import { Badge, type BadgeTone, Notice } from "@imperium/ui";
 import { Field } from "../components/Field";
-import { Notice } from "../components/Notice";
 
 type Props = {
   session: SessionState;

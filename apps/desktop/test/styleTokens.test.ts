@@ -1,4 +1,4 @@
-// Style guards (docs/07-desktop-ui.md, Theming): no stylesheet except styles/tokens.css spells out a
+// Style guards (docs/07-desktop-ui.md, Theming): no stylesheet except packages/ui/src/styles/tokens.css spells out a
 // literal colour, font size, font weight, radius, shadow, duration or z-index; no custom property is
 // set on the root outside tokens.css; every custom property that is read is defined; and no component
 // uses a native <select>. Run with `pnpm test` (node's test runner).
@@ -10,13 +10,18 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const srcDir = fileURLToPath(new URL("../src", import.meta.url));
+// The shared package holds the tokens and the command palette's rules: the guards cover it too.
+const uiSrcDir = fileURLToPath(new URL("../../../packages/ui/src", import.meta.url));
+const tokensFile = join(uiSrcDir, "styles", "tokens.css");
 
 function files(dir: string, ext: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
     entry.isDirectory() ? files(join(dir, entry.name), ext) : entry.name.endsWith(ext) ? [join(dir, entry.name)] : [],
   );
 }
-const rel = (file: string) => relative(srcDir, file).replaceAll("\\", "/");
+const rel = (file: string) => relative(file.startsWith(uiSrcDir) ? join(uiSrcDir, "..", "..") : srcDir, file).replaceAll("\\", "/");
+/** Every file of an extension in the desktop's sources and the shared package's. */
+const all = (ext: string) => [...files(srcDir, ext), ...files(uiSrcDir, ext)];
 
 // ---- counting -----------------------------------------------------------------------------------
 
@@ -80,13 +85,13 @@ test("the counter reads colours, sizes, weights, radii, shadows, durations and z
 const ZERO = Object.fromEntries(CATEGORIES.map((category) => [category, 0])) as Counts;
 
 test("every stylesheet except tokens.css reads its colours, sizes, weights, radii, shadows, durations and layers from tokens", () => {
-  const sheets = files(srcDir, ".css").filter((file) => rel(file) !== "styles/tokens.css");
+  const sheets = all(".css").filter((file) => file !== tokensFile);
   assert.ok(sheets.length > 1, "no stylesheets found");
   const problems: string[] = [];
   for (const file of sheets) {
     const actual = count(readFileSync(file, "utf8"));
     for (const category of CATEGORIES) {
-      if (actual[category] > ZERO[category]) problems.push(`${rel(file)}: ${actual[category]} literal ${category} value(s): use a token from styles/tokens.css`);
+      if (actual[category] > ZERO[category]) problems.push(`${rel(file)}: ${actual[category]} literal ${category} value(s): use a token from packages/ui/src/styles/tokens.css`);
     }
   }
   assert.deepEqual(problems, []);
@@ -94,11 +99,11 @@ test("every stylesheet except tokens.css reads its colours, sizes, weights, radi
 
 test("custom properties are set on the root only in tokens.css", () => {
   const problems: string[] = [];
-  for (const file of files(srcDir, ".css").filter((file) => rel(file) !== "styles/tokens.css")) {
+  for (const file of all(".css").filter((file) => file !== tokensFile)) {
     const css = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     for (const rule of css.matchAll(/(?:^|[}\s{])((?::root|html)[^{,]*(?:,[^{]*)?)\{([^{}]*)\}/g)) {
       const names = [...rule[2].matchAll(/(--[\w-]+)\s*:/g)].map((match) => match[1]);
-      if (names.length) problems.push(`${rel(file)}: ${rule[1].trim()} sets ${names.join(", ")}: define root tokens in styles/tokens.css`);
+      if (names.length) problems.push(`${rel(file)}: ${rule[1].trim()} sets ${names.join(", ")}: define root tokens in packages/ui/src/styles/tokens.css`);
     }
   }
   assert.deepEqual(problems, []);
@@ -117,9 +122,9 @@ function reads(css: string): { name: string; fallback: string | undefined }[] {
 }
 
 test("every var(--name) read in CSS is defined, set from TSX, or falls back to a token", () => {
-  const sheets = files(srcDir, ".css").map((file) => [file, readFileSync(file, "utf8")] as const);
+  const sheets = all(".css").map((file) => [file, readFileSync(file, "utf8")] as const);
   const defined = new Set(sheets.flatMap(([, css]) => declarations(css).map(([property]) => property).filter((property) => property.startsWith("--"))));
-  const sources = [...files(srcDir, ".ts"), ...files(srcDir, ".tsx")].map((file) => readFileSync(file, "utf8")).join("\n");
+  const sources = [...all(".ts"), ...all(".tsx")].map((file) => readFileSync(file, "utf8")).join("\n");
   for (const name of SET_FROM_TSX) assert.ok(sources.includes(name), `${name} is no longer set from TypeScript: drop it from SET_FROM_TSX`);
   const known = new Set<string>();
   const problems: string[] = [];
@@ -140,7 +145,7 @@ test("every var(--name) read in CSS is defined, set from TSX, or falls back to a
 
 test("no component uses a native <select>: the shared Select is the one implementation", () => {
   const problems: string[] = [];
-  for (const file of files(srcDir, ".tsx")) {
+  for (const file of all(".tsx")) {
     const selects = (readFileSync(file, "utf8").match(/<select/g) ?? []).length;
     if (selects > 0) problems.push(`${rel(file)}: ${selects} native <select>`);
   }

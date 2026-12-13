@@ -1,7 +1,7 @@
 // The title-bar marker for the repository's layout (`.imperium/layout.json`): "Repo layout" while
 // it is the one in use, and a warning when the file is there but was ignored, with the reason.
 
-import { Badge } from "../components/Badge";
+import { Badge } from "@imperium/ui";
 import type { RepoLayoutState } from "./useRepoLayout";
 
 export function RepoLayoutBadge({ state, environment, using }: { state: RepoLayoutState; environment: string | null; using: boolean }) {

@@ -118,7 +118,7 @@ const THEME_TOKENS = ["--bg", "--panel", "--fg", "--muted", "--border", "--accen
 /**
  * The app's theme as `dark` or `light`, for the frame's `color-scheme`: native controls (selects,
  * checkboxes, scrollbars) then match the app, not the operating system. Read from the root's
- * resolved `color-scheme` (tokens.css sets it with the theme), else from `data-theme`. Fixed when
+ * resolved `color-scheme` (packages/ui styles/tokens.css sets it with the theme), else from `data-theme`. Fixed when
  * the frame is built, like the tokens.
  */
 function frameScheme(): "dark" | "light" {

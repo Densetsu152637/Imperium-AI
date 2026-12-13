@@ -5,7 +5,7 @@ import type { LocalModelConfig, ModelConfigResult } from "@imperium/protocol";
 import { FLASH, MAX_ALIAS_CHARS, MAX_CARD_CHARS, type LocalDraft } from "./modelConfigDrafts";
 import { localEstimate, poolHint } from "./modelMemory";
 import { groupedSettings, LOCAL_GROUPS, LOCAL_SETTINGS } from "./modelSettingsTable";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { GroupTable, SettingRow, MemoryTable, UseRow } from "./ConfigParts";
 

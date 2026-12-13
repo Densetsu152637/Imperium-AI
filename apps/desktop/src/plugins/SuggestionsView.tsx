@@ -5,7 +5,7 @@
 import { useEffect, useRef } from "react";
 import { BellOff, Lightbulb, X } from "lucide-react";
 import type { SuggestedMarketplace } from "@imperium/protocol";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { offerCount, plain, shortPath, type Offers } from "./model";
 
 export function SuggestionsView({

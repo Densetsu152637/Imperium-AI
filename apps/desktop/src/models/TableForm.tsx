@@ -5,7 +5,7 @@ import type { LocalModelConfig, TableModelConfig } from "@imperium/protocol";
 import { MAX_ALIAS_CHARS, MAX_CARD_CHARS, TIERS, type TableDraft } from "./modelConfigDrafts";
 import { rowEstimate, summaryLine } from "./modelMemory";
 import { groupedSettings, TABLE_GROUPS, TABLE_SETTINGS } from "./modelSettingsTable";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { GroupTable, SettingRow, MemoryTable, UseRow } from "./ConfigParts";
 

@@ -7,9 +7,8 @@ import { Gauge } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { BudgetStatus, BudgetsResult, UsageAmount, UsageReport } from "@imperium/protocol";
 
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { describeUsage, formatShare, formatUsd } from "../models/budgets";
 import { type DaemonClient, formatTokens } from "@imperium/client";
 

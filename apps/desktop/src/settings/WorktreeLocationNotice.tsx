@@ -4,7 +4,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import type { WorktreesLocationResult } from "@imperium/protocol";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Row } from "../components/SettingsRow";
 import type { DaemonClient } from "@imperium/client";
 import { callAsUser } from "../daemon/userCall";

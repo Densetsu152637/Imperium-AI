@@ -5,7 +5,7 @@
 import { Fragment, useState } from "react";
 
 import { Field } from "../components/Field";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { userCaller } from "../daemon/userCall";
 import {
   TRUST_WARNING,

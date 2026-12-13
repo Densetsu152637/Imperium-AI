@@ -10,10 +10,9 @@ import type { ConfigDescribeResult, ConfigEntry, ConfigSetResult, ModListResult 
 import { ApiSection } from "../components/ApiSection";
 import { BenchmarkSection } from "../components/BenchmarkSection";
 import { BudgetsSection } from "../components/BudgetsEditor";
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
 import { Menu } from "../components/Menu";
-import { Notice } from "../components/Notice";
 import { matches, DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { Row } from "../components/SettingsRow";
 import { ShortcutsSection } from "../components/ShortcutsSection";

@@ -1,4 +1,4 @@
-// Contrast guards for styles/tokens.css (docs/07-desktop-ui.md, Theming): for both themes and
+// Contrast guards for packages/ui/src/styles/tokens.css (docs/07-desktop-ui.md, Theming): for both themes and
 // all twelve accents, text meets 4.5:1 on every surface and on the accent wash that draws selected
 // rows, accent ink meets 4.5:1 on the accent, and the focus ring and control edges meet 3:1.
 // Run with `pnpm test` (node's test runner).
@@ -10,7 +10,7 @@ import { test } from "node:test";
 type Rgb = [number, number, number];
 type Rule = { selectors: string[]; order: number; vars: Map<string, string> };
 
-const css = readFileSync(new URL("../src/styles/tokens.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+const css = readFileSync(new URL("../../../packages/ui/src/styles/tokens.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 
 const rules: Rule[] = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match, order) => ({
   selectors: match[1].split(",").map((selector) => selector.trim()),

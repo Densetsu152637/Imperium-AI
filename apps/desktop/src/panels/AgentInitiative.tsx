@@ -15,7 +15,7 @@ import type {
 
 import { INITIATIVE_OPTIONS, actLimits, initiativeHeadline, openSuggestions } from "../sessions/agents";
 import { Field } from "../components/Field";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";

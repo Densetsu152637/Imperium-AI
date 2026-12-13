@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import type { PermissionSet, PermissionsResult } from "@imperium/protocol";
 import { PermissionsEditor, samePermissions } from "../components/PermissionsEditor";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Row } from "../components/SettingsRow";
 import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
