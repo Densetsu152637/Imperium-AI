@@ -1,10 +1,10 @@
 # Plan: model browser, MCP harness model tools and harness completion
 
-Revision: 2026-12-13 (revision 3: adds the desktop model browser and Local Models modal, M5 to M7)
+Revision: 2026-12-13 (revision 4: delta gate on M5 to M7 applied)
 
 Goals:
 - G1: the daemon can search the Hugging Face Hub (`models.hf_search`), rank candidates for this machine (`models.recommend`), remove a downloaded model (`models.remove`, only under `models.download_dir`), and reports free disk space for the download folder in `HardwareInfo`; `models.download` refuses with a clear error when the download exceeds free space (unit tests against a fake Hub via `HF_ENDPOINT`).
-- G2: `imperium mcp-serve` serves model tools: `hardware_info`, `list_models` (models usable for `start_session`), `list_local_models`, `search_models`, `recommend_models`, `model_files`, `download_model`, `wait_for_download`, `cancel_download`, `remove_model` (tests in `crates/imperium-cli/tests/mcp_serve.rs`).
+- G2: `imperium mcp-serve` serves model tools: `hardware_info`, `list_models` (models usable for `start_session`), `list_local_models`, `search_models`, `recommend_models`, `model_files`, `model_card`, `download_model`, `wait_for_download`, `cancel_download`, `remove_model`, `set_default_model`, `runtime_status` (tests in `crates/imperium-cli/tests/mcp_serve.rs`).
 - G3: tools that spend bandwidth or disk (`download_model`, `remove_model`) are off unless `mcp-serve` is started with `--allow-models`, honour `models.local.enabled` (and say how to enable it when off), never expose the Hugging Face token, and return Hub metadata wrapped as untrusted data; a gated repo returns an error naming `imperium secret set huggingface` (tests).
 - G4: harness completion: `create_environment` (name, folders, optional model), `read_session_file` / `list_session_files` (read-only, within the session's environment folders, through the existing `files.*` RPC), and `wait_for_turn` stops on MCP `notifications/cancelled`; docs/20's "Not built" list and Cancellation section agree with the code (tests).
 - G6: for any GGUF variant, local or on the Hub, the daemon reports an estimated KV-cache size beside the weight size, for a chosen context length and KV cache type (f16, q8_0, q4_0), from the GGUF header (`gguf.rs`, `context.rs`); Hub files are read with an HTTP Range request of the header only, not downloaded (tests with the fake Hub).
@@ -25,9 +25,9 @@ Relevant paths: `crates/imperium-local/src/{hf.rs,suggest.rs,hardware.rs}`, `cra
 | M1 | pending | none | implementer | `crates/imperium-local/{Cargo.toml,src/hf.rs,src/suggest.rs,src/hardware.rs}`, `crates/imperium-core/src/rpc/files.rs` (new `files.list`), `crates/imperium-core/src/rpc.rs` (dispatch), `crates/imperium-protocol/**`, `packages/protocol/src/generated/**`, `crates/imperium-core/src/{rpc/models.rs,downloads.rs}`, their tests |
 | M2 | pending | M1 | implementer | `crates/imperium-cli/src/{mcp_serve.rs,mcp_serve/**,main.rs or the mcp-serve args}`, `crates/imperium-cli/tests/mcp_serve.rs` |
 | M3 | pending | M2 | implementer | `crates/imperium-cli/src/{mcp_serve.rs,mcp_serve/**}`, `crates/imperium-cli/tests/mcp_serve.rs`, `crates/imperium-core/src/rpc/files.rs` (read only unless a method is missing) |
-| M5 | pending | M1 | implementer | `crates/imperium-local/src/{gguf.rs,context.rs,hf.rs}`, `crates/imperium-protocol/**` (KV fields on `hf_files` variants and `models.local` rows, in M1's protocol bump if not yet merged), `crates/imperium-core/src/rpc/models.rs`, their tests |
+| M5 | pending | M1 | implementer | `crates/imperium-local/src/{gguf.rs,context.rs,hf.rs}`, `crates/imperium-core/src/rpc/models.rs`, their tests (no protocol edits: M1 declares the KV fields) |
 | M6 | pending | M1, M5 | desktop implementer | `apps/desktop/src/models/browser/**` (new), `apps/desktop/src/App.tsx` (titlebar button and modal mount), `apps/desktop/src/styles/**` as needed, their tests |
-| M7 | pending | M6 | desktop implementer | `apps/desktop/src/models/local/**` (new modal), `apps/desktop/src/panels/LocalModelsPanel.tsx` (removed), `apps/desktop/src/App.tsx`, `apps/desktop/src/layout/**` (panel registry and saved-layout migration), their tests |
+| M7 | pending | M6 | desktop implementer | `apps/desktop/src/models/local/**` (new modal), `apps/desktop/src/panels/LocalModelsPanel.tsx` (removed), `apps/desktop/src/App.tsx`, `apps/desktop/src/commands/appCommands.ts`, `apps/desktop/src/tour/**`, `apps/desktop/src/layout/**` (panel registry, panel menu, saved-layout migration for project files, presets and the persisted global layout), their tests |
 | M4 | pending | M2, M3, M5, M7 | implementer | `docs/{04-models-and-routing.md,20-claude-harness.md}` |
 
 M2 and M3 both edit `mcp_serve.rs`, hence the edge. One implementer carries all four.
@@ -59,6 +59,14 @@ Ready set: M1. Critical path: M1, M2, M3, M4.
 - `recommend` ranking: only instruct/chat models (tags or a chat template); fit first (a total-VRAM/RAM budget constructor beside `Budget::of`), then parameter count, then recency and downloads as tiebreaks; flag uploaders outside a known-publisher list; on Windows recommend GGUF only (safetensors fit is Linux/WSL2).
 - G3: `download_model` takes `max_bytes` (default 40 GiB) and the MCP server allows one concurrent download.
 - M2 adds `set_default_model` (`models.use`) and `runtime_status` (llama.cpp/vLLM availability and the install command to run), since a GGUF is useless without a runtime.
+
+## Gate decisions (revision 4, binding)
+
+- M1 declares every protocol field the later nodes fill, in its single bump: `kv_bytes: Option<u64>`, `kv_bytes_per_token: Option<{f16,q8_0,q4_0}>`, `kv_estimate: exact|estimate`, `kv_reason: Option<String>` on `hf_files` variants and `models.local` rows, and a new `models.hf_card {repo}` (model card text, capped at 64 KiB, returned as untrusted). M5 fills the KV fields without protocol edits.
+- M5 header reading: `gguf::read` needs `Read + Seek` and skips arrays with `SeekFrom::Current`, so add a `RangeReader` that issues HTTP Range requests on demand (8 MiB chunks, total cap 64 MiB for vocab/merges arrays) and treats a seek past the cap as failure; when the server ignores Range (a 200 with the whole body), abort the body after the cap. Failure gives `kv_bytes = None` with `kv_reason`. Test a header larger than the first chunk.
+- M5 accuracy: sliding-window and MLA attention are computed when the GGUF metadata names them (tests), otherwise estimated as full attention with `kv_estimate = estimate`, which the UI shows as "estimate". `config.json` without `head_dim` falls back to `hidden_size / num_attention_heads`.
+- M6: the modal shows why downloads are disabled while `models.local.enabled` is off and offers the enable action (test).
+- M7: the command palette entry (`appCommands.ts`), panel menu, tour steps and every `togglePanel("local-models")` caller open the modal (tests), and saved layouts from each source drop the panel without error (one test per source).
 
 ## Node M1: daemon methods
 
