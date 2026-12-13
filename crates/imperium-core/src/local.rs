@@ -385,7 +385,7 @@ impl LocalRuntime {
                 } else {
                     launch.context
                 };
-                LocalModelRow {
+                let mut row = LocalModelRow {
                     id: model.id.clone(),
                     alias: None,
                     reasoning: imperium_api::LocalModels::reasons(&*self.supervisor, &model.id)
@@ -450,7 +450,10 @@ impl LocalRuntime {
                     kv_window_bytes_per_token: None,
                     kv_estimate: None,
                     kv_reason: None,
-                }
+                };
+                // The KV cache at the context an agent gets on it.
+                crate::downloads::Kv::of_local(&model.info, row.context).fill_row(&mut row);
+                row
             })
             .collect();
         let budget = self.supervisor.budget();

@@ -439,6 +439,101 @@ impl Hub {
         })
     }
 
+    /// The header of a GGUF file in the repository, read with HTTP `Range` requests of
+    /// [`HEADER_CHUNK`] bytes as the reader reaches them (arrays of fixed-size values are
+    /// skipped without being fetched), never past [`HEADER_CAP`]: the weights are not
+    /// downloaded. A server that ignores `Range` has its answer cut at the cap.
+    pub async fn gguf_header(
+        &self,
+        repo: &str,
+        revision: &str,
+        path: &str,
+    ) -> Result<crate::gguf::GgufInfo, String> {
+        self.gguf_header_in(repo, revision, path, HEADER_CHUNK, HEADER_CAP)
+            .await
+    }
+
+    async fn gguf_header_in(
+        &self,
+        repo: &str,
+        revision: &str,
+        path: &str,
+        chunk: u64,
+        cap: u64,
+    ) -> Result<crate::gguf::GgufInfo, String> {
+        check_repo(repo).map_err(|error| error.to_string())?;
+        check_path(repo, path).map_err(|error| error.to_string())?;
+        let url = self.file_url(repo, revision, path);
+        let mut sparse = Sparse::new(chunk, cap);
+        loop {
+            sparse.position = 0;
+            sparse.missing = None;
+            let parsed = crate::gguf::read(&mut sparse);
+            let Some(index) = sparse.missing.take() else {
+                return parsed.map_err(|error| match error {
+                    crate::gguf::GgufError::Io(_) if sparse.past_cap => {
+                        format!("the header is larger than the {cap} bytes read")
+                    }
+                    error => error.to_string(),
+                });
+            };
+            let start = index * chunk;
+            let range = format!("bytes={start}-{}", start + chunk - 1);
+            let response = self
+                .get(&url, Some(&range), repo, revision)
+                .await
+                .map_err(|error| error.to_string())?;
+            if response.status() == StatusCode::PARTIAL_CONTENT {
+                let room = usize::try_from(chunk).unwrap_or(usize::MAX);
+                let (bytes, _) = read_capped(response, room, &url)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                sparse.chunks.insert(index, bytes);
+            } else {
+                // The whole file came back: keep what the cap allows, and drop the rest unread.
+                let room = usize::try_from(cap).unwrap_or(usize::MAX);
+                let (bytes, _) = read_capped(response, room, &url)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let size = usize::try_from(chunk).unwrap_or(usize::MAX);
+                for (number, piece) in bytes.chunks(size).enumerate() {
+                    sparse.chunks.insert(number as u64, piece.to_vec());
+                }
+                let whole = bytes.len() as u64;
+                // Chunks past the end are empty, so a read there ends the file.
+                for number in whole.div_ceil(chunk)..=cap / chunk {
+                    sparse.chunks.entry(number).or_default();
+                }
+            }
+        }
+    }
+
+    /// The repository's `config.json`, at most 1 MiB.
+    pub async fn config(&self, repo: &str, revision: &str) -> Result<serde_json::Value, String> {
+        check_repo(repo).map_err(|error| error.to_string())?;
+        let url = self.file_url(repo, revision, "config.json");
+        let response = self
+            .get(&url, None, repo, revision)
+            .await
+            .map_err(|error| error.to_string())?;
+        let (bytes, cut) = read_capped(response, 1024 * 1024, &url)
+            .await
+            .map_err(|error| error.to_string())?;
+        if cut {
+            return Err("config.json is larger than 1 MiB".into());
+        }
+        serde_json::from_slice(&bytes).map_err(|error| format!("config.json: {error}"))
+    }
+
+    fn file_url(&self, repo: &str, revision: &str, path: &str) -> String {
+        format!(
+            "{}/{repo}/resolve/{}/{}",
+            self.endpoint,
+            encode(revision),
+            path.split('/').map(encode).collect::<Vec<_>>().join("/")
+        )
+    }
+
     /// Downloads `files` from `repo` into `dir`, keeping each file's path in the repository.
     /// A file already present with the expected size is kept; a `<file>.part` left by an
     /// interrupted download is resumed. Returns the downloaded paths.
@@ -633,6 +728,81 @@ impl Hub {
                 message: format!("HTTP {status}"),
             },
         })
+    }
+}
+
+/// Bytes asked for by each `Range` request of a GGUF header, and the most read in all.
+pub const HEADER_CHUNK: u64 = 8 * 1024 * 1024;
+pub const HEADER_CAP: u64 = 64 * 1024 * 1024;
+
+/// A file read through the chunks fetched so far: a read of a chunk not fetched yet notes it
+/// in `missing` and fails, so the caller fetches it and parses again from the start; a seek
+/// past the cap fails. An empty chunk is past the end of the file.
+struct Sparse {
+    chunks: std::collections::BTreeMap<u64, Vec<u8>>,
+    chunk: u64,
+    cap: u64,
+    position: u64,
+    missing: Option<u64>,
+    past_cap: bool,
+}
+
+impl Sparse {
+    fn new(chunk: u64, cap: u64) -> Self {
+        Sparse {
+            chunks: std::collections::BTreeMap::new(),
+            chunk: chunk.max(1),
+            cap,
+            position: 0,
+            missing: None,
+            past_cap: false,
+        }
+    }
+}
+
+impl std::io::Read for Sparse {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.position >= self.cap {
+            self.past_cap = true;
+            return Err(std::io::Error::other("past the header cap"));
+        }
+        let index = self.position / self.chunk;
+        let Some(bytes) = self.chunks.get(&index) else {
+            self.missing = Some(index);
+            return Err(std::io::Error::other("not fetched yet"));
+        };
+        let offset = usize::try_from(self.position - index * self.chunk).unwrap_or(usize::MAX);
+        if offset >= bytes.len() {
+            // A short chunk is the end of the file.
+            return Ok(0);
+        }
+        let count = buffer.len().min(bytes.len() - offset);
+        buffer[..count].copy_from_slice(&bytes[offset..offset + count]);
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl std::io::Seek for Sparse {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let target = match to {
+            std::io::SeekFrom::Start(at) => Some(at),
+            std::io::SeekFrom::Current(by) => self.position.checked_add_signed(by),
+            std::io::SeekFrom::End(_) => None,
+        };
+        match target {
+            Some(at) if at <= self.cap => {
+                self.position = at;
+                Ok(at)
+            }
+            _ => {
+                self.past_cap = true;
+                Err(std::io::Error::other("a seek past the header cap"))
+            }
+        }
     }
 }
 
@@ -1461,6 +1631,75 @@ mod tests {
         let (url, _) = serve(repo(&[])).await;
         let card = Hub::new(&url, None).card("o/r", "main").await.unwrap();
         assert_eq!((card.text.as_str(), card.truncated), ("", false));
+    }
+
+    /// A header with a large array of numbers (skipped by seeking) and a vocabulary (read)
+    /// before the architecture's fields, followed by "weights".
+    fn big_header() -> Vec<u8> {
+        use crate::gguf::fixture::{V, header};
+        let numbers: Vec<i32> = (0..20_000).collect();
+        let words: Vec<String> = (0..300).map(|n| format!("token{n}")).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let mut bytes = header(&[
+            ("general.architecture", V::Str("llama")),
+            ("tokenizer.ggml.token_type", V::I32Array(&numbers)),
+            ("tokenizer.ggml.tokens", V::StrArray(&words)),
+            ("llama.block_count", V::U32(32)),
+            ("llama.embedding_length", V::U32(4096)),
+            ("llama.attention.head_count", V::U32(32)),
+            ("llama.attention.head_count_kv", V::U32(8)),
+        ]);
+        bytes.extend(vec![7u8; 200_000]);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn a_gguf_header_is_read_with_ranges_and_arrays_are_skipped() {
+        let body = big_header();
+        let (url, shared) = serve(repo(&[("m-Q4_K_M.gguf", &body)])).await;
+        let hub = Hub::new(&url, None);
+        let info = hub
+            .gguf_header_in("o/r", "main", "m-Q4_K_M.gguf", 1024, 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!((info.block_count, info.head_count_kv), (Some(32), Some(8)));
+        assert_eq!(info.vocab_size, Some(300));
+        let ranges = shared.ranges.lock().unwrap();
+        assert!(ranges.len() > 1, "the header is larger than one chunk");
+        // The 80 kB array of numbers and the weights were not fetched: far fewer chunks than
+        // the 275 of the file.
+        assert!(ranges.len() < 20, "{} ranges", ranges.len());
+        assert_eq!(ranges[0].1.as_deref(), Some("bytes=0-1023"));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ignores_ranges_is_cut_at_the_cap() {
+        let body = big_header();
+        let mut fake = repo(&[("m.gguf", &body)]);
+        fake.ignore_ranges = true;
+        let (url, shared) = serve(fake).await;
+        let hub = Hub::new(&url, None);
+        let info = hub
+            .gguf_header_in("o/r", "main", "m.gguf", 1024, 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(info.block_count, Some(32));
+        assert_eq!(
+            shared.ranges.lock().unwrap().len(),
+            1,
+            "one whole answer is enough"
+        );
+        // A cap smaller than the header: an error, not a hang or a full download.
+        let error = hub
+            .gguf_header_in("o/r", "main", "m.gguf", 1024, 4096)
+            .await
+            .unwrap_err();
+        assert!(error.contains("larger than"), "{error}");
+        let error = hub
+            .gguf_header_in("o/r", "main", "missing.gguf", 1024, 4096)
+            .await
+            .unwrap_err();
+        assert!(error.contains("not found"), "{error}");
     }
 
     #[tokio::test]

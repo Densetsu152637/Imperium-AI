@@ -146,6 +146,212 @@ pub fn grow_target(pool: u32, need: u32, ceiling: u32) -> Option<u32> {
     Some(aligned.min(ceiling)).filter(|&target| target > pool)
 }
 
+/// A KV cache's element type (`--cache-type-k` and `--cache-type-v`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheType {
+    F16,
+    Q8_0,
+    Q4_0,
+}
+
+impl CacheType {
+    pub const ALL: [CacheType; 3] = [CacheType::F16, CacheType::Q8_0, CacheType::Q4_0];
+
+    /// Bytes per element: q8_0 and q4_0 store blocks of 32 with a 2-byte scale.
+    pub fn element_bytes(self) -> f64 {
+        match self {
+            CacheType::F16 => 2.0,
+            CacheType::Q8_0 => 34.0 / 32.0,
+            CacheType::Q4_0 => 18.0 / 32.0,
+        }
+    }
+}
+
+/// How a model's KV cache grows with its context: elements (keys and values) each token adds
+/// in the full-attention layers, and in the sliding-window layers, which keep at most
+/// `window` tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KvShape {
+    pub full_elements: u64,
+    pub window_elements: u64,
+    pub window: Option<u64>,
+    /// False when an attention kind not modelled was counted as full attention.
+    pub exact: bool,
+    /// What the estimate leaves out, when it is not exact.
+    pub note: Option<String>,
+}
+
+impl KvShape {
+    /// Bytes per token of the full-attention layers and of the windowed ones.
+    pub fn bytes_per_token(&self, cache: CacheType) -> (u64, u64) {
+        let bytes = |elements: u64| (elements as f64 * cache.element_bytes()).ceil() as u64;
+        (bytes(self.full_elements), bytes(self.window_elements))
+    }
+
+    /// The cache for `context` tokens.
+    pub fn bytes(&self, context: u64, cache: CacheType) -> u64 {
+        let (full, window) = self.bytes_per_token(cache);
+        let windowed = self.window.map_or(context, |w| context.min(w));
+        full.saturating_mul(context)
+            .saturating_add(window.saturating_mul(windowed))
+    }
+
+    /// The shape a GGUF header describes. Sliding-window layers are counted from a per-layer
+    /// pattern, a period (`sliding_window_pattern`), or the period llama.cpp fixes for the
+    /// architecture; multi-head latent attention caches the latent and the rotary part once per
+    /// layer (llama.cpp keeps the values as a view of it). A window with no known pattern, and
+    /// state-space hybrids, are counted as full attention and marked not exact.
+    pub fn from_gguf(info: &crate::gguf::GgufInfo) -> Result<KvShape, String> {
+        let layers = info.block_count.ok_or("the header gives no layer count")?;
+        if let Some(rank) = info.kv_lora_rank {
+            let rope = info.rope_dimension_count.unwrap_or(0);
+            return Ok(KvShape {
+                full_elements: layers.saturating_mul(rank + rope),
+                window_elements: 0,
+                window: None,
+                exact: true,
+                note: None,
+            });
+        }
+        let heads = info.head_count.ok_or("the header gives no head count")?;
+        let kv_heads = info.head_count_kv.unwrap_or(heads);
+        let head_dim = match info.embedding_length {
+            Some(width) => Some(width / heads.max(1)),
+            None => None,
+        };
+        let key = info
+            .key_length
+            .or(head_dim)
+            .ok_or("the header gives no head size")?;
+        let value = info.value_length.or(head_dim).unwrap_or(key);
+        let per_layer = kv_heads.saturating_mul(key + value);
+        let arch = info.architecture.as_deref().unwrap_or_default();
+        let windowed = match (info.sliding_window, &info.sliding_window_layers) {
+            (Some(_), Some(flags)) => {
+                Some(flags.iter().take(layers as usize).filter(|f| **f).count() as u64)
+            }
+            (Some(_), None) => info
+                .sliding_window_period
+                .or_else(|| known_period(arch))
+                .map(|period| windowed_layers(layers, period)),
+            (None, _) => Some(0),
+        };
+        let mut shape = match windowed {
+            Some(windowed) => KvShape {
+                full_elements: (layers - windowed.min(layers)).saturating_mul(per_layer),
+                window_elements: windowed.min(layers).saturating_mul(per_layer),
+                window: (windowed > 0).then_some(info.sliding_window).flatten(),
+                exact: true,
+                note: None,
+            },
+            None => KvShape {
+                full_elements: layers.saturating_mul(per_layer),
+                window_elements: 0,
+                window: None,
+                exact: false,
+                note: Some(
+                    "some layers use a sliding window whose pattern the header does not give; \
+                     counted as full attention"
+                        .into(),
+                ),
+            },
+        };
+        if info.ssm {
+            shape.exact = false;
+            shape.note = Some(
+                "a hybrid model with state-space layers; every layer counted as attention".into(),
+            );
+        }
+        Ok(shape)
+    }
+
+    /// The shape a Hugging Face `config.json` describes (its `text_config` for a multimodal
+    /// model): `num_hidden_layers`, `num_key_value_heads`, `head_dim` (or `hidden_size /
+    /// num_attention_heads`), `layer_types` for sliding-window layers, and `kv_lora_rank` with
+    /// `qk_rope_head_dim` for latent attention.
+    pub fn from_config(config: &serde_json::Value) -> Result<KvShape, String> {
+        let config = config
+            .get("text_config")
+            .filter(|c| c.is_object())
+            .unwrap_or(config);
+        let number = |key: &str| config.get(key).and_then(serde_json::Value::as_u64);
+        let layers = number("num_hidden_layers").ok_or("config.json gives no num_hidden_layers")?;
+        if let Some(rank) = number("kv_lora_rank") {
+            let rope = number("qk_rope_head_dim").unwrap_or(0);
+            return Ok(KvShape {
+                full_elements: layers.saturating_mul(rank + rope),
+                window_elements: 0,
+                window: None,
+                exact: true,
+                note: None,
+            });
+        }
+        let heads =
+            number("num_attention_heads").ok_or("config.json gives no num_attention_heads")?;
+        let kv_heads = number("num_key_value_heads").unwrap_or(heads);
+        let head_dim = match number("head_dim") {
+            Some(dim) => dim,
+            None => {
+                number("hidden_size").ok_or("config.json gives no head_dim or hidden_size")?
+                    / heads.max(1)
+            }
+        };
+        let per_layer = kv_heads.saturating_mul(2 * head_dim);
+        let window = number("sliding_window");
+        let uses_window = window.is_some()
+            && config
+                .get("use_sliding_window")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false);
+        let types = config
+            .get("layer_types")
+            .and_then(serde_json::Value::as_array);
+        let (windowed, exact) = match (uses_window, types) {
+            (false, _) => (0, true),
+            (true, Some(types)) => (
+                types
+                    .iter()
+                    .take(layers as usize)
+                    .filter(|kind| kind.as_str() == Some("sliding_attention"))
+                    .count() as u64,
+                true,
+            ),
+            (true, None) => (0, false),
+        };
+        Ok(KvShape {
+            full_elements: (layers - windowed.min(layers)).saturating_mul(per_layer),
+            window_elements: windowed.min(layers).saturating_mul(per_layer),
+            window: (windowed > 0).then_some(window).flatten(),
+            exact,
+            note: (!exact).then(|| {
+                "a sliding window with no per-layer types; counted as full attention".to_string()
+            }),
+        })
+    }
+}
+
+/// The period llama.cpp sets in code for architectures whose headers name a window but no
+/// pattern: every `period`-th layer has full attention.
+fn known_period(arch: &str) -> Option<u64> {
+    match arch {
+        "gemma2" | "gpt-oss" => Some(2),
+        "cohere2" => Some(4),
+        "gemma3" => Some(6),
+        _ => None,
+    }
+}
+
+/// Layers with a window when every `period`-th layer (the last of each group) has full
+/// attention, as llama.cpp lays them out; a period of 0 windows every layer.
+fn windowed_layers(layers: u64, period: u64) -> u64 {
+    if period == 0 {
+        return layers;
+    }
+    (0..layers)
+        .filter(|layer| layer % period < period - 1)
+        .count() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,5 +495,137 @@ mod tests {
         assert_eq!(search_limit(&auto, Some(262_144)), 16 * 262_144);
         assert_eq!(search_limit(&auto, None), 16 * UNKNOWN_TRAINED_CONTEXT);
         assert_eq!(search_limit(&launch(Some(8192), None), None), 16 * 8192);
+    }
+
+    fn gguf(
+        arch: &str,
+        layers: u64,
+        heads: u64,
+        kv_heads: u64,
+        width: u64,
+    ) -> crate::gguf::GgufInfo {
+        crate::gguf::GgufInfo {
+            architecture: Some(arch.into()),
+            block_count: Some(layers),
+            head_count: Some(heads),
+            head_count_kv: Some(kv_heads),
+            embedding_length: Some(width),
+            ..crate::gguf::GgufInfo::default()
+        }
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn a_grouped_query_model_caches_its_kv_heads_only() {
+        // Llama 3.1 8B: 32 layers, 8 KV heads of 128: 128 KiB a token at f16, 1 GiB at 8K.
+        let shape = KvShape::from_gguf(&gguf("llama", 32, 32, 8, 4096)).unwrap();
+        assert!(shape.exact && shape.window.is_none());
+        assert_eq!(shape.bytes_per_token(CacheType::F16), (131_072, 0));
+        assert_eq!(shape.bytes(8192, CacheType::F16), GIB);
+        // q8_0 and q4_0 blocks: 34 and 18 bytes per 32 elements.
+        assert_eq!(shape.bytes_per_token(CacheType::Q8_0).0, 69_632);
+        assert_eq!(shape.bytes_per_token(CacheType::Q4_0).0, 36_864);
+    }
+
+    #[test]
+    fn a_model_without_grouped_query_attention_caches_every_head() {
+        // Llama 2 7B: 32 layers, 32 heads of 128: 512 KiB a token, 2 GiB at 4K.
+        let shape = KvShape::from_gguf(&gguf("llama", 32, 32, 32, 4096)).unwrap();
+        assert_eq!(shape.bytes_per_token(CacheType::F16).0, 524_288);
+        assert_eq!(shape.bytes(4096, CacheType::F16), 2 * GIB);
+    }
+
+    #[test]
+    fn sliding_window_layers_hold_at_most_the_window() {
+        // Gemma 3 27B: 62 layers, 16 KV heads of 128, a 1024-token window on five layers of
+        // every six (the period llama.cpp fixes): 52 windowed layers, 10 full.
+        let mut info = gguf("gemma3", 62, 32, 16, 5376);
+        info.key_length = Some(128);
+        info.value_length = Some(128);
+        info.sliding_window = Some(1024);
+        let shape = KvShape::from_gguf(&info).unwrap();
+        assert!(shape.exact);
+        assert_eq!(shape.window, Some(1024));
+        assert_eq!(shape.bytes_per_token(CacheType::F16), (81_920, 425_984));
+        assert_eq!(
+            shape.bytes(8192, CacheType::F16),
+            81_920 * 8192 + 425_984 * 1024
+        );
+        // Below the window every layer holds the whole context.
+        assert_eq!(shape.bytes(512, CacheType::F16), (81_920 + 425_984) * 512);
+        // A per-layer pattern in the header wins.
+        info.sliding_window_layers = Some((0..62).map(|layer| layer % 2 == 0).collect());
+        let shape = KvShape::from_gguf(&info).unwrap();
+        assert_eq!(
+            shape.bytes_per_token(CacheType::F16),
+            (31 * 8192, 31 * 8192)
+        );
+        // A window with no pattern on an architecture llama.cpp gives none: full, an estimate.
+        info.architecture = Some("newarch".into());
+        info.sliding_window_layers = None;
+        let shape = KvShape::from_gguf(&info).unwrap();
+        assert!(!shape.exact && shape.note.is_some());
+        assert_eq!(shape.bytes_per_token(CacheType::F16), (62 * 8192, 0));
+    }
+
+    #[test]
+    fn latent_attention_caches_the_latent_and_the_rotary_part() {
+        // DeepSeek V3: 61 layers, a 512 latent and 64 rotary dimensions.
+        let mut info = gguf("deepseek2", 61, 128, 128, 7168);
+        info.kv_lora_rank = Some(512);
+        info.rope_dimension_count = Some(64);
+        let shape = KvShape::from_gguf(&info).unwrap();
+        assert!(shape.exact);
+        assert_eq!(shape.bytes_per_token(CacheType::F16).0, 61 * 576 * 2);
+        // A hybrid with state-space layers is an upper bound.
+        let mut hybrid = gguf("granitehybrid", 40, 32, 8, 4096);
+        hybrid.ssm = true;
+        assert!(!KvShape::from_gguf(&hybrid).unwrap().exact);
+        assert!(KvShape::from_gguf(&crate::gguf::GgufInfo::default()).is_err());
+    }
+
+    #[test]
+    fn config_json_gives_the_same_shape() {
+        // Qwen3 8B: 36 layers, 8 KV heads of 128; its window is switched off.
+        let qwen = serde_json::json!({
+            "num_hidden_layers": 36, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "head_dim": 128, "hidden_size": 4096, "sliding_window": 4096,
+            "use_sliding_window": false
+        });
+        let shape = KvShape::from_config(&qwen).unwrap();
+        assert!(shape.exact);
+        assert_eq!(shape.bytes_per_token(CacheType::F16), (147_456, 0));
+        // No head_dim: hidden_size / heads.
+        let plain = serde_json::json!({
+            "num_hidden_layers": 32, "num_attention_heads": 32, "hidden_size": 4096
+        });
+        assert_eq!(
+            KvShape::from_config(&plain)
+                .unwrap()
+                .bytes_per_token(CacheType::F16)
+                .0,
+            524_288
+        );
+        // Per-layer types, nested in text_config.
+        let mixed = serde_json::json!({"text_config": {
+            "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 2,
+            "head_dim": 64, "sliding_window": 128,
+            "layer_types": ["sliding_attention", "full_attention",
+                            "sliding_attention", "full_attention"]
+        }});
+        let shape = KvShape::from_config(&mixed).unwrap();
+        assert_eq!(shape.window, Some(128));
+        assert_eq!(
+            shape.bytes_per_token(CacheType::F16),
+            (2 * 256 * 2, 2 * 256 * 2)
+        );
+        // A window and no types: counted as full, an estimate.
+        let unknown = serde_json::json!({
+            "num_hidden_layers": 4, "num_attention_heads": 8, "head_dim": 64,
+            "sliding_window": 128
+        });
+        assert!(!KvShape::from_config(&unknown).unwrap().exact);
+        assert!(KvShape::from_config(&serde_json::json!({})).is_err());
     }
 }

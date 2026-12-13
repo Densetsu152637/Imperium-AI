@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use imperium_local::context::{CacheType, KvShape};
 use imperium_local::hf::{
     Choice, HfError, Hub, RepoFile, Search, SearchSort, Weights, choose, default_variant,
     projectors,
@@ -15,9 +16,9 @@ use imperium_local::suggest::{Need, Ranked, Source};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     DownloadJob, HfCardParams, HfCardResult, HfFile, HfFilesParams, HfFilesResult, HfModelSummary,
-    HfSearchParams, HfSearchResult, HfVariant, MODEL_DOWNLOAD_PROGRESS, ModelDownloadParams,
-    ModelRecommendParams, ModelRecommendResult, ModelRecommendation, ModelRemoveParams,
-    ModelRemoveResult,
+    HfSearchParams, HfSearchResult, HfVariant, KvBytesPerToken, KvEstimate, LocalModelRow,
+    MODEL_DOWNLOAD_PROGRESS, ModelDownloadParams, ModelRecommendParams, ModelRecommendResult,
+    ModelRecommendation, ModelRemoveParams, ModelRemoveResult,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::AbortHandle;
@@ -150,6 +151,43 @@ pub(crate) async fn files(
         }
     };
     let variants = imperium_local::hf::variants(&files);
+    let hub = state.hub();
+    // The attention layout is the model's, not the quantisation's: one header (the smallest
+    // GGUF's first part) serves every GGUF variant, and config.json the safetensors folder.
+    let gguf_kv = match variants
+        .iter()
+        .filter(|variant| variant.weights == Weights::Gguf)
+        .min_by_key(|variant| variant.size_bytes())
+        .and_then(|variant| variant.files.first())
+    {
+        Some(first) => Some(
+            hub.gguf_header(&params.repo, &revision, &first.path)
+                .await
+                .and_then(|info| {
+                    let trained = info.context_length;
+                    KvShape::from_gguf(&info).map(|shape| (shape, trained))
+                }),
+        ),
+        None => None,
+    };
+    let safetensors_kv = if variants
+        .iter()
+        .any(|variant| variant.weights == Weights::Safetensors)
+    {
+        Some(
+            hub.config(&params.repo, &revision)
+                .await
+                .and_then(|config| {
+                    let trained = config
+                        .get("max_position_embeddings")
+                        .or_else(|| config["text_config"].get("max_position_embeddings"))
+                        .and_then(serde_json::Value::as_u64);
+                    KvShape::from_config(&config).map(|shape| (shape, trained))
+                }),
+        )
+    } else {
+        None
+    };
     let file_row = |file: &imperium_local::hf::RepoFile| HfFile {
         path: file.path.clone(),
         size_bytes: file.size,
@@ -159,20 +197,44 @@ pub(crate) async fn files(
         default: default_variant(&variants).map(|variant| variant.name.clone()),
         variants: variants
             .iter()
-            .map(|variant| HfVariant {
-                name: variant.name.clone(),
-                runtime: variant.weights.runtime().into(),
-                model_id: variant.model_id(&params.repo),
-                files: variant.files.iter().map(|file| file.path.clone()).collect(),
-                size_bytes: variant.size_bytes(),
-                fit: crate::local::fit(variant.size_bytes(), variant.weights, budget).into(),
-                kv_bytes: None,
-                kv_context: None,
-                kv_bytes_per_token: None,
-                kv_window: None,
-                kv_window_bytes_per_token: None,
-                kv_estimate: None,
-                kv_reason: None,
+            .map(|variant| {
+                let shape = match variant.weights {
+                    Weights::Gguf => gguf_kv.as_ref(),
+                    Weights::Safetensors => safetensors_kv.as_ref(),
+                };
+                let kv = match shape {
+                    Some(Ok((shape, trained))) => Kv::of(shape, kv_context(*trained)),
+                    Some(Err(why)) => Kv::unknown(why.clone()),
+                    None => Kv::unknown("no file to read the attention layout from".into()),
+                };
+                let size = variant.size_bytes();
+                let fit = match kv.bytes {
+                    Some(kv_bytes) => imperium_local::suggest::fit_with_kv(
+                        size,
+                        kv_bytes,
+                        variant.weights,
+                        budget,
+                    )
+                    .as_str(),
+                    None => crate::local::fit(size, variant.weights, budget),
+                };
+                let mut row = HfVariant {
+                    name: variant.name.clone(),
+                    runtime: variant.weights.runtime().into(),
+                    model_id: variant.model_id(&params.repo),
+                    files: variant.files.iter().map(|file| file.path.clone()).collect(),
+                    size_bytes: size,
+                    fit: fit.into(),
+                    kv_bytes: None,
+                    kv_context: None,
+                    kv_bytes_per_token: None,
+                    kv_window: None,
+                    kv_window_bytes_per_token: None,
+                    kv_estimate: None,
+                    kv_reason: None,
+                };
+                kv.fill_variant(&mut row);
+                row
             })
             .collect(),
         projectors: projectors(&files).into_iter().map(file_row).collect(),
@@ -181,6 +243,97 @@ pub(crate) async fn files(
         repo: params.repo,
         revision,
     })
+}
+
+/// The context length a Hub variant's KV cache is reported at: the trained context, at most
+/// [`DEFAULT_KV_CONTEXT`] (the client works out others from the per-token figures).
+pub(crate) const DEFAULT_KV_CONTEXT: u32 = 8192;
+
+fn kv_context(trained: Option<u64>) -> u32 {
+    trained
+        .and_then(|trained| u32::try_from(trained).ok())
+        .filter(|trained| *trained > 0)
+        .map_or(DEFAULT_KV_CONTEXT, |trained| {
+            trained.min(DEFAULT_KV_CONTEXT)
+        })
+}
+
+/// A KV estimate in the protocol's terms, for an `hf_files` variant or a `models.local` row.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Kv {
+    bytes: Option<u64>,
+    context: Option<u32>,
+    per_token: Option<KvBytesPerToken>,
+    window: Option<u32>,
+    window_per_token: Option<KvBytesPerToken>,
+    estimate: Option<KvEstimate>,
+    reason: Option<String>,
+}
+
+impl Kv {
+    /// The cache of `shape` at `context` tokens (f16), with the per-token figures.
+    pub(crate) fn of(shape: &KvShape, context: u32) -> Kv {
+        let per = |pick: fn((u64, u64)) -> u64| {
+            let [f16, q8_0, q4_0] = CacheType::ALL.map(|cache| pick(shape.bytes_per_token(cache)));
+            KvBytesPerToken { f16, q8_0, q4_0 }
+        };
+        let windowed = shape.window.is_some() && shape.window_elements > 0;
+        Kv {
+            bytes: Some(shape.bytes(u64::from(context), CacheType::F16)),
+            context: Some(context),
+            per_token: Some(per(|(full, _)| full)),
+            window: shape
+                .window
+                .filter(|_| windowed)
+                .map(|window| u32::try_from(window).unwrap_or(u32::MAX)),
+            window_per_token: windowed.then(|| per(|(_, window)| window)),
+            estimate: Some(if shape.exact {
+                KvEstimate::Exact
+            } else {
+                KvEstimate::Estimate
+            }),
+            reason: shape.note.clone(),
+        }
+    }
+
+    /// No estimate, and why.
+    pub(crate) fn unknown(reason: String) -> Kv {
+        Kv {
+            reason: Some(reason),
+            ..Kv::default()
+        }
+    }
+
+    /// The estimate for a local model's header at its planned context.
+    pub(crate) fn of_local(info: &imperium_local::gguf::GgufInfo, context: u32) -> Kv {
+        if info.ncm.is_some() {
+            return Kv::unknown("an NCM model sizes its own cache".into());
+        }
+        match KvShape::from_gguf(info) {
+            Ok(shape) => Kv::of(&shape, context.max(1)),
+            Err(why) => Kv::unknown(why),
+        }
+    }
+
+    fn fill_variant(self, row: &mut HfVariant) {
+        row.kv_bytes = self.bytes;
+        row.kv_context = self.context;
+        row.kv_bytes_per_token = self.per_token;
+        row.kv_window = self.window;
+        row.kv_window_bytes_per_token = self.window_per_token;
+        row.kv_estimate = self.estimate;
+        row.kv_reason = self.reason;
+    }
+
+    pub(crate) fn fill_row(self, row: &mut LocalModelRow) {
+        row.kv_bytes = self.bytes;
+        row.kv_context = self.context;
+        row.kv_bytes_per_token = self.per_token;
+        row.kv_window = self.window;
+        row.kv_window_bytes_per_token = self.window_per_token;
+        row.kv_estimate = self.estimate;
+        row.kv_reason = self.reason;
+    }
 }
 
 /// `models.download`: lists the repository, chooses the files, and starts a job downloading
@@ -872,6 +1025,46 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn kv_estimates_carry_the_figures_to_recompute_them() {
+        let shape = KvShape {
+            full_elements: 10,
+            window_elements: 32,
+            window: Some(1024),
+            exact: true,
+            note: None,
+        };
+        let kv = Kv::of(&shape, 4096);
+        assert_eq!(kv.bytes, Some(20 * 4096 + 64 * 1024));
+        assert_eq!(kv.context, Some(4096));
+        assert_eq!(
+            kv.per_token,
+            Some(KvBytesPerToken {
+                f16: 20,
+                q8_0: 11,
+                q4_0: 6
+            })
+        );
+        assert_eq!(kv.window, Some(1024));
+        assert_eq!(kv.window_per_token.map(|w| w.f16), Some(64));
+        assert_eq!(kv.estimate, Some(KvEstimate::Exact));
+        let full = Kv::of(
+            &KvShape {
+                window_elements: 0,
+                window: None,
+                exact: false,
+                note: Some("why".into()),
+                ..shape
+            },
+            100,
+        );
+        assert_eq!((full.window, full.window_per_token), (None, None));
+        assert_eq!(full.estimate, Some(KvEstimate::Estimate));
+        assert_eq!(kv_context(Some(2048)), 2048);
+        assert_eq!(kv_context(Some(131_072)), DEFAULT_KV_CONTEXT);
+        assert_eq!(kv_context(None), DEFAULT_KV_CONTEXT);
+    }
 
     #[test]
     fn a_download_that_would_fill_the_disk_is_refused() {

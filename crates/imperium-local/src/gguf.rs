@@ -26,6 +26,19 @@ pub struct GgufInfo {
     pub value_length: Option<u64>,
     /// Longest context the model was trained for.
     pub context_length: Option<u64>,
+    /// `attention.sliding_window`: the window of the layers with sliding-window attention.
+    pub sliding_window: Option<u64>,
+    /// `attention.sliding_window_pattern` as a number: every n-th layer has full attention.
+    pub sliding_window_period: Option<u64>,
+    /// `attention.sliding_window_pattern` as one flag per layer: the layers with a window.
+    pub sliding_window_layers: Option<Vec<bool>>,
+    /// `attention.kv_lora_rank`: multi-head latent attention (DeepSeek), whose cache holds the
+    /// compressed latent and the rotary part instead of keys and values per head.
+    pub kv_lora_rank: Option<u64>,
+    /// `rope.dimension_count`: the rotary part of a head.
+    pub rope_dimension_count: Option<u64>,
+    /// The architecture has state-space (`ssm.*`) layers beside attention: a hybrid model.
+    pub ssm: bool,
     /// `general.file_type`: the dominant quantisation.
     pub file_type: Option<u32>,
     /// For split models: which part this is (0-based) and how many there are.
@@ -174,6 +187,18 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
             info.vocab_size = Some(count);
             continue;
         }
+        if key.ends_with(".attention.sliding_window_pattern") && kind == ARRAY {
+            let element = read_u32(reader)?;
+            let count = read_u64(reader)?;
+            if matches!(element, BOOL | UINT8 | INT8) && count <= MAX_PATTERN {
+                let mut flags = vec![0; usize::try_from(count).unwrap_or(0)];
+                reader.read_exact(&mut flags)?;
+                info.sliding_window_layers = Some(flags.iter().map(|flag| *flag != 0).collect());
+            } else {
+                skip_array(reader, element, count)?;
+            }
+            continue;
+        }
         let texts = matches!(key.as_str(), "general.tags" | "general.languages");
         match read_value(reader, kind, texts)? {
             Value::Text(text) => {
@@ -219,7 +244,15 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
                 continue;
             }
         };
+        if field.starts_with("ssm.") {
+            info.ssm = true;
+            continue;
+        }
         let slot = match field {
+            "attention.sliding_window" => &mut info.sliding_window,
+            "attention.sliding_window_pattern" => &mut info.sliding_window_period,
+            "attention.kv_lora_rank" => &mut info.kv_lora_rank,
+            "rope.dimension_count" => &mut info.rope_dimension_count,
             "block_count" => &mut info.block_count,
             "embedding_length" => &mut info.embedding_length,
             "attention.head_count" => &mut info.head_count,
@@ -244,6 +277,8 @@ enum Value {
 
 /// Most strings of an array kept as [`Value::Texts`]; longer arrays (the vocabulary) are skipped.
 const MAX_TEXTS: u64 = 64;
+/// Most per-layer flags of a sliding-window pattern read.
+const MAX_PATTERN: u64 = 4096;
 
 // GGUF value types.
 const UINT8: u32 = 0;
@@ -365,6 +400,7 @@ pub(crate) mod fixture {
         F32(f32),
         StrArray(&'a [&'a str]),
         I32Array(&'a [i32]),
+        BoolArray(&'a [bool]),
     }
 
     pub(crate) fn header(pairs: &[(&str, V<'_>)]) -> Vec<u8> {
@@ -410,6 +446,12 @@ pub(crate) mod fixture {
                     for item in *items {
                         out.extend(item.to_le_bytes());
                     }
+                }
+                V::BoolArray(items) => {
+                    out.extend(9u32.to_le_bytes());
+                    out.extend(7u32.to_le_bytes());
+                    out.extend((items.len() as u64).to_le_bytes());
+                    out.extend(items.iter().map(|item| u8::from(*item)));
                 }
             }
         }
@@ -594,6 +636,40 @@ mod tests {
         let _ = with_tokens(5, 1 << 40, &[]); // a seek past the end: parsed, not hung on
         // A complete one is read.
         assert_eq!(with_tokens(5, 0, &[]).unwrap().vocab_size, Some(0));
+    }
+
+    #[test]
+    fn attention_layout_fields_are_read() {
+        let bytes = header(&[
+            ("general.architecture", V::Str("gemma3n")),
+            ("gemma3n.block_count", V::U32(4)),
+            ("gemma3n.attention.sliding_window", V::U32(512)),
+            (
+                "gemma3n.attention.sliding_window_pattern",
+                V::BoolArray(&[true, true, false, true]),
+            ),
+            ("gemma3n.attention.kv_lora_rank", V::U32(64)),
+            ("gemma3n.rope.dimension_count", V::U32(16)),
+            ("gemma3n.ssm.state_size", V::U32(128)),
+        ]);
+        let info = read(&mut Cursor::new(bytes)).unwrap();
+        assert_eq!(info.sliding_window, Some(512));
+        assert_eq!(
+            info.sliding_window_layers,
+            Some(vec![true, true, false, true])
+        );
+        assert_eq!(
+            (info.kv_lora_rank, info.rope_dimension_count),
+            (Some(64), Some(16))
+        );
+        assert!(info.ssm);
+        let period = header(&[
+            ("general.architecture", V::Str("x")),
+            ("x.attention.sliding_window_pattern", V::U32(4)),
+        ]);
+        let info = read(&mut Cursor::new(period)).unwrap();
+        assert_eq!(info.sliding_window_period, Some(4));
+        assert!(!info.ssm);
     }
 
     #[test]

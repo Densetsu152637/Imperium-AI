@@ -173,6 +173,15 @@ async fn a_downloaded_model_appears_in_the_local_listing() {
     assert_eq!(listing["variants"][1]["name"], "Q8_0");
     assert_eq!(listing["variants"][1]["model_id"], "tiny-Q8_0");
     assert_eq!(listing["variants"][1]["size_bytes"], 88);
+    // The tiny header has no attention layout: no KV estimate, and the reason why.
+    assert!(listing["variants"][0]["kv_bytes"].is_null(), "{listing}");
+    assert!(
+        listing["variants"][0]["kv_reason"]
+            .as_str()
+            .unwrap()
+            .contains("layer count"),
+        "{listing}"
+    );
     assert!(
         ["gpu", "partial", "cpu", "none"]
             .contains(&listing["variants"][0]["fit"].as_str().unwrap())
