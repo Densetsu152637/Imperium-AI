@@ -763,10 +763,14 @@ mod tests {
             admission.arrive(now, id, addr(id as u32));
         }
         assert_eq!(admission.preauth_len(), 32);
-        // 16 owners get in and authenticate, each evicting a handshaking connection.
+        // 16 owners get in and authenticate, each evicting a handshaking connection; another
+        // handshaking one refills the pool before each.
         for _ in 0..16 {
             id += 1;
-            now += ms(20);
+            now += ms(40);
+            admission.arrive(now, id, addr(id as u32));
+            assert_eq!(admission.preauth_len(), 32);
+            id += 1;
             let actions = admission.arrive(now, id, addr(id as u32));
             assert_eq!(admitted(&actions), vec![id]);
             assert_eq!(closed(&actions).len(), 1);
