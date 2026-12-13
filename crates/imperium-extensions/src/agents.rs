@@ -446,6 +446,8 @@ pub fn builtin_profiles(packages: &[&str]) -> Vec<AgentDef> {
             tools: None,
             no_tools: false,
             model: None,
+            skills: Vec::new(),
+            namespace: None,
             prompt: String::new(),
             harness: Some(format!("ratio:user:{name}")),
             harness_settings: BTreeMap::new(),
