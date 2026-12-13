@@ -389,7 +389,7 @@ before it downloads:
   `runtimes/llama.cpp/active.json` names the release new loads use and the one kept before it;
   the first installed build of the list above, in that release, is used.
 
-#### Machine-wide llama.cpp install
+### Machine-wide llama.cpp install
 
 Imperium installs llama.cpp once per machine, in a folder only administrators write and
 everyone reads, instead of one private copy per user:
