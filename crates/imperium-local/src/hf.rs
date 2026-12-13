@@ -440,7 +440,7 @@ impl Hub {
     }
 
     /// The header of a GGUF file in the repository, read with HTTP `Range` requests of
-    /// [`HEADER_CHUNK`] bytes as the reader reaches them (arrays of fixed-size values are
+    /// [`HEADER_FIRST`] bytes and growing as the reader needs more (arrays of fixed-size values are
     /// skipped without being fetched), never past [`HEADER_CAP`]: the weights are not
     /// downloaded. A server that ignores `Range` has its answer cut at the cap.
     pub async fn gguf_header(
@@ -449,7 +449,7 @@ impl Hub {
         revision: &str,
         path: &str,
     ) -> Result<crate::gguf::GgufInfo, HeaderError> {
-        self.gguf_header_in(repo, revision, path, HEADER_CHUNK, HEADER_CAP)
+        self.gguf_header_in(repo, revision, path, HEADER_FIRST, HEADER_CAP)
             .await
     }
 
@@ -458,18 +458,21 @@ impl Hub {
         repo: &str,
         revision: &str,
         path: &str,
-        chunk: u64,
+        first: u64,
         cap: u64,
     ) -> Result<crate::gguf::GgufInfo, HeaderError> {
         check_repo(repo)?;
         check_path(repo, path)?;
         let url = self.file_url(repo, revision, path);
-        let mut sparse = Sparse::new(chunk, cap);
+        let mut sparse = Sparse::new(cap);
+        // Each request asks for twice the last, from where the parser stopped: a small header
+        // costs one request, a large vocabulary a few.
+        let mut size = first.max(1);
         loop {
             sparse.position = 0;
             sparse.missing = None;
             let parsed = crate::gguf::read(&mut sparse);
-            let Some(index) = sparse.missing.take() else {
+            let Some(at) = sparse.missing.take() else {
                 return parsed.map_err(|error| {
                     HeaderError::Read(match error {
                         crate::gguf::GgufError::Io(_) if sparse.past_cap => {
@@ -479,26 +482,27 @@ impl Hub {
                     })
                 });
             };
-            let start = index * chunk;
-            let range = format!("bytes={start}-{}", start + chunk - 1);
+            let wanted = size.min(cap - at);
+            size = size.saturating_mul(2);
+            let range = format!("bytes={at}-{}", at + wanted - 1);
             let response = self.get(&url, Some(&range), repo, revision).await?;
             if response.status() == StatusCode::PARTIAL_CONTENT {
-                let room = usize::try_from(chunk).unwrap_or(usize::MAX);
+                let room = usize::try_from(wanted).unwrap_or(usize::MAX);
                 let (bytes, _) = read_capped(response, room, &url).await?;
-                sparse.chunks.insert(index, bytes);
+                if (bytes.len() as u64) < wanted {
+                    // A short answer is the end of the file.
+                    sparse.end = Some(at + bytes.len() as u64);
+                }
+                sparse.segments.insert(at, bytes);
             } else {
                 // The whole file came back: keep what the cap allows, and drop the rest unread.
                 let room = usize::try_from(cap).unwrap_or(usize::MAX);
-                let (bytes, _) = read_capped(response, room, &url).await?;
-                let size = usize::try_from(chunk).unwrap_or(usize::MAX);
-                for (number, piece) in bytes.chunks(size).enumerate() {
-                    sparse.chunks.insert(number as u64, piece.to_vec());
+                let (bytes, cut) = read_capped(response, room, &url).await?;
+                if !cut {
+                    sparse.end = Some(bytes.len() as u64);
                 }
-                let whole = bytes.len() as u64;
-                // Chunks past the end are empty, so a read there ends the file.
-                for number in whole.div_ceil(chunk)..=cap / chunk {
-                    sparse.chunks.entry(number).or_default();
-                }
+                sparse.segments.clear();
+                sparse.segments.insert(0, bytes);
             }
         }
     }
@@ -751,28 +755,31 @@ impl HeaderError {
     }
 }
 
-/// Bytes asked for by each `Range` request of a GGUF header, and the most read in all.
-pub const HEADER_CHUNK: u64 = 8 * 1024 * 1024;
+/// Bytes asked for by the first `Range` request of a GGUF header (each later one asks for twice
+/// the last), and the most read in all.
+pub const HEADER_FIRST: u64 = 2 * 1024 * 1024;
 pub const HEADER_CAP: u64 = 64 * 1024 * 1024;
 
-/// A file read through the chunks fetched so far: a read of a chunk not fetched yet notes it
-/// in `missing` and fails, so the caller fetches it and parses again from the start; a seek
-/// past the cap fails. An empty chunk is past the end of the file.
+/// A file read through the byte ranges fetched so far: a read where nothing was fetched notes
+/// the position in `missing` and fails, so the caller fetches from there and parses again from
+/// the start; a seek past the cap fails, and a read at or past `end` (where the file was found
+/// to end) reads nothing.
 struct Sparse {
-    chunks: std::collections::BTreeMap<u64, Vec<u8>>,
-    chunk: u64,
+    /// Fetched bytes by the offset they start at.
+    segments: std::collections::BTreeMap<u64, Vec<u8>>,
     cap: u64,
+    end: Option<u64>,
     position: u64,
     missing: Option<u64>,
     past_cap: bool,
 }
 
 impl Sparse {
-    fn new(chunk: u64, cap: u64) -> Self {
+    fn new(cap: u64) -> Self {
         Sparse {
-            chunks: std::collections::BTreeMap::new(),
-            chunk: chunk.max(1),
+            segments: std::collections::BTreeMap::new(),
             cap,
+            end: None,
             position: 0,
             missing: None,
             past_cap: false,
@@ -785,20 +792,23 @@ impl std::io::Read for Sparse {
         if buffer.is_empty() {
             return Ok(0);
         }
+        if self.end.is_some_and(|end| self.position >= end) {
+            return Ok(0);
+        }
         if self.position >= self.cap {
             self.past_cap = true;
             return Err(std::io::Error::other("past the header cap"));
         }
-        let index = self.position / self.chunk;
-        let Some(bytes) = self.chunks.get(&index) else {
-            self.missing = Some(index);
+        let found = self
+            .segments
+            .range(..=self.position)
+            .next_back()
+            .filter(|(start, bytes)| self.position < **start + bytes.len() as u64);
+        let Some((start, bytes)) = found else {
+            self.missing = Some(self.position);
             return Err(std::io::Error::other("not fetched yet"));
         };
-        let offset = usize::try_from(self.position - index * self.chunk).unwrap_or(usize::MAX);
-        if offset >= bytes.len() {
-            // A short chunk is the end of the file.
-            return Ok(0);
-        }
+        let offset = usize::try_from(self.position - start).unwrap_or(usize::MAX);
         let count = buffer.len().min(bytes.len() - offset);
         buffer[..count].copy_from_slice(&bytes[offset..offset + count]);
         self.position += count as u64;
@@ -1690,6 +1700,22 @@ mod tests {
         // the 275 of the file.
         assert!(ranges.len() < 20, "{} ranges", ranges.len());
         assert_eq!(ranges[0].1.as_deref(), Some("bytes=0-1023"));
+    }
+
+    #[tokio::test]
+    async fn a_header_under_the_first_range_costs_one_request() {
+        let (url, shared) = serve(repo(&[("m.gguf", &big_header())])).await;
+        let info = Hub::new(&url, None)
+            .gguf_header("o/r", "main", "m.gguf")
+            .await
+            .unwrap();
+        assert_eq!(info.block_count, Some(32));
+        let ranges = shared.ranges.lock().unwrap();
+        assert_eq!(ranges.len(), 1, "{ranges:?}");
+        assert_eq!(
+            ranges[0].1.as_deref(),
+            Some(format!("bytes=0-{}", HEADER_FIRST - 1).as_str())
+        );
     }
 
     #[tokio::test]

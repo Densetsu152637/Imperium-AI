@@ -216,11 +216,15 @@ imperium models cancel dl-1
 weights, so a client can show what a model needs at a chosen context length and cache type.
 
 - **Where it comes from.** For a Hub GGUF repository the daemon reads the header of the
-  smallest variant's first file with HTTP `Range` requests of 8 MiB, fetched as the reader
-  reaches them; arrays of fixed-size values (token types, scores) are skipped without being
-  fetched, and nothing past 64 MiB is read. A server that ignores `Range` has its answer cut at
-  64 MiB. The attention layout is the model's, not the quantisation's, so that one header serves
-  every GGUF variant. A safetensors folder's `config.json` (its `text_config` for a multimodal
+  smallest variant's first file with HTTP `Range` requests from where the reader stopped: the
+  first asks for 2 MiB and each later one for twice the last, so most headers cost one request.
+  Arrays of fixed-size values (token types, scores) are skipped without being fetched, and
+  nothing past 64 MiB is read. A server that ignores `Range` has its answer cut at 64 MiB. The
+  attention layout is the model's, not the quantisation's, so that one header serves every
+  GGUF variant. What a header gave is kept in `hub-kv-layouts.json` in the data folder, by
+  repository and the file's SHA-256 from the listing (which changes with its content), so
+  `models.hf_files` and `models.recommend` read an unchanged file's header only once; a refusal
+  or a failed request is not kept. A safetensors folder's `config.json` (its `text_config` for a multimodal
   model) is read instead. A local model's own header is used for its row.
 - **What is computed.** Per layer, the KV heads times the key and value head sizes
   (`attention.key_length` and `value_length`, else the embedding width over the heads; in

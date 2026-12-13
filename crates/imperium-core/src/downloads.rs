@@ -40,6 +40,9 @@ const RECOMMEND_PARALLEL: usize = 3;
 const RECOMMEND_CURATED: usize = 4;
 /// The record of finished downloads in the data folder: what `models.remove` may delete.
 const MANIFEST: &str = "model-downloads.json";
+/// The KV layouts read from Hub GGUF headers, in the data folder, and the most kept.
+const LAYOUTS: &str = "hub-kv-layouts.json";
+const MAX_LAYOUTS: usize = 2000;
 
 /// Download jobs since the daemon started.
 #[derive(Debug, Default)]
@@ -48,6 +51,18 @@ pub struct Downloads {
     next_id: AtomicU64,
     /// Serialises reads and writes of the manifest.
     manifest: Mutex<()>,
+    /// The layouts read from Hub headers ([`LAYOUTS`]), loaded on first use.
+    layouts: Mutex<Option<std::collections::BTreeMap<String, Layout>>>,
+}
+
+/// What one GGUF header on the Hub says about the KV cache, kept by the file's content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Layout {
+    shape: Option<KvShape>,
+    /// The context the model was trained for.
+    trained: Option<u64>,
+    /// Why there is no shape.
+    reason: Option<String>,
 }
 
 /// One finished download, as the manifest records it.
@@ -161,12 +176,12 @@ pub(crate) async fn files(
         .and_then(|variant| variant.files.first())
     {
         Some(first) => Some(
-            hub.gguf_header(&params.repo, &revision, &first.path)
+            layout(&state, &hub, &params.repo, &revision, first)
                 .await
                 .map_err(|error| error.to_string())
-                .and_then(|info| {
-                    let trained = info.context_length;
-                    KvShape::from_gguf(&info).map(|shape| (shape, trained))
+                .and_then(|layout| match layout.shape {
+                    Some(shape) => Ok((shape, layout.trained)),
+                    None => Err(layout.reason.unwrap_or_default()),
                 }),
         ),
         None => None,
@@ -796,6 +811,7 @@ pub(crate) async fn recommend(
     let listed: Vec<(Ranked, Result<(), String>)> =
         futures_util::stream::iter(wanted.into_iter().map(|mut candidate| {
             let hub = hub.clone();
+            let state = Arc::clone(&state);
             async move {
                 let files = match hub.files(&candidate.repo, DEFAULT_REVISION).await {
                     Ok(files) => files,
@@ -808,11 +824,8 @@ pub(crate) async fn recommend(
                     .and_then(|variant| variant.files.first().cloned());
                 candidate.files = files;
                 if let Some(first) = first {
-                    match hub
-                        .gguf_header(&candidate.repo, DEFAULT_REVISION, &first.path)
-                        .await
-                    {
-                        Ok(info) => candidate.kv = KvShape::from_gguf(&info).ok(),
+                    match layout(&state, &hub, &candidate.repo, DEFAULT_REVISION, &first).await {
+                        Ok(layout) => candidate.kv = layout.shape,
                         Err(error) if error.no_access() => {
                             return (candidate, Err(error.to_string()));
                         }
@@ -855,6 +868,94 @@ pub(crate) async fn recommend(
             .collect(),
         skipped,
     })
+}
+
+/// The KV layout of a GGUF file on the Hub: from the data folder's record when the file (by
+/// its SHA-256 in the listing, which changes with its content) was read before, else from its
+/// header with `Range` requests, then recorded. A file with no SHA-256 is read each time. A
+/// refusal (no token, terms not accepted) and a failed request are not recorded.
+async fn layout(
+    state: &Arc<DaemonState>,
+    hub: &Hub,
+    repo: &str,
+    revision: &str,
+    file: &RepoFile,
+) -> Result<Layout, imperium_local::hf::HeaderError> {
+    let key = file.sha256.as_ref().map(|sha| format!("{repo}@{sha}"));
+    let downloads = state.downloads();
+    if let Some(key) = &key
+        && let Some(known) = downloads.layout(state, key)
+    {
+        return Ok(known);
+    }
+    let found = match hub.gguf_header(repo, revision, &file.path).await {
+        Ok(info) => match KvShape::from_gguf(&info) {
+            Ok(shape) => Layout {
+                shape: Some(shape),
+                trained: info.context_length,
+                reason: None,
+            },
+            Err(why) => Layout {
+                shape: None,
+                trained: info.context_length,
+                reason: Some(why),
+            },
+        },
+        // What came back is not a readable header: that will not change for this content.
+        Err(imperium_local::hf::HeaderError::Read(why)) => Layout {
+            shape: None,
+            trained: None,
+            reason: Some(why),
+        },
+        Err(error) => return Err(error),
+    };
+    if let Some(key) = key {
+        downloads.remember_layout(state, key, found.clone());
+    }
+    Ok(found)
+}
+
+impl Downloads {
+    fn layouts_path(state: &DaemonState) -> std::path::PathBuf {
+        state.data_dir().join(LAYOUTS)
+    }
+
+    /// A recorded layout.
+    fn layout(&self, state: &DaemonState, key: &str) -> Option<Layout> {
+        let mut layouts = self.layouts.lock().unwrap_or_else(PoisonError::into_inner);
+        let layouts = layouts.get_or_insert_with(|| {
+            std::fs::read(Self::layouts_path(state))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        });
+        layouts.get(key).cloned()
+    }
+
+    /// Records a layout and writes the record (the oldest keys go past [`MAX_LAYOUTS`]; keys
+    /// sort by repository, so which go is arbitrary but bounded).
+    fn remember_layout(&self, state: &DaemonState, key: String, layout: Layout) {
+        let mut layouts = self.layouts.lock().unwrap_or_else(PoisonError::into_inner);
+        let layouts = layouts.get_or_insert_with(Default::default);
+        layouts.insert(key.clone(), layout);
+        while layouts.len() > MAX_LAYOUTS {
+            let Some(drop) = layouts.keys().find(|k| **k != key).cloned() else {
+                break;
+            };
+            layouts.remove(&drop);
+        }
+        let path = Self::layouts_path(state);
+        let written = serde_json::to_vec(&*layouts)
+            .map_err(std::io::Error::other)
+            .and_then(|text| {
+                let staged = path.with_extension("json.tmp");
+                std::fs::write(&staged, text)?;
+                std::fs::rename(&staged, &path)
+            });
+        if let Err(error) = written {
+            tracing::warn!(%error, "could not record a model's KV layout");
+        }
+    }
 }
 
 /// The model id without its `<runtime>:` prefix.
