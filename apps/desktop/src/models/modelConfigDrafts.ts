@@ -4,6 +4,7 @@
 // window (test/modelConfigDrafts.test.ts); ModelConfigDialog draws the form.
 
 import type {
+  CpuMoeLayers,
   LocalLaunchSettings,
   LocalModelConfig,
   TableModelSettings,
@@ -25,6 +26,8 @@ export type LocalDraft = {
   cache_type_v: string;
   flash_attn: string;
   max_gpu_layers: string;
+  /** Mixture-of-experts models' `--n-cpu-moe`: "" (default), "off", "auto", or a number of layers. */
+  cpu_moe_layers: string;
   max_wait_s: string;
   max_output_tokens: string;
   extra_args: string;
@@ -58,6 +61,7 @@ export function localDraft(saved: LocalLaunchSettings): LocalDraft {
     cache_type_v: saved.cache_type_v ?? "",
     flash_attn: saved.flash_attn ?? "",
     max_gpu_layers: num(saved.max_gpu_layers),
+    cpu_moe_layers: saved.cpu_moe_layers == null ? "" : String(saved.cpu_moe_layers),
     max_wait_s: num(saved.max_wait_s),
     max_output_tokens: num(saved.max_output_tokens),
     extra_args: (saved.extra_args ?? []).join("\n"),
@@ -152,6 +156,15 @@ function price(text: string, label: string): number | null {
   return value;
 }
 
+/** The expert-offload setting from its field: unset, `off`, `auto`, or a whole number of layers (0 is off). */
+export function cpuMoeValue(text: string): CpuMoeLayers | undefined {
+  const trimmed = text.trim().toLowerCase();
+  if (trimmed === "") return undefined;
+  if (trimmed === "off" || trimmed === "auto") return trimmed;
+  const layers = integer(trimmed, "Experts in RAM (off, auto or a number of layers)", 0);
+  return layers ?? undefined;
+}
+
 /** Form to settings; throws the first client-side validation message (the server is authoritative). */
 export function localSettings(draft: LocalDraft, config: LocalModelConfig): LocalLaunchSettings {
   const contextAuto = draft.context.trim().toLowerCase() === "auto";
@@ -175,6 +188,7 @@ export function localSettings(draft: LocalDraft, config: LocalModelConfig): Loca
     cache_type_v: vllm ? null : draft.cache_type_v || null,
     flash_attn: vllm ? null : ((draft.flash_attn || null) as LocalLaunchSettings["flash_attn"]),
     max_gpu_layers: vllm ? null : integer(draft.max_gpu_layers, "Max GPU layers", 0),
+    cpu_moe_layers: vllm ? undefined : cpuMoeValue(draft.cpu_moe_layers),
     max_wait_s: integer(draft.max_wait_s, "Max wait", 1),
     max_output_tokens: integer(draft.max_output_tokens, "Max output tokens", 0),
     extra_args: args.length > 0 ? args : null,
@@ -227,6 +241,8 @@ export const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === J
 /** Normalises settings the way the form round-trips them, so "unchanged" compares equal. */
 export const normLocal = (s: LocalLaunchSettings): LocalLaunchSettings => ({
   ...s,
+  // Unset is absent, however the daemon or the form spells it.
+  cpu_moe_layers: s.cpu_moe_layers ?? undefined,
   extra_args: s.extra_args && s.extra_args.length > 0 ? s.extra_args : null,
 });
 export const normTable = (s: TableModelSettings): TableModelSettings => ({

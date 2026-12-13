@@ -21,6 +21,7 @@
 //! answered only to the user's own process (`rpc/files.rs`), because the files a session can
 //! reach are not all files its agents may read.
 
+mod list;
 mod names;
 mod open;
 mod read;
@@ -34,7 +35,8 @@ use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
 use imperium_protocol::methods::{
-    FileContent, FileRoot, FileRootKind, FilesReadParams, SessionWorktree,
+    FileContent, FileRoot, FileRootKind, FilesListParams, FilesListResult, FilesReadParams,
+    SessionWorktree,
 };
 use imperium_tools::Workspace;
 use serde::{Deserialize, Serialize};
@@ -42,6 +44,7 @@ use serde::{Deserialize, Serialize};
 use crate::state::DaemonState;
 use open::OpenError;
 
+pub use list::MAX_ENTRIES;
 pub use read::{MAX_IMAGE, MAX_TEXT};
 
 /// Holds the file roots of some sessions shut (see [`FileService::pause`]) until dropped.
@@ -533,6 +536,28 @@ impl DaemonState {
             self.record_root_ids(&files.id, &files.records());
         }
         Ok(content)
+    }
+
+    /// `files.list`: the entries of one folder below one of the session's roots.
+    pub async fn files_list(&self, params: FilesListParams) -> Result<FilesListResult, FilesError> {
+        let files = self.session_files(&params.session_id)?;
+        let path = params.path.unwrap_or_default();
+        names::components(&path)?;
+        let service = Arc::clone(&self.files);
+        let work = {
+            let files = Arc::clone(&files);
+            move || {
+                let names = names::components(&path)?;
+                service.with_root(&files, params.root, |dir| list::list(dir, &names))
+            }
+        };
+        let (listed, rerecorded) = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| FilesError::Join(error.to_string()))??;
+        if rerecorded {
+            self.record_root_ids(&files.id, &files.records());
+        }
+        Ok(listed)
     }
 
     fn session_files(&self, session_id: &str) -> Result<Arc<SessionFiles>, FilesError> {

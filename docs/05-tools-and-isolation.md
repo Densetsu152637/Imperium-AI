@@ -1408,8 +1408,9 @@ checks are and are not):
   which every command the daemon runs for an agent carries. That is a guard, not a boundary: a
   process an agent starts outside its own tree, or a script that does what setup does, is not
   seen. The desktop app's webview is a loopback TCP client, so its settings window,
-  the Local models panel's downloads, its *Update* of a package manager's install and "Use this
-  llama-server", and the model dialog's save make these calls through the app's own
+  the Local models page's runtime downloads, its *Update* of a package manager's install and "Use
+  this llama-server", its *Remove* of a downloaded model (`models.remove`), and the model dialog's
+  save make these calls through the app's own
   `runtime_user_call` command, which sends them over the local socket (only the user-only calls,
   these included, and `config.set` only of the user-only settings; only from the app's own windows). `runtime.check_update` only
   reads the latest release and stays open; `imperium runtime status` runs its daily, cached

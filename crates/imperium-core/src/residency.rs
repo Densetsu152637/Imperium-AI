@@ -288,9 +288,18 @@ impl ResidencyController {
             .step(now, &samples);
         let mut done = Vec::new();
         for resize in moves {
-            let reason = match resize.kind {
-                ResizeKind::Shrink => Reason::Shrink,
-                ResizeKind::Grow => Reason::Grow,
+            // A resize that moves a mixture-of-experts model's experts says so.
+            let now = supervisor
+                .loaded()
+                .iter()
+                .find(|loaded| loaded.model_id == resize.model)
+                .map_or(0, |loaded| loaded.cpu_moe_layers);
+            let reason = match supervisor.split_change(&resize.model, now, resize.tokens) {
+                Some(reason) => reason,
+                None => match resize.kind {
+                    ResizeKind::Shrink => Reason::Shrink,
+                    ResizeKind::Grow => Reason::Grow,
+                },
             };
             let action = Action::ResizePool {
                 model: resize.model,
@@ -365,6 +374,7 @@ mod tests {
 
     fn status(id: &str) -> LoadedStatus {
         LoadedStatus {
+            cpu_moe_layers: 0,
             model_id: id.into(),
             runtime: "llamacpp".into(),
             base_url: String::new(),
@@ -774,6 +784,157 @@ mod tests {
         assert!(
             matches!(&done[0].action, Action::ResizePool { tokens, .. } if *tokens == loaded[0].pool_tokens),
             "{done:?}"
+        );
+    }
+
+    /// A mixture-of-experts model: 8 GiB of weights, 7 GiB of them experts over 32 layers,
+    /// 128 KiB of KV cache a token, trained for 128K tokens.
+    fn moe(id: &str) -> LocalModel {
+        let mut moe = model(id);
+        moe.size_bytes = 8 * GIB;
+        moe.info.context_length = Some(131_072);
+        moe.info.expert_layer_bytes = vec![7 * GIB / 32; 32];
+        moe
+    }
+
+    /// The scheduler moves experts with the pool: a call that grows the pool keeps more layers'
+    /// experts in RAM (`experts_to_ram`), the pool's shrink brings them back (`experts_to_gpu`),
+    /// and a model in use is not restarted.
+    #[tokio::test]
+    async fn a_growing_pool_moves_experts_to_ram_and_a_shrink_brings_them_back() {
+        let launcher = Arc::new(FakeLauncher::default());
+        let mut config = settings(900);
+        config.context = ContextLimit::Auto;
+        let supervisor = Supervisor::start(
+            vec![moe("m")],
+            config,
+            Runtimes::default(),
+            &machine(10, 32),
+            launcher,
+        );
+        let clock = Arc::new(ManualClock::default());
+        let controller = ResidencyController::with_clock(&supervisor, None, clock.clone());
+        let mut moves = supervisor.moves();
+        // The starting pool (2 GiB of cache) needs a few layers' experts in RAM on a 10 GiB GPU.
+        drop(supervisor.acquire("m", "s/root").await.unwrap());
+        let first = supervisor.loaded()[0].clone();
+        assert!(first.all_layers_on_gpu, "{first:?}");
+        assert!(first.cpu_moe_layers > 0, "{first:?}");
+        // A call of 50,000 tokens grows the pool: more layers' experts go to RAM, and every
+        // layer stays on the GPU.
+        let big = LocalRequest {
+            prompt_tokens: Some(50_000),
+            ..LocalRequest::default()
+        };
+        let lease = supervisor.acquire_with("m", "s/root", big).await.unwrap();
+        let grown = supervisor.loaded()[0].clone();
+        assert!(grown.pool_tokens >= 58_192, "{grown:?}");
+        assert!(grown.all_layers_on_gpu, "{grown:?}");
+        assert!(grown.cpu_moe_layers > first.cpu_moe_layers, "{grown:?}");
+        let seen = drain(&mut moves);
+        assert!(
+            seen.iter().any(
+                |(action, reason)| action == "resize_pool m" && *reason == Reason::ExpertsToRam
+            ),
+            "{seen:?}"
+        );
+        // In use: the pool is not shrunk, however long it sits nearly empty.
+        clock.advance(Duration::from_secs(3600));
+        assert!(controller.tick().await.is_empty());
+        clock.advance(POOL_CHECK);
+        assert!(controller.tick().await.is_empty());
+        assert_eq!(supervisor.loaded()[0].pool_tokens, grown.pool_tokens);
+        drop(lease);
+        // Free again: the shrink brings experts back to the GPU, and says so.
+        let mut done = Vec::new();
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(600) + POOL_CHECK);
+            done = controller.tick().await;
+            if !done.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert_eq!(done[0].reason, Reason::ExpertsToGpu, "{done:?}");
+        let shrunk = supervisor.loaded()[0].clone();
+        assert!(shrunk.pool_tokens < grown.pool_tokens, "{shrunk:?}");
+        assert!(shrunk.cpu_moe_layers < grown.cpu_moe_layers, "{shrunk:?}");
+        assert!(
+            drain(&mut moves)
+                .iter()
+                .any(|(_, reason)| *reason == Reason::ExpertsToGpu)
+        );
+    }
+
+    /// A model whose own `extra_args` fix `--n-cpu-moe` keeps that split: the plan, the
+    /// reported placement and every restart use it, and no move is an expert move.
+    #[tokio::test]
+    async fn a_users_own_n_cpu_moe_is_the_split_and_is_never_moved() {
+        let launcher = Arc::new(FakeLauncher::default());
+        let mut config = settings(900);
+        config.context = ContextLimit::Auto;
+        config.models.insert(
+            "m".into(),
+            LocalModelSettings {
+                extra_args: Some(vec!["--n-cpu-moe".into(), "4".into()]),
+                ..LocalModelSettings::default()
+            },
+        );
+        let supervisor = Supervisor::start(
+            vec![moe("m")],
+            config,
+            Runtimes::default(),
+            &machine(10, 32),
+            launcher,
+        );
+        let mut moves = supervisor.moves();
+        drop(supervisor.acquire("m", "s/root").await.unwrap());
+        assert_eq!(supervisor.loaded()[0].cpu_moe_layers, 4);
+        let before = supervisor.loaded()[0].pool_tokens;
+        // What a bigger pool would do is not an expert move: the split is the user's.
+        assert_eq!(supervisor.split_change("m", 4, before * 4), None);
+        let big = LocalRequest {
+            prompt_tokens: Some(20_000),
+            ..LocalRequest::default()
+        };
+        drop(supervisor.acquire_with("m", "s/root", big).await.unwrap());
+        assert_eq!(supervisor.loaded()[0].cpu_moe_layers, 4);
+        let seen = drain(&mut moves);
+        assert!(
+            !seen
+                .iter()
+                .any(|(_, reason)| matches!(reason, Reason::ExpertsToRam | Reason::ExpertsToGpu)),
+            "{seen:?}"
+        );
+    }
+
+    /// A dense model never gets experts in RAM: its pool grows as before.
+    #[tokio::test]
+    async fn a_dense_model_never_moves_experts() {
+        let launcher = Arc::new(FakeLauncher::default());
+        let mut config = settings(900);
+        config.context = ContextLimit::Auto;
+        let supervisor = Supervisor::start(
+            vec![model("d")],
+            config,
+            Runtimes::default(),
+            &machine(10, 32),
+            launcher,
+        );
+        let mut moves = supervisor.moves();
+        let big = LocalRequest {
+            prompt_tokens: Some(20_000),
+            ..LocalRequest::default()
+        };
+        drop(supervisor.acquire("d", "s/root").await.unwrap());
+        drop(supervisor.acquire_with("d", "s/root", big).await.unwrap());
+        assert_eq!(supervisor.loaded()[0].cpu_moe_layers, 0);
+        let seen = drain(&mut moves);
+        assert!(
+            !seen
+                .iter()
+                .any(|(_, reason)| matches!(reason, Reason::ExpertsToRam | Reason::ExpertsToGpu)),
+            "{seen:?}"
         );
     }
 

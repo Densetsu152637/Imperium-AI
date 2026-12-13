@@ -150,6 +150,8 @@ pub struct LaunchSpec {
     pub pool_tokens: u32,
     pub slots: u32,
     pub gpu_layers: u32,
+    /// Layers whose mixture-of-experts expert tensors stay in RAM (`--n-cpu-moe`); 0 for none.
+    pub cpu_moe_layers: u32,
     /// The model is served on the CPU alone: no GPU device is used at all, not even for
     /// compute buffers or offloaded operations (llama.cpp's `--device none`).
     pub cpu_only: bool,
@@ -189,6 +191,7 @@ impl PartialEq for LaunchSpec {
             && self.pool_tokens == other.pool_tokens
             && self.slots == other.slots
             && self.gpu_layers == other.gpu_layers
+            && self.cpu_moe_layers == other.cpu_moe_layers
             && self.cpu_only == other.cpu_only
             && self.cache_type_k == other.cache_type_k
             && self.cache_type_v == other.cache_type_v
@@ -350,6 +353,8 @@ pub struct LoadedStatus {
     pub queued: u32,
     pub gpu_layers: u32,
     pub all_layers_on_gpu: bool,
+    /// Layers whose expert tensors stay in RAM (`--n-cpu-moe`); 0 for none.
+    pub cpu_moe_layers: u32,
     pub vram_bytes: u64,
     pub ram_bytes: u64,
     /// How long it has been unused (no slot in use, no call queued, no agent mid-turn on it);
@@ -1214,6 +1219,9 @@ pub struct Supervisor {
     swapping: Arc<tokio::sync::Mutex<()>>,
     /// Measured corrections to the planner's memory estimates ([`Supervisor::set_calibration`]).
     calibration: Mutex<Option<Arc<Calibration>>>,
+    /// Models started with some layers' experts in RAM, so their plans take the calibration of
+    /// that split. Its own lock, taken alone, so it is read under any other.
+    experts_split: Mutex<HashSet<String>>,
     /// Saved slots; `None` when slots are not saved.
     slot_files: Option<Mutex<SlotFiles>>,
     /// Models pinned to the CPU lane, with their slots.
@@ -1346,6 +1354,7 @@ impl Supervisor {
             changed: Arc::new(Notify::new()),
             swapping: Arc::default(),
             calibration: Mutex::new(None),
+            experts_split: Mutex::new(HashSet::new()),
             slot_files,
             cpu_pinned: Mutex::default(),
             grown: Mutex::default(),
@@ -1848,6 +1857,33 @@ impl Supervisor {
         )
     }
 
+    /// Whether restarting `id` with a pool of `tokens` moves its experts, from `now` layers
+    /// with their experts in RAM: [`Reason::ExpertsToRam`] when the planner would keep more
+    /// there, [`Reason::ExpertsToGpu`] when fewer, `None` when the split stays (or the model is
+    /// dense, on the CPU lane, or not llama.cpp's). Planned on the budget the loader plans on.
+    pub fn split_change(&self, id: &str, now: u32, tokens: u32) -> Option<Reason> {
+        let model = self.model(id)?;
+        let backend = self.backend(model.format)?;
+        if self.cpu_slots(id).is_some() || !backend.slot_aware() {
+            return None;
+        }
+        let launch = ModelLaunch {
+            pool_tokens: tokens,
+            ..self.launch(id)
+        };
+        let footprint =
+            drafted_footprint(&model, &launch, None, false, self.memory_factor(id, false));
+        if footprint.experts.layers == 0 {
+            return None;
+        }
+        let next = backend.place(footprint, self.budget())?.cpu_moe_layers;
+        match next.cmp(&now) {
+            std::cmp::Ordering::Greater => Some(Reason::ExpertsToRam),
+            std::cmp::Ordering::Less => Some(Reason::ExpertsToGpu),
+            std::cmp::Ordering::Equal => None,
+        }
+    }
+
     /// Before `id` is loaded for a call of `request`: has it start with a pool the call fits in,
     /// up to its ceiling, so the call does not restart it at once.
     fn note_demand(&self, id: &str, request: &LocalRequest) {
@@ -1898,12 +1934,18 @@ impl Supervisor {
         *lock(&self.calibration) = Some(calibration);
     }
 
-    /// The factor (in thousandths of the static estimate) `id` is planned with.
+    /// The factor (in thousandths of the static estimate) `id` is planned with: per split, so
+    /// a model running with some layers' experts in RAM is planned with what was measured for
+    /// that split when there is a measurement of it.
     fn memory_factor(&self, id: &str, cpu: bool) -> u32 {
+        let experts_in_ram = !cpu && lock(&self.experts_split).contains(id);
         lock(&self.calibration)
             .as_ref()
             .map_or(calibration::NEUTRAL_PERMILLE, |calibration| {
-                calibration.factor_permille(id, cpu)
+                experts_in_ram
+                    .then(|| calibration.factor_in(id, Lane::GpuExperts))
+                    .flatten()
+                    .unwrap_or_else(|| calibration.factor_permille(id, cpu))
             })
     }
 
@@ -1935,6 +1977,8 @@ impl Supervisor {
         } else if unified {
             // One pool of memory: the process's resident memory is all there is to read.
             (Lane::Gpu, peak_ram_bytes?)
+        } else if loaded.all_layers_on_gpu && loaded.cpu_moe_layers > 0 {
+            (Lane::GpuExperts, peak_vram_bytes?)
         } else if loaded.all_layers_on_gpu {
             (Lane::Gpu, peak_vram_bytes?)
         } else {
@@ -1946,7 +1990,13 @@ impl Supervisor {
             ..self.launch(id)
         };
         let static_plan = Footprint::of(&model, &launch);
-        let fixed = static_plan.weights_bytes + static_plan.overhead_bytes;
+        // With experts in RAM, the GPU holds the weights less those experts.
+        let fixed = static_plan.weights_bytes
+            - static_plan
+                .experts
+                .bytes_in_first(loaded.cpu_moe_layers)
+                .min(static_plan.weights_bytes)
+            + static_plan.overhead_bytes;
         let measured_fixed = measured.checked_sub(static_plan.kv_bytes)?;
         let now = imperium_api::time::unix_secs();
         calibration.record(id, lane, fixed, measured_fixed, now)
@@ -2324,6 +2374,7 @@ impl Supervisor {
                     queued: loaded.pool.waiting.load(Ordering::SeqCst),
                     gpu_layers: loaded.placement.gpu_layers,
                     all_layers_on_gpu: loaded.placement.all_layers_on_gpu,
+                    cpu_moe_layers: loaded.placement.cpu_moe_layers,
                     vram_bytes: loaded.placement.vram_bytes,
                     ram_bytes: loaded.placement.ram_bytes,
                     idle_for,
@@ -3247,6 +3298,11 @@ impl Supervisor {
             pool_tokens: served.pool_tokens,
             slots: launch.slots,
             gpu_layers: placement.gpu_layers,
+            cpu_moe_layers: if cpu_pinned {
+                0
+            } else {
+                placement.cpu_moe_layers
+            },
             cpu_only: cpu_pinned,
             cache_type_k: launch.cache_type_k.clone(),
             cache_type_v: launch.cache_type_v.clone(),
@@ -3255,7 +3311,15 @@ impl Supervisor {
             slot_save_path: files.map(|files| lock(files).dir().to_path_buf()),
             extra_args,
         };
-        tracing::info!(model = %model.id, gpu_layers = placement.gpu_layers, cpu_pinned, slots = launch.slots, pool_tokens = served.pool_tokens, context = served.context, squeezed, cache_ram_mb, "loading local model");
+        {
+            let mut split = lock(&self.experts_split);
+            if spec.cpu_moe_layers > 0 {
+                split.insert(model.id.clone());
+            } else {
+                split.remove(&model.id);
+            }
+        }
+        tracing::info!(model = %model.id, gpu_layers = placement.gpu_layers, cpu_moe_layers = spec.cpu_moe_layers, cpu_pinned, slots = launch.slots, pool_tokens = served.pool_tokens, context = served.context, squeezed, cache_ram_mb, "loading local model");
         if launch.pool_clamped {
             tracing::warn!(model = %model.id, pool_tokens = launch.pool_tokens, "the model's fixed KV pool does not fit beside its weights on the GPU; it is cut to what fits so the layers stay on the GPU");
         }
@@ -3495,6 +3559,7 @@ impl Supervisor {
         for (id, loaded) in victims {
             let started = Instant::now();
             let pool_tokens = loaded.pool.pool_tokens;
+            let experts_in_ram = loaded.placement.cpu_moe_layers;
             let (bytes, slots) = self.save_slots(&id, &loaded, reason).await;
             // Wait for the process to exit, so the next model finds its memory free.
             loaded.server.stop().await;
@@ -3503,11 +3568,12 @@ impl Supervisor {
             tracing::info!(model = %id, reason = reason.name(), made_room_for, slots, bytes, seconds, "swapped out local model");
             let (action, reason) = if reason == Reason::Grow {
                 let tokens = lock(&self.grown).get(&id).copied().unwrap_or(pool_tokens);
-                // A restart with a pool smaller than it ran with is a shrink.
-                let reason = if tokens < pool_tokens {
-                    Reason::Shrink
-                } else {
-                    reason
+                // A restart with a pool smaller than it ran with is a shrink; one that moves a
+                // mixture-of-experts model's experts says so.
+                let reason = match self.split_change(&id, experts_in_ram, tokens) {
+                    Some(reason) => reason,
+                    None if tokens < pool_tokens => Reason::Shrink,
+                    None => reason,
                 };
                 (
                     Action::ResizePool {
@@ -4847,6 +4913,7 @@ mod tests {
     #[test]
     fn launch_arguments_carry_the_plan() {
         let spec = LaunchSpec {
+            cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,
@@ -4935,6 +5002,7 @@ mod tests {
     #[test]
     fn llama_server_shares_one_kv_pool() {
         let spec = LaunchSpec {
+            cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,
@@ -5597,6 +5665,7 @@ mod tests {
     #[test]
     fn draft_flags_are_passed_only_when_a_draft_is_configured() {
         let spec = LaunchSpec {
+            cpu_moe_layers: 0,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,
             gpu_memory_utilization: 0.0,

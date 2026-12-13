@@ -36,6 +36,7 @@ method environments.test_runtime
 method environments.update
 method events.subscribe
 method events.unsubscribe
+method files.list
 method files.read
 method files.roots
 method initiative.dismiss
@@ -60,9 +61,13 @@ method models.config
 method models.download
 method models.download_cancel
 method models.downloads
+method models.hf_card
 method models.hf_files
+method models.hf_search
 method models.list
 method models.local
+method models.recommend
+method models.remove
 method models.remove_folder
 method models.rescan
 method models.set_config

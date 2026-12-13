@@ -184,7 +184,7 @@ export function MemoryTable({
     <table className={`table model-table model-memory${updating || failed ? " updating" : ""}`}>
       {caption}
       <tbody>
-        {ESTIMATE_ROWS.map((row) => {
+        {ESTIMATE_ROWS.filter((row) => row.key !== "experts" || estimate.expertLayers !== null).map((row) => {
           const label = row.key === "kv" ? kvLabel(estimate) : row.label;
           return (
             <tr key={row.key} className={`model-setting-row${estimate.fits ? "" : " warn"}`}>

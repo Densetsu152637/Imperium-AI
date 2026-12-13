@@ -10,8 +10,9 @@ use imperium_config::{
     TableOverride, check_local_model, load_layers, replace_app_layer,
 };
 use imperium_protocol::methods::{
-    LocalLaunchEffective, LocalLaunchSettings, LocalModelConfig, ModelConfigResult,
-    ModelSetConfigParams, TableModelConfig, TableModelEffective, TableModelSettings,
+    CpuMoeLayers, CpuMoeMode, LocalLaunchEffective, LocalLaunchSettings, LocalModelConfig,
+    ModelConfigResult, ModelSetConfigParams, TableModelConfig, TableModelEffective,
+    TableModelSettings,
 };
 use toml::{Table, Value};
 
@@ -440,6 +441,15 @@ fn local_table(settings: &LocalLaunchSettings) -> Table {
     put("flash_attn", settings.flash_attn.clone().map(Value::String));
     put("max_gpu_layers", settings.max_gpu_layers.map(integer));
     put(
+        "cpu_moe_layers",
+        settings
+            .cpu_moe_layers
+            .map(|layers| match from_wire(layers) {
+                imperium_config::CpuMoeLayers::Layers(layers) => integer(layers),
+                other => Value::String(other.to_string()),
+            }),
+    );
+    put(
         "max_wait_s",
         settings
             .max_wait_s
@@ -496,6 +506,7 @@ fn to_local(settings: &LocalLaunchSettings) -> LocalModelSettings {
         cache_type_v: settings.cache_type_v.clone(),
         flash_attn: settings.flash_attn.clone(),
         max_gpu_layers: settings.max_gpu_layers,
+        cpu_moe_layers: settings.cpu_moe_layers.map(from_wire),
         max_wait_s: settings.max_wait_s,
         max_output_tokens: settings.max_output_tokens,
         extra_args: settings.extra_args.clone(),
@@ -520,6 +531,7 @@ fn from_local(settings: LocalModelSettings) -> LocalLaunchSettings {
         cache_type_v: settings.cache_type_v,
         flash_attn: settings.flash_attn,
         max_gpu_layers: settings.max_gpu_layers,
+        cpu_moe_layers: settings.cpu_moe_layers.map(to_wire),
         max_wait_s: settings.max_wait_s,
         max_output_tokens: settings.max_output_tokens,
         extra_args: settings.extra_args,
@@ -527,6 +539,24 @@ fn from_local(settings: LocalModelSettings) -> LocalLaunchSettings {
         draft_max: settings.draft_max,
         draft_min: settings.draft_min,
         draft_gpu_layers: settings.draft_gpu_layers,
+    }
+}
+
+/// The setting as the protocol writes it.
+fn to_wire(layers: imperium_config::CpuMoeLayers) -> CpuMoeLayers {
+    match layers {
+        imperium_config::CpuMoeLayers::Off => CpuMoeLayers::Mode(CpuMoeMode::Off),
+        imperium_config::CpuMoeLayers::Auto => CpuMoeLayers::Mode(CpuMoeMode::Auto),
+        imperium_config::CpuMoeLayers::Layers(layers) => CpuMoeLayers::Layers(layers),
+    }
+}
+
+/// The setting the protocol's value names (a number 0 is `off`).
+fn from_wire(layers: CpuMoeLayers) -> imperium_config::CpuMoeLayers {
+    match layers {
+        CpuMoeLayers::Mode(CpuMoeMode::Off) => imperium_config::CpuMoeLayers::Off,
+        CpuMoeLayers::Mode(CpuMoeMode::Auto) => imperium_config::CpuMoeLayers::Auto,
+        CpuMoeLayers::Layers(layers) => imperium_config::CpuMoeLayers::from(layers),
     }
 }
 
@@ -548,6 +578,7 @@ fn effective(launch: &ModelLaunch) -> LocalLaunchEffective {
         cache_type_v: launch.cache_type_v.clone(),
         flash_attn: launch.flash_attn.clone(),
         max_gpu_layers: launch.max_gpu_layers,
+        cpu_moe_layers: Some(to_wire(launch.cpu_moe_layers)),
         max_wait_s: launch.max_wait_s,
         max_output_tokens: launch.max_output_tokens,
         extra_args: launch.extra_args.clone(),
@@ -642,6 +673,14 @@ fn result(state: &DaemonState, settings: &Settings, saved: &Table) -> ModelConfi
                         }),
                     vram_bytes: placement.as_ref().map_or(0, |placed| placed.vram_bytes),
                     ram_bytes: placement.as_ref().map_or(0, |placed| placed.ram_bytes),
+                    cpu_moe_layers: placement
+                        .as_ref()
+                        .map(|placed| placed.cpu_moe_layers)
+                        .filter(|layers| *layers > 0),
+                    expert_bytes: (footprint.experts.layers > 0)
+                        .then(|| footprint.experts.total_bytes()),
+                    expert_layers: (footprint.experts.layers > 0)
+                        .then_some(footprint.experts.layers),
                 }
             })
             .collect()
@@ -705,6 +744,7 @@ mod tests {
 
     fn launch(pool_tokens: u32, pool_max: u32, pool_fixed: bool) -> ModelLaunch {
         ModelLaunch {
+            cpu_moe_layers: Default::default(),
             context: 32_768,
             context_auto: false,
             pool_tokens,

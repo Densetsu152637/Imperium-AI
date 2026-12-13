@@ -55,7 +55,7 @@ type Props = {
   onCreate: (options: NewSessionOptions) => Promise<void>;
   /** Refreshes the model lists after the setup added a folder or an endpoint. */
   onModelsChanged: () => void;
-  /** Opens the Local models panel (for its Hugging Face download form). */
+  /** Opens the model dialog's Local models page (for its Hugging Face download form). */
   onOpenLocalModels: () => void;
 };
 

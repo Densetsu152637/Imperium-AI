@@ -1082,6 +1082,7 @@ mod tests {
             PathBuf::from("."),
         );
         let spec = LaunchSpec {
+            cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,
@@ -1467,6 +1468,7 @@ mod tests {
             pool_tokens: 4096,
             slots: 2,
             gpu_layers: 0,
+            cpu_moe_layers: 0,
             cpu_only: false,
             cache_type_k: "f16".into(),
             cache_type_v: "f16".into(),
@@ -1522,6 +1524,7 @@ mod tests {
             pool_tokens: 4096,
             slots: 1,
             gpu_layers: 0,
+            cpu_moe_layers: 0,
             cpu_only: false,
             cache_type_k: "f16".into(),
             cache_type_v: "f16".into(),

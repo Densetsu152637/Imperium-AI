@@ -610,6 +610,7 @@ mod tests {
 
     fn status(pool: u32, reserved: u32) -> LoadedStatus {
         LoadedStatus {
+            cpu_moe_layers: 0,
             model_id: "m".into(),
             runtime: "llamacpp".into(),
             base_url: String::new(),

@@ -35,12 +35,12 @@
 //!   triggers that run agents' work (`initiative.start`, `schedules.run`, `projects.message`);
 //! - the file pane's reads of session roots (`files.roots`, `files.read`; first use: the project
 //!   layout file), which the daemon answers only to the user's own process;
-//! - the model dialog's and the Local models panel's other saved model settings
+//! - the model dialog's other saved model settings (its Local models page included)
 //!   (`models.set_config`: hidden and switched-off models, a row's settings), and moving the
 //!   working folders (`workspaces.move`);
 //! - the model choices that write `models.default` or `models.folders`: `models.use`,
 //!   `models.add_folder`, `models.remove_folder`, and `models.add_endpoint` (an endpoint's URL and
-//!   key, and maybe the default);
+//!   key, and maybe the default), and deleting a downloaded model's files (`models.remove`);
 //! - the Worktrees panel's calls, which list and write the user's own files (`worktrees.list`,
 //!   `worktrees.remove`, `worktrees.merge`, `worktrees.sync`), and Settings → Worktrees' report
 //!   of where worktrees go with its move of the deprecated folder setting into `[worktrees]`
@@ -59,7 +59,7 @@ use tauri::{AppHandle, Runtime, WebviewWindow};
 use crate::plugin_approval::{Guard, connect, local_endpoint, own_window};
 
 /// The daemon methods this command makes (and `config.set`, for [`user_only_setting`] keys).
-const METHODS: [&str; 57] = [
+const METHODS: [&str; 58] = [
     "runtime.install",
     "runtime.update",
     "runtime.set_server",
@@ -112,6 +112,7 @@ const METHODS: [&str; 57] = [
     "models.add_folder",
     "models.remove_folder",
     "models.add_endpoint",
+    "models.remove",
     "worktrees.list",
     "worktrees.remove",
     "worktrees.merge",
@@ -336,6 +337,7 @@ mod tests {
             "models.add_folder",
             "models.remove_folder",
             "models.add_endpoint",
+            "models.remove",
         ] {
             assert!(allowed(method, &serde_json::json!({})), "{method}");
         }

@@ -358,6 +358,15 @@ impl LocalRuntime {
         }
         listing.local_enabled = settings.models.local.enabled;
         listing.enabled = !listing.configured_folders.is_empty() || !listing.models.is_empty();
+        if let Some(hardware) = listing.hardware.as_mut() {
+            // What a download is judged against, as `models.hf_files` judges it.
+            let total = Budget::total(
+                &self.hardware,
+                settings.runtime.llamacpp.ram_headroom_mb * 1024 * 1024,
+            );
+            hardware.budget_total_vram_bytes = Some(total.vram_bytes);
+            hardware.budget_total_ram_bytes = Some(total.ram_bytes);
+        }
         listing
     }
 
@@ -385,7 +394,9 @@ impl LocalRuntime {
                 } else {
                     launch.context
                 };
-                LocalModelRow {
+                let mut row = LocalModelRow {
+                    overhead_base_bytes: None,
+                    overhead_bytes_per_token: None,
                     id: model.id.clone(),
                     alias: None,
                     reasoning: imperium_api::LocalModels::reasons(&*self.supervisor, &model.id)
@@ -443,7 +454,28 @@ impl LocalRuntime {
                     // The daemon's listing marks the models the user switched off.
                     enabled: true,
                     own_enabled: true,
-                }
+                    kv_bytes: None,
+                    kv_context: None,
+                    kv_bytes_per_token: None,
+                    kv_window: None,
+                    kv_window_bytes_per_token: None,
+                    kv_estimate: None,
+                    kv_reason: None,
+                    // What the plan (or the load) keeps in RAM: a loaded server was started
+                    // with the same plan.
+                    cpu_moe_layers: estimate
+                        .map(|(placed, _)| placed.cpu_moe_layers)
+                        .filter(|layers| *layers > 0),
+                    expert_bytes: (footprint.experts.layers > 0)
+                        .then(|| footprint.experts.total_bytes()),
+                    expert_first_layer: (footprint.experts.layers > 0)
+                        .then_some(footprint.experts.first_layer),
+                    expert_layers: (footprint.experts.layers > 0)
+                        .then_some(footprint.experts.layers),
+                };
+                // The KV cache at the context an agent gets on it.
+                crate::downloads::Kv::of_local(&model.info, row.context).fill_row(&mut row);
+                row
             })
             .collect();
         let budget = self.supervisor.budget();
@@ -485,6 +517,11 @@ impl LocalRuntime {
                 overridden: self.hardware.overridden,
                 budget_vram_bytes: budget.vram_bytes,
                 budget_ram_bytes: budget.ram_bytes,
+                // Filled by `models.local` (`rpc/models.rs`), which reads the disk.
+                download_dir_free_bytes: None,
+                // Filled by `listing_with`, which has the headroom.
+                budget_total_vram_bytes: None,
+                budget_total_ram_bytes: None,
             }),
             runtime: Some(RuntimeInfo {
                 pack,

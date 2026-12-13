@@ -59,6 +59,66 @@ pub struct FileRoot {
     pub kind: FileRootKind,
 }
 
+/// `files.list`: the entries of a folder inside one of the session's roots, folders first,
+/// then by name. Links are listed as links and not followed.
+#[derive(Debug)]
+pub struct FilesList;
+
+impl Method for FilesList {
+    const NAME: &'static str = "files.list";
+    type Params = FilesListParams;
+    type Result = FilesListResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesListParams {
+    pub session_id: String,
+    /// An index from `files.roots`.
+    pub root: u32,
+    /// A folder relative to the root, with `/` between folders; the root itself when absent
+    /// or empty. The same spelling rules as `files.read`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesListResult {
+    /// At most 2,000 entries.
+    pub entries: Vec<FileEntry>,
+    /// The folder had more entries than were listed.
+    pub truncated: bool,
+}
+
+/// What a folder entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum FileEntryKind {
+    File,
+    Folder,
+    /// A symbolic link or junction, not followed.
+    Link,
+    /// A pipe, socket, device or anything else.
+    Other,
+}
+
+/// One entry of a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FileEntry {
+    pub name: String,
+    pub kind: FileEntryKind,
+    /// Bytes, for a file.
+    #[ts(type = "number")]
+    pub size: u64,
+    /// When it was last changed, in Unix milliseconds (0 when unknown).
+    #[ts(type = "number")]
+    pub modified_ms: u64,
+}
+
 /// `files.read`: a file inside one of the session's roots, as text, an image or a note that it
 /// is binary.
 #[derive(Debug)]

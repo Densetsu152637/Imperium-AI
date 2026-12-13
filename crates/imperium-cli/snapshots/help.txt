@@ -4120,6 +4120,9 @@ Options:
           
           [default: 120]
 
+      --allow-models
+          Offer the model tools that spend bandwidth or disk (download_model, remove_model); without it they say how to turn them on. Not with --tools
+
   -h, --help
           Print help
 

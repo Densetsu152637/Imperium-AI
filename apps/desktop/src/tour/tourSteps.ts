@@ -67,6 +67,12 @@ export const TOUR_STEPS: TourStep[] = [
     body: "Imperium can remember facts across sessions, per environment or for you, and shows what it saved so you can edit or delete it. Memory settings live under Settings.",
   },
   {
+    id: "models",
+    title: "Models on this computer",
+    body: "The model browser finds models on Hugging Face and shows which fit this computer. Local models, beside it, holds the model folders, downloads, the llama.cpp runtime, and each model's settings.",
+    target: '[data-tour="models"]',
+  },
+  {
     id: "settings",
     title: "Settings",
     body: "Appearance, models, notifications, budgets, and the daemon are all here. The search box finds any setting by name.",
