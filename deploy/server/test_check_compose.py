@@ -50,7 +50,8 @@ CASES = {
           imperium:
             security_opt: !override ["no-new-privileges:true", "seccomp=unconfined"]
         """,
-        "seccomp=unconfined",
+        # The checker normalises `=` to `:` and reports the colon form for either spelling.
+        "seccomp:unconfined",
     ),
     "a host device on imperium": (
         """
