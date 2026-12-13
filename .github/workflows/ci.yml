@@ -29,6 +29,7 @@ jobs:
       python: ${{ steps.detect.outputs.python }}
       python_cas: ${{ steps.detect.outputs.python_cas }}
       presence: ${{ steps.detect.outputs.presence }}
+      server: ${{ steps.detect.outputs.server }}
       harnesses: ${{ steps.detect.outputs.harnesses }}
       docs_only: ${{ steps.detect.outputs.docs_only }}
       base_green: ${{ steps.detect.outputs.base_green }}
@@ -208,6 +209,85 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - shell: bash
         run: bash scripts/check-python.sh cas
+
+  # The server image (deploy/server): each architecture builds its release binaries natively, builds
+  # the image from them and checks the image and the compose files. No QEMU. The stack itself is
+  # driven by the job's later stage (server-package.md, stage 8).
+  server:
+    name: server image (${{ matrix.arch }})
+    needs: detect
+    if: needs.detect.outputs.server == 'true' && needs.detect.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            platform: linux-x64
+            rust_target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+            platform: linux-arm64
+            rust_target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/densetsu152637/imperium-server:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+      # The compose rules, their fixtures and prepare-volumes (in a throwaway root container).
+      - name: Compose checks and tests
+        env:
+          IMPERIUM_REQUIRE_DOCKER: '1'
+        run: |
+          python3 deploy/server/check-compose.py
+          uv run --no-project --with pytest==8.4.2 python -m pytest deploy/server -q
+      - name: Lint the Dockerfile and the scripts
+        if: matrix.arch == 'amd64'
+        run: |
+          docker run --rm -i hadolint/hadolint@sha256:30a8fd2e785ab6176eed53f74769e04f125afb2f74a6c52aef7d463583b6d45e < deploy/server/Dockerfile
+          shellcheck deploy/server/entrypoint.sh deploy/server/prepare-volumes
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: ${{ matrix.rust_target }}
+      - run: bash scripts/ci/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The release archive, as the release builds it: the image copies its binaries and resources.
+      - name: Build the release archive
+        env:
+          PLATFORM_ID: ${{ matrix.platform }}
+          RUST_TARGETS: ${{ matrix.rust_target }}
+        run: bash scripts/ci/package-cli.sh "$PLATFORM_ID" "$RUST_TARGETS"
+      - name: Build the image
+        run: docker build --build-context archives=dist --tag "$IMAGE" deploy/server
+      - name: Check the image
+        env:
+          IMPERIUM_IMAGE_TAG: ci
+        run: |
+          set -euo pipefail
+          user="$(docker inspect --format '{{.Config.User}}' "$IMAGE")"
+          case "$user" in 0 | 0:* | root | '') echo "::error::the image runs as root ($user)"; exit 1 ;; esac
+          # An arbitrary UID has no passwd entry on a read-only root: the entrypoint adds one.
+          run=(docker run --rm --user 1001:1001 --read-only --tmpfs /tmp:mode=1777)
+          "${run[@]}" "$IMAGE" id -un
+          "${run[@]}" "$IMAGE" ssh -V
+          # Nothing from the desktop app is in the image.
+          docker run --rm "$IMAGE" sh -c '! command -v imperium-desktop'
+          # A write to /usr fails on the read-only root.
+          if docker run --rm --read-only "$IMAGE" sh -c 'touch /usr/x'; then
+            echo "::error::/usr is writable"
+            exit 1
+          fi
+          # The llama.cpp override's variable reaches the daemon's endpoint setting.
+          cd deploy/server
+          LLAMACPP_MODEL=model.gguf docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml \
+            run --rm --no-deps imperium imperium config explain endpoints.llamacpp.base_url | tee /tmp/explain
+          grep -q 'http://llamacpp:8080/v1' /tmp/explain
+          docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml down --volumes --remove-orphans
 
   # Plugin approval end to end with the OS presence check, only when the change touches it.
   presence-e2e:
@@ -490,7 +570,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, source]
+    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, server, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
