@@ -115,6 +115,7 @@ impl DaemonState {
         owner: &crate::rpc::EvalSessions,
     ) -> Result<PromptPreview, String> {
         let run = Arc::clone(&prepared.run);
+        let preview_harness = prepared.preview_harness.clone();
         let (session, mut events) = self
             .create_eval(environment_id, project_dir, prepared)
             .map_err(|error| error.to_string())?;
@@ -154,9 +155,20 @@ impl DaemonState {
         let _ = self.delete_session(&id, false);
         owner.remove(&id);
         match outcome {
-            Ok(Ok(())) => run
-                .preview(&root)
-                .ok_or_else(|| "the root agent made no request".to_string()),
+            Ok(Ok(())) => {
+                let mut preview = run
+                    .preview(&root)
+                    .ok_or_else(|| "the root agent made no request".to_string())?;
+                // `--print-prompt --harness`: the entry's main system prompt over the engine's.
+                if let Some(spec) = &preview_harness {
+                    let (system, harness) = self.harness_preview(spec, &preview.system_prompt)?;
+                    preview.system_prompt = system;
+                    preview.prompt_hash =
+                        crate::eval::variant::prompt_hash(&preview.system_prompt, &preview.tools);
+                    preview.harness = Some(harness);
+                }
+                Ok(preview)
+            }
             Ok(Err(message)) => Err(message),
             Err(_) => Err("the preview took too long".to_string()),
         }

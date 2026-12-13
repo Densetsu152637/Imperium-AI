@@ -1426,6 +1426,7 @@ export function App() {
         onMerge={client ? () => openMerge(session.summary.session_id) : undefined}
         prefill={prefill && prefill.sessionId === session.summary.session_id ? prefill : null}
         titleOf={(id) => (sessionsRef.current[id] ? sessionTitle(sessionsRef.current[id]) : null)}
+        offline={status.kind !== "connected"}
       />
     ) : (
       <NewSessionPanel

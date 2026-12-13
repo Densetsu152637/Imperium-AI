@@ -171,6 +171,13 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub read_only: Option<bool>,
+    /// The harness the root agent runs: `native`, a harness profile, a package (`consul`,
+    /// `user:consul`) or the absolute path of a `.ratio` file; unset, `harness.select`. Pinned
+    /// at creation (`SessionSummary.harness`). Needs `ratio.enabled` in the user's own
+    /// configuration, and only the user selects one (`-32005` to anyone else). Added in 0.103.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
