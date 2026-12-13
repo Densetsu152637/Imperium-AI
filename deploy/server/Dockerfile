@@ -29,12 +29,14 @@ RUN --mount=type=bind,from=archives,target=/archives,readonly \
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
-# Agents run commands in the daemon's environment, so the image has a shell, git and ssh. Package
-# versions follow the pinned base's release repositories; the base digest is what fixes them.
+# Agents run commands in the daemon's environment, so the image has a shell, git and ssh. libdbus-1-3 is
+# the shared library the release binary links for its keyring backend (unused here: the store is
+# `directory`). Package versions follow the pinned base's release repositories; the base digest is
+# what fixes them.
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        bash ca-certificates git libnss-wrapper openssh-client tini \
+        bash ca-certificates git libdbus-1-3 libnss-wrapper openssh-client tini \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 imperium \
     && useradd --uid 10001 --gid 10001 --home-dir /home/imperium --shell /bin/bash --no-create-home imperium \
