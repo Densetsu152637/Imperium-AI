@@ -443,6 +443,9 @@ impl DaemonState {
 
     /// Starts a session with extra options: pre-approved tools, or a project agent's launcher
     /// and instructions.
+    // `SessionOptions` gains `read_gate` with the engine's `testing` feature, so its update is
+    // needed in some builds only.
+    #[allow(clippy::needless_update)]
     pub fn create_session_with(
         &self,
         project_dir: &str,
@@ -1150,6 +1153,8 @@ impl DaemonState {
                         &self.settings().harness,
                     ),
                 },
+                // `read_gate` exists only with the engine's `testing` feature.
+                ..imperium_engine::SessionOptions::default()
             },
         )
         .map_err(|error| CreateError::Start(error.to_string()))?;
