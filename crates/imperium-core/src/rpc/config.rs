@@ -597,6 +597,33 @@ impl Connection {
 mod tests {
     use super::*;
 
+    /// `workspaces.root` has one route: `config.set` of it moves the folders through the same
+    /// `move_workspaces` that `workspaces.move` calls, so a refused place is refused with the
+    /// same message both ways.
+    #[test]
+    fn the_working_folders_place_is_checked_the_same_through_both_routes() {
+        let home = tempfile::tempdir().unwrap();
+        let state = crate::DaemonState::new(
+            imperium_config::Paths::under(home.path()),
+            imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
+                .settings()
+                .unwrap(),
+            None,
+        );
+        for place in ["relative/folder", "."] {
+            let through_move = state.move_workspaces(place).unwrap_err();
+            let through_set = crate::config::set(
+                &state,
+                ConfigSetParams {
+                    key: crate::state::WORKSPACES_ROOT_SETTING.into(),
+                    value: Value::String(place.into()),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(through_set.message, through_move, "{place}");
+        }
+    }
+
     #[test]
     fn the_terminal_setting_gate_is_the_grant_check_and_nothing_else() {
         let verdict =

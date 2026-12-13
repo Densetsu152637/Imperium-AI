@@ -1547,6 +1547,74 @@ impl Default for OpenAiApiSettings {
     }
 }
 
+impl OpenAiApiSettings {
+    /// The address `bind` listens on: an IP address (or `localhost`), and a loopback one unless
+    /// `allow_lan`. The one check of `bind` and `allow_lan`, for `config.set`, `api.set` and
+    /// the server itself.
+    pub fn listen_ip(bind: &str, allow_lan: bool) -> Result<std::net::IpAddr, String> {
+        use std::net::{IpAddr, Ipv4Addr};
+        let bind = bind.trim();
+        let ip = if bind.eq_ignore_ascii_case("localhost") {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            bind.parse::<IpAddr>().map_err(|_| {
+                format!(
+                    "api.openai_compatible.bind {bind:?} is not an IP address such as 127.0.0.1"
+                )
+            })?
+        };
+        if !ip.is_loopback() && !allow_lan {
+            return Err(format!(
+                "refusing to listen on {ip}: the API serves your models to anyone who has its \
+                 token, so it stays on this computer unless api.openai_compatible.allow_lan is set"
+            ));
+        }
+        Ok(ip)
+    }
+
+    /// Each exposed spec must be a hosted row of the model table: that is the opt-in being made.
+    pub fn check_expose(expose: &[String], models: &ModelSettings) -> Result<(), String> {
+        for spec in expose {
+            let row = models
+                .catalog
+                .iter()
+                .find(|entry| &entry.spec == spec)
+                .ok_or_else(|| format!("{spec} is not a row of the model table"))?;
+            let (endpoint, _) = row.spec.split_once(':').unwrap_or((&row.spec, ""));
+            if crate::is_local_endpoint(endpoint) {
+                return Err(format!(
+                    "{spec} is a local model; local models are served without being listed"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The check of a `llama-server` the user names (`runtime.llamacpp.custom_path`): an absolute
+/// path to a file on this machine whose name looks like a llama.cpp server. A filesystem check,
+/// so it runs when the value is written, never when the settings load.
+pub fn check_llama_server(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err(format!(
+            "{} is not a file on this machine; choose the llama-server executable",
+            path.display()
+        ));
+    }
+    let name = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !name.contains("llama-server") && !name.contains("server") {
+        return Err(format!(
+            "{} does not look like llama-server; choose the llama-server executable from a \
+             llama.cpp build",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Media tools (see docs/09-media-generation.md).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MediaSettings {

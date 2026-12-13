@@ -859,25 +859,10 @@ pub(crate) async fn set_server(
     }
     let value = match params.path.as_deref().map(str::trim) {
         None | Some("") => Value::Null,
+        // Checked as `config.set` checks it (`imperium_config::check_llama_server`), when
+        // `save` writes it.
         Some(path) => {
             let path = PathBuf::from(path);
-            if !path.is_absolute() || !path.is_file() {
-                return Err(invalid(format!(
-                    "{} is not a file on this machine; choose the llama-server executable",
-                    path.display()
-                )));
-            }
-            let name = path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if !name.contains("llama-server") && !name.contains("server") {
-                return Err(invalid(format!(
-                    "{} does not look like llama-server; choose the llama-server executable \
-                     from a llama.cpp build",
-                    path.display()
-                )));
-            }
             Value::String(path.display().to_string())
         }
     };
@@ -1147,6 +1132,94 @@ pub(crate) fn install_packs(state: &DaemonState, hardware: &Hardware) -> Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plain_state(home: &std::path::Path) -> Arc<DaemonState> {
+        DaemonState::new(
+            imperium_config::Paths::under(home),
+            imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
+                .settings()
+                .unwrap(),
+            None,
+        )
+    }
+
+    /// `runtime.set_server` and `config.set` of `runtime.llamacpp.custom_path` refuse the same
+    /// values with the same message: there is one check, made when the value is written.
+    #[tokio::test]
+    async fn the_server_path_is_checked_the_same_through_both_routes() {
+        let home = tempfile::tempdir().unwrap();
+        let state = plain_state(home.path());
+        let not_a_server = home
+            .path()
+            .join(format!("notes{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&not_a_server, b"x").unwrap();
+        for path in [home.path().join("missing-llama-server"), not_a_server] {
+            let path = path.display().to_string();
+            let through_method = set_server(
+                Arc::clone(&state),
+                RuntimeSetServerParams {
+                    path: Some(path.clone()),
+                    build: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            let through_set = crate::config::set(
+                &state,
+                imperium_protocol::methods::ConfigSetParams {
+                    key: "runtime.llamacpp.custom_path".into(),
+                    value: Value::String(path.clone()),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(through_method.message, through_set.message, "{path}");
+            assert_eq!(through_method.code, through_set.code, "{path}");
+            assert!(
+                through_set.message.contains(&path),
+                "{}",
+                through_set.message
+            );
+        }
+        assert!(
+            !state.paths().user_config_file().exists()
+                || !std::fs::read_to_string(state.paths().user_config_file())
+                    .unwrap()
+                    .contains("custom_path")
+        );
+    }
+
+    /// The file check runs only when the path is written: once the chosen server is gone, the
+    /// daemon still loads and every other setting can still be changed.
+    #[test]
+    fn a_missing_server_file_blocks_no_other_write() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = imperium_config::Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let gone = home
+            .path()
+            .join(format!("llama-server{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(
+            paths.user_config_file(),
+            format!(
+                "[runtime.llamacpp]
+custom_path = '{}'
+",
+                gone.display()
+            ),
+        )
+        .unwrap();
+        imperium_config::load(&paths, None, std::iter::empty())
+            .unwrap()
+            .settings()
+            .unwrap();
+        imperium_config::set_user_setting(
+            &paths,
+            "daemon.port",
+            &Value::from(7001),
+            std::iter::empty(),
+        )
+        .unwrap();
+    }
 
     #[test]
     fn a_build_name_is_never_a_path() {

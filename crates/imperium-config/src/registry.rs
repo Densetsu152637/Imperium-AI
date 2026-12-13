@@ -493,27 +493,83 @@ pub fn set_user_setting(
     value: &Json,
     env: impl IntoIterator<Item = (String, String)>,
 ) -> Result<SettingState, SetError> {
-    let def = setting(key).ok_or_else(|| SetError::UnknownKey(key.to_string()))?;
-    if crate::layers::ENVIRONMENT_ONLY_SETTINGS.contains(&key) {
-        return Err(SetError::InvalidValue {
-            key: key.to_string(),
-            message: format!(
-                "{key} is read only from the environment (IMPERIUM_{}), never from a file, so it                  cannot be set here",
-                key.to_ascii_uppercase().replace('.', "__")
-            ),
-        });
-    }
-    let new = match value {
-        Json::Null => None,
-        value => Some(
-            to_toml(def, value).map_err(|message| SetError::InvalidValue {
+    let mut states = set_user_settings(paths, &[(key, value.clone())], env)?;
+    Ok(states.remove(0))
+}
+
+/// [`set_user_setting`] for several keys at once: all are written, or none (the file is
+/// restored), and the checks that span keys see every new value together. For a method that
+/// saves a group of settings (`api.set`); `config.set` writes one key.
+pub fn set_user_settings(
+    paths: &Paths,
+    writes: &[(&str, Json)],
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<Vec<SettingState>, SetError> {
+    let mut edits = Vec::with_capacity(writes.len());
+    for (key, value) in writes {
+        let def = setting(key).ok_or_else(|| SetError::UnknownKey(key.to_string()))?;
+        if crate::layers::ENVIRONMENT_ONLY_SETTINGS.contains(key) {
+            return Err(SetError::InvalidValue {
                 key: key.to_string(),
-                message,
-            })?,
-        ),
-    };
-    let config = edit_user_file(paths, env, |document| edit(document, key, new))?;
-    Ok(state(def, &config, &default_values()))
+                message: format!(
+                    "{key} is read only from the environment (IMPERIUM_{}), never from a file, so it cannot be set here",
+                    key.to_ascii_uppercase().replace('.', "__")
+                ),
+            });
+        }
+        let new = match value {
+            Json::Null => None,
+            value => Some(
+                to_toml(def, value).map_err(|message| SetError::InvalidValue {
+                    key: key.to_string(),
+                    message,
+                })?,
+            ),
+        };
+        edits.push((def, new));
+    }
+    let keys: Vec<&str> = writes.iter().map(|(key, _)| *key).collect();
+    let config = edit_written_keys(paths, env, &keys, |document| {
+        for (def, new) in &edits {
+            edit(document, def.key, new.clone())?;
+        }
+        Ok(())
+    })?;
+    let defaults = default_values();
+    Ok(edits
+        .iter()
+        .map(|(def, _)| state(def, &config, &defaults))
+        .collect())
+}
+
+/// The checks a setting gets when it is written, whichever method writes it (`config.set`,
+/// `runtime.set_server`, `api.set`), beyond what loading validates: filesystem checks, which
+/// must not fail a start when a file goes missing later, and checks of what a value lets in.
+/// `written` are the keys being written; `settings` the configuration with them.
+fn check_written(written: &[&str], settings: &crate::Settings) -> Result<(), String> {
+    let api = &settings.api.openai_compatible;
+    if written.iter().any(|key| {
+        matches!(
+            *key,
+            "api.openai_compatible.bind" | "api.openai_compatible.allow_lan"
+        )
+    }) {
+        crate::OpenAiApiSettings::listen_ip(&api.bind, api.allow_lan)?;
+    }
+    if written.contains(&"api.openai_compatible.expose") {
+        crate::OpenAiApiSettings::check_expose(&api.expose, &settings.models)?;
+    }
+    if written.contains(&"runtime.llamacpp.custom_path")
+        && let Some(path) = settings
+            .runtime
+            .llamacpp
+            .custom_path
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+    {
+        crate::check_llama_server(path)?;
+    }
+    Ok(())
 }
 
 /// The one-time migration of the local-models switch (`models.local.enabled`), run at the
@@ -552,12 +608,17 @@ pub fn migrate_local_switch(
             std::fs::read_dir(&downloads).is_ok_and(|mut found| found.next().is_some());
         written = Some(settings.models.local.enabled || downloaded);
     }
-    edit_user_file(paths, env, |document| {
-        if let Some(on) = written {
-            edit(document, "models.local.enabled", Some(on.into()))?;
-        }
-        edit(document, "models.local.migrated", Some(true.into()))
-    })?;
+    edit_written_keys(
+        paths,
+        env,
+        &["models.local.enabled", "models.local.migrated"],
+        |document| {
+            if let Some(on) = written {
+                edit(document, "models.local.enabled", Some(on.into()))?;
+            }
+            edit(document, "models.local.migrated", Some(true.into()))
+        },
+    )?;
     Ok(written)
 }
 
@@ -654,13 +715,18 @@ pub fn move_legacy_worktree_dir(
         return Ok(result);
     }
     let custom_path = result.custom_path.clone();
-    edit_user_file(paths, env, |document| {
-        if let Some(template) = custom_path {
-            edit(document, "worktrees.custom_path", Some(template.into()))?;
-            edit(document, "worktrees.location", Some("custom".into()))?;
-        }
-        edit(document, KEY, None)
-    })?;
+    edit_written_keys(
+        paths,
+        env,
+        &[KEY, "worktrees.custom_path", "worktrees.location"],
+        |document| {
+            if let Some(template) = custom_path {
+                edit(document, "worktrees.custom_path", Some(template.into()))?;
+                edit(document, "worktrees.location", Some("custom".into()))?;
+            }
+            edit(document, KEY, None)
+        },
+    )?;
     result.moved = true;
     Ok(result)
 }
@@ -672,6 +738,17 @@ pub fn move_legacy_worktree_dir(
 pub(crate) fn edit_user_file(
     paths: &Paths,
     env: impl IntoIterator<Item = (String, String)>,
+    change: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+) -> Result<Config, SetError> {
+    edit_written_keys(paths, env, &[], change)
+}
+
+/// [`edit_user_file`] for a change that writes the registry keys `written`, which also get the
+/// checks made only when a value is written ([`check_written`]).
+fn edit_written_keys(
+    paths: &Paths,
+    env: impl IntoIterator<Item = (String, String)>,
+    written: &[&str],
     change: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
 ) -> Result<Config, SetError> {
     let _guard = USER_FILE
@@ -702,7 +779,8 @@ pub(crate) fn edit_user_file(
     })?;
     write(&path, &document.to_string())?;
     let checked = load(paths, None, env).and_then(|config| {
-        config.settings()?;
+        let settings = config.settings()?;
+        check_written(written, &settings).map_err(ConfigError::Inconsistent)?;
         match config
             .worktree_warnings()
             .into_iter()

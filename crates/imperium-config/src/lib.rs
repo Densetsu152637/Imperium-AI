@@ -70,7 +70,8 @@ pub use permissions::{
 };
 pub use registry::{
     LegacyWorktreeDir, SETTINGS, SetError, SettingDef, SettingKind, SettingState, describe,
-    describe_key, migrate_local_switch, move_legacy_worktree_dir, set_user_setting, setting,
+    describe_key, migrate_local_switch, move_legacy_worktree_dir, set_user_setting,
+    set_user_settings, setting,
 };
 pub use secret_owners::{
     CLOUD_KEY_SECRET, RESERVED_SECRET_PREFIX, SecretUser, cloud_secret, connector_owns,
@@ -105,4 +106,4 @@ pub use settings::{
     same_marketplace_source,
 };
 pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};
-pub use settings::{SuggestionCandidate, default_suggestions, is_local_spec};
+pub use settings::{SuggestionCandidate, check_llama_server, default_suggestions, is_local_spec};
