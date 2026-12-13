@@ -19,6 +19,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+/// Apple Silicon plans RAM as unified memory, as the hardware probe does.
+const UNIFIED: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+/// The fit of the small test model in a 2 GiB, no-VRAM budget.
+const EXPECTED_SMALL_FIT: &str = if UNIFIED { "gpu" } else { "cpu" };
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// The smallest GGUF the scanner accepts: a version 3 header with no tensors or keys.
@@ -699,8 +704,9 @@ async fn files_and_recommendations_agree_on_fit_and_report_the_trained_context()
     assert_eq!(variant["kv_context"], 8192);
     assert_eq!(variant["kv_bytes_per_token"]["f16"], 131_072);
     assert_eq!(variant["kv_estimate"], "exact");
-    // 1 GiB of KV at 8192 tokens, the runtime's overhead and the weights fit 2 GiB of RAM.
-    assert_eq!(variant["fit"], "cpu", "{listed}");
+    // 1 GiB of KV at 8192 tokens, the runtime's overhead and the weights fit 2 GiB of RAM: the
+    // CPU's fit, or the GPU's on Apple Silicon, which plans that RAM as unified memory.
+    assert_eq!(variant["fit"], EXPECTED_SMALL_FIT, "{listed}");
     let tiny = call(
         &mut socket,
         3,
@@ -752,7 +758,8 @@ async fn files_and_recommendations_agree_on_fit_and_report_the_trained_context()
         2 * 1024 * 1024 * 1024u64,
         "{hardware}"
     );
-    assert_eq!(hardware["unified_memory"], false);
-    // With no VRAM in that budget, the fit is the CPU's, as hf_files said.
-    assert_eq!(variant["fit"], "cpu");
+    assert_eq!(hardware["unified_memory"], UNIFIED);
+    // With no VRAM in that budget, the fit is the CPU's (the GPU's on unified memory), as
+    // hf_files said.
+    assert_eq!(variant["fit"], EXPECTED_SMALL_FIT);
 }
