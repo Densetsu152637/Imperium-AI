@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::Reply;
 
 /// How a request for approval ended without the call being allowed, or that it was allowed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6,7 +7,8 @@ pub(super) enum Approval {
     Allowed,
     /// A person declined.
     Declined,
-    /// No person answered: a program's time for approvals ran out.
+    /// No person answered: a program's time for approvals ran out, or the session stopped or lost
+    /// its clients.
     TimedOut,
 }
 
@@ -619,7 +621,7 @@ impl Agent {
     fn withdraw_request(
         &self,
         request_id: u64,
-        answer: &mut tokio::sync::oneshot::Receiver<PermissionDecision>,
+        answer: &mut tokio::sync::oneshot::Receiver<crate::session::Reply>,
     ) {
         if self.shared.broker.cancel(request_id) {
             self.emit(SessionEvent::PermissionWithdrawn {
@@ -631,7 +633,9 @@ impl Agent {
         // Lost the race: the request was answered as the time ran out.
         let late = matches!(
             answer.try_recv(),
-            Ok(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+            Ok(crate::session::Reply::Decided(
+                PermissionDecision::Allow | PermissionDecision::AllowForSession
+            ))
         );
         if late {
             self.emit(SessionEvent::Notice {
@@ -728,28 +732,26 @@ impl Agent {
         let capped_when_asked = self.workspace.permissions().is_capped();
         let waited = Instant::now();
         let mut answer = answer;
-        let mut timed_out = false;
         // A program's total wait is bounded: past it the request is taken back and denied.
         let decision = match self.program_approval_left() {
             Some(left) => {
                 // The program's wall budget leaves this wait out (`script.rs`).
                 self.program_wait_begins();
                 match tokio::time::timeout(left, &mut answer).await {
-                    Ok(answer) => answer.unwrap_or(PermissionDecision::Deny),
+                    Ok(answer) => answer.unwrap_or(Reply::Unanswered),
                     Err(_) => {
                         self.withdraw_request(request_id, &mut answer);
-                        timed_out = true;
-                        PermissionDecision::Deny
+                        Reply::Unanswered
                     }
                 }
             }
-            None => answer.await.unwrap_or(PermissionDecision::Deny),
+            None => answer.await.unwrap_or(Reply::Unanswered),
         };
         self.note_program_wait(waited.elapsed());
         drop(waiting);
         match decision {
-            PermissionDecision::Allow => Approval::Allowed,
-            PermissionDecision::AllowForSession => {
+            Reply::Decided(PermissionDecision::Allow) => Approval::Allowed,
+            Reply::Decided(PermissionDecision::AllowForSession) => {
                 // An approval made in a capped turn covers this call only: remembered, it
                 // would outlive the cap and let the tool run unasked in later turns.
                 if !(capped_when_asked || self.workspace.permissions().is_capped()) {
@@ -757,8 +759,8 @@ impl Agent {
                 }
                 Approval::Allowed
             }
-            PermissionDecision::Deny if timed_out => Approval::TimedOut,
-            PermissionDecision::Deny => Approval::Declined,
+            Reply::Unanswered => Approval::TimedOut,
+            Reply::Decided(PermissionDecision::Deny) => Approval::Declined,
         }
     }
 

@@ -555,6 +555,39 @@ async fn an_approval_that_timed_out_is_not_a_declined_one() {
     assert!(!dir.path().join("b.txt").exists());
 }
 
+/// The broker's own denial (the session losing its clients, as `deny_pending_requests` does)
+/// is no person's decline: it never counts as `approval_declined`.
+#[tokio::test]
+async fn a_denial_nobody_gave_is_not_a_declined_one() {
+    let fake = Fake::new(Work::DeclinedWrites, delegate("work"));
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (config, hook) = bound(&[RejectionKind::ApprovalDeclined], 1);
+    let session = start(&url, dir.path(), Some(config));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let mut seen = Vec::new();
+    let mut denied = 0;
+    let mut turn_over = false;
+    while !turn_over {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("an event within 30 s")
+            .unwrap();
+        if matches!(event.event, SessionEvent::PermissionRequested { .. }) {
+            denied += 1;
+            session.deny_pending_requests();
+        }
+        turn_over = event.agent_id == ROOT_AGENT
+            && matches!(event.event, SessionEvent::TurnCompleted { .. });
+        seen.push(event);
+    }
+    assert_eq!(denied, 2, "both writes asked and were denied");
+    assert!(rejections(&seen).is_empty(), "{:?}", rejections(&seen));
+    assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+    assert!(!dir.path().join("out-0.txt").exists());
+}
+
 fn write_call(path: &str) -> FakeStep {
     FakeStep::Call(Call {
         function: "write_file".into(),
