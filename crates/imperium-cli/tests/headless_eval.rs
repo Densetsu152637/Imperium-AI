@@ -2871,6 +2871,15 @@ async fn the_run_folder_goes_when_the_client_is_killed_mid_command() {
 
 #[tokio::test]
 async fn a_deadline_stops_a_command_that_is_still_writing_before_the_copy_is_read() {
+    deadline_stops_a_writer().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_stops_a_writer_on_a_multi_thread_runtime_too() {
+    deadline_stops_a_writer().await;
+}
+
+async fn deadline_stops_a_writer() {
     if !throwaway_or_skip() {
         return;
     }

@@ -1651,6 +1651,19 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn stopping_everything_now_halts_a_foreground_command_and_waits_for_it() {
+        halted_command_is_gone_when_the_stop_returns().await;
+    }
+
+    /// The same on one thread: the stop runs on a blocking thread, so the halted command's task
+    /// is still polled and the kill lands before the stop returns.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopping_everything_now_halts_a_foreground_command_on_one_thread_too() {
+        halted_command_is_gone_when_the_stop_returns().await;
+    }
+
+    #[cfg(unix)]
+    async fn halted_command_is_gone_when_the_stop_returns() {
         let processes = crate::processes::Processes::default();
         let foreground = processes.foreground();
         let task = tokio::spawn(async move {
@@ -1674,7 +1687,9 @@ mod tests {
         tokio::task::spawn_blocking(move || stopper.stop_all_now())
             .await
             .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(8));
+        // Well inside the wait for the kill: the halt was not left to run out its time.
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(task.is_finished(), "the command outlived the stop");
         // It was stopped by the halt, not by running out its time, and it is gone.
         match task.await.unwrap() {
             Err(ToolError::Io(text)) => assert!(text.contains("the run ended"), "{text}"),

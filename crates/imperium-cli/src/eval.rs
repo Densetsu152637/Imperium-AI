@@ -613,7 +613,10 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
 /// Why `--sandbox-*` options are refused on a daemon speaking `protocol`.
 fn old_daemon_message(protocol: imperium_protocol::ProtocolVersion) -> String {
     format!(
-        "the daemon speaks protocol {}.{}, older than {}.{}, and does not read the          --sandbox-* options: restart or upgrade the daemon",
+        concat!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and does not read the ",
+            "--sandbox-* options: restart or upgrade the daemon"
+        ),
         protocol.major,
         protocol.minor,
         imperium_protocol::methods::EVAL_SANDBOX_RUN_PROTOCOL.major,
@@ -641,7 +644,8 @@ fn sandbox_options(args: &RunArgs) -> anyhow::Result<EvalSandboxOptions> {
             .any(|name| name.eq_ignore_ascii_case(key))
     {
         bail!(
-            "--sandbox-env {key} is the variable --api-key-env reads the endpoint's key from:              a command in the sandbox does not get it"
+            "--sandbox-env {key} is the variable --api-key-env reads the endpoint's key from: {}",
+            "a command in the sandbox does not get it"
         );
     }
     let env = args
@@ -1282,7 +1286,7 @@ mod tests {
         assert_eq!(
             old_daemon_message(old),
             format!(
-                "the daemon speaks protocol 0.90, older than {}.{}, and does not read the                  --sandbox-* options: restart or upgrade the daemon",
+                "the daemon speaks protocol 0.90, older than {}.{}, and does not read the --sandbox-* options: restart or upgrade the daemon",
                 required.major, required.minor
             )
         );
@@ -1312,8 +1316,10 @@ mod tests {
     fn the_endpoint_key_variable_is_not_passed_to_commands() {
         let args = parsed(&["--api-key-env", "LLM_CRED", "--sandbox-env", "llm_cred"]);
         let error = sandbox_options(&args).unwrap_err().to_string();
-        assert!(error.contains("--sandbox-env llm_cred"), "{error}");
-        assert!(error.contains("--api-key-env"), "{error}");
+        assert_eq!(
+            error,
+            "--sandbox-env llm_cred is the variable --api-key-env reads the endpoint's key from: a command in the sandbox does not get it"
+        );
         // Another variable is still passed.
         let args = parsed(&["--api-key-env", "LLM_CRED", "--sandbox-env", "OTHER_VAR"]);
         assert!(sandbox_options(&args).is_ok());

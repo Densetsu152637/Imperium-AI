@@ -689,6 +689,13 @@ impl EvalRun {
         self.throwaway_state().finish();
     }
 
+    /// [`EvalRun::end_sandbox`] on a blocking thread: it waits for the halted commands, and the
+    /// tasks that run them must keep running meanwhile (on any runtime flavour).
+    pub(crate) async fn end_sandbox_async(self: &Arc<Self>, session: &Arc<Session>) {
+        let (run, session) = (Arc::clone(self), Arc::clone(session));
+        let _ = tokio::task::spawn_blocking(move || run.end_sandbox(&session)).await;
+    }
+
     /// Deletes the run's folder, unread (the session is going).
     pub(crate) fn discard_sandbox(&self) {
         self.throwaway_state().discard();
@@ -852,7 +859,7 @@ pub(crate) fn watch(session: &Arc<Session>, run: Arc<EvalRun>) {
                 break;
             };
             for event in batch.drain(..) {
-                answer(&session, &run, event);
+                answer(&session, &run, event).await;
             }
             drop(session);
             match events.recv().await {
@@ -877,11 +884,11 @@ pub(crate) fn watch(session: &Arc<Session>, run: Arc<EvalRun>) {
     });
 }
 
-fn answer(session: &Session, run: &EvalRun, event: AgentEvent) {
+async fn answer(session: &Arc<Session>, run: &Arc<EvalRun>, event: AgentEvent) {
     // The root's turn is over: its commands stop and the copy is read back before the end is
     // recorded, so a client that sees the end also sees the changes.
     if ends_the_run(&event) {
-        run.end_sandbox(session);
+        run.end_sandbox_async(session).await;
     }
     run.observe(&event);
     let mut asks = run.asks.lock().unwrap_or_else(PoisonError::into_inner);
