@@ -564,13 +564,20 @@ pub(crate) const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
 /// Settings read only from the user's own `config.toml` and the environment, never from the app
 /// settings file (which the desktop app and `config.set` write, and an agent's command can reach)
 /// or a project's files (which are not layers at all): where secrets are kept, where the
-/// GitHub token comes from, and where the local socket's folder is (a socket in a folder an
-/// agent chose would put the daemon's endpoint file, and its token, where a command can read it).
+/// GitHub token comes from, where the local socket's folder is (a socket in a folder an
+/// agent chose would put the daemon's endpoint file, and its token, where a command can read it),
+/// and the remote TLS listener (an agent turning it on, or naming its token secret, would open
+/// the daemon to the network).
 pub(crate) const USER_ONLY_SETTINGS: &[&str] = &[
     "secrets.store",
     "secrets.directory",
     "github.token_source",
     "daemon.socket_dir",
+    "remote.tls.listen",
+    "remote.tls.allow_non_loopback",
+    "remote.tls.token_secret",
+    "remote.tls.cert_secret",
+    "remote.tls.key_secret",
 ];
 
 /// `layer` without the [`USER_ONLY_SETTINGS`], each one it held named in `warnings`.

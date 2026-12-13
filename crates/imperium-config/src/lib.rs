@@ -105,5 +105,8 @@ pub use settings::{
     WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
 };
-pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};
+pub use settings::{
+    GITHUB_TOKEN_SECRET, GithubTokenSource, REMOTE_TOKEN_SECRET, RemoteSettings, RemoteTlsInfo,
+    RemoteTlsSettings, SecretsSettings, SecretsStore,
+};
 pub use settings::{SuggestionCandidate, check_llama_server, default_suggestions, is_local_spec};

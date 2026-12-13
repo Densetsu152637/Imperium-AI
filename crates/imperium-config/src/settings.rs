@@ -37,6 +37,21 @@ store = "auto"
 # The folder `store = "directory"` reads: the secret named `x` is the file `<directory>/x`.
 directory = "/run/secrets"
 
+[remote.tls]
+# The remote TLS listener (docs/02-architecture.md#remote-tls-listener): serves JSON-RPC on
+# `/rpc` over TLS 1.3 to clients holding the remote token. Off unless `listen` is set, such as
+# "127.0.0.1:7443". Every key here is read only from your own config.toml and the environment.
+# listen = "127.0.0.1:7443"
+# Allows a `listen` address other computers can reach (the server image's compose override
+# sets it, because the container's own interface is not the host's).
+allow_non_loopback = false
+# The secret holding the token clients present: at least 32 bytes, or the listener stays off.
+token_secret = "imperium-remote-token"
+# The secrets holding an operator's PEM certificate (chain) and key. Without both, the daemon
+# makes a P-256 key and a self-signed certificate under `<data>/tls/` and keeps them.
+cert_secret = "imperium-tls-cert"
+key_secret = "imperium-tls-key"
+
 [api.openai_compatible]
 # Serve the local models (and the hosted ones listed in `expose`) to other tools as an
 # OpenAI-compatible API on `bind`:`port`. Off by default.
@@ -186,6 +201,9 @@ pub struct Settings {
     pub voice: VoiceSettings,
     #[serde(default)]
     pub phone: PhoneSettings,
+    /// `[remote.tls]`: the remote TLS listener (see docs/02).
+    #[serde(default)]
+    pub remote: RemoteSettings,
     /// `[api.openai_compatible]`: the local API server for other tools (see docs/04).
     #[serde(default)]
     pub api: ApiSettings,
@@ -1506,6 +1524,65 @@ pub struct PhoneSettings {
     /// fingerprint first.
     #[serde(default)]
     pub allow_lan: bool,
+}
+
+/// `[remote]`: how clients on other computers reach the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub tls: RemoteTlsSettings,
+}
+
+/// `[remote.tls]`: the remote TLS listener (docs/02-architecture.md#remote-tls-listener). Off
+/// unless `listen` is set. Read only from the user's own `config.toml` and the environment.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RemoteTlsSettings {
+    /// The address to listen on (`ip:port`); unset, the listener is off. Refused unless it is a
+    /// loopback address or `allow_non_loopback` is set.
+    pub listen: Option<String>,
+    /// Allows a `listen` address that is not loopback.
+    pub allow_non_loopback: bool,
+    /// The secret holding the token a client presents; one shorter than 32 bytes is refused.
+    pub token_secret: SecretName,
+    /// The secret holding the operator's PEM certificate (with its chain).
+    pub cert_secret: SecretName,
+    /// The secret holding the operator's PEM private key.
+    pub key_secret: SecretName,
+}
+
+/// What the daemon records when it starts the remote TLS listener, for `imperium server info`:
+/// where it listens and the pin clients are given. Nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteTlsInfo {
+    pub address: String,
+    /// `sha256/<base64>` of the certificate's SubjectPublicKeyInfo.
+    pub pin: String,
+    /// The daemon that wrote it.
+    pub pid: u32,
+}
+
+impl RemoteTlsInfo {
+    /// The file it is kept in under the data folder, beside a generated certificate.
+    pub fn file(data_dir: &Path) -> PathBuf {
+        data_dir.join("tls").join("listener.json")
+    }
+}
+
+/// The default name of the remote listener's token secret.
+pub const REMOTE_TOKEN_SECRET: &str = "imperium-remote-token";
+
+impl Default for RemoteTlsSettings {
+    fn default() -> Self {
+        let name = |name: &str| name.parse().expect("a valid, unreserved secret name");
+        RemoteTlsSettings {
+            listen: None,
+            allow_non_loopback: false,
+            token_secret: name(REMOTE_TOKEN_SECRET),
+            cert_secret: name("imperium-tls-cert"),
+            key_secret: name("imperium-tls-key"),
+        }
+    }
 }
 
 /// Servers the daemon offers to other programs, beside its JSON-RPC socket.
