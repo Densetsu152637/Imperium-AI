@@ -14,7 +14,10 @@
 //! The elevated run trusts nothing the user's process made. Its command line names only the
 //! release, the build, the machine-wide folder (which must be the one it works out itself) and
 //! the folder holding the downloaded archives. It reads the release's asset digests from GitHub
-//! itself, over TLS, copies each archive into an administrators-only staging folder while
+//! itself, over TLS ([`helper_client`]: no proxy, only the certificate authorities built into
+//! the program, only GitHub's API host, so no setting the user can change decides what it
+//! trusts), refuses a release older than the machine-wide build in use unless its command line
+//! says `--rollback`, copies each archive into an administrators-only staging folder while
 //! hashing it, refuses any whose digest differs from the release's, and unpacks the build there
 //! from those copies itself. The finished build is renamed into place (a build of the same
 //! release already there is moved aside first and restored on failure), then `active.json` is
@@ -221,8 +224,28 @@ fn part_admin_only(part: &Path, _strict: bool) -> Result<(), String> {
 /// renamed, by another account. Imperium installed for one user (in their own folders) fails,
 /// and then nothing is ever run elevated.
 pub fn program_admin_only() -> Result<(), String> {
+    trusted_program().map(|_| ())
+}
+
+/// This executable's path with every link resolved, once [`admin_only`] passed for exactly
+/// that path: the path the elevated run is started from, so what was checked is what runs
+/// (a link the user controls, such as the folder the daemon was started through, cannot be
+/// re-pointed in between). Else why not ([`program_admin_only`]).
+pub fn trusted_program() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    admin_only(&exe, 2)
+    checked_program(&exe, |program| admin_only(program, 2))
+}
+
+/// `exe` with its links resolved, after `check` passed for that resolved path; it is the path
+/// returned, in a form a program can be started from (no `\\?\` prefix where none is needed).
+fn checked_program(
+    exe: &Path,
+    check: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let program =
+        dunce::canonicalize(exe).map_err(|error| format!("{}: {error}", exe.display()))?;
+    check(&program)?;
+    Ok(program)
 }
 
 /// Makes the machine-wide `runtimes` folder administrators-only (Windows: a protected list,
@@ -489,19 +512,21 @@ fn readable_by_all(file: &Path) -> Result<(), PromoteError> {
 
 /// What one elevated run puts machine-wide: `pack` of `release` into the machine-wide folder
 /// `to`, from the downloaded archives in `archives`. This is the whole command line, so the
-/// administrator prompt's details name the release and where it goes.
+/// administrator prompt's details name the release and where it goes, and say `--rollback`
+/// when `release` is older than the machine-wide build in use (refused without it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Promotion {
     pub release: String,
     pub pack: String,
     pub to: PathBuf,
     pub archives: PathBuf,
+    pub rollback: bool,
 }
 
 impl Promotion {
     /// The elevated run's arguments, after [`HELPER_ARG`].
     pub fn args(&self) -> Vec<OsString> {
-        vec![
+        let mut args: Vec<OsString> = vec![
             "--release".into(),
             self.release.clone().into(),
             "--pack".into(),
@@ -510,18 +535,26 @@ impl Promotion {
             self.to.clone().into(),
             "--archives".into(),
             self.archives.clone().into(),
-        ]
+        ];
+        if self.rollback {
+            args.push(ROLLBACK_ARG.into());
+        }
+        args
     }
 
-    /// `--release <b...> --pack <pack> --to <folder> --archives <folder>`, in that order and
-    /// nothing else.
-    pub fn parse(args: Vec<OsString>) -> Result<Promotion, PromoteError> {
+    /// `--release <b...> --pack <pack> --to <folder> --archives <folder> [--rollback]`, in that
+    /// order and nothing else.
+    pub fn parse(mut args: Vec<OsString>) -> Result<Promotion, PromoteError> {
         let usage = || {
             PromoteError::Request(format!(
                 "usage: {HELPER_ARG} --release <bNNNN> --pack <build> --to <machine folder> \
-                 --archives <folder>"
+                 --archives <folder> [{ROLLBACK_ARG}]"
             ))
         };
+        let rollback = args.len() == 9 && args.last().is_some_and(|last| last == ROLLBACK_ARG);
+        if rollback {
+            args.pop();
+        }
         let [f1, release, f2, pack, f3, to, f4, archives]: [OsString; 8] =
             args.try_into().map_err(|_| usage())?;
         if f1 != "--release" || f2 != "--pack" || f3 != "--to" || f4 != "--archives" {
@@ -537,8 +570,23 @@ impl Promotion {
             pack,
             to: to.into(),
             archives: archives.into(),
+            rollback,
         })
     }
+}
+
+/// The elevated run's flag that allows a release older than the machine-wide build in use.
+pub const ROLLBACK_ARG: &str = "--rollback";
+
+/// The number of a `b<digits>` release ([`valid_ref`]), which orders releases.
+fn release_number(release: &str) -> Option<u64> {
+    release.strip_prefix('b')?.parse().ok()
+}
+
+/// The machine-wide build in use in `machine_dir` when `release` is older than it.
+fn older_than_active(machine_dir: &Path, release: &str) -> Option<String> {
+    let active = read_active(machine_dir)?;
+    (release_number(release)? < release_number(&active.release)?).then_some(active.release)
 }
 
 /// The elevated run (`imperium-core runtime-promote --release ... --pack ... --to ...
@@ -565,21 +613,67 @@ pub fn run_helper(args: Vec<OsString>) -> i32 {
 }
 
 /// The release `tag` as GitHub's API lists it, read over TLS from [`GITHUB_API`] (never from an
-/// address the caller names).
+/// address the caller names) with [`helper_client`].
 fn fetch_from_github(tag: &str) -> Result<Release, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
     runtime.block_on(async {
-        let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|error| error.to_string())?;
+        let http = helper_client()?;
         fetch_release(&http, GITHUB_API, tag)
             .await
             .map_err(|error| error.to_string())
     })
+}
+
+/// The only host the elevated run talks to: GitHub's API ([`GITHUB_API`]), which lists the
+/// release and its digests. It downloads nothing else; the archives are the user's downloads,
+/// checked against those digests.
+const HELPER_HOSTS: &[&str] = &["api.github.com"];
+/// How many redirects the elevated run follows (GitHub's API redirects a renamed repository).
+const HELPER_REDIRECTS: usize = 3;
+
+/// Whether the elevated run follows a redirect to `url` after `previous` redirects: only to
+/// `https` on [`HELPER_HOSTS`] (default port), and at most [`HELPER_REDIRECTS`] times.
+fn helper_redirect_ok(url: &reqwest::Url, previous: usize) -> Result<(), String> {
+    if previous >= HELPER_REDIRECTS {
+        return Err("too many redirects".into());
+    }
+    let host = url.host_str().unwrap_or_default();
+    if url.scheme() != "https" || url.port().is_some() || !HELPER_HOSTS.contains(&host) {
+        return Err(format!("redirected to {url}, which is not GitHub's API"));
+    }
+    Ok(())
+}
+
+/// The elevated run's HTTPS client. It runs as an administrator, but in the user's session and
+/// with the user's environment and settings, which any program of that user can change; so it
+/// takes nothing from them: no proxy (neither the `*_PROXY` variables nor the system setting),
+/// only the certificate authorities built into the program (never the user's or the system's
+/// certificate stores), `https` only, redirects only to [`HELPER_HOSTS`], and time limits.
+fn helper_client() -> Result<reqwest::Client, String> {
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|der| reqwest::Certificate::from_der(der.as_ref()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        match helper_redirect_ok(attempt.url(), attempt.previous().len()) {
+            Ok(()) => attempt.follow(),
+            Err(why) => attempt.error(why),
+        }
+    });
+    reqwest::Client::builder()
+        .no_proxy()
+        .tls_backend_rustls()
+        .tls_certs_only(roots)
+        .https_only(true)
+        .redirect(redirects)
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|error| error.to_string())
 }
 
 /// [`run_helper`] with its machine-wide folder, its way of reading a release and its [`Secure`]
@@ -600,6 +694,27 @@ fn helper(
             promotion.to.display(),
             machine_dir.display()
         )));
+    }
+    // A release older than the one in use (a build with a known flaw, say) only with
+    // `--rollback`, which the administrator prompt shows. The folder is secured first, so the
+    // build in use is read from a file only administrators could have written.
+    let runtimes = machine_dir.join("runtimes");
+    if runtimes.is_dir() {
+        secure(&runtimes).map_err(PromoteError::Untrusted)?;
+    }
+    if let Some(active) = older_than_active(&machine_dir, &promotion.release) {
+        if !promotion.rollback {
+            return Err(PromoteError::Request(format!(
+                "{} is older than the machine-wide llama.cpp in use ({active}); an older \
+                 release is installed only with {ROLLBACK_ARG}",
+                promotion.release
+            )));
+        }
+        eprintln!(
+            "imperium-core {HELPER_ARG}: rolling the machine-wide llama.cpp back from {active} \
+             to {} ({ROLLBACK_ARG})",
+            promotion.release
+        );
     }
     let release = fetch(&promotion.release).map_err(PromoteError::Release)?;
     if release.tag_name != promotion.release {
@@ -638,9 +753,10 @@ pub const ELEVATE_WITH_HELPER: Elevation = Elevation {
     secure: secure_machine_folder,
 };
 
-/// Starts `imperium-core runtime-promote` elevated for `promotion`.
+/// Starts `imperium-core runtime-promote` elevated for `promotion`, from the path
+/// [`trusted_program`] checked just before.
 pub fn elevate_with_helper(promotion: &Promotion) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let exe = trusted_program().map_err(|why| format!("{PER_MACHINE} ({why})"))?;
     let mut args: Vec<OsString> = vec![HELPER_ARG.into()];
     args.extend(promotion.args());
     let args: Vec<&std::ffi::OsStr> = args.iter().map(OsString::as_os_str).collect();
@@ -854,11 +970,19 @@ fn promote_or_elevate(
         Err(error) => return Err(error.to_string()),
     }
     (elevation.program_trusted)().map_err(|why| format!("{PER_MACHINE} ({why})"))?;
+    let older_than = older_than_active(machine_dir, &selection.release);
+    if let Some(active) = &older_than {
+        tracing::warn!(
+            "asking an administrator to roll the machine-wide llama.cpp back from {active} to {}",
+            selection.release
+        );
+    }
     let promotion = Promotion {
         release: selection.release.clone(),
         pack: selection.pack.clone(),
         to: machine_dir.to_path_buf(),
         archives: archives.to_path_buf(),
+        rollback: older_than.is_some(),
     };
     (elevation.run)(&promotion)?;
     let target = pack_dir_in(machine_dir, &selection.release, &selection.pack);
@@ -1028,6 +1152,7 @@ mod tests {
             pack: PACK.into(),
             to: machine.clone(),
             archives: archives.clone(),
+            rollback: false,
         };
         let error = helper(promotion.args(), Some(machine.clone()), &fetch, trust).unwrap_err();
         assert!(matches!(error, PromoteError::Mismatch(_)), "{error}");
@@ -1054,6 +1179,7 @@ mod tests {
             pack: PACK.into(),
             to: machine.clone(),
             archives: downloads(dir.path(), RELEASE, &bytes),
+            rollback: false,
         };
         assert_eq!(Promotion::parse(good.args()).unwrap(), good);
         let shown: Vec<String> = good
@@ -1090,6 +1216,213 @@ mod tests {
         let error = helper(good.args(), Some(machine.clone()), &other, trust).unwrap_err();
         assert!(matches!(error, PromoteError::Release(_)), "{error}");
         assert!(!machine.exists());
+    }
+
+    /// N2: the elevated run installs a release older than the machine-wide build in use only
+    /// when its command line (the one the administrator prompt shows) says `--rollback`.
+    #[test]
+    fn an_older_release_is_installed_machine_wide_only_as_a_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let new = official("new");
+        promote(
+            &selection("b200", &new),
+            &downloads(dir.path(), "b200", &new),
+            &machine,
+            trust,
+        )
+        .unwrap();
+        let old = official("old");
+        let fetch = |tag: &str| Ok(release_of(tag, &old));
+        let older = Promotion {
+            release: "b100".into(),
+            pack: PACK.into(),
+            to: machine.clone(),
+            archives: downloads(dir.path(), "b100", &old),
+            rollback: false,
+        };
+        let error = helper(older.args(), Some(machine.clone()), &fetch, trust).unwrap_err();
+        assert!(matches!(error, PromoteError::Request(_)), "{error}");
+        assert!(error.to_string().contains(ROLLBACK_ARG), "{error}");
+        assert_eq!(read_active(&machine).unwrap().release, "b200");
+        assert!(!releases_root(&machine).join("b100").exists());
+        // The flag is on the command line, last, and nowhere else.
+        let rollback = Promotion {
+            rollback: true,
+            ..older.clone()
+        };
+        let args = rollback.args();
+        assert_eq!(args.last().unwrap(), ROLLBACK_ARG);
+        assert_eq!(Promotion::parse(args.clone()).unwrap(), rollback);
+        let mut early = args.clone();
+        early.rotate_right(1);
+        let error = helper(early, Some(machine.clone()), &fetch, trust).unwrap_err();
+        assert!(matches!(error, PromoteError::Request(_)), "{error}");
+        helper(args, Some(machine.clone()), &fetch, trust).unwrap();
+        assert_eq!(read_active(&machine).unwrap().release, "b100");
+        assert_eq!(server_text(&machine, "b100"), "server old");
+        // The same or a newer release needs no flag.
+        assert_eq!(older_than_active(&machine, "b100"), None);
+        assert_eq!(older_than_active(&machine, "b300"), None);
+        assert_eq!(older_than_active(&machine, "b99"), Some("b100".into()));
+    }
+
+    /// N1: the elevated run follows redirects only to `https` on GitHub's API, a few times.
+    #[test]
+    fn the_elevated_run_is_redirected_only_to_githubs_api() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        let api = "https://api.github.com/repositories/1/releases/tags/b1";
+        assert!(helper_redirect_ok(&url(api), 0).is_ok());
+        assert!(helper_redirect_ok(&url(api), HELPER_REDIRECTS - 1).is_ok());
+        assert!(helper_redirect_ok(&url(api), HELPER_REDIRECTS).is_err());
+        for refused in [
+            "http://api.github.com/repos/ggml-org/llama.cpp/releases/tags/b1",
+            "https://api.github.com:8443/repos/ggml-org/llama.cpp/releases/tags/b1",
+            "https://github.com/ggml-org/llama.cpp/releases/tag/b1",
+            "https://api.github.com.example.net/releases/tags/b1",
+            "https://example.net/releases/tags/b1",
+            "https://127.0.0.1/releases/tags/b1",
+        ] {
+            assert!(helper_redirect_ok(&url(refused), 0).is_err(), "{refused}");
+        }
+        // The client builds with the certificate authorities in the program.
+        assert!(webpki_root_certs::TLS_SERVER_ROOT_CERTS.len() > 50);
+        helper_client().unwrap();
+    }
+
+    /// Set (to a proxy's address) only in the child process of
+    /// [`the_elevated_runs_client_ignores_proxy_settings`].
+    const PROXY_CHILD: &str = "IMPERIUM_TEST_HELPER_PROXY_CHILD";
+
+    /// N1: with every proxy variable naming a local proxy, the elevated run's client never
+    /// contacts it, while a default client does (so the variables are in effect). Run in a
+    /// child process, so the variables reach nothing else.
+    #[test]
+    fn the_elevated_runs_client_ignores_proxy_settings() {
+        use std::io::BufRead;
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        let seen = std::thread::spawn(move || {
+            let mut hosts = Vec::new();
+            proxy.set_nonblocking(true).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while std::time::Instant::now() < until {
+                match proxy.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let mut line = String::new();
+                        let mut reader = std::io::BufReader::new(&stream);
+                        let _ = reader.read_line(&mut line);
+                        hosts.push(line.trim().to_string());
+                        let _ = (&stream).write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+                        if line.contains("default.invalid") {
+                            break;
+                        }
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+            hosts
+        });
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "runtime_shared::tests::proxy_child",
+                "--ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(PROXY_CHILD, &address);
+        for name in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            child.env(name, &address);
+        }
+        child.env_remove("NO_PROXY").env_remove("no_proxy");
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        let hosts = seen.join().unwrap();
+        assert_eq!(hosts.len(), 1, "{hosts:?}");
+        assert!(hosts[0].contains("default.invalid"), "{hosts:?}");
+    }
+
+    #[test]
+    #[ignore = "run by the_elevated_runs_client_ignores_proxy_settings in a child process"]
+    fn proxy_child() {
+        assert!(
+            std::env::var_os(PROXY_CHILD).is_some(),
+            "run it through its parent test"
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // No proxy: the name does not resolve, and nothing reaches the proxy.
+            let helper = helper_client().unwrap();
+            assert!(helper.get("https://helper.invalid/").send().await.is_err());
+            // A default client goes through the proxy, which refuses.
+            let default = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap();
+            assert!(
+                default
+                    .get("https://default.invalid/")
+                    .send()
+                    .await
+                    .is_err()
+            );
+        });
+    }
+
+    /// N3: the elevated run is started from the very path that was checked: the program's path
+    /// with links resolved, not a path through a link the user could re-point.
+    #[test]
+    fn the_program_checked_is_the_program_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("imperium-core.exe"), "program").unwrap();
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        let checked = std::cell::RefCell::new(Vec::new());
+        let program = checked_program(&link.join("imperium-core.exe"), |path| {
+            checked.borrow_mut().push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(checked.into_inner(), vec![program.clone()]);
+        assert_eq!(
+            program,
+            dunce::canonicalize(real.join("imperium-core.exe")).unwrap()
+        );
+        assert!(!program.starts_with(&link));
+        assert!(!program.to_string_lossy().starts_with(r"\\?\"));
+        // A refused check starts nothing.
+        let refused = checked_program(&link.join("imperium-core.exe"), |_| Err("no".into()));
+        assert_eq!(refused, Err("no".to_string()));
     }
 
     /// F5: a machine-wide folder that is not administrators-only is not written to.

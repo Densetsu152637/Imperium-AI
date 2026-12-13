@@ -411,9 +411,10 @@ everyone reads, instead of one private copy per user:
   machine-wide: directly when the daemon may write the machine-wide folder (it runs as an
   administrator or root), otherwise through **one** elevated run of its own executable,
   `imperium-core runtime-promote --release <ref> --pack <build> --to <machine> --archives
-  <folder>` (the UAC prompt on Windows, whose details show that command line; `pkexec` on
-  Linux). No shell runs: on Windows the program is started with `ShellExecuteExW` (`runas`) and
-  each argument quoted for `CommandLineToArgvW`.
+  <folder> [--rollback]` (the UAC prompt on Windows, whose details show that command line;
+  `pkexec` on Linux). No shell runs: on Windows the program is started with `ShellExecuteExW`
+  (`runas`) and each argument quoted for `CommandLineToArgvW`, from the executable's path with
+  every link resolved, the exact path the check below passed for.
 - **Only an administrators-only program is elevated.** Before the prompt, the daemon checks that
   its executable, the folder it is in and every folder above it can be changed only by the
   system, Administrators or TrustedInstaller (Windows: owner and allow entries; Unix: owned by
@@ -426,9 +427,16 @@ everyone reads, instead of one private copy per user:
 - **What the elevated run trusts: nothing from the user's side.** Its command line names only
   the release (`b<digits>`), the build (`<os>-<arch>-<backend>`), the machine-wide folder, which
   must be exactly the one it works out itself (never the `ProgramFiles` variable), and the folder
-  the archives were downloaded to. It reads the release's asset list and SHA-256 digests from
-  GitHub's API itself, over TLS, picks the build's assets from it, copies each archive (opened
-  without following a link at its name, and checked to be that file once open) into an
+  the archives were downloaded to, plus `--rollback` when the release is older than the
+  machine-wide build in use: without it such a release is refused (exit 3), so an older build
+  with a known flaw is never put in place for every account without the prompt saying so (the
+  daemon adds the flag, and logs a warning, only when the install asks for an older release). It
+  reads the release's asset list and SHA-256 digests from GitHub's API itself, over TLS with a
+  client that takes nothing from the user's settings, which a program of the same account could
+  change: no proxy (neither the `*_PROXY` variables nor the system setting), only the certificate
+  authorities built into Imperium (never the user's or the system's certificate stores), `https`
+  only, redirects only to `api.github.com` (at most three), and time limits. It picks the build's
+  assets from that list, copies each archive (opened without following a link at its name, and checked to be that file once open) into an
   administrators-only staging folder beside the releases while hashing it, refuses any whose
   digest differs from the release's, and unpacks the build there from those copies itself, with
   the same guarded unpacking as any install. Links in the folders above an archive only change
