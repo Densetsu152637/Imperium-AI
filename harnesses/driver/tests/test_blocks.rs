@@ -28,7 +28,7 @@ fn package(name: &str) -> ratio::PackageId {
 const TOOLS_HAS: &str = "no scripted answer for `tools.has`";
 const TOOL_CALLS: &str = "a scripted reply's `tool_calls` cannot be answered: host API 3 carries no tool calls in a model reply";
 
-/// What the test runner cannot do under Ratio v0.6.0, as (package, test, the host's message). The
+/// What the test runner cannot do under Ratio v0.7.0, as (package, test, the host's message). The
 /// testing host answers no `tools.has`, so a test that runs Consul's entry stops there (the
 /// scripted-host tests in `consul.rs` cover those behaviours). Host API 3 carries no tool calls in
 /// a scripted model reply, so a test that scripts one is refused. Every other failure is real, and
@@ -80,7 +80,7 @@ fn every_package_test_block_passes() {
         let listed = SKIPPED.iter().any(|(p, t, m)| p == pkg && t == test && message.starts_with(m));
         if listed {
             skipped += 1;
-            eprintln!("skipped (Ratio v0.6.0 testing host): {pkg}: {test}");
+            eprintln!("skipped (Ratio v0.7.0 testing host): {pkg}: {test}");
         } else {
             unexpected.push(format!("{pkg}: {test}: {message}"));
         }
