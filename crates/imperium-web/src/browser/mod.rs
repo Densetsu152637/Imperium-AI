@@ -9,6 +9,8 @@
 //! - [`host`]: starting a process through a [`Launcher`] and waiting until it is ready;
 //! - [`proxy`]: the daemon's proxy, the only way out of a process, which refuses private addresses;
 //! - [`session`]: a session's tabs and the actions on them ([`Browser`]);
+//! - [`input`]: clicks, keys and form values as the browser's own input events, and the one
+//!   key table the agent's tools and the user's panel share;
 //! - [`page_model`]: the page as an agent reads it (the accessibility tree with refs, what is
 //!   visible, what is masked, how page content is framed as data), and [`find`], the model
 //!   `browser_find` falls back on;
@@ -21,6 +23,9 @@ use std::time::Duration;
 mod conn;
 mod find;
 mod host;
+mod input;
+#[cfg(test)]
+mod input_tests;
 mod page_model;
 mod proxy;
 #[cfg(test)]

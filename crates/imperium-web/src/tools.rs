@@ -298,8 +298,18 @@ mod tests {
                 "browser_get_text",
                 "browser_open",
                 "browser_read",
+                "browser_navigate",
                 "browser_click",
+                "browser_hover",
+                "browser_drag",
+                "browser_scroll",
+                "browser_scroll_to",
                 "browser_type",
+                "browser_key",
+                "browser_form_input",
+                "browser_wait",
+                "browser_tab_new",
+                "browser_batch",
                 "browser_tabs",
                 "browser_switch",
                 "browser_close"
@@ -330,7 +340,9 @@ mod tests {
         assert!(!check("web_fetch", r#"{"url":"https://docs.rs/x"}"#).ask);
         assert!(check("web_fetch", r#"{"url":"https://other.org/"}"#).ask);
         assert!(!check("web_search", r#"{"query":"q"}"#).ask);
-        assert!(check("browser_click", r#"{"selector":"a"}"#).ask);
+        assert!(check("browser_click", r#"{"ref":"ref_1"}"#).ask);
+        // A selector is refused, before anything is asked.
+        assert!(tools.check("browser_click", r#"{"selector":"a"}"#).is_err());
         assert!(!check("browser_read", "").ask);
         assert_eq!(check("browser_read", "").summary, "read the browser page");
         assert!(tools.check("web_fetch", "{").is_err());

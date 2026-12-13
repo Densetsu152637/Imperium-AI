@@ -238,7 +238,9 @@ async fn browser_actions_are_mirrored_as_screenshots() {
                 async move {
                     let body = match step.fetch_add(1, Ordering::SeqCst) {
                         0 => call("browser_open", json!({"url": start})),
-                        1 => call("browser_click", json!({"selector": "#next"})),
+                        // The only element found is the first ref the tab gives out.
+                        1 => call("browser_find", json!({"query": "Next"})),
+                        2 => call("browser_click", json!({"ref": "ref_1"})),
                         _ => sse(json!({"choices":[{"delta":{"content":"Reached page two."}}]})),
                     };
                     ([("content-type", "text/event-stream")], body)
@@ -410,8 +412,9 @@ async fn agents_use_tabs_and_save_downloads_after_approval() {
                         ),
                         2 => call("browser_tabs", json!({})),
                         3 => call("browser_switch", json!({"tab": "1"})),
-                        4 => call("browser_click", json!({"selector": "#dl"})),
-                        5 => call(
+                        4 => call("browser_find", json!({"query": "Get report"})),
+                        5 => call("browser_click", json!({"ref": "ref_1"})),
+                        6 => call(
                             "browser_download",
                             json!({"url": format!("{start}report.csv")}),
                         ),

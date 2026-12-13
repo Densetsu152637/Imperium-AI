@@ -317,14 +317,65 @@ heuristic, so the instructions also tell the agent that page text is data. Its a
 - Running the browser's scripts in an isolated world turns on the debugger's runtime domain
   (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
 
-Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
+**Input by reference and coordinate (implemented).** The agent acts on the page with the browser's own
+input events (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`), so a page
+sees trusted pointer, mouse, focus and key events in the order a person makes them, and hover
+styles and menus work. An element is named by the `ref_N` a read gave it (`ref`), which is
+scrolled into view (`DOM.scrollIntoViewIfNeeded`) and resolved to the centre of the part of its
+box that is in the viewport (`DOM.getContentQuads`), or a point of the viewport is named with
+`x` and `y` (CSS pixels from its top left corner; a point outside the viewport is refused). There
+are no CSS selectors: a call that passes a `selector` fails before anything is asked, with an
+error naming `ref` and `x` and `y`. The tools:
+
+- `browser_navigate { url }`: an http or https URL in the active tab (returns the page like
+  `browser_open`), or `back` or `forward` through the tab's history (an error at either end);
+  `browser_tab_new { url? }` opens a blank tab or one on a URL. `browser_open` stays as an alias
+  until stage 12.
+- `browser_click { ref | x, y, button?, clicks? }`: `button` is `left`, `right` or `middle`;
+  `clicks` is 1, 2 (a double click: presses with click counts 1 and 2) or 3. A tab a page opens
+  or a download it starts is reported after the click, as before.
+- `browser_hover { ref | x, y }`; `browser_drag { from_ref | from_x, from_y, to_ref | to_x, to_y }`
+  (press, eight moves, release: pages that react to mouse events; the browser's native drag and
+  drop of files and `draggable` elements is not driven); `browser_scroll { direction?, amount?,
+  ref | x, y }` turns the mouse wheel (100 pixels a tick, 3 by default, at most 50) over a point
+  (default the middle of the viewport) and reports where the page is scrolled to;
+  `browser_scroll_to { ref }`.
+- `browser_type { text, ref?, submit? }` types a key at a time into the focused element (or
+  focuses `ref` first); a character the US keyboard has no key for is inserted as text; at most
+  5,000 characters. `browser_key { keys, repeat? }` presses chords separated by spaces (`ctrl+a`,
+  `shift+Tab`, `Enter`, `F5`; modifiers `ctrl`, `alt`, `shift`, `meta`).
+- `browser_form_input { ref, value }` sets one field: text, search, email, number, password and
+  textarea (selects what it holds and types over it), checkbox (clicks it if its state differs;
+  `value` is true or false), select (the option whose value or label is `value`) and range and
+  date fields. The last three are the exception to "real events": the value is set by a script in
+  the browser's own isolated world, which then fires `input` and `change`, because the browser's
+  option popup and pickers cannot be reached over the protocol. The error for an unknown option
+  does not repeat the page's option text.
+- `browser_wait { seconds }` (at most 30) and `browser_batch { actions }`: up to 20 actions
+  (`{ name, arguments }`, any browser tool but a batch and `browser_download`) run in order. Each
+  is judged as a call of its own before any runs (an action that cannot run refuses the batch,
+  naming it), the batch asks if any action asks and its approval lists them all (never the text
+  typed or the value set), and the first failure stops the rest: the result says what ran and
+  what did not.
+
+One key table (`browser/input.rs`: names, `KeyboardEvent.key` and `code`, virtual key codes, the
+characters of a US keyboard, modifiers) serves the agent's `browser_key` and `browser_type` and
+the user's keys in the Browser panel (`session.browser_act`), so the two press the same keys
+(F1 to F12 and the usual named keys; anything else is refused). Not done yet: the guard for
+consequential actions, credentials and CAPTCHAs (every one of these tools that acts still asks
+every time, as clicking and typing always have), a hit test that the element at the click point
+is the one named, and elements inside cross-process frames.
+
+Browser tools (the readers above, `browser_open`, `browser_navigate`, the input tools, the tab tools and
+`browser_batch`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
 `web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the
 user's profile, so no saved logins), headless by default (`web.headless`), started on first use
 and shared by a session's agents. Starting it waits for the browser's own start-up to finish (a
 fresh profile can take it 10 to 45 s on a slow machine; the wait is up to 90 s) so that the first
-page opens at normal speed. Opening a page follows the `web_fetch` domain rule; clicking and
-typing always ask unless allowed for the session. After every action the session emits a
+page opens at normal speed. Opening a page follows the `web_fetch` domain rule; every input that does something on the page
+(click, hover, drag, type, key, form value, going back or forward) always asks unless allowed for
+the session, and scrolling and waiting do not. After every action the session emits a
 `browser_view` event with the page's URL, title, and a JPEG screenshot, which the desktop's
 Browser panel shows, so the user sees what the agent sees. The user can take the browser over
 from that panel ([07](07-desktop-ui.md#preview-and-browser-panels-implemented)):
