@@ -30,6 +30,17 @@ fn main() -> anyhow::Result<()> {
         println!("imperium-core {}", imperium_core::BUILD_VERSION);
         return Ok(());
     }
+    // The CAS server's launcher (`imperium-core confine --profile cas -- ...`): the daemon starts
+    // itself so on Windows to put the server in its AppContainer. It runs before anything of the
+    // daemon starts and never returns.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "confine")
+    {
+        std::process::exit(imperium_tools::confine::run_launcher(
+            std::env::args_os().skip(2),
+        ));
+    }
     imperium_core::run_pty_supervisor_if_asked();
     imperium_core::run_limit_if_asked();
     tracing_subscriber::fmt()

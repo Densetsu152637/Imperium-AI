@@ -1,0 +1,404 @@
+//! `CreateProcessW` for a process in the AppContainer: security capabilities, a job list, the
+//! child-process policy (no process creation), a handle list and an explicit environment block.
+
+use std::ffi::OsString;
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::time::Duration;
+
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessTimes,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
+};
+use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+
+use super::container::AppContainer;
+use super::job::Job;
+use super::{duplicate, environment_block, os_error, push_arg, raw, wide};
+
+/// An anonymous pipe: `(read end, write end)`, neither inheritable.
+pub fn pipe_pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: both out pointers are valid; the attributes are null, so the handles are not
+    // inheritable; the size 0 asks for the default buffer.
+    let ok = unsafe {
+        CreatePipe(
+            &mut read,
+            &mut write,
+            std::ptr::null::<SECURITY_ATTRIBUTES>(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(os_error("CreatePipe"));
+    }
+    // SAFETY: CreatePipe succeeded, so both handles are new and owned by nothing else.
+    Ok(unsafe {
+        (
+            OwnedHandle::from_raw_handle(read),
+            OwnedHandle::from_raw_handle(write),
+        )
+    })
+}
+
+/// A copy of a handle that a child can inherit (and that only a child started with this exact
+/// handle in its handle list does). Its value is the value the child sees.
+#[derive(Debug)]
+pub struct Inheritable(OwnedHandle);
+
+impl Inheritable {
+    /// An inheritable copy of `handle`.
+    pub fn new(handle: &OwnedHandle) -> io::Result<Inheritable> {
+        Ok(Inheritable(duplicate(handle, true)?))
+    }
+
+    /// The handle's value, the same in the child that inherits it.
+    pub fn value(&self) -> usize {
+        self.0.as_raw_handle() as usize
+    }
+
+    fn raw(&self) -> HANDLE {
+        raw(&self.0)
+    }
+}
+
+/// What to start.
+#[derive(Debug)]
+pub struct SpawnSpec<'a> {
+    pub container: &'a AppContainer,
+    /// The program, an absolute path.
+    pub program: &'a Path,
+    /// The arguments after the program's own name.
+    pub args: &'a [OsString],
+    /// The whole environment: nothing is inherited.
+    pub env: &'a [(OsString, OsString)],
+    pub cwd: &'a Path,
+    /// The jobs the process is put in at creation, outermost first: it runs no instruction
+    /// outside them. A job after the first becomes a child of the one before it.
+    pub jobs: &'a [&'a Job],
+    /// The standard input, output and error, or `None` for the null device.
+    pub stdio: [Option<&'a Inheritable>; 3],
+    /// Other handles the process inherits (the broker pipe for the front).
+    pub inherit: &'a [&'a Inheritable],
+}
+
+/// A started process: its handle, id and what it can report. Dropping it leaves the process
+/// running (its job decides its life).
+#[derive(Debug)]
+pub struct ConfinedChild {
+    process: OwnedHandle,
+    pid: u32,
+}
+
+/// The first four attributes the process starts with.
+const ATTRIBUTES: u32 = 4;
+
+/// Starts the program in the AppContainer, detached from any console (a console would start a
+/// `conhost` process, which the jobs' process limits refuse: the process would then die with
+/// `STATUS_DLL_INIT_FAILED`). The environment must hold `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`
+/// and `USERPROFILE`: an AppContainer launch rewrites them to the container's own folders and
+/// fails with `ERROR_ENVVAR_NOT_FOUND` without them.
+///
+/// Starts the program in the AppContainer. The process starts with no capability, in `spec.jobs`
+/// from its first instruction, unable to create processes, with only the handles of `spec.stdio`
+/// and `spec.inherit`, and with `spec.env` as its whole environment.
+pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
+    if !spec.program.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the program must be an absolute path",
+        ));
+    }
+    if spec.jobs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a confined process needs a job",
+        ));
+    }
+    let application = wide(spec.program.as_os_str())?;
+    let mut line: Vec<u16> = Vec::new();
+    push_arg(&mut line, spec.program.as_os_str())?;
+    for arg in spec.args {
+        line.push(u16::from(b' '));
+        push_arg(&mut line, arg)?;
+    }
+    line.push(0);
+    let env = environment_block(spec.env)?;
+    let cwd = wide(spec.cwd.as_os_str())?;
+
+    // The null device stands in for a missing standard handle, opened inheritable once here.
+    let null = if spec.stdio.iter().any(Option::is_none) {
+        Some(null_device()?)
+    } else {
+        None
+    };
+    let stdio: Vec<HANDLE> = spec
+        .stdio
+        .iter()
+        .map(|slot| match (slot, &null) {
+            (Some(handle), _) => handle.raw(),
+            (None, Some(null)) => null.raw(),
+            (None, None) => std::ptr::null_mut(),
+        })
+        .collect();
+    let mut listed: Vec<HANDLE> = stdio.clone();
+    listed.extend(spec.inherit.iter().map(|handle| handle.raw()));
+    listed.sort_by_key(|handle| *handle as usize);
+    listed.dedup();
+
+    let jobs: Vec<HANDLE> = spec.jobs.iter().map(|job| job.raw()).collect();
+    let mut capabilities = SECURITY_CAPABILITIES {
+        AppContainerSid: spec.container.sid_ptr(),
+        Capabilities: std::ptr::null_mut(),
+        CapabilityCount: 0,
+        Reserved: 0,
+    };
+    let mut child_policy: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+
+    // The attribute list: its size first, then the memory, then the four attributes.
+    let mut size = 0usize;
+    // SAFETY: a null list with a size out pointer only asks how many bytes the list needs; the
+    // call fails with ERROR_INSUFFICIENT_BUFFER by design, so its result is ignored.
+    unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), ATTRIBUTES, 0, &mut size) };
+    if size == 0 {
+        return Err(os_error("InitializeProcThreadAttributeList (size)"));
+    }
+    // `usize` elements give the list the alignment it needs.
+    let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let list: LPPROC_THREAD_ATTRIBUTE_LIST = memory.as_mut_ptr().cast();
+    // SAFETY: `list` points at `size` writable bytes, suitably aligned, that outlive every use
+    // of the list (until `DeleteProcThreadAttributeList` below).
+    if unsafe { InitializeProcThreadAttributeList(list, ATTRIBUTES, 0, &mut size) } == 0 {
+        return Err(os_error("InitializeProcThreadAttributeList"));
+    }
+    let attributes = AttributeList(list);
+    let set = |attribute: u32, value: *const std::ffi::c_void, bytes: usize, what: &str| {
+        // SAFETY: `list` is an initialised attribute list; `value` points at `bytes` readable
+        // bytes of a local that outlives the `CreateProcessW` call below, as the API requires.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                attributes.0,
+                0,
+                attribute as usize,
+                value,
+                bytes,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 { Err(os_error(what)) } else { Ok(()) }
+    };
+    set(
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        std::ptr::from_mut(&mut capabilities).cast(),
+        size_of::<SECURITY_CAPABILITIES>(),
+        "UpdateProcThreadAttribute (security capabilities)",
+    )?;
+    set(
+        PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        jobs.as_ptr().cast(),
+        jobs.len() * size_of::<HANDLE>(),
+        "UpdateProcThreadAttribute (job list)",
+    )?;
+    set(
+        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+        std::ptr::from_mut(&mut child_policy).cast(),
+        size_of::<u32>(),
+        "UpdateProcThreadAttribute (child process policy)",
+    )?;
+    set(
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        listed.as_ptr().cast(),
+        listed.len() * size_of::<HANDLE>(),
+        "UpdateProcThreadAttribute (handle list)",
+    )?;
+
+    // SAFETY: an all-zero STARTUPINFOEXW is valid (integers and null pointers); the fields the
+    // call reads are set below.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdio[0];
+    startup.StartupInfo.hStdOutput = stdio[1];
+    startup.StartupInfo.hStdError = stdio[2];
+    startup.lpAttributeList = attributes.0;
+    // SAFETY: an all-zero PROCESS_INFORMATION is valid; the call fills it.
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the application name, command line (writable, as the API may edit it), working
+    // folder and environment block are nul-terminated buffers that outlive the call; the
+    // startup structure points at an initialised attribute list whose values outlive the call;
+    // every handle in the list is inheritable and valid. The process starts in its jobs.
+    let ok = unsafe {
+        CreateProcessW(
+            application.as_ptr(),
+            line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+            env.as_ptr().cast(),
+            cwd.as_ptr(),
+            std::ptr::from_ref(&startup.StartupInfo),
+            &mut info,
+        )
+    };
+    drop(attributes);
+    if ok == 0 {
+        return Err(os_error("CreateProcessW"));
+    }
+    // SAFETY: CreateProcessW succeeded, so both handles are new and owned by nothing else. The
+    // thread handle is not needed.
+    let (process, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(info.hProcess),
+            OwnedHandle::from_raw_handle(info.hThread),
+        )
+    };
+    drop(thread);
+    Ok(ConfinedChild {
+        process,
+        pid: info.dwProcessId,
+    })
+}
+
+/// The attribute list, deleted on drop.
+struct AttributeList(LPPROC_THREAD_ATTRIBUTE_LIST);
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialised and is deleted once; the memory behind it is still
+        // alive (the vector outlives this guard).
+        unsafe { DeleteProcThreadAttributeList(self.0) };
+    }
+}
+
+/// The null device, opened inheritable for read and write.
+fn null_device() -> io::Result<Inheritable> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("NUL")?;
+    let owned: OwnedHandle = file.into();
+    Inheritable::new(&owned)
+}
+
+impl ConfinedChild {
+    /// The process id.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(super) fn handle(&self) -> &OwnedHandle {
+        &self.process
+    }
+
+    /// The exit code, or `None` while the process runs.
+    pub fn try_wait(&self) -> io::Result<Option<u32>> {
+        process_status(&self.process, Duration::ZERO)
+    }
+
+    /// Waits up to `timeout` for the process to exit and returns its exit code.
+    pub fn wait_timeout(&self, timeout: Duration) -> io::Result<Option<u32>> {
+        process_status(&self.process, timeout)
+    }
+
+    /// Terminates the process with `code`.
+    pub fn terminate(&self, code: u32) -> io::Result<()> {
+        // SAFETY: the handle is a valid process handle with terminate access for the call.
+        if unsafe { TerminateProcess(raw(&self.process), code) } == 0 {
+            return Err(os_error("TerminateProcess"));
+        }
+        Ok(())
+    }
+
+    /// User and kernel CPU time used so far, in 100 ns ticks.
+    pub fn cpu_ticks(&self) -> io::Result<u64> {
+        cpu_ticks(&self.process)
+    }
+
+    /// Committed (private) bytes now.
+    pub fn committed_bytes(&self) -> io::Result<usize> {
+        committed_bytes(&self.process)
+    }
+}
+
+/// The exit code of `process` if it exits within `timeout`.
+pub(super) fn process_status(process: &OwnedHandle, timeout: Duration) -> io::Result<Option<u32>> {
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: the handle is a valid process handle with synchronize access for the call.
+    match unsafe { WaitForSingleObject(raw(process), millis) } {
+        WAIT_OBJECT_0 => {
+            let mut code = 0u32;
+            // SAFETY: the handle is valid and `code` is a valid out pointer.
+            if unsafe { GetExitCodeProcess(raw(process), &mut code) } == 0 {
+                return Err(os_error("GetExitCodeProcess"));
+            }
+            Ok(Some(code))
+        }
+        WAIT_TIMEOUT => Ok(None),
+        _ => Err(os_error("WaitForSingleObject")),
+    }
+}
+
+/// User and kernel CPU time of `process`, in 100 ns ticks.
+pub(super) fn cpu_times(process: &OwnedHandle) -> io::Result<(u64, u64)> {
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the handle is a valid process handle with query access and the four out pointers
+    // are valid.
+    let ok = unsafe {
+        GetProcessTimes(
+            raw(process),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return Err(os_error("GetProcessTimes"));
+    }
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    Ok((ticks(user), ticks(kernel)))
+}
+
+/// User plus kernel CPU time of `process`, in 100 ns ticks.
+pub(super) fn cpu_ticks(process: &OwnedHandle) -> io::Result<u64> {
+    let (user, kernel) = cpu_times(process)?;
+    Ok(user + kernel)
+}
+
+/// Committed (private) bytes of `process`.
+pub(super) fn committed_bytes(process: &OwnedHandle) -> io::Result<usize> {
+    // SAFETY: an all-zero value is valid (integers); `cb` is set before the call.
+    let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    // SAFETY: the handle is valid with query access; the pointer and size describe one live
+    // `PROCESS_MEMORY_COUNTERS_EX`, which starts with the `PROCESS_MEMORY_COUNTERS` the call
+    // takes.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            raw(process),
+            std::ptr::from_mut(&mut counters).cast(),
+            counters.cb,
+        )
+    };
+    if ok == 0 {
+        return Err(os_error("GetProcessMemoryInfo"));
+    }
+    Ok(counters.PrivateUsage)
+}

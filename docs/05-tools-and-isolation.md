@@ -2186,7 +2186,7 @@ environment folder and none of the launcher's environment.
   returns an unconfined command, and there is no setting that runs the server without the
   sandbox. The desktop `deb` and `rpm` packages depend on `bubblewrap`.
 - **Tests.** `crates/imperium-tools/tests/confine.rs` runs a probe program under the profile
-  (Linux and macOS, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
+  (Linux, macOS and Windows, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
   probe and a copy of itself that it starts must fail to read a canary in the home folder, the
   workspace or the data folder, to write outside the temporary folder (the environment folder
   included), to connect to a loopback or
@@ -2196,7 +2196,53 @@ environment folder and none of the launcher's environment.
   does not try (loopback is covered). The `confine (ubuntu-24.04)` job runs the same test
   on Ubuntu 24.04, where it must either work or report `Unavailable` with a reason.
 
-Windows (an AppContainer launcher) is not implemented yet.
+- **Windows** (`imperium_tools::confine::windows`, the Win32 calls in
+  `imperium_ipc::confine`). The daemon starts itself as `imperium-core confine --profile cas --
+  <cpu s> <memory MiB> <wall s> <program> [args...]` (the launcher: nothing before `--` but
+  `--profile cas`, and an unknown profile or any other argument is refused with exit status 64
+  before anything starts). The launcher, which is outside the container:
+  1. opens or creates the AppContainer profile `Imperium.Cas` with no capabilities, so no
+     network (loopback included), no home folder and nothing else of the user's;
+  2. creates the server's Job Object: kill on close, three active processes (the front, one
+     worker and one spare, measured: a worker in its own job nested in the server's counts
+     against it and the launcher, outside the job, does not), a memory limit of twice the call's
+     memory limit plus 512 MiB, every UI restriction and no error report for a crash;
+  3. starts the front with `CreateProcessW` in the container and the job from its first
+     instruction, unable to create processes (`PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`),
+     detached from any console, with a handle list of its standard handles and the two broker
+     pipe ends, and an explicit environment (`PATH` of the interpreter's own folder, `LANG`,
+     `SYSTEMROOT`, `TEMP` and `TMP` in the container's own folder, and the container's folders in
+     `APPDATA`, `LOCALAPPDATA` and `USERPROFILE`, which an AppContainer launch rewrites and
+     refuses to start without);
+  4. serves the broker, and exits with the front's exit code. Killing the launcher closes the job
+     and kills the front and every worker.
+
+  The front cannot start a process, so it asks the **broker** for each worker over the pipe. The
+  broker treats the front as hostile: its requests are the lines `spawn`, `arm <worker>` and
+  `kill <worker>` of at most 64 bytes, and any other line (a path, an argument, another opcode, an
+  extra field, a longer line, a PID instead of a worker id) closes the pipe and the launcher kills
+  the server's job. Nothing in a request names a program, an argument, a variable or a limit: the
+  broker builds the worker's command line (`-I -B -m imperium_cas.worker` and the limits), its
+  environment and its limits from the launcher's own command line. It starts the worker in the
+  same container with the same child-process policy, in its own job nested in the server's, with
+  default limits (the call's limits plus a warm-up allowance of 30 s of CPU and 512 MiB) from its
+  first instruction, and a handle list of that worker's own pipe ends, never the broker pipe; it
+  hands the other pipe ends to the front with `DuplicateHandle`. `arm`, sent when the call is
+  handed to the worker, sets the baseline (CPU used and committed memory so far plus the call's
+  limits, never above the defaults, once per worker). A 50 ms poll of `GetProcessTimes` (user and
+  kernel time) stops a worker one second past its CPU limit, with the job's own user-time limit as
+  the backstop; the job's memory limit refuses the allocation; the broker's own wall clock counts
+  from `arm`, plus one second so the front's own limit fires first, so a worker whose front never
+  kills it still ends. A worker that is never armed has no wall clock but is stopped at the
+  default CPU and memory limits. The broker reports each worker's exit to the front as `exit
+  <worker> <code> <cpu|memory|wall|killed|none>`.
+
+  The file access is a grant made at setup, not at launch: read and execute on the environment
+  folder (inherited) for the container's own SID, never `ALL APPLICATION PACKAGES`. Every job
+  sets `DIE_ON_UNHANDLED_EXCEPTION` and the launcher sets `SEM_NOGPFAULTERRORBOX`, so a worker
+  that crashes leaves no Windows Error Reporting dump of its memory (which holds the request).
+  `available()` opens the profile; `launch()` returns the launcher's command line and fails
+  closed. The only `unsafe` code is in `imperium-ipc`.
 
 ### Programs (`run_script`): the interpreter worker (implemented in part)
 
