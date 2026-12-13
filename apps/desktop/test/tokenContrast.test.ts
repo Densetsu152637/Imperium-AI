@@ -275,6 +275,27 @@ test("the weakest cells are the plan's: subtle text on a selected, pressed row",
   assert.equal(cell("light", "--surface-sunken"), "4.97");
 });
 
+// A secondary mark at rest (a hover-revealed tool, a placeholder) is drawn at --opacity-rest and
+// must still be found: 3:1, as a meaningful icon. The other two opacities are for things that need
+// not be read (disabled, a drag source).
+for (const theme of ["dark", "light"]) {
+  for (const transparency of ["glass", "reduced"]) {
+    test(`${theme} theme, ${transparency}: the weakest text colour at --opacity-rest keeps 3:1 on every row`, () => {
+      const vars = resolve(theme, "white", transparency);
+      const rest = Number(value(vars, "--opacity-rest"));
+      assert.ok(rest > 0 && rest < 1, "--opacity-rest is a fraction");
+      assert.ok(Number(value(vars, "--opacity-disabled")) < rest && Number(value(vars, "--opacity-faint")) < Number(value(vars, "--opacity-disabled")));
+      const subtle = parseColour(value(vars, "--text-subtle"), "--text-subtle").rgb;
+      const problems: string[] = [];
+      for (const row of rows(vars, theme, theme)) {
+        const actual = ratio(over({ rgb: subtle, alpha: rest }, row.rgb), row.rgb);
+        if (actual < 3) problems.push(`--text-subtle at --opacity-rest on ${row.name} is ${actual.toFixed(2)}:1, under 3:1`);
+      }
+      assert.deepEqual(problems, []);
+    });
+  }
+}
+
 test("a check that finds nothing would prove nothing: a dimmed subtle text is reported", () => {
   const original = rules[0].vars.get("--text-subtle");
   assert.ok(original);

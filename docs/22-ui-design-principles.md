@@ -164,7 +164,13 @@ with text that the transcript scrolls under.
   icons 3:1. They hold in dark, light and reduced transparency, for every accent, on every opaque
   surface and on the worst-case composite of every glass tier, including a row that is selected,
   hovered or pressed. `tokenContrast.test.ts` computes them; a new token or a new surface pairing
-  is added to that test in the same pull request. `[P goal 2]`
+  is added to that test in the same pull request. The margins are thin by design, so do not spend
+  them: with the white accent the lowest text ratio is 4.97 (subtle text on a selected, pressed
+  row), and accent-coloured text on a selected layer is as low as 4.58 (orange, dark) and 4.60
+  (lime, light). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
+  `-soft` fills, and the weakest text colour at `--opacity-rest` to 3:1, which is what a resting
+  mark needs; `--opacity-disabled` and `--opacity-faint` are for things that need not be read.
+  `[P goal 2]`
   `[C apps/desktop/test/tokenContrast.test.ts]`
 - **The accent is white by default** (navy in light), with twelve other accents selectable, so
   the accent cannot carry meaning by hue. `[P D4]`
@@ -631,6 +637,9 @@ stage; new work follows the rule above, not today's behaviour.
 | Approval prompt | a sentence with small buttons; the Approvals panel shows less than the inline prompt | one `ApprovalCard` | UIX/2 to UIX/4 |
 | Composer | a footer row of up to nine controls; a second composer for new sessions; a drawer (`.session-drawer`) between transcript and composer | one docked composer bar with chips; popovers | UIX/4 |
 | Pane gutters | `--pane-gap` exists; the shell does not lay panes out with it yet | 8 px gutters | UIX/3 |
+| Selected rows | a selected row is the wash alone, with no accent bar or medium weight, and it keeps the wash when hovered (`sidebar.css`); no stylesheet reads `--selected-hover`, `--selected-press` or `--state-focus` yet | wash, bar and weight; the selected layers replace the wash | UIX/2 (components), UIX/3 (rails) |
+| Tokens defined but unused | `--code-bg`, `--glass-shine`, `--radius-xl` and `--ease-enter` are defined and read by no stylesheet; code blocks still paint `--surface-sunken` | each used as the rules above say | UIX/2 to UIX/4 |
+| Blur cost coverage | measured on one discrete GPU in headless Edge ([07](07-desktop-ui.md#theming), Blur cost); not on an integrated GPU, and not on WebKitGTK, where it is also unverified that `backdrop-filter` renders | the budget holds on every supported web view | UIX/8, or the first Linux check |
 | Phone app | `apps/phone/src/app.css` uses `system-ui` and raw `rem`, and imports neither the token file nor `@imperium/ui` | shared tokens and components | UIX/7 |
 | Phone page palette | the served `phone.html` has its own amber palette | the shared values | UIX/7 |
 | Scale screenshots | the matrix covers three sizes, not UI scale; J17 is not automated | 200 % compact and 75 % spacious checked | UIX/8 |
