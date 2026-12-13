@@ -244,7 +244,18 @@ impl Agent {
                 _ => None,
             })
             .collect();
+        // The program's tool calls come back here and run through this agent's own path,
+        // between the harness's steps.
+        let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
+        let tools = self
+            .tool_universe()
+            .0
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect();
         let side = crate::ratio::AgentSide {
+            tools,
+            dispatcher: Some(Arc::new(crate::ratio::AgentDispatch(calls))),
             system,
             history,
             text: Some(Arc::clone(&bridge) as Arc<dyn crate::ratio::TextSink>),
@@ -262,9 +273,21 @@ impl Agent {
                 self.workspace.clone(),
             ))),
         };
-        let (turn, usage) =
-            crate::ratio::run_harness_turn(harness, side, &text, i64::try_from(index).unwrap_or(0))
-                .await;
+        let (turn, usage) = {
+            let turn = crate::ratio::run_harness_turn(
+                harness,
+                side,
+                &text,
+                i64::try_from(index).unwrap_or(0),
+            );
+            let mut turn = std::pin::pin!(turn);
+            loop {
+                tokio::select! {
+                    done = &mut turn => break done,
+                    Some(job) = jobs.recv() => self.serve_dispatch(job).await,
+                }
+            }
+        };
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }

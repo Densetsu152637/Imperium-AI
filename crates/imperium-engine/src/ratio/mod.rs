@@ -65,6 +65,7 @@ pub use ::ratio as lang;
 
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
 pub use conv::{ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
+pub(crate) use gate::{AgentDispatch, DispatchJob};
 pub use gate::{
     BROWSER_BOUND, CallGate, CallOutcome, ClassTable, DispatchCall, DispatchFuture, Dispatched,
     Dispatcher, call_scope, check_secrecy, check_tools, is_sink,

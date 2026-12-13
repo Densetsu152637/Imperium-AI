@@ -294,6 +294,41 @@ pub trait Dispatcher: fmt::Debug + Send + Sync {
     fn dispatch(&self, call: DispatchCall) -> DispatchFuture;
 }
 
+/// A call waiting for the agent whose turn the harness runs, with where its result goes.
+pub(crate) struct DispatchJob {
+    pub(crate) call: DispatchCall,
+    /// Dropped by the host when it stops the call (an abort, a deadline, a withdrawal): the
+    /// agent then drops the call.
+    pub(crate) reply: tokio::sync::oneshot::Sender<Dispatched>,
+}
+
+/// The dispatcher of a session's harness turn: each call goes to the agent, which runs it
+/// through the native loop's path between the harness's own steps.
+pub(crate) struct AgentDispatch(pub(crate) tokio::sync::mpsc::UnboundedSender<DispatchJob>);
+
+impl fmt::Debug for AgentDispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AgentDispatch")
+    }
+}
+
+impl Dispatcher for AgentDispatch {
+    fn dispatch(&self, call: DispatchCall) -> DispatchFuture {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let sent = self.0.send(DispatchJob { call, reply }).is_ok();
+        Box::pin(async move {
+            let gone = || Dispatched {
+                text: "The turn ended before this call ran, so it did not run.".to_owned(),
+                outcome: CallOutcome::Failed,
+            };
+            if !sent {
+                return gone();
+            }
+            answer.await.unwrap_or_else(|_| gone())
+        })
+    }
+}
+
 /// The frame's `CallScope` as `imperium_policy` decides on it.
 #[must_use]
 pub fn call_scope(scope: &Scope) -> CallScope {

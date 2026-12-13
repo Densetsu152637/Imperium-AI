@@ -1,5 +1,6 @@
 use super::*;
 use ::ratio::host::DeniedBy;
+use imperium_policy::scope::{ScopeRefusal, ScopeVerdict, decide_scope};
 
 impl Agent {
     /// Who this agent is for the permission floor: the root agent, or a subagent, whose `git
@@ -658,6 +659,14 @@ impl Agent {
         // An "always allow" rule would not lift the cap, so none is offered.
         let suggested = suggested.filter(|_| !self.workspace.permissions().is_capped());
         let (request_id, answer) = self.shared.broker.request();
+        // A harness call cancelled while it waits takes its request back: a later answer is
+        // refused as expired, and the call never runs.
+        if let Some(gate) = lock(&self.dispatch_gate).clone() {
+            let shared = Arc::clone(&self.shared);
+            gate.on_withdraw(move || {
+                shared.broker.cancel(request_id);
+            });
+        }
         // A call a program made says so, after the bridge's marker when there is one.
         let summary = if self.in_program() {
             format!("{}{summary}", script::SUMMARY_PREFIX)
@@ -881,6 +890,120 @@ impl Agent {
             parent_call_id: self.program_parent(),
         });
         Some(Instant::now())
+    }
+
+    /// The frame's verdict on a harness call (its `CallScope`), before every other check: the
+    /// frame's mode, deny and ask rules and folders, on the call's kind and target as the
+    /// native loop reads them.
+    fn scope_verdict(&self, call: &crate::ratio::DispatchCall) -> ScopeVerdict {
+        let mut scope = crate::ratio::call_scope(&call.scope);
+        // A frame in the session's own mode adds nothing to it: the session's judge decides
+        // that mode's calls, with its own wording.
+        if scope.mode == self.workspace.permissions().mode() {
+            scope.mode = PermissionMode::Full;
+        }
+        let (kind, target) = match Invocation::parse(&call.name, &call.arguments) {
+            Ok(invocation) => {
+                let kind = match invocation.access() {
+                    Access::Read => CallKind::Read,
+                    Access::Write => CallKind::Edit,
+                    Access::Execute => CallKind::Execute,
+                };
+                let target = match (&invocation, invocation.path()) {
+                    (Invocation::RunCommand { command, .. }, _) => Target::Command(command.clone()),
+                    (_, Some(path)) => self.workspace.rule_target(path),
+                    (_, None) => Target::Other,
+                };
+                (kind, target)
+            }
+            // Any other tool asks unless it only reads or plans, here.
+            Err(_) => (
+                CallKind::Other {
+                    asks: !HARNESS_READS.contains(&call.name.as_str()),
+                },
+                Target::Other,
+            ),
+        };
+        decide_scope(&scope, &call.name, kind, &target)
+    }
+
+    /// Runs a call of the session's Ratio harness exactly as the native loop runs a model's:
+    /// the frame's `CallScope` first, then `run_tool` (the agent's tool limits and profile, the
+    /// tool's validation, the session's rules and mode, the safety floor, hooks, approvals and
+    /// events). The call starts through its gate; when the host drops the reply (an abort, a
+    /// deadline, a withdrawal) the call is dropped where it is.
+    pub(super) async fn serve_dispatch(&mut self, job: crate::ratio::DispatchJob) {
+        let crate::ratio::DispatchJob { call, mut reply } = job;
+        *lock(&self.refused_by) = None;
+        let denied = |by: DeniedBy, text: String| crate::ratio::Dispatched {
+            text,
+            outcome: crate::ratio::CallOutcome::Denied(by),
+        };
+        let name = call.name.clone();
+        let tool_call = ToolCall {
+            id: call.id.clone(),
+            kind: "function".to_owned(),
+            function: imperium_api::FunctionCall {
+                name: name.clone(),
+                arguments: call.arguments.clone(),
+            },
+        };
+        let verdict = self.scope_verdict(&call);
+        *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
+        let done = match verdict {
+            ScopeVerdict::Refused(why) => {
+                let (by, what) = match why {
+                    ScopeRefusal::Rule => (DeniedBy::Rule, "a deny rule of the harness's frame"),
+                    ScopeRefusal::Mode => (DeniedBy::Mode, "the harness frame's permission mode"),
+                    ScopeRefusal::Paths => (DeniedBy::Attenuation, "the harness frame's folders"),
+                };
+                let text = format!("{name} was refused by {what}; it did not run.");
+                let text = self.tool_finished(&tool_call, &name, false, text, None);
+                Some(denied(by, text))
+            }
+            ScopeVerdict::Ask { .. } => {
+                // The frame is stricter than the session (its own mode or an ask rule): asked
+                // here, every time, before the session's own checks.
+                let question = format!("{name} (the harness's frame asks before it runs)");
+                let asked = tokio::select! {
+                    approved = self.approve_with(&name, &question, None, false, false) => approved,
+                    () = reply.closed() => false,
+                };
+                (!asked).then(|| {
+                    let text = "The user denied this action.".to_owned();
+                    denied(
+                        DeniedBy::User,
+                        self.tool_finished(&tool_call, &name, false, text, None),
+                    )
+                })
+            }
+            ScopeVerdict::Within => None,
+        };
+        let done = match done {
+            Some(done) => Some(done),
+            None => {
+                tokio::select! {
+                    text = self.run_tool(&tool_call) => {
+                        let outcome = lock(&self.refused_by).take().unwrap_or(
+                            if self.call_started.load(Ordering::SeqCst)
+                                && self.last_tool_ok.load(Ordering::SeqCst)
+                            {
+                                crate::ratio::CallOutcome::Ok
+                            } else {
+                                crate::ratio::CallOutcome::Failed
+                            },
+                        );
+                        Some(crate::ratio::Dispatched { text, outcome })
+                    }
+                    // The host stopped the call: it is dropped where it is.
+                    () = reply.closed() => None,
+                }
+            }
+        };
+        *lock(&self.dispatch_gate) = None;
+        if let Some(done) = done {
+            let _ = reply.send(done);
+        }
     }
 
     /// Notes what refused the running call before it ran (for a harness call's outcome), and
@@ -1575,6 +1698,19 @@ pub(super) fn manifest_event(manifest: &LoadManifest) -> SessionEvent {
 }
 
 /// What a call that auto mode did not get to decide reports when the session was stopped.
+/// The tools outside the file and command tools that only read or plan, for a frame's mode.
+const HARNESS_READS: &[&str] = &[
+    "update_plan",
+    "list_agents",
+    "await_tasks",
+    "load_skill",
+    "tool_search",
+    "context_load",
+    "memory_search",
+    "memory_read",
+    crate::turn_changes::TOOL,
+];
+
 /// What a harness call is told when it was withdrawn before it ran.
 pub(super) const WITHDRAWN: &str = "The call was withdrawn before it ran, so it did not run.";
 

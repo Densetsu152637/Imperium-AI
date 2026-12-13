@@ -109,6 +109,11 @@ pub(crate) struct AgentSide {
     /// The main conversation's reply text, as it streams, and the harness agents' calls.
     pub(crate) text: Option<Arc<dyn TextSink>>,
     pub(crate) observer: Option<Arc<dyn Observer>>,
+    /// The tools the agent may call now (its universe after its profile and the variant's
+    /// edits): the session frame's tool set.
+    pub(crate) tools: Vec<String>,
+    /// Runs the program's tool calls through the agent's own path.
+    pub(crate) dispatcher: Option<Arc<dyn super::Dispatcher>>,
 }
 
 /// The turn's usage, as the stream charged it.
@@ -124,17 +129,27 @@ impl UsageSink for Spent {
     }
 }
 
-/// The session's scope for a harness turn: the agent's permission mode, no tools until
-/// dispatch, the main conversation, whether anyone attends and the run's caps.
+/// The session's scope for a harness turn: the agent's permission mode, its tools (none without
+/// a dispatcher, but the turn's change set), the main conversation, whether anyone attends and
+/// the run's caps.
 fn scope(harness: &Harness, side: &AgentSide) -> Scope {
     let mut scope = Scope::session();
     // An unknown mode name falls to the strictest.
     scope.mode = Mode::named(side.mode.as_str()).unwrap_or(Mode::Plan);
-    // The one tool a harness has before dispatch: the turn's change set, when there is one.
-    scope.tools = match &side.changes {
-        Some(_) => ToolSet::of(ToolPat::parse(crate::turn_changes::TOOL)),
-        None => ToolSet::none(),
+    let mut tools: Vec<&str> = match &side.dispatcher {
+        Some(_) => side.tools.iter().map(String::as_str).collect(),
+        None => Vec::new(),
     };
+    if side.changes.is_some() {
+        tools.push(crate::turn_changes::TOOL);
+    }
+    // A name that is not a plain tool name (a pattern) widens nothing: it is left out.
+    scope.tools = ToolSet::of(
+        tools
+            .into_iter()
+            .filter(|t| !t.contains(['*', '?']))
+            .filter_map(ToolPat::parse),
+    );
     scope.attended = side.attended;
     scope.context = Context::Main;
     scope.location = Location::Any;
@@ -216,6 +231,7 @@ pub(crate) async fn run(
     config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");
     config.text = side.text.clone();
     config.observer = side.observer.clone();
+    config.dispatcher = side.dispatcher.clone();
     let host = RatioHost::new(config);
     let input = TurnInput {
         message: text.to_owned(),
