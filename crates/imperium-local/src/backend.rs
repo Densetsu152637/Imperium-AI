@@ -244,6 +244,16 @@ impl RuntimeBackend for LlamaCpp {
             spec.cache_ram_mb.to_string(),
             "--jinja".into(),
         ]);
+        // A `--n-cpu-moe` or `--cpu-moe` of the user's own (in `extra_args`) wins.
+        let own_moe = spec.extra_args.iter().any(|arg| {
+            let flag = arg.split('=').next().unwrap_or(arg);
+            matches!(flag, "-ncmoe" | "--n-cpu-moe" | "-cmoe" | "--cpu-moe")
+        });
+        if spec.cpu_moe_layers > 0 && !spec.cpu_only && !own_moe {
+            // The expert tensors of the first layers stay in RAM; the rest of each layer is on
+            // the GPU (`--n-gpu-layers` above).
+            args.extend(["--n-cpu-moe".into(), spec.cpu_moe_layers.to_string()]);
+        }
         if spec.cpu_only {
             // `--n-gpu-layers 0` alone still initialises the GPU backend (compute buffers in
             // VRAM) and runs large batched operations there; `none` uses no GPU device at all
@@ -565,6 +575,7 @@ mod tests {
 
     fn spec(ncm: &Ncm, gpu_layers: u32, cpu_only: bool) -> LaunchSpec {
         LaunchSpec {
+            cpu_moe_layers: 0,
             backend: Arc::new(ncm.clone()),
             format: Format::NcmSafetensors,
             model_id: "princeps-ncm-250m".into(),
@@ -583,6 +594,38 @@ mod tests {
             gpu_memory_utilization: 0.0,
             draft: None,
             extra_args: ncm.extra_args(),
+        }
+    }
+
+    #[test]
+    fn experts_kept_in_ram_are_passed_as_n_cpu_moe_unless_the_user_set_it() {
+        let llama: Arc<dyn RuntimeBackend> = Arc::new(LlamaCpp::default());
+        let mut launch = LaunchSpec {
+            backend: Arc::clone(&llama),
+            format: Format::Gguf,
+            cpu_moe_layers: 24,
+            ..spec(&Ncm::default(), 999, false)
+        };
+        launch.extra_args = Vec::new();
+        let args = launch.args();
+        let at = args.iter().position(|arg| arg == "--n-cpu-moe").unwrap();
+        assert_eq!(args[at + 1], "24");
+        // None kept in RAM, the CPU lane, or the user's own flag: no `--n-cpu-moe` of ours.
+        for change in [
+            |spec: &mut LaunchSpec| spec.cpu_moe_layers = 0,
+            |spec: &mut LaunchSpec| spec.cpu_only = true,
+            |spec: &mut LaunchSpec| spec.extra_args = vec!["--n-cpu-moe=8".into()],
+        ] {
+            let mut changed = launch.clone();
+            change(&mut changed);
+            let args = changed.args();
+            assert!(
+                args.iter()
+                    .filter(|arg| arg.starts_with("--n-cpu-moe"))
+                    .count()
+                    <= usize::from(!changed.extra_args.is_empty()),
+                "{args:?}"
+            );
         }
     }
 
@@ -768,6 +811,7 @@ mod tests {
     #[test]
     fn a_model_is_placed_whole_on_the_gpu_or_the_cpu_never_split() {
         let footprint = Footprint {
+            experts: crate::planner::Experts::default(),
             weights_bytes: 1 << 30,
             kv_bytes: 64 << 20,
             layers: None,

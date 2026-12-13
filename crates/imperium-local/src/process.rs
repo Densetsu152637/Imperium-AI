@@ -1082,6 +1082,7 @@ mod tests {
             PathBuf::from("."),
         );
         let spec = LaunchSpec {
+            cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,

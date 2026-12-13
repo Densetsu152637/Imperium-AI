@@ -367,6 +367,7 @@ mod tests {
     fn six_gib(budget: Budget) -> Option<Placement> {
         place(
             Footprint {
+                experts: crate::planner::Experts::default(),
                 weights_bytes: 5 * GIB,
                 kv_bytes: GIB / 2,
                 layers: Some(32),
@@ -547,6 +548,7 @@ mod tests {
         let big = |budget: Budget| {
             place(
                 Footprint {
+                    experts: crate::planner::Experts::default(),
                     weights_bytes: 14 * GIB,
                     kv_bytes: GIB / 2,
                     layers: Some(32),
@@ -694,6 +696,7 @@ mod tests {
         let cpu = |budget| {
             place_on_cpu(
                 Footprint {
+                    experts: crate::planner::Experts::default(),
                     weights_bytes: 10 * GIB,
                     kv_bytes: GIB,
                     layers: Some(48),
@@ -762,6 +765,7 @@ mod tests {
             ..resident("first", Use::Free, 0)
         };
         let placement = Placement {
+            cpu_moe_layers: 0,
             gpu_layers: 0,
             all_layers_on_gpu: false,
             vram_bytes: 0,

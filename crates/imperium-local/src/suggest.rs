@@ -9,7 +9,7 @@
 use imperium_config::SuggestionCandidate;
 
 use crate::hf::{RepoFile, Variant, Weights, projectors, variants};
-use crate::planner::{Budget, Footprint, place, place_on_gpu};
+use crate::planner::{Budget, Experts, Footprint, place, place_on_gpu};
 
 /// What a session lacks, which decides the kind of model suggested. At most one suggestion is
 /// made per need per session.
@@ -171,6 +171,9 @@ pub fn mentions_image(text: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fit {
     Gpu,
+    /// Every layer on the GPU, with the expert tensors of the first layers in RAM (llama.cpp's
+    /// `--n-cpu-moe`): mixture-of-experts GGUF models only.
+    GpuExpertsInRam,
     Partial,
     Cpu,
     None,
@@ -180,6 +183,7 @@ impl Fit {
     pub fn as_str(self) -> &'static str {
         match self {
             Fit::Gpu => "gpu",
+            Fit::GpuExpertsInRam => "gpu_experts_in_ram",
             Fit::Partial => "partial",
             Fit::Cpu => "cpu",
             Fit::None => "none",
@@ -200,6 +204,75 @@ pub fn fit_with_kv(size_bytes: u64, kv_bytes: u64, weights: Weights, budget: Bud
         ..Footprint::estimate(size_bytes)
     };
     fit_footprint(footprint, weights, budget)
+}
+
+/// Like [`fit_with_kv`] for a mixture-of-experts GGUF with `experts` (their sizes; the
+/// setting is ignored): when the whole model does not fit the GPU but it does with the experts
+/// of the first layers in RAM, [`Fit::GpuExpertsInRam`] and that layer count (the fewest).
+/// Otherwise the plain fit and 0. A dense model (no experts) and vLLM folders never get it.
+pub fn fit_moe(
+    size_bytes: u64,
+    kv_bytes: u64,
+    weights: Weights,
+    budget: Budget,
+    experts: Experts,
+) -> (Fit, u32) {
+    let plain = fit_with_kv(size_bytes, kv_bytes, weights, budget);
+    if plain == Fit::Gpu || weights != Weights::Gguf || experts.layers == 0 || budget.unified {
+        return (plain, 0);
+    }
+    let footprint = Footprint {
+        kv_bytes,
+        experts: Experts {
+            in_ram: imperium_config::CpuMoeLayers::Auto,
+            ..experts
+        },
+        ..Footprint::estimate(size_bytes)
+    };
+    match place(footprint, budget) {
+        Some(placed) if placed.all_layers_on_gpu && placed.cpu_moe_layers > 0 => {
+            (Fit::GpuExpertsInRam, placed.cpu_moe_layers)
+        }
+        _ => (plain, 0),
+    }
+}
+
+/// A Hub model's experts, from one variant's header: their share of the tensor bytes, and the
+/// layers that have them. Another variant's experts are taken as the same share of its size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct ExpertShare {
+    /// Parts per million of the tensor bytes that are expert tensors.
+    pub share_ppm: u32,
+    pub first_layer: u32,
+    pub layers: u32,
+}
+
+impl ExpertShare {
+    /// The share a header's tensor table shows; `None` for a dense model or an unread table.
+    pub fn of_info(info: &crate::gguf::GgufInfo) -> Option<Self> {
+        let experts = Experts::of_info(info, imperium_config::CpuMoeLayers::Off);
+        if experts.layers == 0 || info.tensor_bytes == 0 {
+            return None;
+        }
+        let listed: u64 = info.expert_layer_bytes.iter().sum();
+        let share = (u128::from(listed) * 1_000_000 / u128::from(info.tensor_bytes)).min(1_000_000);
+        Some(ExpertShare {
+            share_ppm: u32::try_from(share).unwrap_or(1_000_000),
+            first_layer: experts.first_layer,
+            layers: experts.layers,
+        })
+    }
+
+    /// The experts of a variant of `size_bytes`.
+    pub fn experts(&self, size_bytes: u64) -> Experts {
+        let total = u128::from(size_bytes) * u128::from(self.share_ppm) / 1_000_000;
+        Experts {
+            per_layer_bytes: u64::try_from(total / u128::from(self.layers.max(1))).unwrap_or(0),
+            first_layer: self.first_layer,
+            layers: self.layers,
+            in_ram: imperium_config::CpuMoeLayers::Off,
+        }
+    }
 }
 
 fn fit_footprint(footprint: Footprint, weights: Weights, budget: Budget) -> Fit {
@@ -392,6 +465,8 @@ pub struct Ranked {
     pub kv: Option<crate::context::KvShape>,
     /// Downloads need a token with the repository's terms accepted (and this one has them).
     pub gated: bool,
+    /// Its experts, when it is a mixture-of-experts model whose header was read.
+    pub experts: Option<ExpertShare>,
 }
 
 /// One model to offer ([`recommend`]).
@@ -403,6 +478,8 @@ pub struct Recommendation {
     pub model_id: String,
     pub size_bytes: u64,
     pub fit: Fit,
+    /// With [`Fit::GpuExpertsInRam`], the layers whose experts stay in RAM; else 0.
+    pub cpu_moe_layers: u32,
     pub parameters: Option<u64>,
     pub source: Source,
     pub known_publisher: bool,
@@ -506,7 +583,11 @@ pub fn recommend(
                 Some(shape) => shape.bytes(u64::from(context), crate::context::CacheType::F16),
                 None => kv_allowance(Some(parameters), size, context),
             };
-            let fit = fit_with_kv(size, kv, variant.weights, budget);
+            let experts = candidate
+                .experts
+                .map(|share| share.experts(variant.size_bytes()))
+                .unwrap_or_default();
+            let (fit, cpu_moe_layers) = fit_moe(size, kv, variant.weights, budget, experts);
             if fit == Fit::None {
                 continue;
             }
@@ -520,9 +601,13 @@ pub fn recommend(
                 "{}: {:.1} GiB of weights and {} {:.1} GiB of KV cache for {context} tokens, \
                  against {:.1} GiB of VRAM and {:.1} GiB of RAM; about {:.1}B parameters{}{}{}",
                 match fit {
-                    Fit::Gpu => "fits on the GPU",
-                    Fit::Partial => "fits with some layers on the CPU",
-                    _ => "runs on the CPU only",
+                    Fit::Gpu => "fits on the GPU".to_string(),
+                    Fit::GpuExpertsInRam => format!(
+                        "fits on the GPU with the experts of its first {cpu_moe_layers} layers in RAM \
+                         (--n-cpu-moe {cpu_moe_layers})"
+                    ),
+                    Fit::Partial => "fits with some layers on the CPU".to_string(),
+                    _ => "runs on the CPU only".to_string(),
                 },
                 size as f64 / GIB,
                 if candidate.kv.is_some() {
@@ -558,6 +643,7 @@ pub fn recommend(
                     model_id: variant.model_id(&candidate.repo),
                     size_bytes: size,
                     fit,
+                    cpu_moe_layers,
                     parameters: Some(parameters),
                     source: candidate.source,
                     known_publisher: known,
@@ -788,6 +874,7 @@ mod tests {
             files,
             kv: None,
             gated: false,
+            experts: None,
         }
     }
 
@@ -928,6 +1015,82 @@ mod tests {
         only_low.files.truncate(2);
         let picked = recommend(std::slice::from_ref(&only_low), machine(8, 32), 4096, 1);
         assert_eq!(picked[0].variant, "Q2_K");
+    }
+
+    /// Qwen3-Coder-30B-A3B-Instruct UD-Q4_K_XL: about 17.7 GB, 48 layers each with 128 experts
+    /// (about 95% of the weights), 4 KV heads of 128.
+    fn qwen3_coder() -> (u64, ExpertShare, crate::context::KvShape) {
+        let share = ExpertShare {
+            share_ppm: 950_000,
+            first_layer: 0,
+            layers: 48,
+        };
+        let shape = crate::context::KvShape {
+            full_elements: 48 * 4 * 256,
+            window_elements: 0,
+            window: None,
+            exact: true,
+            note: None,
+        };
+        (17_700_000_000, share, shape)
+    }
+
+    #[test]
+    fn a_mixture_of_experts_model_fits_with_its_experts_in_ram() {
+        let (size, share, shape) = qwen3_coder();
+        // 64K tokens of q8_0 KV cache on a 16 GiB GPU: about 3.2 GiB of cache, so the whole
+        // model does not fit, but it does with the experts of the first layers in RAM.
+        let kv = shape.bytes(65_536, crate::context::CacheType::Q8_0);
+        assert_eq!(kv, 65_536 * 52_224);
+        let budget = machine(16, 64);
+        assert_eq!(fit_with_kv(size, kv, Weights::Gguf, budget), Fit::Partial);
+        let (fit, layers) = fit_moe(size, kv, Weights::Gguf, budget, share.experts(size));
+        assert_eq!(fit, Fit::GpuExpertsInRam);
+        assert!((10..=30).contains(&layers), "{layers} layers");
+        // Fewer layers than that leave too much on the GPU.
+        let experts = share.experts(size);
+        let footprint = Footprint {
+            kv_bytes: kv,
+            experts: Experts {
+                in_ram: imperium_config::CpuMoeLayers::Layers(layers - 1),
+                ..experts
+            },
+            ..Footprint::estimate(size)
+        };
+        assert!(!place(footprint, budget).unwrap().all_layers_on_gpu);
+        // On a 24 GiB GPU it fits whole; a dense model of the same size never gets the fit.
+        assert_eq!(
+            fit_moe(size, kv, Weights::Gguf, machine(24, 64), experts),
+            (Fit::Gpu, 0)
+        );
+        assert_eq!(
+            fit_moe(size, kv, Weights::Gguf, budget, Experts::default()),
+            (Fit::Partial, 0)
+        );
+        // vLLM folders never get it.
+        assert_ne!(
+            fit_moe(size, kv, Weights::Safetensors, budget, experts).0,
+            Fit::GpuExpertsInRam
+        );
+        // It ranks between the GPU and a partial offload.
+        assert!(Fit::Gpu < Fit::GpuExpertsInRam && Fit::GpuExpertsInRam < Fit::Partial);
+        // And a recommendation says so.
+        let mut coder = ranked(
+            "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+            Some(30_500_000_000),
+            "2026-01-01",
+            vec![file("Qwen3-Coder-30B-A3B-Instruct-UD-Q4_K_XL.gguf", size)],
+        );
+        coder.kv = Some(shape);
+        coder.experts = Some(share);
+        let picked = recommend(std::slice::from_ref(&coder), budget, 131_072, 1);
+        assert_eq!(picked[0].fit, Fit::GpuExpertsInRam, "{}", picked[0].reason);
+        assert!(picked[0].cpu_moe_layers > 0);
+        assert!(
+            picked[0].reason.contains("--n-cpu-moe"),
+            "{}",
+            picked[0].reason
+        );
     }
 
     #[test]

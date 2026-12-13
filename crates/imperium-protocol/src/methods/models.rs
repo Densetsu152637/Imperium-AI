@@ -198,6 +198,26 @@ pub struct LocalModelRow {
     /// this model off. A model runs when `own_enabled` and the global switch are both on.
     #[serde(default = "yes")]
     pub own_enabled: bool,
+    /// Layers whose expert tensors stay in RAM (`--n-cpu-moe`): what the loaded server uses, or
+    /// what loading it now would (its `cpu_moe_layers` setting, `auto` resolved). Absent for
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_moe_layers: Option<u32>,
+    /// Mixture-of-experts models: the expert tensors' bytes in all (`blk.<n>.ffn_*_exps`,
+    /// from the GGUF tensor table; for a Hub variant, the share one header showed applied to its
+    /// size), the first layer that has them and how many layers do, from it on. A layer's share
+    /// is `expert_bytes / expert_layers`; `--n-cpu-moe N` keeps those of layers `0..N` in RAM.
+    /// Absent for a dense model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expert_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expert_first_layer: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expert_layers: Option<u32>,
     /// Estimated KV cache, in bytes, at `kv_context` tokens with an f16 cache; absent when it
     /// could not be worked out (`kv_reason` says why).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,9 +848,30 @@ pub struct HfVariant {
     /// How it would load on this machine when nothing else is loaded: its weights, the KV
     /// cache at `kv_context` (a fifth of the weights when unknown) and the runtime's overhead,
     /// against the machine's total VRAM and RAM less the RAM headroom, the budget
-    /// `models.recommend` uses.
-    #[ts(type = "\"gpu\" | \"partial\" | \"cpu\" | \"none\"")]
+    /// `models.recommend` uses. `gpu_experts_in_ram`: every layer fits the GPU only with the
+    /// expert tensors of the first `cpu_moe_layers` layers in RAM (a mixture-of-experts GGUF).
+    #[ts(type = "\"gpu\" | \"gpu_experts_in_ram\" | \"partial\" | \"cpu\" | \"none\"")]
     pub fit: String,
+    /// With `fit` `gpu_experts_in_ram`, the fewest layers whose experts must stay in RAM
+    /// (llama.cpp's `--n-cpu-moe`), at `kv_context` with an f16 cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_moe_layers: Option<u32>,
+    /// Mixture-of-experts models: the expert tensors' bytes in all (`blk.<n>.ffn_*_exps`,
+    /// from the GGUF tensor table; for a Hub variant, the share one header showed applied to its
+    /// size), the first layer that has them and how many layers do, from it on. A layer's share
+    /// is `expert_bytes / expert_layers`; `--n-cpu-moe N` keeps those of layers `0..N` in RAM.
+    /// Absent for a dense model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expert_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expert_first_layer: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expert_layers: Option<u32>,
+
     /// The context length the model was trained for (its header's `context_length`, or
     /// `max_position_embeddings` in `config.json`), when known: the most a context-length
     /// choice should offer. `kv_context` is the default the estimate is reported at.
@@ -1109,8 +1150,12 @@ pub struct ModelRecommendation {
     pub model_id: String,
     #[ts(type = "number")]
     pub size_bytes: u64,
-    #[ts(type = "\"gpu\" | \"partial\" | \"cpu\"")]
+    #[ts(type = "\"gpu\" | \"gpu_experts_in_ram\" | \"partial\" | \"cpu\"")]
     pub fit: String,
+    /// With `fit` `gpu_experts_in_ram`, the layers whose experts stay in RAM (`--n-cpu-moe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_moe_layers: Option<u32>,
     /// The context length the fit was worked out for.
     pub context: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1496,6 +1541,36 @@ pub struct LocalModelConfig {
     #[serde(default)]
     #[ts(type = "number")]
     pub ram_bytes: u64,
+    /// Layers whose expert tensors the planner keeps in RAM with the effective settings
+    /// (`cpu_moe_layers`, `auto` resolved); absent for none or a dense model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_moe_layers: Option<u32>,
+    /// The expert tensors' bytes in all, for a mixture-of-experts model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub expert_bytes: Option<u64>,
+    /// Layers with experts (from the first that has them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expert_layers: Option<u32>,
+}
+
+/// `cpu_moe_layers`: `"off"`, `"auto"`, or a number of layers (0 is off).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+#[ts(export)]
+pub enum CpuMoeLayers {
+    Mode(CpuMoeMode),
+    Layers(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CpuMoeMode {
+    Off,
+    Auto,
 }
 
 /// Per-model llama.cpp settings; a null field takes the default.
@@ -1537,6 +1612,13 @@ pub struct LocalLaunchSettings {
     /// Most layers placed on the GPU; the planner may place fewer.
     #[serde(default)]
     pub max_gpu_layers: Option<u32>,
+    /// Mixture-of-experts models: layers whose expert tensors stay in RAM (`--n-cpu-moe`):
+    /// `"auto"` (the default: the scheduler keeps the fewest there that let the rest and the
+    /// KV pool fit the GPU, and moves them as the pool and free memory change), `"off"`, or a
+    /// fixed number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_moe_layers: Option<CpuMoeLayers>,
     /// Longest a call waits for a slot or for room to load the model.
     #[serde(default)]
     #[ts(type = "number | null")]
@@ -1597,6 +1679,10 @@ pub struct LocalLaunchEffective {
     pub flash_attn: String,
     /// Absent: as many as the planner fits.
     pub max_gpu_layers: Option<u32>,
+    /// `cpu_moe_layers` in effect (`auto` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cpu_moe_layers: Option<CpuMoeLayers>,
     #[ts(type = "number")]
     pub max_wait_s: u64,
     pub max_output_tokens: u32,

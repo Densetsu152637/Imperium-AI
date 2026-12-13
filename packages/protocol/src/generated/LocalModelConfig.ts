@@ -83,4 +83,17 @@ vram_bytes: number,
 /**
  * System RAM the model would take with the effective settings; 0 when it cannot be placed.
  */
-ram_bytes: number, };
+ram_bytes: number, 
+/**
+ * Layers whose expert tensors the planner keeps in RAM with the effective settings
+ * (`cpu_moe_layers`, `auto` resolved); absent for none or a dense model.
+ */
+cpu_moe_layers?: number, 
+/**
+ * The expert tensors' bytes in all, for a mixture-of-experts model.
+ */
+expert_bytes?: number, 
+/**
+ * Layers with experts (from the first that has them).
+ */
+expert_layers?: number, };

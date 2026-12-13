@@ -59,6 +59,9 @@ pub struct Downloads {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Layout {
     shape: Option<KvShape>,
+    /// A mixture-of-experts model's experts, as a share of the tensor bytes.
+    #[serde(default)]
+    experts: Option<imperium_local::suggest::ExpertShare>,
     /// The context the model was trained for.
     trained: Option<u64>,
     /// Why there is no shape.
@@ -163,6 +166,7 @@ pub(crate) async fn files(
     let hub = state.hub();
     // The attention layout is the model's, not the quantisation's: one header (the smallest
     // GGUF's first part) serves every GGUF variant, and config.json the safetensors folder.
+    let mut gguf_experts = None;
     let gguf_kv = match variants
         .iter()
         .filter(|variant| variant.weights == Weights::Gguf)
@@ -171,10 +175,13 @@ pub(crate) async fn files(
     {
         Some(first) => Some(
             match layout(&state, &hub, &params.repo, &revision, first).await {
-                Ok(layout) => match layout.shape {
-                    Some(shape) => (Ok(shape), layout.trained),
-                    None => (Err(layout.reason.unwrap_or_default()), layout.trained),
-                },
+                Ok(layout) => {
+                    gguf_experts = layout.experts;
+                    match layout.shape {
+                        Some(shape) => (Ok(shape), layout.trained),
+                        None => (Err(layout.reason.unwrap_or_default()), layout.trained),
+                    }
+                }
                 Err(error) => (Err(error.to_string()), None),
             },
         ),
@@ -221,15 +228,22 @@ pub(crate) async fn files(
                     .and_then(|trained| u32::try_from(trained).ok())
                     .filter(|trained| *trained > 0);
                 let size = variant.size_bytes();
-                let fit = match kv.bytes {
-                    Some(kv_bytes) => imperium_local::suggest::fit_with_kv(
-                        size,
-                        kv_bytes,
-                        variant.weights,
-                        budget,
-                    )
-                    .as_str(),
-                    None => crate::local::fit(size, variant.weights, budget),
+                let experts = match variant.weights {
+                    Weights::Gguf => gguf_experts.map(|share| share.experts(size)),
+                    Weights::Safetensors => None,
+                };
+                let (fit, cpu_moe_layers) = match kv.bytes {
+                    Some(kv_bytes) => {
+                        let (fit, layers) = imperium_local::suggest::fit_moe(
+                            size,
+                            kv_bytes,
+                            variant.weights,
+                            budget,
+                            experts.unwrap_or_default(),
+                        );
+                        (fit.as_str(), (layers > 0).then_some(layers))
+                    }
+                    None => (crate::local::fit(size, variant.weights, budget), None),
                 };
                 let mut row = HfVariant {
                     name: variant.name.clone(),
@@ -246,6 +260,10 @@ pub(crate) async fn files(
                     kv_estimate: None,
                     kv_reason: None,
                     context_trained,
+                    cpu_moe_layers,
+                    expert_bytes: experts.map(|experts| experts.total_bytes()),
+                    expert_first_layer: experts.map(|experts| experts.first_layer),
+                    expert_layers: experts.map(|experts| experts.layers),
                 };
                 kv.fill_variant(&mut row);
                 row
@@ -743,6 +761,7 @@ pub(crate) async fn recommend(
             .into_iter()
             .take(RECOMMEND_CURATED)
             .map(|candidate| Ranked {
+                experts: None,
                 repo: candidate.repo.clone(),
                 source: Source::Curated,
                 parameters: None,
@@ -795,6 +814,7 @@ pub(crate) async fn recommend(
                     continue;
                 }
                 wanted.push(Ranked {
+                    experts: None,
                     repo: model.repo,
                     source: Source::Search,
                     parameters: model.parameters,
@@ -830,7 +850,10 @@ pub(crate) async fn recommend(
                 candidate.files = files;
                 if let Some(first) = first {
                     match layout(&state, &hub, &candidate.repo, DEFAULT_REVISION, &first).await {
-                        Ok(layout) => candidate.kv = layout.shape,
+                        Ok(layout) => {
+                            candidate.kv = layout.shape;
+                            candidate.experts = layout.experts;
+                        }
                         Err(error) if error.no_access() => {
                             return (candidate, Err(error.to_string()));
                         }
@@ -864,6 +887,7 @@ pub(crate) async fn recommend(
                 model_id: pick.model_id,
                 size_bytes: pick.size_bytes,
                 fit: pick.fit.as_str().into(),
+                cpu_moe_layers: (pick.cpu_moe_layers > 0).then_some(pick.cpu_moe_layers),
                 context,
                 parameters: pick.parameters,
                 source: pick.source.as_str().into(),
@@ -886,7 +910,8 @@ async fn layout(
     revision: &str,
     file: &RepoFile,
 ) -> Result<Layout, imperium_local::hf::HeaderError> {
-    let key = file.sha256.as_ref().map(|sha| format!("{repo}@{sha}"));
+    // `#2`: records since the experts were read too.
+    let key = file.sha256.as_ref().map(|sha| format!("{repo}@{sha}#2"));
     let downloads = state.downloads();
     if let Some(key) = &key
         && let Some(known) = downloads.layout(state, key)
@@ -894,21 +919,27 @@ async fn layout(
         return Ok(known);
     }
     let found = match hub.gguf_header(repo, revision, &file.path).await {
-        Ok(info) => match KvShape::from_gguf(&info) {
-            Ok(shape) => Layout {
-                shape: Some(shape),
-                trained: info.context_length,
-                reason: None,
-            },
-            Err(why) => Layout {
-                shape: None,
-                trained: info.context_length,
-                reason: Some(why),
-            },
-        },
+        Ok(info) => {
+            let experts = imperium_local::suggest::ExpertShare::of_info(&info);
+            match KvShape::from_gguf(&info) {
+                Ok(shape) => Layout {
+                    shape: Some(shape),
+                    experts,
+                    trained: info.context_length,
+                    reason: None,
+                },
+                Err(why) => Layout {
+                    shape: None,
+                    experts,
+                    trained: info.context_length,
+                    reason: Some(why),
+                },
+            }
+        }
         // What came back is not a readable header: that will not change for this content.
         Err(imperium_local::hf::HeaderError::Read(why)) => Layout {
             shape: None,
+            experts: None,
             trained: None,
             reason: Some(why),
         },

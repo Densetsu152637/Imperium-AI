@@ -150,6 +150,8 @@ pub struct LaunchSpec {
     pub pool_tokens: u32,
     pub slots: u32,
     pub gpu_layers: u32,
+    /// Layers whose mixture-of-experts expert tensors stay in RAM (`--n-cpu-moe`); 0 for none.
+    pub cpu_moe_layers: u32,
     /// The model is served on the CPU alone: no GPU device is used at all, not even for
     /// compute buffers or offloaded operations (llama.cpp's `--device none`).
     pub cpu_only: bool,
@@ -189,6 +191,7 @@ impl PartialEq for LaunchSpec {
             && self.pool_tokens == other.pool_tokens
             && self.slots == other.slots
             && self.gpu_layers == other.gpu_layers
+            && self.cpu_moe_layers == other.cpu_moe_layers
             && self.cpu_only == other.cpu_only
             && self.cache_type_k == other.cache_type_k
             && self.cache_type_v == other.cache_type_v
@@ -3247,6 +3250,11 @@ impl Supervisor {
             pool_tokens: served.pool_tokens,
             slots: launch.slots,
             gpu_layers: placement.gpu_layers,
+            cpu_moe_layers: if cpu_pinned {
+                0
+            } else {
+                placement.cpu_moe_layers
+            },
             cpu_only: cpu_pinned,
             cache_type_k: launch.cache_type_k.clone(),
             cache_type_v: launch.cache_type_v.clone(),
@@ -3255,7 +3263,7 @@ impl Supervisor {
             slot_save_path: files.map(|files| lock(files).dir().to_path_buf()),
             extra_args,
         };
-        tracing::info!(model = %model.id, gpu_layers = placement.gpu_layers, cpu_pinned, slots = launch.slots, pool_tokens = served.pool_tokens, context = served.context, squeezed, cache_ram_mb, "loading local model");
+        tracing::info!(model = %model.id, gpu_layers = placement.gpu_layers, cpu_moe_layers = spec.cpu_moe_layers, cpu_pinned, slots = launch.slots, pool_tokens = served.pool_tokens, context = served.context, squeezed, cache_ram_mb, "loading local model");
         if launch.pool_clamped {
             tracing::warn!(model = %model.id, pool_tokens = launch.pool_tokens, "the model's fixed KV pool does not fit beside its weights on the GPU; it is cut to what fits so the layers stay on the GPU");
         }
@@ -4847,6 +4855,7 @@ mod tests {
     #[test]
     fn launch_arguments_carry_the_plan() {
         let spec = LaunchSpec {
+            cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,
@@ -4935,6 +4944,7 @@ mod tests {
     #[test]
     fn llama_server_shares_one_kv_pool() {
         let spec = LaunchSpec {
+            cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,
@@ -5597,6 +5607,7 @@ mod tests {
     #[test]
     fn draft_flags_are_passed_only_when_a_draft_is_configured() {
         let spec = LaunchSpec {
+            cpu_moe_layers: 0,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,
             gpu_memory_utilization: 0.0,

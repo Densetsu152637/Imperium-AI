@@ -5,7 +5,7 @@
 //! required = weights + kv_bytes_per_token × pool_tokens + runtime_overhead
 //! ```
 
-use imperium_config::ModelLaunch;
+use imperium_config::{CpuMoeLayers, ModelLaunch};
 
 use crate::hardware::Hardware;
 use crate::scan::LocalModel;
@@ -50,6 +50,68 @@ impl Budget {
     }
 }
 
+/// A mixture-of-experts model's expert tensors, and how many layers keep them in system RAM
+/// (llama.cpp's `--n-cpu-moe`, counted from the first layer). Experts are what is left of a
+/// layer that a token mostly does not use, so keeping them in RAM costs less speed than moving
+/// whole layers off the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Experts {
+    /// Expert bytes of one layer that has experts (their average over the layers).
+    pub per_layer_bytes: u64,
+    /// The first layer with experts (dense layers may come first).
+    pub first_layer: u32,
+    /// Layers with experts, from `first_layer` on.
+    pub layers: u32,
+    /// The setting: none, the fewest that fit (`auto`), or a number.
+    pub in_ram: CpuMoeLayers,
+}
+
+impl Experts {
+    /// The experts of a GGUF header's tensor table. A split model's first part lists only its
+    /// own tensors, so the layers it lists give the average and every layer from the first
+    /// with experts to the last is counted.
+    pub fn of_info(info: &crate::gguf::GgufInfo, in_ram: CpuMoeLayers) -> Self {
+        let with: Vec<(usize, u64)> = info
+            .expert_layer_bytes
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, bytes)| *bytes > 0)
+            .collect();
+        let Some(&(first, _)) = with.first() else {
+            return Experts::default();
+        };
+        let total = info
+            .block_count
+            .and_then(|layers| usize::try_from(layers).ok())
+            .unwrap_or(info.expert_layer_bytes.len())
+            .max(info.expert_layer_bytes.len());
+        let sum: u64 = with.iter().map(|(_, bytes)| bytes).sum();
+        Experts {
+            per_layer_bytes: sum / with.len() as u64,
+            first_layer: u32::try_from(first).unwrap_or(u32::MAX),
+            layers: u32::try_from(total.saturating_sub(first)).unwrap_or(u32::MAX),
+            in_ram,
+        }
+    }
+
+    /// Expert bytes of every layer.
+    pub fn total_bytes(&self) -> u64 {
+        self.per_layer_bytes.saturating_mul(u64::from(self.layers))
+    }
+
+    /// Expert bytes of the first `layers` layers, those `--n-cpu-moe <layers>` keeps in RAM.
+    pub fn bytes_in_first(&self, layers: u32) -> u64 {
+        let with = layers.saturating_sub(self.first_layer).min(self.layers);
+        self.per_layer_bytes.saturating_mul(u64::from(with))
+    }
+
+    /// The most layers it makes sense to count: through the last with experts.
+    pub fn last(&self) -> u32 {
+        self.first_layer.saturating_add(self.layers)
+    }
+}
+
 /// How a model would be loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placement {
@@ -59,6 +121,8 @@ pub struct Placement {
     pub vram_bytes: u64,
     pub ram_bytes: u64,
     pub required_bytes: u64,
+    /// Layers whose experts stay in RAM (`--n-cpu-moe`); 0 for none.
+    pub cpu_moe_layers: u32,
 }
 
 /// The memory of a draft model loaded beside a model for speculative decoding. The planner does
@@ -85,6 +149,8 @@ pub struct Footprint {
     /// Compute buffers and runtime state beyond weights and KV cache: [`RUNTIME_OVERHEAD_BYTES`],
     /// moved by [`Footprint::calibrated`] when measured memory has shown the estimate off.
     pub overhead_bytes: u64,
+    /// Mixture-of-experts expert tensors and the setting that keeps some in RAM.
+    pub experts: Experts,
 }
 
 impl Footprint {
@@ -97,6 +163,7 @@ impl Footprint {
             // quantised file (`ncm_quant`) loads as it is stored. Never split by layer.
             let weights_factor = if shape.quant.is_some() { 1 } else { 2 };
             return Footprint {
+                experts: Experts::default(),
                 weights_bytes: model.size_bytes.saturating_mul(weights_factor),
                 kv_bytes: crate::ncm::cache_bytes(shape, u64::from(launch.pool_tokens), 4)
                     .unwrap_or(u64::MAX / 4),
@@ -126,6 +193,7 @@ impl Footprint {
             max_gpu_layers: launch.max_gpu_layers,
             draft: DraftMemory::default(),
             overhead_bytes: RUNTIME_OVERHEAD_BYTES,
+            experts: Experts::of_info(&model.info, launch.cpu_moe_layers),
         }
     }
 
@@ -138,6 +206,7 @@ impl Footprint {
     /// for a header without the model's shape, and an assumed layer count.
     pub fn estimate(weights_bytes: u64) -> Self {
         Footprint {
+            experts: Experts::default(),
             weights_bytes,
             kv_bytes: (weights_bytes as f64 * UNKNOWN_KV_FRACTION) as u64,
             layers: Some(ASSUMED_LAYERS),
@@ -202,6 +271,7 @@ pub fn place_on_gpu(footprint: Footprint, budget: Budget) -> Option<Placement> {
         budget.vram_bytes
     };
     (required <= room).then_some(Placement {
+        cpu_moe_layers: 0,
         gpu_layers: u32::MAX,
         all_layers_on_gpu: true,
         vram_bytes: if budget.unified { 0 } else { required },
@@ -216,6 +286,7 @@ pub fn place_on_gpu(footprint: Footprint, budget: Budget) -> Option<Placement> {
 pub fn place_on_cpu(footprint: Footprint, budget: Budget) -> Option<Placement> {
     let required = footprint.required_bytes();
     (required <= budget.ram_bytes).then_some(Placement {
+        cpu_moe_layers: 0,
         gpu_layers: 0,
         all_layers_on_gpu: false,
         vram_bytes: 0,
@@ -230,6 +301,7 @@ pub fn place(footprint: Footprint, budget: Budget) -> Option<Placement> {
     let required = footprint.required_bytes();
     if budget.unified || budget.vram_bytes == 0 {
         return (required <= budget.ram_bytes).then_some(Placement {
+            cpu_moe_layers: 0,
             gpu_layers: if budget.unified { u32::MAX } else { 0 },
             all_layers_on_gpu: budget.unified,
             vram_bytes: 0,
@@ -241,21 +313,39 @@ pub fn place(footprint: Footprint, budget: Budget) -> Option<Placement> {
         (Some(cap), Some(layers)) => cap < layers,
         _ => false,
     };
-    // A draft kept in RAM leaves the GPU's share of the requirement and takes RAM instead.
+    // A draft kept in RAM leaves the GPU's share of the requirement and takes RAM instead, and
+    // so do the experts of the layers `--n-cpu-moe` names.
     let draft_in_ram = footprint.draft.ram_bytes.min(footprint.draft.bytes);
-    let gpu_required = required - draft_in_ram;
-    if gpu_required <= budget.vram_bytes && draft_in_ram <= budget.ram_bytes && !capped {
+    let experts = footprint.experts;
+    let whole_fits = |moe: u32| {
+        let in_ram = draft_in_ram + experts.bytes_in_first(moe);
+        required - in_ram.min(required) <= budget.vram_bytes && in_ram <= budget.ram_bytes
+    };
+    let moe = match experts.in_ram {
+        _ if experts.layers == 0 => 0,
+        CpuMoeLayers::Off => 0,
+        CpuMoeLayers::Layers(layers) => layers.min(experts.last()),
+        // The fewest layers that let everything else fit the GPU; none when none does.
+        CpuMoeLayers::Auto => (0..=experts.last())
+            .find(|moe| whole_fits(*moe))
+            .unwrap_or(0),
+    };
+    let experts_in_ram = experts.bytes_in_first(moe);
+    let gpu_required = required - (draft_in_ram + experts_in_ram).min(required);
+    if whole_fits(moe) && !capped {
         return Some(Placement {
             gpu_layers: u32::MAX,
             all_layers_on_gpu: true,
             vram_bytes: gpu_required,
-            ram_bytes: draft_in_ram,
+            ram_bytes: draft_in_ram + experts_in_ram,
             required_bytes: required,
+            cpu_moe_layers: moe,
         });
     }
     // Partial offload needs a layer count to split by.
     let layers = footprint.layers?.max(1);
-    let per_layer = (footprint.weights_bytes + footprint.kv_bytes).div_ceil(u64::from(layers));
+    let per_layer = (footprint.weights_bytes.saturating_sub(experts_in_ram) + footprint.kv_bytes)
+        .div_ceil(u64::from(layers));
     // A draft on the GPU is not split: it comes off the room the main model's layers share.
     let draft_on_gpu = footprint.draft.bytes - draft_in_ram;
     let gpu_room = budget
@@ -276,13 +366,15 @@ pub fn place(footprint: Footprint, budget: Budget) -> Option<Placement> {
         } else {
             0
         }
-        + draft_in_ram;
+        + draft_in_ram
+        + experts_in_ram;
     (ram <= budget.ram_bytes && vram <= budget.vram_bytes).then_some(Placement {
         gpu_layers,
         all_layers_on_gpu: false,
         vram_bytes: vram,
         ram_bytes: ram,
         required_bytes: required,
+        cpu_moe_layers: moe,
     })
 }
 
@@ -364,6 +456,7 @@ mod tests {
         // Needs 5 GiB of VRAM and nothing else.
         let place = |left: Budget| {
             (left.vram_bytes >= 5 * GIB).then_some(Placement {
+                cpu_moe_layers: 0,
                 gpu_layers: u32::MAX,
                 all_layers_on_gpu: true,
                 vram_bytes: 5 * GIB,
@@ -407,6 +500,7 @@ mod tests {
     /// A 32-layer model with 4 GiB of weights and 1 GiB of KV cache.
     fn footprint() -> Footprint {
         Footprint {
+            experts: crate::planner::Experts::default(),
             weights_bytes: 4 * GIB,
             kv_bytes: GIB,
             layers: Some(32),
@@ -414,6 +508,66 @@ mod tests {
             draft: DraftMemory::default(),
             overhead_bytes: RUNTIME_OVERHEAD_BYTES,
         }
+    }
+
+    #[test]
+    fn experts_kept_in_ram_free_the_gpu_for_the_rest() {
+        // 4 GiB of weights, 3 GiB of them experts over 32 layers (96 MiB a layer); a 4 GiB GPU
+        // cannot take 5.5 GiB whole.
+        let moe = |in_ram| Footprint {
+            experts: Experts {
+                per_layer_bytes: 3 * GIB / 32,
+                first_layer: 0,
+                layers: 32,
+                in_ram,
+            },
+            ..footprint()
+        };
+        let budget = Budget {
+            vram_bytes: 4 * GIB,
+            ram_bytes: 16 * GIB,
+            unified: false,
+        };
+        let off = place(moe(CpuMoeLayers::Off), budget).unwrap();
+        assert!(!off.all_layers_on_gpu);
+        assert_eq!(off.cpu_moe_layers, 0);
+        // Auto: the fewest layers whose experts leave 4 GiB for the rest. 5.5 GiB needs 1.5 GiB
+        // off the GPU: 16 layers of 96 MiB.
+        let auto = place(moe(CpuMoeLayers::Auto), budget).unwrap();
+        assert!(auto.all_layers_on_gpu);
+        assert_eq!(auto.cpu_moe_layers, 16);
+        assert_eq!(auto.ram_bytes, 16 * (3 * GIB / 32));
+        assert_eq!(auto.vram_bytes + auto.ram_bytes, auto.required_bytes);
+        // A number is taken as given, and capped to the layers there are.
+        let all = place(moe(CpuMoeLayers::Layers(99)), budget).unwrap();
+        assert_eq!(all.cpu_moe_layers, 32);
+        assert_eq!(all.ram_bytes, 3 * GIB);
+        // Too little RAM for the experts (or for layers): nothing fits.
+        let tight = Budget {
+            ram_bytes: GIB,
+            ..budget
+        };
+        assert_eq!(place(moe(CpuMoeLayers::Auto), tight), None);
+        // A dense model ignores the setting.
+        let dense = Footprint {
+            experts: Experts {
+                in_ram: CpuMoeLayers::Auto,
+                ..Experts::default()
+            },
+            ..footprint()
+        };
+        assert_eq!(place(dense, budget).unwrap().cpu_moe_layers, 0);
+        // Experts counted from the first layer: dense leading layers hold none.
+        let leading = Experts {
+            per_layer_bytes: 10,
+            first_layer: 3,
+            layers: 5,
+            in_ram: CpuMoeLayers::Off,
+        };
+        assert_eq!(leading.bytes_in_first(2), 0);
+        assert_eq!(leading.bytes_in_first(5), 20);
+        assert_eq!(leading.bytes_in_first(100), 50);
+        assert_eq!(leading.last(), 8);
     }
 
     #[test]
@@ -600,6 +754,7 @@ mod tests {
 
     fn launch(slots: u32, pool_tokens: u32, k: &str, v: &str) -> ModelLaunch {
         ModelLaunch {
+            cpu_moe_layers: Default::default(),
             context: 4096,
             context_auto: false,
             pool_tokens,

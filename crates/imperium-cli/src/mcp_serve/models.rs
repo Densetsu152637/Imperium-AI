@@ -545,7 +545,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "recommend_models",
-            "Models to download for this machine, best first: ranked by fit (GPU, partial, CPU) with a KV cache for `context` tokens, then size in parameters, then recency and downloads. Each says why and whether its uploader is a known publisher.",
+            "Models to download for this machine, best first: ranked by fit (gpu; gpu_experts_in_ram, a mixture-of-experts model whose first cpu_moe_layers layers keep their experts in RAM; partial; cpu) with a KV cache for `context` tokens, then size in parameters, then recency and downloads. Each says why and whether its uploader is a known publisher.",
             json!({
                 "need": {"type": "string", "enum": ["chat", "code", "vision", "tools"]},
                 "limit": {"type": "integer", "description": "1 to 20 (default 5)."},
@@ -555,7 +555,7 @@ pub(super) fn tools() -> Vec<Value> {
         ),
         tool(
             "model_files",
-            "What a repository offers to download: each quantisation with its size, KV-cache estimate and fit on this machine, and the default.",
+            "What a repository offers to download: each quantisation with its size, KV-cache estimate and fit on this machine (gpu, gpu_experts_in_ram with cpu_moe_layers, partial, cpu, none), and the default.",
             json!({"repo": repo, "revision": revision}),
             &["repo"],
         ),
