@@ -208,7 +208,15 @@ fn sigterm_to_the_supervisor_ends_every_descendant() {
 fn a_fork_loop_is_gone_after_end_within_the_bound() {
     let dir = work_dir();
     let script = "while :; do sleep 60 & done";
+    // Adopting into a unit must not chase a loop that forks faster than it walks: the spawn
+    // returns at once, far inside BOUND.
+    let begun = Instant::now();
     let pty = Pty::spawn(spec(SHELL, &["-c", script], dir.path())).unwrap();
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "spawning a fork loop took {:?}",
+        begun.elapsed()
+    );
     let supervisor = pty.pid().unwrap();
     wait_until("the loop to be forking", || {
         session_members(supervisor).len() > 20

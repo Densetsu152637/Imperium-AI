@@ -27,10 +27,6 @@ pub fn make_limits() -> Option<Arc<Limits>> {
         };
         let root = imperium_limits::cgroup::prepare_child(Path::new(&parent), "pty")
             .expect("the test's cgroup root");
-        // The fork loop and the fork bomb run inside this subtree. Under the CI ceiling alone
-        // (16,384 tasks for the whole job) they would take every task the test process needs to
-        // start its own threads; a cap of the subtree's own leaves the rest.
-        std::fs::write(root.join("pids.max"), "2048").expect("a task cap on the test's subtree");
         Some(Arc::new(
             Limits::new(Config {
                 cgroup_root: Some(root),

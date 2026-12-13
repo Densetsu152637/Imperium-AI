@@ -10,6 +10,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
+    path::Path,
     os::fd::OwnedFd,
     sync::{Arc, Mutex},
     time::Duration,
@@ -187,15 +188,24 @@ impl Limits {
                 let mut moved = HashSet::from([raw]);
                 unit.join(raw)
                     .map_err(|err| LimitError::new("adopt", err))?;
-                loop {
+                // A process forked after its parent joined is born in the unit, so only a child
+                // still outside it is moved (and followed). A fork loop therefore adds nothing
+                // after the first pass; the pass and time caps are a backstop for a process
+                // that keeps leaving the unit.
+                let started = std::time::Instant::now();
+                for _ in 0..ADOPT_PASSES {
                     let before = moved.len();
                     for (&child, stat) in &proc_table() {
-                        if moved.contains(&stat.ppid) && moved.insert(child) {
+                        if moved.contains(&stat.ppid)
+                            && !moved.contains(&child)
+                            && !in_cgroup(child, &unit.path)
+                        {
+                            moved.insert(child);
                             // It may have exited since the listing.
                             let _ = unit.join(child);
                         }
                     }
-                    if moved.len() == before {
+                    if moved.len() == before || started.elapsed() > ADOPT_WALK {
                         break;
                     }
                 }
@@ -681,6 +691,22 @@ fn proc_stat(pid: i32) -> Option<Stat> {
         threads: fields.get(17)?.parse().ok()?,
         start: fields.get(19)?.parse().ok()?,
     })
+}
+
+/// The most passes of the walk that moves a new unit's running descendants into it.
+const ADOPT_PASSES: usize = 8;
+/// The longest that walk lasts.
+const ADOPT_WALK: Duration = Duration::from_secs(1);
+
+/// Whether `pid` is in the cgroup at `unit` (a process that is gone is not).
+fn in_cgroup(pid: i32, unit: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return false;
+    };
+    text.lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(|rel| rel.trim().trim_start_matches('/'))
+        .is_some_and(|rel| !rel.is_empty() && unit.ends_with(rel))
 }
 
 /// Every process on the machine, by id.

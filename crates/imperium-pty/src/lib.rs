@@ -739,7 +739,7 @@ impl Pty {
             pixel_height: 0,
         };
         let (cwd, env, limits) = (spec.cwd, spec.env, spec.limits);
-        let (master, mut child) =
+        let (master, child) =
             spawner::run(move || start(argv, cwd, env, size))?.map_err(SpawnError::Start)?;
         let reader = master
             .try_clone_reader()
@@ -794,6 +794,8 @@ impl Pty {
         };
         // A thread that cannot start (the host is out of tasks) must not leave the shell running
         // with nobody to end it: end it here, then refuse the terminal.
+        let child = Arc::new(Mutex::new(Some(child)));
+        let child_for_waiter = Arc::clone(&child);
         let started = (|| -> Result<(), SpawnError> {
             let reading = Arc::clone(&shared);
             thread_named("imperium-pty-reader", move || read_loop(reader, &reading))?;
@@ -803,12 +805,12 @@ impl Pty {
             #[cfg(windows)]
             let waiting_master = Arc::clone(&master);
             thread_named("imperium-pty-waiter", move || {
-                let exit = match child.wait() {
-                    Ok(status) => Exit {
+                let exit = match lock(&child_for_waiter).take().map(|mut child| child.wait()) {
+                    Some(Ok(status)) => Exit {
                         code: status.exit_code(),
                         signal: status.signal().map(str::to_owned),
                     },
-                    Err(_) => Exit {
+                    _ => Exit {
                         code: 1,
                         signal: None,
                     },
@@ -823,6 +825,19 @@ impl Pty {
             Ok(())
         })();
         if let Err(error) = started {
+            // The unit's stop ends the whole tree at once; a child no waiter took is killed and
+            // reaped here, so the end below does not wait for an exit nobody will report.
+            if let Some(unit) = &unit {
+                unit.stop();
+            }
+            if let Some(mut child) = lock(&child).take() {
+                let _ = child.kill();
+                let _ = child.wait();
+                shared.set_exit(Exit {
+                    code: 1,
+                    signal: None,
+                });
+            }
             terminator.run();
             return Err(error);
         }
