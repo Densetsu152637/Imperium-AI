@@ -284,7 +284,9 @@ jobs:
           fi
           # The llama.cpp override's variable reaches the daemon's endpoint setting.
           cd deploy/server
-          LLAMACPP_MODEL=model.gguf docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml \
+          # Compose interpolates every file on each command, `down` included: export it for both.
+          export LLAMACPP_MODEL=model.gguf
+          docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml \
             run --rm --no-deps imperium imperium config explain endpoints.llamacpp.base_url | tee /tmp/explain
           grep -q 'http://llamacpp:8080/v1' /tmp/explain
           docker compose -f docker-compose.yml -f docker-compose.llamacpp.yml down --volumes --remove-orphans
