@@ -387,6 +387,11 @@ pub struct Ranked {
     /// Count the projector toward the size (a vision model).
     pub mmproj: bool,
     pub files: Vec<RepoFile>,
+    /// The KV layout read from one of its GGUF headers; without it the KV cache is the
+    /// [`kv_allowance`] guess from the parameter count.
+    pub kv: Option<crate::context::KvShape>,
+    /// Downloads need a token with the repository's terms accepted (and this one has them).
+    pub gated: bool,
 }
 
 /// One model to offer ([`recommend`]).
@@ -442,6 +447,14 @@ fn bits_per_weight(quant: &str) -> f64 {
     }
 }
 
+/// Whether a quantisation keeps fewer than 3 bits a weight (`IQ1_*`, `IQ2_*`, `Q2_*`, `TQ*`).
+fn low_bit(quant: &str) -> bool {
+    let quant = quant.to_ascii_uppercase();
+    ["IQ1", "IQ2", "Q2_", "TQ1", "TQ2"]
+        .iter()
+        .any(|prefix| quant.starts_with(prefix))
+}
+
 /// A parameter count guessed from a variant's size and quantisation.
 pub fn guess_parameters(size_bytes: u64, quant: &str) -> u64 {
     (size_bytes as f64 * 8.0 / bits_per_weight(quant)) as u64
@@ -480,7 +493,7 @@ pub fn recommend(
         } else {
             0
         };
-        let mut best: Option<((Fit, usize, u64), Recommendation)> = None;
+        let mut best: Option<((bool, Fit, usize, u64), Recommendation)> = None;
         for variant in variants(&candidate.files) {
             if variant.weights == Weights::Safetensors && !cfg!(target_os = "linux") {
                 continue;
@@ -489,25 +502,34 @@ pub fn recommend(
             let parameters = candidate
                 .parameters
                 .unwrap_or_else(|| guess_parameters(variant.size_bytes(), &variant.name));
-            let kv = kv_allowance(Some(parameters), size, context);
+            let kv = match &candidate.kv {
+                Some(shape) => shape.bytes(u64::from(context), crate::context::CacheType::F16),
+                None => kv_allowance(Some(parameters), size, context),
+            };
             let fit = fit_with_kv(size, kv, variant.weights, budget);
             if fit == Fit::None {
                 continue;
             }
-            let key = (fit, quant_rank(&variant), size);
+            // A 1- or 2-bit build loses much of the model: any fitting 3-bit or larger one wins.
+            let key = (low_bit(&variant.name), fit, quant_rank(&variant), size);
             if best.as_ref().is_some_and(|(best_key, _)| *best_key <= key) {
                 continue;
             }
             let known = known_publisher(&candidate.repo);
             let reason = format!(
-                "{}: {:.1} GiB of weights and about {:.1} GiB of KV cache for {context} tokens, \
-                 against {:.1} GiB of VRAM and {:.1} GiB of RAM; about {:.1}B parameters{}{}",
+                "{}: {:.1} GiB of weights and {} {:.1} GiB of KV cache for {context} tokens, \
+                 against {:.1} GiB of VRAM and {:.1} GiB of RAM; about {:.1}B parameters{}{}{}",
                 match fit {
                     Fit::Gpu => "fits on the GPU",
                     Fit::Partial => "fits with some layers on the CPU",
                     _ => "runs on the CPU only",
                 },
                 size as f64 / GIB,
+                if candidate.kv.is_some() {
+                    "(from its header)"
+                } else {
+                    "an allowance of"
+                },
                 kv as f64 / GIB,
                 budget.vram_bytes as f64 / GIB,
                 budget.ram_bytes as f64 / GIB,
@@ -520,6 +542,11 @@ pub fn recommend(
                     ""
                 } else {
                     "; the uploader is not a publisher Imperium knows: check the repository"
+                },
+                if candidate.gated {
+                    "; gated: the token in use has access"
+                } else {
+                    ""
                 },
             );
             best = Some((
@@ -538,7 +565,7 @@ pub fn recommend(
                 },
             ));
         }
-        if let Some(((fit, _, _), recommendation)) = best {
+        if let Some(((_, fit, _, _), recommendation)) = best {
             let key = (
                 fit,
                 std::cmp::Reverse(recommendation.parameters.unwrap_or(0)),
@@ -759,6 +786,8 @@ mod tests {
             downloads: 10,
             mmproj: false,
             files,
+            kv: None,
+            gated: false,
         }
     }
 
@@ -837,6 +866,68 @@ mod tests {
         // A longer context leaves less room: the 7B no longer fits the GPU whole.
         let long = recommend(&candidates, machine(8, 32), 131_072, 10);
         assert_ne!(long[0].repo, "Qwen/mid-GGUF");
+    }
+
+    #[test]
+    fn a_header_s_kv_layout_replaces_the_parameter_guess() {
+        // Qwen3-Coder-30B-A3B: 48 layers, 4 KV heads of 128, so 96 KiB a token at f16; the
+        // guess from 30B parameters is five times that. Its Q4_K_M is about 17.3 GiB.
+        const B: u64 = 1_000_000_000;
+        let shape = crate::context::KvShape {
+            full_elements: 48 * 4 * 256,
+            window_elements: 0,
+            window: None,
+            exact: true,
+            note: None,
+        };
+        assert_eq!(
+            shape.bytes_per_token(crate::context::CacheType::F16).0,
+            96 * 1024
+        );
+        let mut coder = ranked(
+            "Qwen/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+            Some(30 * B),
+            "2026-01-01",
+            vec![file("c-Q4_K_M.gguf", 173 * GIB / 10)],
+        );
+        // 24 GiB card, 32K context: the guess (15 GiB of KV) pushes layers off the GPU.
+        let guessed = recommend(std::slice::from_ref(&coder), machine(24, 64), 32_768, 1);
+        assert_eq!(guessed[0].fit, Fit::Partial);
+        coder.kv = Some(shape);
+        let read = recommend(std::slice::from_ref(&coder), machine(24, 64), 32_768, 1);
+        assert_eq!(read[0].fit, Fit::Gpu, "{}", read[0].reason);
+        assert!(
+            read[0].reason.contains("from its header"),
+            "{}",
+            read[0].reason
+        );
+        // A 16 GiB card holds its Q3_K_M whole at a modest context, with the header's KV.
+        coder.files = vec![file("c-Q3_K_M.gguf", 138 * GIB / 10)];
+        let small = recommend(std::slice::from_ref(&coder), machine(16, 64), 8192, 1);
+        assert_eq!(small[0].fit, Fit::Gpu, "{}", small[0].reason);
+    }
+
+    #[test]
+    fn one_and_two_bit_builds_only_win_when_nothing_else_fits() {
+        let candidate = ranked(
+            "acme/m-GGUF",
+            Some(14 * 1_000_000_000),
+            "2026-01-01",
+            vec![
+                file("m-IQ2_XXS.gguf", 4 * GIB),
+                file("m-Q2_K.gguf", 5 * GIB),
+                file("m-Q4_K_M.gguf", 8 * GIB),
+            ],
+        );
+        // An 8 GiB card fits the 2-bit builds whole; the 4-bit one only partly, and wins.
+        let picked = recommend(std::slice::from_ref(&candidate), machine(8, 32), 4096, 1);
+        assert_eq!(picked[0].variant, "Q4_K_M");
+        assert_eq!(picked[0].fit, Fit::Partial);
+        // With only 2-bit builds left, one is offered.
+        let mut only_low = candidate.clone();
+        only_low.files.truncate(2);
+        let picked = recommend(std::slice::from_ref(&only_low), machine(8, 32), 4096, 1);
+        assert_eq!(picked[0].variant, "Q2_K");
     }
 
     #[test]

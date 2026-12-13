@@ -12,8 +12,10 @@ the harness itself exposes those.
 The harness is a client of the daemon, like `imperium chat`: it reads the endpoint file
 (`daemon.json` in the data folder, or a remote's with `--remote`), connects with the token in it over the local
 socket or loopback WebSocket, and calls the ordinary protocol methods
-([02](02-architecture.md#protocol)). It adds no protocol methods and changed no protocol
-version. The MCP side is newline-delimited JSON-RPC 2.0 on stdio (revisions `2025-06-18`,
+([02](02-architecture.md#protocol)). The session tools added no protocol methods; the
+[model tools](#model-tools) and the [session file tools](#environments-and-session-files) call
+methods protocol 0.101 added for them and for the desktop app (`models.hf_search`,
+`models.recommend`, `models.hf_card`, `models.remove`, `files.list`). The MCP side is newline-delimited JSON-RPC 2.0 on stdio (revisions `2025-06-18`,
 `2025-03-26`, `2024-11-05`; `initialize`, `ping`, `tools/list`, `tools/call`), written by hand in
 `imperium-cli` (`crates/imperium-cli/src/mcp_serve.rs`); only protocol messages go to standard
 output.
@@ -57,6 +59,22 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. |
 | `answer_questions` | Answers an `ask_user` batch, one string per question. |
 | `stop_session` | Stops a session's work (`session.control` `stop`); it can be messaged again. |
+| `create_environment` | Creates an environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
+| `list_session_files` | Lists a folder of a session this connection started (`session_id`, `root?`, `path?`). |
+| `read_session_file` | Reads a text file of a session this connection started (`session_id`, `path`, `root?`, `max_bytes?`), framed as untrusted. |
+| `hardware_info` | GPUs, RAM, the memory local models may use, free space for downloads, the llama.cpp runtime. |
+| `list_models` | The models `start_session` accepts: model-table rows and enabled local models, each with the `model` to pass. |
+| `list_local_models` | Local models with repository, size, quantisation, context, placement, KV-cache estimate, loaded; the default model and folders. |
+| `search_models` | Searches the Hugging Face Hub (`query`, `task`, `library`, `sort`, `limit`). |
+| `recommend_models` | Models to download for this machine, best first (`need`, `limit`, `context`), each with a `reason`. |
+| `model_files` | A repository's quantisations with size, KV-cache estimate and fit, and the default. |
+| `model_card` | A repository's model card, at most 64 KiB, framed as untrusted. |
+| `download_model` | Downloads a model (`repo`, `quant?`, `file?`, `revision?`, `mmproj?`, `max_bytes?`); needs `--allow-models`. |
+| `wait_for_download` | Waits (`timeout_s`, default 60, at most 600) for a download to end; returns its state or `timeout`. |
+| `cancel_download` | Stops a running download; its partial files stay to resume from. |
+| `remove_model` | Deletes a model the daemon downloaded (`model`, `confirm`); needs `--allow-models`. |
+| `set_default_model` | Makes a model the default for new sessions (`models.use`). |
+| `runtime_status` | Whether llama.cpp and vLLM can run here, and the command to install what is missing. |
 
 A **cursor** is a position in a session's event history. `send_message` and `start_session`
 return the position from before the message, so `wait_for_turn` with that `since` looks only at
@@ -137,6 +155,48 @@ flight is sent again only if it reads (`session.subscribe`, `session.list`, `ses
 belongs to its Streamable HTTP transport, which this server does not speak; the stdio transport
 has no stream to resume.
 
+### Model tools
+
+The model tools call the daemon's `models.*` methods and `runtime.status`
+([04](04-models-and-routing.md#downloading-from-hugging-face)), so the daemon's own checks
+apply. Reading tools are always offered. The two that spend bandwidth or disk:
+
+- **Off unless `--allow-models`.** `download_model` and `remove_model` run only when the server
+  was started with `imperium mcp-serve --allow-models`; otherwise they return an error saying
+  how to turn them on. The flag cannot be combined with `--tools`.
+- **Local models on.** With `models.local.enabled` off, `download_model` refuses and says how to
+  turn it on (the app's Local models window, or `imperium config set models.local.enabled
+  true`).
+- **Bounded downloads.** `download_model` works out the download's size from the repository's
+  listing first and refuses one larger than `max_bytes` (40 GiB by default). One download runs
+  at a time per connection: the slot is taken before the call does anything else, so two calls
+  made together start one download and the other is refused; it is freed when the download
+  ends or the call fails. The daemon's disk check applies too.
+- **Confirmed removals.** `remove_model` needs `confirm` with the `repo` and `size_bytes`
+  `list_local_models` reports for the model, and sends that repository to `models.remove`, so
+  only that repository's files go (model ids are file names, which two repositories can
+  share). The daemon refuses a loaded or default model and one it did not download.
+- **Hub text is untrusted.** Results with names, tags or descriptions from the Hub carry a
+  `notice`; `model_card` returns the card framed as `<imperium_tool_result ...
+  trust="untrusted">`, with any closing tag inside it defused. A gated repository's error names
+  `imperium secret set huggingface`. The Hugging Face token stays with the daemon and is never
+  in a result or an error.
+
+### Environments and session files
+
+`create_environment` makes an environment over `environments.create` (`name`, `folders` that
+exist). Environments keep no model of their own: a `model` given here is remembered by this
+connection and used by `start_session` in that environment when no model is given.
+
+`list_session_files` and `read_session_file` read through the daemon's read-only `files.list`
+and `files.read`, which confine every path to the session's own folders (canonicalised, no
+`..`, no link or junction out of them). The harness answers only for sessions this connection
+started, and only for their folders and worktrees, not the scratch folder; `root` picks one of
+them (the first by default). `read_session_file` returns text, 256 KiB by default
+(`max_bytes`, at most 4 MiB), with `truncated` when there is more; a binary file or image is
+reported by kind without its bytes. File names and contents come from agents and others: the
+text is framed as untrusted, and both results carry a `notice`.
+
 ## Setting it up
 
 The daemon must be running (`imperium daemon start`, or the desktop app). Register the server in
@@ -149,6 +209,9 @@ a project's `.mcp.json` (or with `claude mcp add imperium -- imperium mcp-serve`
   }
 }
 ```
+
+To let the caller download and remove models, add `--allow-models`:
+`"args": ["mcp-serve", "--allow-models"]`.
 
 Use the full path to the `imperium` binary if it is not on `PATH`. For a daemon on another host
 connected with `imperium remote connect`, use `"args": ["--remote", "<name>", "mcp-serve"]`. If
@@ -212,7 +275,14 @@ orchestrating a task, the `read_file` smoke test, a permission request left pend
 denied and then allowed (with the file written only after `allow`), timeouts, errors, and the
 token never appearing in a reply. It also covers continuing a timed-out wait and a wait after a
 permission answer from the returned cursor, a steering message's wait, and bad input (non-UTF-8
-bytes, a request with no method). The event-reading logic has unit tests of its own.
+bytes, a request with no method). The event-reading logic has unit tests of its own. Against a
+fake Hugging Face Hub (`HF_ENDPOINT`'s place taken by a local server) they also cover the
+model tools: every tool listed, the spending ones off without `--allow-models`, the local-off
+message, search, a card framed as untrusted that cannot close its frame, a gated repository
+naming the secret, `max_bytes`, two downloads asked for at once starting one, the removal
+confirm, the default model refused, and a removal deleting only the confirmed repository's
+files. The session file tools are tested on a session one connection started: listing,
+reading, `max_bytes`, paths that leave the folder, and another connection refused.
 
 ## Exposing Imperium's own tools (implemented)
 
@@ -335,8 +405,6 @@ user.
 - The streamable HTTP transport (stdio only).
 - Replaying reply text that streamed while no wait was running, and streaming a subagent's text
   (only the root agent's reply is streamed).
-- In the harness: creating or configuring environments, changing models or permission modes,
-  archiving, the approval queue of unattended work (`imperium approvals`), budget confirmations
-  (`confirm_budget`) and attachments.
-- Cancelling a running harness wait when the caller sends `notifications/cancelled` (the wait
-  runs to its timeout).
+- In the harness: configuring environments after they are made, changing a running session's
+  model or permission mode, archiving, the approval queue of unattended work
+  (`imperium approvals`), budget confirmations (`confirm_budget`) and attachments.

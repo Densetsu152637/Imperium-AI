@@ -170,7 +170,7 @@ impl CacheType {
 /// How a model's KV cache grows with its context: elements (keys and values) each token adds
 /// in the full-attention layers, and in the sliding-window layers, which keep at most
 /// `window` tokens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KvShape {
     pub full_elements: u64,
     pub window_elements: u64,

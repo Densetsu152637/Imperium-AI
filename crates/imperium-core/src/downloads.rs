@@ -40,6 +40,9 @@ const RECOMMEND_PARALLEL: usize = 3;
 const RECOMMEND_CURATED: usize = 4;
 /// The record of finished downloads in the data folder: what `models.remove` may delete.
 const MANIFEST: &str = "model-downloads.json";
+/// The KV layouts read from Hub GGUF headers, in the data folder, and the most kept.
+const LAYOUTS: &str = "hub-kv-layouts.json";
+const MAX_LAYOUTS: usize = 2000;
 
 /// Download jobs since the daemon started.
 #[derive(Debug, Default)]
@@ -48,6 +51,18 @@ pub struct Downloads {
     next_id: AtomicU64,
     /// Serialises reads and writes of the manifest.
     manifest: Mutex<()>,
+    /// The layouts read from Hub headers ([`LAYOUTS`]), loaded on first use.
+    layouts: Mutex<Option<std::collections::BTreeMap<String, Layout>>>,
+}
+
+/// What one GGUF header on the Hub says about the KV cache, kept by the file's content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Layout {
+    shape: Option<KvShape>,
+    /// The context the model was trained for.
+    trained: Option<u64>,
+    /// Why there is no shape.
+    reason: Option<String>,
 }
 
 /// One finished download, as the manifest records it.
@@ -161,11 +176,12 @@ pub(crate) async fn files(
         .and_then(|variant| variant.files.first())
     {
         Some(first) => Some(
-            hub.gguf_header(&params.repo, &revision, &first.path)
+            layout(&state, &hub, &params.repo, &revision, first)
                 .await
-                .and_then(|info| {
-                    let trained = info.context_length;
-                    KvShape::from_gguf(&info).map(|shape| (shape, trained))
+                .map_err(|error| error.to_string())
+                .and_then(|layout| match layout.shape {
+                    Some(shape) => Ok((shape, layout.trained)),
+                    None => Err(layout.reason.unwrap_or_default()),
                 }),
         ),
         None => None,
@@ -729,6 +745,8 @@ pub(crate) async fn recommend(
                 downloads: 0,
                 mmproj: candidate.mmproj,
                 files: Vec::new(),
+                kv: None,
+                gated: false,
             })
             .collect();
     let search = Search {
@@ -779,29 +797,52 @@ pub(crate) async fn recommend(
                     downloads: model.downloads,
                     mmproj: need == Need::Vision,
                     files: Vec::new(),
+                    kv: None,
+                    gated: model.gated,
                 });
             }
         }
         Err(error) => skipped.push(format!("the Hub search failed: {error}")),
     }
-    let listed: Vec<(Ranked, Result<Vec<RepoFile>, HfError>)> =
-        futures_util::stream::iter(wanted.into_iter().map(|candidate| {
+    // Each candidate's listing, then the header of its smallest GGUF (one `Range` request in
+    // most cases): its KV layout replaces the guess from the parameter count, and a refusal
+    // there is a repository the token cannot download (a gated one whose terms it has not
+    // accepted), which is left out.
+    let listed: Vec<(Ranked, Result<(), String>)> =
+        futures_util::stream::iter(wanted.into_iter().map(|mut candidate| {
             let hub = hub.clone();
+            let state = Arc::clone(&state);
             async move {
-                let files = hub.files(&candidate.repo, DEFAULT_REVISION).await;
-                (candidate, files)
+                let files = match hub.files(&candidate.repo, DEFAULT_REVISION).await {
+                    Ok(files) => files,
+                    Err(error) => return (candidate, Err(error.to_string())),
+                };
+                let first = imperium_local::hf::variants(&files)
+                    .into_iter()
+                    .filter(|variant| variant.weights == Weights::Gguf)
+                    .min_by_key(imperium_local::hf::Variant::size_bytes)
+                    .and_then(|variant| variant.files.first().cloned());
+                candidate.files = files;
+                if let Some(first) = first {
+                    match layout(&state, &hub, &candidate.repo, DEFAULT_REVISION, &first).await {
+                        Ok(layout) => candidate.kv = layout.shape,
+                        Err(error) if error.no_access() => {
+                            return (candidate, Err(error.to_string()));
+                        }
+                        // Unreadable: rank it on the guess.
+                        Err(_) => {}
+                    }
+                }
+                (candidate, Ok(()))
             }
         }))
         .buffered(RECOMMEND_PARALLEL)
         .collect()
         .await;
     let mut ranked = Vec::new();
-    for (mut candidate, files) in listed {
-        match files {
-            Ok(files) => {
-                candidate.files = files;
-                ranked.push(candidate);
-            }
+    for (candidate, outcome) in listed {
+        match outcome {
+            Ok(()) => ranked.push(candidate),
             // A gated repository the token cannot download, a missing one, the network.
             Err(error) => skipped.push(format!("{}: {error}", candidate.repo)),
         }
@@ -829,6 +870,94 @@ pub(crate) async fn recommend(
     })
 }
 
+/// The KV layout of a GGUF file on the Hub: from the data folder's record when the file (by
+/// its SHA-256 in the listing, which changes with its content) was read before, else from its
+/// header with `Range` requests, then recorded. A file with no SHA-256 is read each time. A
+/// refusal (no token, terms not accepted) and a failed request are not recorded.
+async fn layout(
+    state: &Arc<DaemonState>,
+    hub: &Hub,
+    repo: &str,
+    revision: &str,
+    file: &RepoFile,
+) -> Result<Layout, imperium_local::hf::HeaderError> {
+    let key = file.sha256.as_ref().map(|sha| format!("{repo}@{sha}"));
+    let downloads = state.downloads();
+    if let Some(key) = &key
+        && let Some(known) = downloads.layout(state, key)
+    {
+        return Ok(known);
+    }
+    let found = match hub.gguf_header(repo, revision, &file.path).await {
+        Ok(info) => match KvShape::from_gguf(&info) {
+            Ok(shape) => Layout {
+                shape: Some(shape),
+                trained: info.context_length,
+                reason: None,
+            },
+            Err(why) => Layout {
+                shape: None,
+                trained: info.context_length,
+                reason: Some(why),
+            },
+        },
+        // What came back is not a readable header: that will not change for this content.
+        Err(imperium_local::hf::HeaderError::Read(why)) => Layout {
+            shape: None,
+            trained: None,
+            reason: Some(why),
+        },
+        Err(error) => return Err(error),
+    };
+    if let Some(key) = key {
+        downloads.remember_layout(state, key, found.clone());
+    }
+    Ok(found)
+}
+
+impl Downloads {
+    fn layouts_path(state: &DaemonState) -> std::path::PathBuf {
+        state.data_dir().join(LAYOUTS)
+    }
+
+    /// A recorded layout.
+    fn layout(&self, state: &DaemonState, key: &str) -> Option<Layout> {
+        let mut layouts = self.layouts.lock().unwrap_or_else(PoisonError::into_inner);
+        let layouts = layouts.get_or_insert_with(|| {
+            std::fs::read(Self::layouts_path(state))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        });
+        layouts.get(key).cloned()
+    }
+
+    /// Records a layout and writes the record (the oldest keys go past [`MAX_LAYOUTS`]; keys
+    /// sort by repository, so which go is arbitrary but bounded).
+    fn remember_layout(&self, state: &DaemonState, key: String, layout: Layout) {
+        let mut layouts = self.layouts.lock().unwrap_or_else(PoisonError::into_inner);
+        let layouts = layouts.get_or_insert_with(Default::default);
+        layouts.insert(key.clone(), layout);
+        while layouts.len() > MAX_LAYOUTS {
+            let Some(drop) = layouts.keys().find(|k| **k != key).cloned() else {
+                break;
+            };
+            layouts.remove(&drop);
+        }
+        let path = Self::layouts_path(state);
+        let written = serde_json::to_vec(&*layouts)
+            .map_err(std::io::Error::other)
+            .and_then(|text| {
+                let staged = path.with_extension("json.tmp");
+                std::fs::write(&staged, text)?;
+                std::fs::rename(&staged, &path)
+            });
+        if let Err(error) = written {
+            tracing::warn!(%error, "could not record a model's KV layout");
+        }
+    }
+}
+
 /// The model id without its `<runtime>:` prefix.
 fn bare_id(model: &str) -> &str {
     for runtime in ["llamacpp:", "vllm:", "ncm:"] {
@@ -852,17 +981,7 @@ pub(crate) async fn remove(
     }
     let downloads = state.downloads();
     let recorded = downloads.recorded(&state);
-    let entry = recorded
-        .iter()
-        .rev()
-        .find(|entry| entry.model == wanted || bare_id(&entry.model) == id)
-        .cloned()
-        .ok_or_else(|| {
-            invalid(format!(
-                "{wanted} was not downloaded by Imperium (or was downloaded before downloads \
-                 were recorded), so it is not removed here; delete its files yourself"
-            ))
-        })?;
+    let entry = recorded_entry(&recorded, wanted, params.repo.as_deref()).map_err(invalid)?;
     if downloads
         .list()
         .iter()
@@ -897,7 +1016,10 @@ pub(crate) async fn remove(
     let download_dir = settings.models.download_dir(state.data_dir());
     let expected = destination(&state, &entry.repo);
     let files = {
-        let entry = entry.clone();
+        // A file another recorded model in the same folder lists (a shared vision projector)
+        // stays for that model.
+        let mut entry = entry.clone();
+        entry.files = exclusive_files(&entry, &recorded);
         tokio::task::spawn_blocking(move || removable(&download_dir, &expected, &entry))
             .await
             .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?
@@ -951,6 +1073,56 @@ pub(crate) async fn remove(
             .collect(),
         freed_bytes: freed,
     })
+}
+
+/// The recorded download `wanted` names, from `repo` when given. Model ids are file names, so
+/// several repositories can share one: then `repo` must say which.
+fn recorded_entry(
+    recorded: &[Downloaded],
+    wanted: &str,
+    repo: Option<&str>,
+) -> Result<Downloaded, String> {
+    let id = bare_id(wanted);
+    let repo = repo.map(str::trim).filter(|repo| !repo.is_empty());
+    let matching: Vec<&Downloaded> = recorded
+        .iter()
+        .filter(|entry| entry.model == wanted || bare_id(&entry.model) == id)
+        .filter(|entry| repo.is_none_or(|repo| entry.repo == repo))
+        .collect();
+    let mut repos: Vec<&str> = matching.iter().map(|entry| entry.repo.as_str()).collect();
+    repos.sort_unstable();
+    repos.dedup();
+    if repos.len() > 1 {
+        return Err(format!(
+            "{wanted} names models downloaded from several repositories ({}); pass repo to say \
+             which",
+            repos.join(", ")
+        ));
+    }
+    matching
+        .last()
+        .map(|entry| (*entry).clone())
+        .ok_or_else(|| {
+            let from = repo.map(|repo| format!(" from {repo}")).unwrap_or_default();
+            format!(
+                "{wanted}{from} was not downloaded by Imperium (or was downloaded before downloads \
+             were recorded), so it is not removed here; delete its files yourself"
+            )
+        })
+}
+
+/// The files of `entry` that no other recorded download in the same folder lists.
+fn exclusive_files(entry: &Downloaded, recorded: &[Downloaded]) -> Vec<String> {
+    entry
+        .files
+        .iter()
+        .filter(|file| {
+            !recorded
+                .iter()
+                .any(|other| other != entry && other.dir == entry.dir && other.files.contains(file))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The files of a recorded download that may be deleted, with their sizes: the record's folder

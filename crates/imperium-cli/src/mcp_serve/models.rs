@@ -286,29 +286,80 @@ fn download_size(listed: &Value, args: &Value) -> Result<u64, String> {
     Ok(base + projector)
 }
 
+/// What the download slot holds while a `download_model` call is still starting its download
+/// (a job id never is empty).
+const STARTING: &str = "";
+
+/// The download slot, taken by one `download_model` call: freed when the call fails or is
+/// cancelled before a download started, kept with the job's id once one did.
+struct Slot<'a> {
+    hub: &'a Hub,
+    started: bool,
+}
+
+impl Slot<'_> {
+    /// Takes the slot, synchronously (before any await), unless another call is starting a
+    /// download or this connection's download may still run; that job's id is returned to be
+    /// checked.
+    fn take(hub: &Hub) -> Result<(Slot<'_>, Option<String>), String> {
+        let mut slot = hub.download.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = match slot.as_deref() {
+            Some(STARTING) => {
+                return Err("another download_model call is starting a download; this \
+                     harness runs one download at a time"
+                    .into());
+            }
+            other => other.map(str::to_string),
+        };
+        *slot = Some(STARTING.into());
+        Ok((
+            Slot {
+                hub,
+                started: false,
+            },
+            previous,
+        ))
+    }
+
+    /// Keeps the slot for `job_id`.
+    fn started(mut self, job_id: &str) {
+        *self.hub.download.lock().unwrap_or_else(|e| e.into_inner()) = Some(job_id.into());
+        self.started = true;
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        if !self.started {
+            let mut slot = self.hub.download.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_deref() == Some(STARTING) {
+                *slot = None;
+            }
+        }
+    }
+}
+
 async fn download_model(hub: &Hub, args: &Value) -> Result<Value, String> {
     allowed(hub, "download_model")?;
     let repo = required(args, "repo")?;
-    let listing = hub.call("models.local", json!({})).await?;
-    local_on(&listing, "downloaded")?;
-    let running = hub
-        .download
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    if let Some(job_id) = running {
+    let (slot, previous) = Slot::take(hub)?;
+    if let Some(job_id) = previous {
         let jobs = hub.call("models.downloads", json!({})).await?;
         let still = jobs["jobs"].as_array().is_some_and(|jobs| {
             jobs.iter()
                 .any(|job| job["job_id"] == job_id.as_str() && job["state"] == "running")
         });
         if still {
+            // Put the running job back: the slot stays its.
+            slot.started(&job_id);
             return Err(format!(
                 "download {job_id} is still running; this harness runs one download at a time \
                  (wait_for_download or cancel_download)"
             ));
         }
     }
+    let listing = hub.call("models.local", json!({})).await?;
+    local_on(&listing, "downloaded")?;
     let mut files_params = json!({"repo": repo});
     if let Some(revision) = text_arg(args, "revision") {
         files_params["revision"] = json!(revision);
@@ -332,7 +383,7 @@ async fn download_model(hub: &Hub, args: &Value) -> Result<Value, String> {
     }
     let job = hub.call("models.download", Value::Object(params)).await?;
     if let Some(job_id) = job["job_id"].as_str() {
-        *hub.download.lock().unwrap_or_else(|e| e.into_inner()) = Some(job_id.to_string());
+        slot.started(job_id);
     }
     Ok(json!({"job": job, "size_bytes": size}))
 }
@@ -376,22 +427,47 @@ async fn remove_model(hub: &Hub, args: &Value) -> Result<Value, String> {
         .filter(|(runtime, _)| matches!(*runtime, "llamacpp" | "vllm" | "ncm"))
         .map_or(model, |(_, id)| id);
     let listing = hub.call("models.local", json!({})).await?;
-    let row = listing["models"]
+    let rows: Vec<&Value> = listing["models"]
         .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["id"] == id))
-        .ok_or_else(|| format!("no local model {model}; list_local_models shows them"))?;
-    let confirm = &args["confirm"];
-    let echoed = confirm["repo"] == row["repo"]
-        && confirm["size_bytes"].as_u64().is_some()
-        && confirm["size_bytes"].as_u64() == row["size_bytes"].as_u64();
-    if !echoed {
+        .map(|rows| rows.iter().filter(|row| row["id"] == id).collect())
+        .unwrap_or_default();
+    if rows.is_empty() {
         return Err(format!(
-            "to remove {model}, pass confirm with the repo and size_bytes list_local_models \
-             reports for it: {{\"repo\": {}, \"size_bytes\": {}}}",
-            row["repo"], row["size_bytes"]
+            "no local model {model}; list_local_models shows them"
         ));
     }
-    hub.call("models.remove", json!({"model": model})).await
+    let confirm = &args["confirm"];
+    // Ids are file names, so two repositories can give the same one: the confirmed repo picks
+    // the row, and goes to the daemon so it removes that repository's files and no other's.
+    let row = rows.iter().find(|row| {
+        confirm["repo"] == row["repo"]
+            && confirm["size_bytes"].as_u64().is_some()
+            && confirm["size_bytes"].as_u64() == row["size_bytes"].as_u64()
+    });
+    let Some(row) = row else {
+        let choices: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{{\"repo\": {}, \"size_bytes\": {}}}",
+                    row["repo"], row["size_bytes"]
+                )
+            })
+            .collect();
+        return Err(format!(
+            "to remove {model}, pass confirm with the repo and size_bytes list_local_models \
+             reports for it: {}",
+            choices.join(" or ")
+        ));
+    };
+    let Some(repo) = row["repo"].as_str() else {
+        return Err(format!(
+            "{model} has no known repository, so it was not downloaded by Imperium; it is not \
+             removed here"
+        ));
+    };
+    hub.call("models.remove", json!({"model": model, "repo": repo}))
+        .await
 }
 
 async fn set_default_model(hub: &Hub, args: &Value) -> Result<Value, String> {
