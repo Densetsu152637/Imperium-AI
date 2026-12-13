@@ -618,6 +618,76 @@ async fn bad_input_gets_an_error_and_the_server_carries_on() {
     assert!(pong["result"].is_object());
 }
 
+/// `start_session`'s `harness` reaches `session.create`: a built-in profile starts a session
+/// whose root agent runs that Ratio package (the daemon's summary says which), and an unknown
+/// name is a tool error naming the profiles, with no session made.
+#[tokio::test]
+async fn a_session_starts_in_a_chosen_harness_and_an_unknown_one_is_refused() {
+    use imperium_protocol::methods::{SessionList, SessionListParams};
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let config = format!("{}[ratio]\nenabled = true\n", CONFIG.replace("{URL}", &url));
+    let endpoint = start_daemon(daemon_with(&config, data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let project = tempfile::tempdir().unwrap();
+    let dir = project.path().to_string_lossy().into_owned();
+
+    let (failed, error) = harness
+        .tool(
+            "start_session",
+            json!({"project_dir": dir, "harness": "no-such-harness"}),
+        )
+        .await;
+    assert!(failed);
+    let message = error["error"].as_str().unwrap();
+    assert!(message.contains("no-such-harness"), "{message}");
+    assert!(
+        message.contains("consul"),
+        "the profiles are listed: {message}"
+    );
+    // An external model names no file and no package outside `harness.offered` (the default is
+    // `std:*`, so the user's `user:consul` is not one): both are refused before a session exists.
+    for refused in ["/tmp/mine.ratio", "mine.ratio", "user:consul"] {
+        let (failed, error) = harness
+            .tool(
+                "start_session",
+                json!({"project_dir": dir, "harness": refused}),
+            )
+            .await;
+        assert!(failed, "{refused}");
+        let message = error["error"].as_str().unwrap();
+        assert!(message.contains("-32602"), "{refused}: {message}");
+    }
+    let mut user = user_client(&endpoint).await;
+    let listed = user
+        .call::<SessionList>(SessionListParams {})
+        .await
+        .unwrap();
+    assert!(listed.sessions.is_empty(), "no session was made");
+
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": dir, "harness": "consul"}),
+        )
+        .await;
+    assert_eq!(started["harness"], "consul");
+    let id = started["session_id"].as_str().unwrap();
+    let listed = user
+        .call::<SessionList>(SessionListParams {})
+        .await
+        .unwrap();
+    let summary = listed
+        .sessions
+        .iter()
+        .find(|s| s.session_id == id)
+        .expect("the session");
+    let running = summary.harness.as_ref().expect("its harness");
+    assert_eq!(running.name, "user:consul");
+    assert_eq!(running.profile.as_deref(), Some("consul"));
+    assert!(running.hash.is_some());
+}
+
 /// An MCP server whose `work` tool asks the session's model for a reply before it answers.
 async fn sampling_mcp_server() -> String {
     use axum::response::IntoResponse;

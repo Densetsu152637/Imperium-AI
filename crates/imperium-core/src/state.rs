@@ -122,6 +122,7 @@ mod create;
 mod environments;
 mod eval;
 mod extensions;
+pub(crate) mod harness;
 pub(crate) use extensions::plugin_switch;
 mod lifetime;
 mod memory_migration;
@@ -140,6 +141,9 @@ pub(crate) use workspaces::ROOT_SETTING as WORKSPACES_ROOT_SETTING;
 pub struct SessionOptions {
     /// Continue this earlier session (after a restart) instead of starting a new one.
     pub resume_id: Option<String>,
+    /// The harness the root agent runs (`session.create`'s `harness`): a profile, a package or
+    /// a `.ratio` file; `None`: what a resumed session recorded, else `harness.select`.
+    pub harness: Option<String>,
     /// Tools that run without asking.
     pub pre_approved: Vec<String>,
     pub launcher: Option<Arc<dyn imperium_engine::SessionLauncher>>,
@@ -419,6 +423,9 @@ pub struct DaemonState {
     sessions: Mutex<HashMap<String, Arc<Session>>>,
     /// Each session's environment and folders, by session id.
     placements: Mutex<HashMap<String, Placement>>,
+    /// What each session's root agent runs, as clients see it (`SessionSummary.harness`);
+    /// absent: the native loop.
+    harness_infos: Mutex<HashMap<String, imperium_protocol::methods::HarnessInfo>>,
     /// What the evaluation sessions recorded, by session id.
     evals: Mutex<HashMap<String, Arc<crate::eval::EvalRun>>>,
     /// Evaluation sessions may be made over loopback TCP, not only on the local socket.
@@ -600,6 +607,7 @@ impl DaemonState {
             secrets,
             sessions: Mutex::new(HashMap::new()),
             placements: Mutex::new(HashMap::new()),
+            harness_infos: Mutex::new(HashMap::new()),
             evals: Mutex::new(HashMap::new()),
             eval_tcp: std::sync::atomic::AtomicBool::new(false),
             environments,
@@ -1622,6 +1630,7 @@ fn summary(session: &Session) -> SessionSummary {
         pull_request_url: None,
         capped: None,
         reaches_further: false,
+        harness: None,
     }
 }
 

@@ -929,9 +929,13 @@ pub struct HarnessSettings {
     pub script_code_chars: u32,
     /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
     /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
-    /// configuration only. The rest of `[harness]` is the
-    /// aids above; `select` and `offered` join them when harness selection lands.
+    /// configuration only.
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// The harness new sessions run: `native` (or unset), a harness profile, a package name or
+    /// the absolute path of a `.ratio` file. Needs `ratio.enabled`; the user's own to set.
+    pub select: Option<String>,
+    /// The packages a model may name (patterns such as `std:*`), the user's own to set.
+    pub offered: Vec<String>,
 }
 
 impl Default for HarnessSettings {
@@ -966,6 +970,8 @@ impl Default for HarnessSettings {
             script_output_chars: 6000,
             script_code_chars: 20_000,
             settings: BTreeMap::new(),
+            select: None,
+            offered: vec!["std:*".into()],
         }
     }
 }
@@ -1011,12 +1017,163 @@ impl Default for AttachmentSettings {
 
 /// `[ratio]`: Ratio harnesses. Every key is the user's to set:
 /// an environment's `.imperium/config.toml` can only narrow it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RatioSettings {
     /// Whether a non-native harness may run at all, headless runs included. Off by default
     /// until RatioHost's security review.
     pub enabled: bool,
+    /// What happens at a package's trust sites (Ratio chapter 03): `allow`, `ask` or `deny`.
+    pub trust: RatioTrust,
+    /// Project folders whose `.imperium/harnesses/` are loaded (project packages arrive in a
+    /// later RatioHost stage; the list is read now so an environment cannot set it).
+    pub trusted_projects: Vec<PathBuf>,
+    /// Secrecy labels (Ratio chapter 03), opt-in.
+    pub secrets: RatioSecrets,
+    /// Path globs whose contents are secret.
+    pub secret_paths: Vec<String>,
+    /// Command prefixes whose output is secret.
+    pub secret_commands: Vec<String>,
+    /// `debug`, `info`, `warn` or `error`.
+    pub log_level: String,
+    /// The interpreter's limits for one turn of a harness.
+    pub limits: RatioLimits,
+    /// Packages a model writes during a session (Ratio chapter 07).
+    pub authored: RatioAuthored,
+    /// Most live harness positions streamed to a client per second (at most 60).
+    pub live_view_rate: u32,
+}
+
+impl Default for RatioSettings {
+    fn default() -> Self {
+        RatioSettings {
+            enabled: false,
+            trust: RatioTrust::Ask,
+            trusted_projects: Vec::new(),
+            secrets: RatioSecrets::default(),
+            secret_paths: Vec::new(),
+            secret_commands: Vec::new(),
+            log_level: "info".into(),
+            limits: RatioLimits::default(),
+            authored: RatioAuthored::default(),
+            live_view_rate: 10,
+        }
+    }
+}
+
+/// `ratio.trust`: what a trust site does, from the loosest to the strictest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RatioTrust {
+    Allow,
+    #[default]
+    Ask,
+    Deny,
+}
+
+impl RatioTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RatioTrust::Allow => "allow",
+            RatioTrust::Ask => "ask",
+            RatioTrust::Deny => "deny",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<RatioTrust> {
+        match text {
+            "allow" => Some(RatioTrust::Allow),
+            "ask" => Some(RatioTrust::Ask),
+            "deny" => Some(RatioTrust::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// `ratio.secrets`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioSecrets {
+    pub enabled: bool,
+}
+
+/// `ratio.limits`: an interpreter's limits for one turn (Ratio chapter 08). An environment can
+/// only lower each one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioLimits {
+    pub steps: u64,
+    pub heap_mb: u64,
+    pub call_depth: u64,
+    pub depth: u64,
+    pub width: u64,
+    pub tool_calls: u64,
+    pub min_reply_tokens: u64,
+}
+
+impl Default for RatioLimits {
+    fn default() -> Self {
+        RatioLimits {
+            steps: 5_000_000,
+            heap_mb: 64,
+            call_depth: 512,
+            depth: 8,
+            width: 16,
+            tool_calls: 500,
+            min_reply_tokens: 256,
+        }
+    }
+}
+
+impl RatioLimits {
+    /// Every limit by its key, for narrowing leaf by leaf.
+    pub fn entries_mut(&mut self) -> [(&'static str, &mut u64); 7] {
+        [
+            ("steps", &mut self.steps),
+            ("heap_mb", &mut self.heap_mb),
+            ("call_depth", &mut self.call_depth),
+            ("depth", &mut self.depth),
+            ("width", &mut self.width),
+            ("tool_calls", &mut self.tool_calls),
+            ("min_reply_tokens", &mut self.min_reply_tokens),
+        ]
+    }
+}
+
+/// `ratio.authored`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioAuthored {
+    pub enabled: bool,
+    pub contained_budget: RatioContainedBudget,
+}
+
+impl Default for RatioAuthored {
+    fn default() -> Self {
+        RatioAuthored {
+            enabled: true,
+            contained_budget: RatioContainedBudget::default(),
+        }
+    }
+}
+
+/// `ratio.authored.contained_budget`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioContainedBudget {
+    pub tokens: u64,
+    pub model_calls: u64,
+    pub wall_s: u64,
+}
+
+impl Default for RatioContainedBudget {
+    fn default() -> Self {
+        RatioContainedBudget {
+            tokens: 50_000,
+            model_calls: 20,
+            wall_s: 120,
+        }
+    }
 }
 
 /// `[sessions]`: how sessions are started, and when they are archived on their own (see

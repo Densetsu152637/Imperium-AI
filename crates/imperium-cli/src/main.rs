@@ -7,6 +7,7 @@ mod changes;
 mod chat;
 mod cloud;
 mod env;
+mod harness;
 mod initiative;
 mod lifetime;
 mod limits;
@@ -278,6 +279,12 @@ enum Command {
     Agents {
         #[command(subcommand)]
         command: AgentsCommand,
+    },
+    /// Ratio harnesses: list the packages and profiles a session can run, check one, or run
+    /// its tests. Read-only: packages are files under your configuration's harnesses folder.
+    Harness {
+        #[command(subcommand)]
+        command: HarnessCommand,
     },
     /// Run one task through the real agent loop without the daemon or the desktop, against any
     /// OpenAI-compatible model endpoint, and print the result (transcript, plan, token and
@@ -1052,6 +1059,28 @@ enum McpCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum HarnessCommand {
+    /// The packages (built-in, your folders, the ones Imperium ships) and harness profiles,
+    /// with which one each name runs.
+    List {
+        /// Print the daemon's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compile a profile, a package or a .ratio file and print what it is, or why it does not
+    /// compile.
+    Check {
+        /// A profile, a package (`consul`, `user:consul`, `std:default`) or a .ratio file.
+        name: String,
+    },
+    /// Run a package's test blocks against Ratio's scripted testing host (no model is called).
+    Test {
+        /// A package or a .ratio file.
+        name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum AgentsCommand {
     /// List the named agents from your agents folder and from plugins: name, source and what
     /// each is for. A project's own agent files load per session, for a trusted project only.
@@ -1355,6 +1384,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         },
         Command::Agents { command } => match command {
             AgentsCommand::List => agents::list(),
+        },
+        Command::Harness { command } => match command {
+            HarnessCommand::List { json } => harness::list(json),
+            HarnessCommand::Check { name } => harness::check(&name),
+            HarnessCommand::Test { name } => harness::test(&name),
         },
         Command::Api { command } => match command {
             ApiCommand::Status => api::status(),
