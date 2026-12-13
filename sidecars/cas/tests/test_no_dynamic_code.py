@@ -69,6 +69,9 @@ EXCEPTIONS = {
     "limits_macos.py": {"ctypes"},
     "limits_windows.py": {"ctypes"},
     "landlock.py": {"ctypes", "os", "open"},  # `os.open` of the interpreter and the roots
+    # Handles to files (`os.fdopen`, `os.O_*`) and the environment value; `subprocess` only
+    # for `TimeoutExpired`, which `Pool` catches. The broker itself is in the launcher (Rust).
+    "broker.py": {"os", "subprocess"},  # test_broker_uses_os_and_subprocess_narrowly
     "worker.py": {"os"},  # `os._exit`, `os.getpid` and `os.write` (test_worker_uses_os_narrowly)
     "limits_posix.py": {"open"},  # `/proc/self/statm` only, before the hook (test below)
 }
@@ -87,6 +90,7 @@ EXTRA_IMPORTS = {
     "limits_posix.py": {"resource", "signal", "sys"},
     "landlock.py": {"ctypes", "os", "sys"},
     "framing.py": {"json"},
+    "broker.py": {"os", "subprocess", "threading", "collections", "msvcrt"},
     "worker.py": {"os", "sys", "time"},
     "__main__.py": {"sys"},
     # Stage 3: the tools and the result printer use SymPy; the MCP front uses the SDK.
@@ -432,3 +436,29 @@ def test_the_stage_3_modules_exist_and_sympy_stays_in_three():
     assert scan("from sympy import solveset", "server.py") != []
     assert scan("import anyio", "server.py") == []
     assert scan("import anyio", "tools.py") != []
+
+
+def test_broker_uses_os_and_subprocess_narrowly():
+    """The broker's exemptions cover handle files and one exception class, nothing else."""
+    tree = ast.parse((PACKAGE / "broker.py").read_text(encoding="utf-8"))
+    used = {
+        (node.value.id, node.attr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+    }
+    assert {attr for name, attr in used if name == "os"} == {
+        "O_WRONLY",
+        "O_RDONLY",
+        "fdopen",
+        "environ",
+    }
+    assert {attr for name, attr in used if name == "subprocess"} == {"TimeoutExpired"}
+
+
+def test_the_broker_exemption_is_per_module():
+    assert scan("import os\nos.fdopen(1)", "broker.py") == []
+    assert scan("import subprocess", "broker.py") == []
+    assert scan("import os", "build.py") != []
+    assert scan("import subprocess", "tools.py") != []
+    assert scan("import ctypes", "broker.py") != []
+    assert scan("def f():\n    import msvcrt", "broker.py") != []  # R3 still applies

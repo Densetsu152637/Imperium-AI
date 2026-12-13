@@ -20,14 +20,17 @@ import subprocess
 import threading
 from collections import deque
 
+try:
+    import msvcrt  # Windows only: the broker exists only there
+except ImportError:  # pragma: no cover - other platforms never start a broker
+    msvcrt = None
+
 BROKER_ENV = "IMPERIUM_CAS_BROKER"
 REPLY_TIMEOUT = 30.0  # a reply that takes longer means the broker is gone
 
 
 def open_handle(handle: int, writable: bool):
     """A binary file on a handle value of this process (Windows)."""
-    import msvcrt  # noqa: PLC0415 - Windows only
-
     fd = msvcrt.open_osfhandle(handle, os.O_WRONLY if writable else os.O_RDONLY)
     return os.fdopen(fd, "wb" if writable else "rb")
 
