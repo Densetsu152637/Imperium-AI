@@ -2703,7 +2703,7 @@ async fn a_run_with_a_profile_that_sets_a_model_says_it_is_not_applied() {
     let notices = out["notices"].to_string();
     assert!(
         notices.contains(
-            "The profile pinned sets the model other:big, which a run does not apply: it runs on              the model --model names"
+            "The profile pinned sets the model other:big, which a run does not apply: it runs on the model --model names"
         ),
         "{notices}"
     );
