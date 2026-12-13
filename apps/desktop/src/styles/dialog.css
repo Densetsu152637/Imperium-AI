@@ -198,6 +198,18 @@
   grid-template-columns: minmax(0, 1fr);
 }
 
+/* A bare dialog lays out its own content; the close button sits in its top-right corner. */
+.settings-window.bare {
+  position: relative;
+}
+
+.settings-window.bare > .dialog-close-corner {
+  position: absolute;
+  top: var(--sp-2);
+  right: var(--sp-2);
+  z-index: var(--z-raised);
+}
+
 .settings-content {
   display: flex;
   flex-direction: column;

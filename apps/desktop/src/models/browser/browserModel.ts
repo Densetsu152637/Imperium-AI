@@ -32,7 +32,7 @@ export type Sort = NonNullable<HfSearchParams["sort"]>;
 /** What the filter bar holds. An empty query shows the recommendations instead of a search. */
 export type Filters = { query: string; library: Library; task: string; sort: Sort };
 
-export const DEFAULT_FILTERS: Filters = { query: "", library: "gguf", task: "", sort: "downloads" };
+export const DEFAULT_FILTERS: Filters = { query: "", library: "gguf", task: "", sort: "trending" };
 
 /** How many results one search asks for. */
 export const SEARCH_LIMIT = 40;
@@ -50,10 +50,14 @@ export const TASK_OPTIONS: { value: string; label: string }[] = [
   { value: "feature-extraction", label: "Embeddings" },
 ];
 
-export const SORT_OPTIONS: { value: Sort; label: string }[] = [
-  { value: "downloads", label: "Most downloaded" },
-  { value: "likes", label: "Most liked" },
-  { value: "trending", label: "Trending" },
+/**
+ * The sort choices. The Hub has no relevance order the daemon passes on, so *Best match* is the
+ * Hub's trending score (what people use now, among the names that match), and says so.
+ */
+export const SORT_OPTIONS: { value: Sort; label: string; description?: string }[] = [
+  { value: "trending", label: "Best match", description: "Matching names, trending on the Hub first" },
+  { value: "downloads", label: "Most downloads" },
+  { value: "likes", label: "Most likes" },
   { value: "updated", label: "Recently updated" },
 ];
 
@@ -244,6 +248,8 @@ export type VariantEstimate = {
   kv: number | null;
   /** Weights, KV cache (a fifth of the weights when unknown) and runtime overhead. */
   total: number;
+  /** The runtime overhead at this context (`overheadOf`). */
+  overhead: number;
   fit: Fit;
   /** With `gpu_experts_in_ram`, the layers whose experts stay in RAM (`--n-cpu-moe`). */
   moeLayers: number;
@@ -267,7 +273,7 @@ export function estimateVariant(variant: HfVariant, context: number, type: KvTyp
     ? // With an unknown KV cache the daemon falls back to its plain fit (no expert split): so does this.
       fitOf(variant.size_bytes, kv, budget, variant.runtime, linux, known === null ? null : expertsOf(variant), overhead)
     : { fit: variant.fit, moeLayers: variant.cpu_moe_layers ?? 0 };
-  return { kv: known, total, ...placed, estimate: known === null || variant.kv_estimate === "estimate" };
+  return { kv: known, total, overhead, ...placed, estimate: known === null || variant.kv_estimate === "estimate" };
 }
 
 /**
@@ -414,4 +420,138 @@ export function summaryFacts(model: HfModelSummary, now?: number): string {
 export function cardBody(text: string): string {
   const match = /^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(text);
   return (match ? text.slice(match[0].length) : text).trim();
+}
+
+// ---- The list, the download options and the memory strip ------------------------------------------
+
+/** One card of the results list: from a search result or from a recommendation. */
+export type ListItem = {
+  repo: string;
+  /** The repository's name without its owner, in bold. */
+  name: string;
+  owner: string;
+  /** One line under the owner: the recommendation's reason, else the task and the tags. */
+  line: string | null;
+  parameters: string | null;
+  downloads: number | null;
+  likes: number | null;
+  updated: string | null;
+  gated: boolean;
+  /** Recommended for this machine. */
+  recommended: boolean;
+};
+
+/** Tags that say nothing a card does not already show (the format, the licence, the region, base models). */
+const NOISE_TAG = /^(gguf|safetensors|region:|license:|base_model:|endpoints_compatible|autotrain_compatible|text-generation-inference|transformers|imatrix|conversational|arxiv:|dataset:|en$)/i;
+
+/** "Qwen/Qwen3-8B-GGUF" → name "Qwen3-8B-GGUF", owner "Qwen". */
+export function splitRepo(repo: string): { name: string; owner: string } {
+  const slash = repo.indexOf("/");
+  return slash < 0 ? { name: repo, owner: "" } : { name: repo.slice(slash + 1), owner: repo.slice(0, slash) };
+}
+
+/** The cards of a search, recommended ones marked. */
+export function searchItems(models: HfModelSummary[], recommendations: ModelRecommendation[], now?: number): ListItem[] {
+  return models.map((model) => {
+    const tags = model.tags.filter((tag) => !NOISE_TAG.test(tag)).slice(0, 4);
+    const line = [model.task, ...tags].filter(Boolean).join(" · ");
+    return {
+      repo: model.repo,
+      ...splitRepo(model.repo),
+      owner: model.author || splitRepo(model.repo).owner,
+      line: line || null,
+      parameters: parametersText(model.parameters),
+      downloads: model.downloads,
+      likes: model.likes,
+      updated: updatedText(model.updated, now),
+      gated: model.gated,
+      recommended: recommendations.some((rec) => rec.repo === model.repo),
+    };
+  });
+}
+
+/** The cards of "Recommended for this machine", one per repository. */
+export function recommendationItems(recommendations: ModelRecommendation[]): ListItem[] {
+  const seen = new Set<string>();
+  return recommendations.flatMap((rec) => {
+    if (seen.has(rec.repo)) return [];
+    seen.add(rec.repo);
+    return [
+      {
+        repo: rec.repo,
+        ...splitRepo(rec.repo),
+        line: rec.reason,
+        parameters: parametersText(rec.parameters),
+        downloads: null,
+        likes: null,
+        updated: null,
+        gated: false,
+        recommended: true,
+      },
+    ];
+  });
+}
+
+/** The list selection after an arrow key: one step, stopping at the ends; the first on the first press. */
+export function moveIndex(index: number, delta: 1 | -1, length: number): number {
+  if (length === 0) return -1;
+  if (index < 0) return delta > 0 ? 0 : length - 1;
+  return Math.min(length - 1, Math.max(0, index + delta));
+}
+
+/** The repository's Hugging Face page, or null for a name that is not `owner/name` (Hub text is untrusted). */
+export function hubUrl(repo: string): string | null {
+  return /^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/.test(repo) ? `https://huggingface.co/${repo}` : null;
+}
+
+/** A quantisation's compatibility line, its tone and its words: colour is never the only cue. */
+export function compatibility(fit: Fit, moeLayers = 0): { tone: "ok" | "experts" | "warn" | "cpu" | "danger"; text: string } {
+  switch (fit) {
+    case "gpu":
+      return { tone: "ok", text: "Full GPU offload possible" };
+    case "gpu_experts_in_ram":
+      return { tone: "experts", text: `Full GPU offload, experts in RAM (${moeLayers} layer${moeLayers === 1 ? "" : "s"})` };
+    case "partial":
+      return { tone: "warn", text: "Partial GPU offload possible" };
+    case "cpu":
+      return { tone: "cpu", text: "CPU only" };
+    case "none":
+      return { tone: "danger", text: "Likely too large for this machine" };
+  }
+}
+
+/**
+ * The memory strip of a quantisation: "Weights 16.5 GiB · KV cache 3.2 GiB at 64K (q8_0) · Runtime
+ * 1.5 GiB · Total 21.2 GiB". An unknown KV cache says so (the total counts the daemon's stand-in).
+ */
+export function memoryStrip(weights: number, estimate: Pick<VariantEstimate, "kv" | "overhead" | "total" | "estimate">, context: number, type: KvType): string {
+  const kv =
+    estimate.kv === null
+      ? `KV cache unknown at ${contextText(context)} (${type})`
+      : `KV cache ${bytesText(estimate.kv)} at ${contextText(context)} (${type}${estimate.estimate ? ", estimate" : ""})`;
+  return [`Weights ${bytesText(weights)}`, kv, `Runtime ${bytesText(estimate.overhead)}`, `Total ${bytesText(estimate.total)}`].join(" · ");
+}
+
+/** Where a quantisation's download stands: running, finished (here or found among the local models), failed, or not started. */
+export type VariantStatus =
+  | { kind: "idle" }
+  | { kind: "running"; job: DownloadJob }
+  | { kind: "failed"; job: DownloadJob }
+  | { kind: "done" };
+
+export function variantStatus(
+  jobs: DownloadJob[],
+  dismissed: ReadonlySet<string>,
+  local: { id: string; repo: string | null }[],
+  repo: string,
+  variant: Pick<HfVariant, "name" | "model_id">,
+): VariantStatus {
+  const mine = jobs.filter((job) => job.repo === repo && job.variant.toLowerCase() === variant.name.toLowerCase());
+  const running = mine.find((job) => job.state === "running");
+  if (running) return { kind: "running", job: running };
+  if (mine.some((job) => job.state === "done") || local.some((row) => row.id === variant.model_id && (row.repo === null || row.repo === repo))) {
+    return { kind: "done" };
+  }
+  const failed = [...mine].reverse().find((job) => job.state === "failed" && !dismissed.has(job.job_id));
+  return failed ? { kind: "failed", job: failed } : { kind: "idle" };
 }

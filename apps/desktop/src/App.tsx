@@ -1978,7 +1978,16 @@ export function App() {
         />
       )}
       {showModelBrowser && (
-        <ModelBrowser client={client} listing={localModels} onClose={() => setShowModelBrowser(false)} onLocalChanged={refreshModels} />
+        <ModelBrowser
+          client={client}
+          listing={localModels}
+          onClose={() => setShowModelBrowser(false)}
+          onLocalChanged={refreshModels}
+          onOpenLocalModels={() => {
+            setShowModelBrowser(false);
+            openLocalModels();
+          }}
+        />
       )}
       {modelDialog && (
         <ModelConfigDialog
