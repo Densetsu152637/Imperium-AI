@@ -26,4 +26,7 @@ guard="$(grep -nF 'FileExists} "$INSTDIR\imperium-desktop.exe"' "$hooks" | head 
 free="$(grep -n 'insertmacro ImperiumFreeAll' "$hooks" | head -1 | cut -d: -f1 || true)"
 { [ -n "$guard" ] && [ -n "$free" ] && [ "$free" -gt "$guard" ]; } ||
   fail "frees the binaries outside the existing-install guard"
+for n in 0 1 2; do
+  grep -q "StrCpy \$ImperiumAside$n \"!\"" "$hooks" || fail "does not initialise \$ImperiumAside$n before the rename"
+done
 exit "$status"

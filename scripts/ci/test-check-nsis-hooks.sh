@@ -25,4 +25,9 @@ grep -q 'roll back the bundled imperium.exe' <<<"$out" || { echo "wrong failure:
 if out="$(bash scripts/ci/check-nsis-hooks.sh "$work/unguarded.nsh" 2>&1)"; then
   echo "the check passed hooks that free binaries outside the guard" >&2; exit 1
 fi
+grep -v 'StrCpy \$ImperiumAside1 "!"' apps/desktop/src-tauri/windows/hooks.nsh > "$work/noinit.nsh"
+if out="$(bash scripts/ci/check-nsis-hooks.sh "$work/noinit.nsh" 2>&1)"; then
+  echo "the check passed hooks that leave a rollback variable uninitialised" >&2; exit 1
+fi
+grep -q 'initialise .ImperiumAside1' <<<"$out" || { echo "wrong failure: $out" >&2; exit 1; }
 echo "check-nsis-hooks tests passed"

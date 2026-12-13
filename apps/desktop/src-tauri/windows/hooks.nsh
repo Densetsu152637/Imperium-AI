@@ -10,10 +10,11 @@
 ; Every shipped binary (the sidecars in tauri.conf's externalBin: imperium-core, imperium,
 ; imperium-script) must be replaced. A process the app does not own can hold one open: an MCP
 ; client runs `imperium mcp-serve` from this folder. Windows will not overwrite a running
-; executable but lets it be renamed, so a binary that cannot be deleted is renamed aside
-; (<name>.exe.stale) and the installer writes the new file under the old name. The running
-; process keeps the stale copy until it exits, so MCP clients must reconnect after an update;
-; the stale copies are deleted at the next install (or on reboot). scripts/ci/check-nsis-hooks.sh
+; executable but lets it be renamed, so over an existing install every shipped binary is first
+; renamed aside (<name>.exe.stale, or .stale1 and so on; all or none) and the installer writes the
+; new files under the old names. The running process keeps its renamed copy until it exits, so MCP
+; clients must reconnect after an update; the stale copies are deleted once the files are freed,
+; at the next install, at uninstall or on reboot. scripts/ci/check-nsis-hooks.sh
 ; fails CI when a shipped binary is missing from this list.
 
 ; Where each sidecar was renamed to: the suffix after ".stale" ("" for the plain name), or "!" when
@@ -66,6 +67,10 @@ Var ImperiumAside2
   Push $R1
   Push $R2
   StrCpy $R2 ""
+  ; Not moved yet: a call skipped after an earlier failure must not look moved to the rollback.
+  StrCpy $ImperiumAside0 "!"
+  StrCpy $ImperiumAside1 "!"
+  StrCpy $ImperiumAside2 "!"
   !insertmacro ImperiumAside "imperium-core" $ImperiumAside0
   ${If} $R2 == ""
     !insertmacro ImperiumAside "imperium" $ImperiumAside1
