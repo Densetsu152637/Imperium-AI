@@ -73,33 +73,38 @@ jobs:
       - name: "(c) host: pinning verifier against the test server"
         run: cargo test -p ph0-core -p ph0-test-server
       - name: "(f) rustls + provider for aarch64-linux-android"
+        if: ${{ !cancelled() }}
         run: |
           bin="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_aarch64_linux_android="$bin/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$bin/llvm-ar"
           cargo build -p ph0-core --target aarch64-linux-android
-          echo "ring in the app graph for this target:"; cargo tree -p ph0-spike --target aarch64-linux-android -e normal -i ring 2>&1 | head -5
-          echo "aws-lc-rs in the app graph:"; cargo tree -p ph0-spike --target aarch64-linux-android -e normal -i aws-lc-rs 2>&1 | head -3
+          bash ci/graph.sh aarch64-linux-android
       - name: "(f) rustls + provider for x86_64-linux-android"
+        if: ${{ !cancelled() }}
         run: |
           bin="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CC_x86_64_linux_android="$bin/x86_64-linux-android24-clang"
           export AR_x86_64_linux_android="$bin/llvm-ar"
           cargo build -p ph0-core --target x86_64-linux-android
       - name: Start the self-signed WSS test server
+        if: ${{ !cancelled() }}
         run: bash ci/start-server.sh ci-out
       - name: "(e) build the APK (compiles barcode-scanner, notification, biometric)"
+        if: ${{ !cancelled() }}
         run: |
           npx tauri android init --ci
           npx tauri android build --ci --debug --apk --target aarch64 --target x86_64
           find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -exec ls -l {} \;
       - name: Enable KVM
+        if: ${{ !cancelled() }}
         working-directory: .
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Launch on the emulator and run the self-test
+        if: ${{ !cancelled() }}
         uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 34
@@ -178,15 +183,18 @@ jobs:
       - name: "(c) host: pinning verifier against the test server"
         run: cargo test -p ph0-core -p ph0-test-server
       - name: "(f) rustls + provider for aarch64-apple-ios"
+        if: ${{ !cancelled() }}
         run: |
           cargo build -p ph0-core --target aarch64-apple-ios
-          echo "ring in the app graph for this target:"; cargo tree -p ph0-spike --target aarch64-apple-ios -e normal -i ring 2>&1 | head -5
-          echo "aws-lc-rs in the app graph:"; cargo tree -p ph0-spike --target aarch64-apple-ios -e normal -i aws-lc-rs 2>&1 | head -3
+          bash ci/graph.sh aarch64-apple-ios
       - name: "(f) rustls + provider for aarch64-apple-ios-sim"
+        if: ${{ !cancelled() }}
         run: cargo build -p ph0-core --target aarch64-apple-ios-sim
       - name: Start the self-signed WSS test server
+        if: ${{ !cancelled() }}
         run: bash ci/start-server.sh ci-out
       - name: "(e) build the simulator app (compiles barcode-scanner, notification, biometric)"
+        if: ${{ !cancelled() }}
         run: |
           npx tauri ios init --ci
           npx tauri ios build --ci --debug --target aarch64-sim
@@ -194,6 +202,7 @@ jobs:
           echo "app: $app"
           [[ -n "$app" ]] && echo "PH0_APP=$PWD/$app" >> "$GITHUB_ENV"
       - name: Launch on the simulator and run the self-test
+        if: ${{ !cancelled() }}
         run: bash ci/ios-run.sh "$PH0_APP"
       - name: "(a) React page renders"
         if: always()
