@@ -589,6 +589,67 @@ async fn a_session_followed_twice_sends_each_event_once() {
     assert_eq!(seen, 1, "each event is sent once per connection");
 }
 
+/// A reconnecting phone passes the count of events it holds as `after` and receives only the
+/// newer ones; no cursor returns everything, a cursor past the end returns nothing.
+#[tokio::test]
+async fn subscribe_after_returns_only_newer_history() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings(
+            "127.0.0.1:0",
+            "[models]
+default = \"fake:m\"
+[endpoints.fake]
+             base_url = \"http://127.0.0.1:9/v1\"
+[workflow]
+enabled = false",
+        ),
+        None,
+    );
+    let (session, _) = daemon
+        .create_session(&project.path().display().to_string(), None)
+        .unwrap();
+    let id = session.id().to_string();
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let token = pair(&daemon, address).await;
+    let (mut phone, _) = connect_recorded(address, &token).await;
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    for _ in 0..3 {
+        session.notify(imperium_protocol::session::SessionEvent::BrowserControl { user: true });
+    }
+    let mut request = 1;
+    let mut history = |params: Value| {
+        request += 1;
+        (request, params)
+    };
+    let mut lengths = Vec::new();
+    for params in [
+        json!({"session_id": id}),
+        json!({"session_id": id, "after": 0}),
+        json!({"session_id": id, "after": 2}),
+        json!({"session_id": id, "after": 1000}),
+    ] {
+        let (number, params) = history(params);
+        send(&mut phone, number, "session.subscribe", params).await;
+        let reply = next(&mut phone, Some(number), None).await;
+        lengths.push(reply["result"]["history"].as_array().expect("history").len());
+    }
+    let all = lengths[0];
+    assert!(all >= 3, "the three notified events are in the history: {all}");
+    assert_eq!(lengths[1], all, "after 0 is everything");
+    assert_eq!(lengths[2], all - 2, "after 2 skips the two held events");
+    assert_eq!(lengths[3], 0, "a cursor past the end returns nothing");
+}
+
 /// Sends `POST /pair` with the given `Host` over a raw connection; the status line's code.
 async fn pair_with_host(address: std::net::SocketAddr, host: &str, code: &str) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
