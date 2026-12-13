@@ -11,4 +11,9 @@ if out="$(bash scripts/ci/check-nsis-hooks.sh "$work/hooks.nsh" 2>&1)"; then
   echo "the check passed hooks that leave imperium.exe unreplaced" >&2; exit 1
 fi
 grep -q 'bundled imperium.exe' <<<"$out" || { echo "wrong failure: $out" >&2; exit 1; }
+grep -v 'ImperiumVerifyBinary "imperium-script"$' apps/desktop/src-tauri/windows/hooks.nsh > "$work/noverify.nsh"
+if out="$(bash scripts/ci/check-nsis-hooks.sh "$work/noverify.nsh" 2>&1)"; then
+  echo "the check passed hooks that do not verify imperium-script.exe" >&2; exit 1
+fi
+grep -q 'verify the bundled imperium-script.exe' <<<"$out" || { echo "wrong failure: $out" >&2; exit 1; }
 echo "check-nsis-hooks tests passed"

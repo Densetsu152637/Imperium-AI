@@ -16,17 +16,54 @@
 ; the stale copies are deleted at the next install (or on reboot). scripts/ci/check-nsis-hooks.sh
 ; fails CI when a shipped binary is missing from this list.
 
-; Makes room for a new $INSTDIR\<name>.exe: deletes the old file, else renames it aside.
+; Makes room for a new $INSTDIR\<name>.exe: deletes the old file, else renames it aside under the
+; first free name <name>.exe.stale, .stale1, ... (an earlier one may still be held by a client).
+; Aborts the install when the old file can be neither deleted nor renamed, so an update never
+; completes with the old binary in place.
 !macro ImperiumFreeBinary name
-  Delete "$INSTDIR\${name}.exe.stale"
+  Push $R0
+  Push $R1
+  StrCpy $R1 0
+  Delete "$INSTDIR\${name}.exe"
   ${If} ${FileExists} "$INSTDIR\${name}.exe"
-    Delete "$INSTDIR\${name}.exe"
-    ${If} ${FileExists} "$INSTDIR\${name}.exe"
-      Rename "$INSTDIR\${name}.exe" "$INSTDIR\${name}.exe.stale"
-      Delete /REBOOTOK "$INSTDIR\${name}.exe.stale"
-      DetailPrint "${name}.exe is in use; replaced it and left the running copy to exit. Reconnect MCP clients after the update."
-    ${EndIf}
+    StrCpy $R0 ""
+    ${Do}
+      Delete "$INSTDIR\${name}.exe.stale$R0"
+      ClearErrors
+      Rename "$INSTDIR\${name}.exe" "$INSTDIR\${name}.exe.stale$R0"
+      ${IfNot} ${Errors}
+        ${Break}
+      ${EndIf}
+      IntOp $R1 $R1 + 1
+      ${If} $R1 > 20
+        MessageBox MB_OK|MB_ICONSTOP "${name}.exe is in use and cannot be replaced. Close programs running it (MCP clients, terminals) and run the update again." /SD IDOK
+        Abort "${name}.exe could not be replaced"
+      ${EndIf}
+      StrCpy $R0 $R1
+    ${Loop}
+    Delete /REBOOTOK "$INSTDIR\${name}.exe.stale$R0"
+    DetailPrint "${name}.exe was in use; renamed the running copy aside."
   ${EndIf}
+  Pop $R1
+  Pop $R0
+!macroend
+
+; Verifies the install wrote a new $INSTDIR\<name>.exe (the old one was removed or renamed away
+; before the files were copied, so a file here is the new build) and warns when a running
+; process still holds a renamed copy of the old one.
+!macro ImperiumVerifyBinary name
+  ${IfNot} ${FileExists} "$INSTDIR\${name}.exe"
+    MessageBox MB_OK|MB_ICONSTOP "The update did not install ${name}.exe." /SD IDOK
+    SetErrors
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${name}.exe.stale*"
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${name}.exe was running during the update. The new version is installed, but programs still running the old one (such as MCP clients) must be restarted or reconnected." /SD IDOK
+  ${EndIf}
+!macroend
+
+; Removes renamed-aside copies left by earlier updates (those still running stay for a reboot).
+!macro ImperiumDeleteStale
+  Delete /REBOOTOK "$INSTDIR\*.exe.stale*"
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
@@ -36,6 +73,7 @@
   !insertmacro ImperiumFreeBinary "imperium-core"
   !insertmacro ImperiumFreeBinary "imperium"
   !insertmacro ImperiumFreeBinary "imperium-script"
+  !insertmacro ImperiumDeleteStale
   ; Only over an existing Imperium install, so a folder shared with other things is left alone.
   ${If} ${FileExists} "$INSTDIR\imperium-desktop.exe"
     RMDir /r "$INSTDIR\mods"
@@ -45,7 +83,14 @@
   ${EndIf}
 !macroend
 
+!macro NSIS_HOOK_POSTINSTALL
+  !insertmacro ImperiumVerifyBinary "imperium-core"
+  !insertmacro ImperiumVerifyBinary "imperium"
+  !insertmacro ImperiumVerifyBinary "imperium-script"
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro ImperiumDeleteStale
   nsExec::Exec 'taskkill /F /T /IM imperium-script.exe'
   nsExec::Exec 'taskkill /F /T /IM imperium-core.exe'
   nsExec::Exec 'taskkill /F /T /IM imperiumd.exe'

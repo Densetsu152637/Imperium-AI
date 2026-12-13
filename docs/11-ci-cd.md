@@ -388,8 +388,10 @@ Losing the key means installed apps can no longer update, so keep a copy outside
   the user's settings and data are left alone.
   Every shipped binary is replaced, including one a running process holds open: an MCP client
   that started `imperium mcp-serve` from the install folder keeps the old `imperium.exe` open, so
-  the hooks rename a binary they cannot delete aside (`<name>.exe.stale`, removed at the next
-  install or on reboot) and the installer writes the new one. **MCP clients must reconnect (restart
+  the hooks rename a binary they cannot delete aside (`<name>.exe.stale`, or `.stale1` and so on; removed at the next
+  install, at uninstall or on reboot), and the installer writes the new one. If a binary can be
+  neither deleted nor renamed the install aborts with a message, and after the copy the hooks verify
+  each sidecar was written and warn when a running process still holds the old one. **MCP clients must reconnect (restart
   their `imperium mcp-serve`) after an update** to get the new tool set.
   `scripts/ci/check-nsis-hooks.sh` (tested by `test-check-nsis-hooks.sh` in CI) fails when a
   sidecar in `build-desktop.sh` is missing from the hooks.

@@ -17,5 +17,11 @@ grep -q 'Rename "\$INSTDIR\\${name}.exe"' "$hooks" || {
 for bin in "${bins[@]}"; do
   grep -q "insertmacro ImperiumFreeBinary \"$bin\"" "$hooks" || {
     echo "::error::$hooks does not replace the bundled $bin.exe when it is running" >&2; status=1; }
+  grep -q "insertmacro ImperiumVerifyBinary \"$bin\"" "$hooks" || {
+    echo "::error::$hooks does not verify the bundled $bin.exe after install" >&2; status=1; }
 done
+grep -q 'Abort ' "$hooks" || {
+  echo "::error::$hooks does not abort when a binary cannot be freed" >&2; status=1; }
+grep -q 'insertmacro ImperiumDeleteStale' "$hooks" || {
+  echo "::error::$hooks does not remove leftover .stale copies" >&2; status=1; }
 exit "$status"
