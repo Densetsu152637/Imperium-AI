@@ -502,7 +502,10 @@ You review code. Report only problems you can point to ...
   `<config>/agents/` or a built-in one; a plugin's or project's is ignored with a notice. The
   built-in profiles are named after the packages Imperium ships (`emperor`, `consul`, `aedile`,
   `apparitor`, `quaestor`), each `harness: ratio:user:<name>`; a file of yours of the same name
-  replaces one. For example:
+  that sets a `harness` replaces one, and one that does not (a plain subagent) cannot: those names
+  are reserved, so it never turns `--harness consul` into a native run. A selected profile's
+  `model`, `tools` and body apply to the session's root as they do to a subagent
+  ([03](03-agent-engine.md#ratio-harness-selection-implemented)). For example:
 
   ```markdown
   ---

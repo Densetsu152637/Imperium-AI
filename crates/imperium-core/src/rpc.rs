@@ -2321,8 +2321,10 @@ mod tests {
     }
 
     /// Choosing the loop a session runs is the user's own call: an agent's command, a mod's page,
-    /// a paired phone or the MCP bridge (no local-socket peer of the user's) cannot pick a
-    /// harness at creation, switch one, or read a package's source; listing stays open.
+    /// a paired phone or any caller that is not the user's own process cannot pick a harness at
+    /// creation, switch one, or read a package's source; listing stays open. (`imperium mcp
+    /// serve` is the user's own local-socket process and passes this check; its `start_session`
+    /// limits `harness` to profiles and offered packages itself.)
     #[tokio::test]
     async fn only_the_user_selects_a_harness() {
         let home = tempfile::tempdir().unwrap();

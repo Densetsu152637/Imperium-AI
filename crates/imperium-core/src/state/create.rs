@@ -1478,7 +1478,14 @@ impl DaemonState {
         ),
         CreateError,
     > {
-        if !settings.ratio.enabled {
+        let choice = crate::harnesses::select(
+            spec,
+            &self.harness_profiles(),
+            &settings.harness.settings,
+            self.paths.config_dir(),
+        )
+        .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
+        if matches!(choice, crate::harnesses::Choice::Ratio(_)) && !settings.ratio.enabled {
             let why = if self.settings().ratio.enabled {
                 "the environment's .imperium/config.toml turns `ratio.enabled` off"
             } else {
@@ -1489,13 +1496,6 @@ impl DaemonState {
                 "--harness {spec} was refused: {why}"
             )));
         }
-        let choice = crate::harnesses::select(
-            spec,
-            &self.harness_profiles(),
-            &settings.harness.settings,
-            self.paths.config_dir(),
-        )
-        .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
         let agent = choice.agent().cloned();
         let crate::harnesses::Choice::Ratio(selection) = choice else {
             return Ok((None, agent));

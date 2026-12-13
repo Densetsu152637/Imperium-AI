@@ -1461,8 +1461,25 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
 - **Where.** `imperium run --harness` (or `--profile`); `session.create`'s `harness`;
   `session.control` `set_harness`; `harness.select` for sessions a person starts. Selecting a
   harness other than `native` through `session.create` or `set_harness` is the user's own call
-  (`-32005` to an agent's command, a mod's page, a paired phone or the MCP bridge), and so is
-  `config.set` of `ratio.*` and `harness.*` (`-32005`).
+  (`-32005` to an agent's command, a mod's page or a paired phone), and so is `config.set` of
+  `ratio.*` and `harness.*` (`-32005`). `imperium mcp serve` is the user's own local-socket
+  process, so its `start_session` `harness` is not refused for that; it takes only `native`, a
+  profile or a package `harness.offered` lists, and refuses a file or any other package with
+  invalid params (`-32602`), because its caller is an external model.
+- **What a profile carries.** A selected profile's `model`, `tools` and body keep their meaning
+  (narrowing only): with `session.create`, `--harness` or `--profile`, the session's root takes
+  the profile's model (when the caller names none), only the tools the profile lists (as a
+  subagent of that file would) and its body after the engine's own instructions, which a Ratio
+  entry reads through `context.system_default`. An ordinary agent file selected by name is the
+  native loop with that file applied. `set_harness` refuses a profile that carries `tools`,
+  instructions or a `model`, because a running session cannot take them in part; start a session
+  with it instead. `imperium run` takes its model from `--model`, so a profile's `model` is not
+  applied there. The built-in profiles carry none of the three.
+- **Profile names.** The names of the built-in profiles are reserved: a plain agent file
+  (no `harness` field) named `consul` does not replace the profile `consul` (it stays a subagent,
+  and the daemon logs why); a file with a `harness` field does replace it.
+- **Refusals leave nothing behind.** A harness a caller names is checked before a worktree, a
+  branch, a scratch folder or a browser is made.
 - **Pinning.** A selection is compiled once; that program runs until the user selects again,
   whatever happens to the files (`harnesses.list` shows the newer hash). `set_harness` takes
   effect at the next turn and is refused while a turn runs (`-32006`); its result has the new and
@@ -1475,7 +1492,12 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   ([06](06-extensibility.md#named-agents-implemented)).
 - **Offered packages.** A model may name only packages `harness.offered` matches, never a file or
   a profile (`crate::harnesses::resolve_offered`); the model-facing tools that use it arrive with
-  dispatch.
+  dispatch. `start_session`'s `harness` of the MCP bridge follows the same limit.
+- **Deferred to RH-4b.** Redaction at the daemon boundary with `k_redact`, the per-user tape key,
+  the `openat` walk of a package's folders, a `ModelCallCompleted` event per harness model call
+  (and aliases priced from their own card) are not in this stage. `--print-prompt --harness
+  emperor` waits for a Ratio release that finds an entry by package (Emperor is refused until
+  then).
 - **Read-only methods.** `harnesses.list` (packages with source, hash, whether it runs or is
   replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).

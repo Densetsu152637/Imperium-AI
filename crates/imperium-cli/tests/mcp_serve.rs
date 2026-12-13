@@ -645,6 +645,19 @@ async fn a_session_starts_in_a_chosen_harness_and_an_unknown_one_is_refused() {
         message.contains("consul"),
         "the profiles are listed: {message}"
     );
+    // An external model names no file and no package outside `harness.offered` (the default is
+    // `std:*`, so the user's `user:consul` is not one): both are refused before a session exists.
+    for refused in ["/tmp/mine.ratio", "mine.ratio", "user:consul"] {
+        let (failed, error) = harness
+            .tool(
+                "start_session",
+                json!({"project_dir": dir, "harness": refused}),
+            )
+            .await;
+        assert!(failed, "{refused}");
+        let message = error["error"].as_str().unwrap();
+        assert!(message.contains("-32602"), "{refused}: {message}");
+    }
     let mut user = user_client(&endpoint).await;
     let listed = user
         .call::<SessionList>(SessionListParams {})
