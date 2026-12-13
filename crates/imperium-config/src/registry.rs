@@ -327,6 +327,10 @@ pub static SETTINGS: &[SettingDef] = &[
     def("harness.adaptive_effort", "Adaptive reasoning effort", Bool, "Think at low effort on a model call that follows a tool result that worked, and at the session's effort on the first call of a turn and after a failure. Off sends the session's effort on every call."),
     choice("harness.tool_loading", "Reach tools on demand", HARNESS_MODE, "Offer the agent a small fixed list (the file and command tools, tool_search and call_tool) and let it find and run every other tool by name, instead of sending every tool's schema on every call. auto: only when the agent's model runs on this machine. Off by default."),
     choice("harness.task_scope", "Scope context to the task", HARNESS_MODE, "Tag what each plan step or finished subagent task loads, so that material can leave the conversation when the task ends. auto: only when the agent's model runs on this machine. Off by default; off leaves the conversation unchanged."),
+    def("harness.task_scope_summary_tokens", "Scope summary size (tokens)", Integer, "Most tokens the summary that replaces a finished task's tool results may take."),
+    def("harness.task_scope_min_tokens", "Smallest scope to eject (tokens)", Integer, "A finished task whose tool results are smaller than this stays in the conversation: a summary would save little."),
+    def("harness.task_scope_store_mib", "Scope store size (MiB)", Integer, "Most MiB the scope store may take for one session. Only your own configuration sets it."),
+    def("harness.task_scope_max_mib", "Largest scope (MiB)", Integer, "Most MiB one finished task's results may take in the scope store; a larger one is not ejected. Never more than the whole store."),
     def("harness.result_spill", "Save large tool results to a file", Bool, "When a tool result is too large for the conversation (a sixteenth of the agent's context window, never below the minimum), save it to a file in the session's results folder and show the agent its first and last lines and the path, so it reads ranges with read_file or searches with grep. Applies to every agent. Off keeps results in the conversation."),
     def("harness.result_spill_min_chars", "Large result minimum (characters)", Integer, "The fewest characters of a tool result kept whole in the conversation before it is saved to a file, whatever the context window."),
     def("harness.clear_stale_results", "Clear stale tool results first", Bool, "When a conversation reaches the compaction threshold, first replace the results of file reads, searches and fetches from older turns with a short stub (the call and its arguments stay), and skip the summary when that frees enough room. Nothing changes below the threshold."),
@@ -1815,5 +1819,28 @@ worktree_dir = 'relative'
                 format!("{folder}/{{repo}}/{{branch}}")
             );
         }
+    }
+
+    /// The task-scope sizes read and write through `config get/set`, and an agent cannot change
+    /// them or `harness.task_scope` (a setting outside the agent list is the user's).
+    #[test]
+    fn the_task_scope_sizes_round_trip_and_are_the_users_alone() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        for (key, default) in [
+            ("harness.task_scope_summary_tokens", 300),
+            ("harness.task_scope_min_tokens", 1500),
+            ("harness.task_scope_store_mib", 512),
+            ("harness.task_scope_max_mib", 64),
+        ] {
+            assert_eq!(entry(&paths, key, &[]).value, Json::from(default), "{key}");
+            let set = set_user_setting(&paths, key, &Json::from(7), []).unwrap();
+            assert_eq!(set.value, Json::from(7), "{key}");
+            assert_eq!(entry(&paths, key, &[]).value, Json::from(7), "{key}");
+            set_user_setting(&paths, key, &Json::Null, []).unwrap();
+            assert_eq!(entry(&paths, key, &[]).value, Json::from(default), "{key}");
+            assert!(imperium_policy::settings::user_only(key), "{key}");
+        }
+        assert!(imperium_policy::settings::user_only("harness.task_scope"));
     }
 }

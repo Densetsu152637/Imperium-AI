@@ -21,7 +21,15 @@ impl Agent {
 
     /// This agent's part of the session's scope store.
     pub(super) fn scope_store(&self) -> ScopeStore {
-        ScopeStore::at(self.shared.scopes_dir.clone()).for_agent(self.scope_agent())
+        let limits = self.scope_limits();
+        ScopeStore::at(self.shared.scopes_dir.clone())
+            .with_limits(limits.store_bytes, limits.scope_bytes)
+            .for_agent(self.scope_agent())
+    }
+
+    /// The sizes that bound this agent's ejection (`harness.task_scope_*`).
+    fn scope_limits(&self) -> scope_eject::ScopeLimits {
+        scope_eject::ScopeLimits::from_settings(&self.shared.harness)
     }
 
     /// Whether a tool result is one this agent's ejection wrote (a stub or a summary block of a
@@ -92,7 +100,12 @@ impl Agent {
         };
         // The summary is written by the agent's own model, when it may read the material.
         let own = self.model.clone();
-        let model = match scope_eject::decide(&material, &scope.title, &[&own]) {
+        let model = match scope_eject::decide(
+            &material,
+            &scope.title,
+            &[&own],
+            self.scope_limits().min_tokens,
+        ) {
             Verdict::Keep => {
                 self.scopes.hold(id, None);
                 return;
@@ -108,7 +121,7 @@ impl Agent {
         let request = scope_eject::summary_request(
             &scope.title,
             &material.parts,
-            scope_eject::SUMMARY_WORDS,
+            self.scope_limits().summary_words(),
             scope_eject::material_chars(model.context_window),
         );
         let failure = match self.complete_summary(&model, &request).await {
@@ -168,6 +181,7 @@ impl Agent {
             labels: &labels,
             untrusted: material.untrusted(),
             text: summary,
+            max_tokens: self.scope_limits().summary_tokens,
             files: &material.files,
         });
         scope_eject::apply(&mut self.messages, &material.indices, &block, &id);
@@ -181,7 +195,7 @@ impl Agent {
             outcome,
             &labels,
             material.untrusted(),
-            &scope_eject::clean_summary(summary),
+            &scope_eject::clean_summary(summary, self.scope_limits().summary_tokens),
         ));
         // The prompt changed from the first replaced result: the reported size no longer holds.
         self.last_reported = None;
