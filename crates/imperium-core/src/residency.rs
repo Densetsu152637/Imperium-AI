@@ -901,10 +901,9 @@ mod tests {
         assert_eq!(supervisor.loaded()[0].cpu_moe_layers, 4);
         let seen = drain(&mut moves);
         assert!(
-            !seen.iter().any(|(_, reason)| matches!(
-                reason,
-                Reason::ExpertsToRam | Reason::ExpertsToGpu
-            )),
+            !seen
+                .iter()
+                .any(|(_, reason)| matches!(reason, Reason::ExpertsToRam | Reason::ExpertsToGpu)),
             "{seen:?}"
         );
     }

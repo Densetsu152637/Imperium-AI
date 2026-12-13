@@ -281,6 +281,16 @@ pub struct HardwareInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub download_dir_free_bytes: Option<u64>,
+    /// The budget a model to download is judged against (`models.hf_files` and
+    /// `models.recommend` use exactly this): the total VRAM of the GPUs models are planned on,
+    /// and the total RAM less `runtime.llamacpp.ram_headroom_mb`, not net of what is loaded.
+    /// With `unified_memory` the GPU shares the RAM figure and the VRAM figure is not used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub budget_total_vram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub budget_total_ram_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

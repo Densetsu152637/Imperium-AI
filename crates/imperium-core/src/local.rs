@@ -358,6 +358,15 @@ impl LocalRuntime {
         }
         listing.local_enabled = settings.models.local.enabled;
         listing.enabled = !listing.configured_folders.is_empty() || !listing.models.is_empty();
+        if let Some(hardware) = listing.hardware.as_mut() {
+            // What a download is judged against, as `models.hf_files` judges it.
+            let total = Budget::total(
+                &self.hardware,
+                settings.runtime.llamacpp.ram_headroom_mb * 1024 * 1024,
+            );
+            hardware.budget_total_vram_bytes = Some(total.vram_bytes);
+            hardware.budget_total_ram_bytes = Some(total.ram_bytes);
+        }
         listing
     }
 
@@ -508,6 +517,9 @@ impl LocalRuntime {
                 budget_ram_bytes: budget.ram_bytes,
                 // Filled by `models.local` (`rpc/models.rs`), which reads the disk.
                 download_dir_free_bytes: None,
+                // Filled by `listing_with`, which has the headroom.
+                budget_total_vram_bytes: None,
+                budget_total_ram_bytes: None,
             }),
             runtime: Some(RuntimeInfo {
                 pack,
