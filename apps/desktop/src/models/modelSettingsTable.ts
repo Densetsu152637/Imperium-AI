@@ -134,6 +134,14 @@ export const LOCAL_SETTINGS: readonly SettingSpec<LocalKey>[] = [
     llamacppOnly: true,
   },
   {
+    key: "cpu_moe_layers",
+    label: "Experts in RAM",
+    group: "memory",
+    affects: ["memory", "speed"],
+    help: "Mixture-of-experts models only: the layers whose expert tensors stay in system RAM (llama.cpp --n-cpu-moe) so every layer and the KV pool fit on the graphics card. Auto, the default, keeps the fewest there that fit and moves them as the KV pool grows or shrinks; Off keeps every expert on the GPU (layers move to the CPU instead when memory is short); a number fixes it. Experts in RAM are slower than on the GPU but much faster than whole layers on the CPU.",
+    llamacppOnly: true,
+  },
+  {
     key: "draft_model",
     label: "Draft model",
     group: "speed",
@@ -273,6 +281,11 @@ export const ESTIMATE_ROWS = [
     key: "kv",
     label: "KV cache (conversation memory)",
     help: "The memory that holds the conversations the model is working on, worked out for the pool at its largest: the max context (times the slots when several agents share the pool), or the fixed pool. A pool you leave empty starts smaller and grows only as agents need it, so this is the most it may reserve, not what it takes at first. Lowering the context, the pool, or the cache precision is the quickest way to cut memory.",
+  },
+  {
+    key: "experts",
+    label: "Experts in RAM",
+    help: "Mixture-of-experts models: the layers whose expert tensors the planner keeps in system RAM with these settings (Experts in RAM below), so the rest fits on the graphics card. Their memory is in the RAM figure above. Shown only for a model with experts.",
   },
   {
     key: "placement",

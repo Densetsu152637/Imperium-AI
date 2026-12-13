@@ -29,7 +29,7 @@ import {
   CONTEXT_STEPS,
   DEFAULT_CONTEXT,
   DEFAULT_FILTERS,
-  FIT_LABEL,
+  fitText,
   FIT_TONE,
   KV_TYPES,
   LIBRARY_OPTIONS,
@@ -208,7 +208,7 @@ export function ModelBrowser({
               title={rec.reason}
               badges={
                 <>
-                  <Badge tone={FIT_TONE[rec.fit]}>{FIT_LABEL[rec.fit]}</Badge>
+                  <Badge tone={FIT_TONE[rec.fit]}>{fitText(rec.fit, rec.cpu_moe_layers)}</Badge>
                   {!rec.known_publisher && (
                     <Badge tone="warn" title="Not one of the publishers Imperium knows: check the repository before trusting it">
                       unknown publisher
@@ -517,7 +517,16 @@ function RepoDetail({
                     </td>
                     <td title="Weights, KV cache and about 512 MiB for the runtime">{bytesText(estimate.total)}</td>
                     <td>
-                      <Badge tone={FIT_TONE[estimate.fit]}>{FIT_LABEL[estimate.fit]}</Badge>
+                      <Badge
+                        tone={FIT_TONE[estimate.fit]}
+                        title={
+                          estimate.fit === "gpu_experts_in_ram"
+                            ? `Every layer on the GPU, with the expert tensors of the first ${estimate.moeLayers} in RAM (llama.cpp --n-cpu-moe)`
+                            : undefined
+                        }
+                      >
+                        {fitText(estimate.fit, estimate.moeLayers)}
+                      </Badge>
                     </td>
                     <td>
                       {job ? (

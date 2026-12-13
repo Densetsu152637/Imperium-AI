@@ -100,15 +100,19 @@ export const CONTEXT_STEPS = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 export const DEFAULT_CONTEXT = 8192;
 
 /**
- * The context lengths the slider offers for a repository. The daemon reports Hub variants at the
- * smaller of the trained context and 8192, so a figure below 8192 is the trained context: the
- * slider stops there. Above it nothing is known, and every step is offered.
+ * The context lengths the slider offers for a repository: up to the context the model was trained
+ * for (`context_trained`, the smallest any variant reports), with that length itself as the last
+ * step. Without it, a reported estimate below 8192 is the trained context (the daemon reports at
+ * the smaller of the two); failing that every step is offered.
  */
 export function contextSteps(files: Pick<HfFilesResult, "variants">): number[] {
-  const reported = files.variants.map((variant) => variant.kv_context).filter((tokens): tokens is number => tokens != null && tokens > 0);
-  const trained = reported.length > 0 ? Math.min(...reported) : null;
-  if (trained === null || trained >= DEFAULT_CONTEXT) return CONTEXT_STEPS;
-  return [...CONTEXT_STEPS.filter((step) => step < trained), trained];
+  const known = (values: (number | undefined)[]) => values.filter((tokens): tokens is number => tokens != null && tokens > 0);
+  const trained = known(files.variants.map((variant) => variant.context_trained));
+  const reported = known(files.variants.map((variant) => variant.kv_context));
+  const limit = trained.length > 0 ? Math.min(...trained) : reported.length > 0 && Math.min(...reported) < DEFAULT_CONTEXT ? Math.min(...reported) : null;
+  if (limit === null) return CONTEXT_STEPS;
+  const below = CONTEXT_STEPS.filter((step) => step < limit);
+  return [...below, limit];
 }
 
 /** Compute buffers and runtime state beyond weights and KV cache: the daemon's planner uses the same. */
@@ -149,53 +153,132 @@ export function budgetOf(hardware: HardwareInfo | null | undefined): Budget | nu
 /** Whether the app runs on Linux, from the webview's user agent (Android is not Linux here). */
 export const isLinux = (userAgent: string): boolean => /linux/i.test(userAgent) && !/android/i.test(userAgent);
 
-/**
- * How `total` bytes would load: all on the GPU, split, on the CPU, or not at all. As in the
- * daemon (`suggest::fit_footprint`): GGUF (llama.cpp) can split across GPU and RAM or run on the
- * CPU; safetensors (vLLM, NCM) run only on Linux and only all on the GPU.
- */
-export function fitOf(total: number, budget: Budget, runtime: HfVariant["runtime"], linux: boolean): Fit {
-  if (runtime !== "llamacpp") return linux && budget.vram > 0 && total <= budget.vram ? "gpu" : "none";
-  if (budget.unified) return total <= Math.max(budget.vram, budget.ram) ? "gpu" : "none";
-  if (budget.vram > 0 && total <= budget.vram) return "gpu";
-  if (total <= budget.vram + budget.ram) return budget.vram > 0 ? "partial" : "cpu";
-  return "none";
+/** The KV cache the daemon assumes when it cannot work one out: a fifth of the weights. */
+export const UNKNOWN_KV_FRACTION = 0.2;
+
+/** The layer count the daemon assumes for a model not on disk yet, to split it by. */
+export const ASSUMED_LAYERS = 32;
+
+/** A mixture-of-experts model's expert tensors: one layer's share, and the layers that have them. */
+export type Experts = { perLayer: number; first: number; layers: number };
+
+/** The experts of a variant, or null for a dense model. One layer's share is `expert_bytes / expert_layers`. */
+export function expertsOf(variant: Pick<HfVariant, "expert_bytes" | "expert_first_layer" | "expert_layers">): Experts | null {
+  const { expert_bytes: bytes, expert_layers: layers } = variant;
+  if (!bytes || !layers) return null;
+  return { perLayer: Math.floor(bytes / layers), first: variant.expert_first_layer ?? 0, layers };
 }
+
+/** Expert bytes kept in RAM by `--n-cpu-moe moe`: those of the expert layers among layers `0..moe`. */
+const expertBytesInFirst = (experts: Experts | null, moe: number): number =>
+  experts ? experts.perLayer * Math.min(Math.max(0, moe - experts.first), experts.layers) : 0;
+
+/** How a variant would load: the fit and, with `gpu_experts_in_ram`, the layers whose experts stay in RAM. */
+export type Placement = { fit: Fit; moeLayers: number };
+
+/**
+ * The daemon's placement of a model not on disk yet (`planner::place` over `Footprint::estimate`):
+ * every layer on the GPU (with the experts of the first `moe` layers in RAM when `moe` > 0), else
+ * the layers split between GPU and RAM, else all on the CPU, else nothing.
+ */
+function place(weights: number, kv: number, budget: Budget, experts: Experts | null, autoMoe: boolean): { all: boolean; gpuLayers: number; moe: number } | null {
+  const required = weights + kv + RUNTIME_OVERHEAD_BYTES;
+  if (budget.unified || budget.vram === 0) {
+    return required <= budget.ram ? { all: budget.unified, gpuLayers: budget.unified ? ASSUMED_LAYERS : 0, moe: 0 } : null;
+  }
+  const wholeFits = (moe: number) => {
+    const inRam = expertBytesInFirst(experts, moe);
+    return required - Math.min(inRam, required) <= budget.vram && inRam <= budget.ram;
+  };
+  let moe = 0;
+  if (autoMoe && experts) {
+    const last = experts.first + experts.layers;
+    for (let candidate = 0; candidate <= last; candidate++) {
+      if (wholeFits(candidate)) {
+        moe = candidate;
+        break;
+      }
+    }
+  }
+  if (wholeFits(moe)) return { all: true, gpuLayers: ASSUMED_LAYERS, moe };
+  const inRam = expertBytesInFirst(experts, moe);
+  const perLayer = Math.max(1, Math.ceil((Math.max(0, weights - inRam) + kv) / ASSUMED_LAYERS));
+  const room = Math.max(0, budget.vram - RUNTIME_OVERHEAD_BYTES);
+  const gpuLayers = Math.min(Math.floor(room / perLayer), ASSUMED_LAYERS - 1);
+  const vram = gpuLayers === 0 ? 0 : gpuLayers * perLayer + RUNTIME_OVERHEAD_BYTES;
+  const ram = (ASSUMED_LAYERS - gpuLayers) * perLayer + (gpuLayers === 0 ? RUNTIME_OVERHEAD_BYTES : 0) + inRam;
+  return ram <= budget.ram && vram <= budget.vram ? { all: false, gpuLayers, moe } : null;
+}
+
+/**
+ * How a variant of `weights` bytes with a `kv`-byte cache would load within the total budget,
+ * by the daemon's rules (`suggest::fit_moe`): GGUF (llama.cpp) all on the GPU, else on the GPU
+ * with the experts of the fewest first layers in RAM (a mixture-of-experts model), else split
+ * across GPU and RAM, else on the CPU; safetensors (vLLM, NCM) only on Linux and only all on the
+ * GPU. `linux`: the app runs on Linux.
+ */
+export function fitOf(weights: number, kv: number, budget: Budget, runtime: HfVariant["runtime"], linux: boolean, experts: Experts | null = null): Placement {
+  const total = weights + kv + RUNTIME_OVERHEAD_BYTES;
+  if (runtime !== "llamacpp") {
+    const room = budget.unified ? budget.ram : budget.vram;
+    return { fit: linux && total <= room ? "gpu" : "none", moeLayers: 0 };
+  }
+  const plainPlaced = place(weights, kv, budget, null, false);
+  const plain: Fit = !plainPlaced ? "none" : plainPlaced.all ? "gpu" : plainPlaced.gpuLayers > 0 ? "partial" : "cpu";
+  if (plain === "gpu" || !experts || budget.unified) return { fit: plain, moeLayers: 0 };
+  const moe = place(weights, kv, budget, experts, true);
+  return moe && moe.all && moe.moe > 0 ? { fit: "gpu_experts_in_ram", moeLayers: moe.moe } : { fit: plain, moeLayers: 0 };
+}
+
+/** Fits from best to worst: a longer context or a larger cache type never moves a variant up. */
+export const FIT_ORDER: Fit[] = ["gpu", "gpu_experts_in_ram", "partial", "cpu", "none"];
 
 export type VariantEstimate = {
   /** The KV cache at the chosen context and type; null when unknown. */
   kv: number | null;
-  /** Weights, KV cache and runtime overhead. */
+  /** Weights, KV cache (a fifth of the weights when unknown) and runtime overhead. */
   total: number;
   fit: Fit;
+  /** With `gpu_experts_in_ram`, the layers whose experts stay in RAM (`--n-cpu-moe`). */
+  moeLayers: number;
   /** The KV figure is an estimate (an attention kind counted as full attention) or missing. */
   estimate: boolean;
 };
 
 /**
- * A variant at the chosen context and cache type. At the daemon's own figures (its context, f16)
- * the daemon's fit is used as it is; elsewhere the fit is worked out here against `budget` by the
- * daemon's rules for the variant's runtime (`linux`: the app runs on Linux), and without a budget
- * the daemon's stands.
+ * A variant at the chosen context and cache type. Every fit is worked out here against the one
+ * total budget the daemon uses for downloads (`budgetOf`), by the daemon's rules for the
+ * variant's runtime, so a badge moves only with the context and cache type; an unknown KV cache
+ * counts as a fifth of the weights, as the daemon counts it. Without a budget the daemon's fit
+ * stands.
  */
 export function estimateVariant(variant: HfVariant, context: number, type: KvType, budget: Budget | null, linux: boolean): VariantEstimate {
-  const kv = kvBytes(variant, context, type);
-  const total = variant.size_bytes + (kv ?? 0) + RUNTIME_OVERHEAD_BYTES;
-  const daemonFigures = type === "f16" && context === (variant.kv_context ?? DEFAULT_CONTEXT);
-  const fit = daemonFigures || !budget || kv === null ? variant.fit : fitOf(total, budget, variant.runtime, linux);
-  return { kv, total, fit, estimate: kv === null || variant.kv_estimate === "estimate" };
+  const known = kvBytes(variant, context, type);
+  const kv = known ?? Math.floor(variant.size_bytes * UNKNOWN_KV_FRACTION);
+  const total = variant.size_bytes + kv + RUNTIME_OVERHEAD_BYTES;
+  const placed: Placement = budget
+    ? fitOf(variant.size_bytes, kv, budget, variant.runtime, linux, expertsOf(variant))
+    : { fit: variant.fit, moeLayers: variant.cpu_moe_layers ?? 0 };
+  return { kv: known, total, ...placed, estimate: known === null || variant.kv_estimate === "estimate" };
 }
 
 /** The fit in words: the badge never relies on colour alone. */
 export const FIT_LABEL: Record<Fit, string> = {
   gpu: "GPU",
+  gpu_experts_in_ram: "GPU + experts in RAM",
   partial: "partial GPU",
   cpu: "CPU",
   none: "too large",
 };
 
+/** The badge's words: "GPU + experts in RAM (12 layers)" names the layers. */
+export function fitText(fit: Fit, moeLayers = 0): string {
+  return fit === "gpu_experts_in_ram" && moeLayers > 0 ? `${FIT_LABEL[fit]} (${moeLayers} layer${moeLayers === 1 ? "" : "s"})` : FIT_LABEL[fit];
+}
+
 export const FIT_TONE: Record<Fit, "ok" | "accent" | "neutral" | "danger"> = {
   gpu: "ok",
+  gpu_experts_in_ram: "ok",
   partial: "accent",
   cpu: "neutral",
   none: "danger",

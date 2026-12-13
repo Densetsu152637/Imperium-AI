@@ -18,7 +18,10 @@ import {
   countText,
   downloadBlock,
   estimateVariant,
+  FIT_ORDER,
+  expertsOf,
   fitOf,
+  fitText,
   isLinux,
   isSearch,
   kvBytes,
@@ -124,7 +127,7 @@ test("the KV cache follows the context and cache type, sliding-window layers cap
   assert.equal(kvBytes(variant({ kv_bytes_per_token: undefined, kv_reason: "header unreadable" }), 8192, "f16"), null);
 });
 
-test("the fit is the daemon's at its own figures and worked out here for other contexts and cache types", () => {
+test("the fit is worked out against the total budget at every context and cache type; without a budget the daemon's stands", () => {
   const budget = { vram: 8 * GIB, ram: 16 * GIB, unified: false };
   const v = variant({ fit: "gpu" });
   const atDefault = estimateVariant(v, 8192, "f16", budget, false);
@@ -145,22 +148,81 @@ test("the fit is the daemon's at its own figures and worked out here for other c
   assert.equal(estimateVariant(variant({ kv_estimate: "estimate" }), 8192, "f16", budget, false).estimate, true);
 });
 
-test("fit badges for GGUF: GPU, partial, CPU and too large", () => {
-  assert.equal(fitOf(6 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }, "llamacpp", false), "gpu");
-  assert.equal(fitOf(12 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }, "llamacpp", false), "partial");
-  assert.equal(fitOf(12 * GIB, { vram: 0, ram: 16 * GIB, unified: false }, "llamacpp", false), "cpu");
-  assert.equal(fitOf(40 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }, "llamacpp", false), "none");
-  assert.equal(fitOf(20 * GIB, { vram: 24 * GIB, ram: 24 * GIB, unified: true }, "llamacpp", false), "gpu");
-  assert.equal(fitOf(30 * GIB, { vram: 24 * GIB, ram: 24 * GIB, unified: true }, "llamacpp", false), "none");
+test("fit badges for GGUF: GPU, partial, CPU and too large, by the daemon's placement", () => {
+  const budget = { vram: 8 * GIB, ram: 16 * GIB, unified: false };
+  const fit = (weights: number, kv: number, b = budget) => fitOf(weights, kv, b, "llamacpp", false).fit;
+  assert.equal(fit(5 * GIB, 1 * GIB), "gpu");
+  assert.equal(fit(10 * GIB, 1 * GIB), "partial");
+  assert.equal(fit(10 * GIB, 1 * GIB, { ...budget, vram: 0 }), "cpu");
+  assert.equal(fit(30 * GIB, 4 * GIB), "none");
+  assert.equal(fit(20 * GIB, 0, { vram: 24 * GIB, ram: 24 * GIB, unified: true }), "gpu");
+  assert.equal(fit(30 * GIB, 0, { vram: 24 * GIB, ram: 24 * GIB, unified: true }), "none");
+});
+
+test("a mixture-of-experts GGUF fits on the GPU with the experts of the fewest first layers in RAM", () => {
+  const budget = { vram: 16 * GIB, ram: 64 * GIB, unified: false };
+  // 20 GiB of weights, 16 GiB of them experts over 48 layers from layer 0: a third of a GiB a layer.
+  const experts = expertsOf({ expert_bytes: 16 * GIB, expert_first_layer: 0, expert_layers: 48 });
+  assert.ok(experts);
+  const placed = fitOf(20 * GIB, 1 * GIB, budget, "llamacpp", false, experts);
+  assert.equal(placed.fit, "gpu_experts_in_ram");
+  // 21.5 GiB needs 5.5 GiB off the GPU: 17 layers' experts (16/48 GiB each) are the fewest.
+  assert.equal(placed.moeLayers, Math.ceil((5.5 * GIB) / Math.floor((16 * GIB) / 48)));
+  assert.equal(fitText(placed.fit, placed.moeLayers), `GPU + experts in RAM (${placed.moeLayers} layers)`);
+  // The experts start later: the first layers before them hold none, so more layers are named.
+  const later = fitOf(20 * GIB, 1 * GIB, budget, "llamacpp", false, { ...experts, first: 3 });
+  assert.equal(later.moeLayers, placed.moeLayers + 3);
+  // A dense model of the same size splits instead; one that fits whole needs no experts moved.
+  assert.equal(fitOf(20 * GIB, 1 * GIB, budget, "llamacpp", false, null).fit, "partial");
+  assert.deepEqual(fitOf(10 * GIB, 1 * GIB, budget, "llamacpp", false, experts), { fit: "gpu", moeLayers: 0 });
+  // In the variants table, at the slider's context and cache type.
+  const moe = variant({ size_bytes: 20 * GIB, expert_bytes: 16 * GIB, expert_first_layer: 0, expert_layers: 48, fit: "gpu_experts_in_ram", cpu_moe_layers: 17 });
+  const small = estimateVariant(moe, 2048, "q4_0", budget, false);
+  const large = estimateVariant(moe, 131072, "f16", budget, false);
+  assert.equal(small.fit, "gpu_experts_in_ram");
+  assert.ok(large.moeLayers > small.moeLayers || large.fit !== "gpu_experts_in_ram", "a bigger cache keeps more experts in RAM");
+});
+
+test("one budget for every fit: a longer context or a larger cache type never improves the badge", () => {
+  const budgets = [
+    { vram: 8 * GIB, ram: 16 * GIB, unified: false },
+    { vram: 16 * GIB, ram: 64 * GIB, unified: false },
+    { vram: 0, ram: 32 * GIB, unified: false },
+  ];
+  const variants = [
+    variant(),
+    variant({ size_bytes: 12 * GIB }),
+    variant({ size_bytes: 20 * GIB, expert_bytes: 16 * GIB, expert_first_layer: 1, expert_layers: 40 }),
+    variant({ name: "safetensors", runtime: "vllm", size_bytes: 6 * GIB }),
+  ];
+  const rank = (fit: string) => FIT_ORDER.indexOf(fit as never);
+  for (const budget of budgets) {
+    for (const v of variants) {
+      for (const linux of [false, true]) {
+        const fit = (context: number, type: "q4_0" | "q8_0" | "f16") => rank(estimateVariant(v, context, type, budget, linux).fit);
+        const types = ["q4_0", "q8_0", "f16"] as const;
+        // Along the slider for each cache type, and across the cache types at each context.
+        for (const type of types) {
+          CONTEXT_STEPS.slice(1).forEach((context, i) => assert.ok(fit(context, type) >= fit(CONTEXT_STEPS[i], type), `${context} ${type}`));
+        }
+        for (const context of CONTEXT_STEPS) {
+          types.slice(1).forEach((type, i) => assert.ok(fit(context, type) >= fit(context, types[i]), `${context} ${type}`));
+        }
+      }
+    }
+  }
+  // At the daemon's own figures the fit is worked out the same way: the daemon's answer does not override it.
+  const optimistic = variant({ fit: "gpu", size_bytes: 30 * GIB });
+  assert.equal(estimateVariant(optimistic, 8192, "f16", budgets[0], false).fit, "none");
 });
 
 test("safetensors (vLLM) fit as the daemon has it: never off Linux, and only all on the GPU on Linux", () => {
   const budget = { vram: 24 * GIB, ram: 64 * GIB, unified: false };
-  assert.equal(fitOf(6 * GIB, budget, "vllm", false), "none");
-  assert.equal(fitOf(6 * GIB, budget, "vllm", true), "gpu");
-  assert.equal(fitOf(30 * GIB, budget, "vllm", true), "none", "no split across RAM");
-  assert.equal(fitOf(6 * GIB, { ...budget, vram: 0 }, "ncm", true), "none");
-  // Moving the slider or the cache type never turns a vLLM variant the daemon refused into one that fits.
+  assert.equal(fitOf(5 * GIB, 1 * GIB, budget, "vllm", false).fit, "none");
+  assert.equal(fitOf(5 * GIB, 1 * GIB, budget, "vllm", true).fit, "gpu");
+  assert.equal(fitOf(28 * GIB, 1 * GIB, budget, "vllm", true).fit, "none", "no split across RAM");
+  assert.equal(fitOf(5 * GIB, 1 * GIB, { ...budget, vram: 0 }, "ncm", true).fit, "none");
+  // Moving the slider or the cache type never turns a vLLM variant into one that fits off Linux.
   const refused = variant({ name: "safetensors", runtime: "vllm", fit: "none", size_bytes: 2 * GIB });
   for (const context of [2048, 4096, 16384]) {
     for (const type of ["f16", "q8_0", "q4_0"] as const) assert.equal(estimateVariant(refused, context, type, budget, false).fit, "none");
@@ -182,7 +244,10 @@ test("the budget counts every GPU and the RAM less the daemon's headroom", () =>
   assert.equal(budgetOf(null), null);
 });
 
-test("the slider stops at a trained context below 8K and offers every step otherwise", () => {
+test("the slider's range comes from the trained context, else a reported context below 8K, else every step", () => {
+  assert.deepEqual(contextSteps(files([variant({ context_trained: 40960 })])), [2048, 4096, 8192, 16384, 32768, 40960]);
+  assert.deepEqual(contextSteps(files([variant({ context_trained: 131072 })])), CONTEXT_STEPS);
+  assert.deepEqual(contextSteps(files([variant({ context_trained: 262144 })])), [...CONTEXT_STEPS, 262144]);
   assert.deepEqual(contextSteps(files([variant()])), CONTEXT_STEPS);
   assert.deepEqual(contextSteps(files([variant({ kv_context: 4096 })])), [2048, 4096]);
   assert.deepEqual(contextSteps(files([variant({ kv_context: 6000 })])), [2048, 4096, 6000]);

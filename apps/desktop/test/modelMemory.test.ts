@@ -122,3 +122,16 @@ test("with no KV size per token (pool_max 0) the row makes no claim about a size
   const unknown = localEstimate(model({ effective: { context: 32_768, pool_tokens: 8192, pool_max: 0 } as LocalModelConfig["effective"] }));
   assert.equal(kvLabel(unknown), "KV cache (conversation memory)");
 });
+
+test("a mixture-of-experts model's estimate says which layers keep their experts in RAM", () => {
+  const moe = localEstimate(model({ expert_layers: 48, cpu_moe_layers: 12, vram_bytes: 14 * GIB, ram_bytes: 6 * GIB }));
+  assert.equal(estimateValue(moe, "experts"), "the first 12 layers of 48");
+  assert.equal(placementText(moe as never), "All 36 layers on the GPU, with the experts of the first 12 layers in RAM");
+  const allOnGpu = localEstimate(model({ expert_layers: 48 }));
+  assert.equal(estimateValue(allOnGpu, "experts"), "none: every expert on the GPU");
+  assert.equal(placementText(allOnGpu as never), "All 36 layers on the GPU");
+  // A dense model has no experts row (the table leaves it out) and no change in words.
+  const dense = localEstimate(model());
+  assert.equal(dense.kind === "local" && dense.expertLayers, null);
+  assert.equal(estimateValue(dense, "experts"), "none (a dense model)");
+});

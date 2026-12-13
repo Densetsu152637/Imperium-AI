@@ -24,6 +24,8 @@ function fitHint(fit: HfFilesResult["variants"][number]["fit"]): string {
   switch (fit) {
     case "gpu":
       return "fits on GPU";
+    case "gpu_experts_in_ram":
+      return "fits on GPU with some experts in RAM";
     case "partial":
       return "fits split across GPU and RAM";
     case "cpu":
