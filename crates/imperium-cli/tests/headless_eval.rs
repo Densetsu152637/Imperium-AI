@@ -2632,6 +2632,84 @@ pub harness turn(turn: Turn) -> Reply
 }
 "#;
 
+/// `imperium run --profile` runs on `--model`: a profile that sets its own model says, in the
+/// run's notices, that it was not applied.
+#[tokio::test]
+async fn a_run_with_a_profile_that_sets_a_model_says_it_is_not_applied() {
+    let (url, _) = endpoint(vec![text_body("unused")]).await;
+    let daemon = Daemon::start(RATIO_ON).await;
+    let folder = daemon.config_dir().join("harnesses").join("greeter");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("main.ratio"), APPENDER).unwrap();
+    let agents = daemon.config_dir().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("pinned.md"),
+        "---\nname: pinned\ndescription: d\nmodel: other:big\nharness: ratio:user:greeter\n---\n\
+         Be brief.\n",
+    )
+    .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let out = try_run(
+        &daemon,
+        &run_args("Hello.", workspace.path(), &url, &["--profile", "pinned"]),
+    )
+    .await
+    .expect("runs")
+    .json;
+    assert_eq!(out["final_reply"], "hi", "{out:#}");
+    let notices = out["notices"].to_string();
+    assert!(
+        notices.contains("sets the model other:big, which a run does not apply"),
+        "{notices}"
+    );
+}
+
+/// N3 of the stage's second review: `--print-prompt --profile` prints the profile's body and
+/// tools composed by the engine exactly as a session with the profile gets them (the same text,
+/// separator and place as `--agent` gives), then the entry's own text.
+#[tokio::test]
+async fn print_prompt_with_a_profile_composes_its_body_as_the_engine_does() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let folder = daemon.config_dir().join("harnesses").join("greeter");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("main.ratio"), APPENDER).unwrap();
+    let agents = daemon.config_dir().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("polite.md"),
+        "---\nname: polite\ndescription: d\ntools: Read\nharness: ratio:user:greeter\n---\n\
+         POLITE-BODY-MARKER: be polite.\n",
+    )
+    .unwrap();
+    let as_agent = daemon
+        .print_prompt(&["--context-tokens", "32768", "--agent", "polite"])
+        .await;
+    assert_eq!(as_agent.code, 0, "{:#}", as_agent.json);
+    let profile = daemon
+        .print_prompt(&["--context-tokens", "32768", "--profile", "polite"])
+        .await;
+    assert_eq!(profile.code, 0, "{:#}", profile.json);
+    let engine = as_agent.json["system_prompt"].as_str().unwrap();
+    assert!(engine.contains("POLITE-BODY-MARKER"), "{engine}");
+    let printed = profile.json["system_prompt"].as_str().unwrap();
+    assert!(
+        printed.starts_with(engine),
+        "the engine's composition, byte for byte:\n{printed}\n---\n{engine}"
+    );
+    let appended = profile.json["harness"]["main_system_text"]
+        .as_str()
+        .unwrap();
+    assert!(printed.ends_with(appended), "{printed}");
+    assert_eq!(
+        printed.matches("POLITE-BODY-MARKER").count(),
+        1,
+        "the body once"
+    );
+    assert_eq!(tool_names(&profile.json), tool_names(&as_agent.json));
+    assert_eq!(tool_names(&profile.json), ["read_file"]);
+}
+
 /// `--print-prompt --harness <package>` prints the engine's assembled prompt followed by the
 /// entry's `system_append` text, the offered tools, the IR and closure hashes, the `prompts`
 /// lines and the package's fixed texts, and calls no model (no endpoint is given at all).

@@ -357,7 +357,12 @@ async fn a_refused_harness_leaves_no_worktree_branch_or_session_behind() {
             .arg("-C")
             .arg(repo.path())
             .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
-            .args(["-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
             .args(args)
             .output()
             .expect("git runs");
@@ -391,4 +396,185 @@ async fn a_refused_harness_leaves_no_worktree_branch_or_session_behind() {
     assert_eq!(git(&["worktree", "list"]), worktrees_before, "no worktree");
     let listed = rpc(&mut user, "session.list", json!({})).await.unwrap();
     assert!(listed["sessions"].as_array().unwrap().is_empty());
+}
+
+/// Sends `hello` to session `id` of `state` and returns the names of the tools the model was
+/// offered on the turn's first call.
+async fn offered_tools(
+    state: &Arc<DaemonState>,
+    id: &str,
+    requests: &Arc<std::sync::Mutex<Vec<Value>>>,
+) -> Vec<String> {
+    use imperium_protocol::session::SessionEvent;
+    requests.lock().unwrap().clear();
+    let session = state.session(id).expect("the session runs");
+    let mut events = session.subscribe();
+    session.send("hello".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match events.recv().await.unwrap().event {
+                SessionEvent::TurnCompleted { .. } => break,
+                SessionEvent::TurnFailed { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn ends");
+    let sent = requests.lock().unwrap().clone();
+    let first = sent.first().expect("the model was called");
+    first["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Writes the user's profile `careful`: Consul's harness, narrowed to `Read`.
+fn careful_profile(home: &Path) {
+    let config = imperium_config::Paths::under(home)
+        .config_dir()
+        .to_path_buf();
+    std::fs::create_dir_all(config.join("agents")).unwrap();
+    std::fs::write(
+        config.join("agents/careful.md"),
+        "---\nname: careful\ndescription: d\ntools: Read\nharness: ratio:user:consul\n---\n\
+         CAREFUL-BODY-MARKER\n",
+    )
+    .unwrap();
+}
+
+/// Makes sure the session's journal exists, so a restart resumes it.
+fn touch_journal(home: &Path, id: &str) {
+    let path = imperium_config::Paths::under(home)
+        .data_dir()
+        .join("sessions")
+        .join(format!("{id}.jsonl"));
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+}
+
+/// N1 of the stage's second review: a session started with a narrowing profile and then
+/// switched to the native loop keeps the profile's tools after a restart.
+#[tokio::test]
+async fn a_start_profiles_narrowing_survives_set_harness_and_a_restart() {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = recording_model(Arc::clone(&requests)).await;
+    let home = tempfile::tempdir().unwrap();
+    careful_profile(home.path());
+    let project = tempfile::tempdir().unwrap();
+    let id = {
+        let state = daemon_at(home.path(), &url, "[ratio]\nenabled = true");
+        let mut user = connect(&state);
+        let created = rpc(
+            &mut user,
+            "session.create",
+            json!({"project_dir": project.path().to_string_lossy(), "harness": "careful"}),
+        )
+        .await
+        .expect("created");
+        let id = created["session_id"].as_str().unwrap().to_owned();
+        let switched = rpc(
+            &mut user,
+            "session.control",
+            json!({"session_id": id, "action": "set_harness", "harness": "native"}),
+        )
+        .await
+        .expect("switched to the native loop");
+        assert_eq!(switched["harness"]["name"], "native");
+        let tools = offered_tools(&state, &id, &requests).await;
+        assert_eq!(tools, ["read_file"], "narrowed before the restart");
+        id
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    touch_journal(home.path(), &id);
+    let restarted = daemon_at(home.path(), &url, "[ratio]\nenabled = true");
+    assert_eq!(restarted.resume_sessions(), 1);
+    let tools = offered_tools(&restarted, &id, &requests).await;
+    assert_eq!(tools, ["read_file"], "still narrowed after the restart");
+    let sent = requests.lock().unwrap().clone();
+    assert!(
+        sent[0]["messages"][0]["content"]
+            .to_string()
+            .contains("CAREFUL-BODY-MARKER"),
+        "the profile's body stays"
+    );
+}
+
+/// N2 of the stage's second review: a resumed session whose profile no longer selects
+/// (`ratio.enabled` turned off) keeps the profile's narrowing while it runs the native loop.
+#[tokio::test]
+async fn a_resume_whose_profile_no_longer_selects_keeps_its_narrowing() {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = recording_model(Arc::clone(&requests)).await;
+    let home = tempfile::tempdir().unwrap();
+    careful_profile(home.path());
+    let project = tempfile::tempdir().unwrap();
+    let id = {
+        let state = daemon_at(home.path(), &url, "[ratio]\nenabled = true");
+        let mut user = connect(&state);
+        let created = rpc(
+            &mut user,
+            "session.create",
+            json!({"project_dir": project.path().to_string_lossy(), "harness": "careful"}),
+        )
+        .await
+        .expect("created");
+        assert_eq!(
+            summary(&mut user, created["session_id"].as_str().unwrap()).await["harness"]["profile"],
+            "careful"
+        );
+        created["session_id"].as_str().unwrap().to_owned()
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    touch_journal(home.path(), &id);
+    // `ratio.enabled` is now off: `careful` no longer selects.
+    let restarted = daemon_at(home.path(), &url, "");
+    assert_eq!(restarted.resume_sessions(), 1);
+    let tools = offered_tools(&restarted, &id, &requests).await;
+    assert_eq!(tools, ["read_file"], "the narrowing is kept");
+}
+
+/// N2, a session recorded without its start profile (before the record existed): when the
+/// profile no longer selects, the resume is refused rather than run with every tool.
+#[tokio::test]
+async fn a_resume_that_cannot_know_its_profiles_narrowing_is_refused() {
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = recording_model(Arc::clone(&requests)).await;
+    let home = tempfile::tempdir().unwrap();
+    careful_profile(home.path());
+    let project = tempfile::tempdir().unwrap();
+    let id = {
+        let state = daemon_at(home.path(), &url, "[ratio]\nenabled = true");
+        let mut user = connect(&state);
+        let created = rpc(
+            &mut user,
+            "session.create",
+            json!({"project_dir": project.path().to_string_lossy(), "harness": "careful"}),
+        )
+        .await
+        .expect("created");
+        created["session_id"].as_str().unwrap().to_owned()
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    touch_journal(home.path(), &id);
+    let meta_path = imperium_config::Paths::under(home.path())
+        .data_dir()
+        .join("sessions")
+        .join(format!("{id}.meta.json"));
+    let mut meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap())
+        .expect("the meta reads");
+    assert!(meta["root_profile"].is_object(), "{meta:#}");
+    meta.as_object_mut().unwrap().remove("root_profile");
+    std::fs::write(&meta_path, meta.to_string()).unwrap();
+    let restarted = daemon_at(home.path(), &url, "");
+    assert_eq!(restarted.resume_sessions(), 0, "refused");
+    assert!(restarted.session(&id).is_none());
 }

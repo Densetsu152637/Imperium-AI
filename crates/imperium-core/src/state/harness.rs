@@ -19,6 +19,71 @@ use crate::harnesses::{Choice, Selection};
 /// The meta key a session's selection is recorded under.
 const META_KEY: &str = "harness";
 
+/// The meta key of the profile a session started with, kept apart from [`META_KEY`] so a later
+/// `set_harness` cannot remove its narrowing.
+pub(crate) const ROOT_PROFILE_KEY: &str = "root_profile";
+
+/// What a session's root took from the profile it started with: its tools and instructions,
+/// recorded so a resumed session keeps them whatever harness it runs then, and whether or not
+/// the profile still selects (a narrowing never fails open).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RootProfile {
+    pub name: String,
+    pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub no_tools: bool,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub origin: String,
+}
+
+impl RootProfile {
+    pub(crate) fn of(agent: &imperium_extensions::AgentDef) -> RootProfile {
+        RootProfile {
+            name: agent.name.clone(),
+            tools: agent.tools.clone(),
+            no_tools: agent.no_tools,
+            prompt: agent.prompt.clone(),
+            origin: agent.origin.clone(),
+        }
+    }
+
+    /// Whether the profile narrows the root's tools or gives it instructions.
+    pub(crate) fn applies(&self) -> bool {
+        self.tools.is_some() || self.no_tools || !self.prompt.trim().is_empty()
+    }
+
+    /// The profile as the root agent it makes, when it [`applies`](Self::applies).
+    pub(crate) fn agent(&self) -> Option<imperium_extensions::AgentDef> {
+        self.applies().then(|| imperium_extensions::AgentDef {
+            name: self.name.clone(),
+            description: String::new(),
+            tools: self.tools.clone(),
+            no_tools: self.no_tools,
+            model: None,
+            prompt: self.prompt.clone(),
+            harness: None,
+            harness_settings: BTreeMap::new(),
+            origin: self.origin.clone(),
+            path: std::path::PathBuf::new(),
+        })
+    }
+
+    /// What a session's meta recorded as its start profile. `Err`: a record that does not
+    /// read (the resume is refused rather than run unnarrowed).
+    pub(crate) fn recorded(
+        meta: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Option<RootProfile>, String> {
+        match meta.get(ROOT_PROFILE_KEY) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => serde_json::from_value(value.clone())
+                .map(Some)
+                .map_err(|e| format!("the session's recorded start profile does not read: {e}")),
+        }
+    }
+}
+
 /// What a selection's pinned package is, as clients see it.
 pub(crate) fn info(selection: &Selection) -> HarnessInfo {
     let program = &selection.resolved.program;
@@ -142,6 +207,43 @@ impl DaemonState {
         self.update_meta(id, |meta| {
             meta.insert(META_KEY.into(), value);
         });
+    }
+
+    /// The start profile a resumed session keeps: the one its meta recorded. A session recorded
+    /// with a profile but without that record (written before it existed) whose profile no
+    /// longer selects is refused, since what it narrowed cannot be known (fails closed).
+    ///
+    /// # Errors
+    ///
+    /// The refusal above, or a record that does not read.
+    pub(crate) fn resumed_root_profile(
+        &self,
+        id: &str,
+        selection: Option<&Result<Choice, String>>,
+    ) -> Result<Option<RootProfile>, String> {
+        let Some(meta) = std::fs::read_to_string(self.meta_path(id))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        else {
+            return Ok(None);
+        };
+        let Some(meta) = meta.as_object() else {
+            return Ok(None);
+        };
+        let recorded = RootProfile::recorded(meta)?;
+        if recorded.is_none()
+            && let Some(profile) = meta
+                .get(META_KEY)
+                .and_then(|entry| entry.get("profile"))
+                .and_then(|profile| profile.as_str())
+            && let Some(Err(error)) = selection
+        {
+            return Err(format!(
+                "the session started with the profile {profile}, which no longer selects \
+                 ({error}); it is not resumed without that profile's tools and instructions"
+            ));
+        }
+        Ok(recorded)
     }
 
     /// What a session's meta recorded as its selection: the spec and the pinned hash.
@@ -437,19 +539,8 @@ impl DaemonState {
                 ));
             }
         };
-        // The profile's body is part of the prompt the entry sees (`context.system_default`).
-        let template = &match selection
-            .agent
-            .as_ref()
-            .filter(|agent| !agent.prompt.trim().is_empty())
-        {
-            Some(agent) => format!(
-                "{template}\n\nYou are running as the agent {}. Its definition follows; your \
-                 task comes from the user.\n\n{}",
-                agent.name, agent.prompt
-            ),
-            None => template.to_owned(),
-        };
+        // The profile's body is already in `template`: the preview's session composed it the
+        // way a harness session does (`context.system_default`), so the bytes match.
         let program: &Program = &selection.resolved.program;
         let (kind, text, system) = match program.main_system() {
             Some(MainSystemText::Append(text)) => (

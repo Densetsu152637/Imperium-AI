@@ -434,7 +434,7 @@ pub enum Choice {
         profile: Option<String>,
         /// That profile's file, whose `model`, `tools` and body apply to the session's root
         /// (RatioHost D8: they keep their meaning).
-        agent: Option<AgentDef>,
+        agent: Option<Box<AgentDef>>,
     },
     Ratio(Box<Selection>),
 }
@@ -444,7 +444,7 @@ impl Choice {
     /// tools and instructions from.
     pub fn agent(&self) -> Option<&AgentDef> {
         match self {
-            Choice::Native { agent, .. } => agent.as_ref(),
+            Choice::Native { agent, .. } => agent.as_deref(),
             Choice::Ratio(selection) => selection.agent.as_ref(),
         }
     }
@@ -484,7 +484,11 @@ pub fn profiles(config_dir: &Path, others: &[AgentDef]) -> (Vec<AgentDef>, Vec<S
     let reserved = shipped();
     let mut all: Vec<AgentDef> = Vec::new();
     let builtin = imperium_extensions::builtin_profiles(&reserved);
-    for agent in user.into_iter().chain(others.iter().cloned()).chain(builtin) {
+    for agent in user
+        .into_iter()
+        .chain(others.iter().cloned())
+        .chain(builtin)
+    {
         if agent.harness.is_none() && reserved.contains(&agent.name.as_str()) {
             notices.push(format!(
                 "the agent {} ({}) was not used as a harness profile: `{}` names a built-in \
@@ -559,7 +563,7 @@ pub fn select(
         None | Some("native") => {
             return Ok(Choice::Native {
                 profile: Some(profile.name.clone()),
-                agent: Some(profile.clone()),
+                agent: Some(Box::new(profile.clone())),
             });
         }
         Some(harness) => harness.strip_prefix("ratio:").unwrap_or(harness),

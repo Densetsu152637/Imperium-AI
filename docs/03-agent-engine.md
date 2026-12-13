@@ -1474,7 +1474,17 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   native loop with that file applied. `set_harness` refuses a profile that carries `tools`,
   instructions or a `model`, because a running session cannot take them in part; start a session
   with it instead. `imperium run` takes its model from `--model`, so a profile's `model` is not
-  applied there. The built-in profiles carry none of the three.
+  applied there, and the run's `notices` say so. The built-in profiles carry none of the three.
+- **The start profile is kept.** The tools and body of the profile a session started with are
+  recorded with the session apart from its harness (`root_profile` in its meta). A later
+  `set_harness` (to `native`, a package or another profile) does not remove them, and a resumed
+  session applies the recorded ones, not the file as it is now. When the profile no longer
+  selects (for example `ratio.enabled` was turned off) the session resumes on the native loop
+  with the profile's narrowing still applied; a session recorded with a profile but without that
+  record is not resumed when its profile no longer selects, since what it narrowed is unknown.
+- **`--print-prompt --profile`** composes the profile's body and tools through the engine, the
+  way a session with the profile gets them, so the printed prompt is byte for byte what the
+  entry sees as `context.system_default`, followed by the entry's own text.
 - **Profile names.** The names of the built-in profiles are reserved: a plain agent file
   (no `harness` field) named `consul` does not replace the profile `consul` (it stays a subagent,
   and the daemon logs why); a file with a `harness` field does replace it.

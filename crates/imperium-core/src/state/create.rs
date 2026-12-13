@@ -2,7 +2,11 @@ use super::*;
 
 /// A session's harness request as [`DaemonState::early_harness`] answers it: the spec, the hash
 /// a recorded selection pinned, and what selecting it gave.
-pub(super) type EarlyHarness = (String, Option<String>, Result<crate::harnesses::Choice, String>);
+pub(super) type EarlyHarness = (
+    String,
+    Option<String>,
+    Result<crate::harnesses::Choice, String>,
+);
 
 impl DaemonState {
     /// The workspace for a session in `project_dir` (plus `folders`) under `runtime`, with the
@@ -462,6 +466,15 @@ impl DaemonState {
             .and_then(|early| early.2.as_ref().ok())
             .and_then(crate::harnesses::Choice::agent)
             .cloned();
+        // A resumed session keeps the tools and instructions of the profile it started with,
+        // recorded apart from its harness: a later `set_harness`, or a profile that no longer
+        // selects, never widens it.
+        let resumed_profile = match options.resume_id.as_deref() {
+            Some(id) if options.eval.is_none() => self
+                .resumed_root_profile(id, early_harness.as_ref().map(|early| &early.2))
+                .map_err(CreateError::Harness)?,
+            _ => None,
+        };
         let profile_model = profile_agent
             .as_ref()
             .and_then(|agent| agent.model.clone())
@@ -926,10 +939,39 @@ impl DaemonState {
             Some(eval) => match &eval.harness {
                 Some(spec) => {
                     let (harness, agent) = self.ratio_harness(eval, spec, settings)?;
+                    // A run's model is its `--model`: a profile's own is not applied, and the
+                    // run says so.
+                    if let Some(agent) = &agent
+                        && let Some(wanted) =
+                            agent.model.as_deref().filter(|wanted| *wanted != "inherit")
+                    {
+                        notices.push(format!(
+                            "The profile {} sets the model {wanted}, which a run does not apply:                              it runs on the model --model names",
+                            agent.name
+                        ));
+                    }
                     profile_agent = agent;
                     harness
                 }
-                None => None,
+                // `--print-prompt --harness` runs the native loop, but the engine composes the
+                // profile's tools and body into the prompt the way the harness session would,
+                // so the preview prints what the entry sees.
+                None => {
+                    if let Some(spec) = &eval.preview_harness {
+                        profile_agent = crate::harnesses::select(
+                            spec,
+                            &self.harness_profiles(),
+                            &settings.harness.settings,
+                            self.paths.config_dir(),
+                        )
+                        .map_err(|error| {
+                            CreateError::Harness(format!("--harness {spec}: {error}"))
+                        })?
+                        .agent()
+                        .cloned();
+                    }
+                    None
+                }
             },
             None => {
                 let local = model.as_ref().is_some_and(|model| model.local);
@@ -949,9 +991,18 @@ impl DaemonState {
         };
         // The selected profile's tools and instructions apply to the root the way an agent file's
         // do to a subagent (narrowing only); an evaluation's own `--agent` file comes first.
-        let root_agent = root_agent.or(profile_agent.filter(|agent| {
-            agent.tools.is_some() || agent.no_tools || !agent.prompt.trim().is_empty()
-        }));
+        // A resumed session takes them from its record, not from the profile as it is now.
+        let start_profile = match (&resumed_profile, &eval) {
+            (Some(recorded), _) => Some(recorded.clone()),
+            (None, None) => profile_agent.as_ref().map(super::harness::RootProfile::of),
+            (None, Some(_)) => None,
+        };
+        let root_agent = root_agent.or(match &resumed_profile {
+            Some(recorded) => recorded.agent(),
+            None => profile_agent.filter(|agent| {
+                agent.tools.is_some() || agent.no_tools || !agent.prompt.trim().is_empty()
+            }),
+        });
         let session = Session::spawn_with(
             SessionConfig {
                 attended,
@@ -1099,7 +1150,6 @@ impl DaemonState {
                         &self.settings().harness,
                     ),
                 },
-                ..imperium_engine::SessionOptions::default()
             },
         )
         .map_err(|error| CreateError::Start(error.to_string()))?;
@@ -1137,6 +1187,8 @@ impl DaemonState {
                 "permission_mode": permission_mode.as_str(),
                 "agent_id": options.agent_id,
                 "agent_permissions": bound.as_ref().map(|(_, permissions)| permissions),
+                // `super::harness::ROOT_PROFILE_KEY`.
+                "root_profile": start_profile,
             });
             let path = self.meta_path(&id);
             if let Err(error) = write_meta(&path, &meta.to_string()) {
