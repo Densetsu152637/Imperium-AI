@@ -251,6 +251,8 @@ pub(crate) async fn files(
                     None => (crate::local::fit(size, variant.weights, budget), None),
                 };
                 let mut row = HfVariant {
+                    overhead_base_bytes: None,
+                    overhead_bytes_per_token: None,
                     name: variant.name.clone(),
                     runtime: variant.weights.runtime().into(),
                     model_id: variant.model_id(&params.repo),
@@ -322,6 +324,8 @@ pub(crate) struct Kv {
     window_per_token: Option<KvBytesPerToken>,
     estimate: Option<KvEstimate>,
     reason: Option<String>,
+    /// [`imperium_local::planner::overhead_terms`]: the base and the bytes per token.
+    overhead: Option<(u64, u64)>,
 }
 
 impl Kv {
@@ -347,6 +351,7 @@ impl Kv {
                 KvEstimate::Estimate
             }),
             reason: shape.note.clone(),
+            overhead: imperium_local::planner::overhead_terms(shape.embedding, shape.vocab),
         }
     }
 
@@ -363,13 +368,18 @@ impl Kv {
         if info.ncm.is_some() {
             return Kv::unknown("an NCM model sizes its own cache".into());
         }
-        match KvShape::from_gguf(info) {
+        let mut kv = match KvShape::from_gguf(info) {
             Ok(shape) => Kv::of(&shape, context.max(1)),
             Err(why) => Kv::unknown(why),
-        }
+        };
+        kv.overhead =
+            imperium_local::planner::overhead_terms(info.embedding_length, info.vocab_size);
+        kv
     }
 
     fn fill_variant(self, row: &mut HfVariant) {
+        row.overhead_base_bytes = self.overhead.map(|(base, _)| base);
+        row.overhead_bytes_per_token = self.overhead.map(|(_, per_token)| per_token);
         row.kv_bytes = self.bytes;
         row.kv_context = self.context;
         row.kv_bytes_per_token = self.per_token;
@@ -380,6 +390,8 @@ impl Kv {
     }
 
     pub(crate) fn fill_row(self, row: &mut LocalModelRow) {
+        row.overhead_base_bytes = self.overhead.map(|(base, _)| base);
+        row.overhead_bytes_per_token = self.overhead.map(|(_, per_token)| per_token);
         row.kv_bytes = self.bytes;
         row.kv_context = self.context;
         row.kv_bytes_per_token = self.per_token;
@@ -1238,6 +1250,63 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn variants_carry_the_overhead_terms_a_client_recomputes() {
+        let shape = KvShape {
+            full_elements: 48 * 4 * 256,
+            window_elements: 0,
+            window: None,
+            exact: true,
+            note: None,
+            embedding: Some(2048),
+            vocab: Some(151_936),
+        };
+        let mut row = HfVariant {
+            name: "Q4_K_M".into(),
+            runtime: "llamacpp".into(),
+            model_id: "m".into(),
+            files: Vec::new(),
+            size_bytes: 1,
+            fit: "gpu".into(),
+            kv_bytes: None,
+            kv_context: None,
+            kv_bytes_per_token: None,
+            kv_window: None,
+            kv_window_bytes_per_token: None,
+            kv_estimate: None,
+            kv_reason: None,
+            context_trained: None,
+            overhead_base_bytes: None,
+            overhead_bytes_per_token: None,
+            cpu_moe_layers: None,
+            expert_bytes: None,
+            expert_first_layer: None,
+            expert_layers: None,
+        };
+        Kv::of(&shape, 8192).fill_variant(&mut row);
+        let (base, per_token) = (
+            row.overhead_base_bytes.unwrap(),
+            row.overhead_bytes_per_token.unwrap(),
+        );
+        for context in [8192u64, 65_536] {
+            assert_eq!(
+                (base + per_token * context).max(imperium_local::planner::RUNTIME_OVERHEAD_BYTES),
+                shape.overhead(context),
+                "{context}"
+            );
+        }
+        // No vocabulary in the header: no terms, the flat figure.
+        Kv::of(
+            &KvShape {
+                vocab: None,
+                ..shape
+            },
+            8192,
+        )
+        .fill_variant(&mut row);
+        assert_eq!(row.overhead_base_bytes, None);
+    }
 
     #[test]
     fn kv_estimates_carry_the_figures_to_recompute_them() {

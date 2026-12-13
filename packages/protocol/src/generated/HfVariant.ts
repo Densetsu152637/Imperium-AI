@@ -46,6 +46,13 @@ expert_bytes?: number, expert_first_layer?: number, expert_layers?: number,
  */
 context_trained?: number, 
 /**
+ * The runtime's overhead beside the weights and the KV cache, as the planner works it out
+ * at a context of `n` tokens: `max(512 MiB, overhead_base_bytes + overhead_bytes_per_token
+ * × n)`. Absent when the header gives neither the embedding width nor the vocabulary (the
+ * overhead is then a flat 512 MiB).
+ */
+overhead_base_bytes?: number, overhead_bytes_per_token?: number, 
+/**
  * Estimated KV cache, in bytes, at `kv_context` tokens with an f16 cache; absent when it
  * could not be worked out (`kv_reason` says why).
  */

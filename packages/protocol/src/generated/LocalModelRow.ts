@@ -112,6 +112,13 @@ enabled: boolean,
  */
 own_enabled: boolean, 
 /**
+ * The runtime's overhead beside the weights and the KV cache, as the planner works it out
+ * at a context of `n` tokens: `max(512 MiB, overhead_base_bytes + overhead_bytes_per_token
+ * × n)`. Absent when the header gives neither the embedding width nor the vocabulary (the
+ * overhead is then a flat 512 MiB).
+ */
+overhead_base_bytes?: number, overhead_bytes_per_token?: number, 
+/**
  * Layers whose expert tensors stay in RAM (`--n-cpu-moe`): what the loaded server uses, or
  * what loading it now would (its `cpu_moe_layers` setting, `auto` resolved). Absent for
  * none.

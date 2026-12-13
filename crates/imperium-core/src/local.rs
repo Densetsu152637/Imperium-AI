@@ -395,6 +395,8 @@ impl LocalRuntime {
                     launch.context
                 };
                 let mut row = LocalModelRow {
+                    overhead_base_bytes: None,
+                    overhead_bytes_per_token: None,
                     id: model.id.clone(),
                     alias: None,
                     reasoning: imperium_api::LocalModels::reasons(&*self.supervisor, &model.id)
