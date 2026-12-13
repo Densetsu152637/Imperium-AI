@@ -98,25 +98,47 @@ fn group_caps(caps: &imperium_config::GroupCaps) -> Caps {
 }
 
 /// The units' host for this daemon: the total's caps, the delegated subtree when there is one,
-/// and this executable's hidden `limit` subcommand as the Linux launcher.
-fn make_limits(outcome: &Outcome, effective: &Effective) -> Option<Arc<Limits>> {
+/// and this executable's hidden `limit` subcommand as the Linux launcher. Also the outcome the
+/// units really run under: a subtree that was chosen but cannot be opened (a partial delegation)
+/// falls back to rlimits and the poll rather than leaving the daemon with no units.
+fn make_limits(outcome: &Outcome, effective: &Effective) -> (Option<Arc<Limits>>, Outcome) {
     let launcher = std::env::current_exe().ok().map(|program| Launcher {
         program,
         args: vec![std::ffi::OsString::from("limit")],
     });
-    let config = Config {
-        total: enforced_group_caps(effective, &effective.total),
-        cgroup_root: match outcome.mechanism {
-            Mechanism::Cgroup => outcome.root.clone(),
-            _ => None,
-        },
-        launcher,
+    let build = |cgroup_root: Option<PathBuf>| {
+        Limits::new(Config {
+            total: enforced_group_caps(effective, &effective.total),
+            cgroup_root,
+            launcher: launcher.clone(),
+        })
     };
-    match Limits::new(config) {
-        Ok(limits) => Some(Arc::new(limits)),
+    let root = match outcome.mechanism {
+        Mechanism::Cgroup => outcome.root.clone(),
+        _ => None,
+    };
+    match build(root.clone()) {
+        Ok(limits) => (Some(Arc::new(limits)), outcome.clone()),
+        Err(error) if root.is_some() => {
+            tracing::warn!(%error, "resource caps: the delegated cgroup could not be opened; commands use rlimits and the poll");
+            let mut fallback = outcome.clone();
+            fallback.mechanism = Mechanism::RlimitPoll;
+            fallback.root = None;
+            fallback.via = None;
+            fallback
+                .reasons
+                .push(format!("the delegated cgroup could not be opened: {error}"));
+            match build(None) {
+                Ok(limits) => (Some(Arc::new(limits)), fallback),
+                Err(error) => {
+                    tracing::warn!(%error, "resource caps: the units could not be set up; commands start without caps");
+                    (None, outcome.clone())
+                }
+            }
+        }
         Err(error) => {
             tracing::warn!(%error, "resource caps: the units could not be set up; commands start without caps");
-            None
+            (None, outcome.clone())
         }
     }
 }
@@ -325,6 +347,11 @@ impl LimitsState {
 
     fn start_with(paths: &Paths, outcome: Outcome, units: bool) -> Option<Arc<Self>> {
         let (effective, ram_bytes) = Self::load(paths)?;
+        let (limits, outcome) = if units {
+            make_limits(&outcome, &effective)
+        } else {
+            (None, outcome)
+        };
         let state = Arc::new(Self {
             paths: paths.clone(),
             outcome: outcome.clone(),
@@ -334,7 +361,7 @@ impl LimitsState {
                 ram_bytes,
                 files: Self::file_stamps(paths),
             }),
-            limits: units.then(|| make_limits(&outcome, &effective)).flatten(),
+            limits,
         });
         let mechanism = state.outcome.mechanism.as_str().to_owned();
         let root = state
@@ -652,6 +679,44 @@ pub fn journal(paths: &Paths) -> Vec<Entry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn start(outcome: Outcome) -> Arc<LimitsState> {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::under(dir.path());
+        LimitsState::start(&paths, outcome).expect("the daemon's caps")
+    }
+
+    #[test]
+    fn a_cgroup_that_cannot_be_opened_falls_back_to_rlimits_and_the_poll() {
+        let missing = tempfile::tempdir().unwrap().path().join("not-delegated");
+        let state = start(Outcome {
+            mechanism: Mechanism::Cgroup,
+            root: Some(missing),
+            via: None,
+            reasons: Vec::new(),
+        });
+        assert!(state.terminal_unit("s").is_some(), "units exist");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(state.outcome.mechanism, Mechanism::RlimitPoll);
+            assert!(state.outcome.root.is_none());
+            assert!(
+                state
+                    .outcome
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.contains("could not be opened")),
+                "{:?}",
+                state.outcome.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn the_real_bootstrap_gives_units_on_any_host() {
+        let state = start(bootstrap(false));
+        assert!(state.terminal_unit("s").is_some());
+    }
 
     fn entry(n: u64) -> Entry {
         Entry {
