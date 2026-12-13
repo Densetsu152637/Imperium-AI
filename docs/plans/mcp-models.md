@@ -1,0 +1,67 @@
+# Plan: MCP harness model tools and harness completion
+
+Revision: 2026-12-13 (revision 1)
+
+Goals:
+- G1: the daemon can search the Hugging Face Hub (`models.hf_search`), rank candidates for this machine (`models.recommend`), remove a downloaded model (`models.remove`, only under `models.download_dir`), and reports free disk space for the download folder in `HardwareInfo`; `models.download` refuses with a clear error when the download exceeds free space (unit tests against a fake Hub via `HF_ENDPOINT`).
+- G2: `imperium mcp-serve` serves model tools: `hardware_info`, `list_models` (models usable for `start_session`), `list_local_models`, `search_models`, `recommend_models`, `model_files`, `download_model`, `wait_for_download`, `cancel_download`, `remove_model` (tests in `crates/imperium-cli/tests/mcp_serve.rs`).
+- G3: tools that spend bandwidth or disk (`download_model`, `remove_model`) are off unless `mcp-serve` is started with `--allow-models`, honour `models.local.enabled` (and say how to enable it when off), never expose the Hugging Face token, and return Hub metadata wrapped as untrusted data; a gated repo returns an error naming `imperium secret set huggingface` (tests).
+- G4: harness completion: `create_environment` (name, folders, optional model), `read_session_file` / `list_session_files` (read-only, within the session's environment folders, through the existing `files.*` RPC), and `wait_for_turn` stops on MCP `notifications/cancelled`; docs/20's "Not built" list and Cancellation section agree with the code (tests).
+- G5: docs/20 and docs/04 describe the new tools and methods; CI green on the PR.
+
+Scope / non-goals: Hub search, ranking and removal in the daemon; MCP tools over them; the three harness gaps above. Not in scope: MCP resources/prompts, streamable HTTP, changing permission modes from the harness, desktop UI for search (the methods are usable by it later), a quality benchmark of models (ranking uses fit, size and quantization as the capability proxy).
+
+Assumptions: base `origin/experimental` at `734611c4`, protocol minor 100. The settings-consolidation branch (PR #482) also bumps the protocol minor and edits `crates/imperium-protocol/src/lib.rs`, `snapshots/methods.txt` and `packages/protocol/src/generated/`; whichever PR merges second rebases and takes the next minor (mechanical conflict, root resolves).
+
+Relevant paths: `crates/imperium-local/src/{hf.rs,suggest.rs,hardware.rs}`, `crates/imperium-protocol/src/methods/models.rs`, `crates/imperium-protocol/{src/lib.rs,snapshots/methods.txt}`, `packages/protocol/src/generated/`, `crates/imperium-core/src/{rpc/models.rs,downloads.rs,rpc/files.rs}`, `crates/imperium-cli/src/mcp_serve.rs` (+ new `mcp_serve/models.rs`), `crates/imperium-cli/tests/mcp_serve.rs`, `docs/{04-models-and-routing.md,20-claude-harness.md}`.
+
+## Node table
+
+| ID | Status | Depends on | Owner | Paths |
+| -- | ------ | ---------- | ----- | ----- |
+| M1 | pending | none | implementer | `crates/imperium-local/src/{hf.rs,suggest.rs,hardware.rs}`, `crates/imperium-protocol/**`, `packages/protocol/src/generated/**`, `crates/imperium-core/src/{rpc/models.rs,downloads.rs}`, their tests |
+| M2 | pending | M1 | implementer | `crates/imperium-cli/src/{mcp_serve.rs,mcp_serve/**,main.rs or the mcp-serve args}`, `crates/imperium-cli/tests/mcp_serve.rs` |
+| M3 | pending | M2 | implementer | `crates/imperium-cli/src/{mcp_serve.rs,mcp_serve/**}`, `crates/imperium-cli/tests/mcp_serve.rs`, `crates/imperium-core/src/rpc/files.rs` (read only unless a method is missing) |
+| M4 | pending | M2, M3 | implementer | `docs/{04-models-and-routing.md,20-claude-harness.md}` |
+
+M2 and M3 both edit `mcp_serve.rs`, hence the edge. One implementer carries all four.
+
+## Dependency graph
+
+```mermaid
+graph TD
+  M1 --> M2
+  M2 --> M3
+  M2 --> M4
+  M3 --> M4
+```
+
+Ready set: M1. Critical path: M1, M2, M3, M4.
+
+## Node M1: daemon methods
+
+- Objective: `Hub::search` in `hf.rs` (`/api/models?search=&filter=<library>&sort=&limit=&expand[]=gguf&expand[]=safetensors&expand[]=gated`, honouring token and `HF_ENDPOINT`), exposed as `models.hf_search {query?, task?, library: gguf|safetensors, sort, limit}` returning repo, downloads, likes, gated, updated, tags and parameter count when known. `models.recommend {need: chat|code|vision|tools, limit}` ranks `hf_search` candidates plus the curated `[[models.suggestions]]` by fit (gpu > partial > cpu, using total VRAM/RAM budgets from `hardware.rs` and a KV-cache allowance for a stated context length), then parameter count as the capability proxy, then the quantization preference in `suggest.rs`; each result carries repo, variant/quant, size, fit, context assumed, reason. `models.remove {model}` unloads then deletes only a folder under `models.download_dir` (refuses anything else) and rescans. Add `download_dir_free_bytes` to `HardwareInfo` (sysinfo disks) and refuse `models.download` when the variant's size exceeds free space less a margin. Protocol minor bump, generated TS, snapshot.
+- Acceptance checks: G1; unit tests with the fake Hub server pattern already in `hf.rs` (search parsing, gated flag, recommend ordering for a fixed hardware profile, remove refusal outside the download dir, disk-space refusal).
+- Outcome:
+- Handoff notes: one running job per repo stays; `onboarding::require_local_on` still gates downloads.
+
+## Node M2: MCP model tools
+
+- Objective: a `mcp_serve/models.rs` submodule registering the G2 tools over the M1 methods and the existing `models.local`, `models.hf_files`, `models.download`, `models.downloads`, `models.download_cancel`. `wait_for_download {job_id, timeout_s}` returns progress and final state, polling like `wait_for_turn` (cursor-free). `list_models` returns the model ids `start_session` accepts (model table plus local models). `--allow-models` flag on `mcp-serve`; without it the two spending tools return an error explaining the flag. Wrap Hub text (descriptions, tags) as untrusted, like other agent output.
+- Acceptance checks: G2, G3; tests with a fake daemon or the existing harness test setup.
+- Outcome:
+- Handoff notes: never put the token in a result or error.
+
+## Node M3: harness completion
+
+- Objective: `create_environment {name, folders, model?}` over `environments.create`; `list_session_files {session_id, path?}` and `read_session_file {session_id, path, max_bytes}` over `files.*`, confined to the session's environment folders, output wrapped as untrusted; wire MCP `notifications/cancelled` so a running `wait_for_turn` returns early; reconcile docs/20's Cancellation section with "Not built".
+- Acceptance checks: G4; tests.
+- Outcome:
+- Handoff notes:
+
+## Node M4: documentation
+
+- Objective: docs/20 (tool table, `--allow-models`, registration example) and docs/04 (search, recommend, remove, disk check).
+- Acceptance checks: G5.
+- Outcome:
+- Handoff notes:
