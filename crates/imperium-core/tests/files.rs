@@ -741,9 +741,10 @@ async fn ignored_entries_are_hidden_unless_asked_for() {
         names(&daemon, list_params(&session, Some("sub/deep"))).await,
         Vec::<String>::new()
     );
+    // Shown, the root's `*.log` and the nested `*.tmp` still list `x.log` and `x.tmp`.
     assert_eq!(
-        names(&daemon, show(&session, Some("sub"))).await.len(),
-        5 - 1 // deep, .gitignore, x.log, x.tmp ... and the root's `*.log` hides x.log below
+        names(&daemon, show(&session, Some("sub"))).await,
+        ["deep", ".gitignore", "x.log", "x.tmp"]
     );
     // An ignored folder hides what it holds, even when asked for by name.
     assert!(
@@ -796,7 +797,7 @@ async fn a_link_to_outside_is_marked_and_never_followed() {
     unlink_dir(&project.join("inside"));
 }
 
-/// A FIFO lists as `other`; 2500 entries list as 2000 with `truncated`.
+/// A FIFO lists as `other`.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_pipe_lists_as_other() {
@@ -830,6 +831,8 @@ async fn a_pipe_lists_as_other() {
     assert_eq!(pipe.kind, imperium_protocol::methods::FileEntryKind::Other);
 }
 
+/// 2500 entries list as 2000 with `truncated`, and the cut keeps the first by order: a folder
+/// made last and a name sorting first are present, folders first.
 #[tokio::test]
 async fn more_than_two_thousand_entries_are_cut_with_truncated() {
     let home = tempfile::tempdir().unwrap();
@@ -837,6 +840,9 @@ async fn more_than_two_thousand_entries_are_cut_with_truncated() {
     for number in 0..2500 {
         fs::write(project.join(format!("f{number:04}.txt")), "").unwrap();
     }
+    // Made last, so directory order cannot be what puts them first.
+    fs::create_dir(project.join("zfolder")).unwrap();
+    fs::write(project.join("a-first.txt"), "").unwrap();
     let daemon = daemon(home.path());
     let session = start(&daemon, &project);
     let listed = daemon
@@ -845,6 +851,9 @@ async fn more_than_two_thousand_entries_are_cut_with_truncated() {
         .unwrap();
     assert_eq!(listed.entries.len(), 2000);
     assert!(listed.truncated);
+    assert_eq!(listed.entries[0].name, "zfolder");
+    assert_eq!(listed.entries[1].name, "a-first.txt");
+    assert_eq!(listed.entries[2].name, "f0000.txt");
 }
 
 fn locate(session: &str, path: &str) -> imperium_protocol::methods::FilesLocateParams {

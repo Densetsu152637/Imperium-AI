@@ -15,6 +15,10 @@ const MAX_IGNORE_FILE: u64 = 1024 * 1024;
 /// Most entries one listing returns.
 pub const MAX_ENTRIES: usize = 2000;
 
+/// Most entries read from one folder before sorting, so the cut keeps the first by order (not
+/// by directory order) while a huge folder still costs bounded memory.
+const MAX_SCANNED: usize = 50_000;
+
 /// The `.gitignore` files that apply to a folder: one matcher per folder from the root down to
 /// the listed one, each read through the held directory (so a link out is never followed).
 struct Ignores {
@@ -153,7 +157,7 @@ pub(super) fn list(
         if ignored && !show_ignored {
             continue;
         }
-        if entries.len() == MAX_ENTRIES {
+        if entries.len() == MAX_SCANNED {
             truncated = true;
             break;
         }
@@ -184,5 +188,9 @@ pub(super) fn list(
             .cmp(&(b.kind != FileEntryKind::Folder))
             .then_with(|| a.name.cmp(&b.name))
     });
+    if entries.len() > MAX_ENTRIES {
+        entries.truncate(MAX_ENTRIES);
+        truncated = true;
+    }
     Ok(FilesListResult { entries, truncated })
 }
