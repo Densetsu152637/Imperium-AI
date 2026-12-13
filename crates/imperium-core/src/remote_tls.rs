@@ -596,11 +596,12 @@ async fn serve_connection(
         let (slot, phase, context) = (Arc::clone(&slot), phase.clone(), Arc::clone(&context));
         async move { Ok::<_, Infallible>(respond(request, addr, slot, phase, context).await) }
     });
-    // One request per connection: an upgrade, or a refusal and the end.
+    // One request per connection: an upgrade, or a refusal that says `Connection: close` itself
+    // (hyper's own `keep_alive(false)` would add `close` to the upgrade's `Connection` header too,
+    // which WebSocket clients reject).
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(header_timeout)
-        .keep_alive(false)
         .serve_connection(TokioIo::new(stream), service)
         .with_upgrades();
     let _ = connection.await;

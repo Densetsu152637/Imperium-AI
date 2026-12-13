@@ -521,8 +521,9 @@ async fn an_operator_certificate_is_served_with_its_own_pin() {
         use sha2::Digest as _;
         format!(
             "sha256/{}",
-            base64::engine::general_purpose::STANDARD
-                .encode(sha2::Sha256::digest(key.public_key_der()))
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(
+                rcgen::PublicKeyData::subject_public_key_info(&key)
+            ))
         )
     };
     let home = Home::new(&[
