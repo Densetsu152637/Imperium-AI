@@ -1672,7 +1672,6 @@ worktree_dir = 'relative'
         assert!(again.dir.is_none() && !again.moved);
     }
 
-    /// Beside a chosen `worktrees.location` the old key has no effect: the move only removes it.
     #[test]
     fn moving_the_legacy_worktree_dir_beside_a_pending_custom_location_keeps_its_folder() {
         // `location = "custom"` with no path yet counts as in-repo, so the old key still
@@ -1703,6 +1702,7 @@ worktree_dir = 'relative'
         assert!(!text.contains("worktree_dir"), "{text}");
     }
 
+    /// Beside a chosen `worktrees.location` the old key has no effect: the move only removes it.
     #[test]
     fn moving_a_superseded_legacy_worktree_dir_only_removes_it() {
         let (_home, paths) = home();
