@@ -36,7 +36,11 @@ impl DaemonState {
     /// The harness profiles a bare name can be: the user's own, then the built-in ones.
     /// Plugins' and projects' profiles are not offered as a session's harness yet.
     pub(crate) fn harness_profiles(&self) -> Vec<imperium_extensions::AgentDef> {
-        crate::harnesses::profiles(self.paths.config_dir(), &[]).0
+        let (profiles, notices) = crate::harnesses::profiles(self.paths.config_dir(), &[]);
+        for notice in notices {
+            tracing::warn!("{notice}");
+        }
+        profiles
     }
 
     /// Resolves a selection against `settings` (the user's, narrowed by the environment's):
@@ -195,6 +199,21 @@ impl DaemonState {
         let choice = self
             .select_harness(spec, &settings)
             .map_err(|e| (codes::INVALID_PARAMS, e))?;
+        // A running session's tools, model and instructions are fixed when it starts: a profile
+        // that carries any of them is selected by starting the session with it, never applied
+        // in part (a tools narrowing must not fail open).
+        if let Some(agent) = choice.agent()
+            && let Some(what) = crate::harnesses::start_only(agent)
+        {
+            return Err((
+                codes::INVALID_PARAMS,
+                format!(
+                    "the profile {} sets {what}, which apply only when a session starts: start \
+                     the session with `harness: {}` instead",
+                    agent.name, agent.name
+                ),
+            ));
+        }
         let previous = self
             .session_harness_info(&id)
             .unwrap_or_else(HarnessInfo::native);
@@ -203,7 +222,7 @@ impl DaemonState {
             imperium_config::is_local_endpoint(model.split(':').next().unwrap_or(""))
         });
         let (harness, now, notices) = match choice {
-            Choice::Native { profile } => (
+            Choice::Native { profile, .. } => (
                 None,
                 HarnessInfo {
                     profile,
@@ -344,7 +363,7 @@ impl DaemonState {
             &self.settings().harness.settings,
             self.paths.config_dir(),
         ) {
-            Ok(Choice::Native { profile }) => HarnessesCheckResult {
+            Ok(Choice::Native { profile, .. }) => HarnessesCheckResult {
                 ok: true,
                 harness: Some(HarnessInfo {
                     profile,
@@ -417,6 +436,19 @@ impl DaemonState {
                     "{spec} runs the native loop: print it without --harness"
                 ));
             }
+        };
+        // The profile's body is part of the prompt the entry sees (`context.system_default`).
+        let template = &match selection
+            .agent
+            .as_ref()
+            .filter(|agent| !agent.prompt.trim().is_empty())
+        {
+            Some(agent) => format!(
+                "{template}\n\nYou are running as the agent {}. Its definition follows; your \
+                 task comes from the user.\n\n{}",
+                agent.name, agent.prompt
+            ),
+            None => template.to_owned(),
         };
         let program: &Program = &selection.resolved.program;
         let (kind, text, system) = match program.main_system() {

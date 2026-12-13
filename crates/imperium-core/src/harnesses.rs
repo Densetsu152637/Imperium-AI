@@ -432,8 +432,22 @@ pub enum Choice {
     Native {
         /// The profile that chose it, when one did.
         profile: Option<String>,
+        /// That profile's file, whose `model`, `tools` and body apply to the session's root
+        /// (RatioHost D8: they keep their meaning).
+        agent: Option<AgentDef>,
     },
     Ratio(Box<Selection>),
+}
+
+impl Choice {
+    /// The profile's file when one was selected: what the session's root takes its model,
+    /// tools and instructions from.
+    pub fn agent(&self) -> Option<&AgentDef> {
+        match self {
+            Choice::Native { agent, .. } => agent.as_ref(),
+            Choice::Ratio(selection) => selection.agent.as_ref(),
+        }
+    }
 }
 
 /// A selected package, pinned: the compiled program is what runs until the user selects again.
@@ -444,6 +458,8 @@ pub struct Selection {
     pub profile: Option<String>,
     /// Where that profile came from (`user`, `builtin`, `plugin:<name>`, `project`).
     pub profile_origin: Option<String>,
+    /// The profile's file (its `model`, `tools` and body apply to the root).
+    pub agent: Option<AgentDef>,
     /// `[harness.settings]` for this agent: the user's own, with the profile's
     /// `harness_settings` merged in for the package when the profile is the user's or built in.
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
@@ -454,23 +470,49 @@ pub struct Selection {
 /// The profiles a bare name can be: the user's own (`<config>/agents/`), any others the caller
 /// found (plugins', a trusted project's), then the built-in ones named after the shipped
 /// packages; the first of a name wins.
+///
+/// The names of the built-in profiles are reserved for harness profiles: an agent file of such
+/// a name with no `harness` of its own (a plain subagent) is left out, with a notice, so it
+/// cannot turn `--harness consul` into a native run. It stays a subagent for `spawn_agent`; a
+/// file that does name a `harness` replaces the built-in profile as the plan says.
 pub fn profiles(config_dir: &Path, others: &[AgentDef]) -> (Vec<AgentDef>, Vec<String>) {
-    let (user, notices) =
+    let (user, mut notices) =
         imperium_extensions::agents::discover(&[imperium_extensions::AgentFolder::new(
             config_dir.join("agents"),
             "user",
         )]);
-    let mut all = user;
-    for agent in others
-        .iter()
-        .cloned()
-        .chain(imperium_extensions::builtin_profiles(&shipped()))
-    {
+    let reserved = shipped();
+    let mut all: Vec<AgentDef> = Vec::new();
+    let builtin = imperium_extensions::builtin_profiles(&reserved);
+    for agent in user.into_iter().chain(others.iter().cloned()).chain(builtin) {
+        if agent.harness.is_none() && reserved.contains(&agent.name.as_str()) {
+            notices.push(format!(
+                "the agent {} ({}) was not used as a harness profile: `{}` names a built-in \
+                 harness profile, and a plain agent file cannot replace it; rename the file or \
+                 give it a `harness`",
+                agent.name, agent.origin, agent.name
+            ));
+            continue;
+        }
         if !all.iter().any(|a| a.name == agent.name) {
             all.push(agent);
         }
     }
     (all, notices)
+}
+
+/// What a profile carries that applies only when a session starts (its `model`, its `tools`
+/// and its body), named for the refusal of a mid-session selection; `None` when it has none.
+pub fn start_only(agent: &AgentDef) -> Option<&'static str> {
+    let model = agent.model.as_deref().is_some_and(|m| m != "inherit");
+    let tools = agent.tools.is_some() || agent.no_tools;
+    let body = !agent.prompt.trim().is_empty();
+    match (model, tools, body) {
+        (false, false, false) => None,
+        (_, true, _) => Some("`tools`"),
+        (_, _, true) => Some("instructions"),
+        (true, false, false) => Some("a `model`"),
+    }
 }
 
 /// Whether a profile's `harness_settings` may reach `meta.setting`: only the user's own
@@ -494,7 +536,10 @@ pub fn select(
 ) -> Result<Choice, String> {
     let spec = spec.trim();
     if spec.is_empty() || spec == "native" {
-        return Ok(Choice::Native { profile: None });
+        return Ok(Choice::Native {
+            profile: None,
+            agent: None,
+        });
     }
     let bare = !spec.contains(':') && !spec.ends_with(".ratio");
     let profile = bare
@@ -505,6 +550,7 @@ pub fn select(
             resolved: runnable(resolve(spec, config_dir)?)?,
             profile: None,
             profile_origin: None,
+            agent: None,
             settings: settings.clone(),
             notices: Vec::new(),
         })));
@@ -513,6 +559,7 @@ pub fn select(
         None | Some("native") => {
             return Ok(Choice::Native {
                 profile: Some(profile.name.clone()),
+                agent: Some(profile.clone()),
             });
         }
         Some(harness) => harness.strip_prefix("ratio:").unwrap_or(harness),
@@ -540,6 +587,7 @@ pub fn select(
         resolved,
         profile: Some(profile.name.clone()),
         profile_origin: Some(profile.origin.clone()),
+        agent: Some(profile.clone()),
         settings: merged,
         notices,
     })))
@@ -990,8 +1038,83 @@ mod tests {
         assert_eq!(profile.resolved.program.hash, package.resolved.program.hash);
         assert!(matches!(
             select("native", &profiles, &empty, home.path()).unwrap(),
-            Choice::Native { profile: None }
+            Choice::Native {
+                profile: None,
+                agent: None
+            }
         ));
+    }
+
+    /// RatioHost D8: a selected profile hands over its `model`, `tools` and body with its
+    /// harness, for a native profile and a Ratio one alike.
+    #[test]
+    fn a_selected_profile_carries_its_model_tools_and_body() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("careful.md"),
+            "---\nname: careful\ndescription: d\ntools: Read\nmodel: fake:small\n\
+             harness: ratio:user:consul\n---\nBe careful.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join("reader.md"),
+            "---\nname: reader\ndescription: d\ntools: Read\n---\nOnly read.\n",
+        )
+        .unwrap();
+        let (all, _) = profiles(home.path(), &[]);
+        let empty = BTreeMap::new();
+        let careful = select("careful", &all, &empty, home.path()).unwrap();
+        let agent = careful.agent().expect("the profile's file is carried");
+        assert_eq!(agent.tools.as_deref(), Some(&["Read".to_owned()][..]));
+        assert_eq!(agent.model.as_deref(), Some("fake:small"));
+        assert!(agent.prompt.contains("Be careful."));
+        assert_eq!(start_only(agent), Some("`tools`"));
+        // An ordinary agent selected by name is the native loop with its file applied.
+        match select("reader", &all, &empty, home.path()).unwrap() {
+            Choice::Native { profile, agent } => {
+                assert_eq!(profile.as_deref(), Some("reader"));
+                assert_eq!(agent.unwrap().tools.as_deref().map(<[_]>::len), Some(1));
+            }
+            Choice::Ratio(_) => panic!("an ordinary agent runs the native loop"),
+        }
+        // The built-in profile carries nothing that would narrow the root.
+        let consul = select("consul", &all, &empty, home.path()).unwrap();
+        assert!(start_only(consul.agent().unwrap()).is_none());
+    }
+
+    /// A plain agent file named after a built-in harness profile cannot turn `--harness consul`
+    /// into a native run; a file that names a `harness` replaces the built-in profile.
+    #[test]
+    fn a_plain_agent_does_not_shadow_a_harness_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("consul.md"),
+            "---\nname: consul\ndescription: a plain subagent\n---\nHelp.\n",
+        )
+        .unwrap();
+        let (all, notices) = profiles(home.path(), &[]);
+        assert!(
+            notices.iter().any(|n| n.contains("cannot replace it")),
+            "{notices:?}"
+        );
+        let empty = BTreeMap::new();
+        let chosen = ratio(select("consul", &all, &empty, home.path()).unwrap());
+        assert_eq!(chosen.profile_origin.as_deref(), Some("builtin"));
+        assert_eq!(chosen.resolved.program.name, "user:consul");
+        // With a `harness` of its own the file is a profile and replaces the built-in one.
+        std::fs::write(
+            agents.join("consul.md"),
+            "---\nname: consul\ndescription: mine\nharness: ratio:user:consul\n---\nMine.\n",
+        )
+        .unwrap();
+        let (all, notices) = profiles(home.path(), &[]);
+        assert!(notices.is_empty(), "{notices:?}");
+        let chosen = ratio(select("consul", &all, &empty, home.path()).unwrap());
+        assert_eq!(chosen.profile_origin.as_deref(), Some("user"));
     }
 
     /// `<config>/harnesses/consul/` replaces the shipped package, `list` says which one runs,
