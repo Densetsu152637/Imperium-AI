@@ -781,32 +781,6 @@ impl Pty {
         let queue = Arc::new(WriteQueue::default());
         let master: Master = Arc::new(Mutex::new(Some(master)));
 
-        let reading = Arc::clone(&shared);
-        thread_named("imperium-pty-reader", move || read_loop(reader, &reading))?;
-        let writing = Arc::clone(&queue);
-        thread_named("imperium-pty-writer", move || write_loop(&writing, writer))?;
-        let waiting = Arc::clone(&shared);
-        #[cfg(windows)]
-        let waiting_master = Arc::clone(&master);
-        thread_named("imperium-pty-waiter", move || {
-            let exit = match child.wait() {
-                Ok(status) => Exit {
-                    code: status.exit_code(),
-                    signal: status.signal().map(str::to_owned),
-                },
-                Err(_) => Exit {
-                    code: 1,
-                    signal: None,
-                },
-            };
-            waiting.set_exit(exit.clone());
-            // ConPTY's output only ends when the pseudo console closes.
-            #[cfg(windows)]
-            close_master(&waiting_master);
-            waiting.wait_reader(DRAIN_WAIT);
-            waiting.announce(&exit);
-        })?;
-
         let terminator = Terminator {
             pid,
             #[cfg(any(target_os = "linux", windows))]
@@ -818,6 +792,40 @@ impl Pty {
             job,
             unit: unit.clone(),
         };
+        // A thread that cannot start (the host is out of tasks) must not leave the shell running
+        // with nobody to end it: end it here, then refuse the terminal.
+        let started = (|| -> Result<(), SpawnError> {
+            let reading = Arc::clone(&shared);
+            thread_named("imperium-pty-reader", move || read_loop(reader, &reading))?;
+            let writing = Arc::clone(&queue);
+            thread_named("imperium-pty-writer", move || write_loop(&writing, writer))?;
+            let waiting = Arc::clone(&shared);
+            #[cfg(windows)]
+            let waiting_master = Arc::clone(&master);
+            thread_named("imperium-pty-waiter", move || {
+                let exit = match child.wait() {
+                    Ok(status) => Exit {
+                        code: status.exit_code(),
+                        signal: status.signal().map(str::to_owned),
+                    },
+                    Err(_) => Exit {
+                        code: 1,
+                        signal: None,
+                    },
+                };
+                waiting.set_exit(exit.clone());
+                // ConPTY's output only ends when the pseudo console closes.
+                #[cfg(windows)]
+                close_master(&waiting_master);
+                waiting.wait_reader(DRAIN_WAIT);
+                waiting.announce(&exit);
+            })?;
+            Ok(())
+        })();
+        if let Err(error) = started {
+            terminator.run();
+            return Err(error);
+        }
         Ok(Self {
             shared,
             queue,
