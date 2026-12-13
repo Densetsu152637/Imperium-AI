@@ -908,7 +908,7 @@ button.icon-only.panel-tool .lucide {
   }
 }
 
-/* Failure toasts: stacked in the bottom-right corner above the workspace. */
+/* Failure toasts, and the model downloads card under them, stacked in the bottom-right corner above the workspace. */
 .failure-toasts {
   position: fixed;
   right: var(--sp-4);
@@ -921,7 +921,19 @@ button.icon-only.panel-tool .lucide {
   pointer-events: none;
 }
 
-.failure-toasts > * {
+.failure-toasts-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+/* No toasts: take no room, so the downloads card sits at the corner without a gap above it. */
+.failure-toasts-list:empty {
+  display: none;
+}
+
+.failure-toasts-list > *,
+.failure-toasts > .download-tray {
   pointer-events: auto;
   background: var(--surface);
   overflow-wrap: anywhere;
