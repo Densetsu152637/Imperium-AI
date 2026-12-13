@@ -11,7 +11,8 @@ use tauri::{Manager, Runtime};
 pub struct RoundtripReport {
     pub value: String,
     pub ciphertext_len: i64,
-    /// `KeyInfo.getSecurityLevel()` on API 31+ (-2 when older): 1 software, 2 TEE, 3 StrongBox.
+    /// `KeyInfo.getSecurityLevel()` on API 31+: 0 software, 1 TEE, 2 StrongBox, -1 unknown secure
+    /// (this plugin also reports -2 below API 31).
     pub security_level: i64,
     pub inside_secure_hardware: bool,
 }
