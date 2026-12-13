@@ -67,11 +67,6 @@ export const KNOWN_GAPS = {
     stage: "UIX/2",
     what: "a message sent while the daemon is away leaves the composer and is dropped; no failure toast says so",
   },
-  transparencySetting: {
-    id: "J10-transparency-setting",
-    stage: "UIX/1",
-    what: "Settings → Appearance has no Transparency setting (system, glass, reduced)",
-  },
   subagentScroll: {
     id: "J16-scroll-kept",
     stage: "UIX/4",
