@@ -796,8 +796,10 @@ impl std::io::Read for Sparse {
             return Ok(0);
         }
         if self.position >= self.cap {
+            // Read as the end of the file: the metadata must end before the cap, and a tensor
+            // table that runs past it is left out.
             self.past_cap = true;
-            return Err(std::io::Error::other("past the header cap"));
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
         let found = self
             .segments
@@ -1700,6 +1702,34 @@ mod tests {
         // the 275 of the file.
         assert!(ranges.len() < 20, "{} ranges", ranges.len());
         assert_eq!(ranges[0].1.as_deref(), Some("bytes=0-1023"));
+    }
+
+    #[tokio::test]
+    async fn a_tensor_table_past_the_first_range_is_read_for_the_experts() {
+        use crate::gguf::fixture::{V, with_tensors};
+        let words: Vec<String> = (0..300).map(|n| format!("token{n}")).collect();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        let pairs = [
+            ("general.architecture", V::Str("qwen3moe")),
+            ("tokenizer.ggml.tokens", V::StrArray(&words)),
+            ("qwen3moe.block_count", V::U32(2)),
+        ];
+        let tensors: [(&str, &[u64], u32); 3] = [
+            ("blk.0.ffn_up_exps.weight", &[512, 256, 8], 12),
+            ("blk.1.ffn_up_exps.weight", &[512, 256, 8], 12),
+            ("output.weight", &[512, 1024], 1),
+        ];
+        let mut body = with_tensors(&pairs, &tensors);
+        assert!(body.len() > 2048, "the table starts past the first range");
+        body.extend(vec![0u8; 100_000]);
+        let (url, shared) = serve(repo(&[("m.gguf", &body)])).await;
+        let info = Hub::new(&url, None)
+            .gguf_header_in("o/r", "main", "m.gguf", 1024, 1 << 20)
+            .await
+            .unwrap();
+        let layer = 512 * 256 * 8 / 256 * 144;
+        assert_eq!(info.expert_layer_bytes, vec![layer, layer]);
+        assert!(shared.ranges.lock().unwrap().len() > 1);
     }
 
     #[tokio::test]

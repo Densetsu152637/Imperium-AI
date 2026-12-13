@@ -112,6 +112,20 @@ enabled: boolean,
  */
 own_enabled: boolean, 
 /**
+ * Layers whose expert tensors stay in RAM (`--n-cpu-moe`): what the loaded server uses, or
+ * what loading it now would (its `cpu_moe_layers` setting, `auto` resolved). Absent for
+ * none.
+ */
+cpu_moe_layers?: number, 
+/**
+ * Mixture-of-experts models: the expert tensors' bytes in all (`blk.<n>.ffn_*_exps`,
+ * from the GGUF tensor table; for a Hub variant, the share one header showed applied to its
+ * size), the first layer that has them and how many layers do, from it on. A layer's share
+ * is `expert_bytes / expert_layers`; `--n-cpu-moe N` keeps those of layers `0..N` in RAM.
+ * Absent for a dense model.
+ */
+expert_bytes?: number, expert_first_layer?: number, expert_layers?: number, 
+/**
  * Estimated KV cache, in bytes, at `kv_context` tokens with an f16 cache; absent when it
  * could not be worked out (`kv_reason` says why).
  */

@@ -52,6 +52,9 @@ pub enum Lane {
     Gpu,
     /// All in RAM.
     Cpu,
+    /// Every layer on the GPU with some layers' mixture-of-experts experts in RAM
+    /// (`--n-cpu-moe`): measured on the GPU, against the part of the weights planned there.
+    GpuExperts,
 }
 
 impl Lane {
@@ -59,6 +62,7 @@ impl Lane {
         match self {
             Lane::Gpu => "gpu",
             Lane::Cpu => "cpu",
+            Lane::GpuExperts => "gpu_experts",
         }
     }
 }
@@ -159,6 +163,13 @@ impl Calibration {
             .map_or(NEUTRAL_PERMILLE, |entry| {
                 clamp_factor(entry.factor_permille)
             })
+    }
+
+    /// The factor measured for `model_id` in `lane`, when there is one.
+    pub fn factor_in(&self, model_id: &str, lane: Lane) -> Option<u32> {
+        lock(&self.entries)
+            .get(&key(model_id, lane))
+            .map(|entry| clamp_factor(entry.factor_permille))
     }
 
     /// The entry for `model_id` in `lane`, for display and tests.
@@ -281,6 +292,10 @@ mod tests {
             MAX_FACTOR_PERMILLE
         );
         calibration.record("small", Lane::Cpu, 10 * GIB, 8 * GIB, 1);
+        // A split with experts in RAM is its own lane: it moves neither of the others.
+        calibration.record("big", Lane::GpuExperts, 10 * GIB, 11 * GIB, 1);
+        assert_eq!(calibration.factor_in("big", Lane::GpuExperts), Some(1100));
+        assert_eq!(calibration.factor_in("small", Lane::GpuExperts), None);
         assert_eq!(
             calibration.factor_permille("small", true),
             MIN_FACTOR_PERMILLE

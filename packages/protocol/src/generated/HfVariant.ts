@@ -19,9 +19,32 @@ model_id: string,
  */
 files: Array<string>, size_bytes: number, 
 /**
- * How it would load on this machine when nothing else is loaded, estimated from its size.
+ * How it would load on this machine when nothing else is loaded: its weights, the KV
+ * cache at `kv_context` (a fifth of the weights when unknown) and the runtime's overhead,
+ * against the machine's total VRAM and RAM less the RAM headroom, the budget
+ * `models.recommend` uses. `gpu_experts_in_ram`: every layer fits the GPU only with the
+ * expert tensors of the first `cpu_moe_layers` layers in RAM (a mixture-of-experts GGUF).
  */
-fit: "gpu" | "partial" | "cpu" | "none", 
+fit: "gpu" | "gpu_experts_in_ram" | "partial" | "cpu" | "none", 
+/**
+ * With `fit` `gpu_experts_in_ram`, the fewest layers whose experts must stay in RAM
+ * (llama.cpp's `--n-cpu-moe`), at `kv_context` with an f16 cache.
+ */
+cpu_moe_layers?: number, 
+/**
+ * Mixture-of-experts models: the expert tensors' bytes in all (`blk.<n>.ffn_*_exps`,
+ * from the GGUF tensor table; for a Hub variant, the share one header showed applied to its
+ * size), the first layer that has them and how many layers do, from it on. A layer's share
+ * is `expert_bytes / expert_layers`; `--n-cpu-moe N` keeps those of layers `0..N` in RAM.
+ * Absent for a dense model.
+ */
+expert_bytes?: number, expert_first_layer?: number, expert_layers?: number, 
+/**
+ * The context length the model was trained for (its header's `context_length`, or
+ * `max_position_embeddings` in `config.json`), when known: the most a context-length
+ * choice should offer. `kv_context` is the default the estimate is reported at.
+ */
+context_trained?: number, 
 /**
  * Estimated KV cache, in bytes, at `kv_context` tokens with an f16 cache; absent when it
  * could not be worked out (`kv_reason` says why).

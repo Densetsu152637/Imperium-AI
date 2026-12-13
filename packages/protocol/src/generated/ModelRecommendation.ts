@@ -11,7 +11,11 @@ variant: string, runtime: "llamacpp" | "vllm",
 /**
  * The id it will have in `models.local` once downloaded.
  */
-model_id: string, size_bytes: number, fit: "gpu" | "partial" | "cpu", 
+model_id: string, size_bytes: number, fit: "gpu" | "gpu_experts_in_ram" | "partial" | "cpu", 
+/**
+ * With `fit` `gpu_experts_in_ram`, the layers whose experts stay in RAM (`--n-cpu-moe`).
+ */
+cpu_moe_layers?: number, 
 /**
  * The context length the fit was worked out for.
  */

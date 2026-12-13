@@ -106,6 +106,11 @@ pub enum Reason {
     Grow,
     /// The KV pool stayed nearly empty for a while: it restarts smaller ([`crate::elastic`]).
     Shrink,
+    /// Its KV pool grows and the planner keeps the expert tensors of more layers in RAM
+    /// (`--n-cpu-moe`) so every layer stays on the GPU: a mixture-of-experts model.
+    ExpertsToRam,
+    /// Its KV pool shrinks and the experts of some layers come back to the GPU.
+    ExpertsToGpu,
     /// It ran (partly) on the CPU while the GPU was idle: it restarts to be placed on the GPU.
     Promote,
     /// `models.unload`.
@@ -154,6 +159,8 @@ impl Reason {
             Reason::Config => "config",
             Reason::Grow => "grow",
             Reason::Shrink => "shrink",
+            Reason::ExpertsToRam => "experts_to_ram",
+            Reason::ExpertsToGpu => "experts_to_gpu",
             Reason::Promote => "promote",
             Reason::Request => "request",
             Reason::Yield => "yield",

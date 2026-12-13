@@ -39,6 +39,13 @@ pub struct GgufInfo {
     pub rope_dimension_count: Option<u64>,
     /// The architecture has state-space (`ssm.*`) layers beside attention: a hybrid model.
     pub ssm: bool,
+    /// Bytes of mixture-of-experts expert tensors (`blk.<n>.ffn_*_exps.*`) per layer, indexed
+    /// by layer, in this file's tensor table; empty for a dense model, or when the table was
+    /// not read (it ends early, or a tensor type is unknown). A split model's parts each list
+    /// their own tensors.
+    pub expert_layer_bytes: Vec<u64>,
+    /// Bytes of every tensor this file's table lists (0 when it was not read).
+    pub tensor_bytes: u64,
     /// `general.file_type`: the dominant quantisation.
     pub file_type: Option<u32>,
     /// For split models: which part this is (0-based) and how many there are.
@@ -168,7 +175,7 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
     if !(2..=3).contains(&version) {
         return Err(GgufError::Version(version));
     }
-    let _tensor_count = read_u64(reader)?;
+    let tensor_count = read_u64(reader)?;
     let kv_count = read_u64(reader)?;
     let mut info = GgufInfo {
         version,
@@ -264,7 +271,119 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
         };
         *slot = Some(number);
     }
+    read_tensors(reader, tensor_count, &mut info)?;
     Ok(info)
+}
+
+/// The most tensors a table is read for.
+const MAX_TENSORS: u64 = 1 << 20;
+
+/// Reads the tensor table after the metadata for the expert tensors' sizes. A table that ends
+/// early (a truncated file, or a read stopped at its cap) leaves them unknown; any other
+/// failure is the reader's and is returned.
+fn read_tensors(
+    reader: &mut (impl Read + Seek),
+    count: u64,
+    info: &mut GgufInfo,
+) -> Result<(), GgufError> {
+    if count == 0 || count > MAX_TENSORS {
+        return Ok(());
+    }
+    let mut experts: Vec<u64> = Vec::new();
+    let mut total = 0u64;
+    let mut known = true;
+    for _ in 0..count {
+        let entry = (|| -> Result<(Option<String>, Option<u64>), GgufError> {
+            let name = read_string(reader)?;
+            let dims = read_u32(reader)?;
+            if dims > 8 {
+                return Err(GgufError::Malformed("tensor with too many dimensions"));
+            }
+            let mut elements = 1u64;
+            for _ in 0..dims {
+                elements = elements.saturating_mul(read_u64(reader)?);
+            }
+            let kind = read_u32(reader)?;
+            let _offset = read_u64(reader)?;
+            Ok((name, tensor_size(kind, elements)))
+        })();
+        let (name, size) = match entry {
+            Ok(entry) => entry,
+            Err(GgufError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(size) = size else {
+            known = false;
+            continue;
+        };
+        total = total.saturating_add(size);
+        if let Some(layer) = name.as_deref().and_then(expert_layer) {
+            let index = usize::try_from(layer).unwrap_or(usize::MAX);
+            if index < 4096 {
+                if experts.len() <= index {
+                    experts.resize(index + 1, 0);
+                }
+                experts[index] = experts[index].saturating_add(size);
+            }
+        }
+    }
+    if known {
+        info.expert_layer_bytes = experts;
+        info.tensor_bytes = total;
+    }
+    Ok(())
+}
+
+/// The layer of an expert tensor (`blk.<n>.ffn_gate_exps.weight`, `..._up_exps`,
+/// `..._down_exps`, `..._gate_up_exps`, and their biases), or `None`.
+fn expert_layer(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("blk.")?;
+    let (layer, tensor) = rest.split_once('.')?;
+    let tensor = tensor.split('.').next()?;
+    (tensor.starts_with("ffn_") && tensor.ends_with("_exps"))
+        .then(|| layer.parse().ok())
+        .flatten()
+}
+
+/// Bytes of a tensor of `elements` values of ggml type `kind`: (block elements, block bytes)
+/// per type; `None` for a type not listed.
+fn tensor_size(kind: u32, elements: u64) -> Option<u64> {
+    let (block, bytes): (u64, u64) = match kind {
+        0 => (1, 4),
+        1 | 30 => (1, 2),
+        2 => (32, 18),
+        3 => (32, 20),
+        6 => (32, 22),
+        7 => (32, 24),
+        8 => (32, 34),
+        9 => (32, 36),
+        10 => (256, 84),
+        11 => (256, 110),
+        12 => (256, 144),
+        13 => (256, 176),
+        14 => (256, 210),
+        15 => (256, 292),
+        16 => (256, 66),
+        17 => (256, 74),
+        18 => (256, 98),
+        19 => (256, 50),
+        20 => (32, 18),
+        21 => (256, 110),
+        22 => (256, 82),
+        23 => (256, 136),
+        24 => (1, 1),
+        25 => (1, 2),
+        26 => (1, 4),
+        27 | 28 => (1, 8),
+        29 => (256, 56),
+        34 => (256, 54),
+        35 => (256, 66),
+        39 => (32, 17),
+        _ => return None,
+    };
+    Some(elements.div_ceil(block).saturating_mul(bytes))
 }
 
 enum Value {
@@ -401,6 +520,26 @@ pub(crate) mod fixture {
         StrArray(&'a [&'a str]),
         I32Array(&'a [i32]),
         BoolArray(&'a [bool]),
+    }
+
+    /// A header with `pairs` and a tensor table of `(name, dims, ggml type)`.
+    pub(crate) fn with_tensors(
+        pairs: &[(&str, V<'_>)],
+        tensors: &[(&str, &[u64], u32)],
+    ) -> Vec<u8> {
+        let mut out = header(pairs);
+        out[8..16].copy_from_slice(&(tensors.len() as u64).to_le_bytes());
+        for (name, dims, kind) in tensors {
+            out.extend((name.len() as u64).to_le_bytes());
+            out.extend(name.as_bytes());
+            out.extend((dims.len() as u32).to_le_bytes());
+            for dim in *dims {
+                out.extend(dim.to_le_bytes());
+            }
+            out.extend(kind.to_le_bytes());
+            out.extend(0u64.to_le_bytes());
+        }
+        out
     }
 
     pub(crate) fn header(pairs: &[(&str, V<'_>)]) -> Vec<u8> {
@@ -670,6 +809,47 @@ mod tests {
         let info = read(&mut Cursor::new(period)).unwrap();
         assert_eq!(info.sliding_window_period, Some(4));
         assert!(!info.ssm);
+    }
+
+    #[test]
+    fn expert_tensors_are_summed_per_layer() {
+        use super::fixture::with_tensors;
+        let pairs = [
+            ("general.architecture", V::Str("qwen3moe")),
+            ("qwen3moe.block_count", V::U32(2)),
+        ];
+        // Layer 0: gate and up as Q4_K (256 elements in 144 bytes), down as Q6_K (210 per 256);
+        // layer 1 the same; attention as F16 is not an expert.
+        let tensors: [(&str, &[u64], u32); 7] = [
+            ("blk.0.ffn_gate_exps.weight", &[512, 256, 4], 12),
+            ("blk.0.ffn_up_exps.weight", &[512, 256, 4], 12),
+            ("blk.0.ffn_down_exps.weight", &[256, 512, 4], 14),
+            ("blk.0.attn_q.weight", &[512, 512], 1),
+            ("blk.1.ffn_gate_exps.weight", &[512, 256, 4], 12),
+            ("blk.1.ffn_up_exps.weight", &[512, 256, 4], 12),
+            ("blk.1.ffn_down_exps.weight", &[256, 512, 4], 14),
+        ];
+        let info = read(&mut Cursor::new(with_tensors(&pairs, &tensors))).unwrap();
+        let per_layer = 2 * (512 * 256 * 4 / 256 * 144) + 512 * 256 * 4 / 256 * 210;
+        assert_eq!(info.expert_layer_bytes, vec![per_layer, per_layer]);
+        assert_eq!(info.tensor_bytes, 2 * per_layer + 512 * 512 * 2);
+        // A dense model has none.
+        let dense: [(&str, &[u64], u32); 2] = [
+            ("blk.0.ffn_gate.weight", &[512, 256], 12),
+            ("blk.0.attn_q.weight", &[512, 512], 1),
+        ];
+        let info = read(&mut Cursor::new(with_tensors(&pairs, &dense))).unwrap();
+        assert!(info.expert_layer_bytes.is_empty());
+        assert!(info.tensor_bytes > 0);
+        // A table cut short leaves the sizes unknown, not the header unread.
+        let mut cut = with_tensors(&pairs, &tensors);
+        cut.truncate(cut.len() - 10);
+        let info = read(&mut Cursor::new(cut)).unwrap();
+        assert_eq!(info.block_count, Some(2));
+        assert!(info.expert_layer_bytes.is_empty());
+        assert_eq!(expert_layer("blk.12.ffn_gate_up_exps.weight"), Some(12));
+        assert_eq!(expert_layer("blk.3.ffn_down_exps.bias"), Some(3));
+        assert_eq!(expert_layer("blk.3.ffn_down_shexp.weight"), None);
     }
 
     #[test]

@@ -110,6 +110,95 @@ impl<'de> Deserialize<'de> for ContextLimit {
         deserializer.deserialize_any(Visitor)
     }
 }
+/// How many layers of a mixture-of-experts model keep their expert tensors in system RAM
+/// (llama.cpp's `--n-cpu-moe`, counted from the first layer): `auto` (the default: the
+/// scheduler's planner keeps the fewest there that let the rest and the KV pool fit the GPU,
+/// and moves them as the pool and free memory change), `off` (none), or a fixed number.
+/// Written as `"auto"`, `"off"` or an integer (0 is `off`). Dense models ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CpuMoeLayers {
+    Off,
+    #[default]
+    Auto,
+    Layers(u32),
+}
+
+impl CpuMoeLayers {
+    /// Reads `off`, `auto` or a whole number of layers.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("off") {
+            return Ok(CpuMoeLayers::Off);
+        }
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(CpuMoeLayers::Auto);
+        }
+        text.parse::<u32>().map(CpuMoeLayers::from).map_err(|_| {
+            format!("cpu_moe_layers must be \"off\", \"auto\" or a number of layers, not {text:?}")
+        })
+    }
+}
+
+impl From<u32> for CpuMoeLayers {
+    fn from(layers: u32) -> Self {
+        if layers == 0 {
+            CpuMoeLayers::Off
+        } else {
+            CpuMoeLayers::Layers(layers)
+        }
+    }
+}
+
+impl std::fmt::Display for CpuMoeLayers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CpuMoeLayers::Off => f.write_str("off"),
+            CpuMoeLayers::Auto => f.write_str("auto"),
+            CpuMoeLayers::Layers(layers) => write!(f, "{layers}"),
+        }
+    }
+}
+
+impl Serialize for CpuMoeLayers {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            CpuMoeLayers::Off => serializer.serialize_str("off"),
+            CpuMoeLayers::Auto => serializer.serialize_str("auto"),
+            CpuMoeLayers::Layers(layers) => serializer.serialize_u32(*layers),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CpuMoeLayers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = CpuMoeLayers;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"off\", \"auto\" or a number of layers")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<CpuMoeLayers, E> {
+                u32::try_from(value)
+                    .map(CpuMoeLayers::from)
+                    .map_err(|_| E::custom("cpu_moe_layers is too large"))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<CpuMoeLayers, E> {
+                u64::try_from(value)
+                    .map_err(|_| E::custom("cpu_moe_layers cannot be negative"))
+                    .and_then(|value| self.visit_u64(value))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<CpuMoeLayers, E> {
+                CpuMoeLayers::parse(value).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// KV cache types `llama-server` accepts for `--cache-type-k` and `--cache-type-v`.
 pub const CACHE_TYPES: [&str; 9] = [
     "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1",
@@ -194,6 +283,8 @@ pub struct LocalModelSettings {
     pub flash_attn: Option<String>,
     /// Cap on the GPU layers the planner places.
     pub max_gpu_layers: Option<u32>,
+    /// Layers whose expert tensors stay in RAM (`--n-cpu-moe`); see [`CpuMoeLayers`].
+    pub cpu_moe_layers: Option<CpuMoeLayers>,
     pub max_wait_s: Option<u64>,
     /// Most tokens one reply may generate before it is retried without a cap; 0 = no cap.
     pub max_output_tokens: Option<u32>,
@@ -283,6 +374,8 @@ pub struct ModelLaunch {
     pub cache_type_v: String,
     pub flash_attn: String,
     pub max_gpu_layers: Option<u32>,
+    /// Mixture-of-experts layers whose experts stay in RAM; the planner resolves `auto`.
+    pub cpu_moe_layers: CpuMoeLayers,
     pub max_wait_s: u64,
     pub max_output_tokens: u32,
     /// The global arguments, then the model's.
@@ -370,6 +463,7 @@ impl LlamaCppSettings {
             cache_type_v: own.cache_type_v.unwrap_or_else(|| self.cache_type.clone()),
             flash_attn: own.flash_attn.unwrap_or_else(|| self.flash_attn.clone()),
             max_gpu_layers: own.max_gpu_layers,
+            cpu_moe_layers: own.cpu_moe_layers.unwrap_or_default(),
             max_wait_s: own.max_wait_s.or(row.max_wait_s).unwrap_or(default_wait),
             max_output_tokens: own.max_output_tokens.unwrap_or(self.max_output_tokens),
             extra_args,
@@ -1355,6 +1449,51 @@ enabled = false
         // Without the file there is nothing to report.
         std::fs::remove_file(paths.app_models_file()).unwrap();
         assert!(load(&paths, None, []).unwrap().warnings().is_empty());
+    }
+
+    #[test]
+    fn cpu_moe_layers_read_as_off_auto_or_a_number() {
+        let settings = config(&[(
+            user(),
+            r#"
+[runtime.llamacpp.models."A"]
+cpu_moe_layers = "auto"
+[runtime.llamacpp.models."B"]
+cpu_moe_layers = 24
+[runtime.llamacpp.models."C"]
+cpu_moe_layers = 0
+"#,
+        )])
+        .settings()
+        .unwrap();
+        assert_eq!(
+            settings.launch_of("A").cpu_moe_layers,
+            crate::CpuMoeLayers::Auto
+        );
+        assert_eq!(
+            settings.launch_of("B").cpu_moe_layers,
+            crate::CpuMoeLayers::Layers(24)
+        );
+        assert_eq!(
+            settings.launch_of("C").cpu_moe_layers,
+            crate::CpuMoeLayers::Off
+        );
+        assert_eq!(
+            settings.launch_of("D").cpu_moe_layers,
+            crate::CpuMoeLayers::Auto,
+            "the default"
+        );
+        // A change restarts a loaded model.
+        assert!(
+            settings
+                .launch_of("A")
+                .restarts_for(&settings.launch_of("B"))
+        );
+        assert_eq!(
+            crate::CpuMoeLayers::parse(" AUTO "),
+            Ok(crate::CpuMoeLayers::Auto)
+        );
+        assert!(crate::CpuMoeLayers::parse("some").is_err());
     }
 
     #[test]
