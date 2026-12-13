@@ -6,11 +6,14 @@
 // out of the pickers, routing and escalation, and cannot be the default (modelAvailability.ts).
 // Edits are saved through `models.set_config`; a debounced dry run supplies the live estimate and
 // the server's validation message. It uses the Settings window's shell (Dialog): the models
-// are its navigation, local ones and model-table rows in two groups.
+// are its navigation, local ones and model-table rows in two groups. The local group starts with
+// the Local models page (local/LocalOverview.tsx: folders, rescan, the models with Test, Unload and
+// Remove, downloads and the llama.cpp runtime), shown when the dialog opens on its local tab with no
+// model chosen: the titlebar's Local models button opens it so.
 
-import { Boxes, Cpu, Search } from "lucide-react";
+import { Boxes, Cpu, HardDrive, Search } from "lucide-react";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import type { LocalModelConfig, ModelConfigResult, ModelSetConfigParams, TableModelConfig, TableModelSettings, LocalLaunchSettings } from "@imperium/protocol";
+import type { LocalModelConfig, LocalModelListResult, ModelConfigResult, ModelSetConfigParams, TableModelConfig, TableModelSettings, LocalLaunchSettings } from "@imperium/protocol";
 import { matches, DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { Badge } from "../components/Badge";
 import { EmptyState } from "../components/EmptyState";
@@ -26,7 +29,9 @@ import "./modelConfig.css";
 import { LocalForm } from "./LocalForm";
 import { TableForm } from "./TableForm";
 import { callAsUser } from "../daemon/userCall";
+import { LocalOverview } from "./local/LocalOverview";
 
+/** Where the dialog opens: a model by id, or with none the Local models page (local) or the first row (table). */
 export type ModelDialogTarget = { tab: "local" | "table"; id?: string };
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
@@ -39,11 +44,23 @@ export function ModelConfigDialog({
   target,
   onClose,
   onSaved,
+  listing,
+  onRefreshLocal,
+  onListing,
+  onOpenBrowser,
 }: {
   client: DaemonClient | null;
   target: ModelDialogTarget;
   onClose: () => void;
   onSaved: () => void;
+  /** The local models listing (`models.local`) the Local models page shows. */
+  listing: LocalModelListResult | null;
+  /** Reads the local models listing again. */
+  onRefreshLocal: () => void;
+  /** Takes the listing a rescan returned. */
+  onListing?: (listing: LocalModelListResult) => void;
+  /** Opens the model browser ("Find more models"). */
+  onOpenBrowser?: () => void;
 }) {
   const { modelMarks } = useSettings();
   const [config, setConfig] = useState<ModelConfigResult | null>(null);
@@ -62,27 +79,33 @@ export function ModelConfigDialog({
   const [saving, setSaving] = useState(false);
   const [applied, setApplied] = useState(false);
 
-  useEffect(() => {
-    if (!client) return;
-    client.call<ModelConfigResult>("models.config").then(setConfig, (e) => setError(message(e)));
-  }, [client]);
+  const loadConfig = () => {
+    client?.call<ModelConfigResult>("models.config").then(setConfig, (e) => setError(message(e)));
+  };
+  useEffect(loadConfig, [client]);
+  /** After the Local models page changed something (a rescan, a removal, a switch): both listings again. */
+  const localChanged = () => {
+    onRefreshLocal();
+    loadConfig();
+  };
 
   const localById = useMemo(() => new Map((config?.local ?? []).map((m) => [m.id, m])), [config]);
   const tableById = useMemo(() => new Map((config?.table ?? []).map((m) => [m.id, m])), [config]);
 
-  // Keep a valid selection: the asked-for kind first, else the other when that has no models.
+  // Keep a valid selection. On the local tab no selection is the Local models page, and a model
+  // that is gone goes back to it; on the table tab the first row, or the page when there is none.
+  const overview = tab === "local" && selected === null;
   useEffect(() => {
-    if (!config) return;
+    if (!config || overview) return;
     const ids = (tab === "local" ? config.local : config.table).map((m) => m.id);
     if (selected && ids.includes(selected)) return;
-    const other = tab === "local" ? config.table : config.local;
-    if (ids.length === 0 && other.length > 0) {
-      setTab(tab === "local" ? "table" : "local");
-      setSelected(other[0].id);
+    if (tab === "table" && ids.length > 0) {
+      setSelected(ids[0]);
     } else {
-      setSelected(ids[0] ?? null);
+      setTab("local");
+      setSelected(null);
     }
-  }, [config, tab, selected]);
+  }, [config, tab, selected, overview]);
 
   const selectedLocal = tab === "local" && selected ? localById.get(selected) : undefined;
   const selectedTable = tab === "table" && selected ? tableById.get(selected) : undefined;
@@ -351,6 +374,17 @@ export function ModelConfigDialog({
         />
       </label>
       <DialogNavGroup label="Local models">
+        <DialogNavItem
+          icon={HardDrive}
+          active={overview}
+          onClick={() => {
+            setTab("local");
+            setSelected(null);
+          }}
+          title="Folders, downloads, the runtime, and every local model's actions"
+        >
+          Local models
+        </DialogNavItem>
         {localItems.map((item) => navItem(item, "local"))}
         {config && localItems.length === 0 && (
           <span className="settings-nav-empty">{query.trim() ? "No matches." : "No local models found."}</span>
@@ -402,7 +436,7 @@ export function ModelConfigDialog({
   return (
     <Dialog
       label="Models"
-      title={selected ? (selectedAlias ?? selected) : "Models"}
+      title={selected ? (selectedAlias ?? selected) : overview ? "Local models" : "Models"}
       nav={nav}
       footer={footer}
       notice={error ? <Notice tone="danger">{error}</Notice> : undefined}
@@ -415,8 +449,27 @@ export function ModelConfigDialog({
         }
       }}
     >
-      {!config && !error && <LoadingState />}
-      {config && !selectedLocal && !selectedTable && <EmptyState title="No models to configure" />}
+      {overview && (
+        <LocalOverview
+          listing={listing}
+          client={client}
+          onRefresh={localChanged}
+          onListing={
+            onListing &&
+            ((next) => {
+              onListing(next);
+              loadConfig();
+            })
+          }
+          onConfigure={(id) => {
+            setTab("local");
+            setSelected(id);
+          }}
+          onOpenBrowser={onOpenBrowser}
+        />
+      )}
+      {!overview && !config && !error && <LoadingState />}
+      {!overview && config && !selectedLocal && !selectedTable && <EmptyState title="No models to configure" />}
       {selectedLocal && config && (
         <LocalForm
           model={selectedLocal}

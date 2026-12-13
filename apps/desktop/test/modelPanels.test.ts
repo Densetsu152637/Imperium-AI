@@ -14,14 +14,17 @@ const SOURCES = [
   "models/LocalForm.tsx",
   "models/ModelConfigDialog.tsx",
   "models/TableForm.tsx",
-  "panels/LocalModelsPanel.tsx",
+  "models/local/HfDownload.tsx",
+  "models/local/LocalOverview.tsx",
+  "models/local/RuntimeCard.tsx",
+  "models/browser/ModelBrowser.tsx",
   "panels/ModelMarks.tsx",
   "panels/ModelSelect.tsx",
   "panels/ModelSetup.tsx",
   "panels/ModelsPanel.tsx",
 ];
 
-const STYLES = ["styles/models.css", "models/modelConfig.css"];
+const STYLES = ["styles/models.css", "models/modelConfig.css", "models/browser/modelBrowser.css"];
 
 test("the model files use the shared Select and shared states, not native selects or bare paragraphs", () => {
   const problems: string[] = [];
@@ -54,7 +57,7 @@ test("no model stylesheet rule gives a control a minimum width a side column can
 
 test("the model tables are the shared .table", () => {
   assert.match(src("panels/ModelsPanel.tsx"), /className="table\b[^"]*models-table"/);
-  assert.match(src("panels/LocalModelsPanel.tsx"), /className="table\b[^"]*local-model-table"/);
+  assert.match(src("models/local/LocalOverview.tsx"), /className="table\b[^"]*local-model-table"/);
   assert.match(src("models/ConfigParts.tsx"), /className="table model-table"/);
 });
 
@@ -72,10 +75,10 @@ test("the (i) button closes its tooltip on Esc without the dialog seeing the key
 });
 
 test("the local model table keeps its table roles when narrow CSS makes it display: block", () => {
-  const source = src("panels/LocalModelsPanel.tsx");
+  const source = src("models/local/LocalOverview.tsx");
   for (const role of ["table", "rowgroup", "row", "columnheader", "cell"]) assert.ok(source.includes(`role="${role}"`), role);
 });
 
 test("a narrow Local models row still says the per-agent context", () => {
-  assert.match(src("panels/LocalModelsPanel.tsx"), /context\{row\.context > 0 && row\.context !== row\.context_length/);
+  assert.match(src("models/local/LocalOverview.tsx"), /context\{row\.context > 0 && row\.context !== row\.context_length/);
 });

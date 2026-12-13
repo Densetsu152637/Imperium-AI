@@ -1,5 +1,5 @@
 // The first-run path to a usable model, shown while none is set up (the new-session composer and
-// the Local models panel's empty state): add a folder of models already on disk, download one
+// the model dialog's Local models page when nothing is set up): add a folder of models already on disk, download one
 // from Hugging Face, or connect a hosted API endpoint. Nothing here needs a config file edit or a
 // daemon restart.
 

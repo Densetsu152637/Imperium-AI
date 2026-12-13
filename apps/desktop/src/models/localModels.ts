@@ -1,6 +1,6 @@
 // Local models are off by default (`models.local.enabled`); the models, runtimes and house-model
 // choices stay listed, shown as "off", and can be set up before the switch is turned on. This
-// holds the wording and the daemon calls of that part of the Local models panel, and the Rescan
+// holds the wording and the daemon calls of that part of the Local models page, and the Rescan
 // button's flow, as pure functions over an injected `call`, so tests drive them without a window
 // (test/localModels.test.ts).
 
@@ -31,7 +31,7 @@ export const rowIsOff = (listing: LocalModelListResult, row: LocalModelRow): boo
 
 /** Why a model is off, for its tooltip; null when it is on. */
 export function offReason(listing: LocalModelListResult, row: LocalModelRow): string | null {
-  if (!localEnabled(listing)) return "Local models are off (Settings → Local models): it is never routed to, offered or started";
+  if (!localEnabled(listing)) return "Local models are off (turn them on in Local models): it is never routed to, offered or started";
   if (!row.own_enabled) return "Switched off for this model: never routed to, offered or chosen";
   return null;
 }

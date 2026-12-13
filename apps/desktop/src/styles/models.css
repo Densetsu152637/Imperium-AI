@@ -195,7 +195,7 @@ tr.model-hidden-group button {
   gap: var(--sp-2);
 }
 
-/* Sections of the Local models panel: folders, the runtime, then the models. */
+/* Sections of the Local models page (the model dialog's local overview): folders, the models, then the runtime. */
 .local-models .section-head {
   display: flex;
   align-items: center;
@@ -207,6 +207,37 @@ tr.model-hidden-group button {
   margin: 0;
   font-size: var(--fs-md);
   font-weight: var(--fw-semibold);
+}
+
+/* The folders scanned, each with its remove button or the downloads badge. */
+.local-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: var(--sp-2) 0 var(--sp-4);
+  padding: 0;
+  list-style: none;
+}
+
+.local-folder-list li {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.local-folder-list code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Remove's question under a model's row: what goes, then Delete files and Cancel. */
+.model-remove-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
 }
 
 .runtime-card .candidates,

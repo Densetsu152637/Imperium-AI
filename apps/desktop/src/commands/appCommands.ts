@@ -16,6 +16,7 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Minimize2,
+  PackageSearch,
   PanelRightClose,
   PanelTop,
   Pin,
@@ -68,6 +69,9 @@ export type AppCommandContext = {
   openConnectors: () => void;
   openPlugins: () => void;
   configureModels: () => void;
+  /** Opens the model dialog on its Local models page (what the Local models panel was). */
+  openLocalModels: () => void;
+  openModelBrowser: () => void;
   openPanel: (id: string) => void;
   closePanel: (id: string) => void;
   detachPanel: (id: string) => void;
@@ -80,7 +84,6 @@ export type AppCommandContext = {
 /** Icons for the panels that have an obvious one; the rest use a generic panel icon. */
 const PANEL_ICONS: Record<string, LucideIcon> = {
   usage: Gauge,
-  "local-models": Cpu,
   models: Boxes,
   sessions: MessageSquare,
   projects: FolderOpen,
@@ -171,7 +174,23 @@ export function appCommands(app: AppCommandContext): Command[] {
   add({ id: "settings.open", group: "actions", title: "Open Settings", keywords: ["preferences", "options"], icon: Settings, shortcutAction: "settings.toggle", run: () => app.openSettings() });
   add({ id: "connectors.open", group: "actions", title: "Open Connectors", keywords: ["mcp", "plugins", "skills", "servers"], icon: Plug, run: app.openConnectors });
   add({ id: "plugins.open", group: "actions", title: "Open Plugins", keywords: ["marketplace", "plugin", "extensions", "suggestions"], icon: Puzzle, run: app.openPlugins });
-  add({ id: "models.configure", group: "actions", title: "Configure models", keywords: ["local models", "model table", "endpoints"], icon: Boxes, run: app.configureModels });
+  add({ id: "models.configure", group: "actions", title: "Configure models", keywords: ["model table", "endpoints", "settings"], icon: Boxes, run: app.configureModels });
+  add({
+    id: "models.local",
+    group: "actions",
+    title: "Open Local models",
+    keywords: ["local models", "panel", "folders", "rescan", "runtime", "llama.cpp", "downloads", "unload", "remove"],
+    icon: Cpu,
+    run: app.openLocalModels,
+  });
+  add({
+    id: "models.browse",
+    group: "actions",
+    title: "Open model browser",
+    keywords: ["hugging face", "download", "search models", "find models", "gguf", "recommended"],
+    icon: PackageSearch,
+    run: app.openModelBrowser,
+  });
   add({
     id: "theme.toggle",
     group: "actions",

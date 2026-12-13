@@ -113,7 +113,7 @@ type Props = {
   localModels: LocalModelRow[];
   /** The llama.cpp runtime (`models.local`), so choosing a llama.cpp model without one warns first. */
   localRuntime?: RuntimeInfo | null;
-  /** Opens the Local models panel. */
+  /** Opens the model dialog's Local models page. */
   onOpenLocalModels?: () => void;
   /** Switches the session's model; resolves with the daemon's answer, rejects with its reason. */
   onSetModel: (model: string) => Promise<SessionControlResult>;

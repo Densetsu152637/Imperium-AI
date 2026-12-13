@@ -10,6 +10,7 @@
 //     "hidden": ["usage"], "modules": { "agents": ["mod:nursery:pets"] },
 //     "mods": ["nursery"] }
 
+import { shapeWithoutRemoved } from "./removedPanels.ts";
 import { isPanelId, readArrangement, readModules, type LayoutShape } from "./shapes.ts";
 
 export const PRESET_FORMAT = "imperium-layout-preset";
@@ -140,7 +141,8 @@ export function parsePreset(text: string): PresetResult {
       format: PRESET_FORMAT,
       version: PRESET_VERSION,
       name: data.name.trim(),
-      shape: { arrangement, hidden: [...(data.hidden as string[])], modules },
+      // A preset (or a repository's layout file) made before a built-in panel was removed still opens, without it.
+      shape: shapeWithoutRemoved({ arrangement, hidden: [...(data.hidden as string[])], modules }),
       mods: [...(data.mods as string[])].sort(),
     },
   };

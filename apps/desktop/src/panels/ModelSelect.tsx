@@ -42,7 +42,7 @@ export function SessionModelSelect({
   local: LocalModelRow[];
   /** The llama.cpp runtime (`models.local`); a llama.cpp model is chosen after a warning when it is missing. */
   runtime?: RuntimeInfo | null;
-  /** Opens the Local models panel, where the runtime is installed or chosen. */
+  /** Opens the model dialog's Local models page, where the runtime is installed or chosen. */
   onOpenLocalModels?: () => void;
   /** Switches the model; rejects with the daemon's reason. */
   onSwitch: (model: string) => Promise<SessionControlResult>;

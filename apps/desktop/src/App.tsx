@@ -6,7 +6,7 @@
 // `?panel=<id>`: it connects to the daemon itself but shows only that panel. The main window
 // owns the layout and the list of detached panels; see panelWindows.ts.
 
-import { Check, PackageSearch, PanelLeft, PanelRight, Plug, Plus, Puzzle, Settings } from "lucide-react";
+import { Check, Cpu, PackageSearch, PanelLeft, PanelRight, Plug, Plus, Puzzle, Settings } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -125,7 +125,6 @@ import { modCommandEntries } from "./mods/modCommands";
 import { ApprovalsPanel } from "./panels/ApprovalsPanel";
 import { BrowserPanel } from "./panels/BrowserPanel";
 import { PreviewPanel } from "./panels/PreviewPanel";
-import { LocalModelsPanel } from "./panels/LocalModelsPanel";
 import { localEnabled } from "./models/localModels";
 import { CloudModelPicker } from "./panels/CloudModelPicker";
 import { ModelsPanel } from "./panels/ModelsPanel";
@@ -659,6 +658,12 @@ export function App() {
     client?.call<ModelListResult>("models.list").then(setModelTable, report);
     refreshLocalModels();
   };
+
+  /**
+   * Opens the model configuration dialog on its Local models page (the folders, the models found,
+   * downloads and the runtime): what the Local models panel used to show.
+   */
+  const openLocalModels = () => setModelDialog({ tab: "local" });
 
   /** Puts a changed environment in the list (the daemon's notice may arrive later). */
   const replaceEnvironment = (env: EnvironmentInfo) =>
@@ -1396,7 +1401,7 @@ export function App() {
         models={modelTable?.models ?? []}
         localModels={localModels?.models ?? []}
         localRuntime={localModels?.runtime ?? null}
-        onOpenLocalModels={() => togglePanel("local-models", true)}
+        onOpenLocalModels={openLocalModels}
         onSetModel={setModel}
         onSetEffort={setEffort}
         onSetPermissionMode={setPermissionMode}
@@ -1430,7 +1435,7 @@ export function App() {
         client={client}
         onCreate={createSession}
         onModelsChanged={refreshModels}
-        onOpenLocalModels={() => togglePanel("local-models", true)}
+        onOpenLocalModels={openLocalModels}
       />
     ),
   };
@@ -1455,23 +1460,6 @@ export function App() {
       body: <ReviewPanel session={session} client={client} onOpenSession={selectSession} />,
     },
     { id: "models", title: "Models", body: <ModelsPanel table={modelTable} localOn={localEnabled(localModels)} onConfigure={() => setModelDialog({ tab: "table" })} onAddCloudModel={client ? () => setCloudPicker(true) : undefined} /> },
-    {
-      id: "local-models",
-      title: "Local models",
-      body: (
-        <LocalModelsPanel
-          listing={localModels}
-          onRefresh={refreshLocalModels}
-          onListing={(next) => {
-            setLocalModels(next);
-            // The model table shows local rows as off or on with the switches.
-            client?.call<ModelListResult>("models.list").then(setModelTable, report);
-          }}
-          client={client}
-          onConfigure={(id) => setModelDialog({ tab: "local", id })}
-        />
-      ),
-    },
     { id: "telemetry", title: "Telemetry", body: <TelemetryPanel sessions={allSessions} models={modelTable?.models ?? []} /> },
     { id: "resources", title: "Resources", body: <ResourcesPanel client={client} /> },
     { id: "usage", title: "Usage", body: <UsagePanel client={client} /> },
@@ -1631,7 +1619,9 @@ export function App() {
       },
       openConnectors: () => setShowConnectors(true),
       openPlugins: () => setShowPlugins(true),
-      configureModels: () => setModelDialog({ tab: "local" }),
+      configureModels: () => setModelDialog({ tab: "table" }),
+      openLocalModels,
+      openModelBrowser: () => setShowModelBrowser(true),
       openPanel,
       cycleSession,
       closePanel,
@@ -1847,6 +1837,13 @@ export function App() {
             tooltip="Model browser: find and download models from Hugging Face"
           />
           <IconButton
+            icon={Cpu}
+            onClick={() => (modelDialog ? setModelDialog(null) : openLocalModels())}
+            aria-expanded={modelDialog !== null}
+            label="Local models"
+            tooltip="Local models: folders, downloads, the runtime, and each model's settings"
+          />
+          <IconButton
             icon={Plug}
             onClick={() => setShowConnectors((open) => !open)}
             aria-expanded={showConnectors}
@@ -1981,7 +1978,23 @@ export function App() {
         <ModelBrowser client={client} listing={localModels} onClose={() => setShowModelBrowser(false)} onLocalChanged={refreshModels} />
       )}
       {modelDialog && (
-        <ModelConfigDialog client={client} target={modelDialog} onClose={() => setModelDialog(null)} onSaved={refreshModels} />
+        <ModelConfigDialog
+          client={client}
+          target={modelDialog}
+          onClose={() => setModelDialog(null)}
+          onSaved={refreshModels}
+          listing={localModels}
+          onRefreshLocal={refreshModels}
+          onListing={(next) => {
+            setLocalModels(next);
+            // The model table shows local rows as off or on with the switches.
+            client?.call<ModelListResult>("models.list").then(setModelTable, report);
+          }}
+          onOpenBrowser={() => {
+            setModelDialog(null);
+            setShowModelBrowser(true);
+          }}
+        />
       )}
       {envWindow && (envWindow.id === null || environments.some((env) => env.id === envWindow.id)) && (
         <EnvironmentWindow
@@ -2068,7 +2081,6 @@ const PANELS: { id: string; title: string }[] = [
   { id: "agents", title: "Agents" },
   { id: "review", title: "Review" },
   { id: "models", title: "Models" },
-  { id: "local-models", title: "Local models" },
   { id: "telemetry", title: "Telemetry" },
   { id: "resources", title: "Resources" },
   { id: "usage", title: "Usage" },

@@ -5,6 +5,7 @@
 import { getDoc, setDoc, subscribeDoc } from "../shared/store";
 import type { Arrangement } from "./arrangement";
 import type { Modules } from "./placement.ts";
+import { layoutWithoutRemoved } from "./removedPanels.ts";
 import { readModules, sanitizeOverrides, type Overrides } from "./shapes.ts";
 
 export type Layout = {
@@ -64,8 +65,6 @@ const EMPTY: Layout = {
   recentCommands: [],
 };
 
-/** The built-in Pet panel is gone (the Nursery mod's panel replaced it); saved layouts forget it. */
-const REMOVED_PANELS = ["pet"];
 const LEGACY_PREFIX = "imperium.layout.";
 
 let layout: Layout | null = null;
@@ -79,9 +78,10 @@ export function getLayout(): Layout {
   if (!layout) {
     const saved = getDoc<Partial<Layout>>("layout");
     layout = read(saved);
-    if (layout.hidden.some((id) => REMOVED_PANELS.includes(id)) || REMOVED_PANELS.some((id) => id in layout!.detached)) {
-      layout.hidden = layout.hidden.filter((id) => !REMOVED_PANELS.includes(id));
-      layout.detached = Object.fromEntries(Object.entries(layout.detached).filter(([id]) => !REMOVED_PANELS.includes(id)));
+    // Built-in panels that are gone (removedPanels.ts) are forgotten, once, wherever they were.
+    const current = layoutWithoutRemoved(layout);
+    if (current) {
+      layout = current;
       setDoc("layout", layout);
     }
     if (!saved) {

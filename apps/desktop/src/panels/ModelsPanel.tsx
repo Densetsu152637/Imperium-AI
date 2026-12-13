@@ -136,7 +136,7 @@ export function ModelsPanel({
     <div className="models">
       {!localOn && table.models.some((row) => row.location === "local") && (
         <Notice tone="info">
-          Local models are off by default, so the local rows below are off. Turn them on in the Local models panel.
+          Local models are off by default, so the local rows below are off. Turn them on in Local models (the titlebar's Local models button).
         </Notice>
       )}
       <div className="models-toolbar">
