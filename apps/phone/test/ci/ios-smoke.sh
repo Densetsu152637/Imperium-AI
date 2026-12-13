@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# ios-smoke.sh <App.app> <out-dir>: boot an iPhone simulator, install and launch the app, and
+# wait for the page's ready line in the app's console output. Exit 0 only when the line appears.
+# Run by the phone workflow's ios-sim-smoke job on a macOS runner.
+set -uo pipefail
+app="$1"
+out="$2"
+app_id=io.github.densetsu152637.imperium.phone
+ready=IMPERIUM_PHONE_READY
+mkdir -p "$out"
+dev=$(xcrun simctl list devices available -j \
+  | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | test("^iPhone"))] | last | .udid')
+[[ -n "$dev" && "$dev" != "null" ]] || { echo "no iPhone simulator"; xcrun simctl list devices available; exit 1; }
+xcrun simctl list devices available | grep "$dev" | sed 's/^ */simulator: /'
+xcrun simctl boot "$dev" || true
+xcrun simctl bootstatus "$dev" -b
+xcrun simctl install "$dev" "$app" || exit 1
+xcrun simctl launch --console-pty --terminate-running-process "$dev" "$app_id" > "$out/ios-console.txt" 2>&1 &
+launcher=$!
+ok=1
+for _ in $(seq 1 60); do
+  sleep 2
+  if grep -q "$ready" "$out/ios-console.txt"; then
+    ok=0
+    break
+  fi
+done
+xcrun simctl io "$dev" screenshot "$out/screen.png" || true
+kill "$launcher" 2>/dev/null || true
+xcrun simctl terminate "$dev" "$app_id" 2>/dev/null || true
+xcrun simctl shutdown "$dev" || true
+if [[ $ok -eq 0 ]]; then
+  grep "$ready" "$out/ios-console.txt" | tail -1
+else
+  echo "the ready line never appeared; the end of the console:"
+  tail -60 "$out/ios-console.txt"
+fi
+exit $ok
