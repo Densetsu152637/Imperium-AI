@@ -38,7 +38,10 @@ them.
   by the loader), and a file that is not valid TOML is ignored with a warning, so a bad
   `models.toml` never stops the daemon; saving from the app refuses such a file (naming it and
   the parse error) rather than overwrite it. A save applies only what `models.toml` changes:
-  edits made to `config.toml` while the daemon runs take effect when it restarts.
+  edits made to `config.toml` while the daemon runs take effect when it restarts. A hand edit of
+  `models.toml` applies without a restart: the daemon checks the file every few seconds and
+  applies a change as a save from the app would be (a file that is not valid TOML, or whose
+  settings do not load, changes nothing and is logged).
 - **Unknown keys are ignored**, so a config written for a newer version still loads; a known
   key with the wrong type is an error naming the problem.
 - `imperium config explain <key> [--project <dir>]` shows the effective value and the layer
@@ -48,6 +51,10 @@ them.
   project's files for the same reason (a repository cannot name workflow packs to trust).
 - `imperium config set <key> <value>...` and `imperium config unset <key>` change a setting from
   the same table the app uses (below), such as `imperium config set policy.personality luxion`.
+  A local model's own setting, `runtime.llamacpp.models."<id>".<setting>` (the id quoted when
+  it holds a dot), is written to `models.toml` instead, where it wins over `config.toml`, and
+  applies at once, as the model dialog's save does; a setting a local model does not have is
+  refused. `config explain` takes the same key.
   With a daemon running they go through `config.set`, so settings it applies at once take
   effect; otherwise they write the user file directly.
 

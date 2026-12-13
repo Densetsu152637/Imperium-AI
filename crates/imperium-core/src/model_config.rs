@@ -146,6 +146,12 @@ fn save_and_apply(
     candidate: &Settings,
 ) -> Result<(), String> {
     write_app_file(file, saved)?;
+    apply(state, current, candidate);
+    Ok(())
+}
+
+/// Makes `candidate`'s model settings (built from the app file) live.
+fn apply(state: &DaemonState, current: &Settings, candidate: &Settings) {
     let mut next = current.clone();
     next.models = candidate.models.clone();
     next.runtime.llamacpp.models = candidate.runtime.llamacpp.models.clone();
@@ -159,7 +165,107 @@ fn save_and_apply(
     if let Some(local) = state.local_runtime() {
         local.apply_model_settings(&applied);
     }
-    Ok(())
+}
+
+/// How often the app file is checked for an edit made behind the daemon's back.
+const APP_FILE_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Checks the app file every few seconds for a change made behind the daemon's back (a hand
+/// edit of `models.toml`) and applies it as a save from the app would be, for the daemon's
+/// life. `config.toml` edits still wait for a restart.
+pub fn watch_app_file(state: std::sync::Arc<DaemonState>) {
+    tokio::spawn(async move {
+        let mut seen = read_app_file(&state.paths().app_models_file()).ok();
+        let mut tick = tokio::time::interval(APP_FILE_POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let state = std::sync::Arc::clone(&state);
+            let last = seen.clone();
+            let read = tokio::task::spawn_blocking(move || {
+                let now = read_app_file(&state.paths().app_models_file()).ok();
+                if now.is_some() && now != last {
+                    if let Err(error) = reload_app_file(&state) {
+                        tracing::warn!("models.toml was edited but not applied: {error}");
+                    }
+                }
+                now
+            })
+            .await;
+            if let Ok(Some(now)) = read {
+                seen = Some(now);
+            }
+        }
+    });
+}
+
+/// Reads the app file again and makes the model settings it holds live, as a save through
+/// `models.set_config` would. Returns whether anything changed. A file that is not valid TOML,
+/// or whose settings do not load, changes nothing and is reported.
+pub fn reload_app_file(state: &DaemonState) -> Result<bool, String> {
+    let _saving = state
+        .config_saves
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let file = state.paths().app_models_file();
+    let saved = read_app_file(&file)?;
+    let current = state.settings();
+    let candidate = candidate(state, &file, &saved)?;
+    if candidate.models == current.models
+        && candidate.runtime.llamacpp.models == current.runtime.llamacpp.models
+    {
+        return Ok(false);
+    }
+    tracing::info!(file = %file.display(), "models.toml changed; applying its model settings");
+    apply(state, &current, &candidate);
+    Ok(true)
+}
+
+/// Sets one setting of local model `id` in the app file (or removes it, for a null `value`)
+/// and applies it at once, as the model dialog does: `config.set` on
+/// `runtime.llamacpp.models."<id>".<setting>`. Returns the saved value (null once removed).
+pub(crate) fn set_local_key(
+    state: &DaemonState,
+    id: &str,
+    setting: &str,
+    value: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let _saving = state
+        .config_saves
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let file = state.paths().app_models_file();
+    let mut saved = read_app_file(&file)?;
+    let path = CardKind::Local.path();
+    let mut entry: Table = saved_entry(&saved, path, id).unwrap_or_default();
+    let written = if value.is_null() {
+        entry.remove(setting);
+        None
+    } else {
+        let toml = Value::try_from(value).map_err(|error| format!("{id}.{setting}: {error}"))?;
+        entry.insert(setting.to_string(), toml.clone());
+        Some(toml)
+    };
+    // A setting a local model does not have would be kept and never read: refused.
+    if written.is_some() {
+        let known: LocalModelSettings = Value::Table(entry.clone())
+            .try_into()
+            .map_err(|error| format!("local model {id}: {error}"))?;
+        let known = Table::try_from(known).map_err(|error| error.to_string())?;
+        if !known.contains_key(setting) {
+            return Err(format!("local model {id} has no setting {setting:?}"));
+        }
+    }
+    set_entry(&mut saved, path, id, entry);
+    let current = state.settings();
+    let candidate = candidate(state, &file, &saved)?;
+    if let Some(settings) = candidate.runtime.llamacpp.models.get(id) {
+        check_local_model(settings).map_err(|reason| format!("local model {id}: {reason}"))?;
+    }
+    save_and_apply(state, &file, &saved, &current, &candidate)?;
+    Ok(written.map_or(serde_json::Value::Null, |toml| {
+        serde_json::to_value(toml).unwrap_or(serde_json::Value::Null)
+    }))
 }
 
 /// Where a model's card is saved in the app file.

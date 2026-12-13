@@ -242,6 +242,8 @@ async fn run() -> anyhow::Result<()> {
         );
     }
     daemon.start_lifetime(idle_grace);
+    // A hand edit of models.toml applies without a restart, as a save from the app does.
+    imperium_core::watch_models_file(daemon.clone());
     let ipc_server = ipc.map(|listener| {
         tokio::spawn(imperium_core::serve_ipc(
             listener,
