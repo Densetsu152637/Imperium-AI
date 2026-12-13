@@ -1,6 +1,6 @@
 # Plan: model browser, MCP harness model tools and harness completion
 
-Revision: 2026-12-13 (revision 6: both model buttons sit in the titlebar's right-hand tool group, per the user)
+Revision: 2026-12-13 (revision 7: adds M8, mixture-of-experts expert offload, per the user)
 
 Goals:
 
@@ -11,6 +11,7 @@ Goals:
 - G6: for any GGUF variant, local or on the Hub, the daemon reports an estimated KV-cache size beside the weight size, for a chosen context length and KV cache type (f16, q8_0, q4_0), from the GGUF header (`gguf.rs`, `context.rs`); Hub files are read with an HTTP Range request of the header only, not downloaded (tests with the fake Hub).
 - G7: the desktop titlebar's right-hand tool group (`titlebar-tools`, beside the other buttons that open modals) has a "Model browser" button opening a modal modelled on LM Studio's model search: a search box and filters (format, task, sort), a results list (repo, uploader, downloads, likes, updated, gated badge), and a detail pane with the model card (rendered as untrusted text), the list of quantization variants with weight size, KV-cache estimate at the selected context length and KV type, total and a fit badge (GPU / partial / CPU / too large), recommended variant marked, and Download with progress; downloads in progress are visible from the modal (component tests).
 - G8: the Local Models panel is deprecated. A "Local models" button in the same right-hand tool group opens the existing model configuration dialog (`apps/desktop/src/models/ModelConfigDialog.tsx`, the one "reconfigure" opens) on its local tab, and the panel's remaining features (model folders, rescan, load/unload, remove, downloads in progress, runtime status) move into that dialog as a local-tab overview, so there is one model dialog, not two. The panel is removed from the panel registry, and layouts, the command palette, panel menu, tour and every caller that opened it open the dialog instead, without errors (tests, one per saved-layout source).
+- G9: llama.cpp mixture-of-experts expert offload: a `cpu_moe_layers` launch setting (passed as `--n-cpu-moe N`; `0` off, `auto` picks the fewest layers that fit), the planner and every fit judgement count those layers' expert tensors (`blk.<n>.ffn_*_exps`, sizes from the GGUF tensor table) against RAM instead of VRAM, `recommend` and `hf_files` report a fit of `gpu_experts_in_ram` with the layer count when that makes a variant fit at the requested context, and the model browser and the local model settings show and set it (tests: Qwen3-Coder-30B-A3B UD-Q4_K_XL on a 16 GiB GPU at 64K tokens with q8_0 KV fits as `gpu_experts_in_ram` with about 24 layers; a dense model never gets that fit).
 - G5: docs/20 and docs/04 describe the new tools and methods; CI green on the PR.
 
 Scope / non-goals: Hub search, ranking and removal in the daemon; MCP tools over them; the three harness gaps above. Not in scope: MCP resources/prompts, streamable HTTP, changing permission modes from the harness, desktop UI for search (the methods are usable by it later), a quality benchmark of models (ranking uses fit, size and quantization as the capability proxy).
@@ -29,7 +30,9 @@ Relevant paths: `crates/imperium-local/src/{hf.rs,suggest.rs,hardware.rs}`, `cra
 | M5 | pending | M1 | implementer | `crates/imperium-local/src/{gguf.rs,context.rs,hf.rs}`, `crates/imperium-core/src/rpc/models.rs`, their tests (no protocol edits: M1 declares the KV fields) |
 | M6 | pending | M1, M5 | desktop implementer | `apps/desktop/src/models/browser/**` (new), `apps/desktop/src/App.tsx` (button in `titlebar-tools` and modal mount), `apps/desktop/src/styles/**` as needed, their tests |
 | M7 | pending | M6 | desktop implementer | `apps/desktop/src/models/{ModelConfigDialog.tsx,LocalForm.tsx,local/**}` (local-tab overview), `apps/desktop/src/panels/LocalModelsPanel.tsx` (removed), `apps/desktop/src/App.tsx`, `apps/desktop/src/commands/appCommands.ts`, `apps/desktop/src/tour/**`, `apps/desktop/src/layout/**` (panel registry, panel menu, saved-layout migration for project files, presets and the persisted global layout), their tests |
-| M4 | pending | M2, M3, M5, M7 | implementer | `docs/{04-models-and-routing.md,20-claude-harness.md}` |
+| M8a | pending | M5 | implementer | `crates/imperium-local/src/{backend.rs,planner.rs,suggest.rs,gguf.rs,hf.rs,context.rs}`, `crates/imperium-protocol/src/methods/models.rs` (additive fields within 0.101), `packages/protocol/src/generated/**`, `crates/imperium-core/src/{downloads.rs,rpc/models.rs,local.rs}`, `crates/imperium-cli/src/mcp_serve/models.rs` (fit text), their tests |
+| M8b | pending | M8a, M7 | desktop implementer | `apps/desktop/src/models/{LocalForm.tsx,browser/**,local/**}`, their tests |
+| M4 | pending | M2, M3, M5, M7, M8a, M8b | implementer | `docs/{04-models-and-routing.md,20-claude-harness.md}` |
 
 M2 and M3 both edit `mcp_serve.rs`, hence the edge. One implementer carries all four.
 
@@ -46,6 +49,11 @@ graph TD
   M6 --> M7
   M5 --> M4
   M7 --> M4
+  M5 --> M8a
+  M8a --> M8b
+  M7 --> M8b
+  M8a --> M4
+  M8b --> M4
 ```
 
 Ready set: M1. Critical path: M1, M2, M3, M4.
@@ -110,6 +118,20 @@ Ready set: M1. Critical path: M1, M2, M3, M4.
 - Acceptance checks: G8; tests.
 - Outcome:
 - Handoff notes: the model browser (M6) stays its own modal; the dialog can link to it ("Find more models").
+
+## Node M8a: expert offload in the daemon
+
+- Objective: G9's backend. Read the GGUF tensor table (local files, and Hub headers through the Range reader, which must now continue past the metadata into the tensor infos within the same 64 MiB cap) to sum expert-tensor bytes per layer. `LocalLaunchSettings.cpu_moe_layers: Off | Auto | N` (additive), passed to llama.cpp as `--n-cpu-moe N`; `Auto` resolves at load to the fewest layers that make weights (minus offloaded experts) + KV at the configured context + overhead fit the GPU budget, recorded in the load result. Planner footprint splits VRAM and RAM accordingly; RAM must also fit (total RAM budget). `recommend` and `hf_files` add the fit `gpu_experts_in_ram` with `cpu_moe_layers` when plain `gpu` does not fit at the requested context but this does, ranked between `gpu` and `partial`. vLLM rows never get it.
+- Acceptance checks: G9 backend; tests with synthetic tensor tables (MoE and dense), the Qwen3-Coder-30B-A3B layout, and a Range header whose tensor table starts past the first chunk.
+- Outcome:
+- Handoff notes: llama.cpp's flag is `--n-cpu-moe` (counts layers from the first); keep `--cache-type-k/v` as today.
+
+## Node M8b: expert offload in the desktop
+
+- Objective: G9's UI. The model browser's fit badge and variant table show "GPU + experts in RAM (N layers)" and use the backend's figures at the slider's context (the desktop's own fit helper gains the same rule, per the desktop gate's consistency fix); the local model settings (`LocalForm.tsx`) get the `cpu_moe_layers` control (Off / Auto / number) with its memory effect in the existing estimate table.
+- Acceptance checks: G9 UI; tests.
+- Outcome:
+- Handoff notes:
 
 ## Node M4: documentation
 
