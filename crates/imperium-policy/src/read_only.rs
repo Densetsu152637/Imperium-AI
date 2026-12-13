@@ -734,6 +734,84 @@ fn cmd_split(args: &[Word], allowed: &[&str]) -> Option<(Vec<String>, Vec<Word>)
     Some((flags, rest))
 }
 
+/// `dir`'s flags (a trailing `*` takes letters or `-`, as in `/ah`).
+const DIR_FLAGS: &[&str] = &[
+    "/a*", "/b", "/c", "/d", "/l", "/n", "/o*", "/p", "/q", "/r", "/s", "/t*", "/w", "/x", "/4",
+];
+/// `findstr`'s flags: `/g:` names a file (checked through `Plan.files`), `/f:` and `/d:` are out.
+const FINDSTR_FLAGS: &[&str] = &[
+    "/b", "/e", "/l", "/r", "/s", "/i", "/x", "/v", "/n", "/m", "/o", "/p", "/off", "/offline",
+    "/a:", "/c:", "/g:",
+];
+const WHERE_FLAGS: &[&str] = &["/q", "/f", "/t"];
+const WINDOWS_SORT_FLAGS: &[&str] = &["/r"];
+const WINDOWS_FIND_FLAGS: &[&str] = &["/v", "/c", "/n", "/i", "/off", "/offline"];
+const WINDOWS_TREE_FLAGS: &[&str] = &["/f", "/a"];
+const FIND_BARE: &[&str] = &[
+    "(",
+    ")",
+    "!",
+    ",",
+    "-not",
+    "-a",
+    "-and",
+    "-o",
+    "-or",
+    "-print",
+    "-print0",
+    "-ls",
+    "-empty",
+    "-true",
+    "-false",
+    "-prune",
+    "-quit",
+    "-depth",
+    "-xdev",
+    "-mount",
+    "-noleaf",
+    "-daystart",
+    "-readable",
+    "-writable",
+    "-executable",
+    "-nouser",
+    "-nogroup",
+    "-follow",
+];
+const FIND_VALUED: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-wholename",
+    "-iwholename",
+    "-lname",
+    "-ilname",
+    "-regex",
+    "-iregex",
+    "-regextype",
+    "-type",
+    "-xtype",
+    "-maxdepth",
+    "-mindepth",
+    "-size",
+    "-mtime",
+    "-mmin",
+    "-atime",
+    "-amin",
+    "-ctime",
+    "-cmin",
+    "-used",
+    "-perm",
+    "-user",
+    "-group",
+    "-uid",
+    "-gid",
+    "-links",
+    "-inum",
+    "-fstype",
+    "-printf",
+];
+
 /// What a command in the set reads, or `None` when it is not in the set as written.
 fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
     match name {
@@ -756,13 +834,7 @@ fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
             .all(|word| word.value.eq_ignore_ascii_case("/t"))
             .then(Plan::default),
         "dir" if dialect == Dialect::Cmd => {
-            let (flags, paths) = cmd_split(
-                args,
-                &[
-                    "/a*", "/b", "/c", "/d", "/l", "/n", "/o*", "/p", "/q", "/r", "/s", "/t*",
-                    "/w", "/x", "/4",
-                ],
-            )?;
+            let (flags, paths) = cmd_split(args, DIR_FLAGS)?;
             let recursive = flags.iter().any(|flag| flag.eq_ignore_ascii_case("/s"));
             Some(Plan {
                 paths,
@@ -789,7 +861,7 @@ fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
             if args.iter().any(|word| word.raw.contains(':')) {
                 return None;
             }
-            let (_, _) = cmd_split(args, &["/q", "/f", "/t"])?;
+            let (_, _) = cmd_split(args, WHERE_FLAGS)?;
             Some(Plan::default())
         }
         "echo" => echo(args, dialect),
@@ -812,9 +884,9 @@ fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
 /// POSIX reading of the same line ([`posix_plan`]) must accept it as well.
 fn windows_plan(name: &str, args: &[Word]) -> Option<Plan> {
     let allowed: &[&str] = match name {
-        "sort" => &["/r"],
-        "find" => &["/v", "/c", "/n", "/i", "/off", "/offline"],
-        _ => &["/f", "/a"],
+        "sort" => WINDOWS_SORT_FLAGS,
+        "find" => WINDOWS_FIND_FLAGS,
+        _ => WINDOWS_TREE_FLAGS,
     };
     let mut paths = Vec::new();
     for word in args {
@@ -1244,13 +1316,7 @@ fn grep(args: &[Word]) -> Option<Plan> {
 fn findstr(args: &[Word]) -> Option<Plan> {
     // `/f:` (a file listing the files to search) and `/d:` (folders to search) name what
     // cannot be checked here: neither is among these.
-    let (flags, words) = cmd_split(
-        args,
-        &[
-            "/b", "/e", "/l", "/r", "/s", "/i", "/x", "/v", "/n", "/m", "/o", "/p", "/off",
-            "/offline", "/a:", "/c:", "/g:",
-        ],
-    )?;
+    let (flags, words) = cmd_split(args, FINDSTR_FLAGS)?;
     let mut plan = Plan::default();
     let mut pattern_given = false;
     for flag in &flags {
@@ -1277,70 +1343,6 @@ fn findstr(args: &[Word]) -> Option<Plan> {
 /// `find`: its starting points, then an expression of tests and actions from a list that only
 /// reads and prints (no `-exec`, `-delete`, `-fprint`, `-fls`, `-files0-from` or `-newer`).
 fn find(args: &[Word]) -> Option<Plan> {
-    const BARE: &[&str] = &[
-        "(",
-        ")",
-        "!",
-        ",",
-        "-not",
-        "-a",
-        "-and",
-        "-o",
-        "-or",
-        "-print",
-        "-print0",
-        "-ls",
-        "-empty",
-        "-true",
-        "-false",
-        "-prune",
-        "-quit",
-        "-depth",
-        "-xdev",
-        "-mount",
-        "-noleaf",
-        "-daystart",
-        "-readable",
-        "-writable",
-        "-executable",
-        "-nouser",
-        "-nogroup",
-        "-follow",
-    ];
-    const VALUED: &[&str] = &[
-        "-name",
-        "-iname",
-        "-path",
-        "-ipath",
-        "-wholename",
-        "-iwholename",
-        "-lname",
-        "-ilname",
-        "-regex",
-        "-iregex",
-        "-regextype",
-        "-type",
-        "-xtype",
-        "-maxdepth",
-        "-mindepth",
-        "-size",
-        "-mtime",
-        "-mmin",
-        "-atime",
-        "-amin",
-        "-ctime",
-        "-cmin",
-        "-used",
-        "-perm",
-        "-user",
-        "-group",
-        "-uid",
-        "-gid",
-        "-links",
-        "-inum",
-        "-fstype",
-        "-printf",
-    ];
     let mut plan = Plan {
         recursive: true,
         ..Plan::default()
@@ -1359,9 +1361,9 @@ fn find(args: &[Word]) -> Option<Plan> {
     }
     while let Some(word) = words.next() {
         let value = word.value.as_str();
-        if VALUED.contains(&value) {
+        if FIND_VALUED.contains(&value) {
             words.next()?;
-        } else if !BARE.contains(&value) {
+        } else if !FIND_BARE.contains(&value) {
             return None;
         }
     }
@@ -1574,7 +1576,6 @@ const GIT_REV_PARSE: Flags = Flags {
         "--show-toplevel",
         "--show-prefix",
         "--show-cdup",
-        "--git-dir",
         "--absolute-git-dir",
         "--git-common-dir",
         "--is-inside-work-tree",
@@ -1772,4 +1773,412 @@ fn awk(args: &[Word], dialect: Dialect) -> Option<Plan> {
         return None;
     }
     (!BANNED.iter().any(|banned| inner.contains(banned))).then(Plan::default)
+}
+
+/// Regression guard for the read-only set's flag allowlists. Every flag a command accepts is
+/// read here from the same tables the parser uses, and a flag that takes a file (or a folder, a
+/// program, or an output to write) must not appear unless its value is checked as a path. Two
+/// independent checks, so one edit cannot reopen the class of leaks (`grep -f`, `--files0=`,
+/// `sort -o`, `findstr /g:`, `git blame --contents=`, `diff --from-file`):
+///
+/// 1. a curated denylist of known file-taking spellings per tool, none of which may be allowed
+///    (the one reviewed exception is `grep -f`/`--file`, whose value goes through `Plan.files`);
+/// 2. a pinned list of every value-taking flag each command allows, each reviewed as a pattern,
+///    count, format, label or name and never a file: a new value-taking flag fails until it is
+///    reviewed and added here.
+#[cfg(test)]
+mod flag_guard {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Every allowed spelling (`-x`, `--name`) and the ones that take a value, over the
+    /// `extends` chain.
+    fn spellings(flags: &Flags) -> (BTreeSet<String>, BTreeSet<String>) {
+        let mut all = BTreeSet::new();
+        let mut valued = BTreeSet::new();
+        let mut at = Some(flags);
+        while let Some(table) = at {
+            let spec: Vec<char> = table.short.chars().collect();
+            let mut i = 0;
+            while i < spec.len() {
+                let name = format!("-{}", spec[i]);
+                i += 1;
+                let mut takes = false;
+                while matches!(spec.get(i), Some(':') | Some(';')) {
+                    takes = true;
+                    i += 1;
+                }
+                if takes {
+                    valued.insert(name.clone());
+                }
+                all.insert(name);
+            }
+            for entry in table.long {
+                let valued_entry = entry
+                    .strip_suffix("[=]")
+                    .or_else(|| entry.strip_suffix("(=)"))
+                    .or_else(|| entry.strip_suffix('='));
+                let base = valued_entry.unwrap_or(entry);
+                if valued_entry.is_some() {
+                    valued.insert(base.to_string());
+                }
+                all.insert(base.to_string());
+            }
+            at = table.extends;
+        }
+        (all, valued)
+    }
+
+    /// Spellings that name a file, folder, program or output in any command.
+    const EVERYWHERE: &[&str] = &[
+        "--files0-from",
+        "--from-file",
+        "--to-file",
+        "--output",
+        "--files-from",
+        "--compress-program",
+        "--random-source",
+        "--temporary-directory",
+        "--exclude-from",
+        "--magic-file",
+        "--fromfile",
+        "--contents",
+        "--ignore-revs-file",
+        "--stdin",
+        "--ext-diff",
+        "--textconv",
+        // `git rev-parse --git-dir` only prints; a valued one is caught by the value review.
+        "--work-tree",
+        "--no-index",
+        "--paginate",
+        "--exec-path",
+    ];
+
+    /// File-taking spellings of one tool, beyond [`EVERYWHERE`].
+    fn denied(command: &str) -> &'static [&'static str] {
+        match command {
+            "sort" => &["-o", "-T", "-S", "--buffer-size"],
+            "file" => &["-f", "-m", "-C", "--compile"],
+            "diff" => &["-X", "-S", "--starting-file", "-l"],
+            "du" => &["-X"],
+            "tree" => &["-o", "-R", "-H"],
+            "grep" => &["-d", "--directories", "-D", "--devices"],
+            c if c.starts_with("git ") => &["-O", "-X", "--file", "--exclude-per-directory"],
+            _ => &[],
+        }
+    }
+
+    /// Reviewed exceptions: the value is checked as a path (`Plan.files`).
+    const CHECKED_AS_FILE: &[(&str, &str)] = &[("grep", "-f"), ("grep", "--file")];
+
+    /// Every table the parser reads, by command.
+    fn tables() -> Vec<(&'static str, &'static Flags)> {
+        vec![
+            ("cat", &CAT),
+            ("realpath", &REALPATH),
+            ("wc", &WC),
+            ("stat", &STAT),
+            ("file", &FILE),
+            ("head", &HEAD),
+            ("cut", &CUT),
+            ("sort", &SORT),
+            ("ls", &LS),
+            ("diff", &DIFF),
+            ("du", &DU),
+            ("tree", &TREE),
+            ("grep", &GREP),
+            ("git diff", &GIT_DIFF),
+            ("git log", &GIT_LOG),
+            ("git status", &GIT_STATUS),
+            ("git rev-parse", &GIT_REV_PARSE),
+            ("git ls-files", &GIT_LS_FILES),
+            ("git blame", &GIT_BLAME),
+            ("git describe", &GIT_DESCRIBE),
+            ("git branch", &GIT_BRANCH),
+            ("git tag", &GIT_TAG),
+            ("git remote", &GIT_REMOTE),
+        ]
+    }
+
+    #[test]
+    fn no_allowlist_holds_a_file_taking_flag() {
+        let mut found = Vec::new();
+        for (command, flags) in tables() {
+            let (all, _) = spellings(flags);
+            let tool = command.split(' ').next().unwrap_or(command);
+            for spelling in &all {
+                let named = EVERYWHERE.contains(&spelling.as_str())
+                    || denied(command).contains(&spelling.as_str())
+                    || denied(tool).contains(&spelling.as_str());
+                let reviewed = CHECKED_AS_FILE.contains(&(command, spelling.as_str()));
+                if named && !reviewed {
+                    found.push(format!("{command} {spelling}"));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "file-taking flags in the read-only allowlists: {found:?}"
+        );
+    }
+
+    /// Each command's value-taking flags, every one reviewed as a non-file value (a number, a
+    /// pattern, a format, a label, a name or a key) except [`CHECKED_AS_FILE`].
+    fn reviewed_values(command: &str) -> &'static [&'static str] {
+        match command {
+            "cut" => &[
+                "--bytes",
+                "--characters",
+                "--delimiter",
+                "--fields",
+                "--output-delimiter",
+                "-b",
+                "-c",
+                "-d",
+                "-f",
+            ],
+            "diff" => &[
+                "--color",
+                "--context",
+                "--exclude",
+                "--ifdef",
+                "--ignore-matching-lines",
+                "--label",
+                "--show-function-line",
+                "--tabsize",
+                "--unified",
+                "--width",
+                "-C",
+                "-D",
+                "-F",
+                "-I",
+                "-L",
+                "-U",
+                "-W",
+                "-x",
+            ],
+            "du" => &[
+                "--block-size",
+                "--exclude",
+                "--max-depth",
+                "--threshold",
+                "-B",
+                "-d",
+                "-t",
+            ],
+            "file" => &["--exclude", "--separator", "-F", "-e"],
+            "git blame" => &["--abbrev", "--date", "-C", "-L", "-M"],
+            "git describe" => &[
+                "--abbrev",
+                "--broken",
+                "--candidates",
+                "--dirty",
+                "--exclude",
+                "--match",
+            ],
+            "git diff" => &[
+                "--abbrev",
+                "--color",
+                "--color-words",
+                "--diff-algorithm",
+                "--diff-filter",
+                "--dirstat",
+                "--dst-prefix",
+                "--find-copies",
+                "--find-renames",
+                "--relative",
+                "--src-prefix",
+                "--stat",
+                "--unified",
+                "--word-diff",
+                "--word-diff-regex",
+                "-C",
+                "-M",
+                "-U",
+            ],
+            "git log" => &[
+                "--abbrev",
+                "--after",
+                "--author",
+                "--before",
+                "--branches",
+                "--color",
+                "--color-words",
+                "--committer",
+                "--date",
+                "--decorate",
+                "--diff-algorithm",
+                "--diff-filter",
+                "--dirstat",
+                "--dst-prefix",
+                "--find-copies",
+                "--find-renames",
+                "--format",
+                "--grep",
+                "--max-count",
+                "--pretty",
+                "--relative",
+                "--remotes",
+                "--since",
+                "--skip",
+                "--src-prefix",
+                "--stat",
+                "--tags",
+                "--unified",
+                "--until",
+                "--word-diff",
+                "--word-diff-regex",
+                "-C",
+                "-G",
+                "-M",
+                "-S",
+                "-U",
+                "-n",
+            ],
+            "git ls-files" => &["--abbrev", "--exclude", "--format", "-x"],
+            "git rev-parse" => &[
+                "--abbrev-ref",
+                "--branches",
+                "--remotes",
+                "--short",
+                "--show-object-format",
+                "--tags",
+            ],
+            "git status" => &[
+                "--ignore-submodules",
+                "--ignored",
+                "--porcelain",
+                "--untracked-files",
+            ],
+            "grep" => &[
+                "--after-context",
+                "--before-context",
+                "--color",
+                "--colour",
+                "--context",
+                "--exclude",
+                "--exclude-dir",
+                "--include",
+                "--label",
+                "--max-count",
+                "--regexp",
+                "-A",
+                "-B",
+                "-C",
+                "-e",
+                "-m",
+            ],
+            "head" => &["--bytes", "--lines", "-c", "-n"],
+            "ls" => &[
+                "--block-size",
+                "--classify",
+                "--color",
+                "--format",
+                "--hide",
+                "--hyperlink",
+                "--ignore",
+                "--indicator-style",
+                "--quoting-style",
+                "--sort",
+                "--tabsize",
+                "--time",
+                "--time-style",
+                "--width",
+                "-I",
+                "-T",
+                "-w",
+            ],
+            "sort" => &[
+                "--check",
+                "--field-separator",
+                "--key",
+                "--sort",
+                "-k",
+                "-t",
+            ],
+            "stat" => &["--format", "--printf", "-c"],
+            "tree" => &["--charset", "--filelimit", "-I", "-L", "-P"],
+            _ => &[],
+        }
+    }
+
+    #[test]
+    fn every_value_taking_flag_is_reviewed() {
+        let mut unreviewed = Vec::new();
+        for (command, flags) in tables() {
+            let (_, valued) = spellings(flags);
+            let reviewed: BTreeSet<&str> = reviewed_values(command).iter().copied().collect();
+            for spelling in &valued {
+                let checked = CHECKED_AS_FILE.contains(&(command, spelling.as_str()));
+                if !reviewed.contains(spelling.as_str()) && !checked {
+                    unreviewed.push(format!("{command} {spelling}"));
+                }
+            }
+        }
+        assert!(
+            unreviewed.is_empty(),
+            "value-taking flags not reviewed as non-file: {unreviewed:?}"
+        );
+    }
+    /// `cmd` programs' flags: none may name a file or folder to read or list but `findstr /g:`
+    /// (checked through `Plan.files`); a flag taking a value (`:`) is pinned.
+    #[test]
+    fn windows_flag_lists_hold_no_file_taking_flag() {
+        let lists: [(&str, &[&str], &[&str]); 6] = [
+            ("dir", DIR_FLAGS, &[]),
+            ("findstr", FINDSTR_FLAGS, &["/a:", "/c:", "/g:"]),
+            ("where", WHERE_FLAGS, &[]),
+            ("sort", WINDOWS_SORT_FLAGS, &[]),
+            ("find", WINDOWS_FIND_FLAGS, &[]),
+            ("tree", WINDOWS_TREE_FLAGS, &[]),
+        ];
+        // `/f:` and `/d:` of findstr, `/o` and `/t` of sort (output, temporary folder),
+        // `/r dir` of where, `/g` of any list not checked as a file.
+        let denied = ["/f:", "/d:", "/r:", "/rec", "/output", "/fromfile"];
+        for (command, list, valued) in lists {
+            for entry in list {
+                let name = entry.to_ascii_lowercase();
+                let rejected = denied.contains(&name.as_str())
+                    || (*entry == "/o" && command == "sort")
+                    || (*entry == "/t" && command == "sort")
+                    || (*entry == "/r" && command == "where");
+                assert!(!rejected, "{command} allows the file-taking {entry}");
+            }
+            let actual: BTreeSet<&str> = list
+                .iter()
+                .copied()
+                .filter(|entry| entry.ends_with(':'))
+                .collect();
+            let expected: BTreeSet<&str> = valued.iter().copied().collect();
+            assert_eq!(actual, expected, "{command}: value-taking flags changed");
+        }
+    }
+
+    /// `find`'s allowed tests and actions: none writes or reads a named file, runs a program or
+    /// deletes. Every valued test takes a pattern, number or type, never a file.
+    #[test]
+    fn find_allows_no_file_or_program_expression() {
+        let denied = [
+            "-newer",
+            "-anewer",
+            "-cnewer",
+            "-samefile",
+            "-files0-from",
+            "-fprint",
+            "-fprint0",
+            "-fprintf",
+            "-fls",
+            "-exec",
+            "-execdir",
+            "-ok",
+            "-okdir",
+            "-delete",
+        ];
+        for entry in FIND_BARE.iter().chain(FIND_VALUED) {
+            assert!(
+                !denied.contains(entry) && !entry.starts_with("-newer"),
+                "find allows the file-taking {entry}"
+            );
+        }
+    }
 }
