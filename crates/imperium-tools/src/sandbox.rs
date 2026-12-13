@@ -2300,4 +2300,108 @@ mod tests {
             "made"
         );
     }
+
+    /// A backend that records the spec it was asked to confine and builds a marker command.
+    struct Recording(Mutex<Vec<imperium_sandbox::SandboxSpec>>);
+
+    impl imperium_sandbox::Backend for Recording {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+
+        fn probe(&self) -> imperium_sandbox::Probe {
+            imperium_sandbox::Probe::Available {
+                backend: "recording".into(),
+                version: None,
+            }
+        }
+
+        fn command(
+            &self,
+            spec: &imperium_sandbox::SandboxSpec,
+        ) -> Result<std::process::Command, imperium_sandbox::SandboxError> {
+            self.0.lock().unwrap().push(spec.clone());
+            Ok(std::process::Command::new("confined-marker"))
+        }
+    }
+
+    fn throwaway_workspace(
+        copy: &Path,
+        backend: Arc<Recording>,
+    ) -> (crate::Workspace, imperium_sandbox::RunPaths) {
+        let run = imperium_sandbox::RunPaths {
+            folder: copy.parent().unwrap().to_path_buf(),
+            workspace: copy.to_path_buf(),
+            home: copy.parent().unwrap().join("home"),
+            tmp: copy.parent().unwrap().join("tmp"),
+        };
+        let tier = Throwaway::new(
+            backend,
+            run.clone(),
+            vec![("PATH".into(), "/usr/bin".into())],
+            false,
+            Vec::new(),
+            1 << 20,
+        );
+        let workspace = crate::Workspace::new(copy)
+            .unwrap()
+            .without_host_processes()
+            .with_sandbox(Sandbox::Throwaway(tier));
+        (workspace, run)
+    }
+
+    /// A workspace without host processes runs commands only through its throwaway tier: the
+    /// backend confines each one (in the copy, with the run's environment and no network), and
+    /// a folder outside the copy or a read-only mount is refused, never run unconfined.
+    #[test]
+    fn the_throwaway_tier_confines_every_command_to_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("workspace");
+        std::fs::create_dir(&copy).unwrap();
+        let backend = Arc::new(Recording(Mutex::new(Vec::new())));
+        let (workspace, run) = throwaway_workspace(&copy, Arc::clone(&backend));
+        assert!(!workspace.host_processes_allowed());
+        check_commands(&workspace).unwrap();
+        let (process, _) = Sandbox::workspace_command(&workspace, "ls", None, &[]).unwrap();
+        assert_eq!(process.as_std().get_program(), "confined-marker");
+        let specs = backend.0.lock().unwrap().clone();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].program, "/bin/sh");
+        assert_eq!(
+            specs[0].args,
+            vec![OsString::from("-c"), OsString::from("ls")]
+        );
+        assert_eq!(specs[0].run.folder, run.folder);
+        assert!(!specs[0].network);
+        assert_eq!(specs[0].env, vec![("PATH".into(), "/usr/bin".into())]);
+
+        let Sandbox::Throwaway(tier) = workspace.sandbox().clone() else {
+            unreachable!()
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let refused = Sandbox::Throwaway(tier.clone())
+            .command(&[outside.path()], &[], "ls")
+            .unwrap_err();
+        assert!(refused.to_string().contains("not inside"), "{refused}");
+        let read_only = Sandbox::Throwaway(tier)
+            .named_command(&[copy.as_path()], &[], "ls", None, true)
+            .unwrap_err();
+        assert!(read_only.to_string().contains("read-only"), "{read_only}");
+        assert_eq!(
+            backend.0.lock().unwrap().len(),
+            1,
+            "a refused command was built"
+        );
+    }
+
+    /// Without the throwaway tier, a workspace without host processes still refuses commands.
+    #[test]
+    fn no_throwaway_tier_still_refuses_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = crate::Workspace::new(dir.path())
+            .unwrap()
+            .without_host_processes();
+        assert!(check_commands(&workspace).is_err());
+        assert!(Sandbox::workspace_command(&workspace, "ls", None, &[]).is_err());
+    }
 }

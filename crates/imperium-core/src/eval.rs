@@ -636,11 +636,10 @@ impl EvalRun {
         data: std::path::PathBuf,
         preview: bool,
     ) -> Result<Option<imperium_tools::Throwaway>, String> {
-        let mode = if preview {
-            EvalSandboxMode::None
-        } else {
-            self.sandbox
-        };
+        if preview {
+            return Ok(None);
+        }
+        let mode = self.sandbox;
         if !self.sandbox_options.is_default() && mode == EvalSandboxMode::None {
             return Err(
                 "--sandbox-* options need a throwaway sandbox, and the run asked for none \
