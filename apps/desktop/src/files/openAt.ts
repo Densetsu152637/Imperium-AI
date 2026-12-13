@@ -1,0 +1,36 @@
+// The one way other parts of the app open a file in the Files panel: `openAt(root, path, line,
+// column)`. `root` is an index from `files.roots` of the open session, `path` is relative to that
+// root, `line` and `column` count from 1. The request waits here until the panel takes it, so a
+// call made while the panel is closed opens it and then lands on the line. Stages 7b and 8 (the
+// tree, links in the transcript, Review rows) call it.
+
+export type OpenRequest = { root: number; path: string; line?: number; column?: number };
+
+type Listener = () => void;
+
+const listeners = new Set<Listener>();
+let pending: OpenRequest | null = null;
+
+/** Asks the Files panel to show `path` of root `root`, at `line` and `column` when given. Shows the panel if it is closed. */
+export function openAt(root: number, path: string, line?: number, column?: number): void {
+  pending = { root, path, ...(line !== undefined ? { line } : {}), ...(column !== undefined ? { column } : {}) };
+  for (const listener of [...listeners]) listener();
+}
+
+/** Calls `listener` whenever a request arrives (the app opens the panel); returns the way to stop. */
+export function onOpenRequest(listener: Listener): () => void {
+  listeners.add(listener);
+  return () => void listeners.delete(listener);
+}
+
+/** The waiting request, if any, and forgets it. */
+export function takeOpenRequest(): OpenRequest | null {
+  const request = pending;
+  pending = null;
+  return request;
+}
+
+/** Whether a request waits. */
+export function hasOpenRequest(): boolean {
+  return pending !== null;
+}

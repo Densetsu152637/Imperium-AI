@@ -13,13 +13,15 @@ type Props = {
   truncated: boolean;
   onChoose: (file: SessionFile) => void;
   onHover: (index: number) => void;
+  /** The list's accessible name; the composer's is the default. */
+  label?: string;
 };
 
 export const mentionOptionId = (id: string, index: number) => `${id}-option-${index}`;
 
-export function MentionPicker({ id, files, index, truncated, onChoose, onHover }: Props) {
+export function MentionPicker({ id, files, index, truncated, onChoose, onHover, label = "Files to mention" }: Props) {
   return (
-    <ul className="mention-picker" id={id} role="listbox" aria-label="Files to mention">
+    <ul className="mention-picker" id={id} role="listbox" aria-label={label}>
       {files.map((file, position) => {
         const slash = file.relative.lastIndexOf("/");
         const name = file.relative.slice(slash + 1);
