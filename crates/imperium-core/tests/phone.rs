@@ -641,10 +641,18 @@ enabled = false",
         let (number, params) = history(params);
         send(&mut phone, number, "session.subscribe", params).await;
         let reply = next(&mut phone, Some(number), None).await;
-        lengths.push(reply["result"]["history"].as_array().expect("history").len());
+        lengths.push(
+            reply["result"]["history"]
+                .as_array()
+                .expect("history")
+                .len(),
+        );
     }
     let all = lengths[0];
-    assert!(all >= 3, "the three notified events are in the history: {all}");
+    assert!(
+        all >= 3,
+        "the three notified events are in the history: {all}"
+    );
     assert_eq!(lengths[1], all, "after 0 is everything");
     assert_eq!(lengths[2], all - 2, "after 2 skips the two held events");
     assert_eq!(lengths[3], 0, "a cursor past the end returns nothing");
