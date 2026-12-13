@@ -914,6 +914,48 @@ pub(crate) fn clip(text: &str, limit: usize) -> String {
 }
 
 /// An environment's id, from its id or (case-insensitively) its name.
+/// `start_session`'s `harness`, checked against what the daemon can run (`harnesses.list`)
+/// before a session is made: `native`, a harness profile, a package by its qualified name or
+/// its bare one, or a `.ratio` file (which the daemon itself checks). An unknown name is an
+/// error that lists the profiles.
+async fn known_harness(hub: &Hub, name: &str) -> Result<String, String> {
+    if name == "native" || name.ends_with(".ratio") {
+        return Ok(name.to_owned());
+    }
+    let listed = hub
+        .call("harnesses.list", json!({}))
+        .await
+        .map_err(|error| format!("could not list the daemon's harnesses: {error}"))?;
+    let profiles: Vec<&str> = listed["profiles"]
+        .as_array()
+        .map(|all| all.iter().filter_map(|p| p["name"].as_str()).collect())
+        .unwrap_or_default();
+    let package = listed["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["active"].as_bool().unwrap_or(true))
+        .filter_map(|p| p["name"].as_str())
+        .any(|qualified| {
+            qualified == name
+                || qualified
+                    .split_once(':')
+                    .is_some_and(|(_, bare)| bare == name)
+        });
+    if profiles.contains(&name) || package {
+        return Ok(name.to_owned());
+    }
+    Err(format!(
+        "no harness profile or package is named {name}; the profiles are {}, and `native` runs \
+         the native loop",
+        if profiles.is_empty() {
+            "none".to_owned()
+        } else {
+            profiles.join(", ")
+        }
+    ))
+}
+
 async fn resolve_environment(hub: &Hub, name: &str) -> Result<String, String> {
     let listed = hub.call("environments.list", json!({})).await?;
     let all = listed["environments"]
@@ -1040,6 +1082,13 @@ async fn start_session(
     if flag(args, "worktree") {
         params.insert("worktree".into(), json!(true));
     }
+    let harness = match text_arg(args, "harness") {
+        Some(name) => Some(known_harness(hub, name).await?),
+        None => None,
+    };
+    if let Some(harness) = &harness {
+        params.insert("harness".into(), json!(harness));
+    }
     let created = hub.call("session.create", Value::Object(params)).await?;
     let session_id = created["session_id"]
         .as_str()
@@ -1058,6 +1107,9 @@ async fn start_session(
         "worktrees": created["worktrees"],
         "cursor": 0,
     });
+    if let Some(harness) = harness {
+        started["harness"] = json!(harness);
+    }
     if let Some(prompt) = raw_arg(args, "prompt") {
         let cursor = send(hub, &session_id, prompt, false).await?.cursor;
         started["cursor"] = json!(cursor);
@@ -1868,6 +1920,7 @@ fn tools() -> Vec<Value> {
                 "subfolder": {"type": "string", "description": "Narrow the session to this folder inside the environment."},
                 "read_only": {"type": "boolean", "description": "Mount the folders read-only."},
                 "worktree": {"type": "boolean", "description": "Work on new git worktrees of the environment's repositories."},
+                "harness": {"type": "string", "description": "The loop the session's root agent runs: native (the default unless harness.select says otherwise), a harness profile (emperor, consul, aedile, apparitor, quaestor, or one of your agents/ files with a harness field), a Ratio package (user:consul, std:default) or the absolute path of a .ratio file. Needs [ratio] enabled = true in the user's config.toml."},
                 "wait_timeout_s": wait,
             }),
             &[],
