@@ -58,6 +58,9 @@ pub struct LoadManifest {
     pub documentation: Vec<Pointer>,
 }
 
+/// How many of an index row's words a task must share for the row to be required.
+const MIN_TRIGGER_WORDS: usize = 2;
+
 impl LoadManifest {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty() && self.documentation.is_empty()
@@ -282,9 +285,10 @@ impl ContextIndex {
             ..LoadManifest::default()
         };
         // Required: what every agent of the role loads (the project's instructions, the packs'
-        // entry and role files). What a task's words match in a pack's index is suggested: a
-        // shared word is not a trigger, and requiring every match made a local agent load about
-        // twenty files before its first edit. The agent loads those its task triggers.
+        // entry and role files) and the index rows the task names outright (at least
+        // `MIN_TRIGGER_WORDS` of the row's words). A row sharing only one word is suggested:
+        // requiring every such match made a local agent load about twenty files before its
+        // first edit.
         let push = |manifest: &mut LoadManifest, reference: String, reason: String, required| {
             if manifest
                 .items
@@ -353,7 +357,8 @@ impl ContextIndex {
                 if role != ROOT && candidate.root_only {
                     continue;
                 }
-                if text::overlap(&wanted, &candidate.terms) > 0 {
+                let shared = text::overlap(&wanted, &candidate.terms);
+                if shared > 0 {
                     let reference = if candidate.reference.starts_with("skill:") {
                         candidate.reference.clone()
                     } else {
@@ -363,7 +368,9 @@ impl ContextIndex {
                         &mut manifest,
                         reference,
                         format!("matches: {}", candidate.label),
-                        false,
+                        // A trigger the task names (two of its words, or all of a short
+                        // label's) is required; one shared word only suggests the file.
+                        shared >= MIN_TRIGGER_WORDS || shared >= candidate.terms.len(),
                     );
                 }
             }

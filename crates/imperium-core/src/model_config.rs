@@ -170,30 +170,56 @@ fn apply(state: &DaemonState, current: &Settings, candidate: &Settings) {
 /// How often the app file is checked for an edit made behind the daemon's back.
 const APP_FILE_POLL: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Whether a read of the app file should be applied now. An empty read (the file missing, or
+/// caught between an editor truncating it and writing it) is never applied, and a changed read
+/// is applied only once the next poll reads it the same: the last good settings stay in effect
+/// meanwhile, and a half-written file is retried. `pending` holds the changed read awaiting
+/// that second look.
+fn settled(seen: &Option<Table>, pending: &mut Option<Table>, now: &Option<Table>) -> bool {
+    let Some(now) = now.as_ref().filter(|table| !table.is_empty()) else {
+        *pending = None;
+        return false;
+    };
+    if seen.as_ref() == Some(now) {
+        *pending = None;
+        return false;
+    }
+    if pending.as_ref() == Some(now) {
+        *pending = None;
+        return true;
+    }
+    *pending = Some(now.clone());
+    false
+}
+
 /// Checks the app file every few seconds for a change made behind the daemon's back (a hand
 /// edit of `models.toml`) and applies it as a save from the app would be, for the daemon's
-/// life. `config.toml` edits still wait for a restart.
+/// life. A change is applied once two polls read it the same, and an empty file is not applied
+/// at all (see [`settled`]). `config.toml` edits still wait for a restart.
 pub fn watch_app_file(state: std::sync::Arc<DaemonState>) {
     tokio::spawn(async move {
         let mut seen = read_app_file(&state.paths().app_models_file()).ok();
+        let mut pending = None;
         let mut tick = tokio::time::interval(APP_FILE_POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let state = std::sync::Arc::clone(&state);
-            let last = seen.clone();
-            let read = tokio::task::spawn_blocking(move || {
-                let now = read_app_file(&state.paths().app_models_file()).ok();
-                if now.is_some() && now != last {
-                    if let Err(error) = reload_app_file(&state) {
-                        tracing::warn!("models.toml was edited but not applied: {error}");
-                    }
+            let file = state.paths().app_models_file();
+            let now = tokio::task::spawn_blocking(move || read_app_file(&file).ok())
+                .await
+                .unwrap_or(None);
+            if !settled(&seen, &mut pending, &now) {
+                continue;
+            }
+            let applying = std::sync::Arc::clone(&state);
+            let applied = tokio::task::spawn_blocking(move || reload_app_file(&applying)).await;
+            match applied {
+                Ok(Ok(_)) => seen = now,
+                Ok(Err(error)) => {
+                    tracing::warn!("models.toml was edited but not applied: {error}");
+                    seen = now;
                 }
-                now
-            })
-            .await;
-            if let Ok(Some(now)) = read {
-                seen = Some(now);
+                Err(_) => {}
             }
         }
     });

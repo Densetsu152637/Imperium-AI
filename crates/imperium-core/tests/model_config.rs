@@ -748,6 +748,37 @@ async fn a_hand_edit_of_the_app_file_applies_without_a_restart() {
     assert_eq!(imperium_core::reload_models_file(&daemon), Ok(false));
 }
 
+/// An editor that truncates the file before writing it must not clear the model settings: an
+/// empty read is never applied, and what was in effect stays until a real edit is read twice.
+#[tokio::test]
+async fn an_emptied_app_file_does_not_clear_the_live_model_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let (_socket, daemon) = start_daemon(home.path()).await;
+    let file = Paths::under(home.path()).app_models_file();
+    std::fs::write(&file, "[runtime.llamacpp.models.tiny]
+slots = 2
+").unwrap();
+    imperium_core::watch_models_file(Arc::clone(&daemon));
+    imperium_core::reload_models_file(&daemon).unwrap();
+    assert_eq!(daemon.settings().launch_of("tiny").slots, 2);
+
+    std::fs::write(&file, "").unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert_eq!(daemon.settings().launch_of("tiny").slots, 2);
+
+    std::fs::write(&file, "[runtime.llamacpp.models.tiny]
+slots = 3
+").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while daemon.settings().launch_of("tiny").slots != 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edit was not applied"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 /// `config.set` and `config explain` take a local model's own keys,
 /// `runtime.llamacpp.models."<id>".<setting>`: saved in the app file and applied at once. The
 /// pilot's `config set` refused them as unknown settings.

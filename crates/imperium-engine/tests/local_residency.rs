@@ -85,16 +85,21 @@ fn sse(chunk: Value) -> String {
 
 /// The first call reads a file slowly; the next answers.
 async fn model_server() -> String {
+    server_calling("read_file", "{\"path\":\"a.txt\"}", 600).await
+}
+
+/// The first call is `tool` with `arguments` after `delay_ms`; the next answers.
+async fn server_calling(tool: &'static str, arguments: &'static str, delay_ms: u64) -> String {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| async move {
             let messages = body["messages"].as_array().cloned().unwrap_or_default();
             let tool_results = messages.iter().filter(|m| m["role"] == "tool").count();
             let reply = if tool_results == 0 {
-                tokio::time::sleep(Duration::from_millis(600)).await;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 sse(
                     json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"r",
-                    "function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}]}),
+                    "function":{"name":tool,"arguments":arguments}}]}}]}),
                 )
             } else {
                 sse(json!({"choices":[{"delta":{"content":"done"}}]}))
@@ -262,4 +267,43 @@ async fn a_steered_root_has_its_saved_context_restored_before_its_next_call() {
             .any(|c| c.starts_with("acquire s/root")),
         "the next call follows the restore: {log:?}"
     );
+}
+
+/// A stop while the root waits for a permission answer takes the request back and the root
+/// then holds at its safe point with its slot released, as for a stop during a model call: the
+/// slot is not kept for an answer that may never come.
+#[tokio::test]
+async fn a_stop_during_a_permission_wait_releases_the_slot() {
+    let (calls, dir) = setup();
+    let local = Arc::new(Runtime {
+        base_url: server_calling("write_file", "{\"path\":\"b.txt\",\"content\":\"x\"}", 0).await,
+        calls: Arc::clone(&calls),
+    });
+    let session = start(local, dir.path());
+    let mut events = session.subscribe();
+    session.send("write it".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(event.event, SessionEvent::PermissionRequested { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the write asks");
+    session.stop();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !calls
+            .log
+            .lock()
+            .unwrap()
+            .contains(&"suspend s/root".to_string())
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stopped root releases its slot");
+    assert!(!dir.path().join("b.txt").exists());
 }
