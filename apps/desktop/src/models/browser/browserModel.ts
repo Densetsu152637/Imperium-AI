@@ -439,19 +439,18 @@ export type ListItem = {
   /** The repository's name without its owner, in bold. */
   name: string;
   owner: string;
-  /** One line under the owner: the recommendation's reason, else the task and the tags. */
-  line: string | null;
+  /** Why it is recommended (the recommendation's reason), for the card's tooltip; null for a search result. */
+  reason: string | null;
   parameters: string | null;
   downloads: number | null;
   likes: number | null;
+  /** When it last changed, in words ("3 days ago") and short for the card ("3 d", "1 mo"). */
   updated: string | null;
+  updatedShort: string | null;
   gated: boolean;
   /** Recommended for this machine. */
   recommended: boolean;
 };
-
-/** Tags that say nothing a card does not already show (the format, the licence, the region, base models). */
-const NOISE_TAG = /^(gguf|safetensors|region:|license:|base_model:|endpoints_compatible|autotrain_compatible|text-generation-inference|transformers|imatrix|conversational|arxiv:|dataset:|en$)/i;
 
 /** "Qwen/Qwen3-8B-GGUF" → name "Qwen3-8B-GGUF", owner "Qwen". */
 export function splitRepo(repo: string): { name: string; owner: string } {
@@ -462,17 +461,16 @@ export function splitRepo(repo: string): { name: string; owner: string } {
 /** The cards of a search, recommended ones marked. */
 export function searchItems(models: HfModelSummary[], recommendations: ModelRecommendation[], now?: number): ListItem[] {
   return models.map((model) => {
-    const tags = model.tags.filter((tag) => !NOISE_TAG.test(tag)).slice(0, 4);
-    const line = [model.task, ...tags].filter(Boolean).join(" · ");
     return {
       repo: model.repo,
       ...splitRepo(model.repo),
       owner: model.author || splitRepo(model.repo).owner,
-      line: line || null,
+      reason: null,
       parameters: parametersText(model.parameters),
       downloads: model.downloads,
       likes: model.likes,
       updated: updatedText(model.updated, now),
+      updatedShort: updatedShort(model.updated, now),
       gated: model.gated,
       recommended: recommendations.some((rec) => rec.repo === model.repo),
     };
@@ -489,16 +487,107 @@ export function recommendationItems(recommendations: ModelRecommendation[]): Lis
       {
         repo: rec.repo,
         ...splitRepo(rec.repo),
-        line: rec.reason,
+        reason: rec.reason,
         parameters: parametersText(rec.parameters),
         downloads: null,
         likes: null,
         updated: null,
+        updatedShort: null,
         gated: false,
         recommended: true,
       },
     ];
   });
+}
+
+/** When a repository last changed, short for a card: "today", "3 d", "1 mo", "2 y". */
+export function updatedShort(iso: string | undefined, now: number = Date.now()): string | null {
+  if (!iso) return null;
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return null;
+  const days = Math.floor((now - then) / 86_400_000);
+  if (days < 1) return "today";
+  if (days < 31) return `${days} d`;
+  if (days < 365) return `${Math.floor(days / 30)} mo`;
+  return `${Math.floor(days / 365)} y`;
+}
+
+/** A card's second line: owner · parameters · downloads · likes · updated (the counts carry icons on screen). */
+export function cardFacts(item: ListItem): { owner: string; parameters: string | null; downloads: string | null; likes: string | null; updated: string | null } {
+  return {
+    owner: item.owner,
+    parameters: item.parameters,
+    downloads: item.downloads === null ? null : countText(item.downloads),
+    likes: item.likes === null ? null : countText(item.likes),
+    updated: item.updatedShort,
+  };
+}
+
+/** A card's accessible name, everything it shows in words: "Qwen3-8B-GGUF by unsloth, 8.2B parameters, 123,456 downloads, …". */
+export function cardLabel(item: ListItem): string {
+  return [
+    item.owner ? `${item.name} by ${item.owner}` : item.name,
+    item.parameters ? `${item.parameters} parameters` : null,
+    item.downloads === null ? null : `${item.downloads.toLocaleString("en-US")} downloads`,
+    item.likes === null ? null : `${item.likes.toLocaleString("en-US")} likes`,
+    item.updated ? `updated ${item.updated}` : null,
+    item.gated ? "gated" : null,
+    item.recommended ? "recommended for this machine" : null,
+    item.reason,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
+/**
+ * What a key does in the Download options menu (its listbox): move the highlight, choose the
+ * highlighted quantisation (and close, focus back on the chevron), or close: Esc with focus back on
+ * the chevron (and the key kept from the dialog, which would otherwise close), Tab letting focus go
+ * on. Null for a key the menu leaves alone.
+ */
+export type MenuAction =
+  | { kind: "move"; active: number }
+  | { kind: "choose"; index: number }
+  | { kind: "close"; focusChevron: boolean; consume: boolean };
+
+export function menuKey(key: string, active: number, length: number): MenuAction | null {
+  switch (key) {
+    case "ArrowDown":
+    case "ArrowUp":
+      return { kind: "move", active: moveIndex(active, key === "ArrowDown" ? 1 : -1, length) };
+    case "Home":
+      return { kind: "move", active: length > 0 ? 0 : -1 };
+    case "End":
+      return { kind: "move", active: length - 1 };
+    case "Enter":
+    case " ":
+      return active >= 0 && active < length ? { kind: "choose", index: active } : null;
+    case "Escape":
+      return { kind: "close", focusChevron: true, consume: true };
+    case "Tab":
+      return { kind: "close", focusChevron: false, consume: false };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Whether a mouse press outside the menu closes it: not on the menu, not on its chevron, and not in
+ * a Select's list (drawn in the page's body, but part of the menu's controls).
+ */
+export function closesMenu(target: { closest(selector: string): unknown } | null, inMenu: boolean, onChevron: boolean): boolean {
+  return !inMenu && !onChevron && !target?.closest(".select-list");
+}
+
+/**
+ * The downloads listed at the foot of the result list: every one running or failed, except the one
+ * the open repository's Download control shows (its chosen quantisation), so another quantisation
+ * of the open repository stays reachable.
+ */
+export function footJobs(jobs: DownloadJob[], dismissed: ReadonlySet<string>, repo: string | null, shownVariant: string | null): DownloadJob[] {
+  return shownJobs(jobs, dismissed, false).filter(
+    (job) => !(repo !== null && job.repo === repo && shownVariant !== null && job.variant.toLowerCase() === shownVariant.toLowerCase()),
+  );
 }
 
 /** The list selection after an arrow key: one step, stopping at the ends; the first on the first press. */

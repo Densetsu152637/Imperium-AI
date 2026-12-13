@@ -12,7 +12,7 @@
 // Hub text (names, tags, the card) is untrusted: it is shown as text, and the card as Markdown
 // without HTML, images or live links. The rules live in browserModel.ts (test/modelBrowser.test.ts).
 
-import { Check, ChevronDown, Download, ExternalLink, Heart, Lock, PackageSearch, Search, Sparkles, X } from "lucide-react";
+import { Check, ChevronDown, Download, ExternalLink, Heart, Lock, PackageSearch, Search, Sparkles, Star, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -40,10 +40,11 @@ import {
   budgetOf,
   bytesText,
   cardBody,
+  cardFacts,
+  cardLabel,
   compatibility,
   contextSteps,
   contextText,
-  countText,
   downloadBlock,
   estimateVariant,
   hubUrl,
@@ -57,7 +58,9 @@ import {
   recommendationItems,
   recommendedVariant,
   searchItems,
-  shownJobs,
+  closesMenu,
+  footJobs,
+  menuKey,
   splitRepo,
   startContext,
   variantStatus,
@@ -106,6 +109,8 @@ export function ModelBrowser({
   /** The card the arrow keys are on. */
   const [active, setActive] = useState(-1);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  /** The quantisation the open repository's Download control shows; its download is not repeated at the foot of the list. */
+  const [shownVariant, setShownVariant] = useState<string | null>(null);
   /** Failed downloads the user dismissed. */
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const changed = useRef(onLocalChanged);
@@ -192,7 +197,7 @@ export function ModelBrowser({
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }));
   const blocked = downloadBlock(listing);
   // Downloads of other repositories show at the foot of the list; the open one's in its button.
-  const others = shownJobs(jobs, dismissed, false).filter((job) => job.repo !== selected);
+  const others = footJobs(jobs, dismissed, selected, shownVariant);
 
   const open = (index: number) => {
     const item = items[index];
@@ -281,6 +286,8 @@ export function ModelBrowser({
                 role="option"
                 aria-selected={item.repo === selected}
                 className={`model-result${item.repo === selected ? " selected" : ""}${index === active ? " active" : ""}`}
+                aria-label={cardLabel(item)}
+                title={item.reason ?? undefined}
                 onClick={() => open(index)}
               >
                 <ResultCard item={item} />
@@ -341,6 +348,7 @@ export function ModelBrowser({
               onCancel={(id) => api.cancel(id).catch((failure) => setError(message(failure)))}
               onDismiss={(id) => setDismissed((all) => new Set(all).add(id))}
               onOpenLocalModels={onOpenLocalModels}
+              onShownVariant={setShownVariant}
             />
           )}
         </section>
@@ -350,29 +358,38 @@ export function ModelBrowser({
 }
 
 /** One result: the name in bold, the owner under it, a line about it, and its numbers. */
+/**
+ * One compact card, two lines: the name (and, at the right, the gated lock and the Recommended
+ * star); then, muted, owner · parameters · downloads · likes · updated. Its accessible name is
+ * `cardLabel`, so the icons and short forms are hidden from screen readers.
+ */
 function ResultCard({ item }: { item: ListItem }) {
+  const facts = cardFacts(item);
   return (
     <>
-      <span className="model-result-head">
+      <span className="model-result-head" aria-hidden="true">
         <strong className="model-result-name">{item.name}</strong>
-        {item.recommended && <span className="model-result-marker">Recommended</span>}
-        {item.gated && <Lock className="model-result-lock" aria-label="gated" />}
+        {item.gated && <Lock className="model-result-lock" />}
+        {item.recommended && (
+          <span className="model-result-marker">
+            <Star /> Recommended
+          </span>
+        )}
       </span>
-      <span className="muted model-result-owner">{item.owner}</span>
-      {item.line && <span className="model-result-line">{item.line}</span>}
-      <span className="model-result-meta">
-        {item.parameters && <span className="model-chip">{item.parameters}</span>}
-        {item.downloads !== null && (
-          <span title={`${item.downloads.toLocaleString("en-US")} downloads`}>
-            <Download aria-hidden="true" /> {countText(item.downloads)}
+      <span className="model-result-meta" aria-hidden="true">
+        {facts.owner && <span className="model-result-owner">{facts.owner}</span>}
+        {facts.parameters && <span>{facts.parameters}</span>}
+        {facts.downloads && (
+          <span>
+            <Download /> {facts.downloads}
           </span>
         )}
-        {item.likes !== null && (
-          <span title={`${item.likes.toLocaleString("en-US")} likes`}>
-            <Heart aria-hidden="true" /> {countText(item.likes)}
+        {facts.likes && (
+          <span>
+            <Heart /> {facts.likes}
           </span>
         )}
-        {item.updated && <span>{item.updated}</span>}
+        {facts.updated && <span>{facts.updated}</span>}
       </span>
     </>
   );
@@ -458,6 +475,7 @@ function RepoDetail({
   onCancel,
   onDismiss,
   onOpenLocalModels,
+  onShownVariant,
 }: {
   api: Api;
   repo: string;
@@ -474,6 +492,8 @@ function RepoDetail({
   onCancel: (jobId: string) => void;
   onDismiss: (jobId: string) => void;
   onOpenLocalModels?: () => void;
+  /** Says which quantisation the Download control shows. */
+  onShownVariant: (name: string | null) => void;
 }) {
   const [files, setFiles] = useState<HfFilesResult | null>(null);
   const [card, setCard] = useState<HfCardResult | null>(null);
@@ -511,6 +531,8 @@ function RepoDetail({
   const best = files ? recommendedVariant(files, recommendations) : null;
   const variant = files?.variants.find((candidate) => candidate.name === (chosen ?? best)) ?? files?.variants[0] ?? null;
   const recommendation = recommendations.find((rec) => rec.repo === repo);
+  const shownName = variant?.name ?? null;
+  useEffect(() => onShownVariant(shownName), [shownName, onShownVariant]);
   const { name, owner } = splitRepo(repo);
   const url = hubUrl(repo);
   const steps = files ? contextSteps(files) : CONTEXT_STEPS;
@@ -755,8 +777,7 @@ function DownloadOptions({
     // A click outside closes it (a Select's list, drawn in the body, counts as inside).
     const onDown = (event: MouseEvent) => {
       const target = event.target as Element | null;
-      if (popover.current?.contains(target) || chevron.current?.contains(target) || target?.closest(".select-list")) return;
-      setOpen(false);
+      if (closesMenu(target, !!popover.current?.contains(target), !!chevron.current?.contains(target))) setOpen(false);
     };
     document.addEventListener("mousedown", onDown);
     return () => document.removeEventListener("mousedown", onDown);
@@ -766,33 +787,17 @@ function DownloadOptions({
     if (open) listbox.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
   }, [open, active]);
 
+  // The keys' effects are `menuKey` (browserModel.ts, tested); Esc is consumed so the dialog stays open.
   const onKey = (event: ReactKeyboardEvent<HTMLElement>) => {
-    switch (event.key) {
-      case "ArrowDown":
-      case "ArrowUp":
-        event.preventDefault();
-        setActive((index) => moveIndex(index, event.key === "ArrowDown" ? 1 : -1, variants.length));
-        break;
-      case "Home":
-      case "End":
-        event.preventDefault();
-        setActive(event.key === "Home" ? 0 : variants.length - 1);
-        break;
-      case "Enter":
-      case " ":
-        event.preventDefault();
-        choose(active);
-        break;
-      case "Escape":
-        // Closes the menu, not the dialog.
-        event.preventDefault();
-        event.stopPropagation();
-        close();
-        break;
-      case "Tab":
-        close(false);
-        break;
+    const action = menuKey(event.key, active, variants.length);
+    if (!action) return;
+    if (action.kind !== "close" || action.consume) {
+      event.preventDefault();
+      event.stopPropagation();
     }
+    if (action.kind === "move") setActive(action.active);
+    else if (action.kind === "choose") choose(action.index);
+    else close(action.focusChevron);
   };
 
   if (status.kind === "running") {

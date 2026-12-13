@@ -2274,15 +2274,18 @@ the close button in the top-right corner; `Dialog`'s `bare` variant). It is `mod
   *Sort* (*Best match*, *Most downloads*, *Most likes*, *Recently updated*). The Hub has no
   relevance order the daemon passes on, so *Best match* is its trending score among the names that
   match. Typing searches a moment later (`models.hf_search`, 40 results).
-- **Result cards.** Each card shows the repository's name without its owner in bold, the owner
-  under it, a line from its task and its useful tags (the format, licence, region and base-model
-  tags left out), and a row with a parameter-count chip, downloads, likes and when it last changed
-  (*3 days ago*), with a lock when it is gated and a *Recommended* marker when
-  `models.recommend` names it. The open card is highlighted. With the search box empty the list
-  is headed *Recommended for this machine*: `models.recommend`'s ranking for chat at 8K context,
-  one card per repository with its reason as the line. A new list opens its first card unless the
-  open one is in it. The list is a listbox: from the search box Down Arrow goes into it, Up and
-  Down Arrow (and Home and End) move the highlight, Enter opens it, and a click does both.
+- **Result cards.** Compact, two lines each (about 48 px): the repository's name without its
+  owner in bold (cut with an ellipsis), with a lock when it is gated and, at the right, a
+  *Recommended* star when `models.recommend` names it; then, muted and small, owner · parameters
+  (*30.5B*) · downloads · likes · when it last changed (*3 d*, *1 mo*). Tags are not on the cards
+  (the task and format are chips in the detail pane). Each card's accessible name says all of it
+  in words (*Qwen3-8B-GGUF by unsloth, 8.2B parameters, 123,456 downloads, 789 likes, updated 3
+  days ago, recommended for this machine*), and a recommended card's reason is its tooltip. The
+  open card is highlighted. With the search box empty the list is headed *Recommended for this
+  machine*: `models.recommend`'s ranking for chat at 8K context, one card per repository. A new
+  list opens its first card unless the open one is in it. The list is a listbox: from the search
+  box Down Arrow goes into it, Up and Down Arrow (and Home and End) move the highlight, Enter opens
+  it, and a click does both.
 - **The repository.** Its name, large, *by* its owner, chips for the parameters, the format, the
   task, *gated* and *known publisher* (or *unknown publisher*, from the recommendation), and a
   *Hugging Face* button that opens `https://huggingface.co/<owner>/<name>` in the browser (only
@@ -2320,8 +2323,9 @@ the close button in the top-right corner; `Dialog`'s `bare` variant). It is `mod
 - **Downloads.** While the chosen quantisation downloads, the split control is its progress bar
   with the percentage and *Cancel*; once it is done (or found among the local models) it says
   *Downloaded* with *Open Local models*, which closes the browser and opens the model dialog's
-  Local models page. A failed download says why, with *Dismiss*. Downloads of other repositories,
-  running or failed, are listed at the foot of the list column with the same controls; they
+  Local models page. A failed download says why, with *Dismiss*. Every other download, running or
+  failed (other repositories', and other quantisations of the open one), is listed at the foot of
+  the list column with the same controls; they
   include ones started elsewhere (`models.downloads`, then `models.download_progress`). A
   finished download refreshes the model lists.
 - **Local models off.** While `models.local.enabled` is off the browser says nothing is downloaded

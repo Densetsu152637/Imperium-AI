@@ -41,6 +41,12 @@ import {
   searchItems,
   splitRepo,
   startContext,
+  cardFacts,
+  cardLabel,
+  closesMenu,
+  footJobs,
+  menuKey,
+  updatedShort,
   variantStatus,
   overheadOf,
 } from "../src/models/browser/browserModel.ts";
@@ -375,7 +381,7 @@ test("the runtime overhead follows the daemon's terms and grows with the context
 
 // ---- The layout after a desktop model-search window ----------------------------------------------
 
-test("result cards: name without the owner in bold, owner, a line from the task and useful tags, and the numbers", () => {
+test("result cards: two compact lines, the name, then owner · parameters · downloads · likes · updated, and a full accessible name", () => {
   const now = Date.parse("2026-12-13T00:00:00Z");
   const [card] = searchItems(
     [
@@ -399,24 +405,39 @@ test("result cards: name without the owner in bold, owner, a line from the task 
     repo: "unsloth/Qwen3-8B-GGUF",
     name: "Qwen3-8B-GGUF",
     owner: "unsloth",
-    line: "text-generation · qwen3 · unsloth",
+    reason: null,
     parameters: "8.2B",
     downloads: 123456,
     likes: 789,
     updated: "3 days ago",
+    updatedShort: "3 d",
     gated: false,
     recommended: true,
   });
+  assert.deepEqual(cardFacts(card), { owner: "unsloth", parameters: "8.2B", downloads: "123.5K", likes: "789", updated: "3 d" });
+  assert.equal(
+    cardLabel(card),
+    "Qwen3-8B-GGUF by unsloth, 8.2B parameters, 123,456 downloads, 789 likes, updated 3 days ago, recommended for this machine",
+  );
+  assert.equal(updatedShort("2026-11-01T00:00:00Z", now), "1 mo");
+  assert.equal(updatedShort("2026-12-12T20:00:00Z", now), "today");
+  assert.equal(updatedShort("2024-12-01T00:00:00Z", now), "2 y");
+  const browser = src("models/browser/ModelBrowser.tsx");
+  assert.match(browser, /aria-label=\{cardLabel\(item\)\}/);
+  assert.match(browser, /<span className="model-result-head" aria-hidden="true">/);
+  assert.match(browser, /<span className="model-result-meta" aria-hidden="true">/);
+  assert.doesNotMatch(browser, /model-result-line/, "no tags line on the cards");
   assert.deepEqual(splitRepo("loose"), { name: "loose", owner: "" });
 });
 
-test("recommended cards: one per repository, marked, with the reason as their line", () => {
+test("recommended cards: one per repository, marked, with the reason in their tooltip and accessible name", () => {
   const items = recommendationItems([
     { repo: "Qwen/Qwen3-8B-GGUF", variant: "Q4_K_M", reason: "fits on the GPU", parameters: 8e9 },
     { repo: "Qwen/Qwen3-8B-GGUF", variant: "Q8_0", reason: "fits on the GPU" },
     { repo: "google/gemma-3-4b-it-GGUF", variant: "Q4_K_M", reason: "small and fast" },
   ] as never);
-  assert.deepEqual(items.map((item) => [item.name, item.owner, item.line, item.recommended]), [
+  assert.match(cardLabel(items[0]), /^Qwen3-8B-GGUF by Qwen, 8B parameters, recommended for this machine, fits on the GPU$/);
+  assert.deepEqual(items.map((item) => [item.name, item.owner, item.reason, item.recommended]), [
     ["Qwen3-8B-GGUF", "Qwen", "fits on the GPU", true],
     ["gemma-3-4b-it-GGUF", "google", "small and fast", true],
   ]);
@@ -471,10 +492,12 @@ test("the Download options menu lists every quantisation with its size and fit, 
   assert.match(browser, /role="listbox"\s+tabIndex=\{0\}\s+aria-label="Quantizations"/);
   assert.match(browser, /<Compatibility estimate=\{estimateOf\(variant\)\} \/>/);
   assert.match(browser, /variant\.name === best && \(\s*<span className="model-result-marker">\s*<Sparkles aria-hidden="true" \/> Recommended/);
-  for (const key of ['"ArrowDown"', '"ArrowUp"', '"Home"', '"End"', '"Enter"', '" "', '"Escape"']) assert.ok(browser.includes(`case ${key}:`), key);
-  // Esc closes the menu, not the dialog, and focus goes back to the chevron.
-  assert.match(browser, /case "Escape":\s*\/\/ Closes the menu, not the dialog\.\s*event\.preventDefault\(\);/);
+  // The keys go through menuKey (tested below); a consumed key is kept from the dialog.
+  assert.match(browser, /const action = menuKey\(event\.key, active, variants\.length\);/);
+  assert.match(browser, /if \(action\.kind !== "close" \|\| action\.consume\) \{\s*event\.preventDefault\(\);/);
+  assert.match(browser, /else close\(action\.focusChevron\);/);
   assert.match(browser, /if \(focus\) chevron\.current\?\.focus\(\);/);
+  assert.match(browser, /if \(closesMenu\(target, /);
   // The main button names the chosen quantisation and its size.
   assert.match(browser, /aria-label=\{`Download \$\{current\.name\}, \$\{bytesText\(current\.size_bytes\)\}`\}/);
 });
@@ -516,4 +539,43 @@ test("the slider opens at the recommendation's context for a recommended reposit
   assert.match(browser, /useState\(openContext\)/);
   assert.match(browser, /if \(!contextChosen\) setContext\(openContext\);/);
   assert.match(browser, /onContext=\{\(index\) => \{\s*setContextChosen\(true\);/);
+});
+
+// The desktop's tests run under node's runner with no DOM (no jsdom or browser in the unit tests),
+// so the menu's behaviour is tested through the pure functions the component calls for every key
+// and every outside press; the source checks above tie the component to them.
+test("menu keys: arrows and Home/End move, Enter and Space choose, Esc closes and is kept from the dialog, Tab lets focus go", () => {
+  assert.deepEqual(menuKey("ArrowDown", 0, 3), { kind: "move", active: 1 });
+  assert.deepEqual(menuKey("ArrowDown", 2, 3), { kind: "move", active: 2 });
+  assert.deepEqual(menuKey("ArrowUp", 0, 3), { kind: "move", active: 0 });
+  assert.deepEqual(menuKey("Home", 2, 3), { kind: "move", active: 0 });
+  assert.deepEqual(menuKey("End", 0, 3), { kind: "move", active: 2 });
+  assert.deepEqual(menuKey("Enter", 1, 3), { kind: "choose", index: 1 });
+  assert.deepEqual(menuKey(" ", 2, 3), { kind: "choose", index: 2 });
+  assert.equal(menuKey("Enter", -1, 3), null);
+  // Esc closes only the menu: consumed (the dialog's Esc sees it prevented) and focus back on the chevron.
+  assert.deepEqual(menuKey("Escape", 1, 3), { kind: "close", focusChevron: true, consume: true });
+  assert.deepEqual(menuKey("Tab", 1, 3), { kind: "close", focusChevron: false, consume: false });
+  assert.equal(menuKey("a", 1, 3), null);
+});
+
+test("a press outside the menu closes it; on the menu, its chevron or a Select's list it does not", () => {
+  const plain = { closest: () => null };
+  const inSelectList = { closest: (selector: string) => (selector === ".select-list" ? {} : null) };
+  assert.equal(closesMenu(plain, false, false), true);
+  assert.equal(closesMenu(plain, true, false), false);
+  assert.equal(closesMenu(plain, false, true), false);
+  assert.equal(closesMenu(inSelectList, false, false), false);
+  assert.equal(closesMenu(null, false, false), true);
+});
+
+test("another quantisation of the open repository downloading stays listed with its Cancel", () => {
+  const job = (id: string, repo: string, variant: string, state = "running") => ({ job_id: id, repo, variant, state, done_bytes: 1, total_bytes: 2 }) as never;
+  const jobs = [job("a", "org/m-GGUF", "Q4_K_M"), job("b", "org/m-GGUF", "Q8_0"), job("c", "other/x", "Q4_K_M"), job("d", "org/m-GGUF", "Q2_K", "failed")];
+  const ids = (list: { job_id: string }[]) => list.map((j) => j.job_id);
+  // The header shows Q4_K_M: only that job is left to it.
+  assert.deepEqual(ids(footJobs(jobs, new Set(), "org/m-GGUF", "q4_k_m")), ["b", "c", "d"]);
+  assert.deepEqual(ids(footJobs(jobs, new Set(["d"]), "org/m-GGUF", "Q4_K_M")), ["b", "c"]);
+  assert.deepEqual(ids(footJobs(jobs, new Set(), null, null)), ["a", "b", "c", "d"]);
+  assert.match(src("models/browser/ModelBrowser.tsx"), /const others = footJobs\(jobs, dismissed, selected, shownVariant\);/);
 });
