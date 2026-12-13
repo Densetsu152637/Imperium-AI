@@ -167,8 +167,11 @@ enum Spec {
 /// What a recognised command reads.
 #[derive(Debug, Default)]
 struct Plan {
-    /// Words naming files or folders it reads.
+    /// Words naming files or folders it reads: its operands.
     paths: Vec<Word>,
+    /// Files a flag's value names (`grep -f`, `findstr /g:`): read as named, and not operands,
+    /// so they never stand in for the working directory a command reads when it names none.
+    files: Vec<Word>,
     /// Whether it reads folders recursively.
     recursive: bool,
     /// Whether, naming no path, it reads the working directory (`ls`, `dir`); a recursive
@@ -243,7 +246,7 @@ impl State<'_, '_> {
                         Some(home) if dialect == Dialect::Posix => cwd = home.clone(),
                         _ => {}
                     },
-                    Some(word) => match self.resolve(&word, &cwd) {
+                    Some(word) => match self.resolve(&word, &cwd, Spec::Here) {
                         Some(Resolved::One(path)) => cwd = path,
                         _ => self.out(),
                     },
@@ -255,6 +258,12 @@ impl State<'_, '_> {
                 self.check_rules(&path);
                 if secret_name(&path.to_string_lossy()) {
                     self.out();
+                }
+            }
+            for word in &plan.files {
+                match self.resolve(word, &cwd, Spec::Here) {
+                    Some(Resolved::One(path)) => self.check_path(&path, false),
+                    _ => self.out(),
                 }
             }
             let spec = plan.spec;
@@ -1208,14 +1217,14 @@ fn files(args: &[Word], flags: &Flags) -> Option<Plan> {
 
 fn grep(args: &[Word]) -> Option<Plan> {
     let split = split(args, &GREP)?;
-    let mut paths = Vec::new();
+    let mut files = Vec::new();
     let mut pattern_given = false;
     for (flag, value) in &split.values {
         match flag.as_str() {
             "-e" | "--regexp" => pattern_given = true,
             "-f" | "--file" => {
                 pattern_given = true;
-                paths.push(value.clone());
+                files.push(value.clone());
             }
             _ => {}
         }
@@ -1224,9 +1233,9 @@ fn grep(args: &[Word]) -> Option<Plan> {
     if !pattern_given {
         positional.next()?;
     }
-    paths.extend(positional);
     Some(Plan {
-        paths,
+        paths: positional.collect(),
+        files,
         recursive: split.recursive,
         ..Plan::default()
     })
@@ -1250,7 +1259,7 @@ fn findstr(args: &[Word]) -> Option<Plan> {
             pattern_given = true;
         } else if lower.starts_with("/g:") {
             pattern_given = true;
-            plan.paths.push(inner(&flag[3..]));
+            plan.files.push(inner(&flag[3..]));
         }
         plan.recursive |= lower == "/s";
     }

@@ -381,12 +381,19 @@ fn an_unnamed_working_directory_is_checked_like_a_named_folder() {
         "grep -r --after-context 0 x",
         "grep -r --before-context 0 x",
         "grep -r x",
+        // A pattern file is not an operand: the working directory is still read.
+        "grep -r -f README.md",
+        "grep -rf README.md",
+        "grep -r --file=README.md",
+        "grep -f .env src/a.rs",
         "ls -T x",
         "ls -w 80 x",
         // From the home folder, above `~/.ssh` (`cd` alone goes there under `sh`).
         "cd && grep -r -C 0 '^'",
         "cd .. && grep -r -C 0 x",
         "cd .. && grep -r x",
+        "cd && grep -r --file=.bashrc",
+        "cd .. && grep -r -f work/README.md",
         "cd .. && ls -R -I x",
         "cd .. && du -a -B 1",
         "cd .. && du -t 1 x",
@@ -405,6 +412,8 @@ fn an_unnamed_working_directory_is_checked_like_a_named_folder() {
         "ls -w80 src",
         "du -B1 src",
         "ls",
+        "grep -f README.md src/a.rs",
+        "grep -r -f README.md src",
     ] {
         assert_eq!(decision(&on, line), RUN, "{line}");
     }
@@ -422,20 +431,19 @@ fn a_recursive_file_spec_is_checked_in_every_folder_below() {
     std::fs::write(machine.work.join("clean/sub/.env"), "TOKEN=1").unwrap();
     let on = machine.permissions(true);
     for line in [
-        "cd clean && findstr /s /r . *.pem",
-        "cd clean && findstr /s KEY *.env",
-        "cd clean && findstr /s KEY .env",
-        "cd clean && dir /s *.pem",
-        "cd clean && dir /s /b *.env",
         "findstr /s /r . clean\\*.pem",
+        "findstr /s KEY clean\\*.env",
+        "findstr /s KEY clean\\.env",
+        "dir /s clean\\*.pem",
+        "dir /s /b clean\\*.env",
         // From home, `credentials` matches `~/.aws/credentials`.
         "cd .. && findstr /s /c:key credentials",
     ] {
         assert_eq!(decision(&on, line), ASK, "{line}");
     }
     for line in [
-        "cd src && findstr /s main *.rs",
         "findstr /s main src\\*.rs",
+        "dir /s src\\*.rs",
         "dir /s src",
         "findstr main clean\\*.txt",
     ] {
