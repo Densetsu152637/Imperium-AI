@@ -33,6 +33,7 @@ import {
   shownJobs,
   updatedText,
   type Call,
+  overheadOf,
 } from "../src/models/browser/browserModel.ts";
 
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
@@ -341,4 +342,22 @@ test("the titlebar's tool group has the Model browser button, which opens the mo
   assert.match(group, /label="Model browser"/);
   assert.match(group, /onClick=\{\(\) => setShowModelBrowser\(/);
   assert.match(app, /\{showModelBrowser && \(\s*<ModelBrowser /);
+});
+
+test("the runtime overhead follows the daemon's terms and grows with the context", () => {
+  const MIB = 1024 ** 2;
+  assert.equal(overheadOf({}, 65536), RUNTIME_OVERHEAD_BYTES);
+  // A small vocabulary stays at the 512 MiB floor at a short context.
+  const small = { overhead_base_bytes: 256 * MIB + 512 * 32000 * 4, overhead_bytes_per_token: 2048 * 8 };
+  assert.equal(overheadOf(small, 1024), RUNTIME_OVERHEAD_BYTES);
+  // Qwen3-Coder's 151,936-token vocabulary is above the floor from the start.
+  const terms = { overhead_base_bytes: 256 * MIB + 512 * 151936 * 4, overhead_bytes_per_token: 2048 * 8 };
+  assert.equal(overheadOf(terms, 65536), terms.overhead_base_bytes + terms.overhead_bytes_per_token * 65536);
+  // The badge moves with the overhead too: a model that fits at 8K with the flat figure
+  // no longer fits whole at 64K once the overhead grows.
+  const budget = { vram: 16 * GIB, ram: 64 * GIB, unified: false };
+  const tight = variant({ size_bytes: 14 * GIB, kv_bytes_per_token: { f16: 16384, q8_0: 8704, q4_0: 4608 }, ...terms });
+  assert.equal(estimateVariant(tight, 8192, "q8_0", budget, false).fit, "gpu");
+  assert.notEqual(estimateVariant(tight, 65536, "q8_0", budget, false).fit, "gpu");
+  assert.ok(overheadOf(terms, 65536) > overheadOf(terms, 8192));
 });

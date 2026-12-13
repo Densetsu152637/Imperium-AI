@@ -187,8 +187,8 @@ export type Placement = { fit: Fit; moeLayers: number };
  * every layer on the GPU (with the experts of the first `moe` layers in RAM when `moe` > 0), else
  * the layers split between GPU and RAM, else all on the CPU, else nothing.
  */
-function place(weights: number, kv: number, budget: Budget, experts: Experts | null, autoMoe: boolean): { all: boolean; gpuLayers: number; moe: number } | null {
-  const required = weights + kv + RUNTIME_OVERHEAD_BYTES;
+function place(weights: number, kv: number, budget: Budget, experts: Experts | null, autoMoe: boolean, overhead: number = RUNTIME_OVERHEAD_BYTES): { all: boolean; gpuLayers: number; moe: number } | null {
+  const required = weights + kv + overhead;
   if (budget.unified || budget.vram === 0) {
     return required <= budget.ram ? { all: budget.unified, gpuLayers: budget.unified ? ASSUMED_LAYERS : 0, moe: 0 } : null;
   }
@@ -209,10 +209,10 @@ function place(weights: number, kv: number, budget: Budget, experts: Experts | n
   if (wholeFits(moe)) return { all: true, gpuLayers: ASSUMED_LAYERS, moe };
   const inRam = expertBytesInFirst(experts, moe);
   const perLayer = Math.max(1, Math.ceil((Math.max(0, weights - inRam) + kv) / ASSUMED_LAYERS));
-  const room = Math.max(0, budget.vram - RUNTIME_OVERHEAD_BYTES);
+  const room = Math.max(0, budget.vram - overhead);
   const gpuLayers = Math.min(Math.floor(room / perLayer), ASSUMED_LAYERS - 1);
-  const vram = gpuLayers === 0 ? 0 : gpuLayers * perLayer + RUNTIME_OVERHEAD_BYTES;
-  const ram = (ASSUMED_LAYERS - gpuLayers) * perLayer + (gpuLayers === 0 ? RUNTIME_OVERHEAD_BYTES : 0) + inRam;
+  const vram = gpuLayers === 0 ? 0 : gpuLayers * perLayer + overhead;
+  const ram = (ASSUMED_LAYERS - gpuLayers) * perLayer + (gpuLayers === 0 ? overhead : 0) + inRam;
   return ram <= budget.ram && vram <= budget.vram ? { all: false, gpuLayers, moe } : null;
 }
 
@@ -223,16 +223,16 @@ function place(weights: number, kv: number, budget: Budget, experts: Experts | n
  * across GPU and RAM, else on the CPU; safetensors (vLLM, NCM) only on Linux and only all on the
  * GPU. `linux`: the app runs on Linux.
  */
-export function fitOf(weights: number, kv: number, budget: Budget, runtime: HfVariant["runtime"], linux: boolean, experts: Experts | null = null): Placement {
-  const total = weights + kv + RUNTIME_OVERHEAD_BYTES;
+export function fitOf(weights: number, kv: number, budget: Budget, runtime: HfVariant["runtime"], linux: boolean, experts: Experts | null = null, overhead: number = RUNTIME_OVERHEAD_BYTES): Placement {
+  const total = weights + kv + overhead;
   if (runtime !== "llamacpp") {
     const room = budget.unified ? budget.ram : budget.vram;
     return { fit: linux && total <= room ? "gpu" : "none", moeLayers: 0 };
   }
-  const plainPlaced = place(weights, kv, budget, null, false);
+  const plainPlaced = place(weights, kv, budget, null, false, overhead);
   const plain: Fit = !plainPlaced ? "none" : plainPlaced.all ? "gpu" : plainPlaced.gpuLayers > 0 ? "partial" : "cpu";
   if (plain === "gpu" || !experts || budget.unified) return { fit: plain, moeLayers: 0 };
-  const moe = place(weights, kv, budget, experts, true);
+  const moe = place(weights, kv, budget, experts, true, overhead);
   return moe && moe.all && moe.moe > 0 ? { fit: "gpu_experts_in_ram", moeLayers: moe.moe } : { fit: plain, moeLayers: 0 };
 }
 
@@ -261,12 +261,24 @@ export type VariantEstimate = {
 export function estimateVariant(variant: HfVariant, context: number, type: KvType, budget: Budget | null, linux: boolean): VariantEstimate {
   const known = kvBytes(variant, context, type);
   const kv = known ?? Math.floor(variant.size_bytes * UNKNOWN_KV_FRACTION);
-  const total = variant.size_bytes + kv + RUNTIME_OVERHEAD_BYTES;
+  const overhead = overheadOf(variant, context);
+  const total = variant.size_bytes + kv + overhead;
   const placed: Placement = budget
     ? // With an unknown KV cache the daemon falls back to its plain fit (no expert split): so does this.
-      fitOf(variant.size_bytes, kv, budget, variant.runtime, linux, known === null ? null : expertsOf(variant))
+      fitOf(variant.size_bytes, kv, budget, variant.runtime, linux, known === null ? null : expertsOf(variant), overhead)
     : { fit: variant.fit, moeLayers: variant.cpu_moe_layers ?? 0 };
   return { kv: known, total, ...placed, estimate: known === null || variant.kv_estimate === "estimate" };
+}
+
+/**
+ * The runtime overhead the daemon plans with at `context` tokens (`planner::runtime_overhead`):
+ * `max(512 MiB, overhead_base_bytes + overhead_bytes_per_token × context)`, or the flat 512 MiB when
+ * the daemon could not read the model's embedding width or vocabulary.
+ */
+export function overheadOf(variant: Pick<HfVariant, "overhead_base_bytes" | "overhead_bytes_per_token">, context: number): number {
+  const { overhead_base_bytes: base, overhead_bytes_per_token: perToken } = variant;
+  if (base == null || perToken == null) return RUNTIME_OVERHEAD_BYTES;
+  return Math.max(RUNTIME_OVERHEAD_BYTES, base + perToken * context);
 }
 
 /** The fit in words: the badge never relies on colour alone. */
