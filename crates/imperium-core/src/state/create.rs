@@ -1142,6 +1142,15 @@ impl DaemonState {
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
                 ratio_harness,
+                // Escalation, bound only by the user's own config (nothing by default); an
+                // evaluation run is unbound.
+                escalation: match &eval {
+                    Some(_) => None,
+                    None => crate::harnesses::escalation(
+                        &self.settings().escalation,
+                        self.paths.config_dir(),
+                    ),
+                },
                 // An evaluation session is given no runner (code mode there waits for the
                 // throwaway sandbox); for the rest, a runner exists only when code mode is on or
                 // `auto` and the worker is installed beside the daemon.

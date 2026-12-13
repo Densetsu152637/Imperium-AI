@@ -880,6 +880,8 @@ impl Agent {
         if ok && let Some(fork) = &self.fork {
             fork.note_tool(tool);
         }
+        // Escalation's ledger (inert unless the user bound it).
+        self.note_tool_ended(ok, &output, started.is_some());
         // An Imperium key in a tool's output is masked before the model, the transcript or
         // any client sees it: only the prefix and last four characters stay.
         let output = match imperium_cloud_api::key::redact(&output) {

@@ -16,6 +16,7 @@ pub mod bridge;
 mod budget_gate;
 mod checkpoints;
 mod compact;
+pub mod escalation;
 mod harness;
 mod instructions;
 mod journal;

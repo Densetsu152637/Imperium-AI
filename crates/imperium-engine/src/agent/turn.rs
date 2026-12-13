@@ -520,6 +520,10 @@ impl Agent {
             if self.pause_requested() {
                 return self.pause_turn(total, step - 1, &reply);
             }
+            // A takeover of this task (escalation) continues it as the next turn.
+            if self.takeover_due() {
+                return self.stop_for_takeover(total, step - 1);
+            }
             self.take_steering().await;
             self.take_background_notices();
             // A compaction is a model call too: a used-up budget stops it, and the turn.

@@ -139,6 +139,9 @@ pub struct SessionOptions {
     pub tool_watch: Option<Arc<dyn crate::ToolWatch>>,
     /// Runs the root agent's turns as this Ratio harness instead of the native loop.
     pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    /// The user's binding of escalation, a takeover of a subagent task that keeps being rejected.
+    /// `None` (the default) binds nothing: the engine records and emits nothing for it.
+    pub escalation: Option<crate::escalation::EscalationConfig>,
     /// Starts the programs of `run_script` (code mode). Without one the tool is never offered,
     /// whatever `harness.code_mode` says: an evaluation session, for one, is given none.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
@@ -386,6 +389,7 @@ impl Session {
                 tool_edits: options.tool_edits,
                 tool_watch: options.tool_watch,
                 ratio_harness: options.ratio_harness,
+                escalation: options.escalation,
                 script: options.script,
                 #[cfg(feature = "testing")]
                 read_gate: options.read_gate,
@@ -1116,6 +1120,8 @@ pub(crate) struct Shared {
     /// The Ratio harness the root agent's turns run, when set; replaced only between turns
     /// (`Session::set_harness`).
     pub ratio_harness: Mutex<Option<Arc<crate::ratio::Harness>>>,
+    /// The escalation binding and ledger (inert when the user bound nothing).
+    pub escalation: crate::escalation::Escalation,
     /// Starts the programs of `run_script`; `None` when code mode is not available.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     /// Held by every read of a parallel run before it reads (tests only).
@@ -1267,6 +1273,7 @@ struct Started {
     tool_edits: imperium_protocol::methods::ToolEdits,
     tool_watch: Option<Arc<dyn crate::ToolWatch>>,
     ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    escalation: Option<crate::escalation::EscalationConfig>,
     script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     #[cfg(feature = "testing")]
     read_gate: Option<Arc<dyn crate::ReadGate>>,
@@ -1292,6 +1299,7 @@ async fn run(
         tool_edits,
         tool_watch,
         ratio_harness,
+        escalation,
         script,
         #[cfg(feature = "testing")]
         read_gate,
@@ -1378,6 +1386,7 @@ async fn run(
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
         replay,
         ratio_harness: Mutex::new(ratio_harness),
+        escalation: crate::escalation::Escalation::new(escalation),
         script,
         #[cfg(feature = "testing")]
         read_gate,
@@ -1590,6 +1599,8 @@ async fn run(
             shared.controls.set_turn_message(None);
             continue;
         };
+        // A task's rejections are counted within one root turn (escalation).
+        shared.escalation.begin_turn();
         shared.observe_in(
             &shared.workspace,
             HookEvent::TurnStart,
