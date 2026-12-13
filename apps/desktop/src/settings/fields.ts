@@ -25,7 +25,7 @@ export const FIELDS: Field[] = [
   },
   {
     key: "autoStartDaemon",
-    section: "general",
+    section: "daemon",
     label: "Start imperium-core with Imperium",
     description: "Start the bundled daemon when the app opens and none is running.",
     control: { type: "toggle" },

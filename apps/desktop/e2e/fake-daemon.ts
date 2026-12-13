@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import type {
   ApprovalListResult,
   WorktreesListResult,
+  WorktreesLocationResult,
   BudgetsResult,
   ModelConfigResult,
   ModelDownloadsResult,
@@ -374,6 +375,7 @@ export class FakeDaemon {
     });
     this.on("budgets.usage", (): UsageReport => ({ days: [], environments: [], endpoints: [], models: [] }));
     this.on("worktrees.list", (): WorktreesListResult => ({ worktrees: [] }));
+    this.on("worktrees.location", (): WorktreesLocationResult => ({ location: "in-repo", path: "<repo>/.worktrees/<branch>", moved: false }));
     this.on(
       "session.review",
       (): SessionReviewResult => ({

@@ -578,16 +578,22 @@ remain the agents that live in the environment itself.
 ## Worktrees
 
 **Implemented: sessions on a worktree.** `session.create { environment_id, worktree: true,
-worktree_branch? }` (the **Start in a worktree** switch in the desktop's
+worktree_branch? }` (the **Start in a new worktree** switch in the desktop's
 [new-session composer](07-desktop-ui.md#environments-and-sessions-implemented), `imperium chat
 --worktree [BRANCH]`) starts a session on git worktrees: every folder of the environment inside
 a git repository is replaced by a new worktree of that repository on a new branch,
 `imperium/<first 8 characters of the session id>` unless a branch is named, made from the
 repository's current `HEAD`. Folders outside git are used as they are; a subfolder of a
-repository becomes the same subfolder of its worktree. Worktrees go in
-`<sessions.worktree_dir>/<repo name>/<branch>` when that setting is set (Settings → Sessions),
-or in the environment's own folder when it sets one (`worktree_dir`, below), and otherwise inside the repository in `.worktrees/<branch>` (slashes in the branch become
-`-`), which is added to the repository's `.git/info/exclude` so it is never committed. The
+repository becomes the same subfolder of its worktree. Where worktrees go has one global home,
+Settings → Worktrees (the `[worktrees]` settings below), and one resolver that every consumer
+uses (session worktrees, writer subagents' worktrees, and the folders `imperium runtime ncm use`
+refuses). Its order: the environment's own **worktree folder override** when it sets one
+(`worktree_dir`, below: `<folder>/<repo name>/<branch>`, a plain folder, no templates), then
+`worktrees.location`, then the deprecated `sessions.worktree_dir` (read only while
+`worktrees.location` is `in-repo`, see below), and otherwise inside the repository in
+`.worktrees/<branch>` (slashes in the branch become `-`), which is added to the repository's
+`.git/info/exclude` so it is never committed. Auto-fix sessions for pull requests are not
+configurable: their worktrees always go in `<data>/worktrees/<owner>__<repo>/pr-<number>`. The
 session records its worktrees (`worktrees: [{ folder, path, branch, repo }]` in
 `session.list` and `session.create`, a **Worktree** badge in the app), keeps them when it
 resumes after a restart, and `session.delete { session_id, remove_worktrees }` (`imperium
@@ -607,7 +613,8 @@ at the recorded folder, or between it and its worktree's top, nothing is removed
 **Implemented: the `[worktrees]` settings.** Where worktrees go, what their branches are called
 and made from, when they are removed and how many may exist are settings of the user's own
 configuration (an environment's `.imperium/config.toml` cannot change them; the environment's
-own `worktree_dir` still wins over `location`). The defaults keep the behaviour described above.
+own `worktree_dir` override still wins over `location`). The defaults keep the behaviour
+described above.
 Only the user changes them: `config.set` of `worktrees.…` or `sessions.worktree_dir`, and
 `environments.create` or `update` with `worktree_dir`, are refused to an agent's command, a mod's
 page and a paired phone (a command an agent runs can still edit `config.toml` itself, as
@@ -619,16 +626,27 @@ session.
 | --- | --- | --- |
 | `mode` | `on-request` | `off`: a request for a worktree shares the environment's folders (a writer subagent shares its delegator's); `on-request`: a session asks (`worktree: true`), a writer has `access: "write"`; `per-session`: every new session in an environment with local folders starts on worktrees unless it says `worktree: false` |
 | `location` | `in-repo` | `in-repo` (`<repo>/.worktrees/<branch>`), `data` (`<data>/worktrees/<repo name>-<8 hex>/<branch>`), `sibling` (`<repo>/../<repo name>.worktrees/<branch>`), `custom` (`custom_path`) |
-| `custom_path` | empty | absolute template with `{repo}`, `{branch}`, `{session}`, `{task}`; it needs `{branch}`, `{session}` or `{task}`, and a worktree it would put inside the repository is refused |
+| `custom_path` | empty | an absolute folder outside the repository. A plain folder (no `{` or `}`, such as `D:\Worktrees`, drive letters, backslashes and spaces allowed) is kept as written and used as `<folder>/{repo}/{branch}`. Placeholders are optional: a template with `{repo}`, `{branch}`, `{session}`, `{task}` sets the layout itself and then needs `{branch}`, `{session}` or `{task}`. A worktree it would put inside the repository is refused. With `location = "custom"` and no `custom_path` yet, worktrees stay in the repository, without a warning, so the two keys can be set in either order |
 | `branch_prefix` | `imperium/` | empty, or ending in `/` or `-`, valid at the start of a git branch name and as a Windows folder name |
 | `base` | `head` | `head`, `default` (`refs/remotes/origin/HEAD`, else `HEAD`) or a ref name; ignored when the environment's folder is itself a linked worktree, whose `HEAD` the new one starts from |
 | `cleanup` | `manual` | `manual`, `on-archive`, `on-merge` |
 | `keep_unmerged` | `true` | automatic cleanup keeps a worktree with uncommitted changes, a checked-out submodule or commits its start commit lacks; ignored files are not protected, and with `false` uncommitted work is deleted with the worktree |
 | `max_worktrees`, `max_disk_gb` | `20`, `50` | per repository; a new worktree is refused above either |
 
-A set `sessions.worktree_dir` (deprecated, still live) stands in for a `location` left at
-`in-repo` as `custom` with `<worktree_dir>/{repo}/{branch}`, today's layout; clear it to put
-worktrees in the repository again. Each recorded worktree (`worktrees` in `session.list` and
+**The deprecated `sessions.worktree_dir`.** A set `sessions.worktree_dir` (from any layer: the
+user's `config.toml`, the app's settings file or `IMPERIUM_SESSIONS__WORKTREE_DIR`) still stands
+in for a `location` left at `in-repo` as `custom` with `<worktree_dir>/{repo}/{branch}`, the same
+folders as before; nothing is rewritten when the settings load. Set beside any other
+`location`, it has no effect, and the configuration warnings (`imperium config`, the daemon's log
+at start) name it as superseded; the key is kept until you remove it. The settings window no
+longer shows it (`imperium config set sessions.worktree_dir …` still takes it). While it is set,
+Settings → Worktrees shows a notice with **Move to Worktrees settings** (`worktrees.location {
+move_legacy: true }`): when it is in effect, it rewrites your `config.toml` to
+`location = "custom"` with `custom_path = "<worktree_dir>/{repo}/{branch}"` and removes the old
+key, so worktrees keep going to the same folders; when it is superseded, it only removes it. The
+move writes only your `config.toml`: a value from the environment variable or the app's settings
+file (or a move whose `[worktrees]` keys another layer overrides) is refused, and the button is
+disabled with that reason. Each recorded worktree (`worktrees` in `session.list` and
 `session.create`) now also names the commit it started from (`base`), so ahead and behind need no
 guess; older records lack it, and automatic cleanup then treats every commit on the branch as
 unmerged. The `max_worktrees` and `max_disk_gb` limits count the linked worktrees of the
@@ -654,7 +672,7 @@ holds work (commits its start commit lacks, a checked-out submodule) is kept wha
 removal runs under the same lock as the archive cleanup, rechecks that the branch is still
 archived, and leaves a session the archive worker is cleaning to it.
 
-**Implemented: the Worktrees pane.** Four methods, all the user's own calls (`-32005` to a token
+**Implemented: the Worktrees pane.** Five methods, all the user's own calls (`-32005` to a token
 holder, a phone, an agent's command and a server connection; the desktop app makes them on its own
 connection), list and act on every git worktree of the repositories the environments use:
 
@@ -692,10 +710,17 @@ connection), list and act on every git worktree of the repositories the environm
   for one that keeps no checkpoints (the sync could not be undone). The files are written
   uncommitted and HEAD does not move, so `behind` stays as it was; the next sync waits until the
   user commits them.
+- `worktrees.location { move_legacy? }`: where new worktrees go for an environment with no
+  override (`location`, and `path`, such as `<repo>/.worktrees/<branch>` or the custom template),
+  from the same resolver the daemon uses, and the deprecated `sessions.worktree_dir` when a layer
+  sets it (`legacy`: its folder, the layer, whether it is in effect, what it would become, why it
+  cannot be moved). With `move_legacy` it moves it, as described above.
 
 The pane (`worktrees` in Settings → Panels) groups them by repository with *Open* (a new session
 on the folder), *Sync…*, *Merge…* (dry run first, in the merge dialog) and *Remove…* (a worktree
-that holds work offers *Remove anyway*). Settings → Worktrees lists the `[worktrees]` keys.
+that holds work offers *Remove anyway*). Settings → Worktrees shows where new worktrees go, the
+legacy notice when `sessions.worktree_dir` is set, and the `[worktrees]` keys; `worktrees.mode` is
+labelled as the default for new sessions.
 
 **Implemented: project worktrees by default.** An environment's sessions can also use the git
 worktrees of the repositories its folders are in, with no folders or grants to add: the main
@@ -721,19 +746,22 @@ paths go through the same checks as folders (`..` and links resolved, the deepes
 grant decides, so a read-only grant inside a worktree still makes that part read-only), and
 deny rules still win. The system prompt names the worktrees beside the environment's folders.
 
-**Implemented: a worktree folder per environment.** An environment can set its
-own worktrees folder (`worktree_dir`, an absolute path on this machine, in `environments.create`
-and `environments.update`; the *Worktrees folder* field in the environment's window, beside
-*Project worktrees*). Its sessions that start in a worktree, and the worktrees of its
+**Implemented: a worktree folder override per environment.** An environment can override where
+its worktrees go (`worktree_dir`, an absolute path on this machine, in `environments.create` and
+`environments.update`; the *Worktree folder override* field in the environment's window, beside
+*Use the repositories' existing worktrees*, whose placeholder shows the location it inherits
+from Settings → Worktrees). Its sessions that start in a worktree, and the worktrees of its
 `access: "write"` subagents, are made in `<worktree_dir>/<repo name>/<branch>` instead of the
-global `sessions.worktree_dir`; they are recorded by path, so a resumed session finds them and
+global `worktrees.*` location; the override keeps this layout and takes no `custom_path`
+templates. It applies to local runtimes only: with a remote runtime the window says so instead of
+dropping a typed folder silently. They are recorded by path, so a resumed session finds them and
 `session.delete` with `remove_worktrees` removes them there. An empty `worktree_dir` in
 `environments.update` clears the override, and the global setting applies again, as it always
 does to an environment with none. A change applies to sessions started afterwards. A relative
 path is refused. A folder inside a repository is not added to that repository's
 `.git/info/exclude`, unlike the default `.worktrees`, so `git status` shows it as untracked.
 
-The **Project worktrees** switch in the environment's window (`project_worktrees: false` in
+The **Use the repositories' existing worktrees** switch in the environment's window (`project_worktrees: false` in
 `environments.update`) turns this off for sessions started afterwards. A session started on its
 own worktree (above) keeps to its worktrees, so its edits stay apart from your checkout, and
 remote runtimes do not get project worktrees.
@@ -760,8 +788,8 @@ mode, and an `access` other than `read` or `write` is an error.
   is shared, so a writer is not told it is its own. Permission rules written for the delegator's
   paths (absolute path patterns) also match the same file in a writer's worktree, which is
   checked as that path; relative patterns are relative to its working directory as usual.
-  Worktrees are made like a session's own (above: `<sessions.worktree_dir>/<repo name>/<branch>`
-  or the repository's `.worktrees/<branch>`, which is added to the repository's
+  Worktrees are made like a session's own (above: the environment's override, else
+  `worktrees.location`, else the repository's `.worktrees/<branch>`, which is added to the repository's
   `.git/info/exclude`; hooks off; repositories with filter drivers or signing programs
   refused), off the agent's thread. The writer starts from the last commit: uncommitted changes
   in the delegator's checkout are not in the worktree, and the start says so.
