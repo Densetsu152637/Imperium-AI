@@ -657,13 +657,14 @@ fn sandbox_options(args: &RunArgs) -> anyhow::Result<EvalSandboxOptions> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     // The key of the run's own endpoint is the daemon's call to make and never the commands'.
     if let Some(key) = &args.api_key_env
-        && args
+        && let Some(name) = args
             .sandbox_env
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(key))
+            .find(|name| name.eq_ignore_ascii_case(key))
     {
+        // Name the variable as the user wrote it: it is the argument to fix.
         bail!(
-            "--sandbox-env {key} is the variable --api-key-env reads the endpoint's key from: {}",
+            "--sandbox-env {name} is the variable --api-key-env reads the endpoint's key from: {}",
             "a command in the sandbox does not get it"
         );
     }
