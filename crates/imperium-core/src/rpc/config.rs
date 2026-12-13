@@ -662,7 +662,9 @@ mod tests {
         };
         for def in imperium_config::SETTINGS {
             let key = def.key;
-            let asked_about = key.starts_with("limits.") || key.starts_with("hardware.");
+            let asked_about = key.starts_with("limits.")
+                || key.starts_with("hardware.")
+                || key.starts_with("escalation.");
             assert!(
                 user_only_class(key) || asked_about || AGENT_SETTABLE.contains(&key),
                 "{key} is in neither list: classify it in imperium-policy's settings.rs"

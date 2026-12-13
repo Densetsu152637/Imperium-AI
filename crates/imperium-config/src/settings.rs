@@ -217,6 +217,11 @@ pub struct Settings {
     /// own config turns it on; an environment's config can only turn it off.
     #[serde(default)]
     pub ratio: RatioSettings,
+    /// `[escalation]`: the user's opt-in to a takeover of a subagent task that keeps being
+    /// rejected (see docs/03-agent-engine.md#escalation-takeover). Nothing is bound by default;
+    /// read only from the user's own `config.toml`.
+    #[serde(default)]
+    pub escalation: EscalationSettings,
     /// `[knowledge]`: knowledge agents, subagents kept so others can ask them questions (see
     /// docs/21-knowledge-agents.md).
     #[serde(default)]
@@ -607,6 +612,7 @@ impl Settings {
             ));
         }
         self.runtime.ncm.validate()?;
+        self.escalation.validate()?;
         let swap_gain = self.runtime.llamacpp.swap_gain;
         if !swap_gain.is_finite() || swap_gain < 1.0 {
             return Err(format!(
@@ -1009,6 +1015,70 @@ impl Default for AttachmentSettings {
             describe_max_images: 8,
             describe_max_chars: 6000,
         }
+    }
+}
+
+/// The kinds of rejection a subagent task can collect (`agent_rejected`).
+pub const ESCALATION_KINDS: [&str; 3] = ["approval_declined", "tool_failed", "critic_rejected"];
+
+/// The most rejections `escalation.threshold` may name.
+pub const ESCALATION_MAX_THRESHOLD: u32 = 10;
+
+/// `[escalation]`: the binding of the escalation hook (docs/03, "Escalation takeover"). Every key
+/// is the user's alone: it is read only from the user's own `config.toml` (the app settings file,
+/// the environment, a project's files and an environment's config cannot set it), and changing
+/// one needs a person's approval in every permission mode.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct EscalationSettings {
+    /// The harness profile that takes over a task, a name from the user's own agent files or the
+    /// built-in profiles (never a project's or a plugin's). Empty (the default): nothing is bound
+    /// and the engine behaves as if escalation did not exist.
+    pub profile: String,
+    /// The rejection kinds that count (`approval_declined`, `tool_failed`, `critic_rejected`).
+    /// Default: `critic_rejected` only.
+    pub kinds: Vec<String>,
+    /// Counted rejections of one task within one turn that fire the hook. Default 2 (1 to 10).
+    pub threshold: u32,
+}
+
+impl Default for EscalationSettings {
+    fn default() -> Self {
+        EscalationSettings {
+            profile: String::new(),
+            kinds: vec!["critic_rejected".into()],
+            threshold: 2,
+        }
+    }
+}
+
+impl EscalationSettings {
+    /// Whether the user bound escalation to a profile.
+    pub fn bound(&self) -> bool {
+        !self.profile.trim().is_empty()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for kind in &self.kinds {
+            if !ESCALATION_KINDS.contains(&kind.as_str()) {
+                return Err(format!(
+                    "escalation.kinds names {kind:?}; the kinds are {}",
+                    ESCALATION_KINDS.join(", ")
+                ));
+            }
+        }
+        if self.bound() && self.kinds.is_empty() {
+            return Err(
+                "escalation.kinds must name at least one kind when a profile is bound".into(),
+            );
+        }
+        if !(1..=ESCALATION_MAX_THRESHOLD).contains(&self.threshold) {
+            return Err(format!(
+                "escalation.threshold must be between 1 and {ESCALATION_MAX_THRESHOLD}, not {}",
+                self.threshold
+            ));
+        }
+        Ok(())
     }
 }
 

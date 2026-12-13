@@ -89,8 +89,9 @@ pub use secrets_file::{
 pub use settings::CONTAINER_TIER_ON_SERVER;
 pub use settings::{
     ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
-    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EffectiveWorktreeLocation,
-    EndpointSettings, Enforce, ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings,
+    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, ESCALATION_KINDS,
+    ESCALATION_MAX_THRESHOLD, EffectiveWorktreeLocation, EndpointSettings, Enforce,
+    EscalationSettings, ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings,
     HarnessMode, HarnessSettings, HookSettings, ImageSettings, InitiativeSettings,
     IsolationSettings, KnowledgeSettings, LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS, ListModelsScope,
     LlamaCppSettings, LoadSettings, LocalModelsSettings, LocalWhisperSettings, Location,
