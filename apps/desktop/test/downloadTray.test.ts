@@ -10,6 +10,7 @@ import { test } from "node:test";
 import {
   ENDED_SHOWN_MS,
   FAILED_SEEN_MS,
+  MAX_TICK_CREDIT_MS,
   applyJob,
   cornerBottom,
   dismiss,
@@ -86,7 +87,7 @@ test("a failed download stays until it has been seen for 10 seconds: hidden, unf
 
 test("a failed download can be dismissed at once; another report does not reset its seen time", () => {
   let rows = applyJob([], job("f", "failed"), 0);
-  rows = tick(rows, 4000, 4000, true);
+  for (const at of [1000, 2000, 3000, 4000]) rows = tick(rows, at, 1000, true);
   rows = applyJob(rows, job("f", "failed"), 4500);
   assert.equal(rows[0].seenMs, 4000);
   assert.deepEqual(ids(dismiss(rows, "f")), []);
@@ -125,4 +126,20 @@ test("the card is mounted in the main window's corner stack, labelled, with Canc
   assert.match(src("models/downloads/downloadTray.css"), /prefers-reduced-motion: reduce/);
   // The model browser no longer lists other downloads itself.
   assert.doesNotMatch(src("models/browser/ModelBrowser.tsx"), /DownloadList|model-browser-downloads/);
+});
+
+test("a sleep or a long pause between ticks is not counted as time the failed row was seen", () => {
+  let rows: TrayRow[] = applyJob([], job("f", "failed"), 0);
+  // One tick after a 30-minute sleep, with the window focused at that moment.
+  rows = tick(rows, 1_800_000, 1_800_000, true);
+  assert.equal(rows.length, 1, "still listed");
+  assert.equal(rows[0].seenMs, MAX_TICK_CREDIT_MS);
+});
+
+test("the connect-time snapshot never turns an ended row back into a running one", () => {
+  let rows: TrayRow[] = applyJob([], job("d", "running", 10), 0);
+  rows = applyJob(rows, job("d", "done", 100), 100);
+  const after = applyJob(rows, job("d", "running", 50), 200, true);
+  assert.equal(after, rows, "the older snapshot is ignored");
+  assert.equal(after[0].job.state, "done");
 });

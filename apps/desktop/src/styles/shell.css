@@ -927,6 +927,11 @@ button.icon-only.panel-tool .lucide {
   gap: var(--sp-2);
 }
 
+/* No toasts: take no room, so the downloads card sits at the corner without a gap above it. */
+.failure-toasts-list:empty {
+  display: none;
+}
+
 .failure-toasts-list > *,
 .failure-toasts > .download-tray {
   pointer-events: auto;

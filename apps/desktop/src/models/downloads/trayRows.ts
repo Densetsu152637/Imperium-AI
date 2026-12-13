@@ -14,6 +14,11 @@ import type { DownloadJob } from "@imperium/protocol";
 export const ENDED_SHOWN_MS = 2_000;
 /** How long a failed download stays listed while it can be seen, in ms. */
 export const FAILED_SEEN_MS = 10_000;
+/**
+ * The most one tick may add to a failed row's seen time, in ms: after a sleep or a long pause the
+ * gap between ticks is not time the user spent looking at the card.
+ */
+export const MAX_TICK_CREDIT_MS = 1_000;
 /** How far back the speed is measured, in ms. */
 const SPEED_WINDOW_MS = 10_000;
 
@@ -40,6 +45,9 @@ export function applyJob(rows: TrayRow[], job: DownloadJob, now: number, initial
     if (initial && ended(job)) return rows;
     return [...rows, { job, samples: [{ at: now, bytes: job.done_bytes }], endedAt: ended(job) ? now : null, seenMs: 0 }];
   }
+  // The connect-time list can arrive after a live report that the job ended: never let that older
+  // snapshot turn an ended row back into a running one.
+  if (initial && rows[index].endedAt !== null && !ended(job)) return rows;
   return rows.map((row, i) => {
     if (i !== index) return row;
     const samples = [...row.samples, { at: now, bytes: job.done_bytes }].filter((sample) => now - sample.at <= SPEED_WINDOW_MS);
@@ -58,7 +66,7 @@ export function tick(rows: TrayRow[], now: number, elapsed: number, seen: boolea
   const next: TrayRow[] = [];
   for (const row of rows) {
     if (row.job.state === "failed") {
-      const seenMs = row.seenMs + (seen ? Math.max(0, elapsed) : 0);
+      const seenMs = row.seenMs + (seen ? Math.min(MAX_TICK_CREDIT_MS, Math.max(0, elapsed)) : 0);
       if (seenMs < FAILED_SEEN_MS) next.push(seenMs === row.seenMs ? row : { ...row, seenMs });
     } else if (row.endedAt === null || now - row.endedAt < ENDED_SHOWN_MS) {
       next.push(row);
