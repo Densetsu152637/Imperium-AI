@@ -5,12 +5,14 @@
 //! only this one) allows `unsafe`; each block says why it is sound.
 #![allow(unsafe_code)]
 
+mod admin_only;
 mod dll;
 mod elevate;
 mod hello;
 mod links;
 mod process;
 
+pub use admin_only::{Guard, other_writer, restrict_folder_to_administrators};
 pub use dll::harden_dll_search;
 pub use elevate::{Elevated, run_elevated};
 pub use hello::hello_check;

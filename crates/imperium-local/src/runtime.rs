@@ -282,6 +282,10 @@ pub struct Roots {
     /// The machine-wide folder, such as `C:\Program Files\Imperium`; `None` for a
     /// self-contained home (`IMPERIUM_HOME`).
     pub shared: Option<PathBuf>,
+    /// Whether builds are read from `shared`: its releases folder exists and only administrators
+    /// can change it or any folder above it ([`crate::runtime_shared::admin_only`]). A
+    /// machine-wide folder another account could have written is never run from.
+    pub shared_trusted: bool,
     /// The user's data folder.
     pub user: PathBuf,
 }
@@ -289,8 +293,23 @@ pub struct Roots {
 impl Roots {
     /// The roots of `paths`: its machine-wide folder, then its data folder.
     pub fn of(paths: &imperium_config::Paths) -> Roots {
+        let shared = paths.machine_dir().map(Path::to_path_buf);
+        let shared_trusted = shared.as_deref().is_some_and(|shared| {
+            let releases = releases_root(shared);
+            releases.is_dir()
+                && crate::runtime_shared::admin_only(&releases, 1)
+                    .inspect_err(|why| {
+                        tracing::warn!(
+                            folder = %releases.display(),
+                            %why,
+                            "the machine-wide llama.cpp folder is not administrators-only; not using it"
+                        );
+                    })
+                    .is_ok()
+        });
         Roots {
-            shared: paths.machine_dir().map(Path::to_path_buf),
+            shared,
+            shared_trusted,
             user: paths.data_dir().to_path_buf(),
         }
     }
@@ -299,8 +318,14 @@ impl Roots {
     pub fn user_only(data_dir: &Path) -> Roots {
         Roots {
             shared: None,
+            shared_trusted: false,
             user: data_dir.to_path_buf(),
         }
+    }
+
+    /// The machine-wide folder builds are read from, when it is trusted.
+    pub fn readable_shared(&self) -> Option<&Path> {
+        self.shared.as_deref().filter(|_| self.shared_trusted)
     }
 
     /// The release of an installed build's `llama-server` (machine-wide or the user's), such
@@ -325,7 +350,7 @@ pub fn server_path(
         return (SOURCE_CUSTOM.into(), path.to_path_buf());
     }
     let packs = packs_for(&settings.backend, hardware);
-    installed_server(&packs, roots)
+    installed_server(&packs, roots, settings.prefer_user_build)
         .map(|found| (found.pack, found.server))
         .unwrap_or_else(|| {
             let pack = packs[0].clone();
@@ -346,36 +371,34 @@ pub struct Found {
 
 /// The installed build to use: in each root the first build of `packs` (best first) for the
 /// release its `active.json` names, then the pinned release, then (until that is installed) the
-/// newest earlier one ([`installed_in`]). Between the two roots the machine-wide build wins,
-/// unless the user's is for a newer release, or for the same release a build earlier in `packs`
-/// (so an update the user installed for themselves after declining elevation takes effect).
-pub fn installed_server(packs: &[String], roots: &Roots) -> Option<Found> {
-    let shared = roots
-        .shared
-        .as_deref()
-        .and_then(|root| installed_in(packs, root))
-        .map(|(pack, release, server)| Found {
+/// newest earlier one ([`installed_in`]). The machine-wide build, when one is installed in a
+/// trusted folder ([`Roots::readable_shared`]), wins over every build of the user's own, so one
+/// shared install serves every account; the user's builds are used only without one, or first
+/// when the user chose so (`runtime.llamacpp.prefer_user_build`, `prefer_user`).
+pub fn installed_server(packs: &[String], roots: &Roots, prefer_user: bool) -> Option<Found> {
+    let shared = || {
+        roots
+            .readable_shared()
+            .and_then(|root| installed_in(packs, root))
+            .map(|(pack, release, server)| Found {
+                pack,
+                release,
+                server,
+                shared: true,
+            })
+    };
+    let user = || {
+        installed_in(packs, &roots.user).map(|(pack, release, server)| Found {
             pack,
             release,
             server,
-            shared: true,
-        });
-    let user = installed_in(packs, &roots.user).map(|(pack, release, server)| Found {
-        pack,
-        release,
-        server,
-        shared: false,
-    });
-    let rank = |found: &Found| {
-        (
-            std::cmp::Reverse(ref_build(&found.release)),
-            packs.iter().position(|pack| *pack == found.pack),
-        )
+            shared: false,
+        })
     };
-    match (shared, user) {
-        (Some(shared), Some(user)) if rank(&user) < rank(&shared) => Some(user),
-        (Some(shared), _) => Some(shared),
-        (None, user) => user,
+    if prefer_user {
+        user().or_else(shared)
+    } else {
+        shared().or_else(user)
     }
 }
 
@@ -978,13 +1001,24 @@ pub enum Place {
     /// In a new folder `<container>/<release>` next to the user's own llama.cpp folders (an
     /// update of a `custom_path`): never replaces anything, and refuses when it exists.
     Beside(PathBuf),
+    /// As [`Place::Managed`] under a staging data folder, also keeping each verified archive in
+    /// [`kept_archives`] so the machine-wide install can check and unpack it again itself
+    /// ([`crate::runtime_shared`]).
+    KeepArchives(PathBuf),
+}
+
+/// Where [`Place::KeepArchives`] under `data_dir` keeps the downloaded archives of `pack`.
+pub fn kept_archives(data_dir: &Path, pack: &str) -> PathBuf {
+    data_dir.join("archives").join(pack)
 }
 
 impl Place {
     /// Where `pack` of `release` is installed.
     pub fn target(&self, release: &str, pack: &str) -> PathBuf {
         match self {
-            Place::Managed(data_dir) => pack_dir_in(data_dir, release, pack),
+            Place::Managed(data_dir) | Place::KeepArchives(data_dir) => {
+                pack_dir_in(data_dir, release, pack)
+            }
             Place::Beside(container) => container.join(release),
         }
     }
@@ -993,7 +1027,7 @@ impl Place {
     /// as the target, so the move is a rename.
     fn staging(&self, release: &str, pack: &str) -> PathBuf {
         match self {
-            Place::Managed(data_dir) => {
+            Place::Managed(data_dir) | Place::KeepArchives(data_dir) => {
                 release_root(data_dir, release).join(format!(".staging-{pack}"))
             }
             Place::Beside(container) => container.join(format!(".imperium-staging-{release}")),
@@ -1002,9 +1036,13 @@ impl Place {
 
     /// Removes the folder of `release` when nothing is left in it (a failed install).
     fn tidy(&self, release: &str) {
-        if let Place::Managed(data_dir) = self {
+        if let Place::Managed(data_dir) | Place::KeepArchives(data_dir) = self {
             let _ = std::fs::remove_dir(release_root(data_dir, release));
         }
+    }
+
+    fn replaces(&self) -> bool {
+        !matches!(self, Place::Beside(_))
     }
 }
 
@@ -1034,10 +1072,14 @@ pub async fn install_selection(
     let staging = place.staging(&selection.release, pack);
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(io(staging.display().to_string()))?;
-    let result = stage(http, selection, &staging, progress).await;
+    let keep = match place {
+        Place::KeepArchives(data_dir) => Some(kept_archives(data_dir, pack)),
+        _ => None,
+    };
+    let result = stage(http, selection, &staging, progress, keep.as_deref()).await;
     let installed = match result {
         Ok(staged) => {
-            if matches!(place, Place::Managed(_)) {
+            if place.replaces() {
                 let _ = std::fs::remove_dir_all(&target);
             }
             // Beside the user's folders, one that appeared meanwhile is not replaced.
@@ -1056,38 +1098,74 @@ pub async fn install_selection(
     installed
 }
 
-/// Downloads and unpacks into `staging`; returns the build's folder there.
+/// Downloads and unpacks into `staging`; returns the build's folder there. With `keep`, the
+/// verified archives are moved into that folder (emptied first) instead of being deleted.
 async fn stage(
     http: &reqwest::Client,
     selection: &Selection,
     staging: &Path,
     progress: Progress<'_>,
+    keep: Option<&Path>,
 ) -> Result<PathBuf, InstallError> {
     let pack = selection.pack.as_str();
     let total = selection.total_bytes();
     let report = |done: u64| progress(pack, done, total);
     report(0);
     let mut offset = 0;
-    let mut unpacked = Vec::new();
-    for (index, asset) in selection.assets.iter().enumerate() {
+    let mut archives = Vec::new();
+    for asset in &selection.assets {
         check_origin(&selection.api, asset)?;
         let archive = staging.join(&asset.name);
         download(http, asset, &archive, &report, offset).await?;
         offset += asset.size;
+        archives.push(archive);
+    }
+    let (assembled, staged) = (selection.clone(), staging.to_path_buf());
+    let unpacked = archives.clone();
+    let built = tokio::task::spawn_blocking(move || assemble(&assembled, &unpacked, &staged))
+        .await
+        .map_err(|error| InstallError::Io(pack.to_string(), std::io::Error::other(error)))??;
+    if let Some(keep) = keep {
+        let _ = std::fs::remove_dir_all(keep);
+        std::fs::create_dir_all(keep).map_err(io(keep.display().to_string()))?;
+        for archive in &archives {
+            let to = keep.join(archive.file_name().unwrap_or_default());
+            std::fs::rename(archive, &to).map_err(io(to.display().to_string()))?;
+        }
+    } else {
+        for archive in &archives {
+            let _ = std::fs::remove_file(archive);
+        }
+    }
+    Ok(built)
+}
+
+/// Builds `selection`'s folder in `staging` from its verified `archives` (in the order of its
+/// assets): llama.cpp's archive unpacked as `bin/`, its companions' files merged in beside
+/// `llama-server`, and `imperium-runtime.json` recording the assets. Returns the build's folder.
+/// The same archives always give the same folder, so the machine-wide install can build it again
+/// from archives it checked itself.
+pub(crate) fn assemble(
+    selection: &Selection,
+    archives: &[PathBuf],
+    staging: &Path,
+) -> Result<PathBuf, InstallError> {
+    let pack = selection.pack.as_str();
+    let mut unpacked = Vec::new();
+    for (index, archive) in archives.iter().enumerate() {
         let into = staging.join(format!("unpacked-{index}"));
-        let from = archive.clone();
-        let target = into.clone();
-        tokio::task::spawn_blocking(move || extract(&from, &target))
-            .await
-            .map_err(|error| {
-                InstallError::Io(asset.name.clone(), std::io::Error::other(error))
-            })??;
-        let _ = std::fs::remove_file(&archive);
+        extract(archive, &into)?;
         unpacked.push(into);
     }
-    let main = &selection.assets[0];
-    let server_dir = find_server_dir(&unpacked[0], 3)
+    let main = selection
+        .assets
+        .first()
+        .ok_or_else(|| InstallError::MissingServer(pack.to_string()))?;
+    let first = unpacked
+        .first()
         .ok_or_else(|| InstallError::MissingServer(main.name.clone()))?;
+    let server_dir =
+        find_server_dir(first, 3).ok_or_else(|| InstallError::MissingServer(main.name.clone()))?;
     let built = staging.join(archive_name(pack));
     let bin = built.join("bin");
     std::fs::create_dir_all(&built).map_err(io(built.display().to_string()))?;
@@ -1095,6 +1173,9 @@ async fn stage(
     // The CUDA runtime libraries go beside llama-server, where it looks for them.
     for companion in &unpacked[1..] {
         merge_into(&content_root(companion), &bin)?;
+    }
+    for folder in &unpacked {
+        let _ = std::fs::remove_dir_all(folder);
     }
     let manifest = serde_json::json!({
         "llama_cpp_ref": selection.release,
@@ -2034,12 +2115,13 @@ echo 'version: 6000 (abc)'
         let packs = packs_for("auto", &machine);
         let roots = Roots {
             shared: Some(shared.path().to_path_buf()),
+            shared_trusted: true,
             user: user.path().to_path_buf(),
         };
         let pinned = llama_cpp_ref();
         // Only the user's build: it is used (a user who declined elevation keeps working).
         let mine = fake_build(user.path(), pinned, &packs[0]);
-        let found = installed_server(&packs, &roots).unwrap();
+        let found = installed_server(&packs, &roots, false).unwrap();
         assert_eq!(
             (found.server.as_path(), found.shared),
             (mine.as_path(), false)
@@ -2047,7 +2129,7 @@ echo 'version: 6000 (abc)'
         // The same release machine-wide: the machine-wide build wins, and the user's copy is
         // left where it is.
         let machine_wide = fake_build(shared.path(), pinned, &packs[0]);
-        let found = installed_server(&packs, &roots).unwrap();
+        let found = installed_server(&packs, &roots, false).unwrap();
         assert_eq!(
             (found.server.as_path(), found.shared),
             (machine_wide.as_path(), true)
@@ -2058,8 +2140,11 @@ echo 'version: 6000 (abc)'
         assert_eq!(server_path(&settings, &roots, &machine).1, machine_wide);
     }
 
+    /// F6: one shared install serves every account. The machine-wide build wins over any of the
+    /// user's own (a newer release, a better build, a planted `b99999`), unless the user chose
+    /// their own in settings (`prefer_user_build`).
     #[test]
-    fn the_users_build_wins_only_when_it_is_newer_or_better() {
+    fn the_machine_wide_build_wins_unless_the_user_prefers_their_own() {
         let shared = tempfile::tempdir().unwrap();
         let user = tempfile::tempdir().unwrap();
         let machine = gpu_machine();
@@ -2067,23 +2152,53 @@ echo 'version: 6000 (abc)'
         assert!(packs.len() > 1, "{packs:?}");
         let roots = Roots {
             shared: Some(shared.path().to_path_buf()),
+            shared_trusted: true,
             user: user.path().to_path_buf(),
         };
         let last = packs.last().unwrap();
         let machine_wide = fake_build(shared.path(), "b1", last);
-        // An older release of the user's loses to the machine-wide one.
-        fake_build(user.path(), "b0", &packs[0]);
+        activate(shared.path(), "b1").unwrap();
+        fake_build(user.path(), "b1", &packs[0]);
+        let newer = fake_build(user.path(), "b99999", &packs[0]);
+        activate(user.path(), "b99999").unwrap();
         assert_eq!(
-            installed_server(&packs, &roots).unwrap().server,
+            installed_server(&packs, &roots, false).unwrap().server,
             machine_wide
         );
-        // The same release in a better build (earlier in the list) wins.
-        let better = fake_build(user.path(), "b1", &packs[0]);
-        assert_eq!(installed_server(&packs, &roots).unwrap().server, better);
-        // A newer release of the user's (an update installed without elevation) wins.
-        let newer = fake_build(user.path(), "b2", last);
-        activate(user.path(), "b2").unwrap();
-        assert_eq!(installed_server(&packs, &roots).unwrap().server, newer);
+        let mut settings = llama_settings();
+        assert_eq!(server_path(&settings, &roots, &machine).1, machine_wide);
+        // The user's explicit choice.
+        assert_eq!(installed_server(&packs, &roots, true).unwrap().server, newer);
+        settings.prefer_user_build = true;
+        assert_eq!(server_path(&settings, &roots, &machine).1, newer);
+        // Preferring their own with none installed still uses the machine-wide build.
+        let empty = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            user: empty.path().to_path_buf(),
+            ..roots
+        };
+        assert_eq!(
+            installed_server(&packs, &roots, true).unwrap().server,
+            machine_wide
+        );
+    }
+
+    /// F5: a machine-wide folder that is not administrators-only is never run from.
+    #[test]
+    fn an_untrusted_machine_folder_is_not_read() {
+        let shared = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let machine = gpu_machine();
+        let packs = packs_for("auto", &machine);
+        fake_build(shared.path(), llama_cpp_ref(), &packs[0]);
+        let roots = Roots {
+            shared: Some(shared.path().to_path_buf()),
+            shared_trusted: false,
+            user: user.path().to_path_buf(),
+        };
+        assert_eq!(installed_server(&packs, &roots, false), None);
+        let mine = fake_build(user.path(), llama_cpp_ref(), &packs[0]);
+        assert_eq!(installed_server(&packs, &roots, false).unwrap().server, mine);
     }
 
     #[test]
@@ -2092,15 +2207,16 @@ echo 'version: 6000 (abc)'
         let machine = gpu_machine();
         let packs = packs_for("auto", &machine);
         assert_eq!(
-            installed_server(&packs, &Roots::user_only(user.path())),
+            installed_server(&packs, &Roots::user_only(user.path()), false),
             None
         );
         let roots = Roots {
             shared: Some(user.path().join("no-such-folder")),
+            shared_trusted: true,
             user: user.path().to_path_buf(),
         };
         let mine = fake_build(user.path(), llama_cpp_ref(), &packs[0]);
-        let found = installed_server(&packs, &roots).unwrap();
+        let found = installed_server(&packs, &roots, false).unwrap();
         assert_eq!((found.server, found.shared), (mine, false));
     }
 

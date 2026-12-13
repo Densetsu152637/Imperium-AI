@@ -183,6 +183,7 @@ fn settings(swap_cache_mb: u64) -> LlamaCppSettings {
         auto_install: false,
         update_external: "off".into(),
         check_updates: false,
+        prefer_user_build: false,
         idle_unload_s: 900,
         context: 4096.into(),
         parallel: 2,

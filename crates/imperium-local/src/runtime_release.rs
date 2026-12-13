@@ -205,7 +205,7 @@ mod tests {
         Place, Verdict, activate, fetch_approved, fetch_latest, install_first_working,
         install_first_working_at, installed_refs, pack_dir_in, read_active, server_path, use_build,
     };
-    use crate::runtime_shared::{Placed, install_for_machine};
+    use crate::runtime_shared::{Elevation, Placed, Promotion, install_for_machine};
 
     fn exe() -> String {
         format!("llama-server{}", std::env::consts::EXE_SUFFIX)
@@ -843,24 +843,38 @@ mod tests {
         }
     }
 
-    fn never_elevate(_: &Path, _: &str) -> Result<(), String> {
+    fn trusted(_: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn elevation(run: fn(&Promotion) -> Result<(), String>) -> Elevation {
+        Elevation {
+            program_trusted: || Ok(()),
+            run,
+            secure: trusted,
+        }
+    }
+
+    fn panic_if_elevated(_: &Promotion) -> Result<(), String> {
         panic!("no elevation is needed where the machine-wide folder is writable")
     }
 
-    fn decline(_: &Path, _: &str) -> Result<(), String> {
+    fn declined(_: &Promotion) -> Result<(), String> {
         Err("the administrator prompt was declined".into())
     }
 
     /// Claims success without copying anything.
-    fn pretend(_: &Path, _: &str) -> Result<(), String> {
+    fn pretended(_: &Promotion) -> Result<(), String> {
         Ok(())
     }
+
+    const NEVER_ELEVATE: fn() -> Elevation = || elevation(panic_if_elevated);
 
     async fn install_machine_wide(
         roots: &Roots,
         tag: &str,
         marker: &str,
-        elevate: crate::runtime_shared::Elevate,
+        elevate: Elevation,
     ) -> Placed {
         let (_, release) = serve_cpu(tag, marker).await;
         install_for_machine(
@@ -884,15 +898,16 @@ mod tests {
         let mine = install_managed(data.path(), "b12180", "mine").await;
         let roots = Roots {
             shared: Some(machine.path().to_path_buf()),
+            shared_trusted: true,
             user: data.path().to_path_buf(),
         };
-        let placed = install_machine_wide(&roots, "b12180", "shared", never_elevate).await;
+        let placed = install_machine_wide(&roots, "b12180", "shared", NEVER_ELEVATE()).await;
         assert!(placed.shared, "{}", placed.note);
         assert!(placed.installed.server.starts_with(machine.path()));
         assert_eq!(std::fs::read(&placed.installed.server).unwrap(), b"shared");
         assert_eq!(read_active(machine.path()).unwrap().release, "b12180");
         // The daemon now reads the machine-wide build; the user's copy is not removed.
-        let found = crate::runtime::installed_server(&cpu(), &roots).unwrap();
+        let found = crate::runtime::installed_server(&cpu(), &roots, false).unwrap();
         assert_eq!(
             (found.server, found.shared),
             (placed.installed.server.clone(), true)
@@ -915,9 +930,10 @@ mod tests {
         std::fs::write(&blocker, "").unwrap();
         let roots = Roots {
             shared: Some(blocker.join("Imperium")),
+            shared_trusted: false,
             user: data.path().to_path_buf(),
         };
-        for elevate in [decline as crate::runtime_shared::Elevate, pretend] {
+        for elevate in [elevation(declined), elevation(pretended)] {
             let placed = install_machine_wide(&roots, "b12900", "mine", elevate).await;
             assert!(!placed.shared);
             assert!(
@@ -941,15 +957,8 @@ mod tests {
                     .join("machine-staging")
                     .exists()
             );
-            assert!(
-                !data
-                    .path()
-                    .join("runtimes")
-                    .join("machine-install-request.json")
-                    .exists()
-            );
         }
-        let placed = install_machine_wide(&roots, "b12900", "mine", decline).await;
+        let placed = install_machine_wide(&roots, "b12900", "mine", elevation(declined)).await;
         assert!(placed.note.contains("declined"), "{}", placed.note);
     }
 
@@ -959,9 +968,10 @@ mod tests {
         let machine = tempfile::tempdir().unwrap();
         let roots = Roots {
             shared: Some(machine.path().to_path_buf()),
+            shared_trusted: true,
             user: data.path().to_path_buf(),
         };
-        let first = install_machine_wide(&roots, "b12180", "good", never_elevate).await;
+        let first = install_machine_wide(&roots, "b12180", "good", NEVER_ELEVATE()).await;
         let (_, tampered) = serve(
             "b12900",
             vec![(
@@ -978,7 +988,7 @@ mod tests {
             &cpu(),
             &accept_all,
             &|_, _, _| {},
-            never_elevate,
+            NEVER_ELEVATE(),
         )
         .await
         .unwrap_err();

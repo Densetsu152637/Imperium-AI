@@ -5,71 +5,58 @@
 //! take a `llama-server` path can run the same binaries.
 //!
 //! Only administrators write there. An install ([`install_for_machine`]) downloads, verifies
-//! and smoke-tests the build as the user, in a staging folder under the user's data folder, then
-//! copies it into place with [`promote`]: directly when this process may write there, otherwise
-//! through one elevated run of the daemon's own executable (`imperium-core runtime-promote`, a
-//! UAC prompt on Windows, `pkexec` on Linux). The elevated run takes the path of a request file
-//! and that file's SHA-256 on its command line, never a destination: it writes only under the
-//! machine-wide folder it works out itself, copies only the files the request lists, hashes each
-//! copy inside the administrators-only folder against the digest the user's process computed
-//! after verifying the build, and only then renames the finished build into place and switches
-//! `active.json` (written to a temporary file and renamed, so readers see the old or the new
-//! build, never a half-written one). A build folder under the machine-wide releases therefore
-//! exists only once every file in it was checked. When the prompt is declined, the user has no
+//! and smoke-tests the build as the user, in a staging folder under the user's data folder,
+//! keeping the verified release archives, then puts it machine-wide with [`promote`]: directly
+//! when this process may write there, otherwise through one elevated run of the daemon's own
+//! executable (`imperium-core runtime-promote`, a UAC prompt on Windows, `pkexec` on Linux), and
+//! only when that executable is itself in an administrators-only folder ([`program_admin_only`]).
+//!
+//! The elevated run trusts nothing the user's process made. Its command line names only the
+//! release, the build, the machine-wide folder (which must be the one it works out itself) and
+//! the folder holding the downloaded archives. It reads the release's asset digests from GitHub
+//! itself, over TLS, copies each archive into an administrators-only staging folder while
+//! hashing it, refuses any whose digest differs from the release's, and unpacks the build there
+//! from those copies itself. The finished build is renamed into place (a build of the same
+//! release already there is moved aside first and restored on failure), then `active.json` is
+//! switched (written to a temporary file and renamed, so readers see the old or the new build).
+//! When the prompt is declined, Imperium itself is installed for this user only, the user has no
 //! administrator rights, or the OS has no elevated install (macOS for now), the build stays the
-//! user's own, in the data folder, and the install says so.
+//! user's own, in the data folder, and the install says why.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use imperium_api::encoding::hex;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::runtime::{
-    InstallError, Installed, Progress, Release, Roots, Verify, activate, install_first_working,
-    pack_dir_in, read_active, server_in, valid_ref,
+    GITHUB_API, InstallError, Installed, Place, Progress, Release, Roots, Selection, Verify,
+    activate, assemble, expected_sha256, fetch_release, install_first_working,
+    install_first_working_at, kept_archives, pack_dir_in, read_active, releases_root,
+    safe_file_name, select, server_in, valid_ref,
 };
 
 /// The argument that makes the daemon's executable run [`run_helper`] instead of the daemon.
 pub const HELPER_ARG: &str = "runtime-promote";
-/// The folder under `<data>/runtimes` a build is staged in before it is copied machine-wide.
+/// The folder under `<data>/runtimes` a build is staged in before it is put machine-wide.
 const STAGING: &str = "machine-staging";
-/// The request file the elevated run reads, under `<data>/runtimes`.
-const REQUEST_FILE: &str = "machine-install-request.json";
-/// The largest request file read: a build has a few hundred files.
-const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 
-/// One file of a verified build, by its path relative to the build folder (`/`-separated).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileDigest {
-    pub path: String,
-    pub sha256: String,
-    pub size: u64,
-}
-
-/// What the elevated run copies: the verified build in `source` (the user's staging folder), as
-/// `pack` of `release`, file by file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Request {
-    pub source: PathBuf,
-    pub release: String,
-    pub pack: String,
-    pub files: Vec<FileDigest>,
-}
-
-/// Why a copy into the machine-wide folder failed. Each kind is also the elevated run's exit
-/// code ([`PromoteError::exit_code`]), the only thing it reports: it writes nothing into the
-/// user's folders.
+/// Why putting a build machine-wide failed. Each kind is also the elevated run's exit code
+/// ([`PromoteError::exit_code`]), the only thing it reports: it writes nothing into the user's
+/// folders.
 #[derive(Debug, thiserror::Error)]
 pub enum PromoteError {
     #[error("the install request is not valid: {0}")]
     Request(String),
-    #[error("{0} does not match the build that was verified")]
+    #[error("{0} does not match llama.cpp's release")]
     Mismatch(String),
     #[error("{0}: {1}")]
     Io(String, std::io::Error),
+    #[error("llama.cpp's release could not be read: {0}")]
+    Release(String),
+    #[error("the machine-wide folder is not administrators-only: {0}")]
+    Untrusted(String),
 }
 
 impl PromoteError {
@@ -86,6 +73,8 @@ impl PromoteError {
             PromoteError::Request(_) => 3,
             PromoteError::Mismatch(_) => 4,
             PromoteError::Io(..) => 5,
+            PromoteError::Release(_) => 6,
+            PromoteError::Untrusted(_) => 7,
         }
     }
 
@@ -93,10 +82,13 @@ impl PromoteError {
     pub fn describe_exit(code: i64) -> String {
         match code {
             3 => "the elevated install refused the request".into(),
-            4 => {
-                "a file changed after it was verified, so nothing was installed machine-wide".into()
-            }
+            4 => "a downloaded file does not match llama.cpp's release, so nothing was installed \
+                  machine-wide"
+                .into(),
             5 => "the elevated install could not write the machine-wide folder".into(),
+            6 => "the elevated install could not read llama.cpp's release from GitHub".into(),
+            7 => "the machine-wide folder can be changed by accounts other than administrators"
+                .into(),
             code => format!("the elevated install failed (exit code {code})"),
         }
     }
@@ -119,47 +111,22 @@ pub fn valid_pack(pack: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
-/// Whether `path` is a plain relative path inside a build: `/`-separated names, none empty,
-/// `.` or `..`, and none a Windows drive, device or stream name.
-fn valid_relative(path: &str) -> bool {
-    !path.is_empty()
-        && path.len() <= 512
-        && path.split('/').all(|name| {
-            !name.is_empty()
-                && name != "."
-                && name != ".."
-                && !name.contains(['\\', ':', '\0'])
-                && Path::new(name)
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_)))
-        })
-}
-
 /// Every file under `dir` with its SHA-256 and size, sorted by path. A link (or anything that is
 /// neither a file nor a folder) is refused: a build is plain files.
-pub fn tree_digests(dir: &Path) -> std::io::Result<Vec<FileDigest>> {
+pub fn tree_digests(dir: &Path) -> std::io::Result<Vec<(String, String, u64)>> {
     let mut files = Vec::new();
     let mut pending = vec![(dir.to_path_buf(), String::new())];
     while let Some((folder, prefix)) = pending.pop() {
         for entry in std::fs::read_dir(&folder)? {
             let entry = entry?;
-            let name = entry.file_name().into_string().map_err(|name| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{} is not a valid name", name.to_string_lossy()),
-                )
-            })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
             let relative = format!("{prefix}{name}");
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push((entry.path(), format!("{relative}/")));
             } else if kind.is_file() {
                 let (sha256, size) = digest(&mut std::fs::File::open(entry.path())?, None)?;
-                files.push(FileDigest {
-                    path: relative,
-                    sha256,
-                    size,
-                });
+                files.push((relative, sha256, size));
             } else {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -168,7 +135,7 @@ pub fn tree_digests(dir: &Path) -> std::io::Result<Vec<FileDigest>> {
             }
         }
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort();
     Ok(files)
 }
 
@@ -194,95 +161,271 @@ fn digest(
     Ok((hex(&hasher.finalize()), size))
 }
 
-/// Checks that the build in `dir` holds exactly `files`, each with its digest.
-pub fn verify_tree(dir: &Path, files: &[FileDigest]) -> Result<(), PromoteError> {
-    let found = tree_digests(dir).map_err(io(dir.display().to_string()))?;
-    if found == files {
-        Ok(())
-    } else {
-        Err(PromoteError::Mismatch(dir.display().to_string()))
-    }
-}
-
-fn check_request(request: &Request) -> Result<(), PromoteError> {
-    if !valid_ref(&request.release) {
-        return Err(PromoteError::Request(format!(
-            "{} is not a llama.cpp release",
-            request.release
-        )));
-    }
-    if !valid_pack(&request.pack) {
-        return Err(PromoteError::Request(format!(
-            "{} is not a build name",
-            request.pack
-        )));
-    }
-    if !request.source.is_absolute() {
-        return Err(PromoteError::Request(
-            "the staged build is not an absolute path".into(),
-        ));
-    }
-    if let Some(bad) = request.files.iter().find(|file| {
-        !valid_relative(&file.path)
-            || file.sha256.len() != 64
-            || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-    }) {
-        return Err(PromoteError::Request(format!(
-            "{} is not a file of a build",
-            bad.path
-        )));
-    }
-    let server = server_in(Path::new(""));
-    let server = server.to_string_lossy().replace('\\', "/");
-    if !request.files.iter().any(|file| file.path == server) {
-        return Err(PromoteError::Request(format!("the build has no {server}")));
+/// `Ok` when only administrators (or root) can change `path` and every folder above it: on
+/// Windows its owner is the system, Administrators or TrustedInstaller and no other account is
+/// allowed to write, delete or re-permission it (the first `strict` parts, counted from `path`
+/// up, may not even gain a new file, so no DLL can be planted beside a program); on Unix each
+/// is owned by root and writable by no one else (a group-writable folder only for group 0).
+/// Otherwise why not. Links in `path` are resolved first.
+pub fn admin_only(path: &Path, strict: usize) -> Result<(), String> {
+    let path = std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    for (depth, part) in path.ancestors().enumerate() {
+        if part.as_os_str().is_empty() {
+            continue;
+        }
+        part_admin_only(part, depth < strict)?;
     }
     Ok(())
 }
 
-/// Copies the verified build `request` names into `machine_dir` and switches the machine-wide
-/// install to it; returns its `llama-server`. Only the listed files are copied, each hashed as it
-/// is written into an administrators-only staging folder beside the releases and compared with
-/// its digest, and the build is renamed into place only when every file matched; a build of the
-/// same release already there is kept when it is identical, else replaced. On any failure the
-/// staging folder is removed and the build in use (and `active.json`) is left as it was.
-pub fn promote(request: &Request, machine_dir: &Path) -> Result<PathBuf, PromoteError> {
-    check_request(request)?;
-    let target = pack_dir_in(machine_dir, &request.release, &request.pack);
-    let release_dir = target
-        .parent()
-        .expect("a build folder is inside its release folder")
-        .to_path_buf();
-    let releases = release_dir
-        .parent()
-        .expect("a release folder is inside the releases folder")
-        .to_path_buf();
+#[cfg(windows)]
+fn part_admin_only(part: &Path, strict: bool) -> Result<(), String> {
+    let guard = if strict {
+        imperium_ipc::Guard::Contents
+    } else {
+        imperium_ipc::Guard::Ancestor
+    };
+    match imperium_ipc::other_writer(part, guard) {
+        Ok(None) => Ok(()),
+        Ok(Some(who)) => Err(format!("{} can be changed by {who}", part.display())),
+        Err(error) => Err(format!("{}: {error}", part.display())),
+    }
+}
+
+#[cfg(unix)]
+fn part_admin_only(part: &Path, _strict: bool) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta =
+        std::fs::symlink_metadata(part).map_err(|error| format!("{}: {error}", part.display()))?;
+    let mode = meta.mode();
+    if meta.uid() != 0 {
+        return Err(format!("{} is not owned by root", part.display()));
+    }
+    if mode & 0o002 != 0 || (mode & 0o020 != 0 && meta.gid() != 0) {
+        return Err(format!("{} is writable by others", part.display()));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn part_admin_only(part: &Path, _strict: bool) -> Result<(), String> {
+    Err(format!("{}: permissions cannot be checked here", part.display()))
+}
+
+/// Whether the program an elevated install would run (this executable) can be changed only by
+/// administrators: it and the folder it is in may not be written, and no folder above it
+/// renamed, by another account. Imperium installed for one user (in their own folders) fails,
+/// and then nothing is ever run elevated.
+pub fn program_admin_only() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    admin_only(&exe, 2)
+}
+
+/// Makes the machine-wide `runtimes` folder administrators-only (Windows: a protected list,
+/// system and administrators full, users read and run; Unix: mode 0755) and checks that it and
+/// every folder above it are ([`admin_only`]).
+pub type Secure = fn(&Path) -> Result<(), String>;
+
+/// [`Secure`] for real machine-wide folders.
+pub fn secure_machine_folder(runtimes: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    imperium_ipc::restrict_folder_to_administrators(runtimes)
+        .map_err(|error| format!("{}: {error}", runtimes.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(runtimes, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("{}: {error}", runtimes.display()))?;
+    }
+    admin_only(runtimes, 1)
+}
+
+fn check_selection(selection: &Selection) -> Result<(), PromoteError> {
+    if !valid_ref(&selection.release) {
+        return Err(PromoteError::Request(format!(
+            "{} is not a llama.cpp release",
+            selection.release
+        )));
+    }
+    if !valid_pack(&selection.pack) {
+        return Err(PromoteError::Request(format!(
+            "{} is not a build name",
+            selection.pack
+        )));
+    }
+    if selection.assets.is_empty() {
+        return Err(PromoteError::Request("the build has no files".into()));
+    }
+    for asset in &selection.assets {
+        if !safe_file_name(&asset.name) {
+            return Err(PromoteError::Request(format!(
+                "{} is not a release file name",
+                asset.name
+            )));
+        }
+        expected_sha256(asset).map_err(|error| PromoteError::Request(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Copies the archive at `from` into `to` (inside the administrators-only staging folder),
+/// hashing it as it is written, and refuses it unless it is a plain file whose SHA-256 is
+/// `expected`. The file is opened without following a link at its own name, and checked to be
+/// the file at that name once open; links in the folders above it only change which bytes are
+/// read, and those must match the release's digest whatever they are.
+fn copy_checked(from: &Path, to: &Path, expected: &str) -> Result<(), PromoteError> {
+    let shown = || from.display().to_string();
+    let mut source = open_no_follow(from).map_err(io(shown()))?;
+    let mut out = std::fs::File::create(to).map_err(io(to.display().to_string()))?;
+    let (sha256, _) = digest(&mut source, Some(&mut out)).map_err(io(shown()))?;
+    if sha256 != expected {
+        return Err(PromoteError::Mismatch(shown()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_plain(path));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    let named = std::fs::symlink_metadata(path)?;
+    if !named.is_file() || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(not_plain(path));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(not_plain(path));
+    }
+    Ok(file)
+}
+
+fn not_plain(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!("{} is not a plain file", path.display()),
+    )
+}
+
+/// Puts `selection`'s build machine-wide under `machine_dir` and switches the machine-wide
+/// install to it; returns its `llama-server`. `secure` first makes the `runtimes` folder
+/// administrators-only and checks it is. Each of the release's files is copied from `archives`
+/// into an administrators-only staging folder beside the releases while it is hashed, refused
+/// unless it matches the digest `selection` gives (the release's, as GitHub lists it), and the
+/// build is unpacked there from those copies. Nothing else from `archives` is read. A build of
+/// the same release already there is kept when identical, else replaced atomically
+/// ([`place_build`]). On any failure the staging folder is removed and the build in use (and
+/// `active.json`) is left as it was.
+pub fn promote(
+    selection: &Selection,
+    archives: &Path,
+    machine_dir: &Path,
+    secure: Secure,
+) -> Result<PathBuf, PromoteError> {
+    check_selection(selection)?;
+    if !archives.is_absolute() {
+        return Err(PromoteError::Request(
+            "the archives folder is not an absolute path".into(),
+        ));
+    }
+    let (release, pack) = (selection.release.as_str(), selection.pack.as_str());
+    let runtimes = machine_dir.join("runtimes");
+    create_dirs(&runtimes)?;
+    secure(&runtimes).map_err(PromoteError::Untrusted)?;
+    let releases = releases_root(machine_dir);
     create_dirs(&releases)?;
-    let staging = releases.join(format!(".staging-{}-{}", request.release, request.pack));
+    let target = pack_dir_in(machine_dir, release, pack);
+    let staging = releases.join(format!(".staging-{release}-{pack}"));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir(&staging).map_err(io(staging.display().to_string()))?;
-    let copied = copy_listed(request, &staging);
-    let placed = copied.and_then(|()| {
-        if target.is_dir() {
-            if verify_tree(&target, &request.files).is_ok() {
-                return Ok(());
-            }
-            std::fs::remove_dir_all(&target).map_err(io(target.display().to_string()))?;
-        }
-        create_dirs(&release_dir)?;
-        std::fs::rename(&staging, &target).map_err(io(target.display().to_string()))
+    let placed = build_in(selection, archives, &staging).and_then(|built| {
+        normalize_modes(&built)?;
+        place_build(&built, &target)
     });
     let _ = std::fs::remove_dir_all(&staging);
     placed?;
-    activate(machine_dir, &request.release).map_err(io(format!(
-        "switching the machine-wide llama.cpp to {}",
-        request.release
+    activate(machine_dir, release).map_err(io(format!(
+        "switching the machine-wide llama.cpp to {release}"
     )))?;
+    readable_by_all(&releases.join("active.json"))?;
     Ok(server_in(&target))
 }
 
+/// Copies and checks `selection`'s archives into `staging` and unpacks the build there.
+fn build_in(
+    selection: &Selection,
+    archives: &Path,
+    staging: &Path,
+) -> Result<PathBuf, PromoteError> {
+    let mut copies = Vec::new();
+    for asset in &selection.assets {
+        let expected =
+            expected_sha256(asset).map_err(|error| PromoteError::Request(error.to_string()))?;
+        let copy = staging.join(&asset.name);
+        copy_checked(&archives.join(&asset.name), &copy, &expected)?;
+        copies.push(copy);
+    }
+    assemble(selection, &copies, staging).map_err(|error| match error {
+        InstallError::Io(context, error) => PromoteError::Io(context, error),
+        other => PromoteError::Mismatch(other.to_string()),
+    })
+}
+
+/// Moves the finished `built` folder to `target`. A folder already at `target` is kept when it
+/// holds the same files; otherwise it is renamed aside first and removed only once the new build
+/// is in place, and renamed back when that fails. The build in use is never deleted before its
+/// replacement is there: when it cannot be moved (its files are in use), it stays, whole.
+fn place_build(built: &Path, target: &Path) -> Result<(), PromoteError> {
+    let shown = || target.display().to_string();
+    if std::fs::symlink_metadata(target).is_err() {
+        if let Some(parent) = target.parent() {
+            create_dirs(parent)?;
+        }
+        return std::fs::rename(built, target).map_err(io(shown()));
+    }
+    let new = tree_digests(built).map_err(io(built.display().to_string()))?;
+    if tree_digests(target).is_ok_and(|old| old == new) {
+        return Ok(());
+    }
+    let name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let aside = target.with_file_name(format!(".old-{name}"));
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::rename(target, &aside).map_err(io(format!(
+        "{} (in use; the build there is kept)",
+        shown()
+    )))?;
+    if let Err(error) = std::fs::rename(built, target) {
+        let _ = std::fs::rename(&aside, target);
+        return Err(PromoteError::Io(shown(), error));
+    }
+    let _ = std::fs::remove_dir_all(&aside);
+    Ok(())
+}
+
 /// Creates `dir` and its parents; on Unix readable and searchable by everyone, writable by the
-/// owner (the administrator) only. On Windows they inherit Program Files' permissions.
+/// owner (the administrator) only.
 fn create_dirs(dir: &Path) -> Result<(), PromoteError> {
     #[cfg(unix)]
     {
@@ -299,57 +442,115 @@ fn create_dirs(dir: &Path) -> Result<(), PromoteError> {
     }
 }
 
-fn copy_listed(request: &Request, staging: &Path) -> Result<(), PromoteError> {
-    for file in &request.files {
-        let from = file
-            .path
-            .split('/')
-            .fold(request.source.clone(), |path, name| path.join(name));
-        let to = file
-            .path
-            .split('/')
-            .fold(staging.to_path_buf(), |path, name| path.join(name));
-        let shown = || file.path.clone();
-        // A link in the staged build is refused rather than followed: an elevated copy must not
-        // read a file the user could not.
-        let kind = std::fs::symlink_metadata(&from).map_err(io(shown()))?;
-        if !kind.file_type().is_file() {
-            return Err(PromoteError::Mismatch(shown()));
+/// On Unix: folders 0755, files 0755 when the archive made them executable, else 0644, whatever
+/// the umask the elevated run started with. On Windows the files inherit the protected list
+/// [`secure_machine_folder`] set.
+fn normalize_modes(dir: &Path) -> Result<(), PromoteError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(folder) = pending.pop() {
+            set_mode(&folder, 0o755)?;
+            for entry in std::fs::read_dir(&folder).map_err(io(folder.display().to_string()))? {
+                let entry = entry.map_err(io(folder.display().to_string()))?;
+                let meta = std::fs::symlink_metadata(entry.path())
+                    .map_err(io(entry.path().display().to_string()))?;
+                if meta.is_dir() {
+                    pending.push(entry.path());
+                } else if meta.is_file() {
+                    let executable = meta.permissions().mode() & 0o111 != 0;
+                    set_mode(&entry.path(), if executable { 0o755 } else { 0o644 })?;
+                }
+            }
         }
-        if let Some(parent) = to.parent() {
-            create_dirs(parent)?;
-        }
-        let mut source = std::fs::File::open(&from).map_err(io(shown()))?;
-        let mut out = std::fs::File::create(&to).map_err(io(shown()))?;
-        let (sha256, size) = digest(&mut source, Some(&mut out)).map_err(io(shown()))?;
-        if sha256 != file.sha256 || size != file.size {
-            return Err(PromoteError::Mismatch(shown()));
-        }
-        set_mode(&to, &kind).map_err(io(shown()))?;
     }
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
 #[cfg(unix)]
-fn set_mode(file: &Path, source: &std::fs::Metadata) -> std::io::Result<()> {
+fn set_mode(path: &Path, mode: u32) -> Result<(), PromoteError> {
     use std::os::unix::fs::PermissionsExt;
-    let executable = source.permissions().mode() & 0o111 != 0;
-    let mode = if executable { 0o755 } else { 0o644 };
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(io(path.display().to_string()))
 }
 
-#[cfg(not(unix))]
-fn set_mode(_: &Path, _: &std::fs::Metadata) -> std::io::Result<()> {
+fn readable_by_all(file: &Path) -> Result<(), PromoteError> {
+    #[cfg(unix)]
+    set_mode(file, 0o644)?;
+    #[cfg(not(unix))]
+    let _ = file;
     Ok(())
 }
 
-/// The elevated run (`imperium-core runtime-promote --request <file> --sha256 <hex>`): reads the
-/// request, checks it against the digest it was given, and [`promote`]s it into this machine's
-/// machine-wide folder ([`imperium_config::system_machine_dir`]; never a folder from the
-/// command line). Returns the exit code: 0 when the build is in place, else
+/// What one elevated run puts machine-wide: `pack` of `release` into the machine-wide folder
+/// `to`, from the downloaded archives in `archives`. This is the whole command line, so the
+/// administrator prompt's details name the release and where it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Promotion {
+    pub release: String,
+    pub pack: String,
+    pub to: PathBuf,
+    pub archives: PathBuf,
+}
+
+impl Promotion {
+    /// The elevated run's arguments, after [`HELPER_ARG`].
+    pub fn args(&self) -> Vec<OsString> {
+        vec![
+            "--release".into(),
+            self.release.clone().into(),
+            "--pack".into(),
+            self.pack.clone().into(),
+            "--to".into(),
+            self.to.clone().into(),
+            "--archives".into(),
+            self.archives.clone().into(),
+        ]
+    }
+
+    /// `--release <b...> --pack <pack> --to <folder> --archives <folder>`, in that order and
+    /// nothing else.
+    pub fn parse(args: Vec<OsString>) -> Result<Promotion, PromoteError> {
+        let usage = || {
+            PromoteError::Request(format!(
+                "usage: {HELPER_ARG} --release <bNNNN> --pack <build> --to <machine folder> \
+                 --archives <folder>"
+            ))
+        };
+        let [f1, release, f2, pack, f3, to, f4, archives]: [OsString; 8] =
+            args.try_into().map_err(|_| usage())?;
+        if f1 != "--release" || f2 != "--pack" || f3 != "--to" || f4 != "--archives" {
+            return Err(usage());
+        }
+        let release = release.into_string().map_err(|_| usage())?;
+        let pack = pack.into_string().map_err(|_| usage())?;
+        if !valid_ref(&release) || !valid_pack(&pack) {
+            return Err(usage());
+        }
+        Ok(Promotion {
+            release,
+            pack,
+            to: to.into(),
+            archives: archives.into(),
+        })
+    }
+}
+
+/// The elevated run (`imperium-core runtime-promote --release ... --pack ... --to ...
+/// --archives ...`): reads the release from GitHub itself and [`promote`]s it into this
+/// machine's machine-wide folder ([`imperium_config::system_machine_dir`]; `--to` must name
+/// exactly that). Returns the exit code: 0 when the build is in place, else
 /// [`PromoteError::exit_code`].
 pub fn run_helper(args: Vec<OsString>) -> i32 {
-    match helper(args) {
+    match helper(
+        args,
+        imperium_config::system_machine_dir(),
+        &fetch_from_github,
+        secure_machine_folder,
+    ) {
         Ok(server) => {
             println!("{}", server.display());
             0
@@ -361,65 +562,86 @@ pub fn run_helper(args: Vec<OsString>) -> i32 {
     }
 }
 
-fn helper(args: Vec<OsString>) -> Result<PathBuf, PromoteError> {
-    let (request_file, expected) = helper_args(args)?;
-    let machine_dir = imperium_config::system_machine_dir()
+/// The release `tag` as GitHub's API lists it, read over TLS from [`GITHUB_API`] (never from an
+/// address the caller names).
+fn fetch_from_github(tag: &str) -> Result<Release, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|error| error.to_string())?;
+        fetch_release(&http, GITHUB_API, tag)
+            .await
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// [`run_helper`] with its machine-wide folder, its way of reading a release and its [`Secure`]
+/// given. Everything that decides what is installed comes from `fetch` and `machine_dir`; the
+/// arguments only choose the release and build, and say where the archives are.
+fn helper(
+    args: Vec<OsString>,
+    machine_dir: Option<PathBuf>,
+    fetch: &dyn Fn(&str) -> Result<Release, String>,
+    secure: Secure,
+) -> Result<PathBuf, PromoteError> {
+    let promotion = Promotion::parse(args)?;
+    let machine_dir = machine_dir
         .ok_or_else(|| PromoteError::Request("this machine has no machine-wide folder".into()))?;
-    let request = read_request(&request_file, &expected)?;
-    promote(&request, &machine_dir)
-}
-
-/// `--request <file> --sha256 <hex>`, in that order and nothing else.
-fn helper_args(args: Vec<OsString>) -> Result<(PathBuf, String), PromoteError> {
-    let usage = || {
+    if promotion.to != machine_dir {
+        return Err(PromoteError::Request(format!(
+            "{} is not this machine's machine-wide folder ({})",
+            promotion.to.display(),
+            machine_dir.display()
+        )));
+    }
+    let release = fetch(&promotion.release).map_err(PromoteError::Release)?;
+    if release.tag_name != promotion.release {
+        return Err(PromoteError::Release(format!(
+            "GitHub returned {:?} for {}",
+            release.tag_name, promotion.release
+        )));
+    }
+    let selection = select(&release, &promotion.pack).ok_or_else(|| {
         PromoteError::Request(format!(
-            "usage: {HELPER_ARG} --request <file> --sha256 <hex>"
+            "llama.cpp {} has no {} build",
+            promotion.release, promotion.pack
         ))
-    };
-    let [flag_request, request, flag_sha, sha]: [OsString; 4] =
-        args.try_into().map_err(|_| usage())?;
-    if flag_request != "--request" || flag_sha != "--sha256" {
-        return Err(usage());
-    }
-    let sha = sha.into_string().map_err(|_| usage())?;
-    if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(usage());
-    }
-    Ok((PathBuf::from(request), sha.to_ascii_lowercase()))
+    })?;
+    promote(&selection, &promotion.archives, &machine_dir, secure)
 }
 
-/// The request in `file`, refused unless its bytes hash to `expected`.
-pub fn read_request(file: &Path, expected: &str) -> Result<Request, PromoteError> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(file)
-        .map_err(io(file.display().to_string()))?
-        .take(MAX_REQUEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io(file.display().to_string()))?;
-    if bytes.len() as u64 > MAX_REQUEST_BYTES {
-        return Err(PromoteError::Request("the request is too large".into()));
-    }
-    if hex(&Sha256::digest(&bytes)) != expected {
-        return Err(PromoteError::Mismatch("the install request".into()));
-    }
-    serde_json::from_slice(&bytes).map_err(|error| PromoteError::Request(error.to_string()))
+/// How a build is put machine-wide when this process may not write there.
+#[derive(Clone, Copy)]
+pub struct Elevation {
+    /// `Ok` when the program the elevated run starts is administrators-only, else why not
+    /// ([`program_admin_only`]); without it nothing is run elevated.
+    pub program_trusted: fn() -> Result<(), String>,
+    /// Runs the elevated copy; `Ok` once it exited successfully, else why it did not
+    /// (declined, no administrator, not supported here).
+    pub run: fn(&Promotion) -> Result<(), String>,
+    /// Secures and checks the machine-wide `runtimes` folder (in this process's own attempt).
+    pub secure: Secure,
 }
 
-/// Runs the elevated copy: given the request file and its SHA-256, `Ok` once the elevated run
-/// exited successfully, else why it did not (declined, no administrator, not supported here).
-pub type Elevate = fn(&Path, &str) -> Result<(), String>;
+/// [`Elevation`] through the daemon's own executable: a UAC prompt on Windows, `pkexec` on
+/// Linux. macOS has no elevated install yet.
+pub const ELEVATE_WITH_HELPER: Elevation = Elevation {
+    program_trusted: program_admin_only,
+    run: elevate_with_helper,
+    secure: secure_machine_folder,
+};
 
-/// [`Elevate`] through the daemon's own executable: a UAC prompt on Windows, `pkexec` on Linux.
-/// macOS has no elevated install yet.
-pub fn elevate_with_helper(request: &Path, sha256: &str) -> Result<(), String> {
+/// Starts `imperium-core runtime-promote` elevated for `promotion`.
+pub fn elevate_with_helper(promotion: &Promotion) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let args: [&std::ffi::OsStr; 5] = [
-        HELPER_ARG.as_ref(),
-        "--request".as_ref(),
-        request.as_os_str(),
-        "--sha256".as_ref(),
-        sha256.as_ref(),
-    ];
+    let mut args: Vec<OsString> = vec![HELPER_ARG.into()];
+    args.extend(promotion.args());
+    let args: Vec<&std::ffi::OsStr> = args.iter().map(OsString::as_os_str).collect();
     elevated(&exe, &args)
 }
 
@@ -462,6 +684,23 @@ fn elevated(_: &Path, _: &[&std::ffi::OsStr]) -> Result<(), String> {
     Err("this OS has no elevated install yet".into())
 }
 
+/// Why machine-wide runtimes need a per-machine Imperium, for messages.
+const PER_MACHINE: &str = "machine-wide runtimes need Imperium installed for all users \
+                           (per-machine), and this Imperium is installed for one user";
+
+/// Where an install of `release` would go machine-wide, for the approval text: the machine-wide
+/// releases folder, after an administrator prompt; or why the install stays the user's own.
+pub fn machine_wide_offer(roots: &Roots) -> Result<PathBuf, String> {
+    let Some(shared) = roots.shared.as_deref() else {
+        return Err("a self-contained IMPERIUM_HOME has no machine-wide folder".into());
+    };
+    if cfg!(not(any(windows, target_os = "linux"))) {
+        return Err("this OS has no elevated install yet".into());
+    }
+    program_admin_only().map_err(|why| format!("{PER_MACHINE} ({why})"))?;
+    Ok(releases_root(shared))
+}
+
 /// Where an install ended up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placed {
@@ -475,7 +714,7 @@ pub struct Placed {
 
 /// Installs the first of `packs` from `release` that works here ([`install_first_working`],
 /// checked with `verify`) and switches to it: machine-wide when `roots` has a machine-wide
-/// folder and this process may write it or `elevate` succeeds, otherwise in the user's data
+/// folder and this process may write it or `elevation` succeeds, otherwise in the user's data
 /// folder. The build is downloaded, verified and smoke-tested as the user in
 /// `<data>/runtimes/machine-staging` first. Nothing the user had installed before is removed.
 pub async fn install_for_machine(
@@ -485,7 +724,7 @@ pub async fn install_for_machine(
     packs: &[String],
     verify: Verify<'_>,
     progress: Progress<'_>,
-    elevate: Elevate,
+    elevation: Elevation,
 ) -> Result<Placed, InstallError> {
     let Some(machine_dir) = roots.shared.clone() else {
         let installed =
@@ -499,10 +738,11 @@ pub async fn install_for_machine(
                 .into(),
         });
     };
-    let runtimes = roots.user.join("runtimes");
-    let staging = runtimes.join(STAGING);
+    let staging = roots.user.join("runtimes").join(STAGING);
     let _ = std::fs::remove_dir_all(&staging);
-    let installed = install_first_working(http, release, &staging, packs, verify, progress).await;
+    let place = Place::KeepArchives(staging.clone());
+    let installed =
+        install_first_working_at(http, release, &place, packs, verify, progress).await;
     let mut installed = match installed {
         Ok(installed) => installed,
         Err(error) => {
@@ -511,21 +751,17 @@ pub async fn install_for_machine(
         }
     };
     let build = pack_dir_in(&staging, &installed.release, &installed.pack);
-    let (release_tag, pack) = (installed.release.clone(), installed.pack.clone());
-    let to_machine = {
-        let (build, machine_dir) = (build.clone(), machine_dir.clone());
-        tokio::task::spawn_blocking(move || {
-            promote_or_elevate(
-                &build,
-                &release_tag,
-                &pack,
-                &machine_dir,
-                &runtimes,
-                elevate,
-            )
-        })
-        .await
-        .unwrap_or_else(|error| Err(error.to_string()))
+    let to_machine = match select(release, &installed.pack) {
+        None => Err(format!("llama.cpp {} has no {} build", installed.release, installed.pack)),
+        Some(selection) => {
+            let archives = kept_archives(&staging, &installed.pack);
+            let (build, machine_dir) = (build.clone(), machine_dir.clone());
+            tokio::task::spawn_blocking(move || {
+                promote_or_elevate(&build, &selection, &archives, &machine_dir, elevation)
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+        }
     };
     let placed = match to_machine {
         Ok(server) => {
@@ -536,7 +772,7 @@ pub async fn install_for_machine(
                 note: format!(
                     "installed machine-wide in {}, for every user and for other tools that take \
                      a llama-server path",
-                    crate::runtime::releases_root(&machine_dir).display()
+                    releases_root(&machine_dir).display()
                 ),
             })
         }
@@ -544,13 +780,19 @@ pub async fn install_for_machine(
             tracing::info!(%why, "llama.cpp not installed machine-wide; keeping it for this user");
             keep_for_user(&build, &roots.user, &installed).map(|server| {
                 installed.server = server;
+                let shadowed = if roots
+                    .readable_shared()
+                    .is_some_and(|shared| read_active(shared).is_some())
+                {
+                    "; the machine-wide build stays the one used until an administrator updates \
+                     it, or runtime.llamacpp.prefer_user_build is on"
+                } else {
+                    ""
+                };
                 Placed {
                     installed,
                     shared: false,
-                    note: format!(
-                        "installed for this user only, not machine-wide ({why}); install again \
-                         as an administrator to share it with other users and tools"
-                    ),
+                    note: format!("installed for this user only, not machine-wide: {why}{shadowed}"),
                 }
             })
         }
@@ -589,39 +831,37 @@ fn keep_for_user(
     Ok(server_in(&target))
 }
 
-/// Copies the verified `build` machine-wide: in this process when it may write there, else
-/// through `elevate` with a request file under `runtimes` (the user's). Afterwards the build in
-/// place is checked against the digests again, as this user can read it, and must be the one
-/// `active.json` names.
+/// Puts `selection`'s build machine-wide from the verified `archives`: in this process when it
+/// may write there, else through `elevation`, and only when the program it would run elevated
+/// is administrators-only. Afterwards the build in place must hold exactly the files of the
+/// `build` this user verified and smoke-tested, and be the one `active.json` names.
 fn promote_or_elevate(
     build: &Path,
-    release: &str,
-    pack: &str,
+    selection: &Selection,
+    archives: &Path,
     machine_dir: &Path,
-    runtimes: &Path,
-    elevate: Elevate,
+    elevation: Elevation,
 ) -> Result<PathBuf, String> {
-    let files = tree_digests(build).map_err(|error| error.to_string())?;
-    let request = Request {
-        source: build.to_path_buf(),
-        release: release.to_string(),
-        pack: pack.to_string(),
-        files,
-    };
-    match promote(&request, machine_dir) {
+    match promote(selection, archives, machine_dir, elevation.secure) {
         Ok(server) => return Ok(server),
         Err(error) if error.needs_elevation() => {}
         Err(error) => return Err(error.to_string()),
     }
-    let bytes = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
-    let file = runtimes.join(REQUEST_FILE);
-    std::fs::write(&file, &bytes).map_err(|error| format!("{}: {error}", file.display()))?;
-    let elevated = elevate(&file, &hex(&Sha256::digest(&bytes)));
-    let _ = std::fs::remove_file(&file);
-    elevated?;
-    let target = pack_dir_in(machine_dir, release, pack);
-    verify_tree(&target, &request.files).map_err(|error| error.to_string())?;
-    if read_active(machine_dir).is_none_or(|active| active.release != release) {
+    (elevation.program_trusted)().map_err(|why| format!("{PER_MACHINE} ({why})"))?;
+    let promotion = Promotion {
+        release: selection.release.clone(),
+        pack: selection.pack.clone(),
+        to: machine_dir.to_path_buf(),
+        archives: archives.to_path_buf(),
+    };
+    (elevation.run)(&promotion)?;
+    let target = pack_dir_in(machine_dir, &selection.release, &selection.pack);
+    let expected = tree_digests(build).map_err(|error| error.to_string())?;
+    let found = tree_digests(&target).map_err(|error| error.to_string())?;
+    if found != expected {
+        return Err("the machine-wide build differs from the one verified here".into());
+    }
+    if read_active(machine_dir).is_none_or(|active| active.release != selection.release) {
         return Err("the machine-wide install was not switched to the new build".into());
     }
     Ok(server_in(&target))
@@ -630,199 +870,421 @@ fn promote_or_elevate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::{archive_name, releases_root};
+    use crate::runtime::{Asset, official_asset_prefix};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const RELEASE: &str = "b12180";
     const PACK: &str = "windows-x64-cpu";
+    const ASSET: &str = "llama-b12180-bin-win-cpu-x64.zip";
 
-    /// A verified-looking build in `dir`: `llama-server` and a library beside it.
-    fn build(dir: &Path, marker: &str) -> PathBuf {
-        let build = dir.join(archive_name(PACK));
-        let server = server_in(&build);
-        std::fs::create_dir_all(server.parent().unwrap()).unwrap();
-        std::fs::write(&server, format!("server {marker}")).unwrap();
-        std::fs::write(server.with_file_name("ggml.dll"), marker).unwrap();
-        std::fs::write(build.join("imperium-runtime.json"), "{}").unwrap();
-        build
+    fn trust(_: &Path) -> Result<(), String> {
+        Ok(())
     }
 
-    fn request(build: &Path, release: &str) -> Request {
-        Request {
-            source: build.to_path_buf(),
-            release: release.into(),
-            pack: PACK.into(),
-            files: tree_digests(build).unwrap(),
+    fn distrust(_: &Path) -> Result<(), String> {
+        Err("a test says no".into())
+    }
+
+    fn zip(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (path, contents) in files {
+            zip.start_file(*path, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    fn server_name() -> String {
+        format!("llama-server{}", std::env::consts::EXE_SUFFIX)
+    }
+
+    /// llama.cpp's archive of a build whose server says `marker`.
+    fn official(marker: &str) -> Vec<u8> {
+        let server = format!("build/bin/{}", server_name());
+        zip(&[
+            (server.as_str(), &format!("server {marker}")),
+            ("build/bin/ggml.dll", marker),
+        ])
+    }
+
+    /// The release as GitHub lists it: one asset with `bytes`' digest.
+    fn release_of(tag: &str, bytes: &[u8]) -> Release {
+        Release {
+            tag_name: tag.into(),
+            assets: vec![Asset {
+                name: ASSET.replace(RELEASE, tag),
+                url: format!("{}1", official_asset_prefix(GITHUB_API)),
+                size: bytes.len() as u64,
+                digest: Some(format!("sha256:{}", hex(&Sha256::digest(bytes)))),
+            }],
+            api: String::new(),
         }
     }
 
-    #[test]
-    fn a_verified_build_is_copied_and_switched_to() {
-        let staged = tempfile::tempdir().unwrap();
-        let machine = tempfile::tempdir().unwrap();
-        let source = build(staged.path(), "one");
-        let server = promote(&request(&source, RELEASE), machine.path()).unwrap();
-        assert_eq!(
-            server,
-            server_in(&pack_dir_in(machine.path(), RELEASE, PACK))
-        );
-        assert_eq!(std::fs::read_to_string(&server).unwrap(), "server one");
-        assert_eq!(read_active(machine.path()).unwrap().release, RELEASE);
-        // No staging folder is left beside the releases.
-        let left: Vec<_> = std::fs::read_dir(releases_root(machine.path()))
-            .unwrap()
+    /// A downloads folder holding `bytes` as the archive of `tag`.
+    fn downloads(dir: &Path, tag: &str, bytes: &[u8]) -> PathBuf {
+        let archives = dir.join(format!("archives-{tag}"));
+        std::fs::create_dir_all(&archives).unwrap();
+        std::fs::write(archives.join(ASSET.replace(RELEASE, tag)), bytes).unwrap();
+        archives
+    }
+
+    fn selection(tag: &str, bytes: &[u8]) -> Selection {
+        select(&release_of(tag, bytes), PACK).unwrap()
+    }
+
+    fn server_text(machine: &Path, tag: &str) -> String {
+        std::fs::read_to_string(server_in(&pack_dir_in(machine, tag, PACK))).unwrap()
+    }
+
+    fn hidden_left(machine: &Path, tag: &str) -> Vec<String> {
+        let mut left: Vec<String> = std::fs::read_dir(releases_root(machine))
+            .into_iter()
             .flatten()
-            .map(|entry| entry.file_name())
-            .filter(|name| name.to_string_lossy().starts_with('.'))
+            .chain(std::fs::read_dir(releases_root(machine).join(tag)).into_iter().flatten())
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with('.'))
             .collect();
-        assert!(left.is_empty(), "{left:?}");
-        // The staged source is the user's; it is not touched.
-        assert!(server_in(&source).is_file());
+        left.sort();
+        left
     }
 
     #[test]
-    fn an_update_switches_atomically_and_keeps_the_build_before_it() {
-        let staged = tempfile::tempdir().unwrap();
-        let machine = tempfile::tempdir().unwrap();
-        let old = build(&staged.path().join("old"), "old");
-        promote(&request(&old, "b100"), machine.path()).unwrap();
-        let new = build(&staged.path().join("new"), "new");
-        let server = promote(&request(&new, "b200"), machine.path()).unwrap();
-        let active = read_active(machine.path()).unwrap();
+    fn a_release_archive_is_checked_unpacked_and_switched_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let bytes = official("one");
+        let archives = downloads(dir.path(), RELEASE, &bytes);
+        let server = promote(&selection(RELEASE, &bytes), &archives, &machine, trust).unwrap();
+        assert_eq!(server, server_in(&pack_dir_in(&machine, RELEASE, PACK)));
+        assert_eq!(server_text(&machine, RELEASE), "server one");
+        assert!(
+            pack_dir_in(&machine, RELEASE, PACK)
+                .join("imperium-runtime.json")
+                .is_file()
+        );
+        assert_eq!(read_active(&machine).unwrap().release, RELEASE);
+        assert!(hidden_left(&machine, RELEASE).is_empty());
+        // The user's downloads are read, never changed.
+        assert!(archives.join(ASSET).is_file());
+    }
+
+    #[test]
+    fn an_update_switches_and_keeps_the_build_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let old = official("old");
+        promote(
+            &selection("b100", &old),
+            &downloads(dir.path(), "b100", &old),
+            &machine,
+            trust,
+        )
+        .unwrap();
+        let new = official("new");
+        promote(
+            &selection("b200", &new),
+            &downloads(dir.path(), "b200", &new),
+            &machine,
+            trust,
+        )
+        .unwrap();
+        let active = read_active(&machine).unwrap();
         assert_eq!(
             (active.release.as_str(), active.previous.as_deref()),
             ("b200", Some("b100"))
         );
-        assert_eq!(std::fs::read_to_string(server).unwrap(), "server new");
-        // The build in use before stays where a running server (or another tool) has it.
-        assert!(server_in(&pack_dir_in(machine.path(), "b100", PACK)).is_file());
-        assert!(
-            !releases_root(machine.path())
-                .join("active.json.tmp")
-                .exists()
-        );
+        assert_eq!(server_text(&machine, "b200"), "server new");
+        assert_eq!(server_text(&machine, "b100"), "server old");
+        assert!(!releases_root(&machine).join("active.json.tmp").exists());
     }
 
+    /// F1: what the user's side hands over (the archive, here self-consistent with a manifest it
+    /// could also have written) is checked against the release's own digest, which the user's
+    /// side does not provide; a forged archive puts nothing machine-wide.
     #[test]
-    fn a_file_changed_after_verification_leaves_the_install_in_use_alone() {
-        let staged = tempfile::tempdir().unwrap();
-        let machine = tempfile::tempdir().unwrap();
-        let good = build(&staged.path().join("good"), "good");
-        promote(&request(&good, "b100"), machine.path()).unwrap();
-        let next = build(&staged.path().join("next"), "next");
-        let verified = request(&next, "b200");
-        // Swapped between the user's verification and the elevated copy.
-        std::fs::write(server_in(&next), "something else").unwrap();
-        let error = promote(&verified, machine.path()).unwrap_err();
+    fn a_forged_archive_is_refused_and_nothing_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let real = official("real");
+        let forged = official("trojan");
+        let archives = downloads(dir.path(), RELEASE, &forged);
+        // The elevated run reads the release (and its digests) itself.
+        let fetch = |tag: &str| Ok(release_of(tag, &real));
+        let promotion = Promotion {
+            release: RELEASE.into(),
+            pack: PACK.into(),
+            to: machine.clone(),
+            archives: archives.clone(),
+        };
+        let error = helper(promotion.args(), Some(machine.clone()), &fetch, trust).unwrap_err();
         assert!(matches!(error, PromoteError::Mismatch(_)), "{error}");
         assert_eq!(error.exit_code(), 4);
-        assert_eq!(read_active(machine.path()).unwrap().release, "b100");
-        assert!(
-            !releases_root(machine.path())
-                .join("b200")
-                .join(archive_name(PACK))
-                .exists()
-        );
-        assert_eq!(
-            std::fs::read_to_string(server_in(&pack_dir_in(machine.path(), "b100", PACK))).unwrap(),
-            "server good"
-        );
+        assert!(read_active(&machine).is_none());
+        assert!(!releases_root(&machine).join(RELEASE).exists());
+        assert!(hidden_left(&machine, RELEASE).is_empty());
+        // The same archive the release lists goes through.
+        std::fs::write(archives.join(ASSET), &real).unwrap();
+        helper(promotion.args(), Some(machine.clone()), &fetch, trust).unwrap();
+        assert_eq!(server_text(&machine, RELEASE), "server real");
+    }
+
+    /// F1/F3: the command line carries no digests, file lists or request files, and its
+    /// destination must be this machine's own machine-wide folder.
+    #[test]
+    fn the_elevated_run_takes_only_a_release_a_build_and_this_machines_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let bytes = official("x");
+        let fetch = |tag: &str| Ok(release_of(tag, &bytes));
+        let good = Promotion {
+            release: RELEASE.into(),
+            pack: PACK.into(),
+            to: machine.clone(),
+            archives: downloads(dir.path(), RELEASE, &bytes),
+        };
+        assert_eq!(Promotion::parse(good.args()).unwrap(), good);
+        let shown: Vec<String> = good
+            .args()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(shown.contains(&RELEASE.to_string()));
+        assert!(shown.contains(&machine.display().to_string()));
+        let mut extra = good.args();
+        extra.extend(["--sha256".into(), "0".repeat(64).into()]);
+        let old_style: Vec<OsString> = vec![
+            "--request".into(),
+            dir.path().join("request.json").into(),
+            "--sha256".into(),
+            "0".repeat(64).into(),
+        ];
+        let mut bad_release = good.args();
+        bad_release[1] = "../b1".into();
+        let mut bad_pack = good.args();
+        bad_pack[3] = "../cpu".into();
+        for args in [extra, old_style, bad_release, bad_pack] {
+            let error = helper(args, Some(machine.clone()), &fetch, trust).unwrap_err();
+            assert!(matches!(error, PromoteError::Request(_)), "{error}");
+        }
+        let elsewhere = Promotion {
+            to: dir.path().join("elsewhere"),
+            ..good.clone()
+        };
+        let error = helper(elsewhere.args(), Some(machine.clone()), &fetch, trust).unwrap_err();
+        assert!(matches!(error, PromoteError::Request(_)), "{error}");
+        // GitHub naming another release is refused too.
+        let other = |_: &str| Ok(release_of("b1", &bytes));
+        let error = helper(good.args(), Some(machine.clone()), &other, trust).unwrap_err();
+        assert!(matches!(error, PromoteError::Release(_)), "{error}");
+        assert!(!machine.exists());
+    }
+
+    /// F5: a machine-wide folder that is not administrators-only is not written to.
+    #[test]
+    fn an_untrusted_machine_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let bytes = official("x");
+        let error = promote(
+            &selection(RELEASE, &bytes),
+            &downloads(dir.path(), RELEASE, &bytes),
+            &machine,
+            distrust,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PromoteError::Untrusted(_)), "{error}");
+        assert!(!error.needs_elevation());
+        assert!(!releases_root(&machine).exists());
     }
 
     #[test]
-    fn requests_naming_anything_but_a_build_are_refused() {
-        let staged = tempfile::tempdir().unwrap();
-        let machine = tempfile::tempdir().unwrap();
-        let source = build(staged.path(), "x");
-        let base = request(&source, RELEASE);
-        let mut bad = Vec::new();
-        for release in ["../b1", "b1/../../x", "latest"] {
-            bad.push(Request {
-                release: release.into(),
-                ..base.clone()
-            });
-        }
-        for pack in ["../cpu", "Windows", "a/b"] {
-            bad.push(Request {
-                pack: pack.into(),
-                ..base.clone()
-            });
-        }
-        for path in [
-            "../escape",
-            "bin/../../x",
-            "/etc/passwd",
-            "C:/x",
-            "bin//x",
-            "bin\\x",
-        ] {
-            let mut files = base.files.clone();
-            files[0].path = path.into();
-            bad.push(Request {
-                files,
-                ..base.clone()
-            });
-        }
-        let mut files = base.files.clone();
-        files.retain(|file| !file.path.starts_with("bin/llama-server"));
-        bad.push(Request {
-            files,
-            ..base.clone()
-        });
-        for request in bad {
-            let error = promote(&request, machine.path()).unwrap_err();
-            assert!(
-                matches!(error, PromoteError::Request(_)),
-                "{request:?}: {error}"
-            );
-        }
-        assert!(!releases_root(machine.path()).exists());
+    fn a_users_own_folder_is_not_administrators_only() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(admin_only(dir.path(), 1).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
-    fn the_request_file_must_match_its_digest() {
-        let staged = tempfile::tempdir().unwrap();
-        let source = build(staged.path(), "x");
-        let bytes = serde_json::to_vec(&request(&source, RELEASE)).unwrap();
-        let file = staged.path().join("request.json");
-        std::fs::write(&file, &bytes).unwrap();
-        let sha = hex(&Sha256::digest(&bytes));
-        assert_eq!(read_request(&file, &sha).unwrap().release, RELEASE);
-        assert!(matches!(
-            read_request(&file, &"0".repeat(64)),
-            Err(PromoteError::Mismatch(_))
-        ));
-        assert!(helper_args(vec!["--request".into(), file.clone().into()]).is_err());
-        assert!(
-            helper_args(vec![
-                "--request".into(),
-                file.into(),
-                "--sha256".into(),
-                "not-hex".into()
-            ])
-            .is_err()
+    fn windows_own_programs_are_administrators_only() {
+        let system = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        admin_only(&system.join("System32").join("cmd.exe"), 2).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_programs_are_root_only() {
+        admin_only(Path::new("/bin/sh"), 2).unwrap();
+    }
+
+    /// F4: replacing a build of the same release never leaves part of one. Where the old build's
+    /// files are in use (a running server holds them on Windows), the old build stays whole and
+    /// in use; otherwise the new one is switched to whole.
+    #[test]
+    fn replacing_a_build_in_use_is_all_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let bytes = official("new");
+        let target = pack_dir_in(&machine, RELEASE, PACK);
+        // A damaged earlier copy of the same release and build, in use.
+        std::fs::create_dir_all(target.join("bin")).unwrap();
+        std::fs::write(server_in(&target), "server old").unwrap();
+        std::fs::write(target.join("bin").join("ggml.dll"), "old").unwrap();
+        std::fs::write(target.join("bin").join("extra.dll"), "old").unwrap();
+        activate(&machine, RELEASE).unwrap();
+        let held = hold(&target.join("bin").join("ggml.dll"));
+        let result = promote(
+            &selection(RELEASE, &bytes),
+            &downloads(dir.path(), RELEASE, &bytes),
+            &machine,
+            trust,
         );
+        let files = tree_digests(&target).unwrap();
+        let names: Vec<&str> = files.iter().map(|(path, _, _)| path.as_str()).collect();
+        match result {
+            Err(error) => {
+                assert!(error.needs_elevation() || matches!(error, PromoteError::Io(..)), "{error}");
+                assert_eq!(names, ["bin/extra.dll", "bin/ggml.dll", &format!("bin/{}", server_name())]);
+                assert_eq!(server_text(&machine, RELEASE), "server old");
+            }
+            Ok(_) => {
+                assert!(!names.contains(&"bin/extra.dll"), "{names:?}");
+                assert_eq!(server_text(&machine, RELEASE), "server new");
+            }
+        }
+        assert_eq!(read_active(&machine).unwrap().release, RELEASE);
+        drop(held);
+        // Once nothing holds it, the replacement goes through and nothing is left aside.
+        promote(
+            &selection(RELEASE, &bytes),
+            &downloads(dir.path(), RELEASE, &bytes),
+            &machine,
+            trust,
+        )
+        .unwrap();
+        assert_eq!(server_text(&machine, RELEASE), "server new");
+        assert!(hidden_left(&machine, RELEASE).is_empty(), "{:?}", hidden_left(&machine, RELEASE));
     }
 
-    #[test]
-    fn a_staged_link_is_not_followed() {
-        let staged = tempfile::tempdir().unwrap();
-        let machine = tempfile::tempdir().unwrap();
-        let source = build(staged.path(), "x");
-        let verified = request(&source, RELEASE);
-        let library = server_in(&source).with_file_name("ggml.dll");
-        std::fs::remove_file(&library).unwrap();
-        let secret = staged.path().join("secret");
-        std::fs::write(&secret, "x").unwrap();
-        #[cfg(unix)]
-        let linked = std::os::unix::fs::symlink(&secret, &library);
+    /// Opens `file` so that it cannot be deleted or renamed while open, as Windows holds a
+    /// running program's files.
+    fn hold(file: &Path) -> std::fs::File {
         #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_file(&secret, &library);
-        if linked.is_err() {
-            // Creating links needs Developer Mode or an administrator on Windows.
-            return;
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(file)
+                .unwrap()
         }
-        let error = promote(&verified, machine.path()).unwrap_err();
-        assert!(matches!(error, PromoteError::Mismatch(_)), "{error}");
-        assert!(read_active(machine.path()).is_none());
+        #[cfg(not(windows))]
+        std::fs::File::open(file).unwrap()
+    }
+
+    /// F7: an archive that is a link (to a file the user could not otherwise read, as the
+    /// elevated run could) is refused, not followed. Symbolic links need Developer Mode or an
+    /// administrator on Windows; a hard link needs neither and is checked there instead (it is
+    /// the same file, so its bytes must still match the release).
+    #[test]
+    fn a_linked_archive_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        let bytes = official("x");
+        let archives = downloads(dir.path(), RELEASE, &bytes);
+        let archive = archives.join(ASSET);
+        let secret = dir.path().join("secret.zip");
+        std::fs::rename(&archive, &secret).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret, &archive);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&secret, &archive);
+        match linked {
+            Ok(()) => {
+                let error =
+                    promote(&selection(RELEASE, &bytes), &archives, &machine, trust).unwrap_err();
+                assert!(matches!(error, PromoteError::Io(..)), "{error}");
+                assert!(read_active(&machine).is_none());
+            }
+            Err(_) => {
+                // No symbolic links here (Windows without Developer Mode): a junction for the
+                // folder instead, whose target's bytes are what get checked.
+                std::fs::remove_dir_all(&archives).unwrap();
+                let real = dir.path().join("real");
+                std::fs::create_dir_all(&real).unwrap();
+                std::fs::write(real.join(ASSET), official("forged")).unwrap();
+                let made = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&archives)
+                    .arg(&real)
+                    .output()
+                    .unwrap();
+                assert!(made.status.success(), "{made:?}");
+                let error =
+                    promote(&selection(RELEASE, &bytes), &archives, &machine, trust).unwrap_err();
+                assert!(matches!(error, PromoteError::Mismatch(_)), "{error}");
+                assert!(read_active(&machine).is_none());
+            }
+        }
+    }
+
+    static ELEVATED: AtomicUsize = AtomicUsize::new(0);
+
+    fn count_elevation(_: &Promotion) -> Result<(), String> {
+        ELEVATED.fetch_add(1, Ordering::SeqCst);
+        Err("declined".into())
+    }
+
+    fn per_user_program() -> Result<(), String> {
+        Err("the program folder can be changed by S-1-5-21-test".into())
+    }
+
+    /// F2: when the program the elevated run would start is not administrators-only (Imperium
+    /// installed for one user), nothing is run elevated and the reason names a per-machine
+    /// install.
+    #[test]
+    fn a_per_user_imperium_never_elevates() {
+        let dir = tempfile::tempdir().unwrap();
+        // A machine-wide folder this process cannot create (a file is in the way), as Program
+        // Files is for a user.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").unwrap();
+        let machine = blocker.join("machine");
+        let bytes = official("x");
+        let archives = downloads(dir.path(), RELEASE, &bytes);
+        let build = dir.path().join("build");
+        let elevation = Elevation {
+            program_trusted: per_user_program,
+            run: count_elevation,
+            secure: trust,
+        };
+        let why = promote_or_elevate(
+            &build,
+            &selection(RELEASE, &bytes),
+            &archives,
+            &machine,
+            elevation,
+        )
+        .unwrap_err();
+        assert!(why.contains("per-machine"), "{why}");
+        assert_eq!(ELEVATED.load(Ordering::SeqCst), 0);
+        // With an administrators-only program the prompt is asked for.
+        let elevation = Elevation {
+            program_trusted: || Ok(()),
+            ..elevation
+        };
+        let why = promote_or_elevate(
+            &build,
+            &selection(RELEASE, &bytes),
+            &archives,
+            &machine,
+            elevation,
+        )
+        .unwrap_err();
+        assert_eq!(why, "declined");
+        assert_eq!(ELEVATED.load(Ordering::SeqCst), 1);
     }
 }

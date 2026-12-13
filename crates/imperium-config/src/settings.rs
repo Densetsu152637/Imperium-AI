@@ -86,6 +86,9 @@ update_external = "ask"
 # models are on) and show "update available" in `imperium runtime status` and Local models.
 # Nothing is downloaded by a check; `imperium runtime update` and the Update button ask first.
 check_updates = true
+# Use this user's own llama.cpp builds (in the data folder) before the machine-wide install. Off:
+# a machine-wide build, once installed by an administrator, serves every account.
+prefer_user_build = false
 # Seconds a loaded model may sit unused before it is unloaded.
 idle_unload_s = 900
 # Most tokens one agent may use on a local model: "auto" (what the model was trained for, capped
@@ -2835,6 +2838,10 @@ pub struct LlamaCppSettings {
     /// show it; a check downloads nothing.
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    /// Use this user's own llama.cpp builds (in the data folder) before the machine-wide
+    /// install; off, a machine-wide build installed by an administrator serves every account.
+    #[serde(default)]
+    pub prefer_user_build: bool,
     pub idle_unload_s: u64,
     /// Most tokens one agent may use on a local model: `auto` or a number.
     pub context: ContextLimit,
