@@ -172,6 +172,7 @@ impl DaemonState {
             // Its placement may be gone while it is archived: its recorded environment and
             // starter count too, so the client unarchives it on the user's own connection
             // whenever the daemon might ask for that.
+            harness: None,
             reaches_further: self.session_reaches_further(id)
                 || meta["started_by"].is_object()
                 || meta["environment_id"]

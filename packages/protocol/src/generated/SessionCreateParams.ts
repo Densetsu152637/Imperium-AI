@@ -37,4 +37,11 @@ subfolder?: string,
  * tier that can keep them from writing there (`os` and `container`; tier 0 refuses them).
  * Not with `worktree`.
  */
-read_only?: boolean, };
+read_only?: boolean, 
+/**
+ * The harness the root agent runs: `native`, a harness profile, a package (`consul`,
+ * `user:consul`) or the absolute path of a `.ratio` file; unset, `harness.select`. Pinned
+ * at creation (`SessionSummary.harness`). Needs `ratio.enabled` in the user's own
+ * configuration, and only the user selects one (`-32005` to anyone else). Added in 0.103.
+ */
+harness?: string, };

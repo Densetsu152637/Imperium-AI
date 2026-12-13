@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use activation::{Activation, LazyPlugin, PluginTools};
-pub use agents::{AgentDef, AgentFolder};
+pub use agents::{
+    AgentDef, AgentFolder, BUILTIN_ORIGIN, MAX_HARNESS_SETTING_BYTES, builtin_profiles,
+};
 pub use commands::SlashCommand;
 pub use hooks::{ConfiguredHook, Hook, HookEvent, Hooks, Rewriting, Verdict};
 pub use skills::{Skill, SkillSource};
