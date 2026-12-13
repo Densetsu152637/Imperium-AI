@@ -1,0 +1,11 @@
+# PH/0 throwaway spike: its own Cargo workspace, kept out of the repository's workspace so the
+# spike never touches the root Cargo.lock. Never merged.
+[workspace]
+resolver = "3"
+members = ["core", "test-server", "src-tauri", "plugins/securestore"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false

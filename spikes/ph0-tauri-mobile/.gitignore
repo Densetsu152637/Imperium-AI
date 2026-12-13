@@ -1,0 +1,7 @@
+/target
+/node_modules
+/dist
+/src-tauri/gen/
+/plugins/securestore/android/.tauri/
+/plugins/securestore/android/build/
+/ci-out/

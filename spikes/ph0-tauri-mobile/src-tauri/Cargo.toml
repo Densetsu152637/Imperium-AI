@@ -1,0 +1,42 @@
+[package]
+name = "ph0-spike"
+description = "PH/0 throwaway Tauri 2 mobile spike (never merged)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ph0_spike_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["aws-lc"]
+aws-lc = ["ph0-core/aws-lc"]
+ring = ["ph0-core/ring"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ph0-core = { path = "../core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "=2.11.6", features = [] }
+tauri-plugin-notification = "=2.4.0"
+tauri-plugin-securestore = { path = "../plugins/securestore" }
+tokio = { version = "1", features = ["time"] }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-barcode-scanner = "2"
+tauri-plugin-biometric = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+log = "0.4"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+# Candidate A: keyring as-is (its iOS store calls set_generic_password with no attributes).
+keyring = { version = "3.6.3", features = ["apple-native"] }
+# Candidate B: Security.framework directly from Rust, with D3's attributes.
+security-framework = "3.7"

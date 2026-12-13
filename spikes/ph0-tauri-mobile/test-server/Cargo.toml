@@ -1,0 +1,23 @@
+[package]
+name = "ph0-test-server"
+description = "PH/0 spike: self-signed TLS 1.3 WSS echo server for the pinning probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["aws-lc"]
+aws-lc = ["ph0-core/aws-lc", "tokio-rustls/aws_lc_rs", "rcgen/aws_lc_rs"]
+ring = ["ph0-core/ring", "tokio-rustls/ring", "rcgen/ring"]
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+ph0-core = { path = "../core", default-features = false }
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "pem"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+rustls-pki-types = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "signal"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
