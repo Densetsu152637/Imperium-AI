@@ -41,7 +41,9 @@ them.
   edits made to `config.toml` while the daemon runs take effect when it restarts. A hand edit of
   `models.toml` applies without a restart: the daemon checks the file every few seconds and
   applies a change as a save from the app would be (a file that is not valid TOML, or whose
-  settings do not load, changes nothing and is logged).
+  settings do not load, changes nothing and is logged; a changed file is applied once two
+  polls read it the same, and an empty file is never applied, so an editor that truncates
+  before writing does not clear the live settings).
 - **Unknown keys are ignored**, so a config written for a newer version still loads; a known
   key with the wrong type is an error naming the problem.
 - `imperium config explain <key> [--project <dir>]` shows the effective value and the layer

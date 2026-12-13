@@ -806,11 +806,16 @@ mod tests {
                 format!("{name}:workflows/AGENTS.debugging.md"),
             ]
         );
+        // The entry and role files are required; the debugging file shares one word with the
+        // task ("debug"), so it is only suggested.
+        assert!(leaf.items.iter().all(|item| item.tokens > 0));
         assert!(
             leaf.items
                 .iter()
-                .all(|item| item.required && item.tokens > 0)
+                .filter(|item| item.required)
+                .all(|item| !item.reason.starts_with("matches:"))
         );
+        assert!(leaf.items.last().is_some_and(|item| !item.required));
         // Same role and task, same manifest; a different role gets its own role file.
         assert_eq!(
             index.resolve("leaf", "Debug why the parser crashes on empty input"),
@@ -915,34 +920,42 @@ mod tests {
         assert_eq!(index.resolve("leaf", "debug a failing test"), manifest);
     }
 
-    /// Only what every agent of the role loads is required: what a task's words match is
-    /// suggested, so an agent is not made to load every owner a common word touches before it
-    /// may act (the pilot's local agent loaded about twenty).
+    /// A task that names an index row outright (two of its words) makes the file required,
+    /// so "load the matching owner before editing" holds; a row that shares one word with the
+    /// task is only suggested, so a common word does not make an agent load twenty files.
     #[test]
-    fn only_the_entry_and_role_files_are_required_and_matches_are_suggested() {
+    fn an_index_row_the_task_names_is_required_and_one_shared_word_only_suggests() {
+        let pack = pack_dir();
+        let project = project();
+        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+        let debugging = |task: &str| {
+            index
+                .resolve("leaf", task)
+                .items
+                .into_iter()
+                .find(|item| item.reference.ends_with("AGENTS.debugging.md"))
+                .unwrap()
+        };
+        let named = debugging("Investigate incorrect behavior in the parser");
+        assert!(named.required, "{named:?}");
+        let loose = debugging("Debug why the parser crashes on empty input");
+        assert!(!loose.required, "{loose:?}");
+        assert!(loose.reason.starts_with("matches:"));
+    }
+
+    #[test]
+    fn a_task_of_common_words_still_offers_matches_as_suggestions() {
         let project = project();
         let index = doctrine_index(project.path(), None);
-        let task = "Fix the desktop bug where the composer's Send button stays enabled while                     disconnected; change the code, add a test, commit and check the data";
-        for role in ["root", "leaf"] {
-            let manifest = index.resolve(role, task);
-            let required: Vec<&str> = manifest.required().collect();
-            assert!(required.contains(&"project:AGENTS.md"), "{required:?}");
-            assert!(
-                manifest
-                    .items
-                    .iter()
-                    .filter(|item| item.required)
-                    .all(|item| !item.reason.starts_with("matches:")),
-                "{role}: {required:?}"
-            );
-            assert!(
-                manifest
-                    .items
-                    .iter()
-                    .any(|item| !item.required && item.reason.starts_with("matches:")),
-                "{role}: matches are still offered"
-            );
-        }
+        let task = "Fix the desktop bug where the composer's Send button stays enabled while disconnected; add a test and check the data";
+        let manifest = index.resolve("leaf", task);
+        assert!(manifest.required().any(|r| r == "project:AGENTS.md"));
+        assert!(
+            manifest
+                .items
+                .iter()
+                .any(|item| !item.required && item.reason.starts_with("matches:"))
+        );
     }
 
     #[test]
