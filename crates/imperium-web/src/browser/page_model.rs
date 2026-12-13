@@ -1949,6 +1949,8 @@ pub(crate) struct RefMap {
     next: u32,
     by_backend: HashMap<i64, u32>,
     by_ref: HashMap<u32, i64>,
+    /// Each ref's role and name as last read, for what an approval says it acts on.
+    labels: HashMap<u32, String>,
 }
 
 impl RefMap {
@@ -1966,6 +1968,27 @@ impl RefMap {
         self.by_backend.insert(backend, self.next);
         self.by_ref.insert(self.next, backend);
         Some(self.next)
+    }
+
+    /// Notes the role and name of the node a ref was given to: `button "Submit"`, the name
+    /// flattened and cut at 40 characters.
+    fn label(&mut self, reference: Option<u32>, node: &Node) {
+        if let Some(reference) = reference {
+            let name = flatten(&node.name);
+            let cut: String = name.chars().take(40).collect();
+            let more = if name.chars().count() > 40 { "..." } else { "" };
+            let label = if cut.is_empty() {
+                node.role.clone()
+            } else {
+                format!("{} \"{cut}{more}\"", node.role)
+            };
+            self.labels.insert(reference, label);
+        }
+    }
+
+    /// The role and name the tab's last read gave `reference` (`ref_12`).
+    pub(crate) fn label_of(&self, reference: &str) -> Option<&str> {
+        self.labels.get(&parse_ref(reference)?).map(String::as_str)
     }
 
     /// Restarts for a new document.
@@ -2110,7 +2133,9 @@ impl Page {
             let reference = if node.text {
                 None
             } else {
-                refs.assign(node.backend)
+                let reference = refs.assign(node.backend);
+                refs.label(reference, node);
+                reference
             };
             let line = mask_card_numbers(&render_line(node, reference, depth));
             if out.len() + line.len() + 1 > MAX_OUTPUT {
@@ -2236,6 +2261,7 @@ impl Page {
             .map(|index| {
                 let node = &self.nodes[*index];
                 let reference = refs.assign(node.backend);
+                refs.label(reference, node);
                 mask_card_numbers(&format!("{} match: {how}", render_line(node, reference, 0)))
             })
             .collect::<Vec<_>>()

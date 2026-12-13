@@ -20,7 +20,7 @@ use super::page_model::parse_ref;
 use super::session::Browser;
 
 /// The most characters one `browser_type` call types.
-pub(crate) const MAX_TYPED: usize = 5_000;
+pub(crate) const MAX_TYPED: usize = 4_096;
 /// The most chords one `browser_key` call presses, before `repeat`.
 const MAX_CHORDS: usize = 50;
 /// The most times `browser_key` repeats its chords.
@@ -271,7 +271,21 @@ pub(crate) enum Spot {
     At(f64, f64),
 }
 
+/// Names what a ref is, from the tab's last read: its role and name, as `button "Submit"`.
+pub(crate) type Names<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 impl Spot {
+    /// For an approval: the element's role and name where known, with its ref.
+    fn describe(&self, names: Names<'_>) -> String {
+        match self {
+            Spot::Ref(reference) => match names(reference) {
+                Some(name) => format!("{} ({})", super::escaped(&name), super::escaped(reference)),
+                None => super::escaped(reference),
+            },
+            at => at.label(),
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             Spot::Ref(reference) => super::escaped(reference),
@@ -338,6 +352,8 @@ pub(crate) enum Action {
     },
     Key {
         chords: Vec<Chord>,
+        /// The keys as written, for the approval.
+        keys: String,
         repeat: u32,
     },
     FormInput {
@@ -548,8 +564,10 @@ impl Action {
                 if !(1..=MAX_REPEAT).contains(&repeat) {
                     return Err(format!("repeat is from 1 to {MAX_REPEAT}"));
                 }
+                let keys = args.keys.clone().unwrap_or_default();
                 Action::Key {
-                    chords: Chord::parse_all(args.keys.as_deref().unwrap_or_default())?,
+                    chords: Chord::parse_all(&keys)?,
+                    keys: keys.split_whitespace().collect::<Vec<_>>().join(" "),
                     repeat,
                 }
             }
@@ -577,8 +595,15 @@ impl Action {
         })
     }
 
-    /// What the approval says: never the text typed or the value set, which may be a secret.
+    /// What the approval says, without the element's name.
+    #[cfg(test)]
     pub(crate) fn summary(&self) -> String {
+        self.summary_with(&|_| None)
+    }
+
+    /// What the approval says: the element acted on (its role and name from the tab's last
+    /// read, or its point), never the text typed or the value set, which may be a secret.
+    pub(crate) fn summary_with(&self, names: Names<'_>) -> String {
         match self {
             Action::Click { at, button, clicks } => format!(
                 "{}{} click {} in the browser",
@@ -588,14 +613,16 @@ impl Action {
                     String::new()
                 },
                 button.name(),
-                at.label()
+                at.describe(names)
             ),
-            Action::Hover { at } => format!("hover over {} in the browser", at.label()),
+            Action::Hover { at } => {
+                format!("hover over {} in the browser", at.describe(names))
+            }
             Action::Drag { from, to } => {
                 format!(
                     "drag from {} to {} in the browser",
-                    from.label(),
-                    to.label()
+                    from.describe(names),
+                    to.describe(names)
                 )
             }
             Action::Scroll {
@@ -604,23 +631,24 @@ impl Action {
             Action::ScrollTo { reference } => {
                 format!(
                     "scroll {} into view in the browser",
-                    super::escaped(reference)
+                    Spot::Ref(reference.clone()).describe(names)
                 )
             }
             Action::Type { text, into, submit } => {
                 let count = text.chars().count();
                 let target = into
-                    .as_deref()
-                    .map_or("the focused element".to_string(), super::escaped);
+                    .as_ref()
+                    .map_or("the focused element".to_string(), |r| {
+                        Spot::Ref(r.clone()).describe(names)
+                    });
                 format!(
                     "type {count} characters into {target} in the browser{}",
                     if *submit { " and press Enter" } else { "" }
                 )
             }
-            Action::Key { chords, repeat } => format!(
-                "press {} key{} in the browser{}",
-                chords.len(),
-                if chords.len() == 1 { "" } else { "s" },
+            Action::Key { keys, repeat, .. } => format!(
+                "press {} in the focused element of the browser{}",
+                super::escaped(&keys.chars().take(60).collect::<String>()),
                 if *repeat > 1 {
                     format!(" {repeat} times")
                 } else {
@@ -630,7 +658,7 @@ impl Action {
             Action::FormInput { reference, .. } => {
                 format!(
                     "set the value of {} in the browser",
-                    super::escaped(reference)
+                    Spot::Ref(reference.clone()).describe(names)
                 )
             }
             Action::Wait { seconds } => format!("wait {seconds} seconds in the browser"),
@@ -761,7 +789,7 @@ impl Browser {
                     if *submit { " and pressed Enter" } else { "" }
                 ))
             }
-            Action::Key { chords, repeat } => {
+            Action::Key { chords, repeat, .. } => {
                 for _ in 0..*repeat {
                     for chord in chords {
                         self.press(chord).await?;
@@ -1036,6 +1064,9 @@ impl Browser {
     /// Types text into the focused element, a key at a time. A character the keyboard has no key
     /// for (anything outside US ASCII) is inserted as text.
     pub(super) async fn type_text(&mut self, text: &str) -> Result<(), String> {
+        if text.chars().count() > MAX_TYPED {
+            return Err(format!("type at most {MAX_TYPED} characters in one call"));
+        }
         for c in text.chars() {
             match c {
                 '\n' | '\r' => self.press_keys("Enter", 1).await?,

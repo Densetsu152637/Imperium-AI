@@ -543,7 +543,9 @@ async fn a_batch_judges_each_item_and_stops_at_the_first_failure() {
     let check = tools.check("browser_batch", &good.to_string()).unwrap();
     assert!(check.ask);
     assert!(
-        check.summary.contains("1. left click")
+        check
+            .summary
+            .contains("1. left click button \"Increment\" (ref_")
             && check.summary.contains("4. wait")
             && !check.summary.contains("Batch"),
         "{}",

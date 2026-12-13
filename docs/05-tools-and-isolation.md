@@ -342,7 +342,7 @@ error naming `ref` and `x` and `y`. The tools:
   `browser_scroll_to { ref }`.
 - `browser_type { text, ref?, submit? }` types a key at a time into the focused element (or
   focuses `ref` first); a character the US keyboard has no key for is inserted as text; at most
-  5,000 characters. `browser_key { keys, repeat? }` presses chords separated by spaces (`ctrl+a`,
+  4,096 characters. `browser_key { keys, repeat? }` presses chords separated by spaces (`ctrl+a`,
   `shift+Tab`, `Enter`, `F5`; modifiers `ctrl`, `alt`, `shift`, `meta`).
 - `browser_form_input { ref, value }` sets one field: text, search, email, number, password and
   textarea (selects what it holds and types over it), checkbox (clicks it if its state differs;

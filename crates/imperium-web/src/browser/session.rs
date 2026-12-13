@@ -1022,6 +1022,15 @@ impl Browser {
             .map(|document| page_model::assigned_slots(&document))
     }
 
+    /// The role and name the active tab's last read gave a ref, for the approval of an action
+    /// on it.
+    pub(crate) fn ref_label(&self, reference: &str) -> Option<String> {
+        self.refs
+            .get(&self.active)?
+            .label_of(reference)
+            .map(str::to_string)
+    }
+
     /// The refs the active tab has given out.
     pub(super) fn refs_mut(&mut self) -> &mut RefMap {
         let live: Vec<u32> = self.tabs.iter().map(|tab| tab.label).collect();
@@ -1168,15 +1177,16 @@ impl Browser {
         }
     }
 
-    /// Test fixtures' shortcut: clicks the first element matching a CSS selector with a script.
-    /// The tools take refs and coordinates and do not use it.
+    /// Test fixtures' shortcut (the tools take refs and coordinates): clicks the first element
+    /// matching a CSS selector.
     #[cfg(test)]
     pub async fn click(&mut self, selector: &str) -> Result<String, String> {
         let selector = serde_json::to_string(selector).map_err(|error| error.to_string())?;
         let outcome = self
             .evaluate_as(
                 &format!(
-                    "(() => {{ const el = document.querySelector({selector}); if (!el) return 'no element matches';                      el.scrollIntoView({{block: 'center'}}); el.click(); return 'clicked'; }})()"
+                    "(() => {{ const el = document.querySelector({selector}); if (!el) return 'no element matches'; \
+                     el.scrollIntoView({{block: 'center'}}); el.click(); return 'clicked'; }})()"
                 ),
                 true,
             )
@@ -1189,8 +1199,8 @@ impl Browser {
         Ok(outcome)
     }
 
-    /// Test fixtures' shortcut: sets the first element matching a CSS selector, optionally
-    /// submitting its form.
+    /// Test fixtures' shortcut: types into the first element matching a CSS selector,
+    /// optionally submitting its form.
     #[cfg(test)]
     pub async fn type_into(
         &mut self,
@@ -1202,7 +1212,12 @@ impl Browser {
         let value = serde_json::to_string(text).map_err(|error| error.to_string())?;
         let outcome = self
             .evaluate(&format!(
-                "(() => {{ const el = document.querySelector({selector}); if (!el) return 'no element matches';                  el.focus(); el.value = {value};                  el.dispatchEvent(new Event('input', {{bubbles: true}}));                  el.dispatchEvent(new Event('change', {{bubbles: true}}));                  if ({submit} && el.form) {{ el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); }}                  return 'typed'; }})()"
+                "(() => {{ const el = document.querySelector({selector}); if (!el) return 'no element matches'; \
+                 el.focus(); el.value = {value}; \
+                 el.dispatchEvent(new Event('input', {{bubbles: true}})); \
+                 el.dispatchEvent(new Event('change', {{bubbles: true}})); \
+                 if ({submit} && el.form) {{ el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit(); }} \
+                 return 'typed'; }})()"
             ))
             .await?;
         let outcome = outcome.as_str().unwrap_or_default().to_string();
