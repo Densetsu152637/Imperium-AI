@@ -1,6 +1,6 @@
 # Plan: settings consolidation
 
-Revision: 2026-12-12 (revision 4: adds the custom-folder bug fix to S1 and backend route merges as S5)
+Revision: 2026-12-12 (revision 5: plan gate on revision 4 applied; see Gate decisions, which override earlier text)
 
 Goals:
 - G1: a worktree location has one global home (Settings → Worktrees, `worktrees.*`). `sessions.worktree_dir` no longer appears in any settings UI. Nothing is rewritten on load: the existing read-time fallback (`settings.rs` `effective_location`, `layers.rs` normalisation) keeps resolving a config that only sets the legacy key to the same folder as today (test, including the `IMPERIUM_SESSIONS__WORKTREE_DIR` env var, project and daemon layers). When the legacy key is set alongside a non-default `worktrees.location`, a config warning names the superseded key (test), and the key is kept. Settings → Worktrees shows a notice while the legacy key is in effect, with a user-initiated "Move to Worktrees settings" action that rewrites the user layer only, disabled with a reason when the key comes from another layer (UI test).
@@ -26,7 +26,7 @@ Relevant paths: `crates/imperium-config/src/{registry.rs,settings.rs,layers.rs}`
 | S1 | pending | none | implementer | `crates/imperium-config/src/{registry.rs,settings.rs,layers.rs}`, `crates/imperium-core/src/{worktrees.rs,state/sessions.rs,environments.rs}`, `crates/imperium-cli/src/ncm.rs`, `crates/imperium-protocol/**` (move action and layer report, protocol minor bump; method docs), `crates/imperium-core/src/rpc.rs`, their tests |
 | S2 | pending | S1 | implementer | `apps/desktop/src/panels/{EnvironmentRuntimeFields.tsx,NewSessionPanel.tsx}`, `apps/desktop/src/environments/**`, `crates/imperium-protocol/**` and its daemon handler if the inherited location needs a field, their tests |
 | S3 | pending | S1 | implementer | `apps/desktop/src/settings/**`, `crates/imperium-config/src/registry.rs` (labels only), their tests |
-| S5 | pending | S1 | implementer | `crates/imperium-core/src/rpc/{config.rs,onboarding.rs,openai/mod.rs}`, the `workspaces.move` handler, `crates/imperium-config/src/{settings.rs,registry.rs}` (shared validators), their tests |
+| S5 | pending | S1, S3 | implementer | `crates/imperium-core/src/{onboarding.rs,openai/mod.rs,rpc/config.rs}`, `crates/imperium-config/src/{settings.rs,registry.rs}` (shared validators), their tests |
 | S4 | pending | S2, S3, S5 | implementer | `docs/**` |
 
 S2 and S3 run in sequence under one implementer (one implementer per feature); the edge set allows either order.
@@ -40,10 +40,18 @@ graph TD
   S2 --> S4
   S3 --> S4
   S1 --> S5
+  S3 --> S5
   S5 --> S4
 ```
 
 Ready set: S1. Critical path: S1, S2 or S3, S4.
+
+## Gate decisions (revision 5, binding)
+
+- G8 has no multi-key `config.set` batch. Instead: a "plain folder" is an absolute path with no `{` or `}`; it is accepted and resolved as `<folder>/{repo}/{branch}`. Templates that contain braces still need `{branch}`, `{session}` or `{task}`. `worktrees.location = custom` with an empty `custom_path` is a pending, non-error state that resolves as `in-repo` without a warning, so the two keys can be set in either order (S1, `registry.rs` edit path and `layers.rs` drop-invalid). Tests also cover `agent_folders` and the inside-repository refusal (`worktrees.rs`) with a suffix-resolved folder.
+- G9: filesystem checks (file exists, server binary) run only when a value is written, never when layers load; an unrelated key stays editable when the file is missing (test). `api.set` writes all its keys or none (test). The `listen_ip`/`expose` checks now also apply through `config.set` (a security fix; note it in the PR). `workspaces.root` already routes through `workspaces.move`: add a test only.
+- S5 edits `crates/imperium-core/src/rpc.rs` dispatch only if needed, after S1 (edge exists).
+- One protocol minor bump for this branch, in one node; keep `snapshots/methods.txt` edits in that node.
 
 ## Node S1: one worktree-location resolver and the migration
 
