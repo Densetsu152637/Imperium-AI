@@ -1033,7 +1033,12 @@ async fn web_fetches_of_a_step_overlap_and_come_back_in_call_order() {
         }),
     ))
     .await;
-    let results = run_web(&site, "web_fetch", |n| json!({"url": format!("{site}/page/{n}")})).await;
+    let results = run_web(
+        &site,
+        "web_fetch",
+        |n| json!({"url": format!("{site}/page/{n}")}),
+    )
+    .await;
     assert_eq!(flight.peak.load(Ordering::SeqCst), 3);
     let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["w1", "w2", "w3"]);
@@ -1062,7 +1067,12 @@ async fn web_searches_of_a_step_overlap_and_come_back_in_call_order() {
         ),
     ))
     .await;
-    let results = run_web(&site, "web_search", |n| json!({"query": format!("topic{n}")})).await;
+    let results = run_web(
+        &site,
+        "web_search",
+        |n| json!({"query": format!("topic{n}")}),
+    )
+    .await;
     assert_eq!(flight.peak.load(Ordering::SeqCst), 3);
     let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
     assert_eq!(ids, ["w1", "w2", "w3"]);
