@@ -495,14 +495,27 @@ You review code. Report only problems you can point to ...
 
 - **Fields.** `name` (required, kebab-case) and `description` (required: when to use it) must be
   set, and the body must not be empty, or the file is skipped with a notice. `tools` is a comma
-  list or a YAML list; `model` is a model id or spec, or `inherit`. Any other key (`color`,
-  `skills`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
+  list or a YAML list; `model` is a model id or spec, or `inherit`; `skills` is a comma list or a
+  YAML list of skill names, each loaded through the skill loader when the agent starts (see
+  below). Any other key (`color`, `hooks`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
   these files use (plain, quoted and block scalars, block and inline lists); malformed YAML skips
   the file with a notice.
 - **Sources, lowest precedence first, by name:** plugins' `agents/`, the user's
   `<config>/agents/`, the project's `.claude/agents/`, the project's `.imperium/agents/` (a
   later source replaces an earlier agent of the same name; two files of one folder with one name
   keep the first by path). Files are found up to three folders deep, `.md` only, at most 64 KiB.
+- **Workflow packs' agents are namespaced.** A pack's `agents/` folder (origin `pack:<name>`,
+  lowest precedence of all) is an agent source whose agents are named like its skills: with the
+  manifest's `skills_prefix` they are `<prefix>:<name>` (Imperium Doctrine's 14 agents:
+  `doctrine:critic`, `doctrine:implementer`, ...). `spawn_agent` accepts the full name, and the
+  bare name while exactly one agent has it: a user's or project's `critic` wins `critic` and
+  leaves `doctrine:critic` reachable by its full name; a bare name shared by several namespaced
+  agents finds none. The root's index lists full names. A pack without a prefix has bare names.
+- **`skills` are preloaded.** Each skill an agent file lists is loaded when the session loads
+  the agent (a pack's skills through the pack's skill loader, served as the `leaf` role is
+  served, so what is for the root agent only is refused) and its text follows the file's body
+  under `## Preloaded skill: <name>`, so it is in the agent's first request. A skill that cannot
+  be loaded is left out with a notice.
 - **Project files are repository content.** A project's agent files are read only when the
   project is in `mcp.trusted_projects`, the same trust that starts a project's `.mcp.json`
   servers ([10](10-configuration.md)); otherwise one notice per folder says how many files

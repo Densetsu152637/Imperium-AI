@@ -158,9 +158,36 @@ impl Extensions {
         ))
     }
 
-    /// The named subagent called `name`.
+    /// The named subagent called `name`: a full name (`doctrine:critic`) or a bare name that no
+    /// other agent shares in full; a user's `critic` therefore wins the bare name and leaves
+    /// `doctrine:critic` reachable by its full name (see [`agents::find`]).
     pub fn agent(&self, name: &str) -> Option<&AgentDef> {
-        self.agents.iter().find(|agent| agent.name == name)
+        agents::find(&self.agents, name)
+    }
+
+    /// Adds the agents of `folders` (workflow packs' `agents/`, namespaced by each pack's
+    /// prefix) at the lowest precedence: an agent the user, a plugin or a project defines under
+    /// the same full name replaces one of a pack. Problems go to `notices`.
+    /// Each pack agent starts with the skills its file lists, loaded with `load_skill` (the
+    /// pack's skill loader).
+    pub fn add_pack_agents(
+        &mut self,
+        folders: &[AgentFolder],
+        load_skill: &dyn Fn(&str) -> Result<String, String>,
+    ) {
+        let (found, mut notices) = agents::discover(folders);
+        self.notices.append(&mut notices);
+        let mut merged = found;
+        for agent in &mut merged {
+            self.notices.append(&mut agent.preload_skills(load_skill));
+        }
+        for agent in std::mem::take(&mut self.agents) {
+            let full = agent.full_name();
+            merged.retain(|pack| pack.full_name() != full);
+            merged.push(agent);
+        }
+        merged.sort_by_key(AgentDef::full_name);
+        self.agents = merged;
     }
 
     /// The skills of the plugin folders in `dirs` (each a plugin, or a folder of plugins) and
