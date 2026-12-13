@@ -169,6 +169,9 @@ pub struct LaunchSpec {
     pub gpu_memory_utilization: f64,
     /// The draft model for speculative decoding (llama.cpp only).
     pub draft: Option<DraftSpec>,
+    /// The planner's memory estimate for the server (weights, KV cache, overhead, draft and the
+    /// prompt cache), from which its cap is sized ([`crate::caps`]); 0 when unknown.
+    pub estimate_bytes: u64,
     pub extra_args: Vec<String>,
 }
 
@@ -200,6 +203,7 @@ impl PartialEq for LaunchSpec {
             && self.slot_save_path == other.slot_save_path
             && self.gpu_memory_utilization == other.gpu_memory_utilization
             && self.draft == other.draft
+            && self.estimate_bytes == other.estimate_bytes
             && self.extra_args == other.extra_args
     }
 }
@@ -280,6 +284,17 @@ pub struct LaunchError {
 
 impl LaunchError {
     pub fn timed_out(message: String) -> Self {
+        LaunchError {
+            message,
+            timed_out: true,
+        }
+    }
+}
+
+impl LaunchError {
+    /// The caps refused the start (`limits.models.mode = "enforce"` with nothing to enforce
+    /// with): the same start is refused again, so it is not retried.
+    pub fn refused(message: String) -> Self {
         LaunchError {
             message,
             timed_out: true,
@@ -3309,6 +3324,7 @@ impl Supervisor {
             flash_attn: launch.flash_attn.clone(),
             cache_ram_mb,
             slot_save_path: files.map(|files| lock(files).dir().to_path_buf()),
+            estimate_bytes: placement.required_bytes + cache_bytes,
             extra_args,
         };
         {
@@ -4913,6 +4929,7 @@ mod tests {
     #[test]
     fn launch_arguments_carry_the_plan() {
         let spec = LaunchSpec {
+            estimate_bytes: 0,
             cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
@@ -4940,6 +4957,7 @@ mod tests {
         );
         assert!(!args.contains("--device"), "{args}");
         let lane = LaunchSpec {
+            estimate_bytes: 0,
             gpu_layers: 0,
             cpu_only: true,
             ..spec.clone()
@@ -4958,6 +4976,7 @@ mod tests {
         assert!(args.contains("--slot-save-path slots"), "{args}");
         assert!(args.ends_with("--mmproj proj.gguf --n-cpu-moe 4"), "{args}");
         let vllm = LaunchSpec {
+            estimate_bytes: 0,
             backend: Arc::new(Vllm::default()),
             format: Format::Safetensors,
             model_path: PathBuf::from("/models/Qwen3-8B"),
@@ -5002,6 +5021,7 @@ mod tests {
     #[test]
     fn llama_server_shares_one_kv_pool() {
         let spec = LaunchSpec {
+            estimate_bytes: 0,
             cpu_moe_layers: 0,
             draft: None,
             backend: Arc::new(LlamaCpp::default()),
@@ -5032,6 +5052,7 @@ mod tests {
         );
         // With the whole pool as the context the cap cannot bind, so it is left out.
         let whole = LaunchSpec {
+            estimate_bytes: 0,
             context: 32768,
             ..spec.clone()
         };
@@ -5043,6 +5064,7 @@ mod tests {
         );
         // vLLM takes the per-session context and the slots; it has no pool.
         let vllm = LaunchSpec {
+            estimate_bytes: 0,
             backend: Arc::new(Vllm::default()),
             format: Format::Safetensors,
             ..spec
@@ -5665,6 +5687,7 @@ mod tests {
     #[test]
     fn draft_flags_are_passed_only_when_a_draft_is_configured() {
         let spec = LaunchSpec {
+            estimate_bytes: 0,
             cpu_moe_layers: 0,
             backend: Arc::new(LlamaCpp::default()),
             format: Format::Gguf,
@@ -5691,6 +5714,7 @@ mod tests {
             "{plain}"
         );
         let drafted = LaunchSpec {
+            estimate_bytes: 0,
             draft: Some(DraftSpec {
                 path: PathBuf::from("d.gguf"),
                 max: Some(8),
@@ -5743,12 +5767,14 @@ mod tests {
                 .any(|n| n == "LLAMA_ARG_HOST" || n == "LLAMA_ARG_SPEC_NGRAM")
         );
         let vllm = LaunchSpec {
+            estimate_bytes: 0,
             backend: Arc::new(Vllm::default()),
             ..spec.clone()
         };
         assert!(backend::scrubbed_env(&vllm).is_empty());
         // Unset parameters leave llama.cpp's own defaults.
         let bare = LaunchSpec {
+            estimate_bytes: 0,
             draft: Some(DraftSpec {
                 path: PathBuf::from("d.gguf"),
                 max: None,
