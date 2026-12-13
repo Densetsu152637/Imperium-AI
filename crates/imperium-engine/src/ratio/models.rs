@@ -132,6 +132,17 @@ pub trait UsageSink: Send + Sync {
     fn charge_call(&self, spec: &str, usage: &Usage, _duration: std::time::Duration) {
         self.charge(spec, usage);
     }
+    /// [`charge_call`](Self::charge_call) that also names the model id the call went to, which
+    /// it calls unless a sink wants the id too.
+    fn charge_model_call(
+        &self,
+        spec: &str,
+        _model_id: &str,
+        usage: &Usage,
+        duration: std::time::Duration,
+    ) {
+        self.charge_call(spec, usage, duration);
+    }
 }
 
 /// Resolves at `at`, or never. Only polled inside a task on Imperium's runtime.
@@ -320,6 +331,7 @@ pub(super) fn start(
 struct Charge {
     sink: Option<Arc<dyn UsageSink>>,
     spec: String,
+    model_id: String,
     card: Card,
     input: u64,
     counts: Arc<Counts>,
@@ -344,7 +356,7 @@ impl Charge {
         }
         self.done = true;
         if let Some(sink) = &self.sink {
-            sink.charge_call(&self.spec, usage, self.started.elapsed());
+            sink.charge_model_call(&self.spec, &self.model_id, usage, self.started.elapsed());
         }
     }
 }
@@ -373,6 +385,7 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
     let mut charged = Charge {
         sink: req.usage.clone(),
         spec: req.entry.spec.clone(),
+        model_id: req.entry.model_id.clone(),
         card: req.entry.card,
         input: req.input_estimate,
         counts: Arc::clone(&counts),

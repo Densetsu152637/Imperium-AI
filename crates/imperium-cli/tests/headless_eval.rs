@@ -2318,6 +2318,48 @@ pub harness turn(turn: Turn) -> Reply
 }
 "#;
 
+/// A `--model-alias` to another model of the endpoint is priced from that model's own card, not
+/// the run's: the run's prices apply to its own model only.
+#[tokio::test]
+async fn a_model_alias_to_another_model_is_not_priced_as_the_runs_model() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("probe.ratio");
+    std::fs::write(&file, PROBE).unwrap();
+    let file_arg = file.display().to_string();
+    let cost_with = |target: String| {
+        let (daemon, file_arg) = (&daemon, file_arg.clone());
+        async move {
+            let (url, _) = endpoint(vec![text_body("yes")]).await;
+            let alias = format!("princeps={}", target.replace("{url}", &url));
+            let workspace = tempfile::tempdir().unwrap();
+            let list = run_args(
+                "Is it on?",
+                workspace.path(),
+                &url,
+                &[
+                    "--json",
+                    "--harness",
+                    &file_arg,
+                    "--model-alias",
+                    &alias,
+                    "--price-in",
+                    "1",
+                    "--price-out",
+                    "2",
+                ],
+            );
+            let out = try_run(daemon, &list).await.expect("runs").json;
+            assert_eq!(out["final_reply"], "yes", "{out:#}");
+            out["ledger"]["total"]["cost_usd"].as_f64().unwrap()
+        }
+    };
+    let own = cost_with("root".to_owned()).await;
+    assert!(own > 0.0, "the run's own model is priced: {own}");
+    let other = cost_with("{url}-other".to_owned()).await;
+    assert_eq!(other, 0.0, "another model has no price of the run's");
+}
+
 /// Runs the harness file `path` and returns the run's JSON.
 async fn run_file(daemon: &Daemon, url: &str, path: &std::path::Path) -> anyhow::Result<Value> {
     let workspace = tempfile::tempdir().unwrap();
@@ -2660,7 +2702,9 @@ async fn a_run_with_a_profile_that_sets_a_model_says_it_is_not_applied() {
     assert_eq!(out["final_reply"], "hi", "{out:#}");
     let notices = out["notices"].to_string();
     assert!(
-        notices.contains("sets the model other:big, which a run does not apply"),
+        notices.contains(
+            "The profile pinned sets the model other:big, which a run does not apply: it runs on              the model --model names"
+        ),
         "{notices}"
     );
 }

@@ -128,11 +128,18 @@ impl UsageSink for Spent {
         total.cost += usage.cost;
     }
 
-    fn charge_call(&self, spec: &str, usage: &RatioUsage, duration: std::time::Duration) {
+    fn charge_model_call(
+        &self,
+        spec: &str,
+        model_id: &str,
+        usage: &RatioUsage,
+        duration: std::time::Duration,
+    ) {
         self.charge(spec, usage);
         if let Some(observer) = &self.observer {
             observer.model_call_completed(
                 spec,
+                model_id,
                 usage,
                 u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
             );
@@ -214,7 +221,14 @@ pub(crate) async fn run(
                         spec: side.spec.clone(),
                         client: Arc::clone(&side.client),
                         location,
-                        card,
+                        // Its own card: the run's prices and window are its own model's, which
+                        // this one is not.
+                        card: Card {
+                            max_output: None,
+                            window: None,
+                            prices: None,
+                            ..card
+                        },
                     });
                 }
                 aliases.insert(name.clone(), id.clone());

@@ -1524,9 +1524,11 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
 - **Per-call usage.** A harness turn emits a `model_call_completed` for each model call any of
   its frames makes (also a cancelled or failed one), priced with the session model's prices,
   which every call of the harness reaches, besides the turn's total in `turn_completed`.
-- **Not yet.** An alias that names another model is still priced as the session's model (the
-  call goes to the session's model today). `--print-prompt --harness emperor` waits for a Ratio
-  release that finds an entry by package (Emperor is refused until then).
+  A `--model-alias` to another model of the run's endpoint is priced from that model's own card,
+  which holds no prices (the run's `--price-in` and `--price-out` are the run's own model's): its
+  calls add no cost to the ledger or to `model_call_completed`, and a cost ceiling refuses it.
+- **Not yet.** `--print-prompt --harness emperor` waits for a Ratio release that finds an entry
+  by package (Emperor is refused until then).
 - **Read-only methods.** `harnesses.list` (packages with source, hash, whether it runs or is
   replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).

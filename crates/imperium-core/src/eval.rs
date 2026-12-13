@@ -168,6 +168,16 @@ impl Prepared {
         let variant = Arc::clone(&self.run.variant);
         let extra_body = self.extra_body.clone();
         let (placeholders, pricing, preview) = (self.placeholders, self.pricing, self.preview);
+        // An alias to another model of the endpoint is priced from that model's own card, and
+        // the run has no prices for it: only the run's own model is priced.
+        let unpriced: Arc<[String]> = self
+            .aliases
+            .values()
+            .flatten()
+            .filter(|id| **id != self.model.model)
+            .cloned()
+            .collect();
+        let cloud_unpriced = Arc::clone(&unpriced);
         // A session of the run that reaches an Imperium Cloud model (a subagent routed to one) is
         // recorded and held to the ceilings like any other call, never made around them.
         let (cloud_record, cloud_variant) = (Arc::clone(&record), Arc::clone(&variant));
@@ -180,6 +190,7 @@ impl Prepared {
                 variant: Arc::clone(&cloud_variant),
                 placeholders,
                 pricing,
+                unpriced: cloud_unpriced.clone(),
             })
         });
         clients.register("openai", move |http, endpoint| {
@@ -193,6 +204,7 @@ impl Prepared {
                 variant: Arc::clone(&variant),
                 placeholders,
                 pricing,
+                unpriced: Arc::clone(&unpriced),
             })
         });
         clients

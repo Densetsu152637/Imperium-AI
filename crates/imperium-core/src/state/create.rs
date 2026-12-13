@@ -949,7 +949,7 @@ impl DaemonState {
                             agent.model.as_deref().filter(|wanted| *wanted != "inherit")
                     {
                         notices.push(format!(
-                            "The profile {} sets the model {wanted}, which a run does not apply:                              it runs on the model --model names",
+                            "The profile {} sets the model {wanted}, which a run does not apply: it runs on the model --model names",
                             agent.name
                         ));
                     }

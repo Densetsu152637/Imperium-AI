@@ -76,15 +76,33 @@ const TAPE_KEY: &str = "imperium.ratio.tape-key";
 ///
 /// When the secret store cannot be read or written, or holds a malformed key.
 pub fn user_tape_key(secrets: &dyn SecretStore) -> Result<[u8; 32], String> {
+    // The first use creates the key: one creator at a time in this process, and the key read
+    // back after it is stored, so a creator in another process that stored first wins and every
+    // tape digests under the one key that stayed.
+    static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let name = secret(TAPE_KEY.to_owned())?;
-    if let Some(stored) = secrets.load(&name).map_err(|e| e.to_string())? {
-        return decode_hex(&stored).ok_or_else(|| "the Ratio tape key is malformed".to_owned());
+    let read = || -> Result<Option<[u8; 32]>, String> {
+        match secrets.load(&name).map_err(|e| e.to_string())? {
+            Some(stored) => decode_hex(&stored)
+                .map(Some)
+                .ok_or_else(|| "the Ratio tape key is malformed".to_owned()),
+            None => Ok(None),
+        }
+    };
+    if let Some(key) = read()? {
+        return Ok(key);
+    }
+    let _creating = CREATING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(key) = read()? {
+        return Ok(key);
     }
     let (key, _) = Keys::fresh()?;
     secrets
         .store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))
         .map_err(|e| e.to_string())?;
-    Ok(key)
+    Ok(read()?.unwrap_or(key))
 }
 
 /// Removes what the secret store holds for a session's Ratio state (when it is deleted).
@@ -202,6 +220,23 @@ mod tests {
             session_keys(&secrets, "s1-abc").unwrap().redact(),
             first.redact()
         );
+    }
+
+    /// Sessions that start together on a fresh store make the user's tape key once.
+    #[test]
+    fn the_users_tape_key_is_made_once_when_sessions_start_together() {
+        let secrets = Arc::new(MemorySecrets::new());
+        let keys: Vec<[u8; 32]> = (0..8)
+            .map(|_| {
+                let secrets = Arc::clone(&secrets);
+                std::thread::spawn(move || user_tape_key(secrets.as_ref()).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(keys.iter().all(|key| *key == keys[0]), "one key: {keys:?}");
+        assert_eq!(user_tape_key(secrets.as_ref()).unwrap(), keys[0]);
     }
 
     /// RatioHost stage 4 (carried from 1c): tapes name a labelled value under the user's key,

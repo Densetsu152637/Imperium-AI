@@ -217,6 +217,7 @@ impl Agent {
             shared: Arc::clone(&self.shared),
             agent: self.id.clone(),
             pricing: model.pricing,
+            model: model.model.clone(),
         });
         let system = match self.messages.first() {
             Some(ChatMessage::System { content }) => content.clone(),
@@ -1542,6 +1543,8 @@ struct RatioEvents {
     agent: String,
     /// The prices of the turn's model, which every call of the harness reaches.
     pricing: Option<imperium_api::Pricing>,
+    /// The id of the turn's model: only a call to it is priced with `pricing`.
+    model: String,
 }
 
 impl crate::ratio::TextSink for RatioEvents {
@@ -1585,7 +1588,13 @@ impl crate::ratio::Observer for RatioEvents {
         );
     }
 
-    fn model_call_completed(&self, spec: &str, usage: &::ratio::host::Usage, duration_ms: u64) {
+    fn model_call_completed(
+        &self,
+        spec: &str,
+        model_id: &str,
+        usage: &::ratio::host::Usage,
+        duration_ms: u64,
+    ) {
         let usage = Usage {
             prompt_tokens: usage.input_tokens,
             completion_tokens: usage.output_tokens,
@@ -1602,7 +1611,7 @@ impl crate::ratio::Observer for RatioEvents {
                 queue_wait_ms: None,
                 time_to_first_token_ms: None,
                 tokens_per_sec: None,
-                cost_usd: usage.cost(self.pricing.as_ref()),
+                cost_usd: usage.cost(self.pricing.as_ref().filter(|_| model_id == self.model)),
                 cost_currency: None,
             },
         );
