@@ -199,6 +199,31 @@ impl<'de> Deserialize<'de> for CpuMoeLayers {
     }
 }
 
+/// The expert offload a model's `extra_args` set themselves, the last one counting:
+/// `--n-cpu-moe N` / `-ncmoe N` (also written `=N`) as that many layers, `--cpu-moe` / `-cmoe`
+/// as every layer. `None` when they set none, or the count does not read.
+pub fn user_cpu_moe(args: &[String]) -> Option<CpuMoeLayers> {
+    let mut found = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--n-cpu-moe" | "-ncmoe" => {
+                let value = inline.or_else(|| args.next().cloned());
+                if let Some(layers) = value.and_then(|value| value.trim().parse::<u32>().ok()) {
+                    found = Some(CpuMoeLayers::from(layers));
+                }
+            }
+            "--cpu-moe" | "-cmoe" => found = Some(CpuMoeLayers::Layers(u32::MAX)),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// KV cache types `llama-server` accepts for `--cache-type-k` and `--cache-type-v`.
 pub const CACHE_TYPES: [&str; 9] = [
     "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1",
@@ -463,7 +488,9 @@ impl LlamaCppSettings {
             cache_type_v: own.cache_type_v.unwrap_or_else(|| self.cache_type.clone()),
             flash_attn: own.flash_attn.unwrap_or_else(|| self.flash_attn.clone()),
             max_gpu_layers: own.max_gpu_layers,
-            cpu_moe_layers: own.cpu_moe_layers.unwrap_or_default(),
+            // The user's own flag in `extra_args` wins, and the scheduler then keeps it.
+            cpu_moe_layers: user_cpu_moe(&extra_args)
+                .unwrap_or_else(|| own.cpu_moe_layers.unwrap_or_default()),
             max_wait_s: own.max_wait_s.or(row.max_wait_s).unwrap_or(default_wait),
             max_output_tokens: own.max_output_tokens.unwrap_or(self.max_output_tokens),
             extra_args,
@@ -1494,6 +1521,37 @@ cpu_moe_layers = 0
             Ok(crate::CpuMoeLayers::Auto)
         );
         assert!(crate::CpuMoeLayers::parse("some").is_err());
+        // The user's own flag in extra_args is the count used everywhere.
+        let own = config(&[(
+            user(),
+            r#"
+[runtime.llamacpp.models."E"]
+cpu_moe_layers = "auto"
+extra_args = ["--n-cpu-moe", "8"]
+[runtime.llamacpp.models."F"]
+extra_args = ["-cmoe"]
+[runtime.llamacpp.models."G"]
+extra_args = ["--n-cpu-moe=5", "--threads", "8"]
+"#,
+        )])
+        .settings()
+        .unwrap();
+        assert_eq!(
+            own.launch_of("E").cpu_moe_layers,
+            crate::CpuMoeLayers::Layers(8)
+        );
+        assert_eq!(
+            own.launch_of("F").cpu_moe_layers,
+            crate::CpuMoeLayers::Layers(u32::MAX)
+        );
+        assert_eq!(
+            own.launch_of("G").cpu_moe_layers,
+            crate::CpuMoeLayers::Layers(5)
+        );
+        assert_eq!(
+            super::user_cpu_moe(&["--n-cpu-moe".into(), "x".into()]),
+            None
+        );
     }
 
     #[test]

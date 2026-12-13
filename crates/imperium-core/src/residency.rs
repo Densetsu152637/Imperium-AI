@@ -866,6 +866,49 @@ mod tests {
         );
     }
 
+    /// A model whose own `extra_args` fix `--n-cpu-moe` keeps that split: the plan, the
+    /// reported placement and every restart use it, and no move is an expert move.
+    #[tokio::test]
+    async fn a_users_own_n_cpu_moe_is_the_split_and_is_never_moved() {
+        let launcher = Arc::new(FakeLauncher::default());
+        let mut config = settings(900);
+        config.context = ContextLimit::Auto;
+        config.models.insert(
+            "m".into(),
+            LocalModelSettings {
+                extra_args: Some(vec!["--n-cpu-moe".into(), "4".into()]),
+                ..LocalModelSettings::default()
+            },
+        );
+        let supervisor = Supervisor::start(
+            vec![moe("m")],
+            config,
+            Runtimes::default(),
+            &machine(10, 32),
+            launcher,
+        );
+        let mut moves = supervisor.moves();
+        drop(supervisor.acquire("m", "s/root").await.unwrap());
+        assert_eq!(supervisor.loaded()[0].cpu_moe_layers, 4);
+        let before = supervisor.loaded()[0].pool_tokens;
+        // What a bigger pool would do is not an expert move: the split is the user's.
+        assert_eq!(supervisor.split_change("m", 4, before * 4), None);
+        let big = LocalRequest {
+            prompt_tokens: Some(20_000),
+            ..LocalRequest::default()
+        };
+        drop(supervisor.acquire_with("m", "s/root", big).await.unwrap());
+        assert_eq!(supervisor.loaded()[0].cpu_moe_layers, 4);
+        let seen = drain(&mut moves);
+        assert!(
+            !seen.iter().any(|(_, reason)| matches!(
+                reason,
+                Reason::ExpertsToRam | Reason::ExpertsToGpu
+            )),
+            "{seen:?}"
+        );
+    }
+
     /// A dense model never gets experts in RAM: its pool grows as before.
     #[tokio::test]
     async fn a_dense_model_never_moves_experts() {

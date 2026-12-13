@@ -1496,8 +1496,10 @@ scheduler decides it as part of its plan:
   is applied while it runs with that split.
 - **Setting.** `cpu_moe_layers` per model (`[runtime.llamacpp.models."<id>"]`, and
   `LocalLaunchSettings.cpu_moe_layers` in `models.set_config`): `"auto"` (the default, the
-  above), `"off"`, or a fixed number. A `--n-cpu-moe` or `--cpu-moe` in the model's
-  `extra_args` wins over it. `models.local` rows and `models.config` report the planned split
+  above), `"off"`, or a fixed number. A `--n-cpu-moe N` (or `-ncmoe N`) in the model's
+  `extra_args` wins over it as a fixed `N`, and `--cpu-moe` (or `-cmoe`) as every layer: the
+  planner, the reported placement and calibration use that count, and the scheduler never moves
+  it. `models.local` rows and `models.config` report the planned split
   (`cpu_moe_layers`) and the expert sizes (`expert_bytes`, `expert_layers`, and on rows
   `expert_first_layer`); `models.hf_files` and `models.recommend` give the fit
   `gpu_experts_in_ram` with `cpu_moe_layers` when the model fits only that way, ranked between
