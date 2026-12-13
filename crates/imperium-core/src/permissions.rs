@@ -694,7 +694,8 @@ pub(crate) fn precedence_notice(
         return None;
     }
     Some(format!(
-        "Permission rules are now decided as Claude Code decides them: deny, then ask, then          allow, across every scope. These calls now ask or are refused where they used to run: {}",
+        "Permission rules are now decided as Claude Code decides them: deny, then ask, then \
+         allow, across every scope. These calls now ask or are refused where they used to run: {}",
         found.join("; ")
     ))
 }

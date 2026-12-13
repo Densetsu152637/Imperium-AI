@@ -294,6 +294,190 @@ fn path_bypasses_stay_out_of_the_set() {
     }
 }
 
+/// Flags are read from a list per command, exactly: an abbreviation GNU would accept, a value in
+/// the next word, a flag that names a file or writes one, and an unknown `--x=` keep the line out.
+#[test]
+fn flags_off_a_commands_list_keep_it_out_of_the_set() {
+    let machine = Machine::new();
+    std::fs::create_dir_all(machine.work.join("emptydir")).unwrap();
+    let on = machine.permissions(true);
+    let key = slashes(&machine.home.join(".ssh/id_ed25519"));
+    let bashrc = slashes(&machine.home.join(".bashrc"));
+    let mut lines = vec![
+        "grep --recur . ~".to_string(),
+        "grep --recursiv token ~".into(),
+        "grep --directories recurse . ~".into(),
+        "grep --directories=recurse . ~".into(),
+        "grep --dir=recurse . ~".into(),
+        "grep -d rec . ~".into(),
+        "grep -drecurse . ~".into(),
+        "grep -D read . ~".into(),
+        "grep --exclude-from=x token src".into(),
+        "diff --recur -N ~ emptydir".into(),
+        // A value some build does not take from the next word: that word is a path there.
+        format!("diff -c {key} README.md"),
+        format!("grep -C x {key} README.md"),
+        format!("grep --context x {key} README.md"),
+        "ls -T ~/.ssh".into(),
+        "ls -I x ~/.ssh".into(),
+        format!("du -t 1 {key}"),
+        "diff -rN ~ emptydir".into(),
+        format!("diff --from={key} README.md"),
+        format!("diff --from-file={key} README.md"),
+        format!("diff --to-file={key} README.md"),
+        "diff -l README.md other-facts.md".into(),
+        format!("wc --files0={key}"),
+        format!("wc --files0-from={key}"),
+        format!("du --files0={key}"),
+        format!("sort --files0={key}"),
+        format!("file --files={key}"),
+        format!("file -f {key}"),
+        format!("sort --o={bashrc} README.md"),
+        format!("sort --output={bashrc} README.md"),
+        format!("sort -o {bashrc} README.md"),
+        format!("sort -bo{bashrc} README.md"),
+        "sort --compress=sh -S 1K README.md".into(),
+        "sort --compress-program=sh README.md".into(),
+        "sort -T /tmp README.md".into(),
+        "ls --recur ~".into(),
+        "ls --recursive ~".into(),
+        "dir --recursive ~".into(),
+        "dir -R ~".into(),
+        "tail --follow README.md".into(),
+        "tail --fol README.md".into(),
+        "head --lines 5 --unknown README.md".into(),
+        "cat --unknown=x README.md".into(),
+        "cat --show-all=x README.md".into(),
+        "tree -o out.txt".into(),
+        "tree --fromfile list.txt".into(),
+        "find . -files0-from list.txt".into(),
+        "find . -newer x".into(),
+        "find . -fls out.txt".into(),
+        "find . -fprint0 out.txt".into(),
+        format!("findstr /d:{} key *", slashes(&machine.home.join(".ssh"))),
+        "findstr /f:list.txt key".into(),
+    ];
+    // `cmd`'s reading: an unknown slash flag keeps Windows' own programs out.
+    lines.extend(["where /r . x".into(), "sort /o out.txt README.md".into()]);
+    for line in &lines {
+        assert_eq!(decision(&on, line), ASK, "{line}");
+    }
+}
+
+/// A word that may expand keeps a line out wherever it stands, not only in a path: an
+/// environment variable's value would be printed without a prompt.
+#[test]
+fn a_word_that_expands_keeps_the_line_out_anywhere() {
+    let machine = Machine::new();
+    let on = machine.permissions(true);
+    let mut lines = vec![
+        "basename \"$GITHUB_TOKEN\"",
+        "dirname $GITHUB_TOKEN",
+        "date \"+$OPENAI_API_KEY\"",
+        "stat -c \"$AWS_SECRET_ACCESS_KEY\" .",
+        "git log -1 --format=\"$X\"",
+        "head -n \"$X\" README.md",
+        "grep \"${TOKEN}\" README.md",
+        "tr a \"$X\"",
+        "uname `id`",
+        "cut -d \"$X\" -f 1 README.md",
+        "which $SHELL",
+    ];
+    // `cmd` expands `%VAR%` even inside double quotes, and `!VAR!` with delayed expansion.
+    if cfg!(windows) {
+        lines.extend([
+            "echo \"%GITHUB_TOKEN%\"",
+            "echo %GITHUB_TOKEN%",
+            "echo !GITHUB_TOKEN!",
+            "cat %USERPROFILE%",
+            "where $env:PATH",
+        ]);
+    }
+    for line in lines {
+        assert_eq!(decision(&on, line), ASK, "{line}");
+    }
+}
+
+/// `git`'s subcommands have their own flag lists: a flag naming a file to read or write, or
+/// running a program, keeps the line out.
+#[test]
+fn git_flags_that_name_files_or_run_programs_are_not_in_the_set() {
+    let machine = Machine::new();
+    let on = machine.permissions(true);
+    let key = slashes(&machine.home.join(".ssh/id_ed25519"));
+    for line in [
+        format!("git blame --contents={key} README.md"),
+        format!("git blame --contents {key} README.md"),
+        format!("git blame --cont={key} README.md"),
+        "git blame -S revs.txt README.md".to_string(),
+        "git blame --ignore-revs-file=revs.txt README.md".into(),
+        "git diff --output=out.txt".into(),
+        "git diff --out=out.txt".into(),
+        "git log -p --output=out.txt".into(),
+        "git diff -Oorder.txt".into(),
+        "git diff --ext-diff".into(),
+        "git show --textconv HEAD".into(),
+        "git log --show-signature".into(),
+        "git log -L 1,2:README.md".into(),
+        "git ls-files -X exclude.txt".into(),
+        "git ls-files --exclude-from=exclude.txt".into(),
+        "git status --unknown".into(),
+        "git stash show --output=x".into(),
+        "git branch -D main".into(),
+        "git tag -d v1".into(),
+        format!("git diff --no-index README.md {key}"),
+    ] {
+        assert!(asks(decision(&on, &line)), "{line}");
+    }
+}
+
+/// The lists still hold the flags read-only work uses.
+#[test]
+fn listed_flags_keep_a_line_in_the_set() {
+    let machine = Machine::new();
+    let on = machine.permissions(true);
+    for line in [
+        "grep -rn main src",
+        "grep -i --include=*.rs -r main src",
+        "grep -e main -e fn src/a.rs",
+        "grep -A 2 -B1 main src/a.rs",
+        "ls -la src",
+        "ls --color=auto -1 src",
+        "tail -n +2 README.md",
+        "head -5 README.md",
+        "sort -k 2 -t , README.md",
+        "sort -rn README.md",
+        "cut -d , -f 1 README.md",
+        "diff -u README.md other-facts.md",
+        "wc -lw README.md",
+        "find src -type f -name '*.rs' -print",
+        "git log -n 3 --stat",
+        "git diff --cached --name-only",
+        "git show HEAD --stat",
+        "git blame -L 1,2 README.md",
+        "git branch -vv",
+        "git branch --list feat*",
+        "git rev-parse --abbrev-ref HEAD",
+        "git ls-files -m",
+        "git stash list",
+    ] {
+        assert_eq!(decision(&on, line), RUN, "{line}");
+    }
+}
+
+/// `cmd`'s `tree /f` walks the working directory: `/f` is a flag, not the folder `C:\f`.
+#[cfg(windows)]
+#[test]
+fn windows_tree_reads_slash_flags_as_flags() {
+    let machine = Machine::new();
+    let on = machine.permissions(true);
+    // From the home folder, above `~/.ssh`.
+    assert_eq!(decision(&on, "cd .. && tree /f"), ASK);
+    assert_eq!(decision(&on, "cd .. && tree /a /f"), ASK);
+    assert_eq!(decision(&on, "tree /f src"), RUN);
+    assert_eq!(decision(&on, "tree /x"), ASK);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_symbolic_link_to_a_secret_is_resolved_before_the_check() {
@@ -329,13 +513,100 @@ fn a_junction_or_file_symlink_to_a_secret_is_resolved_before_the_check() {
     assert_eq!(decision(&on, "type keys\\id_ed25519"), ASK);
     assert_eq!(decision(&on, "dir keys"), ASK);
     assert_eq!(decision(&on, "findstr /s key *"), ASK);
-    // A file symbolic link needs the privilege (or developer mode), which CI's runner has.
+}
+
+/// A file symbolic link needs the create-symbolic-link privilege (or developer mode), which CI's
+/// runner has; without it the test says it skipped.
+#[cfg(windows)]
+#[test]
+fn a_windows_file_symlink_to_a_secret_is_resolved_before_the_check() {
+    let machine = Machine::new();
+    let on = machine.permissions(true);
     match std::os::windows::fs::symlink_file(
         machine.home.join(".ssh/id_ed25519"),
         machine.work.join("link"),
     ) {
-        Ok(()) => assert_eq!(decision(&on, "cat link"), ASK),
-        Err(error) => eprintln!("file symbolic links are not available here: {error}"),
+        Ok(()) => {
+            assert_eq!(decision(&on, "cat link"), ASK);
+            assert_eq!(decision(&on, "type link"), ASK);
+            eprintln!("RAN: file symbolic link checked");
+        }
+        Err(error) => eprintln!("SKIPPED: file symbolic links are not available here: {error}"),
+    }
+}
+
+/// With redirect targets checked, an allowed line that writes through a dangling link (whose
+/// target outside the working directory does not exist yet) asks: the link's name is not
+/// where the write lands.
+fn a_redirect_through_a_dangling_link_asks(machine: &Machine) {
+    let permissions = Permissions::default()
+        .with_working_dir(&slashes(&machine.work), true)
+        .with_home(&slashes(&machine.home))
+        .with_user_lists(SharedLists::new(lists(&["Bash(echo *)"], &[], &[])))
+        .with_opt_ins(OptIns {
+            read_only_commands: true,
+            check_redirect_targets: true,
+        });
+    assert_eq!(decision(&permissions, "echo key > plain.log"), RUN);
+    assert_eq!(decision(&permissions, "echo key > out.log"), ASK);
+    assert_eq!(
+        decision(&permissions, "echo key > keys2/authorized_keys"),
+        ASK
+    );
+    // Nor is a path through one in the read-only set.
+    assert_eq!(decision(&permissions, "cat keys2/authorized_keys"), ASK);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_does_not_pass_the_redirect_check() {
+    let machine = Machine::new();
+    std::os::unix::fs::symlink(
+        machine.home.join(".ssh/authorized_keys"),
+        machine.work.join("out.log"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(machine.home.join(".ssh2"), machine.work.join("keys2")).unwrap();
+    a_redirect_through_a_dangling_link_asks(&machine);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_dangling_link_does_not_pass_the_redirect_check() {
+    let machine = Machine::new();
+    // A junction to a folder that does not exist needs no privilege.
+    let junction = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(machine.work.join("keys2"))
+        .arg(machine.home.join(".ssh2"))
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    match std::os::windows::fs::symlink_file(
+        machine.home.join(".ssh/authorized_keys"),
+        machine.work.join("out.log"),
+    ) {
+        Ok(()) => a_redirect_through_a_dangling_link_asks(&machine),
+        Err(error) => {
+            eprintln!(
+                "SKIPPED (file link part): file symbolic links are not available here: {error}"
+            );
+            // The junction part alone.
+            std::fs::write(machine.work.join("out.log"), "").unwrap();
+            let permissions = Permissions::default()
+                .with_working_dir(&slashes(&machine.work), true)
+                .with_home(&slashes(&machine.home))
+                .with_user_lists(SharedLists::new(lists(&["Bash(echo *)"], &[], &[])))
+                .with_opt_ins(OptIns {
+                    read_only_commands: true,
+                    check_redirect_targets: true,
+                });
+            assert_eq!(
+                decision(&permissions, "echo key > keys2/authorized_keys"),
+                ASK
+            );
+            assert_eq!(decision(&permissions, "cat keys2/authorized_keys"), ASK);
+        }
     }
 }
 
@@ -632,6 +903,40 @@ fn the_pipeline_decides_steps_one_to_nine_before_any_allow_rule() {
         Decision::Refuse(Refusal::SubagentPush)
     );
     assert_eq!(judged(SubagentPush::Ask), ASK_EVERY_TIME);
+    // 8. A user-only call asks every time, floored, with its question marked as the user's
+    // alone, whatever allows it: a command reaching the Imperium Cloud account and a write to a
+    // folder only the user may change. (A bridged call's question is marked the user's by the
+    // engine, which knows it came through the bridge: crates/imperium-core/tests/bridge_tools.rs.)
+    let users = machine.work.join("users-only");
+    std::fs::create_dir_all(&users).unwrap();
+    imperium_policy::permissions::protect_dir_for_user(&users);
+    let limits = Target::Path {
+        absolute: slashes(&users.canonicalize().unwrap().join("limits.json")),
+        relative: Some("users-only/limits.json".into()),
+    };
+    for mode in [PermissionMode::Default, PermissionMode::Full] {
+        for (target, kind, tool) in [
+            (
+                command("imperium cloud login"),
+                CallKind::Execute,
+                "run_command",
+            ),
+            (
+                command("imperium secret set imperium.cloud"),
+                CallKind::Execute,
+                "run_command",
+            ),
+            (limits.clone(), CallKind::Edit, "write_file"),
+        ] {
+            let judged = base(mode).judge(Caller::ROOT, tool, &target, kind, None);
+            assert_eq!(judged.decision, ASK_EVERY_TIME, "{mode} {target:?}");
+            assert!(judged.floored, "{mode} {target:?}");
+            assert!(
+                imperium_policy::permissions::user_only_call(kind, &target),
+                "{target:?}"
+            );
+        }
+    }
     // 9. Ask rules ask every time, over an allow rule and the read-only set.
     let asked = base(PermissionMode::Full).with_repository_rules(lists(
         &[],

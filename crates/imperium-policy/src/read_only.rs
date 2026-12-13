@@ -12,13 +12,17 @@
 //!
 //! What keeps a line out of the set: an unparseable line or one over 10,000 characters; a
 //! redirect to or from a file; a substitution, a launcher or wrapper (`sudo`, `env`, `xargs`,
-//! `timeout`), a leading assignment (`PATH=...`), or a program named by path; a `$VAR`, a `~user`
-//! or a brace list in a path; a Windows network path; a path that cannot be resolved; a path
-//! that is a secret file (`.env`, `*.pem`, `id_ed25519*`, the floor's list) or lies in a
-//! credential folder (`~/.ssh`, `~/.aws`, ...) after symbolic links, junctions and other reparse
-//! points are resolved; a glob whose matches include one; a recursive command (`grep -r`, `find`,
-//! `ls -R`, `du`) that starts at or above a credential folder, or whose folder holds a secret
-//! file or a link to one within the first [`MAX_WALK`] entries (or more entries than that).
+//! `timeout`), a leading assignment (`PATH=...`), or a program named by path; a flag not on the
+//! command's list, matched exactly (so no abbreviation such as `--recur`, and no flag that
+//! writes, runs a program or names a file the plan does not check); a word that may expand
+//! (`$VAR`, a backquote, and in `cmd`'s reading `%VAR%` or `!VAR!`) anywhere in the command; a
+//! `~user` or a brace list in a path; a Windows network path; a path that cannot be resolved
+//! (a dangling link among them); a path that is a secret file (`.env`, `*.pem`, `id_ed25519*`,
+//! the floor's list) or lies in a credential folder (`~/.ssh`, `~/.aws`, ...) after symbolic
+//! links, junctions and other reparse points are resolved; a glob whose matches include one; a
+//! recursive command (`grep -r`, `find`, `ls -R`, `du`) that starts at or above a credential
+//! folder, or whose folder holds a secret file or a link to one within the first [`MAX_WALK`]
+//! entries (or more entries than that).
 
 use std::path::{Path, PathBuf};
 
@@ -187,6 +191,14 @@ impl State<'_, '_> {
                 continue;
             }
             let name = program_name(program);
+            // A word that may expand to what its text does not show (`"$GITHUB_TOKEN"`, a
+            // `date` format, `%PATH%`) keeps the line out wherever it stands; only `echo`'s own
+            // arithmetic check, in the POSIX reading, reads one. Its paths are still checked.
+            if !(dialect == Dialect::Posix && name == "echo")
+                && part.core.iter().any(|raw| expands(raw, dialect))
+            {
+                self.out();
+            }
             let args: Vec<Word> = part.core[1..]
                 .iter()
                 .map(|raw| Word {
@@ -377,6 +389,13 @@ impl State<'_, '_> {
     }
 }
 
+/// Whether a word may expand to text it does not show: `$` (a variable, `${...}`, `$(...)`,
+/// PowerShell's `$env:`) or a backquote in either reading, and `%` or `!` (variables, delayed
+/// expansion) in `cmd`'s. Quoting is not looked at: a single-quoted `$` keeps the line out too.
+fn expands(raw: &str, dialect: Dialect) -> bool {
+    raw.contains(['$', '`']) || (dialect == Dialect::Cmd && raw.contains(['%', '!']))
+}
+
 /// A word as the program receives it: `sh` removes quotes and backslashes, `cmd` only double
 /// quotes (a backslash is a path separator there).
 fn unquote_for(raw: &str, dialect: Dialect) -> String {
@@ -431,74 +450,169 @@ fn under(path: &str, folder: &str) -> bool {
 
 // ---- the commands ----
 
-/// How a program's arguments are read.
-struct Options {
-    /// Flags that take the next word as their value.
-    valued: &'static [&'static str],
-    /// Flags that keep the command out of the set (a long flag also with `=value`; a short one
-    /// also inside a cluster such as `-fn`).
-    banned: &'static [&'static str],
-    /// Short flags (one character) that make the command recursive, alone or in a cluster.
-    recursive_short: &'static [char],
+/// The flags a command is in the set with. Every other flag keeps it out: GNU programs accept any
+/// unambiguous prefix of a long flag (`--recur` for `--recursive`, `--o=` for `--output=`) and
+/// take a required value from the next word, so only the exact spellings listed here are read,
+/// and none of them names a file to read or write unless the command's plan checks it as a path.
+struct Flags {
+    /// Short flags, as in getopt's option string: a letter followed by `:` takes a value,
+    /// attached (`-n5`) or as the next word (`-n 5`); followed by `::`, only attached (a next
+    /// word stays an argument and is checked like one). A flag that some build (BSD, macOS)
+    /// reads without a value is `::`, never `:`: `ls -T` there, `grep -C`, `du -t`. Short flags
+    /// may be clustered (`-ln`).
+    short: &'static str,
+    /// Long flags, matched exactly: `--name` takes no value (and no `=value`), `--name=` takes
+    /// one (after `=` or as the next word), `--name[=]` one only after `=` (likewise for any
+    /// flag whose value not every build takes from the next word).
+    long: &'static [&'static str],
+    /// Short flags that make the command recursive.
+    recursive_short: &'static str,
     /// Long flags that make it recursive.
     recursive_long: &'static [&'static str],
+    /// More flags the command takes (`git log` takes `git diff`'s).
+    extends: Option<&'static Flags>,
 }
 
-const PLAIN: Options = Options {
-    valued: &[],
-    banned: &[],
-    recursive_short: &[],
+const NO_FLAGS: Flags = Flags {
+    short: "",
+    long: &[],
+    recursive_short: "",
     recursive_long: &[],
+    extends: None,
 };
+
+/// How a flag takes a value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arity {
+    None,
+    /// After `=` (or attached), or as the next word.
+    Required,
+    /// Only after `=` (or attached).
+    Attached,
+}
+
+impl Flags {
+    fn long_arity(&self, name: &str) -> Option<Arity> {
+        self.long
+            .iter()
+            .find_map(|entry| {
+                if let Some(base) = entry.strip_suffix("[=]") {
+                    (base == name).then_some(Arity::Attached)
+                } else if let Some(base) = entry.strip_suffix('=') {
+                    (base == name).then_some(Arity::Required)
+                } else {
+                    (*entry == name).then_some(Arity::None)
+                }
+            })
+            .or_else(|| self.extends.and_then(|more| more.long_arity(name)))
+    }
+
+    fn short_arity(&self, flag: char) -> Option<Arity> {
+        let spec: Vec<char> = self.short.chars().collect();
+        let mut at = 0;
+        while at < spec.len() {
+            let letter = spec[at];
+            at += 1;
+            let mut colons = 0;
+            while spec.get(at) == Some(&':') {
+                colons += 1;
+                at += 1;
+            }
+            if letter == flag {
+                return Some(match colons {
+                    0 => Arity::None,
+                    1 => Arity::Required,
+                    _ => Arity::Attached,
+                });
+            }
+        }
+        self.extends.and_then(|more| more.short_arity(flag))
+    }
+
+    fn recursive_short(&self, flag: char) -> bool {
+        self.recursive_short.contains(flag)
+            || self.extends.is_some_and(|more| more.recursive_short(flag))
+    }
+
+    fn recursive_long(&self, name: &str) -> bool {
+        self.recursive_long.contains(&name)
+            || self.extends.is_some_and(|more| more.recursive_long(name))
+    }
+}
 
 /// The words a POSIX-style command line splits into: flags (with their values) and the rest.
 struct Split {
+    /// Every flag given, by name (`-l`, `--list`; a cluster gives each of its letters).
     flags: Vec<String>,
     positional: Vec<Word>,
-    /// Values of valued flags, in order with their flag.
+    /// Values of flags that take one, with the flag's name.
     values: Vec<(String, Word)>,
     recursive: bool,
+    /// The positional words after `--`.
+    after_dashes: usize,
 }
 
-fn split(args: &[Word], options: &Options) -> Option<Split> {
+/// A value cut from inside a word (`--file=x`, `-fx`): its raw form is the value itself (the
+/// whole word was checked for expansions already).
+fn inner(value: &str) -> Word {
+    Word {
+        raw: value.to_string(),
+        value: value.to_string(),
+    }
+}
+
+/// Splits a command's words by `flags`; `None` when a flag is not one of them (or a value is
+/// missing).
+fn split(args: &[Word], flags: &Flags) -> Option<Split> {
     let mut out = Split {
         flags: Vec::new(),
         positional: Vec::new(),
         values: Vec::new(),
         recursive: false,
+        after_dashes: 0,
     };
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let value = word.value.as_str();
         if value == "--" {
-            out.positional.extend(words.cloned());
+            let rest: Vec<Word> = words.cloned().collect();
+            out.after_dashes = rest.len();
+            out.positional.extend(rest);
             break;
         }
-        if value.len() > 1 && value.starts_with('-') {
-            let flag = value.split('=').next().unwrap_or(value);
-            if flag.starts_with("--") {
-                if options.banned.contains(&flag) {
-                    return None;
+        if let Some(long) = value.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, rest)) => (format!("--{name}"), Some(rest)),
+                None => (value.to_string(), None),
+            };
+            match (flags.long_arity(&name)?, attached) {
+                (Arity::None | Arity::Attached, None) => {}
+                (Arity::None, Some(_)) => return None,
+                (Arity::Required | Arity::Attached, Some(rest)) => {
+                    out.values.push((name.clone(), inner(rest)));
                 }
-                out.recursive |= options.recursive_long.contains(&flag);
-            } else {
-                let cluster = &flag[1..];
-                if options
-                    .banned
-                    .iter()
-                    .filter(|banned| banned.len() == 2 && !banned.starts_with("--"))
-                    .any(|banned| cluster.contains(&banned[1..]))
-                {
-                    return None;
-                }
-                out.recursive |= cluster
-                    .chars()
-                    .any(|c| options.recursive_short.contains(&c));
+                (Arity::Required, None) => out.values.push((name.clone(), words.next()?.clone())),
             }
-            out.flags.push(flag.to_string());
-            if !value.contains('=') && options.valued.contains(&flag) {
-                let next = words.next()?;
-                out.values.push((flag.to_string(), next.clone()));
+            out.recursive |= flags.recursive_long(&name);
+            out.flags.push(name);
+            continue;
+        }
+        if let Some(cluster) = value.strip_prefix('-').filter(|rest| !rest.is_empty()) {
+            for (at, letter) in cluster.char_indices() {
+                let arity = flags.short_arity(letter)?;
+                out.recursive |= flags.recursive_short(letter);
+                out.flags.push(format!("-{letter}"));
+                if arity == Arity::None {
+                    continue;
+                }
+                let rest = &cluster[at + letter.len_utf8()..];
+                if !rest.is_empty() {
+                    out.values.push((format!("-{letter}"), inner(rest)));
+                } else if arity == Arity::Required {
+                    out.values
+                        .push((format!("-{letter}"), words.next()?.clone()));
+                }
+                break;
             }
             continue;
         }
@@ -507,148 +621,88 @@ fn split(args: &[Word], options: &Options) -> Option<Split> {
     Some(out)
 }
 
-/// A `cmd` style flag (`/s`, `/b`, `/a:h`): only for the programs that take them.
-fn slash_flag(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix('/') else {
-        return false;
-    };
-    let mut chars = rest.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let tail: String = chars.collect();
-    (first.is_ascii_alphabetic() || first == '?')
-        && (tail.is_empty()
-            || tail
-                .strip_prefix(':')
-                .is_some_and(|value| value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')))
+/// Splits a Windows program's words into its `/x` flags and the rest. Each flag must be one of
+/// `allowed` (compared without case): an entry ending in `:` takes a value after it (`/c:text`),
+/// one ending in `*` letters or `-` after it, with or without a `:` (`/ah`, `/a:-h`). A word
+/// that starts with `-` keeps the program out (`cmd` passes it on as a flag, which a build of the
+/// program on the path may read).
+fn cmd_split(args: &[Word], allowed: &[&str]) -> Option<(Vec<String>, Vec<Word>)> {
+    let mut flags = Vec::new();
+    let mut rest = Vec::new();
+    for word in args {
+        let lower = word.value.to_ascii_lowercase();
+        if lower.len() > 1 && lower.starts_with('-') {
+            return None;
+        }
+        if lower.starts_with('/') {
+            let known = allowed.iter().any(|entry| {
+                if let Some(base) = entry.strip_suffix('*') {
+                    lower.strip_prefix(base).is_some_and(|tail| {
+                        let tail = tail.strip_prefix(':').unwrap_or(tail);
+                        tail.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    })
+                } else if entry.ends_with(':') {
+                    lower.starts_with(entry)
+                } else {
+                    lower == *entry
+                }
+            });
+            if !known {
+                return None;
+            }
+            flags.push(word.value.clone());
+            continue;
+        }
+        rest.push(word.clone());
+    }
+    Some((flags, rest))
 }
 
 /// What a command in the set reads, or `None` when it is not in the set as written.
 fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
     match name {
-        "cat" | "realpath" => files(args, &PLAIN),
-        "wc" => files(
-            args,
-            &Options {
-                banned: &["--files0-from"],
-                ..PLAIN
-            },
-        ),
-        "stat" => files(
-            args,
-            &Options {
-                valued: &["-c", "--format", "--printf"],
-                ..PLAIN
-            },
-        ),
-        "file" => files(
-            args,
-            &Options {
-                valued: &["-F", "-P", "-e"],
-                banned: &[
-                    "-f",
-                    "--files-from",
-                    "-m",
-                    "--magic-file",
-                    "-C",
-                    "--compile",
-                ],
-                ..PLAIN
-            },
-        ),
-        "head" | "tail" => files(
-            args,
-            &Options {
-                valued: &["-n", "-c"],
-                banned: &["-f", "-F", "--follow", "--retry", "--pid"],
-                ..PLAIN
-            },
-        ),
-        "cut" => files(
-            args,
-            &Options {
-                valued: &["-d", "-f", "-c", "-b"],
-                ..PLAIN
-            },
-        ),
-        // Windows' `sort` and `find` are other programs: `sort /o` writes, `find` reads every
-        // file it names.
-        "sort" if dialect == Dialect::Cmd => cmd_files(
-            args,
-            &["/o", "/t", "-o", "--output", "--compress", "-t", "--temp"],
-        ),
-        "find" if dialect == Dialect::Cmd => recursive(cmd_files(args, &[])),
+        // Windows' own `sort`, `find` and `tree` are other programs, and a POSIX build of the
+        // same name may come first on the path: in `cmd`'s reading the line must be in the set
+        // read either way, and every path either reading names is checked.
+        "sort" | "find" | "tree" if dialect == Dialect::Cmd => {
+            let windows = windows_plan(name, args)?;
+            let posix = posix_plan(name, args)?;
+            Some(Plan {
+                paths: windows.paths.into_iter().chain(posix.paths).collect(),
+                recursive: windows.recursive || posix.recursive,
+                ..Plan::default()
+            })
+        }
         "date" if dialect == Dialect::Cmd => args
             .iter()
             .all(|word| word.value.eq_ignore_ascii_case("/t"))
             .then(Plan::default),
-        "sort" => files(
-            args,
-            &Options {
-                valued: &["-k", "-t", "-S"],
-                banned: &[
-                    "-o",
-                    "--output",
-                    "--compress-program",
-                    "-T",
-                    "--temporary-directory",
-                    "--files0-from",
+        "dir" if dialect == Dialect::Cmd => {
+            let (flags, paths) = cmd_split(
+                args,
+                &[
+                    "/a*", "/b", "/c", "/d", "/l", "/n", "/o*", "/p", "/q", "/r", "/s", "/t*",
+                    "/w", "/x", "/4",
                 ],
-                ..PLAIN
-            },
-        ),
-        "ls" => files(
-            args,
-            &Options {
-                valued: &["-I", "-w", "-T", "--hide", "--ignore"],
-                recursive_short: &['R'],
-                recursive_long: &["--recursive"],
-                ..PLAIN
-            },
-        ),
-        "diff" => files(
-            args,
-            &Options {
-                banned: &["-X", "--exclude-from", "--to-file", "--from-file"],
-                recursive_short: &['r'],
-                recursive_long: &["--recursive"],
-                ..PLAIN
-            },
-        ),
-        "du" => recursive(files(
-            args,
-            &Options {
-                valued: &["-d", "-B", "-t"],
-                banned: &["--files0-from", "-X", "--exclude-from"],
-                ..PLAIN
-            },
-        )),
-        "tree" => recursive(files(
-            args,
-            &Options {
-                valued: &["-L", "-P", "-I", "--charset"],
-                banned: &["-o", "-R", "--fromfile", "-H"],
-                ..PLAIN
-            },
-        )),
-        "dir" | "type" => {
-            // `cmd`'s `dir` and `type`, and POSIX `dir` (like `ls`): `/s` lists recursively.
-            let mut plan = Plan::default();
-            for word in args {
-                if slash_flag(&word.value) {
-                    plan.recursive |= word.value.eq_ignore_ascii_case("/s");
-                } else if word.value.starts_with('-') && word.value.len() > 1 {
-                    plan.recursive |= word.value.contains('R');
-                } else {
-                    plan.paths.push(word.clone());
-                }
-            }
-            Some(plan)
+            )?;
+            Some(Plan {
+                paths,
+                recursive: flags.iter().any(|flag| flag.eq_ignore_ascii_case("/s")),
+                ..Plan::default()
+            })
         }
-        "grep" | "egrep" | "fgrep" => grep(args),
+        "type" if dialect == Dialect::Cmd => {
+            let (_, paths) = cmd_split(args, &[])?;
+            Some(Plan {
+                paths,
+                ..Plan::default()
+            })
+        }
         "findstr" => findstr(args),
-        "find" => find(args),
+        "where" => {
+            let (_, _) = cmd_split(args, &["/q", "/f", "/t"])?;
+            Some(Plan::default())
+        }
         "echo" => echo(args, dialect),
         "pwd" | "true" | "false" | "whoami" | "uname" | "basename" | "dirname" | "tr" => {
             Some(Plan::default())
@@ -657,33 +711,400 @@ fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
             .iter()
             .all(|word| !word.value.starts_with('-') || word.value == "-a")
             .then(Plan::default),
-        "where" => args
-            .iter()
-            .all(|word| !word.value.eq_ignore_ascii_case("/r"))
-            .then(Plan::default),
         "date" => date(args),
         "cd" | "chdir" => cd(args, dialect),
         "git" => git(args),
         "awk" | "gawk" | "mawk" | "nawk" => awk(args, dialect),
+        _ => posix_plan(name, args),
+    }
+}
+
+/// `cmd`'s `sort`, `find` and `tree`. A word that starts with `-` is read as a path here: the
+/// POSIX reading of the same line ([`posix_plan`]) must accept it as well.
+fn windows_plan(name: &str, args: &[Word]) -> Option<Plan> {
+    let allowed: &[&str] = match name {
+        "sort" => &["/r"],
+        "find" => &["/v", "/c", "/n", "/i", "/off", "/offline"],
+        _ => &["/f", "/a"],
+    };
+    let mut paths = Vec::new();
+    for word in args {
+        let lower = word.value.to_ascii_lowercase();
+        if lower.starts_with('/') {
+            if !allowed.contains(&lower.as_str()) {
+                return None;
+            }
+        } else {
+            paths.push(word.clone());
+        }
+    }
+    let mut paths = paths.into_iter();
+    if name == "find" {
+        // The string searched for.
+        paths.next()?;
+    }
+    let mut paths: Vec<Word> = paths.collect();
+    let recursive = name == "tree";
+    if recursive && paths.is_empty() {
+        // `tree` with no folder walks the working directory; said here, since the POSIX
+        // reading may name a folder (`/f`) and would hide it.
+        paths.push(Word {
+            raw: ".".into(),
+            value: ".".into(),
+        });
+    }
+    Some(Plan {
+        paths,
+        recursive,
+        ..Plan::default()
+    })
+}
+
+/// The commands read alike in both shells (as POSIX programs, which `cmd` runs from the path).
+fn posix_plan(name: &str, args: &[Word]) -> Option<Plan> {
+    match name {
+        "cat" => files(args, &CAT),
+        "realpath" => files(args, &REALPATH),
+        "wc" => files(args, &WC),
+        "stat" => files(args, &STAT),
+        "file" => files(args, &FILE),
+        "head" | "tail" => files(args, &HEAD),
+        "cut" => files(args, &CUT),
+        "sort" => files(args, &SORT),
+        "ls" | "dir" => files(args, &LS),
+        // The shell's `type` names commands; its words are checked as paths all the same.
+        "type" => files(args, &NO_FLAGS),
+        "diff" => files(args, &DIFF),
+        "du" => recursive(files(args, &DU)),
+        "tree" => recursive(files(args, &TREE)),
+        "grep" | "egrep" | "fgrep" => grep(args),
+        "find" => find(args),
         _ => None,
     }
 }
 
-/// A Windows program with `/x` flags: every other word is checked as a path, and a flag that
-/// starts with one of `banned` keeps it out of the set.
-fn cmd_files(args: &[Word], banned: &[&str]) -> Option<Plan> {
-    let mut plan = Plan::default();
-    for word in args {
-        let lower = word.value.to_ascii_lowercase();
-        if banned.iter().any(|flag| lower.starts_with(flag)) {
-            return None;
-        }
-        if !slash_flag(&word.value) {
-            plan.paths.push(word.clone());
-        }
-    }
-    Some(plan)
-}
+const CAT: Flags = Flags {
+    short: "AbeEnstTuv",
+    long: &[
+        "--show-all",
+        "--number-nonblank",
+        "--show-ends",
+        "--number",
+        "--squeeze-blank",
+        "--show-tabs",
+        "--show-nonprinting",
+    ],
+    ..NO_FLAGS
+};
+
+const REALPATH: Flags = Flags {
+    short: "eLmPqsz",
+    long: &[
+        "--canonicalize-existing",
+        "--canonicalize-missing",
+        "--logical",
+        "--physical",
+        "--quiet",
+        "--strip",
+        "--no-symlinks",
+        "--zero",
+    ],
+    ..NO_FLAGS
+};
+
+const WC: Flags = Flags {
+    short: "clmwL",
+    long: &[
+        "--bytes",
+        "--chars",
+        "--lines",
+        "--words",
+        "--max-line-length",
+    ],
+    ..NO_FLAGS
+};
+
+const STAT: Flags = Flags {
+    short: "Lftc:",
+    long: &[
+        "--dereference",
+        "--file-system",
+        "--terse",
+        "--format=",
+        "--printf=",
+    ],
+    ..NO_FLAGS
+};
+
+const FILE: Flags = Flags {
+    short: "bihLkrN0sEF:e:",
+    long: &[
+        "--brief",
+        "--mime",
+        "--mime-type",
+        "--mime-encoding",
+        "--dereference",
+        "--no-dereference",
+        "--keep-going",
+        "--raw",
+        "--no-pad",
+        "--print0",
+        "--special-files",
+        "--extension",
+        "--apple",
+        "--separator=",
+        "--exclude=",
+    ],
+    ..NO_FLAGS
+};
+
+/// `head` and `tail`: `tail`'s following flags are not among them.
+const HEAD: Flags = Flags {
+    short: "c:n:qvz0123456789",
+    long: &[
+        "--bytes=",
+        "--lines=",
+        "--quiet",
+        "--silent",
+        "--verbose",
+        "--zero-terminated",
+    ],
+    ..NO_FLAGS
+};
+
+const CUT: Flags = Flags {
+    short: "b:c:d:f:nsz",
+    long: &[
+        "--bytes=",
+        "--characters=",
+        "--delimiter=",
+        "--fields=",
+        "--complement",
+        "--only-delimited",
+        "--output-delimiter=",
+        "--zero-terminated",
+    ],
+    ..NO_FLAGS
+};
+
+/// `sort`, without its writing (`-o`), temporary-file, program and file-list flags.
+const SORT: Flags = Flags {
+    short: "bdfgiMhnRrVcCmsuzk:t:",
+    long: &[
+        "--ignore-leading-blanks",
+        "--dictionary-order",
+        "--ignore-case",
+        "--general-numeric-sort",
+        "--ignore-nonprinting",
+        "--month-sort",
+        "--human-numeric-sort",
+        "--numeric-sort",
+        "--random-sort",
+        "--reverse",
+        "--version-sort",
+        "--check[=]",
+        "--merge",
+        "--stable",
+        "--unique",
+        "--zero-terminated",
+        "--key=",
+        "--field-separator=",
+        "--sort=",
+    ],
+    ..NO_FLAGS
+};
+
+const LS: Flags = Flags {
+    short: "aAbBcCdDfFgGhHiklLmnNopqQrRsStuUvxXZ1I::w::T::",
+    long: &[
+        "--all",
+        "--almost-all",
+        "--escape",
+        "--ignore-backups",
+        "--classify[=]",
+        "--file-type",
+        "--no-group",
+        "--human-readable",
+        "--si",
+        "--dereference-command-line",
+        "--dereference-command-line-symlink-to-dir",
+        "--inode",
+        "--dereference",
+        "--numeric-uid-gid",
+        "--literal",
+        "--hide-control-chars",
+        "--show-control-chars",
+        "--quote-name",
+        "--reverse",
+        "--recursive",
+        "--size",
+        "--directory",
+        "--group-directories-first",
+        "--full-time",
+        "--author",
+        "--context",
+        "--zero",
+        "--dired",
+        "--color[=]",
+        "--hyperlink[=]",
+        "--hide=",
+        "--ignore=",
+        "--width=",
+        "--tabsize=",
+        "--format=",
+        "--sort=",
+        "--time=",
+        "--time-style=",
+        "--block-size=",
+        "--indicator-style=",
+        "--quoting-style=",
+    ],
+    recursive_short: "R",
+    recursive_long: &["--recursive"],
+    extends: None,
+};
+
+/// `diff`, without its file-naming flags (`--from-file`, `-X`, `-S`) or `-l`, which runs `pr`.
+const DIFF: Flags = Flags {
+    short: "abBcdeEintNpqrsTuwyI:C:U:W:x:F:L:D:",
+    long: &[
+        "--normal",
+        "--brief",
+        "--report-identical-files",
+        "--context[=]",
+        "--unified[=]",
+        "--ed",
+        "--rcs",
+        "--side-by-side",
+        "--width=",
+        "--left-column",
+        "--suppress-common-lines",
+        "--show-c-function",
+        "--show-function-line=",
+        "--label=",
+        "--expand-tabs",
+        "--initial-tab",
+        "--tabsize=",
+        "--suppress-blank-empty",
+        "--new-file",
+        "--unidirectional-new-file",
+        "--ignore-case",
+        "--ignore-file-name-case",
+        "--no-ignore-file-name-case",
+        "--ignore-tab-expansion",
+        "--ignore-trailing-space",
+        "--ignore-space-change",
+        "--ignore-all-space",
+        "--ignore-blank-lines",
+        "--ignore-matching-lines=",
+        "--text",
+        "--strip-trailing-cr",
+        "--recursive",
+        "--no-dereference",
+        "--exclude=",
+        "--minimal",
+        "--speed-large-files",
+        "--color[=]",
+        "--ifdef=",
+    ],
+    recursive_short: "r",
+    recursive_long: &["--recursive"],
+    extends: None,
+};
+
+/// `du`, without its file-list and exclude-file flags.
+const DU: Flags = Flags {
+    short: "0abcDhHklLmPsSxd:B::t::",
+    long: &[
+        "--null",
+        "--all",
+        "--apparent-size",
+        "--bytes",
+        "--total",
+        "--dereference-args",
+        "--human-readable",
+        "--si",
+        "--dereference",
+        "--count-links",
+        "--no-dereference",
+        "--summarize",
+        "--separate-dirs",
+        "--one-file-system",
+        "--inodes",
+        "--max-depth=",
+        "--block-size=",
+        "--threshold=",
+        "--exclude=",
+    ],
+    ..NO_FLAGS
+};
+
+/// GNU `tree`, without its output file (`-o`), HTML (`-H`) and file-list flags.
+const TREE: Flags = Flags {
+    short: "adlfixpsughDFqNQrtvUcCAL:P:I:",
+    long: &[
+        "--noreport",
+        "--dirsfirst",
+        "--prune",
+        "--du",
+        "--si",
+        "--matchdirs",
+        "--ignore-case",
+        "--charset[=]",
+        "--filelimit[=]",
+    ],
+    ..NO_FLAGS
+};
+
+/// `grep`, without `-d`/`--directories` and `-D`/`--devices` (whose values GNU abbreviates:
+/// `-d rec`), or the file list of `--exclude-from`.
+const GREP: Flags = Flags {
+    short: "EFGPiyvwxcLloqsbHhnTZzaIrRUe:f:m:A:B:C::0123456789",
+    long: &[
+        "--extended-regexp",
+        "--fixed-strings",
+        "--basic-regexp",
+        "--perl-regexp",
+        "--ignore-case",
+        "--no-ignore-case",
+        "--invert-match",
+        "--word-regexp",
+        "--line-regexp",
+        "--count",
+        "--files-without-match",
+        "--files-with-matches",
+        "--only-matching",
+        "--quiet",
+        "--silent",
+        "--no-messages",
+        "--byte-offset",
+        "--with-filename",
+        "--no-filename",
+        "--line-number",
+        "--initial-tab",
+        "--null",
+        "--null-data",
+        "--text",
+        "--recursive",
+        "--dereference-recursive",
+        "--line-buffered",
+        "--color[=]",
+        "--colour[=]",
+        "--regexp=",
+        "--file=",
+        "--max-count=",
+        "--after-context[=]",
+        "--before-context[=]",
+        "--context[=]",
+        "--label=",
+        "--include=",
+        "--exclude=",
+        "--exclude-dir=",
+    ],
+    recursive_short: "rR",
+    recursive_long: &["--recursive", "--dereference-recursive"],
+    extends: None,
+};
 
 fn recursive(plan: Option<Plan>) -> Option<Plan> {
     plan.map(|plan| Plan {
@@ -693,8 +1114,8 @@ fn recursive(plan: Option<Plan>) -> Option<Plan> {
 }
 
 /// A command whose arguments other than flags are the files it reads.
-fn files(args: &[Word], options: &Options) -> Option<Plan> {
-    let split = split(args, options)?;
+fn files(args: &[Word], flags: &Flags) -> Option<Plan> {
+    let split = split(args, flags)?;
     Some(Plan {
         paths: split.positional,
         recursive: split.recursive,
@@ -703,17 +1124,7 @@ fn files(args: &[Word], options: &Options) -> Option<Plan> {
 }
 
 fn grep(args: &[Word]) -> Option<Plan> {
-    let mut split = split(
-        args,
-        &Options {
-            valued: &[
-                "-e", "-f", "-m", "-A", "-B", "-C", "-d", "-D", "--file", "--regexp",
-            ],
-            recursive_short: &['r', 'R'],
-            recursive_long: &["--recursive", "--dereference-recursive"],
-            ..PLAIN
-        },
-    )?;
+    let split = split(args, &GREP)?;
     let mut paths = Vec::new();
     let mut pattern_given = false;
     for (flag, value) in &split.values {
@@ -723,23 +1134,7 @@ fn grep(args: &[Word]) -> Option<Plan> {
                 pattern_given = true;
                 paths.push(value.clone());
             }
-            "-d" => split.recursive |= value.value == "recurse",
             _ => {}
-        }
-    }
-    split.recursive |= args
-        .iter()
-        .any(|word| word.value == "--directories=recurse");
-    pattern_given |= split
-        .flags
-        .iter()
-        .any(|flag| flag == "--regexp" || flag == "--file");
-    for word in args {
-        if let Some(file) = word.value.strip_prefix("--file=") {
-            paths.push(Word {
-                raw: file.to_string(),
-                value: file.to_string(),
-            });
         }
     }
     let mut positional = split.positional.into_iter();
@@ -755,30 +1150,28 @@ fn grep(args: &[Word]) -> Option<Plan> {
 }
 
 fn findstr(args: &[Word]) -> Option<Plan> {
+    // `/f:` (a file listing the files to search) and `/d:` (folders to search) name what
+    // cannot be checked here: neither is among these.
+    let (flags, words) = cmd_split(
+        args,
+        &[
+            "/b", "/e", "/l", "/r", "/s", "/i", "/x", "/v", "/n", "/m", "/o", "/p", "/off",
+            "/offline", "/a:", "/c:", "/g:",
+        ],
+    )?;
     let mut plan = Plan::default();
     let mut pattern_given = false;
-    let mut positional = Vec::new();
-    for word in args {
-        let lower = word.value.to_ascii_lowercase();
-        if lower.starts_with("/f:") {
-            // A file listing the files to search: they cannot be read from the line.
-            return None;
-        }
+    for flag in &flags {
+        let lower = flag.to_ascii_lowercase();
         if lower.starts_with("/c:") {
             pattern_given = true;
-        } else if let Some(file) = word.value.get(3..).filter(|_| lower.starts_with("/g:")) {
+        } else if lower.starts_with("/g:") {
             pattern_given = true;
-            plan.paths.push(Word {
-                raw: file.to_string(),
-                value: file.to_string(),
-            });
-        } else if slash_flag(&word.value) {
-            plan.recursive |= lower == "/s";
-        } else {
-            positional.push(word.clone());
+            plan.paths.push(inner(&flag[3..]));
         }
+        plan.recursive |= lower == "/s";
     }
-    let mut positional = positional.into_iter();
+    let mut positional = words.into_iter();
     if !pattern_given {
         positional.next()?;
     }
@@ -786,9 +1179,72 @@ fn findstr(args: &[Word]) -> Option<Plan> {
     Some(plan)
 }
 
+/// `find`: its starting points, then an expression of tests and actions from a list that only
+/// reads and prints (no `-exec`, `-delete`, `-fprint`, `-fls`, `-files0-from` or `-newer`).
 fn find(args: &[Word]) -> Option<Plan> {
-    const BANNED: &[&str] = &[
-        "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
+    const BARE: &[&str] = &[
+        "(",
+        ")",
+        "!",
+        ",",
+        "-not",
+        "-a",
+        "-and",
+        "-o",
+        "-or",
+        "-print",
+        "-print0",
+        "-ls",
+        "-empty",
+        "-true",
+        "-false",
+        "-prune",
+        "-quit",
+        "-depth",
+        "-xdev",
+        "-mount",
+        "-noleaf",
+        "-daystart",
+        "-readable",
+        "-writable",
+        "-executable",
+        "-nouser",
+        "-nogroup",
+        "-follow",
+    ];
+    const VALUED: &[&str] = &[
+        "-name",
+        "-iname",
+        "-path",
+        "-ipath",
+        "-wholename",
+        "-iwholename",
+        "-lname",
+        "-ilname",
+        "-regex",
+        "-iregex",
+        "-regextype",
+        "-type",
+        "-xtype",
+        "-maxdepth",
+        "-mindepth",
+        "-size",
+        "-mtime",
+        "-mmin",
+        "-atime",
+        "-amin",
+        "-ctime",
+        "-cmin",
+        "-used",
+        "-perm",
+        "-user",
+        "-group",
+        "-uid",
+        "-gid",
+        "-links",
+        "-inum",
+        "-fstype",
+        "-printf",
     ];
     let mut plan = Plan {
         recursive: true,
@@ -801,17 +1257,17 @@ fn find(args: &[Word]) -> Option<Plan> {
     {
         words.next();
     }
-    let mut expression = false;
-    for word in words {
+    while let Some(word) = words.next_if(|word| {
+        !(word.value.starts_with('-') || matches!(word.value.as_str(), "(" | ")" | "!" | ","))
+    }) {
+        plan.paths.push(word.clone());
+    }
+    while let Some(word) = words.next() {
         let value = word.value.as_str();
-        if BANNED.contains(&value) {
+        if VALUED.contains(&value) {
+            words.next()?;
+        } else if !BARE.contains(&value) {
             return None;
-        }
-        if value.starts_with('-') || matches!(value, "(" | ")" | "!" | ",") {
-            expression = true;
-        }
-        if !expression {
-            plan.paths.push(word.clone());
         }
     }
     Some(plan)
@@ -853,8 +1309,9 @@ fn date(args: &[Word]) -> Option<Plan> {
             _ if value.starts_with('+')
                 || value.starts_with("--date=")
                 || value.starts_with("-I")
-                || value.starts_with("--iso-8601")
-                || value.starts_with("--rfc-3339") => {}
+                || value == "--iso-8601"
+                || value.starts_with("--iso-8601=")
+                || value.starts_with("--rfc-3339=") => {}
             _ => return None,
         }
     }
@@ -882,66 +1339,322 @@ fn cd(args: &[Word], dialect: Dialect) -> Option<Plan> {
     }
 }
 
+// `git`'s flags. A value-taking long flag is listed as `[=]` (its value only after `=`): a value
+// written as the next word is then read as an argument and checked as a path, which is never
+// looser. None names a file to read or write (`--output`, `-O`, `--contents`, `-S` of `blame`,
+// `--ignore-revs-file`, `--exclude-from`), runs a program (`--ext-diff`, `--textconv`,
+// `--show-signature`) or reads a file's lines (`log -L`).
+
+const GIT_DIFF: Flags = Flags {
+    short: "psuRwbWzaM::C::U::",
+    long: &[
+        "--stat[=]",
+        "--shortstat",
+        "--numstat",
+        "--dirstat[=]",
+        "--summary",
+        "--name-only",
+        "--name-status",
+        "--patch",
+        "--no-patch",
+        "--raw",
+        "--patch-with-stat",
+        "--cached",
+        "--staged",
+        "--merge-base",
+        "--color[=]",
+        "--no-color",
+        "--color-words[=]",
+        "--word-diff[=]",
+        "--word-diff-regex[=]",
+        "--ignore-all-space",
+        "--ignore-space-change",
+        "--ignore-space-at-eol",
+        "--ignore-blank-lines",
+        "--ignore-cr-at-eol",
+        "--unified[=]",
+        "--function-context",
+        "--find-renames[=]",
+        "--find-copies[=]",
+        "--no-renames",
+        "--diff-filter[=]",
+        "--minimal",
+        "--patience",
+        "--histogram",
+        "--diff-algorithm[=]",
+        "--relative[=]",
+        "--no-relative",
+        "--exit-code",
+        "--quiet",
+        "--check",
+        "--abbrev[=]",
+        "--full-index",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--text",
+        "--src-prefix[=]",
+        "--dst-prefix[=]",
+        "--no-prefix",
+    ],
+    ..NO_FLAGS
+};
+
+const GIT_LOG: Flags = Flags {
+    short: "n:iS::G::0123456789",
+    long: &[
+        "--oneline",
+        "--graph",
+        "--decorate[=]",
+        "--no-decorate",
+        "--abbrev-commit",
+        "--no-abbrev-commit",
+        "--no-merges",
+        "--merges",
+        "--first-parent",
+        "--all",
+        "--branches[=]",
+        "--tags[=]",
+        "--remotes[=]",
+        "--reverse",
+        "--follow",
+        "--max-count[=]",
+        "--skip[=]",
+        "--since[=]",
+        "--until[=]",
+        "--after[=]",
+        "--before[=]",
+        "--author[=]",
+        "--committer[=]",
+        "--grep[=]",
+        "--all-match",
+        "--invert-grep",
+        "--regexp-ignore-case",
+        "--format[=]",
+        "--pretty[=]",
+        "--date[=]",
+        "--relative-date",
+        "--source",
+        "--full-history",
+        "--simplify-by-decoration",
+        "--left-right",
+        "--cherry-pick",
+        "--cherry-mark",
+        "--topo-order",
+        "--date-order",
+        "--author-date-order",
+        "--boundary",
+    ],
+    extends: Some(&GIT_DIFF),
+    ..NO_FLAGS
+};
+
+const GIT_STATUS: Flags = Flags {
+    short: "sbvz",
+    long: &[
+        "--short",
+        "--branch",
+        "--porcelain[=]",
+        "--long",
+        "--verbose",
+        "--untracked-files[=]",
+        "--ignored[=]",
+        "--ignore-submodules[=]",
+        "--no-renames",
+        "--renames",
+        "--show-stash",
+        "--ahead-behind",
+        "--no-ahead-behind",
+        "--null",
+    ],
+    ..NO_FLAGS
+};
+
+const GIT_REV_PARSE: Flags = Flags {
+    short: "q",
+    long: &[
+        "--abbrev-ref[=]",
+        "--short[=]",
+        "--verify",
+        "--quiet",
+        "--show-toplevel",
+        "--show-prefix",
+        "--show-cdup",
+        "--git-dir",
+        "--absolute-git-dir",
+        "--git-common-dir",
+        "--is-inside-work-tree",
+        "--is-inside-git-dir",
+        "--is-bare-repository",
+        "--is-shallow-repository",
+        "--symbolic",
+        "--symbolic-full-name",
+        "--all",
+        "--branches[=]",
+        "--tags[=]",
+        "--remotes[=]",
+        "--show-superproject-working-tree",
+        "--show-object-format[=]",
+    ],
+    ..NO_FLAGS
+};
+
+const GIT_LS_FILES: Flags = Flags {
+    short: "cdmoiskuzvtfx::",
+    long: &[
+        "--cached",
+        "--deleted",
+        "--modified",
+        "--others",
+        "--ignored",
+        "--stage",
+        "--killed",
+        "--unmerged",
+        "--directory",
+        "--no-empty-directory",
+        "--eol",
+        "--full-name",
+        "--exclude-standard",
+        "--error-unmatch",
+        "--abbrev[=]",
+        "--recurse-submodules",
+        "--deduplicate",
+        "--sparse",
+        "--exclude[=]",
+        "--format[=]",
+    ],
+    ..NO_FLAGS
+};
+
+const GIT_BLAME: Flags = Flags {
+    short: "lstewpfncbL:M::C::",
+    long: &[
+        "--porcelain",
+        "--line-porcelain",
+        "--incremental",
+        "--show-number",
+        "--show-name",
+        "--show-email",
+        "--show-stats",
+        "--root",
+        "--minimal",
+        "--first-parent",
+        "--date[=]",
+        "--abbrev[=]",
+        "--color-lines",
+        "--color-by-age",
+    ],
+    ..NO_FLAGS
+};
+
+const GIT_DESCRIBE: Flags = Flags {
+    short: "",
+    long: &[
+        "--tags",
+        "--all",
+        "--long",
+        "--always",
+        "--abbrev[=]",
+        "--dirty[=]",
+        "--broken[=]",
+        "--exact-match",
+        "--contains",
+        "--first-parent",
+        "--match[=]",
+        "--exclude[=]",
+        "--candidates[=]",
+    ],
+    ..NO_FLAGS
+};
+
+const GIT_BRANCH: Flags = Flags {
+    short: "arvl",
+    long: &[
+        "--list",
+        "--all",
+        "--remotes",
+        "--verbose",
+        "--show-current",
+        "--no-color",
+    ],
+    ..NO_FLAGS
+};
+
+const GIT_TAG: Flags = Flags {
+    short: "l",
+    long: &["--list"],
+    ..NO_FLAGS
+};
+
+const GIT_REMOTE: Flags = Flags {
+    short: "v",
+    long: &["--verbose"],
+    ..NO_FLAGS
+};
+
 /// Read-only `git`: the subcommand comes first (no `-c`, `-C` or `--git-dir` before it), and only
-/// subcommands and forms that never write. Every other word is checked as a path, and a path
-/// named inside a revision (`HEAD:.env`) by its name.
+/// subcommands, forms and flags that never write. Every other word is checked as a path, and a
+/// path named inside a revision (`HEAD:.env`) by its name.
 fn git(args: &[Word]) -> Option<Plan> {
     let (sub, rest) = args.split_first()?;
-    let flags: Vec<&str> = rest
-        .iter()
-        .map(|word| word.value.as_str())
-        .filter(|value| value.starts_with('-'))
-        .collect();
-    let positional: Vec<&Word> = rest
-        .iter()
-        .filter(|word| !word.value.starts_with('-'))
-        .collect();
-    let only = |allowed: &[&str]| flags.iter().all(|flag| allowed.contains(flag));
-    let fine = match sub.value.as_str() {
-        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "blame" | "describe" => {
-            !flags.iter().any(|flag| {
-                flag.starts_with("--output") || flag.starts_with("-O") || *flag == "--ext-diff"
-            })
+    let flags = match sub.value.as_str() {
+        "status" => &GIT_STATUS,
+        "log" | "show" => &GIT_LOG,
+        "diff" => &GIT_DIFF,
+        "rev-parse" => &GIT_REV_PARSE,
+        "ls-files" => &GIT_LS_FILES,
+        "blame" => &GIT_BLAME,
+        "describe" => &GIT_DESCRIBE,
+        "branch" | "tag" => {
+            let split = split(
+                rest,
+                if sub.value == "branch" {
+                    &GIT_BRANCH
+                } else {
+                    &GIT_TAG
+                },
+            )?;
+            let listing = split
+                .flags
+                .iter()
+                .any(|flag| flag == "-l" || flag == "--list");
+            // The words are patterns, not paths.
+            return (split.positional.is_empty() || listing).then(Plan::default);
         }
-        "branch" => {
-            only(&[
-                "-a",
-                "-r",
-                "-v",
-                "-vv",
-                "-l",
-                "--list",
-                "--all",
-                "--remotes",
-                "--verbose",
-                "--show-current",
-                "--no-color",
-            ]) && (positional.is_empty() || flags.iter().any(|f| matches!(*f, "-l" | "--list")))
+        "remote" => {
+            let split = split(rest, &GIT_REMOTE)?;
+            return split.positional.is_empty().then(Plan::default);
         }
-        "tag" => {
-            only(&["-l", "--list", "-n"])
-                && (positional.is_empty() || flags.iter().any(|f| matches!(*f, "-l" | "--list")))
-        }
-        "remote" => only(&["-v", "--verbose"]) && positional.is_empty(),
         "stash" => {
-            matches!(
-                positional.first().map(|word| word.value.as_str()),
-                Some("list" | "show")
-            ) && !flags.iter().any(|flag| flag.starts_with("--output"))
+            let (action, rest) = rest.split_first()?;
+            let flags = match action.value.as_str() {
+                "list" => &GIT_LOG,
+                "show" => &GIT_DIFF,
+                _ => return None,
+            };
+            // The words are stash entries.
+            split(rest, flags)?;
+            return Some(Plan::default());
         }
-        _ => false,
+        _ => return None,
     };
-    if !fine {
-        return None;
-    }
+    let split = split(rest, flags)?;
     let mut plan = Plan::default();
-    for word in positional {
-        if let Some((_, path)) = word.value.rsplit_once(':') {
-            if !path.is_empty() {
-                plan.named.push(path.to_string());
+    let before = split.positional.len() - split.after_dashes;
+    for (at, word) in split.positional.into_iter().enumerate() {
+        let drive = word.value.as_bytes().get(1) == Some(&b':')
+            && word
+                .value
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            && matches!(word.value.as_bytes().get(2), None | Some(b'/' | b'\\'));
+        match word.value.rsplit_once(':') {
+            Some((_, path)) if at < before && !drive => {
+                if !path.is_empty() {
+                    plan.named.push(path.to_string());
+                }
             }
-        } else {
-            plan.paths.push(word.clone());
+            _ => plan.paths.push(word),
         }
     }
     Some(plan)

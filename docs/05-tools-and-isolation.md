@@ -1175,8 +1175,9 @@ Claude Code:
   redirect to or from a file keeps an allow rule from matching the line (`2>&1` and `/dev/null` or
   `nul` are not files), unless the user turned on **`permissions.check_redirect_targets`**: then
   the line may match an allow rule once every target is plainly named (no `~`, glob or
-  variable), lies in the working directory once links are resolved, is not covered by the safety
-  floor, and no ask rule names it.
+  variable), lies in the working directory once links are resolved (a dangling link, whose
+  target does not exist yet, never passes), is not covered by the safety floor, and no ask rule
+  names it.
 - **`Read(...)` and `Edit(...)`.** gitignore syntax with four anchors: `//path` from the
   filesystem root, `~/path` from home, `/path` from the scope's folder (the environment's first
   folder for environment and repository rules, the configuration folder for the user's), and
@@ -1271,8 +1272,22 @@ and `awk 'BEGIN {print 7305+166}'` (one single-quoted `BEGIN` program, no `syste
 `sh` elsewhere), so the two compute one-liners count only under `sh`. **Interpreter one-liners
 (`python -c`, `perl -e`, `node -e`) are never in the set.**
 
-Kept out: flags that write or run (`find -exec`/`-delete`, `sort -o`, `tail -f`, `git -c`,
-`git diff --output`, `date -s`, `which` with reading flags), any redirect to or from a file, a
+**Flags are allowed per command, not banned.** Each command (and each `git` subcommand) is in
+the set only with flags from its own list, matched exactly: a flag not on it keeps the line out,
+and so does an abbreviation GNU programs would accept (`grep --recur`, `sort --o=`), a value the
+list does not take (`grep -d rec`, `--files0=`), and any `--name=value` the list does not name.
+No listed flag writes, runs a program or names a file the check below does not cover, so these
+are never on a list: `find -exec`/`-delete`/`-fprint`/`-newer`, `sort -o`/`-T`/`--compress-program`,
+`tail -f`, `diff --from-file`/`-l`, `grep -d`/`--exclude-from`, `wc --files0-from`, `git -c`,
+`git diff --output`/`-O`/`--ext-diff`, `git blame --contents`/`-S`, `git log -L`, `date -s`,
+`which` with reading flags, and `findstr /f:` or `/d:`. Windows' `sort`, `find` and `tree` are
+read both as `cmd`'s program and as a POSIX build of the same name, and must pass either way
+(`tree /f` walks the working directory).
+
+Also kept out: **a word that may expand, anywhere in the command** (`basename "$GITHUB_TOKEN"`,
+`date "+$KEY"`, a backquote, and under `cmd` `%VAR%` or `!VAR!`, even quoted), since it could
+print a secret held in the environment; only `echo`'s arithmetic (`$((270 + 167))`) is read.
+Quoting is not looked at, so `grep 'end$' file` asks too. Also any redirect to or from a file, a
 substitution, a wrapper or launcher (`sudo`, `env`, `timeout`, `xargs`), a leading assignment
 (`PATH=...`), a program named by path (`./cat`), `ps`, and an unreadable or over-long line.
 

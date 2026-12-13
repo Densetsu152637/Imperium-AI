@@ -1432,10 +1432,16 @@ pub fn project_extension_file(absolute: &str) -> bool {
 pub const REFUSED_WRITE_ADVICE: &str = "this path holds what Imperium loads as the user's own configuration (skills, plugins, mods, agents, commands, config.toml), so file tools never write there, in any permission mode. To add a skill, plugin or mod use install_extension, which asks the user and then needs their approval in the Imperium desktop app; to change the configuration, ask the user to do it in the app";
 
 /// `path` with its nearest existing ancestor canonicalised and the missing rest appended.
+/// `None` when a missing part is a dangling symbolic link (or another reparse point whose
+/// target does not exist): what it names cannot be read from the path, and writing through it
+/// creates its target wherever that is.
 pub(crate) fn resolved_form(path: &std::path::Path) -> Option<std::path::PathBuf> {
     let mut existing = path;
     let mut missing = Vec::new();
     while !existing.exists() {
+        if std::fs::symlink_metadata(existing).is_ok() {
+            return None;
+        }
         missing.push(existing.file_name()?.to_owned());
         existing = existing.parent()?;
     }
