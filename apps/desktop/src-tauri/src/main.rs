@@ -31,9 +31,9 @@ fn paint_background(window: &tauri::WebviewWindow) {
             .is_ok_and(|theme| theme == tauri::Theme::Light),
     };
     let color = if light {
-        tauri::window::Color(0xf4, 0xf5, 0xf7, 0xff)
+        tauri::window::Color(0xed, 0xf1, 0xf8, 0xff)
     } else {
-        tauri::window::Color(0x0b, 0x0c, 0x0e, 0xff)
+        tauri::window::Color(0x07, 0x0d, 0x1c, 0xff)
     };
     let _ = window.set_background_color(Some(color));
 }

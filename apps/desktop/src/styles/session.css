@@ -120,7 +120,7 @@
 
 /* A model that cannot reason: the control stays, greyed out, with a tooltip saying why. */
 .effort-select.unavailable {
-  opacity: 0.5;
+  opacity: var(--opacity-disabled);
   cursor: not-allowed;
 }
 
@@ -442,7 +442,7 @@
 }
 
 :is(.message.assistant, .compare-reply) a {
-  color: var(--accent-text);
+  color: var(--link);
   text-underline-offset: 2px;
 }
 
@@ -768,7 +768,7 @@
 
 /* A message sent from this window that has not started its turn yet. */
 .conversation > .message.user.pending {
-  opacity: 0.7;
+  opacity: var(--opacity-rest);
 }
 
 /* What the core is doing before the agent's first output (packages/ui components/WaitLine.tsx). */
@@ -927,7 +927,7 @@
 }
 
 .composer .send .lucide {
-  stroke-width: 2.25;
+  stroke-width: var(--stroke-bold);
 }
 
 /* Steering: a user message that joined a running turn, marked with an accent edge and label */
@@ -1714,7 +1714,7 @@ button.task-open:hover {
 
 .message:hover .message-action,
 .message:focus-within .message-action {
-  opacity: 0.75;
+  opacity: var(--opacity-rest);
 }
 
 .message .message-action:hover,
@@ -1831,7 +1831,7 @@ button.task-open:hover {
 }
 
 .compare-column.archived {
-  opacity: 0.6;
+  opacity: var(--opacity-rest);
 }
 
 .compare-column > header {
