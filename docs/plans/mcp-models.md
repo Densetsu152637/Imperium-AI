@@ -1,12 +1,15 @@
-# Plan: MCP harness model tools and harness completion
+# Plan: model browser, MCP harness model tools and harness completion
 
-Revision: 2026-12-13 (revision 2: plan gate applied; see Gate decisions, which override earlier text)
+Revision: 2026-12-13 (revision 3: adds the desktop model browser and Local Models modal, M5 to M7)
 
 Goals:
 - G1: the daemon can search the Hugging Face Hub (`models.hf_search`), rank candidates for this machine (`models.recommend`), remove a downloaded model (`models.remove`, only under `models.download_dir`), and reports free disk space for the download folder in `HardwareInfo`; `models.download` refuses with a clear error when the download exceeds free space (unit tests against a fake Hub via `HF_ENDPOINT`).
 - G2: `imperium mcp-serve` serves model tools: `hardware_info`, `list_models` (models usable for `start_session`), `list_local_models`, `search_models`, `recommend_models`, `model_files`, `download_model`, `wait_for_download`, `cancel_download`, `remove_model` (tests in `crates/imperium-cli/tests/mcp_serve.rs`).
 - G3: tools that spend bandwidth or disk (`download_model`, `remove_model`) are off unless `mcp-serve` is started with `--allow-models`, honour `models.local.enabled` (and say how to enable it when off), never expose the Hugging Face token, and return Hub metadata wrapped as untrusted data; a gated repo returns an error naming `imperium secret set huggingface` (tests).
 - G4: harness completion: `create_environment` (name, folders, optional model), `read_session_file` / `list_session_files` (read-only, within the session's environment folders, through the existing `files.*` RPC), and `wait_for_turn` stops on MCP `notifications/cancelled`; docs/20's "Not built" list and Cancellation section agree with the code (tests).
+- G6: for any GGUF variant, local or on the Hub, the daemon reports an estimated KV-cache size beside the weight size, for a chosen context length and KV cache type (f16, q8_0, q4_0), from the GGUF header (`gguf.rs`, `context.rs`); Hub files are read with an HTTP Range request of the header only, not downloaded (tests with the fake Hub).
+- G7: the desktop titlebar's top-left has a "Model browser" button opening a modal modelled on LM Studio's model search: a search box and filters (format, task, sort), a results list (repo, uploader, downloads, likes, updated, gated badge), and a detail pane with the model card (rendered as untrusted text), the list of quantization variants with weight size, KV-cache estimate at the selected context length and KV type, total and a fit badge (GPU / partial / CPU / too large), recommended variant marked, and Download with progress; downloads in progress are visible from the modal (component tests).
+- G8: the Local Models panel is deprecated: its features (local model list, folders, rescan, load/unload, default, remove, downloads, runtime status) move to a second top-left "Local models" button opening a modal; the panel is removed from the panel registry and layouts that referenced it open the modal instead, without errors (test with a saved layout that contains the panel).
 - G5: docs/20 and docs/04 describe the new tools and methods; CI green on the PR.
 
 Scope / non-goals: Hub search, ranking and removal in the daemon; MCP tools over them; the three harness gaps above. Not in scope: MCP resources/prompts, streamable HTTP, changing permission modes from the harness, desktop UI for search (the methods are usable by it later), a quality benchmark of models (ranking uses fit, size and quantization as the capability proxy).
@@ -22,7 +25,10 @@ Relevant paths: `crates/imperium-local/src/{hf.rs,suggest.rs,hardware.rs}`, `cra
 | M1 | pending | none | implementer | `crates/imperium-local/{Cargo.toml,src/hf.rs,src/suggest.rs,src/hardware.rs}`, `crates/imperium-core/src/rpc/files.rs` (new `files.list`), `crates/imperium-core/src/rpc.rs` (dispatch), `crates/imperium-protocol/**`, `packages/protocol/src/generated/**`, `crates/imperium-core/src/{rpc/models.rs,downloads.rs}`, their tests |
 | M2 | pending | M1 | implementer | `crates/imperium-cli/src/{mcp_serve.rs,mcp_serve/**,main.rs or the mcp-serve args}`, `crates/imperium-cli/tests/mcp_serve.rs` |
 | M3 | pending | M2 | implementer | `crates/imperium-cli/src/{mcp_serve.rs,mcp_serve/**}`, `crates/imperium-cli/tests/mcp_serve.rs`, `crates/imperium-core/src/rpc/files.rs` (read only unless a method is missing) |
-| M4 | pending | M2, M3 | implementer | `docs/{04-models-and-routing.md,20-claude-harness.md}` |
+| M5 | pending | M1 | implementer | `crates/imperium-local/src/{gguf.rs,context.rs,hf.rs}`, `crates/imperium-protocol/**` (KV fields on `hf_files` variants and `models.local` rows, in M1's protocol bump if not yet merged), `crates/imperium-core/src/rpc/models.rs`, their tests |
+| M6 | pending | M1, M5 | desktop implementer | `apps/desktop/src/models/browser/**` (new), `apps/desktop/src/App.tsx` (titlebar button and modal mount), `apps/desktop/src/styles/**` as needed, their tests |
+| M7 | pending | M6 | desktop implementer | `apps/desktop/src/models/local/**` (new modal), `apps/desktop/src/panels/LocalModelsPanel.tsx` (removed), `apps/desktop/src/App.tsx`, `apps/desktop/src/layout/**` (panel registry and saved-layout migration), their tests |
+| M4 | pending | M2, M3, M5, M7 | implementer | `docs/{04-models-and-routing.md,20-claude-harness.md}` |
 
 M2 and M3 both edit `mcp_serve.rs`, hence the edge. One implementer carries all four.
 
@@ -34,6 +40,11 @@ graph TD
   M2 --> M3
   M2 --> M4
   M3 --> M4
+  M1 --> M5
+  M5 --> M6
+  M6 --> M7
+  M5 --> M4
+  M7 --> M4
 ```
 
 Ready set: M1. Critical path: M1, M2, M3, M4.
@@ -67,6 +78,27 @@ Ready set: M1. Critical path: M1, M2, M3, M4.
 
 - Objective: `create_environment {name, folders, model?}` over `environments.create`; `list_session_files {session_id, path?}` and `read_session_file {session_id, path, max_bytes}` over `files.*`, confined to the session's environment folders, output wrapped as untrusted; wire MCP `notifications/cancelled` so a running `wait_for_turn` returns early; reconcile docs/20's Cancellation section with "Not built".
 - Acceptance checks: G4; tests.
+- Outcome:
+- Handoff notes:
+
+## Node M5: KV-cache estimate
+
+- Objective: a function from GGUF metadata (layers, `head_count_kv`, key/value head dims or embedding/heads, sliding-window layers when present) plus context length and KV type to bytes, reusing `context.rs`; a Hub variant's header is fetched with a Range request (grow the range until the metadata block parses, cap 16 MiB). Add `kv_bytes` (at the default context) and the metadata needed to recompute it client-side for other contexts (`kv_bytes_per_token` per KV type) to `hf_files` variants and `models.local` rows. Safetensors repos: compute from `config.json` (`num_hidden_layers`, `num_key_value_heads`, `head_dim`), fetched the same way.
+- Acceptance checks: G6; tests against known models' metadata (a GQA model and a non-GQA model) with expected bytes.
+- Outcome:
+- Handoff notes: the fit badge uses weights + KV at the selected context + runtime overhead, the same budget as `recommend`.
+
+## Node M6: model browser modal
+
+- Objective: the G7 modal. Layout after LM Studio's search window: left results list, right detail pane, top filter bar; context-length slider and KV-type select in the variants table recompute KV and fit client-side from `kv_bytes_per_token`. Uses `models.hf_search`, `models.recommend` (a "Recommended for this machine" view when the search box is empty), `models.hf_files`, `models.download`, `models.downloads`, progress notifications. Original Imperium styling; no LM Studio assets or branding.
+- Acceptance checks: G7; component tests with mocked protocol calls.
+- Outcome:
+- Handoff notes: model card text is untrusted: render as plain text or sanitized Markdown without HTML.
+
+## Node M7: Local Models modal and panel removal
+
+- Objective: the G8 modal (second top-left button), reusing the existing panel's pieces where sensible; delete `LocalModelsPanel` and its registry entry; migrate saved layouts that reference it (drop the panel, no error).
+- Acceptance checks: G8; tests.
 - Outcome:
 - Handoff notes:
 
