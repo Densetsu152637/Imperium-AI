@@ -1,4 +1,4 @@
-//! The Worktrees pane's methods (`worktrees.list`, `.remove`, `.merge`, `.sync`): what the list
+//! The Worktrees pane's methods (`worktrees.list`, `.remove`, `.merge`, `.sync`, `.location`): what the list
 //! reports for a session's, a writer's and an external worktree, what removing refuses (a writer's
 //! worktree while its delegator works, even with force), a writer's branch merged into its
 //! delegator with a checkpoint first, syncing with the base line (conflicts write nothing, the
@@ -673,7 +673,7 @@ async fn every_action_is_the_users_own_and_a_token_holder_gets_forbidden() {
         ("worktrees.remove", json!({"path": by_hand, "force": true})),
         ("worktrees.merge", json!({"path": by_hand})),
         ("worktrees.sync", json!({"path": by_hand})),
-        ("worktrees.move_legacy_dir", json!({"dry_run": true})),
+        ("worktrees.location", json!({})),
     ] {
         let (code, message) = call_code(&mut holder, method, params).await.unwrap_err();
         assert_eq!(code, codes::FORBIDDEN, "{method}: {message}");
@@ -898,23 +898,30 @@ worktree_dir = {:?}
     let (_, before, _) = world.on_worktree().await;
     assert!(under_trees(&before), "{}", before.display());
 
-    let report = call(
+    let report = call(&mut world.user, "worktrees.location", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(report["location"], "custom", "{report}");
+    assert_eq!(report["legacy"]["source"], "user", "{report}");
+    assert_eq!(report["legacy"]["in_effect"], true, "{report}");
+    assert_eq!(report["moved"], false, "{report}");
+    assert!(report["legacy"]["refused"].is_null(), "{report}");
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("worktree_dir")
+    );
+
+    let moved = call(
         &mut world.user,
-        "worktrees.move_legacy_dir",
-        json!({"dry_run": true}),
+        "worktrees.location",
+        json!({"move_legacy": true}),
     )
     .await
     .unwrap();
-    assert_eq!(report["source"], "user", "{report}");
-    assert_eq!(report["in_effect"], true, "{report}");
-    assert_eq!(report["moved"], false, "{report}");
-    assert!(report.get("refused").is_none(), "{report}");
-    assert!(std::fs::read_to_string(&file).unwrap().contains("worktree_dir"));
-
-    let moved = call(&mut world.user, "worktrees.move_legacy_dir", json!({}))
-        .await
-        .unwrap();
     assert_eq!(moved["moved"], true, "{moved}");
+    assert!(moved["legacy"].is_null(), "{moved}");
+    assert_eq!(moved["path"], report["path"], "the same folders");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(!text.contains("worktree_dir"), "{text}");
     assert!(text.contains("location = \"custom\""), "{text}");

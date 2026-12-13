@@ -59,17 +59,17 @@ impl Connection {
                     }
                 },
             ),
-            // Rewrites the user's `config.toml`, so it is the user's own call too, dry run
-            // included (it reports where a setting of theirs comes from).
-            WorktreesMoveLegacyDir::NAME => call_later::<WorktreesMoveLegacyDir, _>(
+            // Reports where the user's own settings send worktrees and can rewrite their
+            // `config.toml`, so it is the user's own call too.
+            WorktreesLocation::NAME => call_later::<WorktreesLocation, _>(
                 c.params.take(),
                 c.later,
-                |params: WorktreesMoveLegacyDirParams| {
-                    let admitted = self.user_only("move the worktree folder setting");
+                |params: WorktreesLocationParams| {
+                    let admitted = self.user_only("read or move the worktree location");
                     let state = Arc::clone(&self.state);
                     async move {
                         admitted?;
-                        blocking(move || move_legacy_dir(&state, params.dry_run)).await
+                        blocking(move || worktree_location(&state, params.move_legacy)).await
                     }
                 },
             ),
@@ -78,26 +78,34 @@ impl Connection {
     }
 }
 
-/// `worktrees.move_legacy_dir`: [`imperium_config::move_legacy_worktree_dir`] on the user's file
-/// and this process's environment, as the daemon loads its settings.
-fn move_legacy_dir(
+/// `worktrees.location`: the place the user's settings give (read afresh, as new worktrees
+/// are, with this process's environment) and [`imperium_config::move_legacy_worktree_dir`].
+fn worktree_location(
     state: &DaemonState,
-    dry_run: bool,
-) -> Result<WorktreesMoveLegacyDirResult, String> {
+    move_legacy: bool,
+) -> Result<WorktreesLocationResult, String> {
     let report =
-        imperium_config::move_legacy_worktree_dir(state.paths(), std::env::vars(), dry_run)
+        imperium_config::move_legacy_worktree_dir(state.paths(), std::env::vars(), !move_legacy)
             .map_err(|error| error.to_string())?;
     if report.moved {
-        tracing::info!(
-            "the user moved sessions.worktree_dir into [worktrees] in the user config"
-        );
+        tracing::info!("the user moved sessions.worktree_dir into [worktrees] in the user config");
     }
-    Ok(WorktreesMoveLegacyDirResult {
-        dir: report.dir,
-        source: report.source.map(|source| source.kind().to_string()),
-        in_effect: report.in_effect,
-        custom_path: report.custom_path,
-        refused: report.refused,
+    let settings = state.worktree_settings();
+    let effective = settings.worktrees.effective_location(&settings.sessions);
+    let legacy = match (report.moved, report.dir, report.source) {
+        (false, Some(dir), Some(source)) => Some(LegacyWorktreeDir {
+            dir,
+            source: source.kind().to_string(),
+            in_effect: report.in_effect,
+            custom_path: report.custom_path,
+            refused: report.refused,
+        }),
+        _ => None,
+    };
+    Ok(WorktreesLocationResult {
+        location: effective.location.as_str().to_string(),
+        path: effective.display_path(state.paths().data_dir()),
+        legacy,
         moved: report.moved,
     })
 }

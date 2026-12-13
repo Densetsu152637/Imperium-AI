@@ -1359,14 +1359,14 @@ max_wait_s = 9",
         ]);
         let warnings = config.superseded_worktree_warnings();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("sessions.worktree_dir"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("sessions.worktree_dir"),
+            "{warnings:?}"
+        );
         assert!(warnings[0].contains("\"data\""), "{warnings:?}");
         // The key is kept as it was: only reported.
         let settings = config.settings().unwrap();
-        assert_eq!(
-            settings.sessions.worktree_dir,
-            Some(PathBuf::from(trees))
-        );
+        assert_eq!(settings.sessions.worktree_dir, Some(PathBuf::from(trees)));
         assert_eq!(
             settings
                 .worktrees
@@ -1455,8 +1455,8 @@ worktree_dir = ''",
             "[sessions]\nworktree_dir = 'relative'".to_string(),
             format!("[sessions]\nworktree_dir = '{absolute}/{{repo}}'"),
             "[worktrees]\nbranch_prefix = 'no-slash'".to_string(),
-            format!("[worktrees]\nlocation = 'custom'\ncustom_path = '{absolute}/fixed'"),
-            "[worktrees]\nlocation = 'custom'".to_string(),
+            format!("[worktrees]\nlocation = 'custom'\ncustom_path = '{absolute}/{{repo}}'"),
+            "[worktrees]\nlocation = 'custom'\ncustom_path = 'relative/{branch}'".to_string(),
         ] {
             let config =
                 Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), &toml)]);
@@ -1507,7 +1507,10 @@ worktree_dir = ''",
     #[test]
     fn a_custom_path_needs_a_placeholder_that_tells_worktrees_apart() {
         let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
-        for template in [format!("{absolute}/{{repo}}"), format!("{absolute}/fixed")] {
+        for template in [
+            format!("{absolute}/{{repo}}"),
+            format!("{absolute}/wt-{{repo"),
+        ] {
             let error = worktree_strict(&format!(
                 "[worktrees]
 location = 'custom'
@@ -1528,6 +1531,68 @@ custom_path = '{absolute}/{template}'"
                 "{template}"
             );
         }
+    }
+
+    /// The error the user hit: a plain folder was refused with `must contain {branch},
+    /// {session} or {task}`. A placeholder-free absolute folder is kept as given and resolved as
+    /// `<folder>/{repo}/{branch}`.
+    #[test]
+    fn a_plain_folder_is_a_custom_path_with_the_repo_and_branch_under_it() {
+        let folders: &[&str] = if cfg!(windows) {
+            &[r"D:\Worktrees", r"D:\My Worktrees\", "D:/Worktrees"]
+        } else {
+            &["/srv/Worktrees", "/srv/My Worktrees/"]
+        };
+        for folder in folders {
+            let toml = format!("[worktrees]\nlocation = 'custom'\ncustom_path = '{folder}'");
+            let config =
+                Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), &toml)]);
+            let settings = worktree_strict(&toml).unwrap_or_else(|error| panic!("{toml}: {error}"));
+            assert_eq!(settings.worktrees.custom_path, *folder, "stored as given");
+            assert!(config.worktree_warnings().is_empty(), "{toml}");
+            let effective = settings.worktrees.effective_location(&settings.sessions);
+            assert_eq!(effective.location, WorktreeLocation::Custom);
+            let trimmed = folder.trim_end_matches(['/', '\\']);
+            assert_eq!(
+                effective.custom_path,
+                format!("{trimmed}/{{repo}}/{{branch}}")
+            );
+        }
+    }
+
+    /// `location = "custom"` before its path is a pending choice: no error and no warning, and
+    /// worktrees stay in the repository until the path is set, so the keys go in either order.
+    #[test]
+    fn a_custom_location_without_a_path_yet_is_pending_not_an_error() {
+        let toml = "[worktrees]\nlocation = 'custom'";
+        let config =
+            Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), toml)]);
+        let settings = worktree_strict(toml).unwrap();
+        assert!(config.worktree_warnings().is_empty());
+        assert!(config.superseded_worktree_warnings().is_empty());
+        assert_eq!(settings.worktrees.location, WorktreeLocation::Custom);
+        assert_eq!(
+            settings.worktrees.chosen_location(),
+            WorktreeLocation::InRepo
+        );
+        assert_eq!(
+            settings
+                .worktrees
+                .effective_location(&settings.sessions)
+                .location,
+            WorktreeLocation::InRepo
+        );
+        // A path set first, with the location still in-repo, changes nothing yet either.
+        let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        let settings =
+            worktree_strict(&format!("[worktrees]\ncustom_path = '{absolute}'")).unwrap();
+        assert_eq!(
+            settings
+                .worktrees
+                .effective_location(&settings.sessions)
+                .location,
+            WorktreeLocation::InRepo
+        );
     }
 
     #[test]
@@ -1576,13 +1641,8 @@ custom_path = 'trees/{repo}'",
         .unwrap_err()
         .to_string();
         assert!(error.contains("custom_path"), "{error}");
-        let error = worktree_strict(
-            "[worktrees]
-location = 'custom'",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("custom_path"), "{error}");
+        // `location = 'custom'` alone is a pending choice, not an error (see
+        // `a_custom_location_without_a_path_yet_is_pending_not_an_error`).
         assert!(
             worktree_strict(
                 "[worktrees]

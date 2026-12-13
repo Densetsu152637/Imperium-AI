@@ -113,7 +113,7 @@ fn render(paths: &Paths) -> anyhow::Result<String> {
 }
 
 /// The saved environments; a missing file is none, and one that cannot be read is an error.
-fn stored_environments(paths: &Paths) -> anyhow::Result<Vec<EnvironmentInfo>> {
+pub(crate) fn stored_environments(paths: &Paths) -> anyhow::Result<Vec<EnvironmentInfo>> {
     let file = paths.data_dir().join("environments.json");
     let text = match std::fs::read_to_string(&file) {
         Ok(text) => text,

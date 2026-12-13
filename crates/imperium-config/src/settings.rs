@@ -1149,6 +1149,21 @@ pub struct EffectiveWorktreeLocation {
     pub custom_path: String,
 }
 
+impl EffectiveWorktreeLocation {
+    /// Where a worktree goes, for showing: `<repo>` and `<branch>` stand for the parts filled in
+    /// per worktree, and a custom template is shown as it is.
+    pub fn display_path(&self, data_dir: &Path) -> String {
+        match self.location {
+            WorktreeLocation::InRepo => "<repo>/.worktrees/<branch>".into(),
+            WorktreeLocation::Data => {
+                format!("{}/worktrees/<repo>-<hash>/<branch>", data_dir.display())
+            }
+            WorktreeLocation::Sibling => "<repo>/../<repo>.worktrees/<branch>".into(),
+            WorktreeLocation::Custom => self.custom_path.clone(),
+        }
+    }
+}
+
 /// `[worktrees]`: how git worktrees are made and cleaned up. Every key is the user's to set: an
 /// environment's `.imperium/config.toml` cannot change them. The defaults keep the behaviour
 /// from before the section existed.
@@ -1197,22 +1212,38 @@ impl WorktreeSettings {
     /// (`<worktree_dir>/<repo>/<branch>`). To put worktrees in the repository again, clear
     /// `sessions.worktree_dir`.
     pub fn effective_location(&self, sessions: &SessionSettings) -> EffectiveWorktreeLocation {
-        if self.location == WorktreeLocation::InRepo
+        let location = self.chosen_location();
+        if location == WorktreeLocation::InRepo
             && let Some(dir) = sessions
                 .worktree_dir
                 .as_ref()
                 .filter(|dir| !dir.as_os_str().is_empty())
         {
-            let dir = dir.to_string_lossy();
-            let dir = dir.trim_end_matches(['/', '\\']);
             return EffectiveWorktreeLocation {
                 location: WorktreeLocation::Custom,
-                custom_path: format!("{dir}/{MIGRATED_CUSTOM_SUFFIX}"),
+                custom_path: plain_folder_template(&dir.to_string_lossy()),
             };
         }
+        let custom_path = match location {
+            WorktreeLocation::Custom if !self.custom_path.contains(['{', '}']) => {
+                plain_folder_template(self.custom_path.trim())
+            }
+            WorktreeLocation::Custom => self.custom_path.trim().to_string(),
+            _ => String::new(),
+        };
         EffectiveWorktreeLocation {
-            location: self.location,
-            custom_path: self.custom_path.clone(),
+            location,
+            custom_path,
+        }
+    }
+
+    /// `location`, except that `custom` with no `custom_path` yet is a pending choice and
+    /// counts as the default `in-repo` (with no warning) until the path is set.
+    pub fn chosen_location(&self) -> WorktreeLocation {
+        if self.location == WorktreeLocation::Custom && self.custom_path.trim().is_empty() {
+            WorktreeLocation::InRepo
+        } else {
+            self.location
         }
     }
 
@@ -1224,13 +1255,14 @@ impl WorktreeSettings {
             .worktree_dir
             .as_ref()
             .filter(|dir| !dir.as_os_str().is_empty())?;
-        (self.location != WorktreeLocation::InRepo).then(|| {
+        let location = self.chosen_location();
+        (location != WorktreeLocation::InRepo).then(|| {
             format!(
                 "sessions.worktree_dir {} is superseded by worktrees.location = {:?} and has no \
                  effect; remove it (Settings → Worktrees, or imperium config set \
                  sessions.worktree_dir with no value)",
                 dir.display(),
-                self.location.as_str()
+                location.as_str()
             )
         })
     }
@@ -1245,11 +1277,16 @@ impl WorktreeSettings {
         match effective.location {
             WorktreeLocation::InRepo | WorktreeLocation::Sibling => Vec::new(),
             WorktreeLocation::Data => vec![data_dir.join("worktrees")],
-            WorktreeLocation::Custom => template_root(&effective.custom_path)
-                .into_iter()
-                .collect(),
+            WorktreeLocation::Custom => template_root(&effective.custom_path).into_iter().collect(),
         }
     }
+}
+
+/// A plain folder (a `custom_path` without braces, or a migrated `sessions.worktree_dir`) as a
+/// template: `<folder>/{repo}/{branch}`, the folder kept as given apart from trailing separators.
+fn plain_folder_template(folder: &str) -> String {
+    let folder = folder.trim_end_matches(['/', '\\']);
+    format!("{folder}/{MIGRATED_CUSTOM_SUFFIX}")
 }
 
 /// The folder a `custom_path` template's worktrees all go under: the text before the first
@@ -1281,7 +1318,6 @@ impl WorktreeLocation {
 }
 
 impl WorktreeSettings {
-
     /// Whether `prefix` can start a branch name: git accepts `<prefix>x` as a branch (the check
     /// `git check-ref-format --branch` makes), the folder made for the branch is a valid name
     /// on Windows too (no `"`, `<`, `>` or `|`, no part ending in a dot), and the prefix ends
@@ -1351,23 +1387,27 @@ impl WorktreeSettings {
     /// Checks `location = "custom"` and the `custom_path` template.
     fn validate_custom_path(&self) -> Result<(), String> {
         let custom = self.custom_path.trim();
-        if self.location == WorktreeLocation::Custom && custom.is_empty() {
-            return Err("worktrees.location = \"custom\" needs worktrees.custom_path".into());
+        // `location = "custom"` with no path yet is a pending choice, not an error: it resolves
+        // as `in-repo` ([`Self::chosen_location`]), so the two keys can be set in either order.
+        if custom.is_empty() {
+            return Ok(());
         }
-        if !custom.is_empty() && !Path::new(custom).is_absolute() {
+        if !Path::new(custom).is_absolute() {
             return Err(format!(
                 "worktrees.custom_path {custom:?} must be an absolute path"
             ));
         }
-        // Without one of these every worktree would be made at the same folder.
-        if !custom.is_empty()
+        // A plain folder (no braces) gets `/{repo}/{branch}` ([`plain_folder_template`]). A
+        // template without one of these would make every worktree at the same folder.
+        if custom.contains(['{', '}'])
             && !["{branch}", "{session}", "{task}"]
                 .iter()
                 .any(|placeholder| custom.contains(placeholder))
         {
             return Err(format!(
-                "worktrees.custom_path {custom:?} must contain {{branch}}, {{session}} or \
-                 {{task}}, so each worktree gets its own folder"
+                "worktrees.custom_path {custom:?} is a template without {{branch}}, {{session}} \
+                 or {{task}}, so every worktree would get the same folder: add one, or give a \
+                 plain folder (worktrees then go in <folder>/<repo>/<branch>)"
             ));
         }
         Ok(())

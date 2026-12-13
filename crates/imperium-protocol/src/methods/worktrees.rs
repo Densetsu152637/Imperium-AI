@@ -220,45 +220,63 @@ pub struct WorktreesSyncResult {
     pub repos: Vec<MergeRepo>,
 }
 
-/// `worktrees.move_legacy_dir`: reports the deprecated `sessions.worktree_dir` (the folder, the
-/// layer that sets it, whether it still decides where worktrees go) and, unless `dry_run`, moves
-/// it into `[worktrees]` in the user's `config.toml`: while it is in effect it becomes
-/// `worktrees.location = "custom"` with `worktrees.custom_path = "<dir>/{repo}/{branch}"`, so
-/// worktrees keep going to the same folders, and the old key is removed; when a set
-/// `worktrees.location` supersedes it, it is only removed. Only the user file is written: a value
-/// from an environment variable or the app settings file is refused (`refused` says where to
-/// change it), as is a move whose `[worktrees]` keys another layer overrides. Nothing is moved
-/// on load; this is the user's own call, like the Worktrees pane's other methods.
+/// `worktrees.location`: where new worktrees go when an environment sets no folder of its own
+/// (`[worktrees]`, with the deprecated `sessions.worktree_dir` read as before while
+/// `worktrees.location` is `in-repo`), and that deprecated key: its folder, the layer that sets
+/// it, whether it is still in effect. With `move_legacy`, it is moved into `[worktrees]` in the
+/// user's `config.toml`: while in effect it becomes `worktrees.location = "custom"` with
+/// `worktrees.custom_path = "<dir>/{repo}/{branch}"`, so worktrees keep going to the same
+/// folders, and the old key is removed; when a set `worktrees.location` supersedes it, it is only
+/// removed. Only the user file is written: a value from an environment variable or the app
+/// settings file is refused (`legacy.refused` says where to change it), as is a move whose
+/// `[worktrees]` keys another layer overrides. Nothing is moved on load. The user's own call,
+/// like the Worktrees pane's other methods.
 #[derive(Debug)]
-pub struct WorktreesMoveLegacyDir;
+pub struct WorktreesLocation;
 
-impl Method for WorktreesMoveLegacyDir {
-    const NAME: &'static str = "worktrees.move_legacy_dir";
-    type Params = WorktreesMoveLegacyDirParams;
-    type Result = WorktreesMoveLegacyDirResult;
+impl Method for WorktreesLocation {
+    const NAME: &'static str = "worktrees.location";
+    type Params = WorktreesLocationParams;
+    type Result = WorktreesLocationResult;
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct WorktreesMoveLegacyDirParams {
-    /// Only report; nothing is written.
+pub struct WorktreesLocationParams {
+    /// Move `sessions.worktree_dir` into `[worktrees]`; without it nothing is written.
     #[serde(default)]
-    pub dry_run: bool,
+    pub move_legacy: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
-pub struct WorktreesMoveLegacyDirResult {
-    /// The folder `sessions.worktree_dir` sets; absent when no layer sets it.
+pub struct WorktreesLocationResult {
+    /// The place in effect (after any move): `in-repo`, `data`, `sibling` or `custom`.
+    #[ts(type = "\"in-repo\" | \"data\" | \"sibling\" | \"custom\"")]
+    pub location: String,
+    /// Where a worktree goes, as a path with `<repo>`, `<branch>` (and for a template
+    /// `{session}`, `{task}`) left to fill in, such as `<repo>/.worktrees/<branch>` or
+    /// `D:\Worktrees/{repo}/{branch}`.
+    pub path: String,
+    /// The deprecated `sessions.worktree_dir`, when a layer sets it (after a move, absent).
     #[serde(default)]
     #[ts(optional)]
-    pub dir: Option<String>,
+    pub legacy: Option<LegacyWorktreeDir>,
+    /// Whether the user file was rewritten.
+    pub moved: bool,
+}
+
+/// The deprecated `sessions.worktree_dir`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct LegacyWorktreeDir {
+    /// The folder as set.
+    pub dir: String,
     /// The layer that sets it.
-    #[serde(default)]
-    #[ts(optional, type = "\"user\" | \"app\" | \"project\" | \"env\"")]
-    pub source: Option<String>,
+    #[ts(type = "\"user\" | \"app\" | \"project\" | \"env\"")]
+    pub source: String,
     /// Whether it decides where worktrees go today (valid, and `worktrees.location` is
-    /// `in-repo`).
+    /// `in-repo`); otherwise a chosen location supersedes it, or it is ignored as invalid.
     pub in_effect: bool,
     /// The `worktrees.custom_path` it becomes when it is in effect.
     #[serde(default)]
@@ -268,6 +286,4 @@ pub struct WorktreesMoveLegacyDirResult {
     #[serde(default)]
     #[ts(optional)]
     pub refused: Option<String>,
-    /// Whether the user file was rewritten.
-    pub moved: bool,
 }

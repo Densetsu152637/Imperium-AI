@@ -132,7 +132,7 @@ pub static SETTINGS: &[SettingDef] = &[
     live(def("sessions.worktree_dir", "Worktree folder", PathKind, "Deprecated: use worktrees.location. Where sessions started in a git worktree put it, as <folder>/<repo>/<branch>; an absolute folder without { or }. Only the user changes it, as with worktrees.*. Empty: inside the repository, in .worktrees/<branch> (excluded from git). While worktrees.location is in-repo, a folder set here still applies, as worktrees.location = custom with this layout; with any other worktrees.location it has no effect and the config warnings say so. Settings → Worktrees moves it there (Move to Worktrees settings, which rewrites only your config.toml); the settings window no longer shows it.")),
     live(choice("worktrees.mode", "Worktree mode", &["off", "on-request", "per-session"], "When sessions start on a git worktree: off (a request for one shares the folders instead, with a warning in the session.create result; writer subagents share the session's folders too), on-request (a session asks with worktree: true, and a writer subagent with access: write; today's behaviour), or per-session (every new session in a git environment starts on one unless it asks not to). A session's writers keep the worktree settings it started with: a change reaches them from the next session.")),
     live(choice("worktrees.location", "Worktree location", &["in-repo", "data", "sibling", "custom"], "Where worktrees go: in-repo (<repo>/.worktrees/<branch>, excluded from git), data (<data>/worktrees/<repo>-<8 hex>/<branch>), sibling (<repo>/../<repo>.worktrees/<branch>), or custom (worktrees.custom_path). An environment's own worktree folder wins over this. A running session's writers keep the location it started with: a change reaches them from the next session.")),
-    live(def("worktrees.custom_path", "Custom worktree path", STRING, "The path template for worktrees.location = custom: absolute, outside the repository, and with {branch}, {session} or {task} in it so each worktree gets its own folder; {repo}, {branch}, {session} and {task} are filled in.")),
+    live(def("worktrees.custom_path", "Custom worktree path", STRING, "Where worktrees go with worktrees.location = custom: an absolute folder outside the repository. A plain folder such as D:\\Worktrees is fine: worktrees go in <folder>/<repo>/<branch>. Placeholders are optional: a template with {repo}, {branch}, {session} or {task} sets the layout itself, and then needs {branch}, {session} or {task} so each worktree gets its own folder. Until it is set, worktrees.location = custom keeps worktrees in the repository.")),
     live(def("worktrees.branch_prefix", "Worktree branch prefix", STRING, "What the branch of a session's or writer's worktree starts with, such as imperium/. Empty, or ending in / or -, and valid at the start of a git branch name and in a Windows folder name. A running session's writers keep the prefix it started with: a change reaches them from the next session.")),
     live(def("worktrees.base", "Worktree base", STRING, "What a new worktree starts from: head (the repository's current HEAD; a writer always starts from its delegator's HEAD when that is itself a worktree), default (the remote's default branch, else HEAD), or a ref name. It is ignored when the environment's folder is itself a linked worktree: the new worktree starts from where that one is. A running session's writers keep the base it started with: a change reaches them from the next session.")),
     live(choice("worktrees.cleanup", "Worktree cleanup", &["manual", "on-archive", "on-merge"], "When worktrees are removed on their own: manual (only session.delete with remove_worktrees does), on-archive (archiving a session removes its and its writers' worktrees), or on-merge (a clean merge removes the merged worktree).")),
@@ -1566,7 +1566,10 @@ worktree_dir = 'relative'
         let before = before.worktrees.effective_location(&before.sessions);
 
         let report = move_legacy_worktree_dir(&paths, [], true).unwrap();
-        assert_eq!(report.dir.as_deref(), Some(format!("{}/", trees()).as_str()));
+        assert_eq!(
+            report.dir.as_deref(),
+            Some(format!("{}/", trees()).as_str())
+        );
         assert_eq!(report.source.as_ref().map(Source::kind), Some("user"));
         assert!(report.in_effect && report.refused.is_none() && !report.moved);
         assert_eq!(
@@ -1603,7 +1606,10 @@ worktree_dir = 'relative'
         assert!(moved.moved && !moved.in_effect && moved.custom_path.is_none());
         let settings = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
         assert_eq!(settings.sessions.worktree_dir, None);
-        assert_eq!(settings.worktrees.location, crate::WorktreeLocation::Sibling);
+        assert_eq!(
+            settings.worktrees.location,
+            crate::WorktreeLocation::Sibling
+        );
     }
 
     /// Only the user file is rewritten: a value from an environment variable or the app
@@ -1620,7 +1626,10 @@ worktree_dir = 'relative'
         assert_eq!(refused.source.as_ref().map(Source::kind), Some("env"));
         assert!(!refused.moved);
         let reason = refused.refused.unwrap();
-        assert!(reason.contains("IMPERIUM_SESSIONS__WORKTREE_DIR"), "{reason}");
+        assert!(
+            reason.contains("IMPERIUM_SESSIONS__WORKTREE_DIR"),
+            "{reason}"
+        );
         assert!(!paths.user_config_file().exists());
 
         let app = paths.app_models_file();
@@ -1629,7 +1638,11 @@ worktree_dir = 'relative'
         let refused = move_legacy_worktree_dir(&paths, [], false).unwrap();
         assert_eq!(refused.source.as_ref().map(Source::kind), Some("app"));
         assert!(refused.refused.is_some() && !refused.moved);
-        assert!(std::fs::read_to_string(&app).unwrap().contains("worktree_dir"));
+        assert!(
+            std::fs::read_to_string(&app)
+                .unwrap()
+                .contains("worktree_dir")
+        );
         assert!(!paths.user_config_file().exists());
         std::fs::remove_file(&app).unwrap();
 
@@ -1653,5 +1666,42 @@ worktree_dir = 'relative'
         let nothing = move_legacy_worktree_dir(&paths, [], false).unwrap();
         assert!(nothing.dir.is_none() && !nothing.moved);
         assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
+    }
+
+    /// The user's report: a plain folder for `worktrees.custom_path` was refused with "must
+    /// contain {branch}, {session} or {task}". Both keys now go in either order, one
+    /// `config.set` each, and the folder is stored as given.
+    #[test]
+    fn a_custom_location_and_a_plain_folder_are_set_in_either_order() {
+        let folder = if cfg!(windows) {
+            r"D:\My Worktrees"
+        } else {
+            "/srv/My Worktrees"
+        };
+        let orders = [
+            [
+                ("worktrees.location", Json::from("custom")),
+                ("worktrees.custom_path", Json::from(folder)),
+            ],
+            [
+                ("worktrees.custom_path", Json::from(folder)),
+                ("worktrees.location", Json::from("custom")),
+            ],
+        ];
+        for order in orders {
+            let (_home, paths) = home();
+            for (key, value) in &order {
+                set_user_setting(&paths, key, value, [])
+                    .unwrap_or_else(|error| panic!("{key}: {error}"));
+            }
+            let settings = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
+            assert_eq!(settings.worktrees.custom_path, folder);
+            let effective = settings.worktrees.effective_location(&settings.sessions);
+            assert_eq!(effective.location, crate::WorktreeLocation::Custom);
+            assert_eq!(
+                effective.custom_path,
+                format!("{folder}/{{repo}}/{{branch}}")
+            );
+        }
     }
 }
