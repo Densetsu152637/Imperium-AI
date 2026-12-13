@@ -462,6 +462,11 @@ impl BrowserTools {
         arguments: &str,
     ) -> Result<String, String> {
         let setup = &self.setup;
+        // First, whatever the arguments: while the user drives, no browser tool runs or is
+        // judged on its input.
+        if setup.takeover.user_driving() {
+            return Err(USER_DRIVING.into());
+        }
         let args: BrowserArgs = parse_arguments(arguments)?;
         let input: InputArgs = parse_arguments(arguments)?;
         input.refuse_selector()?;
@@ -471,9 +476,6 @@ impl BrowserTools {
         } else {
             None
         };
-        if setup.takeover.user_driving() {
-            return Err(USER_DRIVING.into());
-        }
         let mut guard = setup.instance.lock().await;
         // The user may have taken over while this call waited for the browser.
         if setup.takeover.user_driving() {
@@ -593,7 +595,11 @@ impl BrowserTools {
         context: &ToolContext<'_>,
         arguments: &str,
     ) -> Result<String, String> {
-        // Judged first, so nothing runs of a batch that has an action that cannot.
+        // First, whatever the arguments: the user's takeover outranks judging the batch.
+        if self.setup.takeover.user_driving() {
+            return Err(USER_DRIVING.into());
+        }
+        // Judged next, so nothing runs of a batch that has an action that cannot.
         self.check_batch(arguments)?;
         let batch: BatchArgs = parse_arguments(arguments)?;
         let total = batch.actions.len();
