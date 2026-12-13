@@ -57,6 +57,16 @@ export const KNOWN_GAPS = {
     stage: "UIX/4",
     what: "an answered permission request says \"Answered\", not which decision was made",
   },
+  paletteFocus: {
+    id: "J14-focus-after-palette",
+    stage: "UIX/3",
+    what: "after the command palette runs a command, focus is on the page body (and returns there when Settings closes), so nothing shows where it is",
+  },
+  sendWhileAway: {
+    id: "J15-failure-toast",
+    stage: "UIX/2",
+    what: "with the daemon away the composer's Send is off and nothing says why: no failure toast to dismiss",
+  },
   subagentScroll: {
     id: "J16-scroll-kept",
     stage: "UIX/4",
@@ -73,5 +83,7 @@ export async function knownGap(gap: Gap, check: () => Promise<void>): Promise<vo
     open = true;
   }
   if (!open) throw new Error(`known gap ${gap.id} (${gap.what}) no longer fails: remove it from KNOWN_GAPS`);
-  test.info().annotations.push({ type: "known gap", description: `${gap.id} → ${gap.stage}: ${gap.what}` });
+  const description = `${gap.id} → ${gap.stage}: ${gap.what}`;
+  const { annotations } = test.info();
+  if (!annotations.some((one) => one.description === description)) annotations.push({ type: "known gap", description });
 }
