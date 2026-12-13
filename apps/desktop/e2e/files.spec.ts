@@ -99,6 +99,7 @@ test("Files: closed by default, opened from the palette, read-only and highlight
   const find = files.getByRole("textbox", { name: "Find" });
   await expect(find).toBeFocused();
   await find.fill("answer");
+  await find.press("Enter");
   await expect(files.locator(".cm-searchMatch")).not.toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(find).toHaveCount(0);
@@ -141,8 +142,8 @@ test("Files: the large-file, binary, image, encoding and marker states", async (
   // Bidirectional and zero-width characters are drawn as markers, with a notice.
   await quickOpen(page, files, "trojan", /trojan\.js/);
   await expect(files.getByText(/1 bidirectional control character and 1 zero-width character, shown as markers/)).toBeVisible();
-  await expect(files.getByRole("img", { name: "Right-to-left override (U+202E)" })).toBeVisible();
-  await expect(files.getByRole("img", { name: "Zero-width space (U+200B)" })).toBeVisible();
+  await expect(files.locator('.files-marker[data-name="Right-to-left override"]')).toHaveText("U+202E");
+  await expect(files.locator('.files-marker[data-name="Zero-width space"]')).toHaveText("U+200B");
 
   await expectAccessible(page, "files");
 });
@@ -230,11 +231,12 @@ test("Files: the empty, error and offline states, and Toggle files", async ({ pa
 
   // The daemon away: the content stays, the search says why it is off, and the file is read again on return.
   daemon.drop();
-  await expect(page.getByRole("alert").filter({ hasText: /Offline|Daemon|connect/i }).first()).toBeVisible();
+  await expect(files.getByText("Offline", { exact: true })).toBeVisible();
   await expect(files.getByText("Showing the last content read.")).toBeVisible();
   await expect(files.getByRole("combobox", { name: "Find a file" })).toBeDisabled();
   await expect(contents(files, "main.rs")).toContainText("let answer = 42;");
   daemon.resume();
+  await page.getByRole("status").filter({ hasText: "imperium-core is not connected." }).getByRole("button", { name: "Retry" }).click();
   await expect(files.getByText("Showing the last content read.")).toHaveCount(0);
   await expect(files.getByRole("combobox", { name: "Find a file" })).toBeEnabled();
 });
@@ -244,7 +246,7 @@ test("Files: opens from Settings → Panels, and the journey is the end state of
   await openApp(page);
   await page.keyboard.press("ControlOrMeta+,");
   const settings = page.getByRole("dialog", { name: "Settings" });
-  await settings.getByRole("tab", { name: "Panels" }).click();
+  await settings.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Panels" }).click();
   const toggle = settings.getByRole("switch", { name: "Files" });
   await expect(toggle).not.toBeChecked();
   await toggle.click();

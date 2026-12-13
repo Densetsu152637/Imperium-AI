@@ -878,7 +878,7 @@
 
 /* The line a request named (openAt): an edge as well as a wash, so it shows without colour. */
 .files-viewer .files-target-line {
-  background: var(--accent-soft);
+  background: var(--surface-active);
   box-shadow: inset calc(3 * var(--px)) 0 0 var(--accent);
 }
 
@@ -953,8 +953,8 @@
 }
 
 .files-viewer .cm-searchMatch.cm-searchMatch-selected {
-  background: var(--accent-soft);
   outline-color: var(--accent);
+  outline-width: 2px;
 }
 
 /* Syntax: classes from @lezer/highlight's class highlighter, in the app's text tokens. A token
@@ -966,13 +966,14 @@
   color: var(--accent-text);
 }
 
+.files-viewer .tok-keyword {
+  font-weight: var(--fw-semibold);
+}
+
 .files-viewer .tok-string,
 .files-viewer .tok-string2,
 .files-viewer .tok-literal,
-.files-viewer .tok-inserted {
-  color: var(--ok);
-}
-
+.files-viewer .tok-inserted,
 .files-viewer .tok-number,
 .files-viewer .tok-atom,
 .files-viewer .tok-bool,

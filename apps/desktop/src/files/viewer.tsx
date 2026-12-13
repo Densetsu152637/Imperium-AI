@@ -34,13 +34,14 @@ const targetLine = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field),
 });
 
-/** One marker: the character's code point, with its name for assistive technology. */
+/** One marker: the character's code point, with its name in `data-name`. */
 function marker(code: number): HTMLElement {
   const { code: label, name } = markerLabel(code);
   const span = document.createElement("span");
   span.className = "files-marker";
-  span.setAttribute("role", "img");
-  span.setAttribute("aria-label", `${name} (${label})`);
+  // The editor's content is a textbox, whose children assistive technology reads as plain text:
+  // the code point is the text, and the name shows as the marker's tooltip.
+  span.dataset.name = name;
   span.textContent = label;
   return span;
 }
@@ -53,7 +54,7 @@ function baseExtensions(label: string, language: Compartment): Extension[] {
     // A read-only view is not focusable by default; the keyboard reaches it, scrolls it and searches it from here.
     EditorView.contentAttributes.of({ tabindex: "0", "aria-readonly": "true", "aria-label": label }),
     lineNumbers(),
-    highlightSpecialChars({ specialChars: MARKED_CHARS, render: (code) => marker(code) }),
+    highlightSpecialChars({ specialChars: new RegExp(MARKED_CHARS.source, "g"), render: (code) => marker(code) }),
     syntaxHighlighting(classHighlighter),
     search({ top: true }),
     keymap.of(searchKeymap),

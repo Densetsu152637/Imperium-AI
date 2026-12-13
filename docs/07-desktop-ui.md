@@ -374,7 +374,7 @@ is read again when the connection returns.
   line numbers, search (Ctrl+F, or *Find in file*), go to line (*Go to line*), selection and a
   language loaded on demand from `@codemirror/language-data`. The text is a document of text
   nodes: a file that holds markup or script shows as source and runs nothing. The line a request
-  named is marked with an edge as well as a wash. Syntax colours use the text, accent, ok and warn tokens.
+  named is marked with an edge as well as a wash. Syntax colours use the text, accent and warn tokens (checked in tokenContrast.test.ts).
 - **States.** No session (*New session*), nothing open (*Find a file*), reading (the shared loading
   state), a read that failed (a `danger` Notice with *Try again*), and the daemon away (a Notice
   that the last content is shown; the search is disabled). A text file shows its line count, size
