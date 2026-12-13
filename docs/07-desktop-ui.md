@@ -2301,7 +2301,8 @@ the close button in the top-right corner; `Dialog`'s `bare` variant). It is `mod
 - **Memory strip.** Under the header, and at the foot of the menu for the highlighted
   quantisation: *Weights 16.5 GiB · KV cache 3.2 GiB at 64K (q8_0) · Runtime 1.5 GiB · Total 21.2
   GiB*, with the context slider (2K up to the model's trained context, `context_trained`, when
-  the daemon reports it) and the KV cache type (*f16*, *q8_0*, *q4_0*); every compatibility line
+  the daemon reports it; it opens at the context `models.recommend` ranked at for a recommended
+  repository, else at 8K, and keeps the user's choice once moved) and the KV cache type (*f16*, *q8_0*, *q4_0*); every compatibility line
   follows them live. The KV cache is recomputed from the per-token figures the daemon reports
   (full-attention layers per token, plus sliding-window layers up to their window), and the runtime
   is the daemon's overhead at that context. Every fit is worked out against the same total memory

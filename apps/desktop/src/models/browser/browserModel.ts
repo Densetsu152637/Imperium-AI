@@ -119,6 +119,15 @@ export function contextSteps(files: Pick<HfFilesResult, "variants">): number[] {
   return [...below, limit];
 }
 
+/**
+ * The context the slider opens at for `repo`: the one `models.recommend` worked its ranking out at
+ * when it recommends the repository (so the lines agree with the recommendation), else the
+ * default. The slider snaps it to its steps and stops at the trained context.
+ */
+export function startContext(repo: string, recommended: Pick<ModelRecommendResult, "context" | "recommendations"> | null): number {
+  return recommended && recommended.context > 0 && recommended.recommendations.some((rec) => rec.repo === repo) ? recommended.context : DEFAULT_CONTEXT;
+}
+
 /** Compute buffers and runtime state beyond weights and KV cache: the daemon's planner uses the same. */
 export const RUNTIME_OVERHEAD_BYTES = 512 * 1024 ** 2;
 

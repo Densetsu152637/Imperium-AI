@@ -59,6 +59,7 @@ import {
   searchItems,
   shownJobs,
   splitRepo,
+  startContext,
   variantStatus,
   type Filters,
   type KvType,
@@ -332,6 +333,7 @@ export function ModelBrowser({
               summary={results?.find((model) => model.repo === selected) ?? null}
               listing={listing}
               recommendations={recommendations}
+              openContext={startContext(selected, recommended)}
               jobs={jobs}
               dismissed={dismissed}
               blocked={blocked !== null}
@@ -448,6 +450,7 @@ function RepoDetail({
   summary,
   listing,
   recommendations,
+  openContext,
   jobs,
   dismissed,
   blocked,
@@ -461,6 +464,8 @@ function RepoDetail({
   summary: HfModelSummary | null;
   listing: LocalModelListResult | null;
   recommendations: ModelRecommendResult["recommendations"];
+  /** Where the context slider opens (`startContext`): the recommendation's context for a recommended repository. */
+  openContext: number;
   jobs: DownloadJob[];
   dismissed: ReadonlySet<string>;
   /** Downloads are off (local models are off). */
@@ -474,7 +479,12 @@ function RepoDetail({
   const [card, setCard] = useState<HfCardResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [cardError, setCardError] = useState<string | null>(null);
-  const [context, setContext] = useState(DEFAULT_CONTEXT);
+  const [context, setContext] = useState(openContext);
+  /** The user moved the slider: their choice stays when the recommendations arrive later. */
+  const [contextChosen, setContextChosen] = useState(false);
+  useEffect(() => {
+    if (!contextChosen) setContext(openContext);
+  }, [openContext, contextChosen]);
   const [kvType, setKvType] = useState<KvType>("f16");
   const [mmproj, setMmproj] = useState(false);
   /** The quantisation the Download button names; the recommended one until another is chosen. */
@@ -528,7 +538,10 @@ function RepoDetail({
       steps={steps}
       stepIndex={stepIndex}
       kvType={kvType}
-      onContext={(index) => setContext(steps[index])}
+      onContext={(index) => {
+        setContextChosen(true);
+        setContext(steps[index]);
+      }}
       onKvType={setKvType}
     />
   );

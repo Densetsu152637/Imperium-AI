@@ -40,6 +40,7 @@ import {
   recommendationItems,
   searchItems,
   splitRepo,
+  startContext,
   variantStatus,
   overheadOf,
 } from "../src/models/browser/browserModel.ts";
@@ -499,4 +500,20 @@ test("the Hugging Face link is built only for an owner/name repository", () => {
   assert.equal(hubUrl("javascript:alert(1)"), null);
   assert.equal(hubUrl("a/b/c"), null);
   assert.equal(hubUrl("../x/y"), null);
+});
+
+test("the slider opens at the recommendation's context for a recommended repository, snapped to the trained context, and keeps the user's choice", () => {
+  const recommended = { context: 65536, recommendations: [{ repo: "Qwen/Qwen3-8B-GGUF" }] } as never;
+  assert.equal(startContext("Qwen/Qwen3-8B-GGUF", recommended), 65536);
+  assert.equal(startContext("other/x-GGUF", recommended), 8192, "a searched repository the ranking does not name");
+  assert.equal(startContext("Qwen/Qwen3-8B-GGUF", null), 8192, "before the recommendations arrive");
+  // The slider's steps stop at the trained context: 64K on a 32K model opens at 32K.
+  const steps = contextSteps(files([variant({ context_trained: 32768 })]));
+  const found = steps.findIndex((step) => step >= 65536);
+  assert.equal(steps[found < 0 ? steps.length - 1 : found], 32768);
+  const browser = src("models/browser/ModelBrowser.tsx");
+  assert.match(browser, /openContext=\{startContext\(selected, recommended\)\}/);
+  assert.match(browser, /useState\(openContext\)/);
+  assert.match(browser, /if \(!contextChosen\) setContext\(openContext\);/);
+  assert.match(browser, /onContext=\{\(index\) => \{\s*setContextChosen\(true\);/);
 });
