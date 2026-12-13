@@ -1541,7 +1541,11 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
 | `--permission-mode` | Default `default`. A call that would ask is always denied (recorded under `permission_requests`); `plan` and `ask` are stricter, `accept_edits` lets edits through, `full` runs everything the user's deny and ask rules and the safety floor do not stop (including `web_fetch`), except commands (see [no host processes](#headless-runs-start-no-process-on-the-host)), and warns on stderr; `auto` is refused (it asks a classifier model). |
-| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). No throwaway sandbox exists yet, so commands are refused in every mode. |
+| `--sandbox auto\|require\|none` | Where commands run. Default `auto`: in a throwaway sandbox when there is one, otherwise every command is refused. `require` refuses the run before any model call when there is none (`exit_reason` `sandbox_unavailable`, exit code 4); `none` makes no sandbox and refuses every command (a plan-only run). The throwaway sandbox has a backend on Linux (bubblewrap) only so far; elsewhere commands are refused. |
+| `--sandbox-apply` | After the run, write the copy's changes back onto `--workspace` (never `.git/`, links or the safety floor's paths; a file the host changed meanwhile is a conflict, left alone). |
+| `--sandbox-network off\|on` | Share the host's network whole with the sandbox's commands (default `off`). |
+| `--sandbox-read <path>`, `--sandbox-env <NAME>`, `--sandbox-exclude <glob>`, `--sandbox-include-secret <path>` | Read-only grants (floored paths refused), variables passed through with this shell's value (secret-shaped names refused), globs left out of the copy, secret-named files copied anyway; each repeatable. |
+| `--sandbox-max-copy-mb <N>`, `--sandbox-disk-mb <N>` | A larger workspace refuses the run before any model call (default 2048); how far the run folder may grow past the copy (default 4096; past it the run ends, `exit_reason` from `ended.reason` `limit`). |
 | `--config-home <dir>` | Look up named variants under this folder's `config` folder (laid out as `IMPERIUM_HOME`) instead of the user's. The daemon's own configuration is always the one that applies. |
 | `--local` | The root model runs on this machine, so the harness aids set to `auto` count as on. |
 | `--timeout-s`, `--journal <file>` | A wall-clock limit (default 1800), enforced by the daemon too (the session stops at the deadline and is deleted 30 seconds later, even if the command is gone), and a file the session's events are written to, one JSON object per line. The session itself is not kept: it is deleted when the run ends, or when the connection that made it closes. |
@@ -1654,7 +1658,7 @@ session's workspace is made `without_host_processes`, and every place `imperium-
 starts a process refuses before it builds one (`run_command`, background commands, and a
 remote runtime's client, `docker exec`, `wsl.exe` or `ssh`, which the file tools of a remote
 environment use too), with *Commands run only in a throwaway sandbox, and none is available
-here: no throwaway sandbox yet*. The flag is on the workspace, so every subagent's workspace
+here*. The flag is on the workspace, so every subagent's workspace
 has it, in every permission mode and isolation tier; `crates/imperium-tools/tests/spawn_points.rs`
 lists the crate's spawn points and fails when one is added without saying how it keeps to
 the flag. A write delegation (`spawn_agent` with `access: "write"`) gets no worktree: an
@@ -1662,8 +1666,27 @@ evaluation session has no writer trees, so it never runs `git worktree add` or `
 in the host repository, and its writers share the session's folder. Preview servers are not
 offered (the session's tools are the engine's and the offline web tools). Code mode stays off
 in headless runs until it runs inside the throwaway sandbox. File
-tools on local folders are unchanged. The `sandbox` block of the output says so:
-`{"mode": "auto", "available": false, "backend": null, "reason": "no throwaway sandbox yet"}`.
+tools on local folders are unchanged. Without a sandbox the `sandbox` block of the output says
+why: `{"mode": "auto", "available": false, "backend": null, "reason": "bubblewrap missing"}`.
+
+**With a throwaway sandbox** (Linux with bubblewrap; `--sandbox auto` or `require`), the daemon
+makes the run folder when it makes the session: it checks `--workspace` (refused when it is or
+holds the home or temporary folder, or is, holds or lies in `~/.ssh`, a cloud credential folder,
+`<config>`, `<data>` or the sandbox root), copies it without following links and without the
+floor's secret files, and starts the session in the caller's environment (its deny rules and
+the floor still apply; its path grants do not) with the copy as its only folder. Commands
+(`run_command`, background ones, from the root and every subagent) run under the workspace's
+`Sandbox::Throwaway` tier, confined to the copy; a command that passes the deny rules and the
+floor runs without asking, and anything else that would ask is denied. When the root's turn
+ends (or the daemon's deadline does), the session's background commands are stopped and the
+copy is read back: the `sandbox` block gains `backend`, `backend_version`, `network`,
+`copy_bytes`, `copy_files`, `excluded`, `changes` (path, status, SHA-256, bytes),
+`manifest_sha256`, `refused`, `applied`, `conflicts` and `limited`, and with `--sandbox-apply`
+the allowed changes are written back. The run folder is deleted then, and in any case with the
+session (a client that goes, a deleted session); a daemon that was killed leaves one whose lock
+is free, which the next run sweeps. A failure to make the sandbox fails closed: no tier is
+installed and the commands stay refused, or the run is refused when the workspace or a grant
+must not be used. `--sandbox-*` options need protocol 0.103.
 An evaluation in an environment reached through a runtime's client (a Docker container
 through `docker exec`, WSL or SSH) is refused when the session is made, since every tool would
 fail. `imperium run` checks the daemon's protocol in the handshake first: a daemon older than

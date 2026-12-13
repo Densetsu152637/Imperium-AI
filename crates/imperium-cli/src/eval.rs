@@ -22,10 +22,11 @@ use imperium_protocol::PROTOCOL_VERSION;
 use imperium_protocol::jsonrpc::ErrorObject;
 use imperium_protocol::methods::{
     EVAL_HARNESS_PROTOCOL, EVAL_PLUGIN_DIRS_PROTOCOL, EVAL_SANDBOX_PROTOCOL, EVAL_TAPE_PROTOCOL,
-    EvalModel, EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxMode,
-    EvalTapeMode, EvalVariant, SANDBOX_UNAVAILABLE, SessionDelete, SessionDeleteParams,
-    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
-    SessionPromptPreview, SessionSend, SessionSendParams,
+    EvalModel, EvalModelAlias, EvalOptions, EvalRatioTape, EvalReply, EvalResult, EvalSandboxEnv,
+    EvalSandboxMode, EvalSandboxOptions, EvalTapeMode, EvalVariant, SANDBOX_UNAVAILABLE,
+    SessionDelete, SessionDeleteParams, SessionEvalCreate, SessionEvalCreateParams,
+    SessionEvalResult, SessionEvalResultParams, SessionPromptPreview, SessionSend,
+    SessionSendParams,
 };
 use imperium_protocol::session::{
     AgentEvent, Plan, ROOT_AGENT, SESSION_EVENT, SessionEvent, SessionEventParams,
@@ -292,9 +293,36 @@ pub struct RunArgs {
     /// any permission mode: `auto` runs them in a throwaway sandbox when there is one and
     /// refuses them otherwise; `require` refuses the run before any model call when there is
     /// none (exit code 4, `sandbox_unavailable`); `none` makes no sandbox and refuses every
-    /// command. No throwaway sandbox exists yet, so commands are refused.
+    /// command. The sandbox works on a copy of `--workspace` (secret files left out) that is
+    /// deleted when the run ends; bubblewrap on Linux is the only backend so far.
     #[arg(long, value_enum, default_value_t = SandboxMode::Auto)]
     pub sandbox: SandboxMode,
+    /// After the run, write the sandbox copy's changes back onto `--workspace` (never `.git/`,
+    /// links or the safety floor's paths; a file changed meanwhile is left alone).
+    #[arg(long)]
+    pub sandbox_apply: bool,
+    /// Share the host's network whole with the sandbox's commands (off by default).
+    #[arg(long, value_enum, default_value = "off")]
+    pub sandbox_network: Switch,
+    /// A read-only grant in the sandbox for a tool chain (repeatable); floored paths are refused.
+    #[arg(long = "sandbox-read", value_name = "PATH")]
+    pub sandbox_read: Vec<PathBuf>,
+    /// Pass one environment variable, with this shell's value, into the sandbox (repeatable);
+    /// secret-shaped names are refused.
+    #[arg(long = "sandbox-env", value_name = "NAME")]
+    pub sandbox_env: Vec<String>,
+    /// Leave matching paths out of the sandbox copy (repeatable).
+    #[arg(long = "sandbox-exclude", value_name = "GLOB")]
+    pub sandbox_exclude: Vec<String>,
+    /// Copy one file the secret patterns would leave out (repeatable; no globs).
+    #[arg(long = "sandbox-include-secret", value_name = "PATH")]
+    pub sandbox_include_secret: Vec<String>,
+    /// Refuse a larger workspace before any model call, in MiB (default 2048).
+    #[arg(long, value_name = "MIB")]
+    pub sandbox_max_copy_mb: Option<u64>,
+    /// How far the sandbox's run folder may grow past the copy, in MiB (default 4096).
+    #[arg(long, value_name = "MIB")]
+    pub sandbox_disk_mb: Option<u64>,
     /// Stop the run after this many seconds.
     #[arg(long, default_value_t = 1800, value_name = "SECONDS")]
     pub timeout_s: u64,
@@ -385,6 +413,19 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         });
         let message = format!("{reason}: restart or upgrade the daemon");
         return Ok(refused(&args, &setup, message, sandbox, started));
+    }
+    // A daemon older than the throwaway sandbox drops `sandbox_options` unread: it would neither
+    // apply the changes nor honour a grant.
+    if !setup.options.sandbox_options.is_default()
+        && !imperium_protocol::methods::runs_eval_sandboxes(protocol)
+    {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and does not read the              --sandbox-* options: restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            imperium_protocol::methods::EVAL_SANDBOX_RUN_PROTOCOL.major,
+            imperium_protocol::methods::EVAL_SANDBOX_RUN_PROTOCOL.minor
+        );
     }
     // A daemon older than Ratio harnesses drops `harness` and `model_aliases` unread and runs the
     // native loop, which the run would report and score as the harness: refused here.
@@ -573,6 +614,40 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     });
     let code = if exit_reason == "completed" { 0 } else { 3 };
     Ok(Outcome { json, code })
+}
+
+/// `--sandbox-*`: grants made absolute here (the daemon checks them against the floor), and each
+/// `--sandbox-env` variable with this shell's value (one this shell does not have is not passed).
+fn sandbox_options(args: &RunArgs) -> anyhow::Result<EvalSandboxOptions> {
+    let read = args
+        .sandbox_read
+        .iter()
+        .map(|path| {
+            std::fs::canonicalize(path)
+                .with_context(|| format!("--sandbox-read {}", path.display()))
+                .map(|path| path.display().to_string())
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let env = args
+        .sandbox_env
+        .iter()
+        .filter_map(|name| {
+            std::env::var(name).ok().map(|value| EvalSandboxEnv {
+                name: name.clone(),
+                value,
+            })
+        })
+        .collect();
+    Ok(EvalSandboxOptions {
+        apply: args.sandbox_apply,
+        network: args.sandbox_network == Switch::On,
+        read,
+        env,
+        exclude: args.sandbox_exclude.clone(),
+        include_secret: args.sandbox_include_secret.clone(),
+        max_copy_mb: args.sandbox_max_copy_mb,
+        disk_mb: args.sandbox_disk_mb,
+    })
 }
 
 /// The daemon refused a `--sandbox require` run because there is no throwaway sandbox.
@@ -988,6 +1063,7 @@ impl Setup {
                 token_ceiling: args.token_ceiling,
                 timeout_s: Some(args.timeout_s),
                 sandbox: args.sandbox.into(),
+                sandbox_options: sandbox_options(args)?,
                 harness: harness_spec(args.harness.as_deref())?,
                 model_aliases: model_aliases(&args.model_aliases)?,
                 ratio_tape: match (&args.ratio_tape, args.ratio_tape_mode) {

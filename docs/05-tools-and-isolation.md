@@ -2408,8 +2408,11 @@ and later restrict unprivileged user namespaces through AppArmor
 (`kernel.apparmor_restrict_unprivileged_userns=1`), so bubblewrap cannot set up its namespaces
 there: `status` reports the backend unavailable with "user namespaces refused", and `exec` exits
 125. Setting that sysctl to 0 (or an AppArmor profile that allows `userns` for `bwrap`) makes it
-available; CI's `sandbox-noble` job runs the suite both ways. Headless runs do not use the
-sandbox yet.
+available; CI's `sandbox-noble` job runs the suite both ways. Headless runs (`imperium run
+--headless`) use it on Linux: the daemon makes one run folder per evaluation session and runs
+every command of the session under `Sandbox::Throwaway`, which builds the bubblewrap command for
+the copy and never falls back to an unconfined one; see docs/03-agent-engine.md, "Headless runs
+start no process on the host".
 
 ## Resource caps (implemented in part)
 
