@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::routing::post;
+use axum::routing::{get, post};
 use imperium_api::{
     PermissionRule, RuleAction, ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec,
 };
@@ -21,6 +21,7 @@ use imperium_models::Endpoint;
 use imperium_policy::permissions::{Permissions, SharedRules};
 use imperium_protocol::session::{AgentEvent, PermissionDecision, SessionEvent};
 use imperium_tools::{Invocation, Workspace};
+use imperium_web::{Searxng, Web, WebTools};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -965,4 +966,114 @@ async fn a_hosted_model_with_no_known_window_reads_a_large_file_with_the_large_b
             content.len()
         );
     }
+}
+
+/// Counts the requests of a local server that are in flight at once; each answers after a
+/// pause, so only calls that really run together make the peak above one.
+#[derive(Default)]
+struct InFlight {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl InFlight {
+    async fn hold(&self) {
+        let now = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.now.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Runs a step of three calls to `tool` (ids `w1`..`w3`, arguments from `arguments`) against
+/// the real web tools whose pages and search are served by `site`, with no ask (the site's
+/// host is an allowed domain). Returns the tool messages the model got back.
+async fn run_web(
+    site: &str,
+    tool: &str,
+    arguments: impl Fn(usize) -> Value,
+) -> Vec<(String, String)> {
+    let calls = (1..=3)
+        .map(|n| call(&format!("w{n}"), tool, arguments(n)))
+        .collect();
+    let (fake, url) = serve_calls(calls).await;
+    let provider = Arc::new(WebTools {
+        web: Web::new(Some(Arc::new(Searxng { url: site.into() }))),
+        allow_domains: vec!["127.0.0.1".into()],
+        browser: None,
+        downloads: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let session = start_full(
+        &url,
+        Workspace::new(dir.path()).unwrap(),
+        4,
+        None,
+        vec![provider as Arc<dyn ToolProvider>],
+    );
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    to_the_end(&mut events).await;
+    let results = tool_messages(&fake.requests.lock().unwrap()[1]);
+    results
+}
+
+#[tokio::test]
+async fn web_fetches_of_a_step_overlap_and_come_back_in_call_order() {
+    let flight = Arc::new(InFlight::default());
+    let held = Arc::clone(&flight);
+    let site = serve_router(Router::new().route(
+        "/page/{n}",
+        get(move |axum::extract::Path(n): axum::extract::Path<u32>| {
+            let held = Arc::clone(&held);
+            async move {
+                held.hold().await;
+                ([("content-type", "text/plain")], format!("page number {n}"))
+            }
+        }),
+    ))
+    .await;
+    let results = run_web(&site, "web_fetch", |n| json!({"url": format!("{site}/page/{n}")})).await;
+    assert_eq!(flight.peak.load(Ordering::SeqCst), 3);
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["w1", "w2", "w3"]);
+    for (n, (_, text)) in results.iter().enumerate() {
+        assert!(text.contains(&format!("page number {}", n + 1)), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn web_searches_of_a_step_overlap_and_come_back_in_call_order() {
+    let flight = Arc::new(InFlight::default());
+    let held = Arc::clone(&flight);
+    let site = serve_router(Router::new().route(
+        "/search",
+        get(
+            move |axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                let held = Arc::clone(&held);
+                async move {
+                    held.hold().await;
+                    let q = query.get("q").cloned().unwrap_or_default();
+                    axum::Json(json!({"results": [
+                        {"title": format!("hit for {q}"), "url": "https://example.org/x", "content": "c"}
+                    ]}))
+                }
+            },
+        ),
+    ))
+    .await;
+    let results = run_web(&site, "web_search", |n| json!({"query": format!("topic{n}")})).await;
+    assert_eq!(flight.peak.load(Ordering::SeqCst), 3);
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["w1", "w2", "w3"]);
+    for (n, (_, text)) in results.iter().enumerate() {
+        assert!(text.contains(&format!("hit for topic{}", n + 1)), "{text}");
+    }
+}
+
+async fn serve_router(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
 }
