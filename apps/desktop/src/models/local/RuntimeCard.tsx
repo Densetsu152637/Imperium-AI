@@ -47,7 +47,7 @@ function runtimeSource(status: RuntimeStatusResult): string {
     case "custom":
       return "Your llama-server";
     case "detected":
-      return `Found on this computer (${KIND_NAMES[status.install_kind]})`;
+      return status.install_kind === "other" ? "Found on this computer" : `Found on this computer (${KIND_NAMES[status.install_kind]})`;
     default:
       return status.installed ? `Imperium's build: llama.cpp ${status.llama_cpp_ref} (${status.pack})` : "Not installed yet";
   }
