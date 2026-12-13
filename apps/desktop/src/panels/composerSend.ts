@@ -19,3 +19,10 @@ export function shouldClearDraft(sendResult: boolean | void): boolean {
 export function canSend(ready: boolean, offline: boolean): boolean {
   return ready && !offline;
 }
+/**
+ * What the message box holds after a send failed: the sent message comes back only into the
+ * session it was sent from, and only while nothing new was typed there (an empty value).
+ */
+export function restoreAfterFailure<T extends string | readonly unknown[]>(current: T, sent: T, sameSession: boolean): T {
+  return sameSession && current.length === 0 ? sent : current;
+}

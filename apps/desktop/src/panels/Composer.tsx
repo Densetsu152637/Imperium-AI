@@ -73,7 +73,7 @@ import {
   type PttEvent,
   type PttState,
 } from "../sessions/voice";
-import { shouldClearDraft, canSend as canSendComposer } from "./composerSend";
+import { canSend as canSendComposer, restoreAfterFailure, shouldClearDraft } from "./composerSend";
 
 /** The most a browser uploads in one `session.attach` (the daemon connection takes about 16 MiB per message). */
 const UPLOAD_LIMIT = 12 * 1024 * 1024;
@@ -145,6 +145,10 @@ export function Composer({
   const [slashPicked, setSlashPicked] = useState(0);
   // Esc closed the `/` picker; it opens again once the message no longer starts with a name.
   const [slashDismissed, setSlashDismissed] = useState(false);
+
+  // The session shown now, so a send that fails after a switch gives nothing back here.
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
 
   // A different session starts with an empty composer.
   useEffect(() => {
@@ -463,9 +467,11 @@ export function Composer({
       // the message box never loses text silently (FIX-SEND).
       const sentDraft = draft;
       const sentChips = chips;
+      const sentTo = sessionId;
       const restore = () => {
-        setDraft((current) => (current === "" ? sentDraft : current));
-        setChips((current) => (current.length === 0 ? sentChips : current));
+        const here = sessionRef.current === sentTo;
+        setDraft((current) => restoreAfterFailure(current, sentDraft, here));
+        setChips((current) => restoreAfterFailure(current, sentChips, here));
       };
       void Promise.resolve(result).then((ok) => {
         if (!shouldClearDraft(ok)) restore();
