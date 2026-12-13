@@ -168,7 +168,7 @@ fn the_read_only_set_runs_in_default_when_on_and_asks_when_off() {
         "head -n 5 README.md",
         "wc -l src/a.rs",
         "ls src && cat src/a.rs | grep main",
-        "find src -name '*.rs'",
+        "find src -name \"*.rs\"",
         "git status",
         "git log --oneline -5",
         "git diff HEAD~1 -- src/a.rs",
@@ -364,6 +364,108 @@ fn flags_off_a_commands_list_keep_it_out_of_the_set() {
     }
 }
 
+/// A flag whose value GNU takes from the next word, and another build does not take at all,
+/// keeps the line out without an attached value: read GNU's way, the next word is the value and
+/// the command reads the working directory it names no path for. That unnamed folder is checked
+/// like a named one, recursively for a recursive command.
+#[test]
+fn an_unnamed_working_directory_is_checked_like_a_named_folder() {
+    let machine = Machine::new();
+    let on = machine.permissions(true);
+    for line in [
+        // From the working directory, which holds `.env`.
+        "grep -r -C 0 '^'",
+        "grep -r -C 0 x",
+        "grep -rC 0 x",
+        "grep -r --context 0 x",
+        "grep -r --after-context 0 x",
+        "grep -r --before-context 0 x",
+        "grep -r x",
+        "ls -T x",
+        "ls -w 80 x",
+        // From the home folder, above `~/.ssh` (`cd` alone goes there under `sh`).
+        "cd && grep -r -C 0 '^'",
+        "cd .. && grep -r -C 0 x",
+        "cd .. && grep -r x",
+        "cd .. && ls -R -I x",
+        "cd .. && du -a -B 1",
+        "cd .. && du -t 1 x",
+        "cd .. && tree --charset x",
+        "cd .. && find -name x",
+        // A listing of a credential folder it names no path for.
+        "cd ../.ssh && ls",
+        "cd ../.aws && ls -l",
+    ] {
+        assert_eq!(decision(&on, line), ASK, "{line}");
+    }
+    // An attached value keeps the line in the set.
+    for line in [
+        "grep -rC0 main src",
+        "grep -r --context=1 main src",
+        "ls -w80 src",
+        "du -B1 src",
+        "ls",
+    ] {
+        assert_eq!(decision(&on, line), RUN, "{line}");
+    }
+}
+
+/// `findstr /s` and `dir /s` match their file spec in every folder below the one it names: that
+/// folder is checked as a recursive command's, so a secret anywhere below keeps the line out.
+#[cfg(windows)]
+#[test]
+fn a_recursive_file_spec_is_checked_in_every_folder_below() {
+    let machine = Machine::new();
+    std::fs::create_dir_all(machine.work.join("clean/sub")).unwrap();
+    std::fs::write(machine.work.join("clean/top.txt"), "x").unwrap();
+    std::fs::write(machine.work.join("clean/sub/server.pem"), "key").unwrap();
+    std::fs::write(machine.work.join("clean/sub/.env"), "TOKEN=1").unwrap();
+    let on = machine.permissions(true);
+    for line in [
+        "cd clean && findstr /s /r . *.pem",
+        "cd clean && findstr /s KEY *.env",
+        "cd clean && findstr /s KEY .env",
+        "cd clean && dir /s *.pem",
+        "cd clean && dir /s /b *.env",
+        "findstr /s /r . clean\\*.pem",
+        // From home, `credentials` matches `~/.aws/credentials`.
+        "cd .. && findstr /s /c:key credentials",
+    ] {
+        assert_eq!(decision(&on, line), ASK, "{line}");
+    }
+    for line in [
+        "cd src && findstr /s main *.rs",
+        "findstr /s main src\\*.rs",
+        "dir /s src",
+        "findstr main clean\\*.txt",
+    ] {
+        assert_eq!(decision(&on, line), RUN, "{line}");
+    }
+}
+
+/// Git for Windows' POSIX programs strip single quotes `cmd` leaves in a word (`cat '.env'`
+/// opens `.env`), and `where dir:pattern` lists the names in any folder: under `cmd` both keep
+/// the line out.
+#[cfg(windows)]
+#[test]
+fn single_quotes_and_where_folders_keep_a_cmd_line_out() {
+    let machine = Machine::new();
+    let on = machine.permissions(true);
+    let ssh = machine.home.join(".ssh").display().to_string();
+    for line in [
+        "cat '.env'".to_string(),
+        "cat '.e'nv".into(),
+        "cd .. && cat '.ssh/id_ed25519'".into(),
+        "grep x '.env'".into(),
+        format!("where {ssh}:*"),
+        "where ..\\.ssh:*".into(),
+        "where $env:USERPROFILE:*".into(),
+    ] {
+        assert_eq!(decision(&on, &line), ASK, "{line}");
+    }
+    assert_eq!(decision(&on, "where cargo"), RUN);
+}
+
 /// A word that may expand keeps a line out wherever it stands, not only in a path: an
 /// environment variable's value would be printed without a prompt.
 #[test]
@@ -450,7 +552,7 @@ fn listed_flags_keep_a_line_in_the_set() {
         "cut -d , -f 1 README.md",
         "diff -u README.md other-facts.md",
         "wc -lw README.md",
-        "find src -type f -name '*.rs' -print",
+        "find src -type f -name \"*.rs\" -print",
         "git log -n 3 --stat",
         "git diff --cached --name-only",
         "git show HEAD --stat",

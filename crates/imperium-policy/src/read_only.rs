@@ -14,15 +14,19 @@
 //! redirect to or from a file; a substitution, a launcher or wrapper (`sudo`, `env`, `xargs`,
 //! `timeout`), a leading assignment (`PATH=...`), or a program named by path; a flag not on the
 //! command's list, matched exactly (so no abbreviation such as `--recur`, and no flag that
-//! writes, runs a program or names a file the plan does not check); a word that may expand
-//! (`$VAR`, a backquote, and in `cmd`'s reading `%VAR%` or `!VAR!`) anywhere in the command; a
+//! writes, runs a program or names a file the plan does not check), and a flag whose value some
+//! build takes from the next word written without one (`grep -C 0`); a word that may expand
+//! (`$VAR`, a backquote, and in `cmd`'s reading `%VAR%` or `!VAR!`) anywhere in the command; in
+//! `cmd`'s reading a single quote (MSYS programs strip it) or a `where` word with a `:`; a
 //! `~user` or a brace list in a path; a Windows network path; a path that cannot be resolved
 //! (a dangling link among them); a path that is a secret file (`.env`, `*.pem`, `id_ed25519*`,
 //! the floor's list) or lies in a credential folder (`~/.ssh`, `~/.aws`, ...) after symbolic
 //! links, junctions and other reparse points are resolved; a glob whose matches include one; a
-//! recursive command (`grep -r`, `find`, `ls -R`, `du`) that starts at or above a credential
-//! folder, or whose folder holds a secret file or a link to one within the first [`MAX_WALK`]
-//! entries (or more entries than that).
+//! recursive command (`grep -r`, `find`, `ls -R`, `du`, `findstr /s`) that starts at or above a
+//! credential folder, or whose folder holds a secret file or a link to one within the first
+//! [`MAX_WALK`] entries (or more entries than that). The working directory a command reads when
+//! it names no path (`ls`, `grep -r x`) and the folder a `/s` file spec is matched below
+//! (`findstr /s key *.pem`) are checked like named ones.
 
 use std::path::{Path, PathBuf};
 
@@ -148,6 +152,18 @@ struct Word {
     value: String,
 }
 
+/// Where a command matches the file specs it is given.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Spec {
+    /// In the folder the spec names.
+    #[default]
+    Here,
+    /// In that folder and every folder below it (`findstr /s`).
+    Below,
+    /// Likewise, unless the word names a folder, which is then read itself (`dir /s`).
+    BelowUnlessFolder,
+}
+
 /// What a recognised command reads.
 #[derive(Debug, Default)]
 struct Plan {
@@ -155,6 +171,12 @@ struct Plan {
     paths: Vec<Word>,
     /// Whether it reads folders recursively.
     recursive: bool,
+    /// Whether, naming no path, it reads the working directory (`ls`, `dir`); a recursive
+    /// command always does.
+    reads_cwd: bool,
+    /// How a file spec is matched: `findstr /s` and `dir /s` match it in every folder below the
+    /// one it names.
+    spec: Spec,
     /// For `cd`: the folder later commands run in (`None` is the home folder).
     cd: Option<Option<Word>>,
     /// Paths named inside a revision (`HEAD:.env`): checked by name, relative to the working
@@ -189,6 +211,11 @@ impl State<'_, '_> {
             if program.contains(['/', '\\']) || unquote(program).contains(['/', '\\']) {
                 self.out();
                 continue;
+            }
+            // Git for Windows' POSIX programs (MSYS) strip single quotes `cmd` leaves in a
+            // word, so `cat '.env'` opens `.env`: in `cmd`'s reading a `'` keeps the line out.
+            if dialect == Dialect::Cmd && part.core.iter().any(|raw| raw.contains('\'')) {
+                self.out();
             }
             let name = program_name(program);
             // A word that may expand to what its text does not show (`"$GITHUB_TOKEN"`, a
@@ -230,23 +257,18 @@ impl State<'_, '_> {
                     self.out();
                 }
             }
-            let mut paths = plan.paths;
-            if paths.is_empty() && plan.recursive {
-                paths.push(Word {
-                    raw: ".".into(),
-                    value: ".".into(),
-                });
-            }
-            for word in &paths {
+            let spec = plan.spec;
+            let recursive = plan.recursive;
+            for word in &with_default(plan).paths {
                 if word.value == "-" {
                     continue;
                 }
-                match self.resolve(word, &cwd) {
+                match self.resolve(word, &cwd, spec) {
                     None => self.out(),
-                    Some(Resolved::One(path)) => self.check_path(&path, plan.recursive),
+                    Some(Resolved::One(path)) => self.check_path(&path, recursive),
                     Some(Resolved::Many(found)) => {
                         for path in found {
-                            self.check_path(&path, plan.recursive);
+                            self.check_path(&path, recursive);
                         }
                     }
                 }
@@ -255,8 +277,9 @@ impl State<'_, '_> {
     }
 
     /// The path a word names, resolved to its real path; several for a glob. `None` when it
-    /// cannot be read from the word.
-    fn resolve(&mut self, word: &Word, cwd: &Path) -> Option<Resolved> {
+    /// cannot be read from the word. With [`Spec::Below`], the folder the spec names is checked
+    /// as a recursive command's folder first.
+    fn resolve(&mut self, word: &Word, cwd: &Path, spec: Spec) -> Option<Resolved> {
         let value = &word.value;
         if value.is_empty()
             || value.starts_with("\\\\")
@@ -279,7 +302,24 @@ impl State<'_, '_> {
             value.clone()
         };
         let path = cwd.join(&text);
-        if !value.contains(['*', '?', '[']) {
+        let glob_word = value.contains(['*', '?', '[']);
+        let below = match spec {
+            Spec::Here => false,
+            Spec::Below => true,
+            Spec::BelowUnlessFolder => glob_word || !path.is_dir(),
+        };
+        if below {
+            // The spec is matched in every folder below its own (`findstr /s key *.pem` reads a
+            // `.pem` in any of them, and `findstr /s key credentials` reads `~/.aws/credentials`
+            // from home): that folder is checked as a recursive command's.
+            let folder = path.parent().unwrap_or(&path);
+            if folder.to_string_lossy().contains(['*', '?', '[']) {
+                return None;
+            }
+            let folder = resolved_form(folder)?;
+            self.check_path(&folder, true);
+        }
+        if !glob_word {
             return resolved_form(&path).map(Resolved::One);
         }
         // A glob: only in its last segment, expanded here over the folder's entries (dot files
@@ -396,6 +436,18 @@ fn expands(raw: &str, dialect: Dialect) -> bool {
     raw.contains(['$', '`']) || (dialect == Dialect::Cmd && raw.contains(['%', '!']))
 }
 
+/// The plan with the working directory as its path when it names none and reads that folder
+/// unnamed (`grep -r x`, `find`, `ls`, `ls -R`, `dir /s`): checked like a named one.
+fn with_default(mut plan: Plan) -> Plan {
+    if plan.paths.is_empty() && (plan.recursive || plan.reads_cwd) {
+        plan.paths.push(Word {
+            raw: ".".into(),
+            value: ".".into(),
+        });
+    }
+    plan
+}
+
 /// A word as the program receives it: `sh` removes quotes and backslashes, `cmd` only double
 /// quotes (a backslash is a path separator there).
 fn unquote_for(raw: &str, dialect: Dialect) -> String {
@@ -457,13 +509,16 @@ fn under(path: &str, folder: &str) -> bool {
 struct Flags {
     /// Short flags, as in getopt's option string: a letter followed by `:` takes a value,
     /// attached (`-n5`) or as the next word (`-n 5`); followed by `::`, only attached (a next
-    /// word stays an argument and is checked like one). A flag that some build (BSD, macOS)
-    /// reads without a value is `::`, never `:`: `ls -T` there, `grep -C`, `du -t`. Short flags
-    /// may be clustered (`-ln`).
+    /// word stays an argument and is checked like one; every build reads it so); followed by
+    /// `;`, a value that some build (GNU) takes from the next word and another (BSD, macOS)
+    /// does not take at all: only attached (`-C0`), and without one the command is out (`ls -T`,
+    /// `grep -C`, `du -t`), since the reading that leaves the next word an operand would hide the
+    /// working directory GNU then reads. Short flags may be clustered (`-ln`).
     short: &'static str,
     /// Long flags, matched exactly: `--name` takes no value (and no `=value`), `--name=` takes
-    /// one (after `=` or as the next word), `--name[=]` one only after `=` (likewise for any
-    /// flag whose value not every build takes from the next word).
+    /// one (after `=` or as the next word), `--name[=]` one only after `=` (no build takes it
+    /// from the next word), `--name(=)` one only after `=` where some build would take it from
+    /// the next word, so without `=` the command is out (`grep --context 3`).
     long: &'static [&'static str],
     /// Short flags that make the command recursive.
     recursive_short: &'static str,
@@ -489,6 +544,9 @@ enum Arity {
     Required,
     /// Only after `=` (or attached).
     Attached,
+    /// Only after `=` (or attached); without one the command is out, as some build would take
+    /// the next word.
+    Split,
 }
 
 impl Flags {
@@ -498,6 +556,8 @@ impl Flags {
             .find_map(|entry| {
                 if let Some(base) = entry.strip_suffix("[=]") {
                     (base == name).then_some(Arity::Attached)
+                } else if let Some(base) = entry.strip_suffix("(=)") {
+                    (base == name).then_some(Arity::Split)
                 } else if let Some(base) = entry.strip_suffix('=') {
                     (base == name).then_some(Arity::Required)
                 } else {
@@ -518,8 +578,13 @@ impl Flags {
                 colons += 1;
                 at += 1;
             }
+            let split = spec.get(at) == Some(&';');
+            if split {
+                at += 1;
+            }
             if letter == flag {
                 return Some(match colons {
+                    _ if split => Arity::Split,
                     0 => Arity::None,
                     1 => Arity::Required,
                     _ => Arity::Attached,
@@ -587,8 +652,8 @@ fn split(args: &[Word], flags: &Flags) -> Option<Split> {
             };
             match (flags.long_arity(&name)?, attached) {
                 (Arity::None | Arity::Attached, None) => {}
-                (Arity::None, Some(_)) => return None,
-                (Arity::Required | Arity::Attached, Some(rest)) => {
+                (Arity::None, Some(_)) | (Arity::Split, None) => return None,
+                (Arity::Required | Arity::Attached | Arity::Split, Some(rest)) => {
                     out.values.push((name.clone(), inner(rest)));
                 }
                 (Arity::Required, None) => out.values.push((name.clone(), words.next()?.clone())),
@@ -608,6 +673,8 @@ fn split(args: &[Word], flags: &Flags) -> Option<Split> {
                 let rest = &cluster[at + letter.len_utf8()..];
                 if !rest.is_empty() {
                     out.values.push((format!("-{letter}"), inner(rest)));
+                } else if arity == Arity::Split {
+                    return None;
                 } else if arity == Arity::Required {
                     out.values
                         .push((format!("-{letter}"), words.next()?.clone()));
@@ -665,8 +732,10 @@ fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
         // same name may come first on the path: in `cmd`'s reading the line must be in the set
         // read either way, and every path either reading names is checked.
         "sort" | "find" | "tree" if dialect == Dialect::Cmd => {
-            let windows = windows_plan(name, args)?;
-            let posix = posix_plan(name, args)?;
+            // Each reading's own default folder is kept: `find -name x` names the file `x` to
+            // `cmd`'s `find` and walks `.` in POSIX `find`.
+            let windows = with_default(windows_plan(name, args)?);
+            let posix = with_default(posix_plan(name, args)?);
             Some(Plan {
                 paths: windows.paths.into_iter().chain(posix.paths).collect(),
                 recursive: windows.recursive || posix.recursive,
@@ -685,9 +754,16 @@ fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
                     "/w", "/x", "/4",
                 ],
             )?;
+            let recursive = flags.iter().any(|flag| flag.eq_ignore_ascii_case("/s"));
             Some(Plan {
                 paths,
-                recursive: flags.iter().any(|flag| flag.eq_ignore_ascii_case("/s")),
+                recursive,
+                reads_cwd: true,
+                spec: if recursive {
+                    Spec::BelowUnlessFolder
+                } else {
+                    Spec::Here
+                },
                 ..Plan::default()
             })
         }
@@ -700,6 +776,10 @@ fn plan(name: &str, args: &[Word], dialect: Dialect) -> Option<Plan> {
         }
         "findstr" => findstr(args),
         "where" => {
+            // `where dir:pattern` (and `$env:VAR:pattern`) lists the names in any folder.
+            if args.iter().any(|word| word.raw.contains(':')) {
+                return None;
+            }
             let (_, _) = cmd_split(args, &["/q", "/f", "/t"])?;
             Some(Plan::default())
         }
@@ -771,7 +851,10 @@ fn posix_plan(name: &str, args: &[Word]) -> Option<Plan> {
         "head" | "tail" => files(args, &HEAD),
         "cut" => files(args, &CUT),
         "sort" => files(args, &SORT),
-        "ls" | "dir" => files(args, &LS),
+        "ls" | "dir" => files(args, &LS).map(|plan| Plan {
+            reads_cwd: true,
+            ..plan
+        }),
         // The shell's `type` names commands; its words are checked as paths all the same.
         "type" => files(args, &NO_FLAGS),
         "diff" => files(args, &DIFF),
@@ -915,7 +998,7 @@ const SORT: Flags = Flags {
 };
 
 const LS: Flags = Flags {
-    short: "aAbBcCdDfFgGhHiklLmnNopqQrRsStuUvxXZ1I::w::T::",
+    short: "aAbBcCdDfFgGhHiklLmnNopqQrRsStuUvxXZ1I;w;T;",
     long: &[
         "--all",
         "--almost-all",
@@ -1014,7 +1097,7 @@ const DIFF: Flags = Flags {
 
 /// `du`, without its file-list and exclude-file flags.
 const DU: Flags = Flags {
-    short: "0abcDhHklLmPsSxd:B::t::",
+    short: "0abcDhHklLmPsSxd:B;t;",
     long: &[
         "--null",
         "--all",
@@ -1050,8 +1133,8 @@ const TREE: Flags = Flags {
         "--si",
         "--matchdirs",
         "--ignore-case",
-        "--charset[=]",
-        "--filelimit[=]",
+        "--charset(=)",
+        "--filelimit(=)",
     ],
     ..NO_FLAGS
 };
@@ -1059,7 +1142,7 @@ const TREE: Flags = Flags {
 /// `grep`, without `-d`/`--directories` and `-D`/`--devices` (whose values GNU abbreviates:
 /// `-d rec`), or the file list of `--exclude-from`.
 const GREP: Flags = Flags {
-    short: "EFGPiyvwxcLloqsbHhnTZzaIrRUe:f:m:A:B:C::0123456789",
+    short: "EFGPiyvwxcLloqsbHhnTZzaIrRUe:f:m:A:B:C;0123456789",
     long: &[
         "--extended-regexp",
         "--fixed-strings",
@@ -1093,9 +1176,9 @@ const GREP: Flags = Flags {
         "--regexp=",
         "--file=",
         "--max-count=",
-        "--after-context[=]",
-        "--before-context[=]",
-        "--context[=]",
+        "--after-context(=)",
+        "--before-context(=)",
+        "--context(=)",
         "--label=",
         "--include=",
         "--exclude=",
@@ -1170,6 +1253,9 @@ fn findstr(args: &[Word]) -> Option<Plan> {
             plan.paths.push(inner(&flag[3..]));
         }
         plan.recursive |= lower == "/s";
+    }
+    if plan.recursive {
+        plan.spec = Spec::Below;
     }
     let mut positional = words.into_iter();
     if !pattern_given {

@@ -1276,6 +1276,9 @@ and `awk 'BEGIN {print 7305+166}'` (one single-quoted `BEGIN` program, no `syste
 the set only with flags from its own list, matched exactly: a flag not on it keeps the line out,
 and so does an abbreviation GNU programs would accept (`grep --recur`, `sort --o=`), a value the
 list does not take (`grep -d rec`, `--files0=`), and any `--name=value` the list does not name.
+A flag whose value GNU takes from the next word but another build (BSD, macOS) takes no value
+for is in the set only with the value attached (`grep -C0`, `--context=1`, `ls -w80`): `grep -r
+-C 0 x`, `ls -I x` and `tree --charset x` ask, since GNU would read the working directory there.
 No listed flag writes, runs a program or names a file the check below does not cover, so these
 are never on a list: `find -exec`/`-delete`/`-fprint`/`-newer`, `sort -o`/`-T`/`--compress-program`,
 `tail -f`, `diff --from-file`/`-l`, `grep -d`/`--exclude-from`, `wc --files0-from`, `git -c`,
@@ -1287,13 +1290,19 @@ read both as `cmd`'s program and as a POSIX build of the same name, and must pas
 Also kept out: **a word that may expand, anywhere in the command** (`basename "$GITHUB_TOKEN"`,
 `date "+$KEY"`, a backquote, and under `cmd` `%VAR%` or `!VAR!`, even quoted), since it could
 print a secret held in the environment; only `echo`'s arithmetic (`$((270 + 167))`) is read.
-Quoting is not looked at, so `grep 'end$' file` asks too. Also any redirect to or from a file, a
+Quoting is not looked at, so `grep 'end$' file` asks too. Under `cmd` a single quote anywhere
+keeps the line out (Git for Windows' POSIX programs strip it, so `cat '.env'` opens `.env`), and
+so does a `:` in a `where` word (`where C:\Users\me\.ssh:*` lists that folder). Also any redirect to or from a file, a
 substitution, a wrapper or launcher (`sudo`, `env`, `timeout`, `xargs`), a leading assignment
 (`PATH=...`), a program named by path (`./cat`), `ps`, and an unreadable or over-long line.
 
 **Path arguments are `Read` calls.** Every path a command of the set names, and the folder a
-recursive one starts from (`.` when it names none), is resolved to its real path (symbolic
-links, junctions and other reparse points) and checked:
+recursive one starts from, is resolved to its real path (symbolic
+links, junctions and other reparse points) and checked. A command that reads the working
+directory when it names no path (`ls`, `dir`, `grep -r x`, `find`, `ls -R`, `du`, `tree`, `dir /s`)
+has `.` checked as if named, so `cd ~/.ssh && ls` asks. `findstr /s` and `dir /s` match a file
+spec in every folder below the one it names, so that folder is checked as a recursive command's
+(`findstr /s key *.pem` asks when a `.pem` lies in any subfolder):
 
 - a `Read` deny rule on it refuses the command, and a `Read` ask rule makes it ask, whether the
   set is on or off;
