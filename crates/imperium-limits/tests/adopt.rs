@@ -73,14 +73,18 @@ struct Probe {
 impl Probe {
     /// Starts `limit_probe alloc` (the stand-in for a shell that allocates).
     fn alloc(step_mib: u32, ceiling_mib: u32, extra: &[&str]) -> Self {
-        let mut child = Command::new(PROBE)
+        let mut command = Command::new(PROBE);
+        command
             .args(["alloc", &step_mib.to_string(), &ceiling_mib.to_string()])
             .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start the probe");
+            .stderr(Stdio::null());
+        // A terminal's shell leads its own process group (`setsid`); the macOS poll adopts the
+        // group named by the pid, so the stand-in must lead one too.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().expect("start the probe");
         let stdout = child.stdout.take().expect("piped stdout");
         let (tx, lines) = mpsc::channel();
         std::thread::spawn(move || {

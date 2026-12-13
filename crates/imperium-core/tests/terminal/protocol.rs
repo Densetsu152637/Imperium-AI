@@ -1181,7 +1181,20 @@ impl Caps {
         units: bool,
     ) -> (Self, Option<Arc<imperium_core::limits::LimitsState>>) {
         let paths = imperium_config::Paths::under(fixture.home());
-        let outcome = imperium_core::limits::bootstrap(false);
+        // The host's own mechanism without a cgroup: `bootstrap` would look for (and may move
+        // this process into) a delegated subtree, which a runner may not allow, leaving no units.
+        let outcome = imperium_limits::delegation::Outcome {
+            mechanism: if cfg!(windows) {
+                imperium_limits::Mechanism::Job
+            } else if cfg!(target_os = "linux") {
+                imperium_limits::Mechanism::RlimitPoll
+            } else {
+                imperium_limits::Mechanism::Poll
+            },
+            root: None,
+            via: None,
+            reasons: Vec::new(),
+        };
         let state = if units {
             imperium_core::limits::LimitsState::start(&paths, outcome)
         } else {
