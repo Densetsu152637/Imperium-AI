@@ -131,8 +131,9 @@ imperium models cancel dl-1
   tokenizer, index), and tokenizer files (`tokenizer.model`, `*.tiktoken`, `merges.txt`,
   `vocab.txt`, `*.jinja`) are downloaded; `.bin` and `.pth` checkpoints and subfolders such as
   `original/` are not.
-- **Fit.** `models.hf_files` estimates whether each choice fits this machine from its size
-  alone (the header is not read yet): the KV cache is taken as a fifth of the weights, and the
+- **Fit.** `models.hf_files` estimates whether each choice fits this machine: weights, the KV
+  cache (see [KV-cache estimates](#kv-cache-estimates-implemented)) and the runtime's overhead,
+  or, when the KV cache could not be worked out, a fifth of the weights in its place. The
   answer is `gpu`, `partial`, `cpu`, or `none`, as in `models.local`. vLLM folders need Linux
   (or WSL2 on Windows) and the GPU.
 - **Downloading.** Each file streams to `<file>.part`; an interrupted download resumes from it
@@ -141,6 +142,24 @@ imperium models cancel dl-1
   into place. A file already present with the listed size is kept. Downloads run in the
   daemon, so closing the terminal does not stop them; `imperium models cancel` does, leaving
   the `.part` files to resume from. One download per repository runs at a time.
+- **Disk space.** Before a download starts, the daemon reads the free space of the drive that
+  holds `models.download_dir` (its nearest folder that exists) and counts what is still to come:
+  the files not yet present, less what their `.part` files hold, plus what the downloads still
+  running have left. When that would leave less than 2 GiB free, `models.download` refuses and
+  says how much is needed and free. `models.local` reports the same free space as
+  `hardware.download_dir_free_bytes`.
+- **Removing.** `models.remove` (`model`, `repo?`) deletes a model the daemon downloaded: each
+  finished download is recorded in `model-downloads.json` in the data folder, and only those
+  records are removed, from `models.download_dir` only. The record's folder must be where the
+  download folder puts its repository; every file is checked from the download folder down
+  (no symbolic link or junction on the way, its canonical path inside the folder). A file
+  another recorded download in the same folder lists, such as a vision projector two
+  quantisations share, stays until the last of them goes. It refuses a model that is loaded or
+  in use, the default (`models.default`), one still downloading, and one it did not download;
+  model ids are file names, so when the id names downloads from two repositories, `repo` must
+  say which. Empty folders left behind are removed and the folders are scanned again. Only the
+  user's own process may call it (`-32005` to a paired phone, a command an agent ran, or a plain
+  token holder over TCP).
 - **Tokens.** Gated and private repositories need a token, sent as `Authorization: Bearer`:
   `HF_TOKEN` in the daemon's environment, or a keychain secret named `huggingface`
   (`imperium secret set huggingface`). A request without one that the Hub refuses says so; the
@@ -154,6 +173,72 @@ imperium models cancel dl-1
   `cancelled`). `models.downloads` lists jobs since the daemon started;
   `models.download_cancel` (`job_id`) stops one. The desktop's Local models panel has the same
   form, with progress bars.
+
+### Searching, recommending and model cards (implemented)
+
+- **Search.** `models.hf_search` (`query?`, `task?`, `library?`, `sort?`, `limit?`) asks the
+  Hub's `/api/models` for repositories with the `gguf` (default) or `safetensors` library tag;
+  `task` is the Hub's `pipeline_tag` (`text-generation`, `image-text-to-text`, ...), and `sort`
+  is `downloads` (default), `likes`, `trending` (the Hub's `trendingScore`) or `updated`; at
+  most 100 results (20 by default). Each result has the repository, uploader, downloads, likes,
+  whether it is gated, when it last changed, its task and tags, its parameter count when the Hub
+  read one from a header, and `chat` (a chat template ships with it, or it is tagged
+  conversational). The token and `HF_ENDPOINT` apply as for downloads. Everything a search
+  returns is the uploaders' text: clients show it as untrusted data.
+- **Recommend.** `models.recommend` (`need?` of `chat`, `code`, `vision` or `tools`; `limit?`,
+  5 by default and at most 20; `context?`, 8192 by default) ranks models to download for this
+  machine. The candidates are the curated `[[models.suggestions]]` that meet the need (at most
+  4), then Hub search results (GGUF repositories of the need's task, `coder` in the name for
+  `code`) that are chat models, to 10 in all. A gated result is left out without a token. Each
+  candidate's file listing is read (3 at a time), and the header of its smallest GGUF with
+  `Range` requests: a repository whose header the token may not read (a gated one whose terms
+  were not accepted) is left out, and the header's attention layout gives the KV cache for
+  `context` tokens. Without a readable header the KV cache is an allowance of 16 KiB a token
+  per billion parameters (32 to 512 KiB), which overstates mixture-of-experts and
+  grouped-query models. The budget is the machine's total VRAM and RAM less the RAM headroom
+  (nothing else loaded). Ranking: fit (`gpu`, then `partial`, then `cpu`; nothing that does not
+  fit), then more parameters (the capability proxy; from the Hub or guessed from the size and
+  quantisation), then more recently updated, then more downloads. One variant per repository:
+  its best fit, then the [quantisation preference](#model-download-suggestions), then the
+  smaller; a 1- or 2-bit build (`IQ1`, `IQ2`, `Q2`, `TQ`) is taken only when no 3-bit or larger
+  one fits. Safetensors folders are considered on Linux only. Each recommendation gives the
+  repository, variant (pass it as `quant` to `models.download`), runtime, model id, size, fit,
+  context, parameters, `source` (`curated` or `search`), `known_publisher` (the uploader is a
+  model maker or one of the main quantisers Imperium lists; false means check the repository)
+  and a `reason` in words. `skipped` says which repositories were left out and why.
+- **Model card.** `models.hf_card` (`repo`, `revision?`) returns the repository's `README.md`,
+  at most 64 KiB (`truncated` says when it was cut), and an empty text when there is none. It is
+  the uploader's text: clients show it as untrusted plain text, never as HTML or instructions.
+
+### KV-cache estimates (implemented)
+
+`models.hf_files` variants and `models.local` rows carry an estimate of the KV cache beside the
+weights, so a client can show what a model needs at a chosen context length and cache type.
+
+- **Where it comes from.** For a Hub GGUF repository the daemon reads the header of the
+  smallest variant's first file with HTTP `Range` requests of 8 MiB, fetched as the reader
+  reaches them; arrays of fixed-size values (token types, scores) are skipped without being
+  fetched, and nothing past 64 MiB is read. A server that ignores `Range` has its answer cut at
+  64 MiB. The attention layout is the model's, not the quantisation's, so that one header serves
+  every GGUF variant. A safetensors folder's `config.json` (its `text_config` for a multimodal
+  model) is read instead. A local model's own header is used for its row.
+- **What is computed.** Per layer, the KV heads times the key and value head sizes
+  (`attention.key_length` and `value_length`, else the embedding width over the heads; in
+  `config.json`, `head_dim` else `hidden_size / num_attention_heads`). Sliding-window layers
+  keep at most the window: they are counted from a per-layer pattern in the header, a period
+  (`attention.sliding_window_pattern`), or the period llama.cpp sets for the architecture
+  (`gemma2` and `gpt-oss` 2, `cohere2` 4, `gemma3` 6); in `config.json` from `layer_types`.
+  Multi-head latent attention (`attention.kv_lora_rank`, DeepSeek) caches the latent and the
+  rotary part once per layer. A window with no known pattern and hybrid models with state-space
+  layers are counted as full attention and marked `estimate`.
+- **Fields.** `kv_bytes` is the cache at `kv_context` tokens with an f16 cache (a Hub variant
+  at its trained context, at most 8192; a local row at the context its agents get).
+  `kv_bytes_per_token` gives the bytes per token of the full-attention layers for `f16`, `q8_0`
+  and `q4_0` caches (blocks of 32 with a 2-byte scale), and `kv_window` with
+  `kv_window_bytes_per_token` the windowed layers, so a client works out any context as
+  `full × context + window × min(context, kv_window)`. `kv_estimate` is `exact` or `estimate`;
+  `kv_reason` says why there is no estimate (no header could be read, no layer count) or what it
+  leaves out.
 
 ## Model download suggestions
 
