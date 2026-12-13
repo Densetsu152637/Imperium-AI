@@ -573,11 +573,8 @@ pub(crate) const USER_ONLY_SETTINGS: &[&str] = &[
     "secrets.directory",
     "github.token_source",
     "daemon.socket_dir",
-    "remote.tls.listen",
-    "remote.tls.allow_non_loopback",
-    "remote.tls.token_secret",
-    "remote.tls.cert_secret",
-    "remote.tls.key_secret",
+    // The whole table, so a key added to it later is covered too.
+    "remote.tls",
 ];
 
 /// `layer` without the [`USER_ONLY_SETTINGS`], each one it held named in `warnings`.

@@ -237,7 +237,8 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
   on `/rpc` only, over TLS 1.3 only (rustls, ALPN `http/1.1`, no client certificates); TLS 1.2
   and plain HTTP fail the handshake.
   - Token: the secret `remote.tls.token_secret` (default `imperium-remote-token`; the
-    directory store on a server, the user's secret store elsewhere), at least 32 bytes, separate
+    directory store on a server, the user's secret store elsewhere), at least 32 bytes of
+    visible ASCII (for example `openssl rand -base64 32`), separate
     from the per-launch local token. Without it, or with a shorter one, the listener stays off and
     the daemon logs why (naming the secret, never its value). Once TLS is up the token
     (`Authorization: Bearer <token>`, or the subprotocol `imperium.token.<token>`) is the first
@@ -246,10 +247,16 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
   - Certificate: the operator's PEM chain and key from `remote.tls.cert_secret` and
     `remote.tls.key_secret` (both or neither: one alone keeps the listener off), else a P-256 key
     and self-signed certificate made under `<data>/tls/` (key mode 0600, or a protected DACL on
-    Windows), kept across restarts and renewed with the same key; a kept key file that other
-    users can read, or that is not a plain file, keeps the listener off. The pin is
+    Windows), kept across restarts and renewed with the same key. A key file that other users
+    can read, or that is not a plain file, keeps the listener off on every OS: on Unix any group
+    or other mode bit, on Windows any DACL entry allowing someone other than the user, SYSTEM or
+    the Administrators. This covers the kept generated key and, when secrets are a folder of
+    files (`secrets.store = "directory"`), the operator's key secret file; other secrets keep
+    the directory store's one-time warning. The pin is
     `sha256/<base64>` of the certificate's SubjectPublicKeyInfo; the daemon writes the address
-    and pin to `<data>/tls/listener.json`, which `imperium server info` prints.
+    and pin to `<data>/tls/listener.json`, which `imperium server info` prints; each start
+    removes it first, so a listener that is off shows none. The port is hidden from sandboxed
+    commands whatever the address.
   - Admission (`remote_tls::admission`, a pure state machine): at most 16 new handshakes a
     second per address and 64 overall, the excess waiting in a queue of 64 (2 s each, the oldest
     dropped when full); at most 32 unauthenticated connections, each closed if TLS and the

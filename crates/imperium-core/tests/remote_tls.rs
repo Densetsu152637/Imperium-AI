@@ -54,7 +54,9 @@ impl Home {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
         for (name, value) in secrets {
-            std::fs::write(dir.path().join("secrets").join(name), value).unwrap();
+            let file = dir.path().join("secrets").join(name);
+            std::fs::write(&file, value).unwrap();
+            make_private(&file);
         }
         Home { dir }
     }
@@ -72,6 +74,9 @@ impl Home {
     fn daemon(&self, remote: &str, server: bool) -> Arc<DaemonState> {
         let mut settings = settings(&format!("[remote.tls]\n{remote}"));
         settings.daemon.server = server;
+        // Secrets are a folder of files, as the server image's Docker secrets are.
+        settings.secrets.store = imperium_config::SecretsStore::Directory;
+        settings.secrets.directory = self.path().join("secrets");
         DaemonState::with_secrets(
             Paths::under(self.path()),
             settings,
@@ -127,6 +132,35 @@ async fn websocket(
     tokio_tungstenite::client_async(request, stream)
         .await
         .map(|(socket, _)| socket)
+}
+
+/// Readable by the owner only (mode 0600; on Windows the temporary folder's entries already
+/// name only the user, SYSTEM and the Administrators).
+fn make_private(_file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Lets every other user read `file`: mode 0644, or an Everyone entry on Windows.
+#[cfg(any(unix, windows))]
+fn make_readable_by_all(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let granted = std::process::Command::new("icacls")
+            .arg(file)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+    }
 }
 
 fn bearer() -> String {
@@ -431,11 +465,10 @@ async fn the_generated_key_is_kept_across_restarts() {
     assert_eq!(again.pin(), pin);
 }
 
-/// A key file another user could read is refused rather than served.
-#[cfg(unix)]
+/// A kept key file another user could read is refused rather than served.
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn a_loose_key_file_keeps_the_listener_off() {
-    use std::os::unix::fs::PermissionsExt;
     let home = Home::with_token();
     let (_daemon, first) = listening(&home, false).await;
     drop(first);
@@ -443,7 +476,31 @@ async fn a_loose_key_file_keeps_the_listener_off() {
         .data_dir()
         .join("tls")
         .join("key.pem");
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    make_readable_by_all(&key);
+    let daemon = home.daemon(LOOPBACK, false);
+    assert!(matches!(
+        remote_tls::start(&daemon).await,
+        Err(StartError::LooseKey(_))
+    ));
+    // `imperium server info` no longer shows the first start's address and pin.
+    assert!(!remote_tls_info(home.path()).exists());
+}
+
+/// An operator key secret another user could read is refused too.
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn a_loose_operator_key_keeps_the_listener_off() {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let home = Home::new(&[
+        ("imperium-remote-token", TOKEN),
+        ("imperium-tls-cert", &certificate.pem()),
+        ("imperium-tls-key", &key.serialize_pem()),
+    ]);
+    make_readable_by_all(&home.path().join("secrets").join("imperium-tls-key"));
     let daemon = home.daemon(LOOPBACK, false);
     assert!(matches!(
         remote_tls::start(&daemon).await,
@@ -458,7 +515,16 @@ async fn an_operator_certificate_is_served_with_its_own_pin() {
         .unwrap()
         .self_signed(&key)
         .unwrap();
-    let expected = imperium_core::tls_listener::spki_pin_of_certificate(certificate.der()).unwrap();
+    // The pin is the SHA-256 of the key's SubjectPublicKeyInfo, worked out from the key itself.
+    let expected = {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        format!(
+            "sha256/{}",
+            base64::engine::general_purpose::STANDARD
+                .encode(sha2::Sha256::digest(key.public_key_der()))
+        )
+    };
     let home = Home::new(&[
         ("imperium-remote-token", TOKEN),
         ("imperium-tls-cert", &certificate.pem()),
@@ -550,12 +616,31 @@ async fn desktop_only_calls_are_refused_over_tls() {
     assert!(message.contains("local socket"), "{reply}");
 }
 
-/// With every unauthenticated slot taken by idle connections, a client with the token still
-/// gets in: it evicts one of them.
+/// With every unauthenticated slot taken (the tarpit full of delayed 401s, the pre-auth pool
+/// full of idle connections), a client with the token still gets in: it evicts an idle one.
 #[tokio::test]
 async fn an_authenticated_client_connects_with_all_unauthenticated_slots_taken() {
     let home = Home::with_token();
     let (_daemon, listener) = listening(&home, false).await;
+    // The tarpit: 30 failures from this address, past the five answered at once, each waiting
+    // for a delayed 401 (the later ones 30 s); the 16 newest stay.
+    let mut failing = Vec::new();
+    for _ in 0..30 {
+        let address = listener.address();
+        let pin = listener.pin().to_string();
+        failing.push(tokio::spawn(async move {
+            let Ok(stream) = tls(address, &pin, rustls::DEFAULT_VERSIONS).await else {
+                return;
+            };
+            let request = format!("wss://{address}/rpc")
+                .into_client_request()
+                .unwrap();
+            let _ = tokio_tungstenite::client_async(request, stream).await;
+        }));
+    }
+    // 16 handshakes a second from one address: all 30 are in after 2 s.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    // The pre-auth pool: 32 idle connections.
     let mut idle = Vec::new();
     for _ in 0..32 {
         idle.push(TcpStream::connect(listener.address()).await.unwrap());
@@ -571,6 +656,9 @@ async fn an_authenticated_client_connects_with_all_unauthenticated_slots_taken()
         began.elapsed()
     );
     drop(idle);
+    for task in failing {
+        task.abort();
+    }
 }
 
 /// The smoke test: a seeded flooder opens about 100 connections a second from the owner's

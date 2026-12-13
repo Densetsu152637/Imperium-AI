@@ -64,11 +64,11 @@ pub enum StartError {
     )]
     NotLoopback(SocketAddr),
     #[error(
-        "no remote token: store at least 32 random bytes as the secret `{0}` (for the server image, the Docker secret file of that name)"
+        "no remote token: store a random token of at least 32 characters, such as the output of `openssl rand -base64 32`, as the secret `{0}` (for the server image, the Docker secret file of that name)"
     )]
     NoToken(String),
     #[error(
-        "the remote token in the secret `{0}` is shorter than 32 bytes; store at least 32 random bytes"
+        "the remote token in the secret `{0}` is shorter than 32 bytes or holds characters other than visible ASCII; store a random token such as the output of `openssl rand -base64 32`"
     )]
     ShortToken(String),
     #[error("could not read the secret `{name}`: {reason}")]
@@ -137,10 +137,21 @@ pub async fn start_with(
 ) -> Result<Option<RemoteTls>, StartError> {
     let settings = daemon.settings();
     let config = &settings.remote.tls;
+    // What an earlier start recorded is no longer true until this one succeeds, so
+    // `imperium server info` never shows an old address or pin for a listener that is off.
+    let info = RemoteTlsInfo::file(daemon.data_dir());
+    match std::fs::remove_file(&info) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(%error, file = %info.display(), "could not remove the remote listener's old address and pin")
+        }
+    }
     let Some(listen) = config.listen.as_deref() else {
         return Ok(None);
     };
-    let started = open(daemon, config, listen, params).await;
+    let key_file = operator_key_file(&settings);
+    let started = open(daemon, config, listen, key_file.as_deref(), params).await;
     match &started {
         Ok(listener) => tracing::info!(
             address = %listener.address,
@@ -156,6 +167,7 @@ async fn open(
     daemon: &Arc<DaemonState>,
     config: &RemoteTlsSettings,
     listen: &str,
+    operator_key: Option<&Path>,
     params: AdmissionParams,
 ) -> Result<RemoteTls, StartError> {
     let address: SocketAddr = listen
@@ -167,7 +179,13 @@ async fn open(
     }
     let token = remote_token(daemon.secrets().as_ref(), config)?;
     let dir = daemon.data_dir().join("tls");
-    let certificate = certificate(daemon.secrets().as_ref(), config, &dir, address)?;
+    let certificate = certificate(
+        daemon.secrets().as_ref(),
+        config,
+        &dir,
+        address,
+        operator_key,
+    )?;
     let pin = certificate.pin();
     let listener = TcpListener::bind(address)
         .await
@@ -175,9 +193,9 @@ async fn open(
     let bound = listener
         .local_addr()
         .map_err(|source| StartError::Bind { address, source })?;
-    if bound.ip().is_loopback() {
-        imperium_tools::hide_loopback_port(bound.port());
-    }
+    // Whatever the address, the listener is reachable on loopback too: keep sandboxed commands
+    // off it, as the phone and API listeners do.
+    imperium_tools::hide_loopback_port(bound.port());
     write_info(daemon.data_dir(), bound, &pin);
 
     let mut seed = [0u8; 8];
@@ -221,7 +239,8 @@ fn remote_token(
             reason: error.to_string(),
         })?
         .ok_or_else(|| StartError::NoToken(name.clone()))?;
-    if token.len() < MIN_TOKEN_BYTES {
+    // It travels in a header or a subprotocol name: visible ASCII only.
+    if token.len() < MIN_TOKEN_BYTES || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
         return Err(StartError::ShortToken(name));
     }
     Ok(AccessToken::from(token))
@@ -256,6 +275,7 @@ fn certificate(
     config: &RemoteTlsSettings,
     dir: &Path,
     address: SocketAddr,
+    operator_key: Option<&Path>,
 ) -> Result<Certificate, StartError> {
     let load = |name: &imperium_config::SecretName| {
         secrets.load(name).map_err(|error| StartError::Secret {
@@ -266,6 +286,9 @@ fn certificate(
     let (cert_name, key_name) = (&config.cert_secret, &config.key_secret);
     match (load(cert_name)?, load(key_name)?) {
         (Some(cert), Some(key)) => {
+            if let Some(path) = operator_key {
+                check_key_file(path)?;
+            }
             let (acceptor, pin) = tls_listener::acceptor_from_pem(cert.as_bytes(), key.as_bytes())
                 .map_err(|error| StartError::OperatorCertificate {
                     cert: cert_name.as_str().to_string(),
@@ -296,26 +319,86 @@ fn certificate(
     }
 }
 
-/// Refuses a kept key that another user could read, or that is not a plain file (a link could
-/// point the daemon at someone else's key). A missing file is fine: one is made, mode 0600.
-#[cfg(unix)]
-fn check_key_file(path: &Path) -> Result<(), StartError> {
-    use std::os::unix::fs::PermissionsExt;
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() || meta.permissions().mode() & 0o077 != 0 => {
-            Err(StartError::LooseKey(path.to_path_buf()))
-        }
-        _ => Ok(()),
-    }
+/// The file the operator's key secret is read from, when secrets are a folder of files (the
+/// server image's Docker secrets): its permissions are checked like a generated key's. Other
+/// stores keep no file of their own to check.
+fn operator_key_file(settings: &imperium_config::Settings) -> Option<PathBuf> {
+    (settings.secrets.store == imperium_config::SecretsStore::Directory).then(|| {
+        settings
+            .secrets
+            .directory
+            .join(settings.remote.tls.key_secret.as_str())
+    })
 }
 
-/// On Windows the key file gets a protected DACL for the current user when it is written.
-#[cfg(not(unix))]
+/// Refuses a key file that another user could read, or that is not a plain file (a link could
+/// point the daemon at someone else's key). A missing file is fine: a generated one is made
+/// private, and a missing secret is reported by the store.
 fn check_key_file(path: &Path) -> Result<(), StartError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if !meta.file_type().is_file() => Err(StartError::LooseKey(path.to_path_buf())),
-        _ => Ok(()),
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(StartError::LooseKey(path.to_path_buf())),
+    };
+    if !meta.file_type().is_file() || !private(path, &meta) {
+        return Err(StartError::LooseKey(path.to_path_buf()));
     }
+    Ok(())
+}
+
+/// Unix: no group or other permission bits.
+#[cfg(unix)]
+fn private(_path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o077 == 0
+}
+
+/// Windows: every entry that allows access names the current user, SYSTEM or the
+/// Administrators (inherited entries included; inherit-only ones do not apply to the file).
+#[cfg(windows)]
+fn private(path: &Path, _meta: &std::fs::Metadata) -> bool {
+    let (Ok(acl), Ok(user)) = (
+        imperium_ipc::file_acl(path),
+        imperium_ipc::current_user_sid(),
+    ) else {
+        return false;
+    };
+    dacl_is_private(&acl, &user)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn private(_path: &Path, _meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Whether the SDDL DACL `acl` (`D:P(A;;FA;;;S-1-5-...)...`) allows only `user`, SYSTEM (`SY`),
+/// the Administrators (`BA`), the built-in Administrator account (`LA`) or the owner's rights
+/// (`OW`). A missing or null DACL allows everyone.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dacl_is_private(acl: &str, user: &str) -> bool {
+    let Some(entries) = acl.strip_prefix("D:") else {
+        return false;
+    };
+    if entries.contains("NO_ACCESS_CONTROL") {
+        return false;
+    }
+    let Some(first) = entries.find('(') else {
+        // No entries: nobody has access.
+        return true;
+    };
+    entries[first..]
+        .split(')')
+        .filter_map(|entry| entry.trim_start_matches('(').split_once(';'))
+        .all(|(kind, rest)| {
+            let fields: Vec<&str> = rest.split(';').collect();
+            let flags = fields.first().copied().unwrap_or_default();
+            let trustee = fields.last().copied().unwrap_or_default();
+            let allows = matches!(kind, "A" | "OA" | "XA" | "ZA");
+            !allows
+                || flags.contains("IO")
+                || trustee == user
+                || matches!(trustee, "SY" | "BA" | "LA" | "OW")
+        })
 }
 
 /// Records the address and pin for `imperium server info`; nothing secret is in it.
@@ -590,4 +673,39 @@ async fn upgrade(State(state): State<Upgrade>, ws: WebSocketUpgrade) -> Response
             // The authenticated slot is held until the WebSocket ends.
             drop(slot);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USER: &str = "S-1-5-21-1-2-3-1001";
+
+    #[test]
+    fn a_dacl_is_private_when_only_the_user_system_and_administrators_are_allowed() {
+        assert!(dacl_is_private(&format!("D:P(A;;FA;;;{USER})"), USER));
+        assert!(dacl_is_private(
+            &format!("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{USER})"),
+            USER
+        ));
+        // A deny entry, or an inherit-only one, gives nobody access to the file.
+        assert!(dacl_is_private(
+            &format!("D:(D;;FA;;;WD)(A;OICIIO;FA;;;CO)(A;;FA;;;{USER})"),
+            USER
+        ));
+        assert!(dacl_is_private("D:P", USER));
+    }
+
+    #[test]
+    fn a_dacl_letting_anyone_else_read_is_loose() {
+        for acl in [
+            format!("D:P(A;;FA;;;{USER})(A;;FR;;;WD)"),
+            format!("D:AI(A;ID;FA;;;{USER})(A;ID;0x1200a9;;;BU)"),
+            "D:P(A;;FA;;;S-1-5-21-1-2-3-1002)".to_string(),
+            "D:NO_ACCESS_CONTROL".to_string(),
+            String::new(),
+        ] {
+            assert!(!dacl_is_private(&acl, USER), "{acl}");
+        }
+    }
 }
