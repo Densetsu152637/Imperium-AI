@@ -25,22 +25,22 @@ fn package(name: &str) -> ratio::PackageId {
     ratio::PackageId::new(ratio::Source::User, ratio::names::PackageName::parse(name).unwrap())
 }
 
-const TOOLS_HAS: &str = "no scripted answer for `tools.has`";
-const TOOL_CALLS: &str = "a scripted reply's `tool_calls` cannot be answered: host API 3 carries no tool calls in a model reply";
+const AMBIGUOUS: &str = "several different scripted replies match a call in the concurrent branch";
+const TOOL_CALLS: &str = "a scripted reply's `tool_calls` cannot be answered yet: the testing host does not script tool calls";
 
 /// What the test runner cannot do under Ratio v0.7.0, as (package, test, the host's message). The
-/// testing host answers no `tools.has`, so a test that runs Consul's entry stops there (the
-/// scripted-host tests in `consul.rs` cover those behaviours). Host API 3 carries no tool calls in
-/// a scripted model reply, so a test that scripts one is refused. Every other failure is real, and
-/// a listed test that passes or fails otherwise fails the run, so this table shrinks as Ratio does.
-const SKIPPED: [(&str, &str, &str); 9] = [
-    ("consul", "a clean plan is accepted with no findings and no failed method", TOOLS_HAS),
-    ("consul", "a planted defect found by one method reaches the critique", TOOLS_HAS),
-    ("consul", "a report's cited source followed by punctuation is not a grounding finding", TOOLS_HAS),
-    ("consul", "a cited URL outside the sources is a grounding finding at its claim", TOOLS_HAS),
-    ("consul", "a citation the model invents is dropped from its finding", TOOLS_HAS),
-    ("consul", "the persona slot reaches every model-pass method's prompt", TOOLS_HAS),
-    ("consul", "a delta review keeps standing findings and never reuses a resolved id", TOOLS_HAS),
+/// testing host answers `tools.has` now, but it cannot tell apart the scripted replies of Consul's
+/// concurrent model-pass methods without a `when` on each (the scripted-host tests in `consul.rs`
+/// cover those behaviours), and it does not script tool calls (`HOST_API_VERSION` 5 carries them
+/// but `ratio test` has no way to script one), so a test that scripts one is refused. Every other
+/// failure is real, and a listed test that passes or fails otherwise fails the run, so this table
+/// shrinks as Ratio does.
+const SKIPPED: [(&str, &str, &str); 7] = [
+    ("consul", "a clean plan is accepted with no findings and no failed method", AMBIGUOUS),
+    ("consul", "a planted defect found by one method reaches the critique", AMBIGUOUS),
+    ("consul", "a citation the model invents is dropped from its finding", AMBIGUOUS),
+    ("consul", "the persona slot reaches every model-pass method's prompt", AMBIGUOUS),
+    ("consul", "a delta review keeps standing findings and never reuses a resolved id", AMBIGUOUS),
     ("emperor", "a plan batched with a write holds the write until Consul has reviewed the plan", TOOL_CALLS),
     ("emperor", "a status-only update holds nothing", TOOL_CALLS),
 ];
