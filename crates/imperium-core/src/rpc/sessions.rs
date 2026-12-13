@@ -635,7 +635,9 @@ impl Connection {
         self.eval_forbidden()?;
         // `--sandbox require` with no throwaway sandbox: refused before a session (and so a
         // model call) exists.
-        if let Some(refusal) = crate::eval::sandbox_refusal(&params.options) {
+        if let Some(refusal) =
+            crate::eval::sandbox_refusal(&params.options, params.project_dir.as_deref())
+        {
             return Err(refusal);
         }
         let prepared = crate::eval::Prepared::new(&params.options, false)

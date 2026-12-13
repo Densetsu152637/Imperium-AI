@@ -618,7 +618,7 @@ fn make_room(table: &mut Table) {
 impl Processes {
     /// Starts `command` in the background under the workspace's tier and returns its id.
     pub fn start(&self, workspace: &Workspace, command: &str) -> Result<String, ToolError> {
-        workspace.check_host_processes()?;
+        crate::sandbox::check_commands(workspace)?;
         if workspace.runtime().is_some() {
             return Err(ToolError::Invalid(
                 "a background command in a remote runtime starts with start_remote".into(),

@@ -31,7 +31,12 @@ impl DaemonState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
-        if let Some(env) = run.and_then(|run| run.take_ephemeral_env()) {
+        let Some(run) = run else {
+            return;
+        };
+        // The run folder goes with the session, read or not.
+        run.discard_sandbox();
+        if let Some(env) = run.take_ephemeral_env() {
             self.environments().release_run(&env);
         }
     }
@@ -57,10 +62,32 @@ impl DaemonState {
         project_dir: Option<&str>,
         prepared: Arc<Prepared>,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+        // The throwaway sandbox first: its copy becomes the session's only folder (in the
+        // caller's environment, whose deny rules and floor still apply), and its tier runs the
+        // commands. A run it refuses (a workspace that must not be copied, `--sandbox require`
+        // with none) starts no session and calls no model.
+        prepared
+            .run
+            .make_sandbox(
+                project_dir.map(std::path::Path::new),
+                self.paths.config_dir().to_path_buf(),
+                self.paths.data_dir().to_path_buf(),
+                prepared.preview,
+            )
+            .map_err(CreateError::Runtime)?;
+        // In the throwaway sandbox a command that passes the deny rules and the safety floor runs
+        // without asking (pre-approval never settles a floored call); anything else that would
+        // ask is denied, as nobody answers. Without one, commands are refused before any ask.
+        let pre_approved = if prepared.run.sandbox_tier().is_some() {
+            vec![imperium_policy::permissions::COMMAND_TOOL.to_string()]
+        } else {
+            Vec::new()
+        };
         let options = || SessionOptions {
             permission_mode: Some(prepared.permission_mode),
             effort: prepared.effort,
             eval: Some(EvalSetup(Arc::clone(&prepared))),
+            pre_approved: pre_approved.clone(),
             ..SessionOptions::default()
         };
         // A folder that is already an environment's uses it. Any other gets an environment for
@@ -82,6 +109,9 @@ impl DaemonState {
             (Err(_), Some(claimed)) => self.environments().release_run(&claimed),
             (Err(_), None) => {}
         }
+        if created.is_err() {
+            prepared.run.discard_sandbox();
+        }
         if let (Ok((session, _)), Some(seconds), Some(me)) =
             (&created, prepared.timeout_s, self.me.upgrade())
         {
@@ -94,6 +124,8 @@ impl DaemonState {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
+                // Its commands stop and the copy is read back before the end is recorded.
+                run.end_sandbox(&session);
                 run.mark_timeout();
                 session.stop();
                 let id = session.id().to_string();
