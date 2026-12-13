@@ -81,6 +81,7 @@ pub fn run(
                 worktree_branch: worktree.flatten(),
                 subfolder,
                 read_only: read_only.then_some(true),
+                harness: None,
             })
             .await?;
         let mut session_id = session.session_id.clone();
@@ -378,11 +379,16 @@ impl Chat {
                 print!("{}", describe_queue(&queue.messages));
             }
             Some(Command::Control(action)) => {
+                let mut harness = None;
                 let (action, model, effort, permission_mode) = match action {
                     Control::SetModel(model) => ("set_model", Some(model), None, None),
                     Control::SetEffort(effort) => ("set_effort", None, Some(effort), None),
                     Control::SetMode(mode) => ("set_permission_mode", None, None, Some(mode)),
                     Control::Compact => ("compact", None, None, None),
+                    Control::SetHarness(name) => {
+                        harness = Some(name);
+                        ("set_harness", None, None, None)
+                    }
                 };
                 let result = client
                     .call::<SessionControl>(SessionControlParams {
@@ -396,9 +402,30 @@ impl Chat {
                         permission_mode,
                         pinned: None,
                         title: None,
+                        harness,
                     })
                     .await;
                 match result {
+                    Ok(result) if action == "set_harness" => {
+                        let shown = |h: Option<&imperium_protocol::methods::HarnessInfo>| {
+                            h.map_or_else(
+                                || "native".to_owned(),
+                                |h| match &h.hash {
+                                    Some(hash) => format!(
+                                        "{} ({})",
+                                        h.name,
+                                        hash.chars().take(12).collect::<String>()
+                                    ),
+                                    None => h.name.clone(),
+                                },
+                            )
+                        };
+                        println!(
+                            "Harness: {} (was {}); it runs from the next turn.",
+                            shown(result.harness.as_ref()),
+                            shown(result.previous_harness.as_ref())
+                        );
+                    }
                     Ok(result) if action == "set_permission_mode" => println!(
                         "{}",
                         describe_mode(result.permission_mode.as_deref().unwrap_or_default())
@@ -1762,6 +1789,9 @@ enum Control {
     SetMode(String),
     /// `/compact`: summarise older turns now.
     Compact,
+    /// `/harness <name>`: the loop the root agent runs from the next turn (`native`, a profile,
+    /// a package or a `.ratio` file).
+    SetHarness(String),
 }
 
 fn control_command(text: &str) -> Option<Control> {
@@ -1771,6 +1801,10 @@ fn control_command(text: &str) -> Option<Control> {
     if let Some(effort) = text.strip_prefix("/effort ") {
         let effort = effort.trim();
         return (!effort.is_empty()).then(|| Control::SetEffort(effort.to_ascii_lowercase()));
+    }
+    if let Some(name) = text.strip_prefix("/harness ") {
+        let name = name.trim();
+        return (!name.is_empty()).then(|| Control::SetHarness(name.to_string()));
     }
     if let Some(mode) = text.strip_prefix("/mode ") {
         let mode = mode.trim();

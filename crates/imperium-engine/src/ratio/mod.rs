@@ -68,7 +68,7 @@ pub use harness::{Harness, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL};
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
 pub use observe::{CallDone, Observer, SafePoints, TextSink};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
-pub use program::{Program, ProgramError, compile};
+pub use program::{MainSystemText, Program, ProgramError, compile};
 pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
 pub use turn::{Reply, TapeMode, TurnExtras, TurnInput, TurnOutcome, run_turn, run_turn_with};
 
@@ -117,6 +117,10 @@ pub struct HostConfig {
     pub observer: Option<Arc<dyn Observer>>,
     /// What waits for the next safe point (steering, background notices).
     pub safe_points: Option<Arc<dyn SafePoints>>,
+    /// The session's `k_redact`: a labelled value the host shows (an approval's summary, an
+    /// event's argument) is `[secret: <digest>]` under it. `None`: a key of the host's own,
+    /// drawn when it is made.
+    pub redact_key: Option<[u8; 32]>,
 }
 
 impl HostConfig {
@@ -140,6 +144,7 @@ impl HostConfig {
             text: None,
             observer: None,
             safe_points: None,
+            redact_key: None,
         }
     }
 }
@@ -176,6 +181,7 @@ pub struct RatioHost {
     announced: Mutex<std::collections::BTreeSet<i64>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
     changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
+    redact_key: [u8; 32],
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -199,13 +205,23 @@ fn fresh_seed() -> [u8; 32] {
     seed
 }
 
-/// The text a labelled value is shown as, naming its label sources.
-pub fn placeholder(labels: Labels) -> String {
-    let sources: Vec<String> = (0..32u32)
-        .filter(|i| labels.contains(Labels::source(*i)))
-        .map(|i| i.to_string())
-        .collect();
-    format!("[secret: source {}]", sources.join(", "))
+/// The text a labelled value is shown as outside the daemon: `[secret: <digest>]`, the digest
+/// HMAC-SHA-256 under the session's `k_redact` of the value's text, so the same secret is the
+/// same placeholder within a session without revealing it, and a client cannot test a guess
+/// without the key.
+pub fn redacted(key: &[u8; 32], text: &str) -> String {
+    format!(
+        "[secret: {}]",
+        ::ratio::tape::redaction_digest(key, text.as_bytes()).hex()
+    )
+}
+
+/// The text a value stands for when it is redacted: its text, else its rendering.
+fn value_text(value: &Value) -> String {
+    match value.as_text() {
+        Some(text) => text.to_owned(),
+        None => format!("{value:?}"),
+    }
 }
 
 fn ready<T: Send + 'static>(r: Result<T, HostError>) -> HostFuture<Result<T, HostError>> {
@@ -295,6 +311,7 @@ impl RatioHost {
             announced: Mutex::new(std::collections::BTreeSet::new()),
             prepared: Mutex::new(None),
             changes: config.changes,
+            redact_key: config.redact_key.unwrap_or_else(fresh_seed),
         })
     }
 
@@ -1059,7 +1076,7 @@ impl Host for RatioHost {
         };
         // The user is asked, but Imperium shows no secret.
         let summary = if req.summary.is_labelled() {
-            placeholder(req.summary.labels)
+            redacted(&self.redact_key, &req.summary.value)
         } else {
             req.summary.value.clone()
         };
@@ -1119,11 +1136,10 @@ impl Host for RatioHost {
             .args
             .iter()
             .map(|(n, v)| {
-                let labels = v.scan();
-                if labels.is_empty() {
+                if v.scan().is_empty() {
                     format!("{n}={}", v.as_text().unwrap_or(v.kind_name()))
                 } else {
-                    format!("{n}={}", placeholder(labels))
+                    format!("{n}={}", redacted(&self.redact_key, &value_text(v)))
                 }
             })
             .collect();
