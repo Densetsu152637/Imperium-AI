@@ -147,6 +147,8 @@ type Props = {
   prefill?: { text: string; nonce: number } | null;
   /** The title of a session, for naming the one this was branched from. */
   titleOf?: (sessionId: string) => string | null;
+  /** The daemon is unreachable: Send is disabled and says why. */
+  offline?: boolean;
 };
 
 /** What the footer has opened above the composer. */
@@ -186,6 +188,7 @@ export function SessionPanel({
   onMerge,
   prefill = null,
   titleOf = () => null,
+  offline = false,
 }: Props) {
   const aliases = useModelNames();
   const settings = useSettings();
@@ -508,6 +511,7 @@ export function SessionPanel({
           onCommand(command, args);
         })}
         prefill={prefill}
+        offline={offline}
       />
 
       <footer className="session-footer" aria-label="Session status">
