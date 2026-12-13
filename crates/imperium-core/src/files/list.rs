@@ -169,13 +169,14 @@ pub(super) fn list(
             .map_or(0, |since| {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             });
+        let link_outside = kind == FileEntryKind::Link && leaves_root(target, &name);
         entries.push(FileEntry {
             name,
             kind,
             size,
             modified_ms,
             ignored,
-            link_outside: kind == FileEntryKind::Link && leaves_root(target, &name),
+            link_outside,
         });
     }
     entries.sort_by(|a, b| {

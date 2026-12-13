@@ -590,6 +590,7 @@ fn list_params(session: &str, path: Option<&str>) -> imperium_protocol::methods:
         session_id: session.to_string(),
         root: 0,
         path: path.map(str::to_string),
+        show_ignored: false,
     }
 }
 
@@ -670,6 +671,7 @@ async fn folders_are_listed_inside_the_root_only() {
             session_id: "no-such-session".into(),
             root: 0,
             path: None,
+            show_ignored: false,
         })
         .await;
     assert!(other.is_err());
