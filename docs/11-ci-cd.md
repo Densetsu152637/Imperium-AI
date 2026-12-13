@@ -101,6 +101,13 @@ side. The fake's own checks run with the unit tests (`node --test`), and a `test
 control asserts something the page does not show, so a harness that passes everything is noticed.
 The Playwright browsers are cached by Playwright's version.
 
+The end-to-end checks also run the UI touch-up's user journeys (J1 to J16 and J19 in
+`apps/desktop/e2e/journeys.spec.ts`; J18 under forced colours, Chromium only), an axe accessibility
+pass after each journey (`e2e/a11y.ts`; serious or critical violations fail unless listed as known
+with the stage that fixes them) and the reduced-transparency check (`e2e/transparency.spec.ts`).
+Each journey's end state is captured in the theme and size matrix and uploaded as the `e2e-matrix`
+artefact (`e2e-traces` excludes it). See `apps/desktop/e2e/README.md`.
+
 On Linux the `rust` job's tests also exercise how the daemon identifies the desktop app for plugin
 approvals ([06](06-extensibility.md#plugin-marketplaces)): pidfds from the socket (`SO_PEERPIDFD`,
 kernel 6.5 or later; the runner's kernel is newer) and the namespace check, whose test makes a
