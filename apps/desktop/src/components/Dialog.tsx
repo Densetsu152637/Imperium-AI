@@ -31,6 +31,8 @@ export function Dialog({
   footer,
   onClose,
   onKeyDown,
+  bare = false,
+  className,
   children,
 }: {
   /** The dialog's accessible name ("Settings", "Models"). */
@@ -46,6 +48,13 @@ export function Dialog({
   onClose: () => void;
   /** Keys the dialog handles itself (Ctrl+S); runs before Esc closes, and can prevent it. */
   onKeyDown?: (event: KeyboardEvent) => void;
+  /**
+   * No header, navigation column, notice or footer: the content fills the sheet and lays itself
+   * out, with the close button in the top-right corner (the model browser). `title` is unused.
+   */
+  bare?: boolean;
+  /** Extra classes on the sheet, for its size. */
+  className?: string;
   children: ReactNode;
 }) {
   // Kept in refs so the window listener is added once and always calls the latest handlers.
@@ -97,7 +106,22 @@ export function Dialog({
 
   return createPortal(
     <div className="settings-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div ref={panel} className={`settings-window${nav ? "" : " no-nav"}`} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} onKeyDown={trapTab}>
+      <div
+        ref={panel}
+        className={`settings-window${nav && !bare ? "" : " no-nav"}${bare ? " bare" : ""}${className ? ` ${className}` : ""}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+        tabIndex={-1}
+        onKeyDown={trapTab}
+      >
+        {bare ? (
+          <>
+            {children}
+            <IconButton className="dialog-close-corner" icon={X} label={`Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={onClose} />
+          </>
+        ) : (
+          <>
         {nav && <DialogNav label={`${label} sections`}>{nav}</DialogNav>}
         <section className="settings-content">
           <header className="settings-content-header">
@@ -108,6 +132,8 @@ export function Dialog({
           <div className="settings-rows dialog-body">{children}</div>
           {footer && <footer className="settings-footer">{footer}</footer>}
         </section>
+          </>
+        )}
       </div>
     </div>,
     document.body,

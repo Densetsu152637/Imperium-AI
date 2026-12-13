@@ -33,6 +33,20 @@ import {
   shownJobs,
   updatedText,
   type Call,
+  compatibility,
+  hubUrl,
+  memoryStrip,
+  moveIndex,
+  recommendationItems,
+  searchItems,
+  splitRepo,
+  startContext,
+  cardFacts,
+  cardLabel,
+  closesMenu,
+  menuKey,
+  updatedShort,
+  variantStatus,
   overheadOf,
 } from "../src/models/browser/browserModel.ts";
 
@@ -107,7 +121,7 @@ test("the browser's daemon calls use the protocol's methods and parameters", asy
   assert.equal((await api.downloads()).length, 1);
   await api.cancel("j1");
   assert.deepEqual(calls, [
-    { method: "models.hf_search", params: { query: "m", library: "gguf", sort: "downloads", limit: 40 } },
+    { method: "models.hf_search", params: { query: "m", library: "gguf", sort: "trending", limit: 40 } },
     { method: "models.recommend", params: { need: "chat", limit: 10, context: 8192 } },
     { method: "models.hf_files", params: { repo: "org/m-GGUF", revision: null } },
     { method: "models.hf_card", params: { repo: "org/m-GGUF" } },
@@ -299,7 +313,7 @@ test("failed and finished downloads can be dismissed; running ones always show",
   assert.deepEqual(ids(shownJobs(jobs, new Set(["f", "d", "r"]))), ["r", "c"]);
   assert.deepEqual(ids(shownJobs(jobs, new Set(), false)), ["r", "f"], "the browser shows running and failed ones");
   assert.deepEqual(ids(shownJobs(jobs, new Set(["f"]), false)), ["r"]);
-  assert.match(src("models/browser/ModelBrowser.tsx"), /Dismiss the failed download/);
+  assert.ok(src("models/browser/ModelBrowser.tsx").includes("onClick={() => onDismiss(status.job.job_id)}>Dismiss"), "a failed download of the chosen quantisation can be dismissed");
   assert.match(src("models/local/HfDownload.tsx"), /onDismiss=\{\(\) => setDismissed/);
 });
 
@@ -341,7 +355,9 @@ test("the titlebar's tool group has the Model browser button, which opens the mo
   const group = tools.slice(0, tools.indexOf("</div>"));
   assert.match(group, /label="Model browser"/);
   assert.match(group, /onClick=\{\(\) => setShowModelBrowser\(/);
-  assert.match(app, /\{showModelBrowser && \(\s*<ModelBrowser /);
+  assert.match(app, /\{showModelBrowser && \(\s*<ModelBrowser\b/);
+  // Done downloading, the browser hands over to the Local models page.
+  assert.match(app, /onOpenLocalModels=\{\(\) => \{\s*setShowModelBrowser\(false\);\s*openLocalModels\(\);/);
 });
 
 test("the runtime overhead follows the daemon's terms and grows with the context", () => {
@@ -360,4 +376,194 @@ test("the runtime overhead follows the daemon's terms and grows with the context
   assert.equal(estimateVariant(tight, 8192, "q8_0", budget, false).fit, "gpu");
   assert.notEqual(estimateVariant(tight, 65536, "q8_0", budget, false).fit, "gpu");
   assert.ok(overheadOf(terms, 65536) > overheadOf(terms, 8192));
+});
+
+// ---- The layout after a desktop model-search window ----------------------------------------------
+
+test("result cards: two compact lines, the name, then owner · parameters · downloads · likes · updated, and a full accessible name", () => {
+  const now = Date.parse("2026-12-13T00:00:00Z");
+  const [card] = searchItems(
+    [
+      {
+        repo: "unsloth/Qwen3-8B-GGUF",
+        author: "unsloth",
+        downloads: 123456,
+        likes: 789,
+        gated: false,
+        updated: "2026-12-10T00:00:00Z",
+        task: "text-generation",
+        tags: ["gguf", "qwen3", "region:us", "license:apache-2.0", "base_model:Qwen/Qwen3-8B", "unsloth"],
+        parameters: 8_190_000_000,
+        chat: true,
+      },
+    ],
+    [{ repo: "unsloth/Qwen3-8B-GGUF" }] as never,
+    now,
+  );
+  assert.deepEqual(card, {
+    repo: "unsloth/Qwen3-8B-GGUF",
+    name: "Qwen3-8B-GGUF",
+    owner: "unsloth",
+    reason: null,
+    parameters: "8.2B",
+    downloads: 123456,
+    likes: 789,
+    updated: "3 days ago",
+    updatedShort: "3 d",
+    gated: false,
+    recommended: true,
+  });
+  assert.deepEqual(cardFacts(card), { owner: "unsloth", parameters: "8.2B", downloads: "123.5K", likes: "789", updated: "3 d" });
+  assert.equal(
+    cardLabel(card),
+    "Qwen3-8B-GGUF by unsloth, 8.2B parameters, 123,456 downloads, 789 likes, updated 3 days ago, recommended for this machine",
+  );
+  assert.equal(updatedShort("2026-11-01T00:00:00Z", now), "1 mo");
+  assert.equal(updatedShort("2026-12-12T20:00:00Z", now), "today");
+  assert.equal(updatedShort("2024-12-01T00:00:00Z", now), "2 y");
+  const browser = src("models/browser/ModelBrowser.tsx");
+  assert.match(browser, /aria-label=\{cardLabel\(item\)\}/);
+  assert.match(browser, /<span className="model-result-head" aria-hidden="true">/);
+  assert.match(browser, /<span className="model-result-meta" aria-hidden="true">/);
+  assert.doesNotMatch(browser, /model-result-line/, "no tags line on the cards");
+  assert.deepEqual(splitRepo("loose"), { name: "loose", owner: "" });
+});
+
+test("recommended cards: one per repository, marked, with the reason in their tooltip and accessible name", () => {
+  const items = recommendationItems([
+    { repo: "Qwen/Qwen3-8B-GGUF", variant: "Q4_K_M", reason: "fits on the GPU", parameters: 8e9 },
+    { repo: "Qwen/Qwen3-8B-GGUF", variant: "Q8_0", reason: "fits on the GPU" },
+    { repo: "google/gemma-3-4b-it-GGUF", variant: "Q4_K_M", reason: "small and fast" },
+  ] as never);
+  assert.match(cardLabel(items[0]), /^Qwen3-8B-GGUF by Qwen, 8B parameters, recommended for this machine, fits on the GPU$/);
+  assert.deepEqual(items.map((item) => [item.name, item.owner, item.reason, item.recommended]), [
+    ["Qwen3-8B-GGUF", "Qwen", "fits on the GPU", true],
+    ["gemma-3-4b-it-GGUF", "google", "small and fast", true],
+  ]);
+});
+
+test("up and down move the list's selection and stop at the ends; Enter opens it", () => {
+  assert.equal(moveIndex(-1, 1, 3), 0);
+  assert.equal(moveIndex(-1, -1, 3), 2);
+  assert.equal(moveIndex(0, -1, 3), 0);
+  assert.equal(moveIndex(1, 1, 3), 2);
+  assert.equal(moveIndex(2, 1, 3), 2);
+  assert.equal(moveIndex(0, 1, 0), -1);
+  const browser = src("models/browser/ModelBrowser.tsx");
+  assert.match(browser, /role="listbox"\s+tabIndex=\{0\}\s+aria-labelledby=/);
+  assert.match(browser, /aria-activedescendant=\{active >= 0/);
+  assert.match(browser, /event\.key === "Enter"\) \{\s*event\.preventDefault\(\);\s*open\(active\);/);
+  assert.match(browser, /placeholder="Search models on Hugging Face"/);
+  assert.match(browser, /<Dialog label="Model browser" title="Model browser" bare className="model-browser-window"/);
+});
+
+test("each quantisation's compatibility line, by fit, in words and a tone", () => {
+  assert.deepEqual(compatibility("gpu"), { tone: "ok", text: "Full GPU offload possible" });
+  assert.deepEqual(compatibility("gpu_experts_in_ram", 12), { tone: "experts", text: "Full GPU offload, experts in RAM (12 layers)" });
+  assert.deepEqual(compatibility("gpu_experts_in_ram", 1), { tone: "experts", text: "Full GPU offload, experts in RAM (1 layer)" });
+  assert.deepEqual(compatibility("partial"), { tone: "warn", text: "Partial GPU offload possible" });
+  assert.deepEqual(compatibility("cpu"), { tone: "cpu", text: "CPU only" });
+  assert.deepEqual(compatibility("none"), { tone: "danger", text: "Likely too large for this machine" });
+  // The lines follow the slider: a quantisation that fits whole at 8K is partial at 128K.
+  const budget = { vram: 8 * GIB, ram: 16 * GIB, unified: false };
+  const v = variant();
+  assert.equal(compatibility(estimateVariant(v, 8192, "f16", budget, false).fit).text, "Full GPU offload possible");
+  assert.equal(compatibility(estimateVariant(v, 131072, "f16", budget, false).fit).text, "Partial GPU offload possible");
+});
+
+test("the memory strip names weights, KV cache at the context and type, runtime and total", () => {
+  const estimate = { kv: 3.2 * GIB, overhead: 1.5 * GIB, total: 21.2 * GIB, estimate: false };
+  assert.equal(memoryStrip(16.5 * GIB, estimate, 65536, "q8_0"), "Weights 16.5 GiB · KV cache 3.2 GiB at 64K (q8_0) · Runtime 1.5 GiB · Total 21.2 GiB");
+  assert.equal(
+    memoryStrip(16.5 * GIB, { ...estimate, estimate: true }, 8192, "f16"),
+    "Weights 16.5 GiB · KV cache 3.2 GiB at 8K (f16, estimate) · Runtime 1.5 GiB · Total 21.2 GiB",
+  );
+  assert.equal(memoryStrip(4 * GIB, { ...estimate, kv: null }, 4096, "q4_0").split(" · ")[1], "KV cache unknown at 4K (q4_0)");
+  // From the real estimate: the strip's parts add up to the total.
+  const v = variant();
+  const e = estimateVariant(v, 8192, "q8_0", { vram: 8 * GIB, ram: 16 * GIB, unified: false }, false);
+  assert.equal(e.total, 4 * GIB + (e.kv ?? 0) + e.overhead);
+});
+
+test("the Download options menu lists every quantisation with its size and fit, the recommended marked, keyboard and focus handled", () => {
+  const browser = src("models/browser/ModelBrowser.tsx");
+  assert.match(browser, /aria-label="Download options"\s+aria-haspopup="listbox"\s+aria-expanded=\{open\}/);
+  assert.match(browser, /role="listbox"\s+tabIndex=\{0\}\s+aria-label="Quantizations"/);
+  assert.match(browser, /<Compatibility estimate=\{estimateOf\(variant\)\} \/>/);
+  assert.match(browser, /variant\.name === best && \(\s*<span className="model-result-marker">\s*<Sparkles aria-hidden="true" \/> Recommended/);
+  // The keys go through menuKey (tested below); a consumed key is kept from the dialog.
+  assert.match(browser, /const action = menuKey\(event\.key, active, variants\.length\);/);
+  assert.match(browser, /if \(action\.kind !== "close" \|\| action\.consume\) \{\s*event\.preventDefault\(\);/);
+  assert.match(browser, /else close\(action\.focusChevron\);/);
+  assert.match(browser, /if \(focus\) chevron\.current\?\.focus\(\);/);
+  assert.match(browser, /if \(closesMenu\(target, /);
+  // The main button names the chosen quantisation and its size.
+  assert.match(browser, /aria-label=\{`Download \$\{current\.name\}, \$\{bytesText\(current\.size_bytes\)\}`\}/);
+});
+
+test("a quantisation's download: progress with Cancel while running, Downloaded with Local models once done, failure dismissable", () => {
+  const job = (id: string, state: string, variant = "Q4_K_M") => ({ job_id: id, repo: "org/m-GGUF", variant, state, done_bytes: 50, total_bytes: 100 }) as never;
+  const v = { name: "Q4_K_M", model_id: "m-Q4_K_M" };
+  assert.equal(variantStatus([], new Set(), [], "org/m-GGUF", v).kind, "idle");
+  assert.equal(variantStatus([job("a", "running")], new Set(), [], "org/m-GGUF", v).kind, "running");
+  assert.equal(variantStatus([job("a", "done")], new Set(), [], "org/m-GGUF", v).kind, "done");
+  assert.equal(variantStatus([], new Set(), [{ id: "m-Q4_K_M", repo: "org/m-GGUF" }], "org/m-GGUF", v).kind, "done", "found among the local models");
+  assert.equal(variantStatus([], new Set(), [{ id: "m-Q4_K_M", repo: "other/x" }], "org/m-GGUF", v).kind, "idle", "another repository's file of the same name");
+  assert.equal(variantStatus([job("f", "failed")], new Set(), [], "org/m-GGUF", v).kind, "failed");
+  assert.equal(variantStatus([job("f", "failed")], new Set(["f"]), [], "org/m-GGUF", v).kind, "idle");
+  assert.equal(variantStatus([job("a", "running", "Q8_0")], new Set(), [], "org/m-GGUF", v).kind, "idle");
+  const browser = src("models/browser/ModelBrowser.tsx");
+  assert.match(browser, /if \(status\.kind === "running"\) \{[\s\S]*?<progress[\s\S]*?Cancel/);
+  assert.match(browser, /Downloaded \{current\.name\}[\s\S]*?Open Local models/);
+});
+
+test("the Hugging Face link is built only for an owner/name repository", () => {
+  assert.equal(hubUrl("Qwen/Qwen3-8B-GGUF"), "https://huggingface.co/Qwen/Qwen3-8B-GGUF");
+  assert.equal(hubUrl("javascript:alert(1)"), null);
+  assert.equal(hubUrl("a/b/c"), null);
+  assert.equal(hubUrl("../x/y"), null);
+});
+
+test("the slider opens at the recommendation's context for a recommended repository, snapped to the trained context, and keeps the user's choice", () => {
+  const recommended = { context: 65536, recommendations: [{ repo: "Qwen/Qwen3-8B-GGUF" }] } as never;
+  assert.equal(startContext("Qwen/Qwen3-8B-GGUF", recommended), 65536);
+  assert.equal(startContext("other/x-GGUF", recommended), 8192, "a searched repository the ranking does not name");
+  assert.equal(startContext("Qwen/Qwen3-8B-GGUF", null), 8192, "before the recommendations arrive");
+  // The slider's steps stop at the trained context: 64K on a 32K model opens at 32K.
+  const steps = contextSteps(files([variant({ context_trained: 32768 })]));
+  const found = steps.findIndex((step) => step >= 65536);
+  assert.equal(steps[found < 0 ? steps.length - 1 : found], 32768);
+  const browser = src("models/browser/ModelBrowser.tsx");
+  assert.match(browser, /openContext=\{startContext\(selected, recommended\)\}/);
+  assert.match(browser, /useState\(openContext\)/);
+  assert.match(browser, /if \(!contextChosen\) setContext\(openContext\);/);
+  assert.match(browser, /onContext=\{\(index\) => \{\s*setContextChosen\(true\);/);
+});
+
+// The desktop's tests run under node's runner with no DOM (no jsdom or browser in the unit tests),
+// so the menu's behaviour is tested through the pure functions the component calls for every key
+// and every outside press; the source checks above tie the component to them.
+test("menu keys: arrows and Home/End move, Enter and Space choose, Esc closes and is kept from the dialog, Tab lets focus go", () => {
+  assert.deepEqual(menuKey("ArrowDown", 0, 3), { kind: "move", active: 1 });
+  assert.deepEqual(menuKey("ArrowDown", 2, 3), { kind: "move", active: 2 });
+  assert.deepEqual(menuKey("ArrowUp", 0, 3), { kind: "move", active: 0 });
+  assert.deepEqual(menuKey("Home", 2, 3), { kind: "move", active: 0 });
+  assert.deepEqual(menuKey("End", 0, 3), { kind: "move", active: 2 });
+  assert.deepEqual(menuKey("Enter", 1, 3), { kind: "choose", index: 1 });
+  assert.deepEqual(menuKey(" ", 2, 3), { kind: "choose", index: 2 });
+  assert.equal(menuKey("Enter", -1, 3), null);
+  // Esc closes only the menu: consumed (the dialog's Esc sees it prevented) and focus back on the chevron.
+  assert.deepEqual(menuKey("Escape", 1, 3), { kind: "close", focusChevron: true, consume: true });
+  assert.deepEqual(menuKey("Tab", 1, 3), { kind: "close", focusChevron: false, consume: false });
+  assert.equal(menuKey("a", 1, 3), null);
+});
+
+test("a press outside the menu closes it; on the menu, its chevron or a Select's list it does not", () => {
+  const plain = { closest: () => null };
+  const inSelectList = { closest: (selector: string) => (selector === ".select-list" ? {} : null) };
+  assert.equal(closesMenu(plain, false, false), true);
+  assert.equal(closesMenu(plain, true, false), false);
+  assert.equal(closesMenu(plain, false, true), false);
+  assert.equal(closesMenu(inSelectList, false, false), false);
+  assert.equal(closesMenu(null, false, false), true);
 });

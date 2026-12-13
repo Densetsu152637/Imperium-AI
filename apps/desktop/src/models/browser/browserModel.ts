@@ -32,7 +32,7 @@ export type Sort = NonNullable<HfSearchParams["sort"]>;
 /** What the filter bar holds. An empty query shows the recommendations instead of a search. */
 export type Filters = { query: string; library: Library; task: string; sort: Sort };
 
-export const DEFAULT_FILTERS: Filters = { query: "", library: "gguf", task: "", sort: "downloads" };
+export const DEFAULT_FILTERS: Filters = { query: "", library: "gguf", task: "", sort: "trending" };
 
 /** How many results one search asks for. */
 export const SEARCH_LIMIT = 40;
@@ -50,10 +50,14 @@ export const TASK_OPTIONS: { value: string; label: string }[] = [
   { value: "feature-extraction", label: "Embeddings" },
 ];
 
-export const SORT_OPTIONS: { value: Sort; label: string }[] = [
-  { value: "downloads", label: "Most downloaded" },
-  { value: "likes", label: "Most liked" },
-  { value: "trending", label: "Trending" },
+/**
+ * The sort choices. The Hub has no relevance order the daemon passes on, so *Best match* is the
+ * Hub's trending score (what people use now, among the names that match), and says so.
+ */
+export const SORT_OPTIONS: { value: Sort; label: string; description?: string }[] = [
+  { value: "trending", label: "Best match", description: "Matching names, trending on the Hub first" },
+  { value: "downloads", label: "Most downloads" },
+  { value: "likes", label: "Most likes" },
   { value: "updated", label: "Recently updated" },
 ];
 
@@ -113,6 +117,15 @@ export function contextSteps(files: Pick<HfFilesResult, "variants">): number[] {
   if (limit === null) return CONTEXT_STEPS;
   const below = CONTEXT_STEPS.filter((step) => step < limit);
   return [...below, limit];
+}
+
+/**
+ * The context the slider opens at for `repo`: the one `models.recommend` worked its ranking out at
+ * when it recommends the repository (so the lines agree with the recommendation), else the
+ * default. The slider snaps it to its steps and stops at the trained context.
+ */
+export function startContext(repo: string, recommended: Pick<ModelRecommendResult, "context" | "recommendations"> | null): number {
+  return recommended && recommended.context > 0 && recommended.recommendations.some((rec) => rec.repo === repo) ? recommended.context : DEFAULT_CONTEXT;
 }
 
 /** Compute buffers and runtime state beyond weights and KV cache: the daemon's planner uses the same. */
@@ -244,6 +257,8 @@ export type VariantEstimate = {
   kv: number | null;
   /** Weights, KV cache (a fifth of the weights when unknown) and runtime overhead. */
   total: number;
+  /** The runtime overhead at this context (`overheadOf`). */
+  overhead: number;
   fit: Fit;
   /** With `gpu_experts_in_ram`, the layers whose experts stay in RAM (`--n-cpu-moe`). */
   moeLayers: number;
@@ -267,7 +282,7 @@ export function estimateVariant(variant: HfVariant, context: number, type: KvTyp
     ? // With an unknown KV cache the daemon falls back to its plain fit (no expert split): so does this.
       fitOf(variant.size_bytes, kv, budget, variant.runtime, linux, known === null ? null : expertsOf(variant), overhead)
     : { fit: variant.fit, moeLayers: variant.cpu_moe_layers ?? 0 };
-  return { kv: known, total, ...placed, estimate: known === null || variant.kv_estimate === "estimate" };
+  return { kv: known, total, overhead, ...placed, estimate: known === null || variant.kv_estimate === "estimate" };
 }
 
 /**
@@ -414,4 +429,216 @@ export function summaryFacts(model: HfModelSummary, now?: number): string {
 export function cardBody(text: string): string {
   const match = /^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(text);
   return (match ? text.slice(match[0].length) : text).trim();
+}
+
+// ---- The list, the download options and the memory strip ------------------------------------------
+
+/** One card of the results list: from a search result or from a recommendation. */
+export type ListItem = {
+  repo: string;
+  /** The repository's name without its owner, in bold. */
+  name: string;
+  owner: string;
+  /** Why it is recommended (the recommendation's reason), for the card's tooltip; null for a search result. */
+  reason: string | null;
+  parameters: string | null;
+  downloads: number | null;
+  likes: number | null;
+  /** When it last changed, in words ("3 days ago") and short for the card ("3 d", "1 mo"). */
+  updated: string | null;
+  updatedShort: string | null;
+  gated: boolean;
+  /** Recommended for this machine. */
+  recommended: boolean;
+};
+
+/** "Qwen/Qwen3-8B-GGUF" → name "Qwen3-8B-GGUF", owner "Qwen". */
+export function splitRepo(repo: string): { name: string; owner: string } {
+  const slash = repo.indexOf("/");
+  return slash < 0 ? { name: repo, owner: "" } : { name: repo.slice(slash + 1), owner: repo.slice(0, slash) };
+}
+
+/** The cards of a search, recommended ones marked. */
+export function searchItems(models: HfModelSummary[], recommendations: ModelRecommendation[], now?: number): ListItem[] {
+  return models.map((model) => {
+    return {
+      repo: model.repo,
+      ...splitRepo(model.repo),
+      owner: model.author || splitRepo(model.repo).owner,
+      reason: null,
+      parameters: parametersText(model.parameters),
+      downloads: model.downloads,
+      likes: model.likes,
+      updated: updatedText(model.updated, now),
+      updatedShort: updatedShort(model.updated, now),
+      gated: model.gated,
+      recommended: recommendations.some((rec) => rec.repo === model.repo),
+    };
+  });
+}
+
+/** The cards of "Recommended for this machine", one per repository. */
+export function recommendationItems(recommendations: ModelRecommendation[]): ListItem[] {
+  const seen = new Set<string>();
+  return recommendations.flatMap((rec) => {
+    if (seen.has(rec.repo)) return [];
+    seen.add(rec.repo);
+    return [
+      {
+        repo: rec.repo,
+        ...splitRepo(rec.repo),
+        reason: rec.reason,
+        parameters: parametersText(rec.parameters),
+        downloads: null,
+        likes: null,
+        updated: null,
+        updatedShort: null,
+        gated: false,
+        recommended: true,
+      },
+    ];
+  });
+}
+
+/** When a repository last changed, short for a card: "today", "3 d", "1 mo", "2 y". */
+export function updatedShort(iso: string | undefined, now: number = Date.now()): string | null {
+  if (!iso) return null;
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return null;
+  const days = Math.floor((now - then) / 86_400_000);
+  if (days < 1) return "today";
+  if (days < 31) return `${days} d`;
+  if (days < 365) return `${Math.floor(days / 30)} mo`;
+  return `${Math.floor(days / 365)} y`;
+}
+
+/** A card's second line: owner · parameters · downloads · likes · updated (the counts carry icons on screen). */
+export function cardFacts(item: ListItem): { owner: string; parameters: string | null; downloads: string | null; likes: string | null; updated: string | null } {
+  return {
+    owner: item.owner,
+    parameters: item.parameters,
+    downloads: item.downloads === null ? null : countText(item.downloads),
+    likes: item.likes === null ? null : countText(item.likes),
+    updated: item.updatedShort,
+  };
+}
+
+/** A card's accessible name, everything it shows in words: "Qwen3-8B-GGUF by unsloth, 8.2B parameters, 123,456 downloads, …". */
+export function cardLabel(item: ListItem): string {
+  return [
+    item.owner ? `${item.name} by ${item.owner}` : item.name,
+    item.parameters ? `${item.parameters} parameters` : null,
+    item.downloads === null ? null : `${item.downloads.toLocaleString("en-US")} downloads`,
+    item.likes === null ? null : `${item.likes.toLocaleString("en-US")} likes`,
+    item.updated ? `updated ${item.updated}` : null,
+    item.gated ? "gated" : null,
+    item.recommended ? "recommended for this machine" : null,
+    item.reason,
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
+/**
+ * What a key does in the Download options menu (its listbox): move the highlight, choose the
+ * highlighted quantisation (and close, focus back on the chevron), or close: Esc with focus back on
+ * the chevron (and the key kept from the dialog, which would otherwise close), Tab letting focus go
+ * on. Null for a key the menu leaves alone.
+ */
+export type MenuAction =
+  | { kind: "move"; active: number }
+  | { kind: "choose"; index: number }
+  | { kind: "close"; focusChevron: boolean; consume: boolean };
+
+export function menuKey(key: string, active: number, length: number): MenuAction | null {
+  switch (key) {
+    case "ArrowDown":
+    case "ArrowUp":
+      return { kind: "move", active: moveIndex(active, key === "ArrowDown" ? 1 : -1, length) };
+    case "Home":
+      return { kind: "move", active: length > 0 ? 0 : -1 };
+    case "End":
+      return { kind: "move", active: length - 1 };
+    case "Enter":
+    case " ":
+      return active >= 0 && active < length ? { kind: "choose", index: active } : null;
+    case "Escape":
+      return { kind: "close", focusChevron: true, consume: true };
+    case "Tab":
+      return { kind: "close", focusChevron: false, consume: false };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Whether a mouse press outside the menu closes it: not on the menu, not on its chevron, and not in
+ * a Select's list (drawn in the page's body, but part of the menu's controls).
+ */
+export function closesMenu(target: { closest(selector: string): unknown } | null, inMenu: boolean, onChevron: boolean): boolean {
+  return !inMenu && !onChevron && !target?.closest(".select-list");
+}
+
+/** The list selection after an arrow key: one step, stopping at the ends; the first on the first press. */
+export function moveIndex(index: number, delta: 1 | -1, length: number): number {
+  if (length === 0) return -1;
+  if (index < 0) return delta > 0 ? 0 : length - 1;
+  return Math.min(length - 1, Math.max(0, index + delta));
+}
+
+/** The repository's Hugging Face page, or null for a name that is not `owner/name` (Hub text is untrusted). */
+export function hubUrl(repo: string): string | null {
+  return /^[A-Za-z0-9][\w.-]*\/[A-Za-z0-9][\w.-]*$/.test(repo) ? `https://huggingface.co/${repo}` : null;
+}
+
+/** A quantisation's compatibility line, its tone and its words: colour is never the only cue. */
+export function compatibility(fit: Fit, moeLayers = 0): { tone: "ok" | "experts" | "warn" | "cpu" | "danger"; text: string } {
+  switch (fit) {
+    case "gpu":
+      return { tone: "ok", text: "Full GPU offload possible" };
+    case "gpu_experts_in_ram":
+      return { tone: "experts", text: `Full GPU offload, experts in RAM (${moeLayers} layer${moeLayers === 1 ? "" : "s"})` };
+    case "partial":
+      return { tone: "warn", text: "Partial GPU offload possible" };
+    case "cpu":
+      return { tone: "cpu", text: "CPU only" };
+    case "none":
+      return { tone: "danger", text: "Likely too large for this machine" };
+  }
+}
+
+/**
+ * The memory strip of a quantisation: "Weights 16.5 GiB · KV cache 3.2 GiB at 64K (q8_0) · Runtime
+ * 1.5 GiB · Total 21.2 GiB". An unknown KV cache says so (the total counts the daemon's stand-in).
+ */
+export function memoryStrip(weights: number, estimate: Pick<VariantEstimate, "kv" | "overhead" | "total" | "estimate">, context: number, type: KvType): string {
+  const kv =
+    estimate.kv === null
+      ? `KV cache unknown at ${contextText(context)} (${type})`
+      : `KV cache ${bytesText(estimate.kv)} at ${contextText(context)} (${type}${estimate.estimate ? ", estimate" : ""})`;
+  return [`Weights ${bytesText(weights)}`, kv, `Runtime ${bytesText(estimate.overhead)}`, `Total ${bytesText(estimate.total)}`].join(" · ");
+}
+
+/** Where a quantisation's download stands: running, finished (here or found among the local models), failed, or not started. */
+export type VariantStatus =
+  | { kind: "idle" }
+  | { kind: "running"; job: DownloadJob }
+  | { kind: "failed"; job: DownloadJob }
+  | { kind: "done" };
+
+export function variantStatus(
+  jobs: DownloadJob[],
+  dismissed: ReadonlySet<string>,
+  local: { id: string; repo: string | null }[],
+  repo: string,
+  variant: Pick<HfVariant, "name" | "model_id">,
+): VariantStatus {
+  const mine = jobs.filter((job) => job.repo === repo && job.variant.toLowerCase() === variant.name.toLowerCase());
+  const running = mine.find((job) => job.state === "running");
+  if (running) return { kind: "running", job: running };
+  if (mine.some((job) => job.state === "done") || local.some((row) => row.id === variant.model_id && (row.repo === null || row.repo === repo))) {
+    return { kind: "done" };
+  }
+  const failed = [...mine].reverse().find((job) => job.state === "failed" && !dismissed.has(job.job_id));
+  return failed ? { kind: "failed", job: failed } : { kind: "idle" };
 }
