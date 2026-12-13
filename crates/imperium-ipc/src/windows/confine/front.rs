@@ -22,8 +22,8 @@ use super::job::{Job, JobLimits};
 use super::spawn::{Inheritable, SpawnSpec, pipe_pair, spawn_confined};
 
 /// The most processes the server's job allows: the front, one running worker and one spare.
-/// Measured in `tests/confine.rs` (imperium-ipc) and `tests/confine/windows.rs` (imperium-tools): a worker nested in the server's job counts against it,
-/// the launcher (outside the job) does not, and nothing else starts.
+/// Asserted by `tests/confine.rs` (imperium-ipc) and `tests/confine/windows.rs` (imperium-tools):
+/// a worker nested in the server's job counts against it, the launcher (outside the job) does not, and nothing else starts.
 pub const ACTIVE_PROCESS_LIMIT: u32 = 3;
 /// CPU time a worker may use before it is armed: importing SymPy and the warm-up.
 pub const WARMUP_CPU_SECONDS: u32 = 30;
