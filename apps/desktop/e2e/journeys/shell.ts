@@ -215,8 +215,8 @@ export const J14: Journey = {
 
 /**
  * J15. Daemon away: stop it, see the banner, send a message (failure toast), retry. End:
- * reconnected, the toast dismissed. Today the composer cannot send while the daemon is away
- * (Send is off, with no toast): a known gap.
+ * reconnected, the toast dismissed. Today a message sent while the daemon is away is dropped
+ * without a word (no toast): a known gap.
  */
 export const J15: Journey = {
   id: "J15",
@@ -239,10 +239,13 @@ export const J15: Journey = {
 
     await messageBox(page).fill("Are you there?");
     const send = panel(page, "Session").getByRole("button", { name: "Send" });
-    await knownGap(KNOWN_GAPS.sendWhileAway, async () => {
-      await send.click({ timeout: 1_000 });
-      await expect(page.getByRole("alert").or(page.getByRole("status")).filter({ hasText: /not connected|could not/i }).getByRole("button", { name: "Dismiss" })).toBeVisible({ timeout: 1_000 });
-    });
+    await send.click();
+    // What the plan wants: the failure is said in a toast that can be dismissed.
+    await knownGap(KNOWN_GAPS.sendWhileAway, () =>
+      expect(page.getByRole("alert").or(page.getByRole("status")).filter({ hasText: /not connected|could not/i }).getByRole("button", { name: "Dismiss" })).toBeVisible({ timeout: 1_000 }),
+    );
+    // Today the message leaves the box and goes nowhere.
+    await expect(messageBox(page)).toHaveValue("");
     await expect(send).toBeDisabled();
     expect(daemon.called("session.send")).toEqual([]);
 

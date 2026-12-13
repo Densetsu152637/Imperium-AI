@@ -156,7 +156,12 @@ const CHECKS: Check[] = [
       await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
       await page.mouse.down();
       await page.mouse.move(to.x + to.width / 2, to.y + 2, { steps: 12 });
-      const target = await signature(panel(page, "Sessions"), true);
+      // The mark is drawn once the editor has followed the pointer: wait for it rather than read at once.
+      let target = idle;
+      await expect
+        .poll(async () => (target = await signature(panel(page, "Sessions"), true)) !== idle, { timeout: 2_000 })
+        .toBe(true)
+        .catch(() => undefined);
       // Esc drops the drag where it started.
       await page.keyboard.press("Escape");
       await page.mouse.up();

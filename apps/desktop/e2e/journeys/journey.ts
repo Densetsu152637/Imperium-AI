@@ -65,7 +65,7 @@ export const KNOWN_GAPS = {
   sendWhileAway: {
     id: "J15-failure-toast",
     stage: "UIX/2",
-    what: "with the daemon away the composer's Send is off and nothing says why: no failure toast to dismiss",
+    what: "a message sent while the daemon is away leaves the composer and is dropped; no failure toast says so",
   },
   transparencySetting: {
     id: "J10-transparency-setting",
@@ -79,12 +79,22 @@ export const KNOWN_GAPS = {
   },
 } satisfies Record<string, Gap>;
 
-/** Runs a check that is known to fail (see `KNOWN_GAPS`); `check` throws while the gap is open. */
+/** Whether `error` is an assertion that did not hold (Playwright's `expect`), not a broken check. */
+function isFailedExpectation(error: unknown): boolean {
+  return error instanceof Error && ("matcherResult" in error || /\bexpect\b/.test(error.message));
+}
+
+/**
+ * Runs a check that is known to fail (see `KNOWN_GAPS`): `check` makes assertions with `expect`,
+ * which fail while the gap is open. Any other error (a broken locator, a crashed page) is the
+ * check's own and is thrown on.
+ */
 export async function knownGap(gap: Gap, check: () => Promise<void>): Promise<void> {
   let open = false;
   try {
     await check();
-  } catch {
+  } catch (error) {
+    if (!isFailedExpectation(error)) throw error;
     open = true;
   }
   if (!open) throw new Error(`known gap ${gap.id} (${gap.what}) no longer fails: remove it from KNOWN_GAPS`);

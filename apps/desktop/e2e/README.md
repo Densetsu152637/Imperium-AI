@@ -41,7 +41,7 @@ check can tell.
 | List | Holds |
 | --- | --- |
 | `KNOWN_GAPS` in `journeys/journey.ts` | Parts of a journey's end state the app does not reach (`knownGap`). |
-| `KNOWN_VIOLATIONS` in `a11y.ts` | axe rules with serious or critical violations today. A rule not listed fails the journey that finds it. |
+| `KNOWN_VIOLATIONS` in `a11y.ts` | axe rules with serious or critical violations today, each with the elements (and, for some, the journeys) that break it. The same rule on any other element fails, as does a rule not listed; `a11y.spec.ts` proves it on a fixture page. |
 | `KNOWN` in `forced-colours.spec.ts` | States that look alike under forced colours. Empty today. |
 
 A run lists the open ones as annotations (`known gap`, `known violation`) on each test.
