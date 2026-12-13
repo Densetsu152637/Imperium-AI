@@ -972,7 +972,8 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
 - **Every move says why.** The supervisor reports each move (`Supervisor::moves`) and the daemon
   sends it to every client as `model.residency` (`ModelResidency`: `action`, `model_id`,
   `holder`, `reason`, `ok`, `detail`, `seconds`, `bytes`). Reasons: `call`, `resume`, `room`,
-  `more_gpu`, `swap_gain`, `gpu_rule`, `critic`, `aged`, `idle`, `config`, `grow`, `promote`,
+  `more_gpu`, `swap_gain`, `gpu_rule`, `critic`, `aged`, `idle`, `config`, `grow`, `shrink`,
+  `experts_to_ram`, `experts_to_gpu` (see [expert offload](#mixture-of-experts-expert-offload-implemented)), `promote`,
   `request`, `yield`, `stopped`, `budget`, `crashed`. An eviction's `detail` names the model it made room
   for, a load's its placement. `model.swapped_out` keeps its coarser reasons (every eviction for
   a load is `room`).
@@ -1463,6 +1464,41 @@ loaded models reserve what the planner estimated (the runtime overhead starts at
 is [calibrated](#memory-estimate-calibration-implemented)). `backend = "auto"` picks `cuda13` for an NVIDIA driver of the
 580 series or newer, `cuda12` for older drivers, `vulkan` for an AMD or Intel GPU, `metal` on
 Apple Silicon, and `cpu` otherwise; set `rocm` explicitly.
+
+### Mixture-of-experts expert offload (implemented)
+
+A mixture-of-experts model's layers hold expert tensors (`blk.<n>.ffn_*_exps`) that a token
+mostly does not use, so keeping some of them in system RAM (llama.cpp's `--n-cpu-moe N`, the
+first `N` layers' experts) costs far less speed than moving whole layers off the GPU. The
+scheduler decides it as part of its plan:
+
+- **Sizes.** The scanner reads each GGUF's tensor table after its metadata and sums the expert
+  tensors per layer (from their shapes and ggml types); a Hub header is read the same way through
+  the `Range` reader, within its 64 MiB cap, and a Hub variant's experts are taken as the share
+  of its size that one header showed. A dense model has none and is planned as before.
+- **The split order.** The planner places a model with every layer on the GPU when it fits
+  (weights, the KV pool of `kv_bytes_per_token × pool_tokens`, the overhead); else with the
+  experts of the fewest first layers in RAM that let the rest fit, as long as RAM holds them;
+  else with the existing partial `--n-gpu-layers` split. Context ceilings and pool growth use
+  the same planner, so a pool may grow past what fits the GPU whole by moving experts.
+- **Moves.** When a call needs a larger pool and the restart keeps more layers' experts in RAM,
+  the move is reported as `experts_to_ram`; when the pool governor shrinks a pool and experts
+  come back, `experts_to_gpu`. Both follow the rules of `grow` and `shrink`: never a model in
+  use, swap limits and `swap_gain` as before. The arbiter counts every layer on the GPU with
+  experts in RAM as the cheaper move: no other model is swapped out only to bring the experts
+  back. The budget refresh changes what later starts plan against; a loaded model is not
+  restarted for it alone.
+- **Calibration.** A model measured while running with experts in RAM is recorded in its own
+  lane (`gpu_experts`), against the part of the weights planned on the GPU, and that correction
+  is applied while it runs with that split.
+- **Setting.** `cpu_moe_layers` per model (`[runtime.llamacpp.models."<id>"]`, and
+  `LocalLaunchSettings.cpu_moe_layers` in `models.set_config`): `"auto"` (the default, the
+  above), `"off"`, or a fixed number. A `--n-cpu-moe` or `--cpu-moe` in the model's
+  `extra_args` wins over it. `models.local` rows and `models.config` report the planned split
+  (`cpu_moe_layers`) and the expert sizes (`expert_bytes`, `expert_layers`, and on rows
+  `expert_first_layer`); `models.hf_files` and `models.recommend` give the fit
+  `gpu_experts_in_ram` with `cpu_moe_layers` when the model fits only that way, ranked between
+  `gpu` and `partial`.
 
 ### Memory estimate calibration (implemented)
 
