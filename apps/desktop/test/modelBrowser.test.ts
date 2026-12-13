@@ -232,7 +232,20 @@ test("safetensors (vLLM) fit as the daemon has it: never off Linux, and only all
   assert.equal(isLinux("Mozilla/5.0 (Linux; Android 14)"), false);
 });
 
-test("the budget counts every GPU and the RAM less the daemon's headroom", () => {
+test("the budget is the daemon's own total when it reports one (only the GPUs it plans on)", () => {
+  const hardware = {
+    gpus: [{ vram_total_bytes: 2 * GIB }, { vram_total_bytes: 16 * GIB }],
+    ram_total_bytes: 64 * GIB,
+    ram_available_bytes: 40 * GIB,
+    budget_ram_bytes: 30 * GIB,
+    budget_total_vram_bytes: 16 * GIB,
+    budget_total_ram_bytes: 62 * GIB,
+    unified_memory: false,
+  } as never;
+  assert.deepEqual(budgetOf(hardware), { vram: 16 * GIB, ram: 62 * GIB, unified: false });
+});
+
+test("an older daemon without a total budget gets the approximation from every GPU", () => {
   const hardware = {
     gpus: [{ vram_total_bytes: 8 * GIB }, { vram_total_bytes: 4 * GIB }],
     ram_total_bytes: 32 * GIB,

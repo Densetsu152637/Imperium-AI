@@ -142,6 +142,12 @@ export type Budget = { vram: number; ram: number; unified: boolean };
  */
 export function budgetOf(hardware: HardwareInfo | null | undefined): Budget | null {
   if (!hardware) return null;
+  // The daemon's own total budget (Budget::total: only the GPUs it plans on, RAM less the configured
+  // headroom), the one `models.hf_files` and `models.recommend` fit against. An older daemon that
+  // does not report it gets the previous approximation.
+  if (hardware.budget_total_vram_bytes != null && hardware.budget_total_ram_bytes != null) {
+    return { vram: hardware.budget_total_vram_bytes, ram: hardware.budget_total_ram_bytes, unified: hardware.unified_memory };
+  }
   const headroom = Math.max(0, hardware.ram_available_bytes - hardware.budget_ram_bytes);
   return {
     vram: hardware.gpus.reduce((sum, gpu) => sum + gpu.vram_total_bytes, 0),
@@ -257,7 +263,8 @@ export function estimateVariant(variant: HfVariant, context: number, type: KvTyp
   const kv = known ?? Math.floor(variant.size_bytes * UNKNOWN_KV_FRACTION);
   const total = variant.size_bytes + kv + RUNTIME_OVERHEAD_BYTES;
   const placed: Placement = budget
-    ? fitOf(variant.size_bytes, kv, budget, variant.runtime, linux, expertsOf(variant))
+    ? // With an unknown KV cache the daemon falls back to its plain fit (no expert split): so does this.
+      fitOf(variant.size_bytes, kv, budget, variant.runtime, linux, known === null ? null : expertsOf(variant))
     : { fit: variant.fit, moeLayers: variant.cpu_moe_layers ?? 0 };
   return { kv: known, total, ...placed, estimate: known === null || variant.kv_estimate === "estimate" };
 }
