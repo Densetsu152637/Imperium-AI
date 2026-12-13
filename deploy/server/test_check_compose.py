@@ -35,6 +35,31 @@ def test_main_passes_on_the_shipped_files() -> None:
 
 
 CASES = {
+    "a bind mount of /etc": (
+        """
+        services:
+          imperium:
+            volumes:
+              - /etc:/host-etc:ro
+        """,
+        "bind-mounts the host path /etc",
+    ),
+    "seccomp unconfined": (
+        """
+        services:
+          imperium:
+            security_opt: !override ["no-new-privileges:true", "seccomp=unconfined"]
+        """,
+        "seccomp=unconfined",
+    ),
+    "a host device on imperium": (
+        """
+        services:
+          imperium:
+            devices: ["/dev/kvm:/dev/kvm"]
+        """,
+        "maps host devices",
+    ),
     "a public port": (
         """
         services:

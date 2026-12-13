@@ -10,12 +10,13 @@ Each set is rendered with `docker compose config --format json` and every rule b
 the result, so an override is checked as merged into the base, not on its own:
 
 * no published port whose host address is not loopback (a port with no host address is public);
-* no mount of the Docker socket;
+* no mount of the Docker socket, and no bind mount of /, /var/run, /run, /proc, /sys or /etc
+  outside `prepare`;
 * no secret in `environment`, no `env_file`, and no interpolation of a secret-looking variable;
 * every service has `read_only: true`, `cap_drop: [ALL]`, a `user`, and
   `no-new-privileges`; no service but `prepare` runs as root or adds a capability;
 * no service has `pid: host`, `privileged: true`, `network_mode: host`, `userns_mode: host` or
-  `ipc: host`;
+  `ipc: host`; no `seccomp=unconfined` or `apparmor=unconfined`; no `devices` on `imperium`;
 * `prepare` keeps its fixed shape: the daemon's image, root with exactly CHOWN, FOWNER and
   DAC_OVERRIDE after dropping all, `network_mode: none`, a read-only root, no secrets, no ports,
   no network, the one script as entrypoint, no command, only the daemon's own volumes and the
@@ -47,6 +48,8 @@ OVERRIDES = [
     "docker-compose.gpu.yml",
 ]
 
+# Host paths no service but prepare may bind-mount ("" is "/" with its slash stripped).
+SYSTEM_MOUNTS = {"", "/var/run", "/run", "/proc", "/sys", "/etc"}
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 SECRET_WORDS = re.compile(r"(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|PRIVATE_KEY|API_KEY|_KEY$)", re.I)
 # Names that hold no secret: they name a backend or a source.
@@ -143,6 +146,9 @@ def check_mounts(name: str, service: dict, problems: list[str]) -> None:
         target = str(volume.get("target", "")) if isinstance(volume, dict) else ""
         if "docker.sock" in source or "docker.sock" in target or re.search(r"/(var/)?run/docker\b", source):
             problems.append(f"{name}: mounts the Docker socket ({source or target})")
+        kind = volume.get("type", "bind") if isinstance(volume, dict) else "bind"
+        if name != PREPARE and kind == "bind" and source.rstrip("/") in SYSTEM_MOUNTS:
+            problems.append(f"{name}: bind-mounts the host path {source}")
 
 
 def check_secrets(name: str, service: dict, problems: list[str]) -> None:
@@ -167,6 +173,11 @@ def check_hardening(name: str, service: dict, problems: list[str]) -> None:
         problems.append(f"{name}: security_opt lacks no-new-privileges:true")
     if service.get("privileged"):
         problems.append(f"{name}: privileged: true")
+    for option in options:
+        if option.startswith(("seccomp:unconfined", "apparmor:unconfined")):
+            problems.append(f"{name}: security_opt {option} disables a confinement profile")
+    if name == DAEMON and service.get("devices"):
+        problems.append(f"{name}: maps host devices {service['devices']}")
     for key, bad in HOST_MODES:
         if service.get(key) == bad:
             problems.append(f"{name}: {key}: {bad}")
