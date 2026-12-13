@@ -918,7 +918,8 @@ async fn a_finished_subagents_background_commands_are_released() {
 /// subagent's.
 #[tokio::test]
 async fn only_the_root_prompt_carries_the_personality_after_the_reply_rules() {
-    const PERSONALITY: &str = "Personality: speak as Marcus Aurelius. MARKER-7f3a";
+    // The block as the daemon builds it: the personality, then the pack's voice rules.
+    const PERSONALITY: &str = "Personality: speak as Marcus Aurelius. MARKER-7f3a <voice-strength>VOICE-MARKER-2b9c</voice-strength>";
     let root_calls = Arc::new(AtomicUsize::new(0));
     let sub_calls = Arc::new(AtomicUsize::new(0));
     let systems = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -993,6 +994,7 @@ async fn only_the_root_prompt_carries_the_personality_after_the_reply_rules() {
     assert!(!others.is_empty());
     for system in others {
         assert!(!system.contains("MARKER-7f3a"), "{system}");
+        assert!(!system.contains("VOICE-MARKER-2b9c"), "{system}");
     }
 }
 
