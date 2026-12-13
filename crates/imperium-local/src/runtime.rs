@@ -6,7 +6,9 @@
 //! (the first of [`packs_for`] that is installed for the pinned release, else for the newest
 //! earlier release still installed, until the pinned one is); a `llama-server` already on this
 //! machine that starts, takes the flags Imperium passes, and preferably sees the GPU
-//! ([`resolve`]).
+//! ([`resolve`]). Installed builds are read from the machine-wide folder and the user's data
+//! folder ([`Roots`], [`installed_server`]); installs go machine-wide when they can
+//! ([`crate::runtime_shared`]).
 //!
 //! llama.cpp has no updater of its own. An install or an update (`imperium runtime update`)
 //! fetches llama.cpp's latest release, installs it beside the others under
@@ -272,57 +274,140 @@ pub fn packs_for(backend: &str, hardware: &Hardware) -> Vec<String> {
     }
 }
 
-/// The `llama-server` the settings name and its source: `custom` for `custom_path`, otherwise
-/// the first installed build of [`packs_for`], or the best one's (missing) path when none is.
-pub fn server_path(
-    settings: &LlamaCppSettings,
-    data_dir: &Path,
-    hardware: &Hardware,
-) -> (String, PathBuf) {
-    server_for(
-        settings.custom_path.as_deref(),
-        &settings.backend,
-        data_dir,
-        hardware,
-    )
+/// Where Imperium's llama.cpp builds are installed, each laid out as `runtimes/llama.cpp/<build>/`
+/// with its own `active.json`: the machine-wide folder ([`imperium_config::Paths::machine_dir`],
+/// written only by an elevated install, see [`crate::runtime_shared`]) and the user's data folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roots {
+    /// The machine-wide folder, such as `C:\Program Files\Imperium`; `None` for a
+    /// self-contained home (`IMPERIUM_HOME`).
+    pub shared: Option<PathBuf>,
+    /// The user's data folder.
+    pub user: PathBuf,
 }
 
-fn server_for(
-    custom_path: Option<&Path>,
-    backend: &str,
-    data_dir: &Path,
+impl Roots {
+    /// The roots of `paths`: its machine-wide folder, then its data folder.
+    pub fn of(paths: &imperium_config::Paths) -> Roots {
+        Roots {
+            shared: paths.machine_dir().map(Path::to_path_buf),
+            user: paths.data_dir().to_path_buf(),
+        }
+    }
+
+    /// Only the user's data folder.
+    pub fn user_only(data_dir: &Path) -> Roots {
+        Roots {
+            shared: None,
+            user: data_dir.to_path_buf(),
+        }
+    }
+
+    /// The release of an installed build's `llama-server` (machine-wide or the user's), such
+    /// as `b12180`; `None` for one installed elsewhere.
+    pub fn installed_ref(&self, server: &Path) -> Option<String> {
+        self.shared
+            .as_deref()
+            .and_then(|shared| installed_ref(shared, server))
+            .or_else(|| installed_ref(&self.user, server))
+    }
+}
+
+/// The `llama-server` the settings name and its source: `custom` for `custom_path`, otherwise
+/// the installed build [`installed_server`] picks across `roots`, or the best build's (missing)
+/// path in the user's folder when none is installed.
+pub fn server_path(
+    settings: &LlamaCppSettings,
+    roots: &Roots,
     hardware: &Hardware,
 ) -> (String, PathBuf) {
-    if let Some(path) = custom_path {
+    if let Some(path) = settings.custom_path.as_deref() {
         return (SOURCE_CUSTOM.into(), path.to_path_buf());
     }
-    let packs = packs_for(backend, hardware);
+    let packs = packs_for(&settings.backend, hardware);
+    installed_server(&packs, roots)
+        .map(|found| (found.pack, found.server))
+        .unwrap_or_else(|| {
+            let pack = packs[0].clone();
+            let server = server_in(&pack_dir(&roots.user, &pack));
+            (pack, server)
+        })
+}
+
+/// An installed build [`installed_server`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub pack: String,
+    pub release: String,
+    pub server: PathBuf,
+    /// Whether it is the machine-wide install.
+    pub shared: bool,
+}
+
+/// The installed build to use: in each root the first build of `packs` (best first) for the
+/// release its `active.json` names, then the pinned release, then (until that is installed) the
+/// newest earlier one ([`installed_in`]). Between the two roots the machine-wide build wins,
+/// unless the user's is for a newer release, or for the same release a build earlier in `packs`
+/// (so an update the user installed for themselves after declining elevation takes effect).
+pub fn installed_server(packs: &[String], roots: &Roots) -> Option<Found> {
+    let shared = roots
+        .shared
+        .as_deref()
+        .and_then(|root| installed_in(packs, root))
+        .map(|(pack, release, server)| Found {
+            pack,
+            release,
+            server,
+            shared: true,
+        });
+    let user = installed_in(packs, &roots.user).map(|(pack, release, server)| Found {
+        pack,
+        release,
+        server,
+        shared: false,
+    });
+    let rank = |found: &Found| {
+        (
+            std::cmp::Reverse(ref_build(&found.release)),
+            packs.iter().position(|pack| *pack == found.pack),
+        )
+    };
+    match (shared, user) {
+        (Some(shared), Some(user)) if rank(&user) < rank(&shared) => Some(user),
+        (Some(shared), _) => Some(shared),
+        (None, user) => user,
+    }
+}
+
+/// The first installed build of `packs` under `root` (a data folder or the machine-wide folder):
+/// for the release `active.json` names, then the pinned release, then (until it is installed)
+/// the newest earlier one. Its build, release and `llama-server`.
+fn installed_in(packs: &[String], root: &Path) -> Option<(String, String, PathBuf)> {
     let current = llama_cpp_ref();
-    // The release an install or update switched to, then the pinned release, then (until it is
-    // installed) the newest earlier one.
-    let releases = read_active(data_dir)
+    let releases = read_active(root)
         .map(|active| active.release)
         .into_iter()
         .chain(std::iter::once(current.to_string()))
         .chain(
-            installed_refs(data_dir)
+            installed_refs(root)
                 .into_iter()
                 .filter(|name| ref_build(name) < ref_build(current)),
         );
     releases
         .flat_map(|release| {
-            let root = releases_root(data_dir).join(release);
+            let dir = releases_root(root).join(&release);
             packs
                 .iter()
-                .map(move |pack| (pack.clone(), server_in(&root.join(archive_name(pack)))))
+                .map(move |pack| {
+                    (
+                        pack.clone(),
+                        release.clone(),
+                        server_in(&dir.join(archive_name(pack))),
+                    )
+                })
                 .collect::<Vec<_>>()
         })
-        .find(|(_, server)| server.is_file())
-        .unwrap_or_else(|| {
-            let pack = packs[0].clone();
-            let server = server_in(&pack_dir(data_dir, &pack));
-            (pack, server)
-        })
+        .find(|(_, _, server)| server.is_file())
 }
 
 /// Where the `llama-server` in use comes from.
@@ -357,11 +442,11 @@ impl Resolved {
 /// none, the build's missing path.
 pub async fn resolve(
     settings: &LlamaCppSettings,
-    data_dir: &Path,
+    roots: &Roots,
     hardware: &Hardware,
     home: Option<&Path>,
 ) -> Resolved {
-    let (pack, server) = server_path(settings, data_dir, hardware);
+    let (pack, server) = server_path(settings, roots, hardware);
     if pack == SOURCE_CUSTOM {
         return Resolved {
             source: SOURCE_CUSTOM,
@@ -1571,23 +1656,6 @@ pub fn smoke_test(
     }
 }
 
-/// Installs llama.cpp's build for this machine from `release`, the exact release the user was
-/// shown and approved (read with [`fetch_approved`]): the first of `packs` that has a build and
-/// runs here ([`install_first_working`], checked with [`smoke_test`]). Every asset is checked
-/// against its official address and SHA-256 digest as it is fetched. The caller switches to it
-/// ([`activate`]).
-pub async fn install_release(
-    http: &reqwest::Client,
-    release: &Release,
-    data_dir: &Path,
-    packs: &[String],
-    hardware: &Hardware,
-    progress: Progress<'_>,
-) -> Result<Installed, InstallError> {
-    let verify = smoke_test(hardware, false);
-    install_first_working(http, release, data_dir, packs, &verify, progress).await
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -1906,11 +1974,23 @@ echo 'version: 6000 (abc)'
         let listed = runtime_check::find_unverified(Some(home.path()));
         assert_eq!(listed, std::slice::from_ref(&server));
         let mut settings = llama_settings();
-        let resolved = resolve(&settings, data.path(), &hardware, Some(home.path())).await;
+        let resolved = resolve(
+            &settings,
+            &Roots::user_only(data.path()),
+            &hardware,
+            Some(home.path()),
+        )
+        .await;
         assert_ne!(resolved.server, server);
         assert!(!marker.exists(), "an unverified download was run");
         settings.custom_path = Some(server.clone());
-        let adopted = resolve(&settings, data.path(), &hardware, Some(home.path())).await;
+        let adopted = resolve(
+            &settings,
+            &Roots::user_only(data.path()),
+            &hardware,
+            Some(home.path()),
+        )
+        .await;
         assert_eq!(adopted.source, SOURCE_CUSTOM);
         assert_eq!(adopted.server, server);
         assert!(runtime_check::check(&adopted.server, &hardware).await.runs);
@@ -1923,6 +2003,105 @@ echo 'version: 6000 (abc)'
             .unwrap()
             .runtime
             .llamacpp
+    }
+
+    /// [`server_path`] with only the user's folder `data`.
+    fn server_for(
+        custom: Option<&Path>,
+        backend: &str,
+        data: &Path,
+        hardware: &Hardware,
+    ) -> (String, PathBuf) {
+        let mut settings = llama_settings();
+        settings.custom_path = custom.map(Path::to_path_buf);
+        settings.backend = backend.to_string();
+        server_path(&settings, &Roots::user_only(data), hardware)
+    }
+
+    /// Installs an empty `llama-server` for `pack` of `release` under `root`.
+    fn fake_build(root: &Path, release: &str, pack: &str) -> PathBuf {
+        let server = server_in(&pack_dir_in(root, release, pack));
+        std::fs::create_dir_all(server.parent().unwrap()).unwrap();
+        std::fs::write(&server, "").unwrap();
+        server
+    }
+
+    #[test]
+    fn the_machine_wide_build_is_read_before_the_users() {
+        let shared = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let machine = gpu_machine();
+        let packs = packs_for("auto", &machine);
+        let roots = Roots {
+            shared: Some(shared.path().to_path_buf()),
+            user: user.path().to_path_buf(),
+        };
+        let pinned = llama_cpp_ref();
+        // Only the user's build: it is used (a user who declined elevation keeps working).
+        let mine = fake_build(user.path(), pinned, &packs[0]);
+        let found = installed_server(&packs, &roots).unwrap();
+        assert_eq!(
+            (found.server.as_path(), found.shared),
+            (mine.as_path(), false)
+        );
+        // The same release machine-wide: the machine-wide build wins, and the user's copy is
+        // left where it is.
+        let machine_wide = fake_build(shared.path(), pinned, &packs[0]);
+        let found = installed_server(&packs, &roots).unwrap();
+        assert_eq!(
+            (found.server.as_path(), found.shared),
+            (machine_wide.as_path(), true)
+        );
+        assert!(mine.is_file());
+        assert_eq!(roots.installed_ref(&found.server).as_deref(), Some(pinned));
+        let settings = llama_settings();
+        assert_eq!(server_path(&settings, &roots, &machine).1, machine_wide);
+    }
+
+    #[test]
+    fn the_users_build_wins_only_when_it_is_newer_or_better() {
+        let shared = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let machine = gpu_machine();
+        let packs = packs_for("auto", &machine);
+        assert!(packs.len() > 1, "{packs:?}");
+        let roots = Roots {
+            shared: Some(shared.path().to_path_buf()),
+            user: user.path().to_path_buf(),
+        };
+        let last = packs.last().unwrap();
+        let machine_wide = fake_build(shared.path(), "b1", last);
+        // An older release of the user's loses to the machine-wide one.
+        fake_build(user.path(), "b0", &packs[0]);
+        assert_eq!(
+            installed_server(&packs, &roots).unwrap().server,
+            machine_wide
+        );
+        // The same release in a better build (earlier in the list) wins.
+        let better = fake_build(user.path(), "b1", &packs[0]);
+        assert_eq!(installed_server(&packs, &roots).unwrap().server, better);
+        // A newer release of the user's (an update installed without elevation) wins.
+        let newer = fake_build(user.path(), "b2", last);
+        activate(user.path(), "b2").unwrap();
+        assert_eq!(installed_server(&packs, &roots).unwrap().server, newer);
+    }
+
+    #[test]
+    fn without_a_machine_folder_only_the_users_builds_are_read() {
+        let user = tempfile::tempdir().unwrap();
+        let machine = gpu_machine();
+        let packs = packs_for("auto", &machine);
+        assert_eq!(
+            installed_server(&packs, &Roots::user_only(user.path())),
+            None
+        );
+        let roots = Roots {
+            shared: Some(user.path().join("no-such-folder")),
+            user: user.path().to_path_buf(),
+        };
+        let mine = fake_build(user.path(), llama_cpp_ref(), &packs[0]);
+        let found = installed_server(&packs, &roots).unwrap();
+        assert_eq!((found.server, found.shared), (mine, false));
     }
 
     fn resolved(source: &'static str, server: PathBuf, check: Option<RuntimeCheck>) -> Resolved {

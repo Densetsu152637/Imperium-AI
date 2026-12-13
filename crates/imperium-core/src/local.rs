@@ -10,7 +10,7 @@ use imperium_local::hf::Weights;
 use imperium_local::planner::{Budget, Placement};
 use imperium_local::process::ProcessLauncher;
 use imperium_local::runtime::{
-    SOURCE_CUSTOM, SOURCE_DETECTED, llama_cpp_ref, resolve, server_path,
+    Roots, SOURCE_CUSTOM, SOURCE_DETECTED, llama_cpp_ref, resolve, server_path,
 };
 use imperium_local::runtime_check::home_dir;
 use imperium_local::scan::{Format, Skipped, scan};
@@ -122,7 +122,7 @@ impl LocalRuntime {
         let found = scan(&folders);
         let hardware = probe(&settings.hardware);
         let llamacpp = &settings.runtime.llamacpp;
-        let (pack, server) = server_path(llamacpp, paths.data_dir(), &hardware);
+        let (pack, server) = server_path(llamacpp, &Roots::of(paths), &hardware);
         tracing::info!(
             models = found.models.len(),
             skipped = found.skipped.len(),
@@ -243,8 +243,11 @@ impl LocalRuntime {
     /// Loads models from now on with the `llama-server` `settings` name (a custom path or the
     /// runtime pack); models already loaded keep theirs until they are unloaded.
     pub fn use_server(&self, paths: &Paths, settings: &Settings) {
-        let (pack, server) =
-            server_path(&settings.runtime.llamacpp, paths.data_dir(), &self.hardware);
+        let (pack, server) = server_path(
+            &settings.runtime.llamacpp,
+            &Roots::of(paths),
+            &self.hardware,
+        );
         self.set_server(pack, server);
         self.detect_if_missing(paths, settings);
     }
@@ -278,9 +281,9 @@ impl LocalRuntime {
         let launcher = self.launcher.clone();
         let hardware = self.hardware.clone();
         let llamacpp = settings.runtime.llamacpp.clone();
-        let data_dir = paths.data_dir().to_path_buf();
+        let roots = Roots::of(paths);
         tokio::spawn(async move {
-            let resolved = resolve(&llamacpp, &data_dir, &hardware, home_dir().as_deref()).await;
+            let resolved = resolve(&llamacpp, &roots, &hardware, home_dir().as_deref()).await;
             if resolved.source != SOURCE_DETECTED {
                 tracing::info!(
                     looked_for = %current.1.display(),

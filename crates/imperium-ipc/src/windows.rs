@@ -6,11 +6,13 @@
 #![allow(unsafe_code)]
 
 mod dll;
+mod elevate;
 mod hello;
 mod links;
 mod process;
 
 pub use dll::harden_dll_search;
+pub use elevate::{Elevated, run_elevated};
 pub use hello::hello_check;
 pub use links::link_count;
 pub use process::{ClientProcess, client_process};

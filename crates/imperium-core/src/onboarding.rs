@@ -17,13 +17,14 @@ use imperium_api::{LocalModels, LocalRequest};
 use imperium_config::{SetError, Settings};
 use imperium_local::hardware::{Hardware, probe};
 use imperium_local::runtime::{
-    AutoInstall, GITHUB_API, Resolved, activate, build_number, fetch_approved, install_release,
-    installed_ref, llama_cpp_ref, pack_for, pinned_build, ref_build, resolve, valid_ref,
+    AutoInstall, GITHUB_API, Resolved, build_number, fetch_approved, llama_cpp_ref, pack_for,
+    pinned_build, ref_build, resolve, smoke_test, valid_ref,
 };
 use imperium_local::runtime_check::{
     self, find_existing, find_unverified, has_cuda_backend, home_dir,
 };
 use imperium_local::runtime_release::{Checked, SOURCE, plan, read_cache, update_packs};
+use imperium_local::runtime_shared::{elevate_with_helper, install_for_machine};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     LocalModelListResult, ModelAddEndpointParams, ModelAddEndpointResult, ModelFolderParams,
@@ -587,7 +588,7 @@ pub(crate) async fn runtime_status(state: Arc<DaemonState>) -> RuntimeStatusResu
     let hardware = hardware(&state).await;
     let suggested = pack_for(&llamacpp.backend, &hardware);
     let home = home_dir();
-    let resolved = resolve(llamacpp, state.data_dir(), &hardware, home.as_deref()).await;
+    let resolved = resolve(llamacpp, &state.runtime_roots(), &hardware, home.as_deref()).await;
     // A runtime installed or found since the local runtime chose its server is used from now
     // on, such as one `imperium runtime install` put in place.
     if let Some(local) = state.local_runtime()
@@ -633,7 +634,9 @@ pub(crate) async fn runtime_status(state: Arc<DaemonState>) -> RuntimeStatusResu
         None
     };
     let current = build.or_else(|| {
-        installed_ref(state.data_dir(), &server)
+        state
+            .runtime_roots()
+            .installed_ref(&server)
             .as_deref()
             .and_then(ref_build)
     });
@@ -850,6 +853,17 @@ pub(crate) async fn set_server(
         // A rollback (or going forward again) to a build already installed: nothing is
         // downloaded. The daemon switches `active.json` itself, after the caller was found to be
         // the user's own, and goes back to the installed runtime so that build is the one used.
+        // Only the user's own builds switch here; the machine-wide install needs an
+        // administrator and, while it is installed, is used for its release or newer.
+        if let Some(shared) = state.runtime_roots().shared
+            && !imperium_local::runtime::installed_refs(&shared).is_empty()
+        {
+            return Err(invalid(format!(
+                "llama.cpp is installed machine-wide in {}; switching builds changes only this \
+                 user's own installs, so install the build you want instead",
+                imperium_local::runtime::releases_root(&shared).display()
+            )));
+        }
         let data_dir = state.data_dir().to_path_buf();
         let build = build.to_string();
         tokio::task::spawn_blocking(move || imperium_local::runtime::use_build(&data_dir, &build))
@@ -1050,46 +1064,39 @@ pub(crate) async fn install_runtime(
             .unwrap_or_default();
         let result = match fetch_approved(&http, GITHUB_API, &approved).await {
             Ok(release) => {
-                install_release(
+                // Machine-wide after one administrator prompt, else for this user only.
+                install_for_machine(
                     &http,
                     &release,
-                    state.data_dir(),
+                    &state.runtime_roots(),
                     &packs,
-                    &hardware,
+                    &smoke_test(&hardware, false),
                     &progress,
+                    elevate_with_helper,
                 )
                 .await
             }
             Err(error) => Err(error),
         };
         match result {
-            Ok(installed) => {
+            Ok(placed) => {
+                let installed = &placed.installed;
                 tracing::info!(
                     pack = %installed.pack,
                     release = %installed.release,
                     server = %installed.server.display(),
+                    machine_wide = placed.shared,
                     skipped = ?installed.skipped,
                     "llama.cpp runtime installed"
                 );
-                // New loads use it from now on; the build used before stays for rollback and
-                // no more than two are kept.
-                if let Err(error) = activate(state.data_dir(), &installed.release) {
-                    tracing::warn!(%error, "the installed llama.cpp build was not switched to");
-                    update_install(&state, |job| {
-                        job.state = "failed".into();
-                        job.message = Some(format!(
-                            "{} is installed but could not be switched to: {error}",
-                            installed.release
-                        ));
-                    });
-                    return;
-                }
+                // New loads use it from now on (switched to where it was installed); the
+                // build used before stays for rollback and no more than two are kept.
                 apply_server(&state);
                 update_install(&state, |job| {
                     job.state = "done".into();
                     job.pack.clone_from(&installed.pack);
                     job.done_bytes = job.total_bytes.max(job.done_bytes);
-                    job.message = Some(installed.server.display().to_string());
+                    job.message = Some(format!("{}; {}", installed.server.display(), placed.note));
                 });
             }
             Err(error) => {

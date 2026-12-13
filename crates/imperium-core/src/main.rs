@@ -32,6 +32,7 @@ fn main() -> anyhow::Result<()> {
     }
     imperium_core::run_pty_supervisor_if_asked();
     imperium_core::run_limit_if_asked();
+    imperium_core::run_runtime_promote_if_asked();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("IMPERIUM_LOG").unwrap_or_else(|_| EnvFilter::new("info")),

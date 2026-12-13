@@ -200,10 +200,12 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
+    use crate::runtime::Roots;
     use crate::runtime::{
         Place, Verdict, activate, fetch_approved, fetch_latest, install_first_working,
         install_first_working_at, installed_refs, pack_dir_in, read_active, server_path, use_build,
     };
+    use crate::runtime_shared::{Placed, install_for_machine};
 
     fn exe() -> String {
         format!("llama-server{}", std::env::consts::EXE_SUFFIX)
@@ -520,7 +522,14 @@ mod tests {
         let settings = imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
             .settings()
             .unwrap();
-        let used = |data: &Path| server_path(&settings.runtime.llamacpp, data, &machine).1;
+        let used = |data: &Path| {
+            server_path(
+                &settings.runtime.llamacpp,
+                &Roots::user_only(data),
+                &machine,
+            )
+            .1
+        };
         let fake = |release: &str| {
             // The pack the machine's chain names, in the release's folder.
             let pack = packs_for("auto", &machine)[0].clone();
@@ -832,5 +841,157 @@ mod tests {
         for bad in ["", "latest", "../b12900", "b+1"] {
             assert!(fetch_approved(&http, &url, bad).await.is_err(), "{bad:?}");
         }
+    }
+
+    fn never_elevate(_: &Path, _: &str) -> Result<(), String> {
+        panic!("no elevation is needed where the machine-wide folder is writable")
+    }
+
+    fn decline(_: &Path, _: &str) -> Result<(), String> {
+        Err("the administrator prompt was declined".into())
+    }
+
+    /// Claims success without copying anything.
+    fn pretend(_: &Path, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn install_machine_wide(
+        roots: &Roots,
+        tag: &str,
+        marker: &str,
+        elevate: crate::runtime_shared::Elevate,
+    ) -> Placed {
+        let (_, release) = serve_cpu(tag, marker).await;
+        install_for_machine(
+            &reqwest::Client::new(),
+            &release,
+            roots,
+            &cpu(),
+            &accept_all,
+            &|_, _, _| {},
+            elevate,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_install_goes_machine_wide_when_it_may_and_the_users_copy_stays() {
+        let data = tempfile::tempdir().unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        // The user's own copy from before the machine-wide install.
+        let mine = install_managed(data.path(), "b12180", "mine").await;
+        let roots = Roots {
+            shared: Some(machine.path().to_path_buf()),
+            user: data.path().to_path_buf(),
+        };
+        let placed = install_machine_wide(&roots, "b12180", "shared", never_elevate).await;
+        assert!(placed.shared, "{}", placed.note);
+        assert!(placed.installed.server.starts_with(machine.path()));
+        assert_eq!(std::fs::read(&placed.installed.server).unwrap(), b"shared");
+        assert_eq!(read_active(machine.path()).unwrap().release, "b12180");
+        // The daemon now reads the machine-wide build; the user's copy is not removed.
+        let found = crate::runtime::installed_server(&cpu(), &roots).unwrap();
+        assert_eq!(
+            (found.server, found.shared),
+            (placed.installed.server.clone(), true)
+        );
+        assert_eq!(std::fs::read(&mine).unwrap(), b"mine");
+        assert!(
+            !data
+                .path()
+                .join("runtimes")
+                .join("machine-staging")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn without_elevation_the_install_stays_the_users_and_says_so() {
+        let data = tempfile::tempdir().unwrap();
+        // A machine-wide folder this process cannot create (under a file).
+        let blocker = data.path().join("not-a-folder");
+        std::fs::write(&blocker, "").unwrap();
+        let roots = Roots {
+            shared: Some(blocker.join("Imperium")),
+            user: data.path().to_path_buf(),
+        };
+        for elevate in [decline as crate::runtime_shared::Elevate, pretend] {
+            let placed = install_machine_wide(&roots, "b12900", "mine", elevate).await;
+            assert!(!placed.shared);
+            assert!(
+                placed.note.contains("for this user only"),
+                "{}",
+                placed.note
+            );
+            assert!(placed.installed.server.starts_with(data.path()));
+            assert!(
+                !placed
+                    .installed
+                    .server
+                    .starts_with(data.path().join("runtimes").join("machine-staging"))
+            );
+            assert_eq!(std::fs::read(&placed.installed.server).unwrap(), b"mine");
+            assert_eq!(read_active(data.path()).unwrap().release, "b12900");
+            assert!(
+                !data
+                    .path()
+                    .join("runtimes")
+                    .join("machine-staging")
+                    .exists()
+            );
+            assert!(
+                !data
+                    .path()
+                    .join("runtimes")
+                    .join("machine-install-request.json")
+                    .exists()
+            );
+        }
+        let placed = install_machine_wide(&roots, "b12900", "mine", decline).await;
+        assert!(placed.note.contains("declined"), "{}", placed.note);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_changes_neither_install() {
+        let data = tempfile::tempdir().unwrap();
+        let machine = tempfile::tempdir().unwrap();
+        let roots = Roots {
+            shared: Some(machine.path().to_path_buf()),
+            user: data.path().to_path_buf(),
+        };
+        let first = install_machine_wide(&roots, "b12180", "good", never_elevate).await;
+        let (_, tampered) = serve(
+            "b12900",
+            vec![(
+                cpu_zip("b12900"),
+                archive(&cpu_zip("b12900"), &[(&exe(), b"evil")]),
+                Some(format!("sha256:{}", "0".repeat(64))),
+            )],
+        )
+        .await;
+        let error = install_for_machine(
+            &reqwest::Client::new(),
+            &tampered,
+            &roots,
+            &cpu(),
+            &accept_all,
+            &|_, _, _| {},
+            never_elevate,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, InstallError::Checksum { .. }), "{error}");
+        assert_eq!(read_active(machine.path()).unwrap().release, "b12180");
+        assert_eq!(std::fs::read(&first.installed.server).unwrap(), b"good");
+        assert!(installed_refs(data.path()).is_empty());
+        assert!(
+            !data
+                .path()
+                .join("runtimes")
+                .join("machine-staging")
+                .exists()
+        );
     }
 }

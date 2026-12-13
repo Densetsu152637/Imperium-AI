@@ -1132,6 +1132,11 @@ impl DaemonState {
         self.paths.data_dir()
     }
 
+    /// Where Imperium's llama.cpp builds are installed: machine-wide, then the user's.
+    pub fn runtime_roots(&self) -> imperium_local::runtime::Roots {
+        imperium_local::runtime::Roots::of(&self.paths)
+    }
+
     /// Sends a notification to every connected client.
     pub fn announce(&self, method: &str, params: impl serde::Serialize) {
         let params = serde_json::to_value(params).expect("notifications serialise to JSON");

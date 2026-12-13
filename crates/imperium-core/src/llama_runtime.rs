@@ -23,14 +23,15 @@ use imperium_local::hardware::Hardware;
 use imperium_local::process::RuntimeHooks;
 use imperium_local::runtime::{
     AutoInstall, GITHUB_API, Place, Resolved, SOURCE_CUSTOM, SOURCE_DETECTED, SOURCE_PACK,
-    activate, auto_install, build_number, fetch_approved, fetch_latest, install_first_working,
-    install_first_working_at, installed_ref, llama_cpp_ref, pinned_build, ref_build, releases_root,
-    remove_earlier_releases, resolve, smoke_test, valid_ref,
+    auto_install, build_number, fetch_approved, fetch_latest, install_first_working_at,
+    installed_ref, llama_cpp_ref, pinned_build, ref_build, releases_root, remove_earlier_releases,
+    resolve, smoke_test, valid_ref,
 };
 use imperium_local::runtime_check::{self, home_dir};
 use imperium_local::runtime_release::{
     Checked, beside_container, due, newer, now_s, plan, read_cache, update_packs, write_cache,
 };
+use imperium_local::runtime_shared::{elevate_with_helper, install_for_machine};
 use imperium_local::runtime_update::{
     ExternalUpdate, InstallKind, external_update, install_kind, upgrade_command,
 };
@@ -127,7 +128,7 @@ pub(crate) fn decide(state: &DaemonState, resolved: &Resolved, hardware: &Hardwa
     if !settings.models.local.enabled {
         return AutoInstall::Keep;
     }
-    let release = installed_ref(state.data_dir(), &resolved.server);
+    let release = state.runtime_roots().installed_ref(&resolved.server);
     auto_install(
         &settings.runtime.llamacpp,
         resolved,
@@ -145,7 +146,7 @@ async fn install_missing(state: Arc<DaemonState>, program: PathBuf) -> Result<Pa
     let settings = state.settings();
     let resolved = resolve(
         &settings.runtime.llamacpp,
-        state.data_dir(),
+        &state.runtime_roots(),
         &hardware,
         home_dir().as_deref(),
     )
@@ -215,7 +216,7 @@ async fn improve(state: Arc<DaemonState>) {
     let settings = state.settings();
     let resolved = resolve(
         &settings.runtime.llamacpp,
-        state.data_dir(),
+        &state.runtime_roots(),
         &hardware,
         home_dir().as_deref(),
     )
@@ -234,7 +235,11 @@ async fn improve(state: Arc<DaemonState>) {
 
 /// How the server `resolved` names was installed.
 pub(crate) fn kind(state: &DaemonState, resolved: &Resolved) -> InstallKind {
-    if resolved.source == SOURCE_PACK || installed_ref(state.data_dir(), &resolved.server).is_some()
+    if resolved.source == SOURCE_PACK
+        || state
+            .runtime_roots()
+            .installed_ref(&resolved.server)
+            .is_some()
     {
         return InstallKind::Managed;
     }
@@ -261,7 +266,7 @@ pub(crate) fn offer(
     let pinned = pinned_build();
     let build = build_number(version);
     if kind == InstallKind::Managed {
-        let release = installed_ref(state.data_dir(), &resolved.server);
+        let release = state.runtime_roots().installed_ref(&resolved.server);
         // Older than the pinned release; a build newer than it (an update's) is not outdated.
         let outdated = resolved.server.is_file()
             && release.as_deref().is_some_and(|release| {
@@ -353,7 +358,7 @@ pub(crate) async fn update_external(
     let settings = state.settings();
     let resolved = resolve(
         &settings.runtime.llamacpp,
-        state.data_dir(),
+        &state.runtime_roots(),
         &hardware,
         home_dir().as_deref(),
     )
@@ -472,7 +477,7 @@ pub(crate) async fn current_build(
     resolved: &Resolved,
     hardware: &Hardware,
 ) -> Option<u64> {
-    if let Some(release) = installed_ref(state.data_dir(), &resolved.server) {
+    if let Some(release) = state.runtime_roots().installed_ref(&resolved.server) {
         return ref_build(&release);
     }
     if !resolved.server.is_file() {
@@ -527,7 +532,7 @@ pub(crate) async fn check_update(
     let hardware = crate::onboarding::hardware(&state).await;
     let resolved = resolve(
         &settings.runtime.llamacpp,
-        state.data_dir(),
+        &state.runtime_roots(),
         &hardware,
         home_dir().as_deref(),
     )
@@ -562,7 +567,11 @@ pub(crate) fn describe(
     let newer_build = latest.as_deref().is_some_and(|tag| newer(tag, current));
     let supported = !matches!(route, Route::Unsupported(_));
     let target_dir = latest.as_deref().and_then(|tag| match &route {
-        Route::Managed => Some(releases_root(state.data_dir()).join(tag)),
+        // Machine-wide when it can be (an administrator's yes), else the user's folder.
+        Route::Managed => {
+            let roots = state.runtime_roots();
+            Some(releases_root(roots.shared.as_deref().unwrap_or(&roots.user)).join(tag))
+        }
         Route::Beside(container) => Some(container.join(tag)),
         Route::Unsupported(_) => None,
     });
@@ -627,7 +636,7 @@ pub(crate) async fn update(
     let settings = state.settings();
     let resolved = resolve(
         &settings.runtime.llamacpp,
-        state.data_dir(),
+        &state.runtime_roots(),
         &hardware,
         home_dir().as_deref(),
     )
@@ -702,18 +711,25 @@ async fn run_update(
     let verify = smoke_test(hardware, current.is_some());
     let installed = match route {
         Route::Managed => {
-            let installed =
-                install_first_working(&http, &release, &data_dir, packs, &verify, &progress)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            activate(&data_dir, &installed.release).map_err(|error| {
-                format!(
-                    "{} is installed but could not be switched to: {error}",
-                    installed.release
-                )
-            })?;
+            // Machine-wide after one administrator prompt, else for this user only; the
+            // build used before stays where it is either way.
+            let placed = install_for_machine(
+                &http,
+                &release,
+                &state.runtime_roots(),
+                packs,
+                &verify,
+                &progress,
+                elevate_with_helper,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
             crate::onboarding::apply_server(state);
-            installed
+            return Ok(format!(
+                "{} ({})",
+                placed.installed.server.display(),
+                placed.note
+            ));
         }
         Route::Beside(container) => {
             let installed = install_first_working_at(

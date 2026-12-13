@@ -135,6 +135,20 @@ pub fn run_pty_supervisor_if_asked() {
     }
 }
 
+/// The hidden `runtime-promote` subcommand: the elevated run of a machine-wide llama.cpp install
+/// (`imperium_local::runtime_shared::run_helper`), started by the daemon after the user approved
+/// the install and the administrator prompt. Call it first thing in `main`; it never returns when
+/// asked, and does nothing otherwise.
+pub fn run_runtime_promote_if_asked() {
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|argument| argument == imperium_local::runtime_shared::HELPER_ARG)
+    {
+        std::process::exit(imperium_local::runtime_shared::run_helper(args.collect()));
+    }
+}
+
 /// The hidden `limit` subcommand: `imperium-core limit --memory 4G -- <command>` runs one command
 /// in a cap unit and returns its exit code, and on Linux it is also the launcher every unit
 /// starts through (`--cgroup`, `--rlimit-data`). Call it first thing in `main`, before a runtime,
