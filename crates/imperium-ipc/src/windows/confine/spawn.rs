@@ -402,3 +402,21 @@ pub(super) fn committed_bytes(process: &OwnedHandle) -> io::Result<usize> {
     }
     Ok(counters.PrivateUsage)
 }
+
+/// Whether this process can open `pid` with `PROCESS_DUP_HANDLE`: the right that would let it
+/// take any handle the process holds. The confined front and its workers share one AppContainer
+/// SID, so a worker must be refused this on the front (`confine-probe`'s `--openfront`).
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn can_duplicate_handles_of(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_DUP_HANDLE};
+    // SAFETY: `OpenProcess` takes plain values; a handle it returns is closed at once.
+    let handle = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    // SAFETY: `handle` is a live handle just opened here and not used again.
+    unsafe { CloseHandle(handle) };
+    true
+}

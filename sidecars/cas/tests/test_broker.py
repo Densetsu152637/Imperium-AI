@@ -148,6 +148,31 @@ def test_a_closed_broker_fails_requests_and_waits(broker):
         client.request("spawn")
 
 
+def test_a_timed_out_request_closes_the_client_so_a_late_reply_is_never_misread(broker, monkeypatch):
+    fake, client = broker
+    monkeypatch.setattr("imperium_cas.broker.REPLY_TIMEOUT", 0.2)
+    fake.alive.add("w9")
+    fake.worker_pipes["w9"] = tuple(os.pipe())
+    # A request the fake never answers: an unparseable form is answered `err`, so stall by
+    # making the broker's reply arrive only after the client has given up.
+    release = threading.Event()
+    original = fake.say
+
+    def late(line):
+        release.wait(5)
+        original(line)
+
+    fake.say = late
+    with pytest.raises(OSError, match="did not answer"):
+        client.request("arm w9")
+    fake.say = original
+    release.set()
+    with pytest.raises(OSError, match="closed"):
+        client.request("arm w9")
+    with pytest.raises(OSError):
+        client.spawn()
+
+
 def test_the_broker_value_in_the_environment_must_be_two_handles():
     for value in (None, "", "7", "a,b", "1,2,3"):
         env = {} if value is None else {"IMPERIUM_CAS_BROKER": value}

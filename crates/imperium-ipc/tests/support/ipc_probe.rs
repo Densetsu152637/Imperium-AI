@@ -11,7 +11,8 @@
 //! - `alloc <MiB>`: commits memory in chunks until it fails, then prints `allocated <MiB>`;
 //! - `spawn`: tries to start a program, prints `spawn allowed` or `spawn denied`;
 //! - `write <handle>`: writes to a handle value, prints `write allowed` or `write denied`;
-//! - `crash`: writes through a null pointer.
+//! - `crash`: writes through a null pointer;
+//! - `abort`: `std::process::abort` (a fast fail, which skips the unhandled-exception filter).
 
 #![allow(unsafe_code)]
 
@@ -106,6 +107,7 @@ mod windows {
                 // this probe is asked to cause.
                 unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u8>(), 1) };
             }
+            (Some("abort"), _) => std::process::abort(),
             _ => std::process::exit(64),
         }
         drop(warm);

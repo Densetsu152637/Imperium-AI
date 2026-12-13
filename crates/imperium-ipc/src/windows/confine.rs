@@ -31,6 +31,8 @@ pub use front::{
     ACTIVE_PROCESS_LIMIT, FrontLaunch, WARMUP_CPU_SECONDS, WARMUP_MEMORY_MIB, run_front,
 };
 pub use job::{Job, JobLimits};
+#[cfg(feature = "test-support")]
+pub use spawn::can_duplicate_handles_of;
 pub use spawn::{ConfinedChild, Inheritable, SpawnSpec, pipe_pair, spawn_confined};
 
 use std::ffi::{OsStr, OsString};

@@ -87,6 +87,17 @@ mod unix {
                     lines.push(format!("{name}={}", outcome(UnixStream::connect(target))));
                 }
                 "--exec" => lines.push(format!("{name}={}", exec(target))),
+                // `@FRONT` is the front's own PID, filled in when the front hands the attempt to
+                // its worker; the front itself skips it.
+                "--openfront" if target != "@FRONT" => {
+                    let outcome = target
+                        .parse::<u32>()
+                        .is_ok_and(imperium_ipc::confine::can_duplicate_handles_of);
+                    lines.push(format!(
+                        "{name}={}",
+                        if outcome { "allowed" } else { "denied" }
+                    ));
+                }
                 "--env" => {
                     let seen = std::env::var_os(value).is_some();
                     lines.push(format!(
@@ -382,8 +393,9 @@ mod windows {
                 }
                 (None, None) => return vec!["child.start=denied".to_owned()],
             };
+        let front = std::process::id().to_string();
         for arg in args {
-            let _ = writeln!(stdin, "{arg}");
+            let _ = writeln!(stdin, "{}", arg.replace("@FRONT", &front));
         }
         let _ = writeln!(stdin);
         let _ = stdin.flush();

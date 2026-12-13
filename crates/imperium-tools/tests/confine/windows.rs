@@ -114,6 +114,8 @@ fn fixture() -> &'static Fixture {
         add("--connect", format!("loopback=127.0.0.1:{loopback}"));
         add("--pipe", format!("daemon={}", pipe.address()));
         add("--exec", format!("exec={CMD}"));
+        // The worker shares the front's AppContainer SID: it must still not open the front.
+        add("--openfront", "openfront=@FRONT".to_owned());
         add("--env", CANARY_ENV.to_owned());
         Fixture {
             _scratch: scratch,
@@ -263,6 +265,12 @@ fn the_probe_and_a_broker_spawned_child_are_refused_everything() {
             );
         }
     }
+}
+
+#[test]
+fn a_worker_cannot_open_the_front_to_duplicate_its_handles() {
+    let Some(report) = confined() else { return };
+    assert_eq!(value(report, "child.openfront"), "denied", "{report:#?}");
 }
 
 #[test]

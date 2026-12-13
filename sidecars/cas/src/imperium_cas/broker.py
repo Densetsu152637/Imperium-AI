@@ -94,6 +94,10 @@ class BrokerClient:
                 raise OSError("the broker pipe is closed") from exc
             with self.cond:
                 if not self.cond.wait_for(lambda: self.answers or self.closed, REPLY_TIMEOUT):
+                    # A late reply must not be taken for the next request's: the broker is no
+                    # longer trusted, so every later request fails.
+                    self.closed = True
+                    self.cond.notify_all()
                     raise OSError("the broker did not answer")
                 if not self.answers:
                     raise OSError("the broker closed the pipe")

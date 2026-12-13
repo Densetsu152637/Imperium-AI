@@ -329,46 +329,67 @@ fn confine_a_worker_cannot_create_a_process() {
     assert_eq!(live.line(), "spawn denied");
 }
 
-#[test]
-fn confine_a_crashing_worker_leaves_no_dump_or_error_report() {
+/// Reports of the probe in the Windows Error Reporting and crash dump folders.
+fn error_reports() -> usize {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap();
+    let wer = |base: PathBuf, queue: &str| {
+        base.join("Microsoft")
+            .join("Windows")
+            .join("WER")
+            .join(queue)
+    };
+    let program_data = std::env::var_os("ProgramData").map(PathBuf::from).unwrap();
     let watched = [
         local.join("CrashDumps"),
-        local
-            .join("Microsoft")
-            .join("Windows")
-            .join("WER")
-            .join("ReportQueue"),
-        local
-            .join("Microsoft")
-            .join("Windows")
-            .join("WER")
-            .join("ReportArchive"),
+        wer(local.clone(), "ReportQueue"),
+        wer(local, "ReportArchive"),
+        // The machine-wide queue a service-less crash of an unprivileged process can also reach.
+        wer(program_data.clone(), "ReportQueue"),
+        wer(program_data, "ReportArchive"),
     ];
-    let count = || -> usize {
-        watched
-            .iter()
-            .filter_map(|folder| std::fs::read_dir(folder).ok())
-            .flatten()
-            .filter_map(Result::ok)
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains("ipc-probe")
-            })
-            .count()
-    };
-    let before = count();
+    watched
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .contains("ipc-probe")
+        })
+        .count()
+}
+
+/// Crashes a worker with `command` and checks it ended with `code` and left no report.
+fn crash_leaves_no_report(command: &str, code: u32) {
+    let before = error_reports();
     let mut harness = Harness::new(limits(30, 256, 60, 30, 256), 4, 0);
     let mut live = start(&mut harness);
-    live.send("crash");
+    live.send(command);
     let event = exit_of(&mut harness, &live, Duration::from_secs(30));
-    assert_eq!(event.code, 0xC000_0005, "an access violation: {event:?}");
+    assert_eq!(event.code, code, "{command}: {event:?}");
     // Windows Error Reporting works on its own schedule; give it a moment to write a report.
     std::thread::sleep(Duration::from_secs(2));
-    assert_eq!(count(), before, "a crash left a dump or an error report");
+    assert_eq!(
+        error_reports(),
+        before,
+        "{command} left a dump or an error report"
+    );
+}
+
+#[test]
+fn confine_a_crashing_worker_leaves_no_dump_or_error_report() {
+    // An access violation, which the unhandled-exception flags cover ...
+    crash_leaves_no_report("crash", 0xC000_0005);
+}
+
+#[test]
+fn confine_an_aborting_worker_leaves_no_dump_or_error_report() {
+    // ... and a fast fail (`abort`, a failed `/GS` check, CPython's fatal error), which skips
+    // them and goes straight to Windows Error Reporting.
+    crash_leaves_no_report("abort", 0xC000_0409);
 }
 
 #[test]

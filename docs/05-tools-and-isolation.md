@@ -2204,9 +2204,9 @@ environment folder and none of the launcher's environment.
   1. opens or creates the AppContainer profile `Imperium.Cas` with no capabilities, so no
      network (loopback included), no home folder and nothing else of the user's;
   2. creates the server's Job Object: kill on close, three active processes (the front, one
-     worker and one spare, measured: a worker in its own job nested in the server's counts
+     worker and one spare; a worker in its own job nested in the server's counts
      against it and the launcher, outside the job, does not), a memory limit of twice the call's
-     memory limit plus 512 MiB, every UI restriction and no error report for a crash;
+     memory limit plus 512 MiB, every UI restriction and no error report for an unhandled exception;
   3. starts the front with `CreateProcessW` in the container and the job from its first
      instruction, unable to create processes (`PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`),
      detached from any console, with a handle list of its standard handles and the two broker
@@ -2240,7 +2240,13 @@ environment folder and none of the launcher's environment.
   The file access is a grant made at setup, not at launch: read and execute on the environment
   folder (inherited) for the container's own SID, never `ALL APPLICATION PACKAGES`. Every job
   sets `DIE_ON_UNHANDLED_EXCEPTION` and the launcher sets `SEM_NOGPFAULTERRORBOX`, so a worker
-  that crashes leaves no Windows Error Reporting dump of its memory (which holds the request).
+  that dies of an unhandled exception leaves no Windows Error Reporting dump of its memory (which
+  holds the request). Residual: `abort()` and a fast fail (`__fastfail`, a failed `/GS` check,
+  CPython's fatal error) skip that filter; `confine_an_aborting_worker_leaves_no_dump_or_error_report`
+  checks them, and until it passes in Windows CI they are not claimed covered (the remedy is
+  `WerAddExcludedApplication` for the managed interpreter). The launcher's ACTIVE_PROCESS_LIMIT
+  of three is asserted by `tests/confine/windows.rs` in `imperium-tools`; it is claimed measured
+  only once that test passes in Windows CI.
   `available()` opens the profile; `launch()` returns the launcher's command line and fails
   closed. The only `unsafe` code is in `imperium-ipc`.
 
