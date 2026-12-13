@@ -156,6 +156,62 @@ impl Limits {
         tree.group_memory(&session_dir(session))
     }
 
+    /// Puts the running process `pid` (a terminal's supervisor or shell) in a new unit: its
+    /// cgroup (it and the descendants it has started so far are moved in; later children join
+    /// it by inheritance), or, in the fallback, the group the process leads.
+    pub(crate) fn adopt(&self, spec: UnitSpec, pid: u32) -> Result<Arc<UnitOs>, LimitError> {
+        let raw = i32::try_from(pid).map_err(|err| LimitError::new("adopt", err))?;
+        let in_total = !matches!(spec.class, Class::Terminal | Class::Model);
+        let kind = match &self.mode {
+            Mode::Cgroup(tree) => {
+                let parent = match (&spec.session, in_total) {
+                    (Some(session), true) => {
+                        let known = self
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .contains(session);
+                        if !known {
+                            self.set_session(session, Caps::default())?;
+                        }
+                        session_dir(session)
+                    }
+                    (None, true) => "total".to_owned(),
+                    (_, false) => ".".to_owned(),
+                };
+                let unit = tree
+                    .unit(&parent, spec.class.as_str(), &spec.caps)
+                    .map_err(|err| LimitError::new("cgroup", err))?;
+                // Parents before children, so a child never runs outside the unit while
+                // the walk goes on.
+                let mut moved = HashSet::from([raw]);
+                unit.join(raw)
+                    .map_err(|err| LimitError::new("adopt", err))?;
+                loop {
+                    let before = moved.len();
+                    for (&child, stat) in &proc_table() {
+                        if moved.contains(&stat.ppid) && moved.insert(child) {
+                            // It may have exited since the listing.
+                            let _ = unit.join(child);
+                        }
+                    }
+                    if moved.len() == before {
+                        break;
+                    }
+                }
+                Kind::Cgroup(unit)
+            }
+            Mode::Fallback => Kind::Fallback { pgid: raw },
+        };
+        Ok(Arc::new(UnitOs {
+            shared: Shared::default(),
+            caps: Mutex::new(spec.caps),
+            in_session: in_total && spec.session.is_some(),
+            cpu: matches!(&self.mode, Mode::Cgroup(tree) if tree.cpu),
+            kind,
+        }))
+    }
+
     pub(crate) fn command(
         &self,
         spec: UnitSpec,
@@ -243,7 +299,7 @@ impl Prepared {
             child,
             Arc::new(UnitOs {
                 shared: Shared::default(),
-                caps: self.spec.caps,
+                caps: Mutex::new(self.spec.caps),
                 in_session: self.in_session && self.spec.session.is_some(),
                 cpu: self.cpu,
                 kind,
@@ -262,13 +318,36 @@ enum Kind {
 
 pub(crate) struct UnitOs {
     pub(crate) shared: Shared,
-    caps: Caps,
+    /// Changed in place by [`UnitOs::set_caps`] (an adopted terminal switching to `command`).
+    caps: Mutex<Caps>,
     in_session: bool,
     cpu: bool,
     kind: Kind,
 }
 
 impl UnitOs {
+    pub(crate) fn caps(&self) -> Caps {
+        *self
+            .caps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets the caps where the unit is (R7): `memory.max` and `pids.max` on its own cgroup, or,
+    /// in the fallback, the poll's view. Nothing is moved.
+    pub(crate) fn set_caps(&self, caps: Caps) -> Result<(), LimitError> {
+        if let Kind::Cgroup(cgroup) = &self.kind {
+            cgroup
+                .set_caps(&caps, self.cpu)
+                .map_err(|err| LimitError::new("caps", err))?;
+        }
+        *self
+            .caps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = caps;
+        Ok(())
+    }
+
     /// The names (`comm`) of the processes in the unit now.
     pub(crate) fn process_names(&self) -> Vec<String> {
         let pids: Vec<i32> = match &self.kind {
@@ -323,11 +402,12 @@ impl UnitOs {
 
     pub(crate) fn not_enforced(&self) -> Vec<Limit> {
         let mut missing = Vec::new();
-        if self.caps.cpu_percent.is_some() && !self.cpu {
+        let caps = self.caps();
+        if caps.cpu_percent.is_some() && !self.cpu {
             missing.push(Limit::Cpu);
         }
         // A cgroup counts tasks; the process count is the fallback poll's.
-        if self.caps.processes.is_some() && matches!(self.kind, Kind::Cgroup(_)) {
+        if caps.processes.is_some() && matches!(self.kind, Kind::Cgroup(_)) {
             missing.push(Limit::Processes);
         }
         missing
@@ -364,7 +444,7 @@ impl Monitor {
     }
 
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
-        let caps = self.os.caps;
+        let caps = self.os.caps();
         let os = Arc::clone(&self.os);
         match &os.kind {
             Kind::Cgroup(cgroup) => {
@@ -407,7 +487,7 @@ impl Monitor {
 
     /// What the unit's event counters show stopped it, if anything.
     fn cgroup_limit(&self, cgroup: &UnitCgroup) -> Option<(Limit, u64)> {
-        let caps = self.os.caps;
+        let caps = self.os.caps();
         let memory = cgroup.read("memory.events").unwrap_or_default();
         if field(&memory, "oom_kill").unwrap_or(0) > 0 {
             // The unit's own limit counts in its `oom`; an ancestor's (the session or the total)

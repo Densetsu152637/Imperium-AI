@@ -10,6 +10,9 @@ description = "Runs a shell on a pseudo terminal, and the Linux supervisor that 
 [dependencies]
 # The pseudo terminal: openpty on Unix, ConPTY on Windows.
 portable-pty = "0.9.0"
+# The terminal's unit: adopted when it starts, kill-on-close, and the caps of a terminal reached
+# from outside the desktop gate (L13).
+imperium-limits = { path = "../imperium-limits" }
 thiserror = "2.0.21"
 
 [target.'cfg(unix)'.dependencies]

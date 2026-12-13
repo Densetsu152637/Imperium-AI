@@ -35,6 +35,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use imperium_limits::{Adopted, AdoptedHandle, Caps, Class, LimitError, Limits, UnitSpec};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 pub use ring::{RING_CAPACITY, Replay, Ring};
@@ -72,6 +73,22 @@ pub struct Spec {
     /// Linux: the process whose death ends the terminal. `None` is this process. **Never fill
     /// this from untrusted input** either; it exists for tests.
     pub daemon: Option<DaemonRef>,
+    /// The terminal's unit. `Some`: the shell is adopted into a `terminal` unit with no caps (S2)
+    /// right after it starts, the unit ends it (the Job Object on Windows, `cgroup.kill` on Linux
+    /// where it is delegated), and a terminal that cannot be adopted is refused. `None`: the
+    /// terminal keeps its own Job Object on Windows and the supervisor's walk on Linux (the
+    /// crate's tests and standalone use).
+    pub limits: Option<UnitRequest>,
+}
+
+/// Where a terminal's unit comes from.
+#[derive(Debug, Clone)]
+pub struct UnitRequest {
+    pub limits: Arc<Limits>,
+    /// The session whose aggregate the terminal counts in once it has caps (L13).
+    pub session: Option<String>,
+    /// A short description for notices (cut and cleaned by the caller).
+    pub label: String,
 }
 
 impl Spec {
@@ -86,6 +103,7 @@ impl Spec {
             rows: 24,
             supervisor: None,
             daemon: None,
+            limits: None,
         }
     }
 }
@@ -122,6 +140,9 @@ pub enum SpawnError {
     },
     #[error("could not start the terminal: {0}")]
     Start(String),
+    /// The terminal could not be placed in its unit, so it was ended before it ran for long.
+    #[error("{0}")]
+    Unit(#[from] LimitError),
     #[error("the thread that starts terminals is gone")]
     SpawnerGone,
 }
@@ -401,6 +422,8 @@ struct Terminator {
     /// The job holding the shell and its descendants; closing it kills them all.
     #[cfg(windows)]
     job: Option<win32job::Job>,
+    /// The terminal's unit, when it has one (it replaces `job`); ended with the terminal.
+    unit: Option<Arc<Adopted>>,
 }
 
 impl Terminator {
@@ -435,6 +458,11 @@ impl Terminator {
         if let (Some(sent), Some(sid)) = (still_ending, sid) {
             self.backstop(sent, sid);
         }
+        // The unit is the final stop: on Linux `cgroup.kill` where the cgroup is delegated, on
+        // macOS the unit's group and its members.
+        if let Some(unit) = &self.unit {
+            unit.stop();
+        }
         close_master(&self.master);
     }
 
@@ -468,6 +496,7 @@ impl Terminator {
             shared,
             master,
             job,
+            unit,
         } = self;
         // The shell's tree first: a child started before the shell joined its job is not in the
         // job. With a job, only while the shell is still in it (so the id is still its own).
@@ -493,6 +522,9 @@ impl Terminator {
         }
         // Then the job, which kills every process in it.
         drop(job);
+        if let Some(unit) = &unit {
+            unit.stop();
+        }
         close_master(&master);
     }
 }
@@ -504,6 +536,7 @@ pub struct Pty {
     master: Master,
     terminator: Mutex<Option<Terminator>>,
     pid: Option<u32>,
+    unit: Option<Arc<Adopted>>,
 }
 
 impl std::fmt::Debug for Pty {
@@ -513,6 +546,58 @@ impl std::fmt::Debug for Pty {
             .field("pid", &self.pid)
             .finish_non_exhaustive()
     }
+}
+
+/// Puts the PTY's child in its `terminal` unit with no caps (S2), if a unit was requested.
+fn adopt(
+    request: Option<&UnitRequest>,
+    pid: Option<u32>,
+) -> Result<Option<Arc<Adopted>>, LimitError> {
+    let Some(request) = request else {
+        return Ok(None);
+    };
+    let pid = pid.ok_or_else(|| LimitError {
+        stage: "adopt",
+        message: "the terminal's process has no id".to_owned(),
+    })?;
+    let spec = UnitSpec {
+        class: Class::Terminal,
+        caps: Caps::default(),
+        session: request.session.clone(),
+        label: request.label.clone(),
+    };
+    request
+        .limits
+        .adopt(spec, pid)
+        .map(|unit| Some(Arc::new(unit)))
+}
+
+/// Ends a child that could not be placed in its unit, and closes its pseudo console on a thread
+/// of its own (closing it can block until its output is read).
+fn abandon(
+    mut child: Box<dyn portable_pty::Child + Send + Sync>,
+    pid: Option<u32>,
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+) {
+    let _ = child.kill();
+    let _ = thread::Builder::new()
+        .name("imperium-pty-close".into())
+        .spawn(move || {
+            #[cfg(unix)]
+            if let Some(sid) = pid
+                .and_then(|pid| i32::try_from(pid).ok())
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = sweep::sweep(sid, false);
+            }
+            #[cfg(not(unix))]
+            let _ = pid;
+            drop(reader);
+            drop(writer);
+            drop(master);
+        });
 }
 
 /// The argv the PTY's child is started with.
@@ -642,7 +727,7 @@ impl Pty {
             pixel_width: 0,
             pixel_height: 0,
         };
-        let (cwd, env) = (spec.cwd, spec.env);
+        let (cwd, env, limits) = (spec.cwd, spec.env, spec.limits);
         let (master, mut child) =
             spawner::run(move || start(argv, cwd, env, size))?.map_err(SpawnError::Start)?;
         let reader = master
@@ -652,22 +737,25 @@ impl Pty {
             .take_writer()
             .map_err(|error| SpawnError::Start(format!("no writer: {error}")))?;
         let pid = child.process_id();
-        // Fail closed: a shell that cannot be put in its job could not be ended reliably, so it
-        // is killed and the terminal refused.
+        // Fail closed: a shell that cannot be put in its unit (or, with no unit requested, its
+        // job) could not be ended reliably, so it is killed and the terminal refused.
+        let unit = match adopt(limits.as_ref(), pid) {
+            Ok(unit) => unit,
+            Err(error) => {
+                abandon(child, pid, reader, writer, master);
+                return Err(error.into());
+            }
+        };
         #[cfg(windows)]
-        let job = match assign_job(child.as_ref()) {
-            Ok(job) => job,
-            Err(reason) => {
-                let _ = child.kill();
-                // Closing the pseudo console can block until its output is read; not here.
-                let _ = thread::Builder::new()
-                    .name("imperium-pty-close".into())
-                    .spawn(move || {
-                        drop(reader);
-                        drop(writer);
-                        drop(master);
-                    });
-                return Err(SpawnError::Start(reason));
+        let job = if unit.is_some() {
+            None
+        } else {
+            match assign_job(child.as_ref()) {
+                Ok(job) => Some(job),
+                Err(reason) => {
+                    abandon(child, pid, reader, writer, master);
+                    return Err(SpawnError::Start(reason));
+                }
             }
         };
         #[cfg(target_os = "linux")]
@@ -716,7 +804,8 @@ impl Pty {
             #[cfg(target_os = "linux")]
             pidfd,
             #[cfg(windows)]
-            job: Some(job),
+            job,
+            unit: unit.clone(),
         };
         Ok(Self {
             shared,
@@ -724,12 +813,32 @@ impl Pty {
             master,
             terminator: Mutex::new(Some(terminator)),
             pid,
+            unit,
         })
     }
 
     /// The pid of the PTY's child: the supervisor on Linux, else the shell.
     pub fn pid(&self) -> Option<u32> {
         self.pid
+    }
+
+    /// The terminal's unit, when [`Spec::limits`] gave it one: the daemon's accounting and the
+    /// watchdog's view of it.
+    pub fn unit(&self) -> Option<AdoptedHandle> {
+        self.unit.as_ref().map(|unit| unit.handle())
+    }
+
+    /// Gives the terminal the caps of a `command` where it is (L13): for a terminal created on,
+    /// or typed into by, a connection that did not pass the desktop gate. It stays capped until
+    /// it is closed. `Ok(false)` when the terminal has no unit.
+    ///
+    /// # Errors
+    /// When the unit's job or cgroup refuses the caps.
+    pub fn set_caps(&self, caps: Caps) -> Result<bool, LimitError> {
+        match &self.unit {
+            Some(unit) => unit.set_caps(caps).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     /// Queues input for the shell. A full queue (1 MiB) is an error, never a wait.

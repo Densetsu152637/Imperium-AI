@@ -377,6 +377,16 @@ impl UnitCgroup {
         read_at(&self.dir, name)
     }
 
+    /// Moves the process `pid` into the unit.
+    pub(crate) fn join(&self, pid: i32) -> io::Result<()> {
+        write_at(&self.dir, "cgroup.procs", &pid.to_string())
+    }
+
+    /// Sets the caps of a unit that already runs (`memory.max`, `pids.max`, `cpu.max`).
+    pub(crate) fn set_caps(&self, caps: &Caps, cpu: bool) -> io::Result<()> {
+        write_caps(&self.dir, caps, true, cpu)
+    }
+
     /// The process ids in the unit.
     pub(crate) fn procs(&self) -> Vec<i32> {
         self.read("cgroup.procs")

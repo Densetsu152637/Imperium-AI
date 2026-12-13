@@ -2424,6 +2424,17 @@ children (MCP servers, hooks, the browser, local model servers, daemon tools) th
 the caps of those classes in `[limits]` are resolved and reported but not yet applied to them;
 those spawn sites follow.
 
+- **Terminals (the crate side).** `imperium-pty` can adopt a terminal's shell into a `terminal`
+  unit right after it starts (`Spec::limits`, through `Limits::adopt`): the unit has **no caps**
+  (the user's own terminals are not capped), sits outside the total and every session, and is
+  what ends the terminal's tree (the Job Object on Windows; on Linux the supervisor ends a
+  stubborn tree with `cgroup.kill` of the unit where a cgroup is delegated, and keeps its walk of
+  `/proc` as the fallback). A terminal created on, or typed into by, a connection that did not
+  pass the desktop gate is switched to the `command` caps **where it is** (`Pty::set_caps`: the
+  job's or cgroup's limits are set in place, nothing is moved): it then counts in its session's
+  aggregate (`Limits::adopted_session_memory`, added by the daemon, since the OS does not hold it
+  in the session) and is listed by `Limits::adopted_capped` for the watchdog. The daemon's
+  wiring of the gate and the watchdog's use of that list follow.
 - **Commands.** A foreground or background `run_command`, a scheduled command and an
   environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
   `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested
