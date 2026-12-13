@@ -25,6 +25,23 @@ struct Calls {
     log: Mutex<Vec<String>>,
     /// Holders whose context the runtime holds saved.
     saved: Mutex<HashSet<String>>,
+    /// Holders now asleep to the runtime (`waiting` taken, not yet dropped).
+    asleep: Mutex<Vec<String>>,
+}
+
+/// A `waiting` presence: the holder is asleep until it is dropped.
+struct Asleep {
+    calls: Arc<Calls>,
+    holder: String,
+}
+
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        let mut asleep = self.calls.asleep.lock().unwrap();
+        if let Some(at) = asleep.iter().position(|holder| *holder == self.holder) {
+            asleep.remove(at);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -36,6 +53,14 @@ struct Runtime {
 impl LocalModels for Runtime {
     fn availability(&self, _model: &str) -> Availability {
         Availability::Loaded
+    }
+
+    fn waiting(&self, _model: &str, holder: &str) -> imperium_api::LocalPresence {
+        self.calls.asleep.lock().unwrap().push(holder.to_string());
+        imperium_api::LocalPresence::new(Asleep {
+            calls: Arc::clone(&self.calls),
+            holder: holder.to_string(),
+        })
     }
 
     fn suspended(&self, holder: &str) -> bool {
@@ -269,11 +294,27 @@ async fn a_steered_root_has_its_saved_context_restored_before_its_next_call() {
     );
 }
 
-/// A stop while the root waits for a permission answer takes the request back and the root
-/// then holds at its safe point with its slot released, as for a stop during a model call: the
-/// slot is not kept for an answer that may never come.
+async fn event_arrives(
+    events: &mut broadcast::Receiver<AgentEvent>,
+    want: fn(&SessionEvent) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if want(&events.recv().await.unwrap().event) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the event arrives");
+}
+
+/// A stop while the root waits for a permission answer takes the request back, and the root
+/// stays asleep to the runtime (`waiting` held, no slot attached) until resumed, so the model
+/// may be swapped out and the slot saved: the slot is not kept for an answer that may never
+/// come. Resuming asks the same call again.
 #[tokio::test]
-async fn a_stop_during_a_permission_wait_releases_the_slot() {
+async fn a_stop_during_a_permission_wait_keeps_the_root_asleep_to_the_runtime() {
     let (calls, dir) = setup();
     let local = Arc::new(Runtime {
         base_url: server_calling("write_file", "{\"path\":\"b.txt\",\"content\":\"x\"}", 0).await,
@@ -282,28 +323,24 @@ async fn a_stop_during_a_permission_wait_releases_the_slot() {
     let session = start(local, dir.path());
     let mut events = session.subscribe();
     session.send("write it".into()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let event = events.recv().await.unwrap();
-            if matches!(event.event, SessionEvent::PermissionRequested { .. }) {
-                break;
-            }
-        }
+    event_arrives(&mut events, |event| {
+        matches!(event, SessionEvent::PermissionRequested { .. })
     })
-    .await
-    .expect("the write asks");
+    .await;
     session.stop();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !calls
-            .log
-            .lock()
-            .unwrap()
-            .contains(&"suspend s/root".to_string())
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    event_arrives(&mut events, |event| {
+        matches!(event, SessionEvent::PermissionWithdrawn { .. })
     })
-    .await
-    .expect("the stopped root releases its slot");
+    .await;
+    // Let the root settle into its wait for the resume.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(*calls.asleep.lock().unwrap(), ["s/root".to_string()]);
     assert!(!dir.path().join("b.txt").exists());
+    // Resumed, it asks again and wakes.
+    session.resume_work();
+    event_arrives(&mut events, |event| {
+        matches!(event, SessionEvent::PermissionRequested { .. })
+    })
+    .await;
+    assert!(calls.asleep.lock().unwrap().len() <= 1);
 }

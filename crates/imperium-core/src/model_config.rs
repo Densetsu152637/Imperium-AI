@@ -198,7 +198,9 @@ fn settled(seen: &Option<Table>, pending: &mut Option<Table>, now: &Option<Table
 /// at all (see [`settled`]). `config.toml` edits still wait for a restart.
 pub fn watch_app_file(state: std::sync::Arc<DaemonState>) {
     tokio::spawn(async move {
-        let mut seen = read_app_file(&state.paths().app_models_file()).ok();
+        // Nothing seen yet: the first non-empty read is compared with the live settings by
+        // `reload_app_file`, so an edit made as the daemon starts is not missed.
+        let mut seen: Option<Table> = None;
         let mut pending = None;
         let mut tick = tokio::time::interval(APP_FILE_POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

@@ -755,9 +755,13 @@ async fn an_emptied_app_file_does_not_clear_the_live_model_settings() {
     let home = tempfile::tempdir().unwrap();
     let (_socket, daemon) = start_daemon(home.path()).await;
     let file = Paths::under(home.path()).app_models_file();
-    std::fs::write(&file, "[runtime.llamacpp.models.tiny]
+    std::fs::write(
+        &file,
+        "[runtime.llamacpp.models.tiny]
 slots = 2
-").unwrap();
+",
+    )
+    .unwrap();
     imperium_core::watch_models_file(Arc::clone(&daemon));
     imperium_core::reload_models_file(&daemon).unwrap();
     assert_eq!(daemon.settings().launch_of("tiny").slots, 2);
@@ -766,9 +770,13 @@ slots = 2
     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
     assert_eq!(daemon.settings().launch_of("tiny").slots, 2);
 
-    std::fs::write(&file, "[runtime.llamacpp.models.tiny]
+    std::fs::write(
+        &file,
+        "[runtime.llamacpp.models.tiny]
 slots = 3
-").unwrap();
+",
+    )
+    .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while daemon.settings().launch_of("tiny").slots != 3 {
         assert!(

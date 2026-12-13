@@ -823,7 +823,12 @@ mod tests {
         );
         let root = index.resolve("root", "push the branch");
         assert!(root.required().any(|r| r.ends_with("AGENTS.root.md")));
-        assert!(root.required().any(|r| r.ends_with("git-publication.md")));
+        // One shared word ("push"): offered, not required.
+        assert!(
+            root.items
+                .iter()
+                .any(|item| item.reference.ends_with("git-publication.md"))
+        );
         assert!(!root.required().any(|r| r.ends_with("AGENTS.leaf.md")));
         assert!(root.render().contains("context_load"));
     }
