@@ -25,6 +25,7 @@
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
     "@imperium/client": "workspace:*",
     "@imperium/mod-sdk": "workspace:*",
     "@imperium/protocol": "workspace:*",

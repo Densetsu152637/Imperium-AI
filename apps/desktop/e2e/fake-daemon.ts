@@ -25,8 +25,22 @@ import type {
   EnvironmentInfo,
   EnvironmentListResult,
   FilesRootsResult,
+  ConfigDescribeResult,
+  ConfigEntry,
   HandshakeResult,
   LocalModelListResult,
+  ModelRow,
+  SessionControlParams,
+  SessionControlResult,
+  SessionCreateParams,
+  SessionCreateResult,
+  PermissionDecision,
+  PermissionRule,
+  QueuedMessage,
+  SessionEvent,
+  SessionQueueParams,
+  SessionRespondParams,
+  SessionSendParams,
   ModListResult,
   ModelListResult,
   SessionListResult,
@@ -128,6 +142,10 @@ export class FakeDaemon {
   readonly token: string;
   sessions: SessionSummary[];
   environments: EnvironmentInfo[];
+  /** The model table (`models.list`); empty until a test fills it. */
+  models: ModelRow[] = [];
+  /** The daemon settings `config.describe` lists; none until a test adds some. */
+  config: ConfigEntry[] = [];
   /** Every method the app called, in order. */
   readonly calls: { method: string; params: unknown }[] = [];
   private readonly handlers = new Map<string, Handler>();
@@ -135,6 +153,8 @@ export class FakeDaemon {
   private readonly http: Server;
   private readonly wss: WebSocketServer;
   private port = 0;
+  /** While true the daemon is "stopped": it drops its clients and refuses new ones (`drop`). */
+  private away = false;
 
   constructor(options: FakeDaemonOptions = {}) {
     this.token = options.token ?? "fake-token";
@@ -149,6 +169,10 @@ export class FakeDaemon {
     // `imperium.v0` is the protocol agreed.
     this.wss = new WebSocketServer({ noServer: true, handleProtocols: () => "imperium.v0" });
     this.http.on("upgrade", (request, socket, head) => {
+      if (this.away) {
+        socket.destroy();
+        return;
+      }
       if (!this.authorised(request)) {
         socket.end(["HTTP/1.1 401 Unauthorized", "Connection: close", "Content-Length: 0", "", ""].join("\r\n"));
         return;
@@ -185,6 +209,39 @@ export class FakeDaemon {
   notify(method: string, params: unknown): void {
     const text = JSON.stringify({ jsonrpc: "2.0", method, params });
     for (const socket of this.sockets) socket.send(text);
+  }
+
+  /** One session event (`session.event`), from the root agent unless `agentId` names a subagent. */
+  emit(sessionId: string, event: SessionEvent, agentId = "root"): void {
+    this.notify("session.event", { session_id: sessionId, agent_id: agentId, event });
+  }
+
+  /** The parameters of every call of `method` so far, in order. */
+  called<T = unknown>(method: string): T[] {
+    return this.calls.filter((call) => call.method === method).map((call) => call.params as T);
+  }
+
+  /** Makes `method` fail with `message`, as the daemon answers a call it cannot carry out. */
+  fail(method: string, message: string): this {
+    return this.on(method, () => {
+      throw new RpcFailure(INTERNAL_ERROR, message);
+    });
+  }
+
+  /** The daemon goes away: every client is dropped and none is accepted until `resume`. */
+  drop(): void {
+    this.away = true;
+    for (const socket of this.sockets) socket.terminate();
+  }
+
+  /** The daemon is back on the same address. */
+  resume(): void {
+    this.away = false;
+  }
+
+  /** A session whose turns, queue and permission requests the test scripts (see `LiveSession`). */
+  live(sessionId: string): LiveSession {
+    return new LiveSession(this, sessionId);
   }
 
   /** Whether the upgrade request offers the token and the protocol. */
@@ -249,7 +306,7 @@ export class FakeDaemon {
       server: false,
     };
     this.on("system.handshake", () => handshake);
-    this.on("models.list", (): ModelListResult => ({ models: [], prefer: "cheapest", rules: 0 }));
+    this.on("models.list", (): ModelListResult => ({ models: this.models, prefer: "cheapest", rules: 0 }));
     this.on(
       "models.local",
       (): LocalModelListResult => ({
@@ -265,6 +322,57 @@ export class FakeDaemon {
       }),
     );
     this.on("session.list", (): SessionListResult => ({ sessions: this.sessions }));
+    // A new session in an environment: listed, announced (`session.created`) and answered.
+    this.on("session.create", (params): SessionCreateResult => {
+      const { environment_id, model } = params as SessionCreateParams;
+      const environment = this.environments.find((env) => env.id === environment_id) ?? this.environments[0];
+      const session: SessionSummary = {
+        ...fakeSession(`s${this.sessions.length + 1}`, "", environment.folders[0]),
+        environment_id: environment.id,
+        folders: environment.folders,
+        model: model ?? null,
+        created_at: Date.now(),
+      };
+      this.sessions = [...this.sessions, session];
+      this.notify("session.created", session);
+      return {
+        session_id: session.session_id,
+        model: session.model,
+        isolation: session.isolation,
+        environment_id: session.environment_id,
+        folders: session.folders,
+        worktrees: [],
+        warnings: [],
+      };
+    });
+    // The changes to one session a client asks for; each is answered and, where the summary
+    // changes, announced (`session.updated`).
+    this.on("session.control", (params): SessionControlResult => {
+      const { session_id, action, model, effort, permission_mode, title, pinned } = params as SessionControlParams;
+      const reasoning = (spec: string | null) => this.models.some((row) => row.spec === spec && row.reasoning);
+      const change = (patch: Partial<SessionSummary>): void => {
+        this.sessions = this.sessions.map((session) => (session.session_id === session_id ? { ...session, ...patch } : session));
+        const now = this.sessions.find((session) => session.session_id === session_id);
+        if (now) this.notify("session.updated", now);
+      };
+      if (action === "set_model") change({ model, reasoning: reasoning(model) });
+      if (action === "set_effort") change({ effort });
+      if (action === "set_permission_mode") change({ permission_mode });
+      if (action === "rename" && title !== undefined) change({ title });
+      if (action === "set_pinned") change({ pinned: pinned ?? false });
+      if (action === "archive") change({ archived: true, archived_at: Date.now() });
+      if (action === "unarchive") change({ archived: false, archived_at: null });
+      const session = this.sessions.find((row) => row.session_id === session_id);
+      return {
+        model: session?.model ?? null,
+        ...(effort ? { effort } : {}),
+        ...(permission_mode ? { permission_mode } : {}),
+        reasoning: reasoning(session?.model ?? null),
+        context: null,
+      };
+    });
+    this.on("session.skills", () => ({ skills: [] }));
+    this.on("config.describe", (): ConfigDescribeResult => ({ entries: this.config, user_file: "/config/imperium.toml" }));
     this.on("session.subscribe", (): SessionSubscribeResult => ({ history: [] }));
     this.on("mods.list", (): ModListResult => ({ mods: [], problems: [] }));
     this.on("approvals.list", (): ApprovalListResult => ({ approvals: [] }));
@@ -389,5 +497,116 @@ export class FakeDaemon {
         gh: false,
       }),
     );
+  }
+}
+
+const NO_USAGE = { prompt_tokens: 0, completion_tokens: 0, cached_tokens: 0 };
+
+/**
+ * A session the test drives turn by turn. It answers `session.send`, `session.queue` and
+ * `session.respond` as the daemon does (a message sent while a turn runs waits in the queue; a
+ * steered one joins the turn; an answered permission request ends its tool call), and the test
+ * calls the methods below for what the agent does.
+ */
+export class LiveSession {
+  /** A turn is running. */
+  busy = false;
+  queue: QueuedMessage[] = [];
+  /** The answer to each permission request, by request id. */
+  readonly decisions = new Map<number, PermissionDecision>();
+  private readonly asking = new Map<number, string>();
+  private readonly daemon: FakeDaemon;
+  private readonly sessionId: string;
+  private queued = 0;
+
+  constructor(daemon: FakeDaemon, sessionId: string) {
+    this.daemon = daemon;
+    this.sessionId = sessionId;
+    daemon.on("session.send", (params) => {
+      const { session_id, text, mode, agent_id } = params as SessionSendParams;
+      if (session_id !== sessionId || agent_id) return null;
+      if (this.busy) this.enqueue(text, mode === "steer");
+      else this.begin(text);
+      return null;
+    });
+    daemon.on("session.queue", (params) => {
+      const { session_id, action, id, text } = params as SessionQueueParams;
+      if (session_id !== sessionId) return { messages: [] };
+      const message = this.queue.find((waiting) => waiting.id === id);
+      if (action === "edit" && message && text !== undefined) message.text = text;
+      if (action === "remove") this.queue = this.queue.filter((waiting) => waiting.id !== id);
+      if (action === "steer" && message) {
+        // It joins the running turn at once: the agent reads it at its next safe point.
+        this.queue = this.queue.filter((waiting) => waiting.id !== id);
+        this.event({ type: "steered", id: message.id, text: message.text, paused: [] });
+      }
+      if (action !== "list") this.event({ type: "queue_changed", messages: this.queue });
+      return { messages: this.queue };
+    });
+    daemon.on("session.respond", (params) => {
+      const { session_id, request_id, decision } = params as SessionRespondParams;
+      if (session_id !== sessionId) return null;
+      this.decisions.set(request_id, decision);
+      const call = this.asking.get(request_id);
+      if (call) {
+        const ok = decision !== "deny";
+        this.event({ type: "tool_finished", call_id: call, ok, output: ok ? "done" : "denied by the user" });
+      }
+      return null;
+    });
+  }
+
+  event(event: SessionEvent, agentId?: string): void {
+    this.daemon.emit(this.sessionId, event, agentId);
+  }
+
+  /** A turn starts on `text`. */
+  begin(text: string): void {
+    this.busy = true;
+    this.event({ type: "turn_started", text });
+    this.event({ type: "status_changed", status: "working", detail: null });
+  }
+
+  /** The reply grows by `text`. */
+  say(text: string, agentId?: string): void {
+    this.event({ type: "text_delta", text }, agentId);
+  }
+
+  /** A finished run of reasoning. */
+  think(text: string, durationMs = 1_000): void {
+    this.event({ type: "thinking_delta", text });
+    this.event({ type: "thinking_finished", duration_ms: durationMs });
+  }
+
+  /** A tool call that ran to its end. */
+  tool(callId: string, tool: string, summary: string, output: string): void {
+    this.event({ type: "tool_started", call_id: callId, tool, summary, arguments: "{}" });
+    this.event({ type: "tool_finished", call_id: callId, ok: true, output, tool });
+  }
+
+  /** A tool call that waits for the user's permission; `rule` is what "always allow" would add. */
+  ask(requestId: number, tool: string, summary: string, rule?: PermissionRule): void {
+    const callId = `ask-${requestId}`;
+    this.asking.set(requestId, callId);
+    this.event({ type: "tool_started", call_id: callId, tool, summary, arguments: "{}" });
+    this.event({ type: "permission_requested", request_id: requestId, tool, summary, ...(rule ? { suggested_rule: rule } : {}) });
+  }
+
+  /** The agent delegates a task to a subagent, which starts working. */
+  spawn(taskId: string, title: string): void {
+    this.event({ type: "task_spawned", task_id: taskId, brief: title, model: "fake/model", title });
+  }
+
+  /** The turn ends. */
+  end(): void {
+    this.busy = false;
+    this.event({ type: "turn_completed", usage: NO_USAGE, cost_usd: 0, steps: 1 });
+    this.event({ type: "status_changed", status: "idle", detail: null });
+  }
+
+  private enqueue(text: string, steer: boolean): void {
+    this.queued += 1;
+    this.queue = [...this.queue, { id: `q${this.queued}`, text, steer }];
+    this.event({ type: "queue_changed", messages: this.queue });
   }
 }
