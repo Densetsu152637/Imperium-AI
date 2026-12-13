@@ -826,6 +826,48 @@ async fn a_program_waits_for_approvals_only_so_long_and_then_asks_nothing_more()
     assert!(!setup.project.path().join("a.txt").exists());
 }
 
+/// A stop during a program's permission wait takes the request back at once, not when the
+/// program's approval budget runs out.
+#[tokio::test]
+async fn a_stop_during_a_programs_permission_wait_withdraws_the_request() {
+    let setup = start(Options {
+        root: vec![script_step(), None],
+        mode: PermissionMode::Default,
+        runner: Some(FakeRunner::new().script(vec![call(
+            "write_file",
+            vec![("path", json!("a.txt")), ("content", json!("x"))],
+        )])),
+        tweak: |harness| harness.script_approval_wait_secs = 600,
+        ..Options::default()
+    })
+    .await;
+    let mut events = setup.session.subscribe();
+    setup.session.send("go".into()).unwrap();
+    let asked = loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("an event within 30 s")
+            .unwrap();
+        if let SessionEvent::PermissionRequested { request_id, .. } = event.event {
+            break request_id;
+        }
+    };
+    setup.session.stop();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("the request withdrawn within 10 s of the stop")
+            .unwrap();
+        if matches!(
+            event.event,
+            SessionEvent::PermissionWithdrawn { request_id, .. } if request_id == asked
+        ) {
+            break;
+        }
+    }
+    assert!(!setup.project.path().join("a.txt").exists());
+}
+
 #[tokio::test]
 async fn a_program_that_makes_too_many_calls_is_stopped_and_the_agent_goes_on() {
     let reads = (0..5)

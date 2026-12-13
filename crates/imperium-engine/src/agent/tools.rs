@@ -744,40 +744,38 @@ impl Agent {
         let waited = Instant::now();
         let mut answer = answer;
         // A program's total wait is bounded: past it the request is taken back and denied.
-        let decision = match self.program_approval_left() {
-            Some(left) => {
-                // The program's wall budget leaves this wait out (`script.rs`).
-                self.program_wait_begins();
-                match tokio::time::timeout(left, &mut answer).await {
-                    Ok(answer) => answer.unwrap_or(PermissionDecision::Deny),
-                    Err(_) => {
-                        self.withdraw_request(request_id, &mut answer);
-                        PermissionDecision::Deny
-                    }
+        let mut stop = self.shared.controls.stop_signal();
+        let left = self.program_approval_left();
+        if left.is_some() {
+            // The program's wall budget leaves this wait out (`script.rs`).
+            self.program_wait_begins();
+        }
+        let answered = tokio::select! {
+            answer = &mut answer => Some(answer.unwrap_or(PermissionDecision::Deny)),
+            Ok(_) = stop.wait_for(|stopped| *stopped) => None,
+            () = async {
+                match left {
+                    Some(left) => tokio::time::sleep(left).await,
+                    None => std::future::pending().await,
                 }
+            } => {
+                self.withdraw_request(request_id, &mut answer);
+                Some(PermissionDecision::Deny)
+            }
+        };
+        let decision = match answered {
+            Some(decision) => decision,
+            // An answer that took the request before the stop still counts.
+            None if !self.shared.broker.cancel(request_id) => {
+                answer.await.unwrap_or(PermissionDecision::Deny)
             }
             None => {
-                let mut stop = self.shared.controls.stop_signal();
-                let answered = tokio::select! {
-                    answer = &mut answer => Some(answer.unwrap_or(PermissionDecision::Deny)),
-                    Ok(_) = stop.wait_for(|stopped| *stopped) => None,
-                };
-                match answered {
-                    Some(decision) => decision,
-                    // An answer that took the request before the stop still counts.
-                    None if !self.shared.broker.cancel(request_id) => {
-                        answer.await.unwrap_or(PermissionDecision::Deny)
-                    }
-                    None => {
-                        self.emit(SessionEvent::PermissionWithdrawn {
-                            request_id,
-                            reason: "the session was stopped; the call is asked again on resume"
-                                .into(),
-                        });
-                        self.shared.emitter.resolve_asking(&self.id);
-                        return None;
-                    }
-                }
+                self.emit(SessionEvent::PermissionWithdrawn {
+                    request_id,
+                    reason: "the session was stopped; the call is asked again on resume".into(),
+                });
+                self.shared.emitter.resolve_asking(&self.id);
+                return None;
             }
         };
         self.note_program_wait(waited.elapsed());
