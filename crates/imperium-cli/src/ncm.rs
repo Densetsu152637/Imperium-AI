@@ -53,6 +53,19 @@ fn agent_folders(
     folders
 }
 
+/// The saved environments, for their worktree folder overrides. One that cannot be read is
+/// not a reason to refuse an approval (it was not read here before): it is warned about, and
+/// only the global worktree folders are refused.
+fn environment_overrides(paths: &Paths) -> Vec<EnvironmentInfo> {
+    crate::permissions::stored_environments(paths).unwrap_or_else(|error| {
+        eprintln!(
+            "warning: {error:#}; environments' own worktree folders are not checked for this \
+             approval"
+        );
+        Vec::new()
+    })
+}
+
 /// `imperium runtime ncm use <path>`: shows the binary's path, size and SHA-256 without running
 /// it; once the user approves at a terminal, copies it into the data folder, asks the copy for
 /// its version (and, when that does not say, the user whether it has CUDA), and sets
@@ -64,7 +77,7 @@ pub fn use_server(path: PathBuf) -> anyhow::Result<()> {
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     let path = std::path::absolute(&path)
         .with_context(|| format!("could not resolve {}", path.display()))?;
-    let environments = crate::permissions::stored_environments(&paths)?;
+    let environments = environment_overrides(&paths);
     let candidate = ncm_runtime::inspect(&path, &agent_folders(&paths, &settings, &environments))
         .map_err(anyhow::Error::msg)?;
     println!("ncm-server to approve (not run yet):");
@@ -211,6 +224,23 @@ mod tests {
         ])
         .settings()
         .unwrap()
+    }
+
+    /// An unreadable environments file does not stop an approval: the overrides are skipped.
+    #[test]
+    fn an_unreadable_environments_file_leaves_no_overrides() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        assert!(environment_overrides(&paths).is_empty(), "no file");
+        std::fs::create_dir_all(paths.data_dir()).unwrap();
+        std::fs::write(paths.data_dir().join("environments.json"), "not json").unwrap();
+        assert!(environment_overrides(&paths).is_empty(), "unreadable file");
+        std::fs::write(
+            paths.data_dir().join("environments.json"),
+            serde_json::json!({"environments": [environment(Some("/own"))]}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(environment_overrides(&paths).len(), 1);
     }
 
     /// The worktree folders come from the same resolver as the worktrees themselves: a

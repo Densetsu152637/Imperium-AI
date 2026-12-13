@@ -500,6 +500,17 @@ pub(crate) async fn set(
         (None, Some(false)) if listen_ip(&now.bind, false).is_err() => "127.0.0.1".to_string(),
         (None, _) => now.bind.clone(),
     };
+    // Every call checks the address the server would listen on, whatever it changes (turning
+    // the server on included), with the check and message `config.set` gives the same values.
+    let allow_lan = params.allow_lan.unwrap_or(now.allow_lan);
+    OpenAiApiSettings::listen_ip(&bind, allow_lan).map_err(|message| {
+        invalid(
+            imperium_config::SetError::Rejected(imperium_config::ConfigError::Inconsistent(
+                message,
+            ))
+            .to_string(),
+        )
+    })?;
     // The values are checked as `config.set` checks them (`bind` with `allow_lan`, `expose`
     // against the model table), all together, and saved all or none.
     let mut writes: Vec<(String, Value)> = Vec::new();
@@ -517,6 +528,10 @@ pub(crate) async fn set(
     }
     if let Some(enabled) = params.enabled {
         writes.push(("enabled".into(), json!(enabled)));
+    }
+    // Nothing to change: nothing is written.
+    if writes.is_empty() {
+        return Ok(status(&state));
     }
     let keys: Vec<String> = writes
         .iter()
@@ -626,6 +641,39 @@ catalog = [{ id = \"m\", spec = \"llamacpp:m\", location = \"local\", tier = \"b
         }
         let text = std::fs::read_to_string(state.paths().user_config_file()).unwrap();
         assert!(!text.contains("openai_compatible"), "{text}");
+    }
+
+    /// Every `api.set` checks the address the server would listen on, as before the shared
+    /// validator; one that changes nothing writes nothing.
+    #[tokio::test]
+    async fn every_api_set_checks_the_address_and_an_empty_one_writes_nothing() {
+        // A saved address the server would refuse: turning it on is refused at once, not left
+        // to the status, and nothing is saved.
+        let home = tempfile::tempdir().unwrap();
+        let config = "[api.openai_compatible]\nbind = \"0.0.0.0\"\n";
+        let state = state_in(home.path(), config);
+        let refused = set(
+            Arc::clone(&state),
+            ApiSetParams {
+                enabled: Some(true),
+                ..ApiSetParams::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.message.contains("allow_lan"), "{}", refused.message);
+        let file = state.paths().user_config_file();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), config);
+
+        // An api.set that changes nothing writes nothing, and makes no file.
+        let home = tempfile::tempdir().unwrap();
+        let state = state_in(home.path(), "");
+        let file = state.paths().user_config_file();
+        std::fs::remove_file(&file).unwrap();
+        set(Arc::clone(&state), ApiSetParams::default())
+            .await
+            .unwrap();
+        assert!(!file.exists());
     }
 
     /// `api.set` writes all its keys or none: a refused address leaves the port it came with

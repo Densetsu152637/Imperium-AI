@@ -58,10 +58,18 @@ export const closeAction = (dirty: boolean, confirming: boolean, fromKey = false
 /** Whether anything in the window is unsaved. */
 export const environmentDirty = (edits: Record<string, boolean>): boolean => Object.values(edits).some(Boolean);
 
-/** The worktree folder as typed, trimmed; empty means the environment has none of its own. */
-export const worktreeDirDraft = (saved: string | null | undefined, typed: string): { changed: boolean; value: string } => {
+/**
+ * The worktree folder override as typed, trimmed; empty means the environment has none of its
+ * own. With a remote runtime the override does not apply, so nothing typed counts as a change and
+ * nothing is sent (the window says so: `remoteWorktreeNotice`).
+ */
+export const worktreeDirDraft = (
+  saved: string | null | undefined,
+  typed: string,
+  remote = false,
+): { changed: boolean; value: string } => {
   const value = typed.trim();
-  return { changed: value !== (saved ?? ""), value };
+  return { changed: !remote && value !== (saved ?? ""), value };
 };
 
 /**

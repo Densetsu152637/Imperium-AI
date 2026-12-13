@@ -505,6 +505,10 @@ pub fn set_user_settings(
     writes: &[(&str, Json)],
     env: impl IntoIterator<Item = (String, String)>,
 ) -> Result<Vec<SettingState>, SetError> {
+    // Nothing to write: the file is not touched (or made).
+    if writes.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut edits = Vec::with_capacity(writes.len());
     for (key, value) in writes {
         let def = setting(key).ok_or_else(|| SetError::UnknownKey(key.to_string()))?;
@@ -680,7 +684,7 @@ pub fn move_legacy_worktree_dir(
     let settings = config.settings().map_err(unreadable)?;
     let effective = settings.worktrees.effective_location(&settings.sessions);
     let in_effect = settings.sessions.worktree_dir.is_some()
-        && settings.worktrees.location == crate::WorktreeLocation::InRepo;
+        && settings.worktrees.chosen_location() == crate::WorktreeLocation::InRepo;
     let custom_path = in_effect.then_some(effective.custom_path);
     let other_layer = |key: &str| {
         config
@@ -1669,6 +1673,36 @@ worktree_dir = 'relative'
     }
 
     /// Beside a chosen `worktrees.location` the old key has no effect: the move only removes it.
+    #[test]
+    fn moving_the_legacy_worktree_dir_beside_a_pending_custom_location_keeps_its_folder() {
+        // `location = "custom"` with no path yet counts as in-repo, so the old key still
+        // decides where worktrees go: it is in effect, and moving it keeps the same folders.
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            format!(
+                "[worktrees]\nlocation = 'custom'\n[sessions]\nworktree_dir = '{}'\n",
+                trees()
+            ),
+        )
+        .unwrap();
+        let effective = |paths: &Paths| {
+            let settings = load(paths, None, owned(&[])).unwrap().settings().unwrap();
+            settings.worktrees.effective_location(&settings.sessions)
+        };
+        let before = effective(&paths);
+        assert_eq!(before.location, crate::WorktreeLocation::Custom);
+        let report = move_legacy_worktree_dir(&paths, [], true).unwrap();
+        assert!(report.in_effect, "{report:?}");
+        assert!(report.custom_path.is_some(), "{report:?}");
+        let moved = move_legacy_worktree_dir(&paths, [], false).unwrap();
+        assert!(moved.moved);
+        assert_eq!(effective(&paths), before);
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(!text.contains("worktree_dir"), "{text}");
+    }
+
     #[test]
     fn moving_a_superseded_legacy_worktree_dir_only_removes_it() {
         let (_home, paths) = home();

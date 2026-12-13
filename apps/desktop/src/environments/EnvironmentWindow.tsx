@@ -297,7 +297,7 @@ export function EnvironmentWindow({
             ...(projectWorktrees !== (environment.project_worktrees ?? true)
               ? { project_worktrees: projectWorktrees }
               : {}),
-            ...(worktreeDirDraft(environment.worktree_dir, worktreeDir).changed
+            ...(worktreeDirDraft(environment.worktree_dir, worktreeDir, isRemote(runtime)).changed
               ? { worktree_dir: worktreeDir.trim() }
               : {}),
             ...(pet !== (environment.pet ?? "") ? { pet } : {}),
@@ -337,7 +337,7 @@ export function EnvironmentWindow({
     pet: pet !== (environment?.pet ?? ""),
     worktrees:
       projectWorktrees !== (environment?.project_worktrees ?? true) ||
-      worktreeDirDraft(environment?.worktree_dir, worktreeDir).changed,
+      worktreeDirDraft(environment?.worktree_dir, worktreeDir, isRemote(runtime)).changed,
     runtime: runtimeChanged || (creating && runtime.kind !== "local"),
     folders: creating && newFolders.length > 0,
     permissions: permissionsChanged,

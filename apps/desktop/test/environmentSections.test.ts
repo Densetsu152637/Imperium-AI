@@ -162,6 +162,16 @@ test("the worktrees folder is trimmed, and a change is only what differs from th
   assert.deepEqual(worktreeDirDraft("/work/trees", "/work/trees"), { changed: false, value: "/work/trees" });
   // Clearing the saved folder is a change to the empty value, which the daemon reads as "use the global one".
   assert.deepEqual(worktreeDirDraft("/work/trees", ""), { changed: true, value: "" });
+  // With a remote runtime the override does not apply: nothing typed is a change, or sent.
+  assert.deepEqual(worktreeDirDraft(null, "/work/trees", true), { changed: false, value: "/work/trees" });
+  assert.deepEqual(worktreeDirDraft("/work/trees", "", true), { changed: false, value: "" });
+});
+
+test("the update path sends the override only for a local runtime, as the notice says", () => {
+  const window = read("environments/EnvironmentWindow.tsx");
+  assert.match(window, /worktreeDirDraft\(environment\.worktree_dir, worktreeDir, isRemote\(runtime\)\)\.changed/);
+  assert.match(window, /worktreeDirDraft\(environment\?\.worktree_dir, worktreeDir, isRemote\(runtime\)\)\.changed/);
+  assert.match(window, /worktreeDir\.trim\(\) && !isRemote\(runtime\)/);
 });
 
 test("the environment window shows and sends the worktree folder override beside the existing-worktrees switch", () => {
