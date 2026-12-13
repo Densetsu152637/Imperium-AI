@@ -84,7 +84,7 @@ pub struct FilesListParams {
     /// List the entries the folder's `.gitignore` files hide (and `.git`), marked `ignored`;
     /// hidden by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[ts(optional)]
+    #[ts(as = "Option<bool>", optional)]
     pub show_ignored: bool,
 }
 
@@ -124,12 +124,12 @@ pub struct FileEntry {
     pub modified_ms: u64,
     /// A `.gitignore` file hides it (only listed when `show_ignored` is set).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[ts(optional)]
+    #[ts(as = "Option<bool>", optional)]
     pub ignored: bool,
     /// A link whose target is outside the root (or cannot be resolved inside it). The target is
     /// never listed or read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    #[ts(optional)]
+    #[ts(as = "Option<bool>", optional)]
     pub link_outside: bool,
 }
 
