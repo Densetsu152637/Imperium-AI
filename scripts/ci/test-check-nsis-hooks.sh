@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 bash scripts/ci/check-nsis-hooks.sh
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-grep -v 'ImperiumFreeBinary "imperium"$' apps/desktop/src-tauri/windows/hooks.nsh > "$work/hooks.nsh"
+grep -v 'ImperiumAside "imperium" \$ImperiumAside1$' apps/desktop/src-tauri/windows/hooks.nsh > "$work/hooks.nsh"
 if out="$(bash scripts/ci/check-nsis-hooks.sh "$work/hooks.nsh" 2>&1)"; then
   echo "the check passed hooks that leave imperium.exe unreplaced" >&2; exit 1
 fi
@@ -16,4 +16,13 @@ if out="$(bash scripts/ci/check-nsis-hooks.sh "$work/noverify.nsh" 2>&1)"; then
   echo "the check passed hooks that do not verify imperium-script.exe" >&2; exit 1
 fi
 grep -q 'verify the bundled imperium-script.exe' <<<"$out" || { echo "wrong failure: $out" >&2; exit 1; }
+grep -v 'ImperiumUndo "imperium"' apps/desktop/src-tauri/windows/hooks.nsh > "$work/norollback.nsh"
+if out="$(bash scripts/ci/check-nsis-hooks.sh "$work/norollback.nsh" 2>&1)"; then
+  echo "the check passed hooks without a rollback" >&2; exit 1
+fi
+grep -q 'roll back the bundled imperium.exe' <<<"$out" || { echo "wrong failure: $out" >&2; exit 1; }
+{ echo '!insertmacro ImperiumFreeAll'; cat apps/desktop/src-tauri/windows/hooks.nsh; } > "$work/unguarded.nsh"
+if out="$(bash scripts/ci/check-nsis-hooks.sh "$work/unguarded.nsh" 2>&1)"; then
+  echo "the check passed hooks that free binaries outside the guard" >&2; exit 1
+fi
 echo "check-nsis-hooks tests passed"

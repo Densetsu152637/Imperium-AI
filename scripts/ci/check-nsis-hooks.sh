@@ -12,16 +12,18 @@ mapfile -t bins < <(grep externalBin "$script" | grep -o 'binaries/[a-z-]*' | se
 [ "${#bins[@]}" -ge 3 ] || { echo "::error::found no sidecars in $script" >&2; exit 1; }
 
 status=0
-grep -q 'Rename "\$INSTDIR\\${name}.exe"' "$hooks" || {
-  echo "::error::$hooks does not rename a locked binary aside" >&2; status=1; }
+fail() { echo "::error::$hooks $1" >&2; status=1; }
+grep -q 'Rename "\$INSTDIR\\${name}.exe"' "$hooks" || fail "does not rename a locked binary aside"
+grep -q 'Abort ' "$hooks" || fail "does not abort when a binary cannot be freed"
+grep -q 'insertmacro ImperiumDeleteStale' "$hooks" || fail "does not remove leftover .stale copies"
 for bin in "${bins[@]}"; do
-  grep -q "insertmacro ImperiumFreeBinary \"$bin\"" "$hooks" || {
-    echo "::error::$hooks does not replace the bundled $bin.exe when it is running" >&2; status=1; }
-  grep -q "insertmacro ImperiumVerifyBinary \"$bin\"" "$hooks" || {
-    echo "::error::$hooks does not verify the bundled $bin.exe after install" >&2; status=1; }
+  grep -q "insertmacro ImperiumAside \"$bin\"" "$hooks" || fail "does not replace the bundled $bin.exe when it is running"
+  grep -q "insertmacro ImperiumUndo \"$bin\"" "$hooks" || fail "does not roll back the bundled $bin.exe when another cannot be freed"
+  grep -q "insertmacro ImperiumVerifyBinary \"$bin\"" "$hooks" || fail "does not verify the bundled $bin.exe after install"
 done
-grep -q 'Abort ' "$hooks" || {
-  echo "::error::$hooks does not abort when a binary cannot be freed" >&2; status=1; }
-grep -q 'insertmacro ImperiumDeleteStale' "$hooks" || {
-  echo "::error::$hooks does not remove leftover .stale copies" >&2; status=1; }
+# The sidecars are only touched over an existing install (inside the imperium-desktop.exe guard).
+guard="$(grep -nF 'FileExists} "$INSTDIR\imperium-desktop.exe"' "$hooks" | head -1 | cut -d: -f1 || true)"
+free="$(grep -n 'insertmacro ImperiumFreeAll' "$hooks" | head -1 | cut -d: -f1 || true)"
+{ [ -n "$guard" ] && [ -n "$free" ] && [ "$free" -gt "$guard" ]; } ||
+  fail "frees the binaries outside the existing-install guard"
 exit "$status"

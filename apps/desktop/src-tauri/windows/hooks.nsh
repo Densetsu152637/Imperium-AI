@@ -16,34 +16,71 @@
 ; the stale copies are deleted at the next install (or on reboot). scripts/ci/check-nsis-hooks.sh
 ; fails CI when a shipped binary is missing from this list.
 
-; Makes room for a new $INSTDIR\<name>.exe: deletes the old file, else renames it aside under the
-; first free name <name>.exe.stale, .stale1, ... (an earlier one may still be held by a client).
-; Aborts the install when the old file can be neither deleted nor renamed, so an update never
-; completes with the old binary in place.
-!macro ImperiumFreeBinary name
-  Push $R0
-  Push $R1
-  StrCpy $R1 0
-  Delete "$INSTDIR\${name}.exe"
+; Where each sidecar was renamed to: the suffix after ".stale" ("" for the plain name), or "!" when
+; it was not moved.
+Var ImperiumAside0
+Var ImperiumAside1
+Var ImperiumAside2
+
+; Renames $INSTDIR\<name>.exe to the first free <name>.exe.stale, .stale1, ... (an earlier copy
+; may still be held by a client) and records the suffix in <var>. Sets the error flag when the file
+; is there and cannot be moved. Nothing is deleted here, so a failed update can be rolled back.
+!macro ImperiumAside name var
+  StrCpy ${var} "!"
   ${If} ${FileExists} "$INSTDIR\${name}.exe"
     StrCpy $R0 ""
+    StrCpy $R1 0
     ${Do}
-      Delete "$INSTDIR\${name}.exe.stale$R0"
-      ClearErrors
-      Rename "$INSTDIR\${name}.exe" "$INSTDIR\${name}.exe.stale$R0"
-      ${IfNot} ${Errors}
-        ${Break}
+      ${IfNot} ${FileExists} "$INSTDIR\${name}.exe.stale$R0"
+        ClearErrors
+        Rename "$INSTDIR\${name}.exe" "$INSTDIR\${name}.exe.stale$R0"
+        ${IfNot} ${Errors}
+          StrCpy ${var} $R0
+          ${Break}
+        ${EndIf}
       ${EndIf}
       IntOp $R1 $R1 + 1
       ${If} $R1 > 20
-        MessageBox MB_OK|MB_ICONSTOP "${name}.exe is in use and cannot be replaced. Close programs running it (MCP clients, terminals) and run the update again." /SD IDOK
-        Abort "${name}.exe could not be replaced"
+        ${Break}
       ${EndIf}
       StrCpy $R0 $R1
     ${Loop}
-    Delete /REBOOTOK "$INSTDIR\${name}.exe.stale$R0"
-    DetailPrint "${name}.exe was in use; renamed the running copy aside."
+    ${If} ${var} == "!"
+      StrCpy $R2 "${name}.exe"
+    ${EndIf}
   ${EndIf}
+!macroend
+
+; Puts a sidecar renamed aside by ImperiumAside back under its own name.
+!macro ImperiumUndo name var
+  ${If} ${var} != "!"
+    Rename "$INSTDIR\${name}.exe.stale${var}" "$INSTDIR\${name}.exe"
+  ${EndIf}
+!macroend
+
+; Moves every shipped sidecar aside, or none: when one cannot be moved (a running program holds it
+; and an earlier stale copy blocks the rename), the ones already moved are put back, so the app
+; is not left without its daemon, and the install aborts with a message.
+!macro ImperiumFreeAll
+  Push $R0
+  Push $R1
+  Push $R2
+  StrCpy $R2 ""
+  !insertmacro ImperiumAside "imperium-core" $ImperiumAside0
+  ${If} $R2 == ""
+    !insertmacro ImperiumAside "imperium" $ImperiumAside1
+  ${EndIf}
+  ${If} $R2 == ""
+    !insertmacro ImperiumAside "imperium-script" $ImperiumAside2
+  ${EndIf}
+  ${If} $R2 != ""
+    !insertmacro ImperiumUndo "imperium-script" $ImperiumAside2
+    !insertmacro ImperiumUndo "imperium" $ImperiumAside1
+    !insertmacro ImperiumUndo "imperium-core" $ImperiumAside0
+    MessageBox MB_OK|MB_ICONSTOP "$R2 is in use and cannot be replaced. Close programs running it (MCP clients, terminals) and run the update again." /SD IDOK
+    Abort "$R2 could not be replaced"
+  ${EndIf}
+  Pop $R2
   Pop $R1
   Pop $R0
 !macroend
@@ -70,12 +107,10 @@
   nsExec::Exec 'taskkill /F /T /IM imperium-core.exe'
   nsExec::Exec 'taskkill /F /T /IM imperium-script.exe'
   nsExec::Exec 'taskkill /F /T /IM imperiumd.exe'
-  !insertmacro ImperiumFreeBinary "imperium-core"
-  !insertmacro ImperiumFreeBinary "imperium"
-  !insertmacro ImperiumFreeBinary "imperium-script"
-  !insertmacro ImperiumDeleteStale
   ; Only over an existing Imperium install, so a folder shared with other things is left alone.
   ${If} ${FileExists} "$INSTDIR\imperium-desktop.exe"
+    !insertmacro ImperiumFreeAll
+    !insertmacro ImperiumDeleteStale
     RMDir /r "$INSTDIR\mods"
     RMDir /r "$INSTDIR\pets"
     RMDir /r "$INSTDIR\policy"
