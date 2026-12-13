@@ -6,7 +6,7 @@
 // `?panel=<id>`: it connects to the daemon itself but shows only that panel. The main window
 // owns the layout and the list of detached panels; see panelWindows.ts.
 
-import { Check, PanelLeft, PanelRight, Plug, Plus, Puzzle, Settings } from "lucide-react";
+import { Check, PackageSearch, PanelLeft, PanelRight, Plug, Plus, Puzzle, Settings } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -169,6 +169,7 @@ import { EnvironmentWindow } from "./environments/EnvironmentWindow";
 import { setDoc, subscribeDoc } from "./shared/store";
 import { useDaemon } from "./shared/DaemonControl";
 import { ModelConfigDialog } from "./models/ModelConfigDialog";
+import { ModelBrowser } from "./models/browser/ModelBrowser";
 import { modelAliases, modelName, setModelAliases } from "./models/modelNames";
 import { hiddenSpecs } from "./models/modelPrefs";
 import { UpdateControl, useUpdates } from "./shared/UpdateControl";
@@ -312,6 +313,8 @@ export function App() {
   const [modelTable, setModelTable] = useState<ModelListResult | null>(null);
   // The Imperium Cloud model picker (opened from the Models panel).
   const [cloudPicker, setCloudPicker] = useState(false);
+  // The model browser (models/browser/ModelBrowser.tsx), opened from the titlebar.
+  const [showModelBrowser, setShowModelBrowser] = useState(false);
   const [localModels, setLocalModels] = useState<LocalModelListResult | null>(null);
   // Every view shows a model by its alias (modelNames.ts).
   useEffect(() => setModelAliases(modelTable?.models ?? [], localModels?.models ?? []), [modelTable, localModels]);
@@ -1836,6 +1839,14 @@ export function App() {
         <div className="titlebar-tools">
           <HelpMenu onTour={startTour} onSettings={(section) => { setSettingsRequest({ section }); setShowSettings(true); }} />
           <IconButton
+            icon={PackageSearch}
+            onClick={() => setShowModelBrowser((open) => !open)}
+            aria-expanded={showModelBrowser}
+            data-tour="models"
+            label="Model browser"
+            tooltip="Model browser: find and download models from Hugging Face"
+          />
+          <IconButton
             icon={Plug}
             onClick={() => setShowConnectors((open) => !open)}
             aria-expanded={showConnectors}
@@ -1965,6 +1976,9 @@ export function App() {
           onClose={() => setCloudPicker(false)}
           onAdded={refreshModels}
         />
+      )}
+      {showModelBrowser && (
+        <ModelBrowser client={client} listing={localModels} onClose={() => setShowModelBrowser(false)} onLocalChanged={refreshModels} />
       )}
       {modelDialog && (
         <ModelConfigDialog client={client} target={modelDialog} onClose={() => setModelDialog(null)} onSaved={refreshModels} />

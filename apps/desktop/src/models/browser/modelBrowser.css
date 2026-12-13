@@ -1,0 +1,179 @@
+/* Model browser: the dialog shell (dialog.css) made wider, the filter bar and results in its left
+   column, and the selected repository's variants table, controls and model card on the right. */
+
+.settings-window:has(.model-browser-detail) {
+  grid-template-columns: calc(320 * var(--px)) minmax(0, 1fr);
+  width: min(calc(1120 * var(--px)), 100%);
+}
+
+.model-browser-filters {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.model-browser-filter-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-1);
+}
+
+.model-browser-facts {
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+}
+
+.model-browser-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.model-browser-repo {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+}
+
+.model-browser-head,
+.model-browser-meta,
+.model-browser-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.model-browser-head {
+  justify-content: space-between;
+}
+
+.model-browser-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-sm);
+}
+
+.model-browser-link svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.model-browser-controls h3 {
+  margin: 0;
+  margin-right: auto;
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+}
+
+.model-browser-context {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+.model-browser-context input[type="range"] {
+  width: calc(160 * var(--px));
+  accent-color: var(--accent);
+}
+
+.model-browser-variants {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.table.model-browser-table {
+  font-size: var(--fs-md);
+}
+
+.table.model-browser-table td {
+  vertical-align: middle;
+}
+
+.table.model-browser-table tr.recommended {
+  background: var(--accent-soft);
+}
+
+.model-browser-variant {
+  margin-right: var(--sp-2);
+  font-family: var(--font-code);
+}
+
+.model-browser-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.model-browser-progress progress {
+  width: calc(72 * var(--px));
+}
+
+.model-browser-downloads {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: 0 var(--dialog-gutter) var(--sp-2);
+  padding: 0;
+  list-style: none;
+}
+
+.model-browser-downloads li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) calc(120 * var(--px)) auto auto;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+.model-browser-download-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-browser-off {
+  margin: 0 var(--dialog-gutter) var(--sp-2);
+}
+
+.model-browser-card h3 {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+}
+
+.model-card {
+  max-height: calc(420 * var(--px));
+  overflow: auto;
+  padding: var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-sunken);
+  font-size: var(--fs-md);
+  overflow-wrap: anywhere;
+}
+
+.model-card pre {
+  overflow: auto;
+}
+
+.model-card table {
+  border-collapse: collapse;
+}
+
+.model-card th,
+.model-card td {
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--border);
+}
+
+.model-browser-tags {
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
