@@ -11,9 +11,11 @@ gid="$(id -g)"
 
 if ! getent passwd "$uid" > /dev/null 2>&1 || ! getent group "$gid" > /dev/null 2>&1; then
   home="${HOME:-/home/imperium}"
-  umask 077
-  cp /etc/passwd /tmp/passwd
-  cp /etc/group /tmp/group
+  # These two files hold no secrets and the lookup must read them as any user, so they are 0644.
+  # The entrypoint creates nothing else; a secret created here would need its own `umask 077`
+  # in a subshell so the restriction does not leak into these files.
+  (umask 022 && cp /etc/passwd /tmp/passwd && cp /etc/group /tmp/group)
+  chmod 644 /tmp/passwd /tmp/group
   if ! getent passwd "$uid" > /dev/null 2>&1; then
     printf 'imperium-%s:x:%s:%s:Imperium:%s:/bin/bash\n' "$uid" "$uid" "$gid" "$home" >> /tmp/passwd
   fi
