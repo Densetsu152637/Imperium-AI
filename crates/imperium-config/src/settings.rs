@@ -1149,6 +1149,21 @@ pub struct EffectiveWorktreeLocation {
     pub custom_path: String,
 }
 
+impl EffectiveWorktreeLocation {
+    /// Where a worktree goes, for showing: `<repo>` and `<branch>` stand for the parts filled in
+    /// per worktree, and a custom template is shown as it is.
+    pub fn display_path(&self, data_dir: &Path) -> String {
+        match self.location {
+            WorktreeLocation::InRepo => "<repo>/.worktrees/<branch>".into(),
+            WorktreeLocation::Data => {
+                format!("{}/worktrees/<repo>-<hash>/<branch>", data_dir.display())
+            }
+            WorktreeLocation::Sibling => "<repo>/../<repo>.worktrees/<branch>".into(),
+            WorktreeLocation::Custom => self.custom_path.clone(),
+        }
+    }
+}
+
 /// `[worktrees]`: how git worktrees are made and cleaned up. Every key is the user's to set: an
 /// environment's `.imperium/config.toml` cannot change them. The defaults keep the behaviour
 /// from before the section existed.
@@ -1197,25 +1212,112 @@ impl WorktreeSettings {
     /// (`<worktree_dir>/<repo>/<branch>`). To put worktrees in the repository again, clear
     /// `sessions.worktree_dir`.
     pub fn effective_location(&self, sessions: &SessionSettings) -> EffectiveWorktreeLocation {
-        if self.location == WorktreeLocation::InRepo
+        let location = self.chosen_location();
+        if location == WorktreeLocation::InRepo
             && let Some(dir) = sessions
                 .worktree_dir
                 .as_ref()
                 .filter(|dir| !dir.as_os_str().is_empty())
         {
-            let dir = dir.to_string_lossy();
-            let dir = dir.trim_end_matches(['/', '\\']);
             return EffectiveWorktreeLocation {
                 location: WorktreeLocation::Custom,
-                custom_path: format!("{dir}/{MIGRATED_CUSTOM_SUFFIX}"),
+                custom_path: plain_folder_template(&dir.to_string_lossy()),
             };
         }
+        let custom_path = match location {
+            WorktreeLocation::Custom if !self.custom_path.contains(['{', '}']) => {
+                plain_folder_template(self.custom_path.trim())
+            }
+            WorktreeLocation::Custom => self.custom_path.trim().to_string(),
+            _ => String::new(),
+        };
         EffectiveWorktreeLocation {
-            location: self.location,
-            custom_path: self.custom_path.clone(),
+            location,
+            custom_path,
         }
     }
 
+    /// `location`, except that `custom` with no `custom_path` yet is a pending choice and
+    /// counts as the default `in-repo` (with no warning) until the path is set.
+    pub fn chosen_location(&self) -> WorktreeLocation {
+        if self.location == WorktreeLocation::Custom && self.custom_path.trim().is_empty() {
+            WorktreeLocation::InRepo
+        } else {
+            self.location
+        }
+    }
+
+    /// The warning for a `sessions.worktree_dir` that `location` supersedes: set alongside a
+    /// `location` other than the default, it no longer applies ([`Self::effective_location`]).
+    /// The key is kept; the warning names it so the user can remove it.
+    pub fn superseded_worktree_dir(&self, sessions: &SessionSettings) -> Option<String> {
+        let dir = sessions
+            .worktree_dir
+            .as_ref()
+            .filter(|dir| !dir.as_os_str().is_empty())?;
+        let location = self.chosen_location();
+        (location != WorktreeLocation::InRepo).then(|| {
+            format!(
+                "sessions.worktree_dir {} is superseded by worktrees.location = {:?} and has no \
+                 effect; remove it (Settings → Worktrees, or imperium config set \
+                 sessions.worktree_dir with no value)",
+                dir.display(),
+                location.as_str()
+            )
+        })
+    }
+
+    /// The folders that hold worktrees whatever the repository, for checks of where agents may
+    /// write: `<data>/worktrees` for `data`, and for `custom` (a migrated `sessions.worktree_dir`
+    /// included) the template's static part, up to the folder before its first placeholder.
+    /// `in-repo` and `sibling` put worktrees inside or beside each repository, so they name no
+    /// fixed folder. An environment's own worktree folder is not included: it is per environment.
+    pub fn worktree_roots(&self, sessions: &SessionSettings, data_dir: &Path) -> Vec<PathBuf> {
+        let effective = self.effective_location(sessions);
+        match effective.location {
+            WorktreeLocation::InRepo | WorktreeLocation::Sibling => Vec::new(),
+            WorktreeLocation::Data => vec![data_dir.join("worktrees")],
+            WorktreeLocation::Custom => template_root(&effective.custom_path).into_iter().collect(),
+        }
+    }
+}
+
+/// A plain folder (a `custom_path` without braces, or a migrated `sessions.worktree_dir`) as a
+/// template: `<folder>/{repo}/{branch}`, the folder kept as given apart from trailing separators.
+fn plain_folder_template(folder: &str) -> String {
+    let folder = folder.trim_end_matches(['/', '\\']);
+    format!("{folder}/{MIGRATED_CUSTOM_SUFFIX}")
+}
+
+/// The folder a `custom_path` template's worktrees all go under: the text before the first
+/// placeholder, cut back to its last path separator. `None` when nothing fixed is left.
+fn template_root(template: &str) -> Option<PathBuf> {
+    let fixed = template.split('{').next().unwrap_or_default();
+    let end = fixed.rfind(['/', '\\'])?;
+    let root = &fixed[..=end];
+    let trimmed = root.trim_end_matches(['/', '\\']);
+    // A root folder (`/` or `C:\`) keeps its separator.
+    let root = if trimmed.is_empty() || trimmed.ends_with(':') {
+        root
+    } else {
+        trimmed
+    };
+    Some(PathBuf::from(root))
+}
+
+impl WorktreeLocation {
+    /// The value as written in the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorktreeLocation::InRepo => "in-repo",
+            WorktreeLocation::Data => "data",
+            WorktreeLocation::Sibling => "sibling",
+            WorktreeLocation::Custom => "custom",
+        }
+    }
+}
+
+impl WorktreeSettings {
     /// Whether `prefix` can start a branch name: git accepts `<prefix>x` as a branch (the check
     /// `git check-ref-format --branch` makes), the folder made for the branch is a valid name
     /// on Windows too (no `"`, `<`, `>` or `|`, no part ending in a dot), and the prefix ends
@@ -1285,23 +1387,27 @@ impl WorktreeSettings {
     /// Checks `location = "custom"` and the `custom_path` template.
     fn validate_custom_path(&self) -> Result<(), String> {
         let custom = self.custom_path.trim();
-        if self.location == WorktreeLocation::Custom && custom.is_empty() {
-            return Err("worktrees.location = \"custom\" needs worktrees.custom_path".into());
+        // `location = "custom"` with no path yet is a pending choice, not an error: it resolves
+        // as `in-repo` ([`Self::chosen_location`]), so the two keys can be set in either order.
+        if custom.is_empty() {
+            return Ok(());
         }
-        if !custom.is_empty() && !Path::new(custom).is_absolute() {
+        if !Path::new(custom).is_absolute() {
             return Err(format!(
                 "worktrees.custom_path {custom:?} must be an absolute path"
             ));
         }
-        // Without one of these every worktree would be made at the same folder.
-        if !custom.is_empty()
+        // A plain folder (no braces) gets `/{repo}/{branch}` ([`plain_folder_template`]). A
+        // template without one of these would make every worktree at the same folder.
+        if custom.contains(['{', '}'])
             && !["{branch}", "{session}", "{task}"]
                 .iter()
                 .any(|placeholder| custom.contains(placeholder))
         {
             return Err(format!(
-                "worktrees.custom_path {custom:?} must contain {{branch}}, {{session}} or \
-                 {{task}}, so each worktree gets its own folder"
+                "worktrees.custom_path {custom:?} is a template without {{branch}}, {{session}} \
+                 or {{task}}, so every worktree would get the same folder: add one, or give a \
+                 plain folder (worktrees then go in <folder>/<repo>/<branch>)"
             ));
         }
         Ok(())
@@ -1439,6 +1545,74 @@ impl Default for OpenAiApiSettings {
             expose: Vec::new(),
         }
     }
+}
+
+impl OpenAiApiSettings {
+    /// The address `bind` listens on: an IP address (or `localhost`), and a loopback one unless
+    /// `allow_lan`. The one check of `bind` and `allow_lan`, for `config.set`, `api.set` and
+    /// the server itself.
+    pub fn listen_ip(bind: &str, allow_lan: bool) -> Result<std::net::IpAddr, String> {
+        use std::net::{IpAddr, Ipv4Addr};
+        let bind = bind.trim();
+        let ip = if bind.eq_ignore_ascii_case("localhost") {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            bind.parse::<IpAddr>().map_err(|_| {
+                format!(
+                    "api.openai_compatible.bind {bind:?} is not an IP address such as 127.0.0.1"
+                )
+            })?
+        };
+        if !ip.is_loopback() && !allow_lan {
+            return Err(format!(
+                "refusing to listen on {ip}: the API serves your models to anyone who has its \
+                 token, so it stays on this computer unless api.openai_compatible.allow_lan is set"
+            ));
+        }
+        Ok(ip)
+    }
+
+    /// Each exposed spec must be a hosted row of the model table: that is the opt-in being made.
+    pub fn check_expose(expose: &[String], models: &ModelSettings) -> Result<(), String> {
+        for spec in expose {
+            let row = models
+                .catalog
+                .iter()
+                .find(|entry| &entry.spec == spec)
+                .ok_or_else(|| format!("{spec} is not a row of the model table"))?;
+            let (endpoint, _) = row.spec.split_once(':').unwrap_or((&row.spec, ""));
+            if crate::is_local_endpoint(endpoint) {
+                return Err(format!(
+                    "{spec} is a local model; local models are served without being listed"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The check of a `llama-server` the user names (`runtime.llamacpp.custom_path`): an absolute
+/// path to a file on this machine whose name looks like a llama.cpp server. A filesystem check,
+/// so it runs when the value is written, never when the settings load.
+pub fn check_llama_server(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() || !path.is_file() {
+        return Err(format!(
+            "{} is not a file on this machine; choose the llama-server executable",
+            path.display()
+        ));
+    }
+    let name = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !name.contains("llama-server") && !name.contains("server") {
+        return Err(format!(
+            "{} does not look like llama-server; choose the llama-server executable from a \
+             llama.cpp build",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Media tools (see docs/09-media-generation.md).

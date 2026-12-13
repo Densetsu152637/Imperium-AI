@@ -177,6 +177,7 @@ method workspaces.move
 method workspaces.open
 method workspaces.where
 method worktrees.list
+method worktrees.location
 method worktrees.merge
 method worktrees.remove
 method worktrees.sync

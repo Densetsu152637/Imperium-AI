@@ -69,8 +69,9 @@ pub struct EnvironmentCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project_worktrees: Option<bool>,
-    /// Where this environment's sessions put their git worktrees, as `<folder>/<repo>/<branch>`
-    /// (an absolute path on this machine). Left out or empty: the global `sessions.worktree_dir`.
+    /// An override of where this environment's sessions put their git worktrees, as
+    /// `<folder>/<repo>/<branch>` (an absolute path on this machine; no `worktrees.custom_path`
+    /// templates). Left out or empty: the global `worktrees.*` (Settings → Worktrees) applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub worktree_dir: Option<String>,
@@ -128,8 +129,8 @@ pub struct EnvironmentUpdateParams {
     #[ts(optional)]
     pub project_worktrees: Option<bool>,
     /// Sets the folder this environment's sessions put their git worktrees in, for sessions
-    /// started afterwards; an empty path clears it, so the global `sessions.worktree_dir`
-    /// applies again.
+    /// started afterwards (an override of the global `worktrees.*`); an empty path clears it,
+    /// so `worktrees.*` (Settings → Worktrees) applies again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub worktree_dir: Option<String>,

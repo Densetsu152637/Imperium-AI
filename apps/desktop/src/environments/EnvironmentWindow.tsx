@@ -29,6 +29,7 @@ import {
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import type {
+  WorktreesLocationResult,
   EnvironmentInfo,
   PathPreset,
   PermissionSet,
@@ -47,7 +48,7 @@ import { Select } from "../components/Select";
 import { DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { Row, RowNote } from "../components/SettingsRow";
 import type { DaemonClient } from "@imperium/client";
-import { userCaller } from "../daemon/userCall";
+import { callAsUser, userCaller } from "../daemon/userCall";
 import { pickFolder } from "../daemon/connection";
 import {
   closeAction,
@@ -143,6 +144,7 @@ export function EnvironmentWindow({
   const [runtime, setRuntime] = useState(() => draftOf(environment?.runtime));
   const [projectWorktrees, setProjectWorktrees] = useState(environment?.project_worktrees ?? true);
   const [worktreeDir, setWorktreeDir] = useState(environment?.worktree_dir ?? "");
+  const [inheritedWorktreePath, setInheritedWorktreePath] = useState<string | null>(null);
   const [typedFolder, setTypedFolder] = useState("");
   const [pet, setPet] = useState(environment?.pet ?? "");
   const [installedPets, setInstalledPets] = useState<{ id: string; name: string }[]>([]);
@@ -180,6 +182,11 @@ export function EnvironmentWindow({
       ?.call<PermissionsResult>("permissions.get", {})
       .then((result) => live && setPresets(result.presets))
       .catch(() => {});
+    // Where worktrees go without this environment's override, for the override's placeholder.
+    if (client)
+      callAsUser<WorktreesLocationResult>(client, "worktrees.location", {})
+        .then((result) => live && setInheritedWorktreePath(result.path))
+        .catch(() => {});
     if (environment) {
       client
         ?.call<WorkspacesWhereResult>("workspaces.where", {})
@@ -290,7 +297,7 @@ export function EnvironmentWindow({
             ...(projectWorktrees !== (environment.project_worktrees ?? true)
               ? { project_worktrees: projectWorktrees }
               : {}),
-            ...(worktreeDirDraft(environment.worktree_dir, worktreeDir).changed
+            ...(worktreeDirDraft(environment.worktree_dir, worktreeDir, isRemote(runtime)).changed
               ? { worktree_dir: worktreeDir.trim() }
               : {}),
             ...(pet !== (environment.pet ?? "") ? { pet } : {}),
@@ -330,7 +337,7 @@ export function EnvironmentWindow({
     pet: pet !== (environment?.pet ?? ""),
     worktrees:
       projectWorktrees !== (environment?.project_worktrees ?? true) ||
-      worktreeDirDraft(environment?.worktree_dir, worktreeDir).changed,
+      worktreeDirDraft(environment?.worktree_dir, worktreeDir, isRemote(runtime)).changed,
     runtime: runtimeChanged || (creating && runtime.kind !== "local"),
     folders: creating && newFolders.length > 0,
     permissions: permissionsChanged,
@@ -607,6 +614,7 @@ export function EnvironmentWindow({
             onProjectWorktrees={setProjectWorktrees}
             worktreeDir={worktreeDir}
             onWorktreeDir={setWorktreeDir}
+            inheritedWorktreePath={inheritedWorktreePath}
             disabled={disabled}
             fixedLocal={builtin}
             testBlocked={creating ? "Create the environment first" : runtimeChanged ? "Save the runtime first" : null}

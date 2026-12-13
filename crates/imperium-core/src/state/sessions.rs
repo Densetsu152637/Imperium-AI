@@ -540,7 +540,7 @@ impl DaemonState {
     /// daemon started applies to the next worktree. No project's or environment's own
     /// `.imperium/config.toml` is read: they cannot change them. With no user file, or one that
     /// does not load, the settings the daemon started with stand in.
-    pub(super) fn worktree_settings(&self) -> imperium_config::Settings {
+    pub(crate) fn worktree_settings(&self) -> imperium_config::Settings {
         let fresh = crate::connectors::saved_settings(&self.paths);
         let current = self.settings();
         fresh.unwrap_or_else(|| (*current).clone())

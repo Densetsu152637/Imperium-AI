@@ -30,7 +30,8 @@ permissions?: PermissionSet,
  */
 project_worktrees?: boolean, 
 /**
- * Where this environment's sessions put their git worktrees, as `<folder>/<repo>/<branch>`
- * (an absolute path on this machine). Left out or empty: the global `sessions.worktree_dir`.
+ * An override of where this environment's sessions put their git worktrees, as
+ * `<folder>/<repo>/<branch>` (an absolute path on this machine; no `worktrees.custom_path`
+ * templates). Left out or empty: the global `worktrees.*` (Settings → Worktrees) applies.
  */
 worktree_dir?: string, };
