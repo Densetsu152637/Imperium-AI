@@ -2262,42 +2262,67 @@ on the card, checksum verification, and making the model the default after the d
 ## Model browser (implemented)
 
 The title bar's *Model browser* button (also *Open model browser* in the command palette, and
-*Find more models* on the Local models page) opens a modal for finding a model on the Hugging Face
-Hub and downloading it. Its layout follows the usual model-search window: the filters and results
-on the left, the selected repository on the right. It is `models/browser/` (rules in
-`browserModel.ts`, tested without a window).
+*Find more models* on the Local models page) opens a large sheet, about 90% of the window, for
+finding a model on the Hugging Face Hub and downloading it. It is laid out like a desktop
+model-search window, in Imperium's own styling: a list column of about 380 px on the left, the
+selected repository on the right, and no title row (the search box is at the top of the list and
+the close button in the top-right corner; `Dialog`'s `bare` variant). It is `models/browser/`
+(rules in `browserModel.ts`, tested without a window).
 
-- **Filters and results.** A search box, then *Format* (GGUF for llama.cpp, or safetensors for
-  vLLM), *Task* (any, text generation, vision, embeddings) and *Sort* (most downloaded, most liked,
-  trending, recently updated). Typing searches a moment later (`models.hf_search`, 40 results);
-  each result shows the repository, uploader, downloads, likes, parameters and when it last
-  changed, with *gated* and *recommended* badges.
-- **Recommended for this machine.** With the search box empty the list is `models.recommend`'s
-  ranking for chat at 8K context: each with its fit, variant, size and reason, and *unknown
-  publisher* when the uploader is not one Imperium knows.
-- **The repository.** Its facts, a note when it is gated (downloading needs a token whose account
-  accepted the terms: `imperium secret set huggingface`), then the variants (`models.hf_files`):
-  weights, KV cache, total and a fit badge (*GPU*, *GPU + experts in RAM (N layers)*, *partial
-  GPU*, *CPU*, *too large*) for each,
-  the recommended one highlighted (the recommendation's, else the daemon's default when it fits,
-  else the first that fits on the GPU), and *Download* with its progress in the row. A context
-  slider (2K up to the model's trained context, `context_trained`, when the daemon reports it)
-  and a KV cache type (*f16*, *q8_0*, *q4_0*) recompute the KV cache from the per-token figures
-  the daemon reports (full-attention layers per token, plus sliding-window layers up to their
-  window), and the total adds the runtime overhead. Every fit is worked out against the same
-  total memory budget the daemon uses, in the daemon's placement order (all on the GPU, then a
+- **Search and filters.** *Search models on Hugging Face*, then a compact row: *Format* (GGUF
+  for llama.cpp, or safetensors for vLLM), *Task* (any, text generation, vision, embeddings) and
+  *Sort* (*Best match*, *Most downloads*, *Most likes*, *Recently updated*). The Hub has no
+  relevance order the daemon passes on, so *Best match* is its trending score among the names that
+  match. Typing searches a moment later (`models.hf_search`, 40 results).
+- **Result cards.** Each card shows the repository's name without its owner in bold, the owner
+  under it, a line from its task and its useful tags (the format, licence, region and base-model
+  tags left out), and a row with a parameter-count chip, downloads, likes and when it last changed
+  (*3 days ago*), with a lock when it is gated and a *Recommended* marker when
+  `models.recommend` names it. The open card is highlighted. With the search box empty the list
+  is headed *Recommended for this machine*: `models.recommend`'s ranking for chat at 8K context,
+  one card per repository with its reason as the line. A new list opens its first card unless the
+  open one is in it. The list is a listbox: from the search box Down Arrow goes into it, Up and
+  Down Arrow (and Home and End) move the highlight, Enter opens it, and a click does both.
+- **The repository.** Its name, large, *by* its owner, chips for the parameters, the format, the
+  task, *gated* and *known publisher* (or *unknown publisher*, from the recommendation), and a
+  *Hugging Face* button that opens `https://huggingface.co/<owner>/<name>` in the browser (only
+  for a name of that shape). A note says when it is gated (downloading needs a token whose
+  account accepted the terms: `imperium secret set huggingface`).
+- **Download options.** At the top right of the header a split control: the main button names the
+  chosen quantisation, its size and *Download*; the chevron (*Download options*) opens a menu
+  listing every quantisation (`models.hf_files`) with its size and a compatibility line, a dot and
+  words in the fit's colour: *Full GPU offload possible* (green), *Full GPU offload, experts in
+  RAM (N layers)* (accent), *Partial GPU offload possible* (amber), *CPU only* (grey), *Likely too
+  large for this machine* (red). The recommended one (the recommendation's, else the daemon's
+  default when it fits, else the first that fits on the GPU) is marked *Recommended* and chosen
+  until another is. The menu is a listbox: Up and Down Arrow, Home and End move, Enter or Space
+  chooses, Esc closes it without closing the browser, a click outside closes it, and focus goes
+  back to the chevron. A quantisation that does not fit cannot be downloaded.
+- **Memory strip.** Under the header, and at the foot of the menu for the highlighted
+  quantisation: *Weights 16.5 GiB · KV cache 3.2 GiB at 64K (q8_0) · Runtime 1.5 GiB · Total 21.2
+  GiB*, with the context slider (2K up to the model's trained context, `context_trained`, when
+  the daemon reports it) and the KV cache type (*f16*, *q8_0*, *q4_0*); every compatibility line
+  follows them live. The KV cache is recomputed from the per-token figures the daemon reports
+  (full-attention layers per token, plus sliding-window layers up to their window), and the runtime
+  is the daemon's overhead at that context. Every fit is worked out against the same total memory
+  budget the daemon uses, in the daemon's placement order (all on the GPU, then a
   mixture-of-experts model's experts in RAM for the fewest first layers, then a layer split, then
-  the CPU; safetensors fit only all on the GPU, and only on Linux), so a longer context or a
-  larger cache type never improves the badge. A KV figure the daemon marks as an estimate says *estimate*; an
-  unknown one says *unknown*, and the daemon's fit stands. A variant that does not fit cannot be
-  downloaded.
-- **Model card.** `models.hf_card`, shown as Markdown with no HTML, no images fetched (their alt
-  text shows) and no live links (a link shows as text with its address), its front matter left
-  out, under a note that the uploader wrote it. It is untrusted text.
-- **Downloads.** Downloads running or failed show above the content whatever is selected, each
-  with its progress and *Cancel*, or *Dismiss* once it failed; they include ones started
-  elsewhere (`models.downloads`, then `models.download_progress`). A finished download refreshes
-  the model lists.
+  the CPU; safetensors fit only all on the GPU, and only on Linux), so a longer context or a larger
+  cache type never improves the line. A KV figure the daemon marks as an estimate says *estimate*;
+  an unknown one says *unknown*, is counted as a fifth of the weights as the daemon counts it, and
+  gets the plain fit (no expert split). A *Vision projector* box adds the projector when the
+  repository has one.
+- **Model card.** `models.hf_card` fills the rest of the pane and scrolls on its own, shown as
+  Markdown with no HTML, no images fetched (their alt text shows) and no live links (a link shows
+  as text with its address), its front matter left out, under a note that the uploader wrote it.
+  It is untrusted text.
+- **Downloads.** While the chosen quantisation downloads, the split control is its progress bar
+  with the percentage and *Cancel*; once it is done (or found among the local models) it says
+  *Downloaded* with *Open Local models*, which closes the browser and opens the model dialog's
+  Local models page. A failed download says why, with *Dismiss*. Downloads of other repositories,
+  running or failed, are listed at the foot of the list column with the same controls; they
+  include ones started elsewhere (`models.downloads`, then `models.download_progress`). A
+  finished download refreshes the model lists.
 - **Local models off.** While `models.local.enabled` is off the browser says nothing is downloaded
   and why, with *Turn on local models* (`config.set` through the app's own connection); searching
   and comparing still work, and *Download* stays disabled until they are on.
