@@ -148,7 +148,9 @@ def test_a_closed_broker_fails_requests_and_waits(broker):
         client.request("spawn")
 
 
-def test_a_timed_out_request_closes_the_client_so_a_late_reply_is_never_misread(broker, monkeypatch):
+def test_a_timed_out_request_closes_the_client_so_a_late_reply_is_never_misread(
+    broker, monkeypatch
+):
     fake, client = broker
     monkeypatch.setattr("imperium_cas.broker.REPLY_TIMEOUT", 0.2)
     fake.alive.add("w9")
