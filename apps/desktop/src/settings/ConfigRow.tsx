@@ -2,7 +2,7 @@
 
 import { useEffect, useState, type ReactNode } from "react";
 import type { ConfigEntry } from "@imperium/protocol";
-import { Badge } from "../components/Badge";
+import { Badge } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
 import { Switch as Toggle } from "../components/Switch";

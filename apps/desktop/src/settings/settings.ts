@@ -190,7 +190,7 @@ const DENSITY_SPACE: Record<Density, number> = { compact: 0.7, comfortable: 1, s
 
 /**
  * Accent colours, in hue order for the swatch grid: the dark-theme fill the swatch shows. Every accent
- * has a dark and a light value in styles/tokens.css, selected with `data-accent` on the root element.
+ * has a dark and a light value in packages/ui styles/tokens.css, selected with `data-accent` on the root element.
  */
 export const ACCENTS: Record<Accent, { label: string; base: string }> = {
   cyan: { label: "Cyan", base: "#1fb2c8" },
@@ -224,7 +224,7 @@ export function resolvedTheme(theme: Theme): "light" | "dark" {
 /** Stops following the operating system's theme (set while the setting is "system"). */
 let stopFollowingSystem: (() => void) | null = null;
 
-/** Sets `data-theme` on the root, which styles/tokens.css keys the light tokens on. */
+/** Sets `data-theme` on the root, which packages/ui styles/tokens.css keys the light tokens on. */
 function applyTheme(theme: Theme): void {
   const root = document.documentElement;
   root.dataset.theme = resolvedTheme(theme);

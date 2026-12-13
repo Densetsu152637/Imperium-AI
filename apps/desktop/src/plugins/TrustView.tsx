@@ -8,7 +8,7 @@
 import { ArrowLeft, ShieldAlert } from "lucide-react";
 import { useEffect, useRef } from "react";
 import type { PluginPreview } from "@imperium/protocol";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Spinner } from "../components/LoadingState";
 import { plain } from "./model";
 import { isUpToDate, needsApproval, runLines, type ApproveAction, type RunDiff } from "./trust";

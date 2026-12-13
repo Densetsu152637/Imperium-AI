@@ -8,7 +8,7 @@ import { useState } from "react";
 import type { EnvironmentRuntime, RuntimeTestResult } from "@imperium/protocol";
 
 import { Field } from "../components/Field";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
 import { Switch } from "../components/Switch";

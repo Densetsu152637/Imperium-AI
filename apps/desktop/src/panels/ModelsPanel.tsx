@@ -7,10 +7,8 @@ import { useMemo, useState } from "react";
 
 import type { ModelListResult, ModelRow } from "@imperium/protocol";
 
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
 import { isCloudSpec } from "../models/cloudCatalogue";
 import { arrangeModels, markOf } from "../models/modelPrefs";
 import { useModelMarks } from "../settings/settings";

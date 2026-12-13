@@ -16,12 +16,10 @@ import type {
 } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
-import { Badge } from "../components/Badge";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { Dialog } from "../components/Dialog";
-import { EmptyState } from "../components/EmptyState";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { callAsUser } from "../daemon/userCall";
 import { MergeDialog } from "../sessions/MergeDialog";
 import { actionsFor, distance, folderName, formatBytes, groupByRepo, holdsWork, ownerLabel, shortRepo } from "../worktrees/model";

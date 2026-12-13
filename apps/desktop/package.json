@@ -20,15 +20,14 @@
     "@tauri-apps/plugin-notification": "2.4.0",
     "lucide-react": "1.61.0",
     "react": "19.3.1",
-    "react-dom": "19.3.1",
-    "react-markdown": "^10.1.0",
-    "remark-gfm": "^4.0.1"
+    "react-dom": "19.3.1"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",
     "@imperium/client": "workspace:*",
     "@imperium/mod-sdk": "workspace:*",
     "@imperium/protocol": "workspace:*",
+    "@imperium/ui": "workspace:*",
     "@playwright/test": "1.65.2",
     "@tauri-apps/cli": "2.12.4",
     "@types/node": "26.6.11",

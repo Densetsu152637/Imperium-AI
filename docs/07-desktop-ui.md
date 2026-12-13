@@ -156,7 +156,7 @@ several runs (around tool calls) are separate rows. A run whose `thinking_finish
 (the daemon died) is closed when its turn ends, fails or pauses, or the next turn starts: it reads
 *Thought for N seconds* from the fragments' own timestamps (`at_ms`, so a replayed session and the
 time shown after reopening do not use this window's clock), or plainly *Thought* when it has none
-(`packages/client/src/sessions/thinking.ts`, `components/ThinkingBlock.tsx`).
+(`packages/client/src/sessions/thinking.ts`, `packages/ui/src/components/ThinkingBlock.tsx`).
 
 ### Tool calls (implemented)
 
@@ -177,7 +177,7 @@ kind count as *used 2 other tools*, or *Used 4 tools* when none has one). While 
 runs the line shows a spinner and the latest running call's summary; once all have ended it
 shows a cross when any failed, otherwise a check. Opening it lists the calls as the rows above,
 each still opening on its own. A lone call stays its own row. A subagent's log folds its calls the same way, and a session search hit on a folded call lands on its group's
-line (`packages/client/src/sessions/toolCalls.ts`, `components/ToolGroup.tsx`).
+line (`packages/client/src/sessions/toolCalls.ts`, `packages/ui/src/components/ToolGroup.tsx`).
 
 ### Free scroll while streaming (implemented)
 
@@ -380,7 +380,8 @@ store, panel windows and the icon registry), beside `panels/`, `components/`, `l
 `models/spec.ts` by `modelSpec.test.ts`); only those files are loaded by the tests.
 
 **Stylesheets (implemented):** `main.tsx` imports `styles/index.css`, which imports one file per
-surface in cascade order: `tokens.css` (every custom property set on the root, dark and light),
+surface in cascade order (`tokens.css` and `palette.css` live in `packages/ui/src/styles/`, the
+shared package, and `index.css` imports them from `@imperium/ui`): `tokens.css` (every custom property set on the root, dark and light),
 `base.css` (the page, element defaults, reduced motion and the keyframes), `dialog.css` (the dialog
 shell, its navigation, menus and the floating lists of `Select`), `shell.css` (title bar, columns,
 panel headers, sheets, the panel editor, the connect screen), `sidebar.css`, `palette.css`,
@@ -394,7 +395,7 @@ beat or lose to one in another file is placed to keep that order. Only `tokens.c
 properties on the root; a rule may still set its own local ones (`--tile` on a project icon,
 `--ctx-color` on a context segment, `--switch-pad` on a switch). `models/modelConfig.css` belongs to
 the model configuration dialog, which imports it before `styles/index.css` loads.
-`test/styleTokens.test.ts` holds every stylesheet except `tokens.css` to zero literal colours,
+`test/styleTokens.test.ts` holds every stylesheet (the package's included) except `tokens.css` to zero literal colours,
 font sizes, font weights, radii, shadows, durations and z-indexes, fails on a custom property set
 on the root outside `tokens.css`, on a `var(--name)` that nothing defines, and on a native
 `<select>` in a component.
@@ -789,7 +790,7 @@ use it.
 
 **Theme (implemented):** Settings → Appearance → Theme picks System (the default, following the
 operating system and its changes), Light, or Dark. `settings/settings.ts` sets `data-theme` on the root
-element and `styles/tokens.css` keys the light tokens on `:root[data-theme="light"]`; the command
+element and `packages/ui/src/styles/tokens.css` keys the light tokens on `:root[data-theme="light"]`; the command
 palette's *Switch to light/dark theme* flips it. Mod panels pick up the tokens when they open.
 
 **Mod frames (implemented):** a mod panel's sandboxed frame is built with the tokens and the theme
@@ -809,7 +810,7 @@ the others; a very crowded room cannot guarantee it, and pets that walk past eac
 overlap briefly.
 
 **Tokens (implemented):** every colour, size, radius, shadow, duration and layer in the app's CSS
-comes from `styles/tokens.css`; components never use a raw value. Lengths derive from one unit,
+comes from `packages/ui/src/styles/tokens.css`; components never use a raw value. Lengths derive from one unit,
 `--px` (one CSS pixel at 100 % UI scale, because `html` is `15px * --ui-scale`), so Settings →
 Appearance → UI scale zooms everything. Spacing, row and control heights also multiply by
 `--space-scale` (density). Values below are at 100 % and comfortable density.
@@ -937,7 +938,7 @@ click away, never removed.
   Settings → Notifications plays its three sounds from one *Play* menu.
 - **Tokens:** control heights (`--control-h`, `--control-h-sm`), paddings, icon sizes (`--icon`,
   `--icon-sm`) and type steps (`--fs-xs`, `--fs-sm`, `--fs-md`) are shared custom properties in
-  `styles/tokens.css`; `.icon-only`, `.small`, `.panel-tool`, and `.row-tool` buttons use them instead
+  `packages/ui/src/styles/tokens.css`; `.icon-only`, `.small`, `.panel-tool`, and `.row-tool` buttons use them instead
   of one-off sizes.
 
 Every moved action keeps its accessible name: menu buttons follow the WAI-ARIA menu button

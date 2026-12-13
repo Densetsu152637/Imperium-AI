@@ -9,7 +9,7 @@ import { useId, useState, type FormEvent, type ReactNode } from "react";
 import type { LocalModelListResult, ModelAddEndpointResult } from "@imperium/protocol";
 
 import { Field } from "../components/Field";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Spinner } from "../components/LoadingState";
 import type { DaemonClient } from "@imperium/client";
 import { pickFolder } from "../daemon/connection";

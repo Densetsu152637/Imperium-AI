@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ConfigDescribeResult, EnvironmentInfo, LocalModelRow, ModelRow } from "@imperium/protocol";
 
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
 import type { DaemonClient } from "@imperium/client";

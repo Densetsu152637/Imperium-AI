@@ -4,12 +4,10 @@
 import { Library, Plus, RefreshCw, Trash } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import type { MarketplaceInfo } from "@imperium/protocol";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { Field } from "../components/Field";
 import { IconButton } from "../components/IconButton";
 import { LoadingState, Spinner } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { marketplaceSummary, plain, type Draft } from "./model";
 
 export function MarketplacesView({

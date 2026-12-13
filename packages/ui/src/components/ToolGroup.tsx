@@ -5,8 +5,8 @@
 import { useState } from "react";
 
 import { type ToolEntry, describeToolRun, toolRunState } from "@imperium/client";
-import { ToolCall } from "./ToolCall";
-import { ToolState } from "./ToolState";
+import { ToolCall } from "./ToolCall.tsx";
+import { ToolState } from "./ToolState.tsx";
 
 export function ToolGroup({ calls }: { calls: ToolEntry[] }) {
   // The rows render only while open, so a long run of calls stays one line.

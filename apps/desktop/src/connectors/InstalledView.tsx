@@ -5,12 +5,10 @@
 import { CircleAlert, CircleCheck, KeyRound, LogIn, LogOut, Pencil, Plug, Plus, Puzzle, RefreshCw, Sparkles, Trash, X } from "lucide-react";
 import { useState } from "react";
 import type { CatalogServer, McpListResult, McpServerInfo, McpStatus, PluginInfo } from "@imperium/protocol";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { LoadingState, Spinner } from "../components/LoadingState";
 import { Menu } from "../components/Menu";
-import { Notice } from "../components/Notice";
 import { Switch } from "../components/Switch";
 import { installedByAgent, sourceLabel } from "../settings/configChanges";
 import { ConnectorIcon } from "./connectorIcons";
