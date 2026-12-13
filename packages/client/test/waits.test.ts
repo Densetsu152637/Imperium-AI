@@ -186,6 +186,8 @@ test("every residency reason has one sentence; failed moves and unknown models f
   assert.equal(said({ reason: "gpu_rule" }), "Making room on the GPU for Qwen…");
   assert.equal(said({ action: "resize_pool", reason: "grow" }), "Restarting Qwen with a larger context pool…");
   assert.equal(said({ reason: "promote" }), "Moving Qwen onto the GPU…");
+  assert.equal(said({ reason: "experts_to_ram" }), "Restarting Qwen with more of its experts in RAM, so its larger context fits on the GPU…");
+  assert.equal(said({ reason: "experts_to_gpu" }), "Restarting Qwen with its experts back on the GPU…");
   assert.equal(said({ reason: "config" }), "Restarting Qwen with its new settings…");
   assert.equal(said({ action: "restore_slot", reason: "resume" }), "Bringing Qwen back for this agent…");
   assert.equal(said({ reason: "brand_new" }), "Brand new…");

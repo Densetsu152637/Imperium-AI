@@ -2266,16 +2266,18 @@ on the left, the selected repository on the right. It is `models/browser/` (rule
   publisher* when the uploader is not one Imperium knows.
 - **The repository.** Its facts, a note when it is gated (downloading needs a token whose account
   accepted the terms: `imperium secret set huggingface`), then the variants (`models.hf_files`):
-  weights, KV cache, total and a fit badge (*GPU*, *partial GPU*, *CPU*, *too large*) for each,
+  weights, KV cache, total and a fit badge (*GPU*, *GPU + experts in RAM (N layers)*, *partial
+  GPU*, *CPU*, *too large*) for each,
   the recommended one highlighted (the recommendation's, else the daemon's default when it fits,
   else the first that fits on the GPU), and *Download* with its progress in the row. A context
-  slider (2K to 128K, stopping at a trained context below 8K) and a KV cache type (*f16*, *q8_0*,
-  *q4_0*) recompute the KV cache from the per-token figures the daemon reports (full-attention
-  layers per token, plus sliding-window layers up to their window), and the total adds about
-  512 MiB for the runtime. At the daemon's own figures (its context, f16) the daemon's fit is
-  shown; elsewhere it is worked out with the daemon's rules for the runtime (GGUF can split across
-  GPU and RAM or run on the CPU; safetensors fit only all on the GPU, and only on Linux) against
-  this machine's VRAM and RAM. A KV figure the daemon marks as an estimate says *estimate*; an
+  slider (2K up to the model's trained context, `context_trained`, when the daemon reports it)
+  and a KV cache type (*f16*, *q8_0*, *q4_0*) recompute the KV cache from the per-token figures
+  the daemon reports (full-attention layers per token, plus sliding-window layers up to their
+  window), and the total adds the runtime overhead. Every fit is worked out against the same
+  total memory budget the daemon uses, in the daemon's placement order (all on the GPU, then a
+  mixture-of-experts model's experts in RAM for the fewest first layers, then a layer split, then
+  the CPU; safetensors fit only all on the GPU, and only on Linux), so a longer context or a
+  larger cache type never improves the badge. A KV figure the daemon marks as an estimate says *estimate*; an
   unknown one says *unknown*, and the daemon's fit stands. A variant that does not fit cannot be
   downloaded.
 - **Model card.** `models.hf_card`, shown as Markdown with no HTML, no images fetched (their alt
@@ -2329,7 +2331,9 @@ header and the settings. A local model's groups:
 - *Context and memory*: max context per agent (a number of tokens or *auto*, offered in the field's
   list; the placeholder shows the sized ceiling, such as *auto (131072)*), KV pool tokens (empty:
   starts small and grows on demand; a number fixes it), slots, K and V cache types (`q8_0` about
-  halves the KV memory), flash attention and max GPU layers;
+  halves the KV memory), flash attention, max GPU layers and *Experts in RAM* (`cpu_moe_layers`:
+  default, *Auto*, *Off* or a number of layers whose experts stay in RAM; mixture-of-experts GGUF
+  models only, shown in the memory estimate as an *Experts in RAM* row);
 - *Speed: speculative decoding*: *Draft model* (the field lists the other installed llama.cpp
   models; with a draft set, *Draft max tokens*, *Draft min tokens* (0 or more, at most the maximum
   in effect) and *Draft GPU layers* (empty is llama.cpp's `auto`) become editable);

@@ -187,6 +187,10 @@ export function residencyText(move: ModelResidency, model: string, name: (id: st
       return `Restarting ${model} with a smaller context pool…`;
     case "promote":
       return `Moving ${model} onto the GPU…`;
+    case "experts_to_ram":
+      return `Restarting ${model} with more of its experts in RAM, so its larger context fits on the GPU…`;
+    case "experts_to_gpu":
+      return `Restarting ${model} with its experts back on the GPU…`;
     case "config":
       return `Restarting ${model} with its new settings…`;
     case "resume":
