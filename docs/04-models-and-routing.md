@@ -66,7 +66,8 @@ paths are later work.
 ## Setting up models from the app
 
 **Implemented:** everything needed to use models already on disk is available over the protocol,
-the desktop's Local models panel and Settings → Models, where model folders are added
+the desktop's Local models page (the model dialog, from the title bar's *Local models* button)
+and Settings → Models, where model folders are added
 ([07](07-desktop-ui.md#setting-up-models-implemented)), and the CLI. Each change is written to the user's `config.toml` through the settings table and applied to
 the running daemon at once; the configuration layers kept for later model-settings saves are
 read again, so such a save never brings an old value back.
@@ -171,8 +172,9 @@ imperium models cancel dl-1
   `DownloadJob` whose `job_id` the `models.download_progress` notifications carry (file,
   bytes done and total, `state` of `running`, `done`, `failed` with a `message`, or
   `cancelled`). `models.downloads` lists jobs since the daemon started;
-  `models.download_cancel` (`job_id`) stops one. The desktop's Local models panel has the same
-  form, with progress bars.
+  `models.download_cancel` (`job_id`) stops one. The desktop's
+  [model browser](07-desktop-ui.md#model-browser-implemented) and Local models page start
+  downloads and show their progress.
 
 ### Searching, recommending and model cards (implemented)
 
@@ -429,7 +431,7 @@ llama.cpp has no updater of its own, so Imperium updates it, only when the user 
   the pinned one) from GitHub's API: at most once a day (the answer is kept in
   `<data>/runtimes/llama.cpp/update-check.json`), only while local models are on, and not at
   all with `runtime.llamacpp.check_updates` off (a user's own `force` still asks). A failed
-  check is not repeated for an hour. `imperium runtime status` and the Local models panel then
+  check is not repeated for an hour. `imperium runtime status` and the Local models page then
   show *update available: bNNNNN* with the download's size and where it would go. A check
   downloads nothing, and an update is never started by a check, by opening the app, or by a
   model load.
@@ -531,8 +533,8 @@ never does:
   session footer's model select, its context meter (which shows the breakdowns turns already
   produced), onboarding's model lists, `runtime.status`, and the resource monitor only read
   what the supervisor knows.
-- **Loading on purpose:** `models.test` (the *Test* button in onboarding and the local models
-  panel) loads the model to send it one prompt, and `session.control` `compact` asks the
+- **Loading on purpose:** `models.test` (the *Test* button in onboarding and the Local models
+  page) loads the model to send it one prompt, and `session.control` `compact` asks the
   session's model for a summary at once.
 
 **Implemented (stage 2c):** one loaded local model serves many sessions at once. The daemon has
@@ -565,7 +567,7 @@ reuses the same `llama-server`. What changed is how long a slot is held:
   first-come, first-served, for at most `max_wait_s` (stage 2d; default 600 s), after which the
   call fails. A call is never rejected for lack of slots or pool: it queues in Imperium, per
   model. `models.local`,
-  `imperium models local`, and the desktop's Local models panel show each loaded model's slots in
+  `imperium models local`, and the desktop's Local models page show each loaded model's slots in
   use and `queued` (calls waiting), and each `model_call_completed` event carries `queue_wait_ms`,
   the time that call waited for a slot or for room to load its model, not counting the load, a
   swap-out, or a slot restore (`duration_ms` and the time to first token start after it; absent
@@ -757,7 +759,7 @@ model and the machine allow (`imperium-local/src/context.rs`):
   used to start with 5 of 36 layers on the GPU; it now starts with all 36 and about 133k
   tokens). Only when the weights and that minimum do not fit are layers split between GPU and
   RAM as before; `max_gpu_layers` and a CPU-lane pin are respected (the pool then fits what
-  those placements leave). The Local models panel shows the layers on the GPU (*36/36 layers on
+  those placements leave). The Local models page shows the layers on the GPU (*36/36 layers on
   GPU*) and says when the rest run on the CPU.
 - **Slots are not reservations.** With `--kv-unified` every sequence takes cells from the one
   pool as it needs them, so `--parallel` itself costs almost nothing (a little per-slot state).
@@ -1886,12 +1888,12 @@ app's session view, `imperium chat`); there is no protocol change.
 Local models (llama.cpp, vLLM) are **off until the user turns them on**. Nothing local is
 downloaded, installed, started or chosen by routing before that; hosted models work as before. The
 local models, the runtimes and the house-model choices stay visible in every configuration surface
-(the desktop's Local models and Models panels and Settings, `imperium config`, `imperium models`),
+(the desktop's Local models page, Models panel and Settings, `imperium config`, `imperium models`),
 shown as *off*, so they can be set up first.
 
 Two levels, and a local model runs only when both are on:
 
-- **Global switch** `models.local.enabled` (Settings → Local models; `imperium config set
+- **Global switch** `models.local.enabled` (the switch on the desktop's Local models page; `imperium config set
   models.local.enabled true`; applied at once, no restart). Unset means off. So that existing
   setups keep working, the daemon runs a **one-time migration** at its first start of the
   version that introduced the switch: with `models.local.enabled` unset in every layer, it
@@ -1926,7 +1928,7 @@ While the switch is off, `models.download`, `runtime.install`, `runtime.update`,
 `runtime.check_update` and `runtime.update_external` (and `imperium models pull`,
 `imperium runtime install`, `imperium runtime update`, `imperium runtime vllm setup`) are refused
 with a message saying how to turn local models on, and the daemon never installs or updates a
-runtime by itself, so opening the Local models panel downloads nothing. A resumed session whose
+runtime by itself, so opening the Local models page downloads nothing. A resumed session whose
 model is local does not start it while the switch is off: it is restored without a model (its
 messages wait, as for a session that never had one), keeps the recorded model for when local
 models are on again, and its subagents route over hosted models only.
@@ -1940,7 +1942,7 @@ the user decides; an agent's `imperium runtime install|update|use` and `imperium
 setup` always ask the person); turning it off, `unset` and reading stay open to
 agents.
 
-`models.rescan` (protocol 0.70; `imperium models folders rescan`; the Local models panel's
+`models.rescan` (protocol 0.70; `imperium models folders rescan`; the Local models page's
 Rescan button) scans `models.folders` and the download folder again and returns the listing with
 `found` (how many models), `added` and `removed` (ids that appeared or went since the last scan).
 A plain `models.local` only reads the last scan, so a file dropped into a folder is not found by

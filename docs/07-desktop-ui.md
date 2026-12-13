@@ -915,8 +915,9 @@ click away, never removed.
   Header actions are small icon-only buttons with an `aria-label` and tooltip: *+* for New
   environment and New session (beside the Sessions sort), the sliders for *Configure models*.
 - **Title bar:** a flat strip with the wordmark (the one place the chrome gradient stays), the
-  connection state and the version; Connectors, Plugins, the panel editor toggle and Settings are one group of
-  `IconButton`s, each with a tooltip that also shows on keyboard focus. A project layout is marked
+  connection state and the version; the [model browser](#model-browser-implemented), *Local models*
+  (the [model configuration dialog](#model-configuration-dialog-implemented) on its Local models
+  page), Connectors, Plugins, the panel editor toggle and Settings are one group of `IconButton`s, each with a tooltip that also shows on keyboard focus. A project layout is marked
   with an accent `Badge`.
 - **Launch focus:** once the panels have rendered, the app asks for document focus and moves it to
   the app's root element (`useLaunchFocus` in `shared/useWindows.ts`) unless a field already has it,
@@ -950,7 +951,8 @@ windows; pressing it again closes it. It is the shared `Dialog` (one column, no 
 top of the window) with one search box over:
 
 - **Actions:** new session, new session in each environment, new environment, Open Settings,
-  Open Connectors, Open Plugins, Configure models, switch to the light or dark theme, check for updates, and
+  Open Connectors, Open Plugins, Configure models (the model table), Open Local models, Open model browser,
+  switch to the light or dark theme, check for updates, and
   for the open session: compact the conversation, archive or unarchive, pin or unpin. Mods'
   own commands are listed here too, titled `Mod <mod name>: <title>` (the name cleaned to one line of at most
   80 characters) so they cannot pose as the app's own, while the mod is on and one
@@ -963,7 +965,7 @@ top of the window) with one search box over:
   (`session.control` `set_model`, as the model selector does); favourites first, hidden models
   left out ([favourite and hidden models](#environments-and-sessions-implemented)).
 - **Panels:** open a closed panel, close or detach a docked one, show or dock a detached one
-  (the Usage and Local models panels among them; mod panels too).
+  (the Usage panel among them; mod panels too).
 - **Settings:** every section by name (*Settings: Budgets*, *Settings: Keyboard*, …), opened
   directly.
 
@@ -1052,8 +1054,8 @@ title at `--fs-lg`; the highlight is a `--radius` ring in `--focus` and the dimm
 - **No network and no library.** The tour is `src/tour/Tour.tsx` (the card and highlight, on the
   app's theme tokens) over `src/tour/tourSteps.ts` (the steps and pure logic); it adds no dependency.
 - **Declarative steps.** `TOUR_STEPS` in `tour/tourSteps.ts` is a list of `{ id, title, body, target? }`,
-  where `target` is a CSS selector (panels have `data-panel`, and the title bar's Edit layout and
-  Settings buttons `data-tour`). A step whose target is not on screen (no session open for the
+  where `target` is a CSS selector (panels have `data-panel`, and the title bar's Model browser,
+  Edit layout and Settings buttons `data-tour`). A step whose target is not on screen (no session open for the
   composer, a closed or detached panel) is skipped, in both directions, and the step counter counts
   only the steps that can be shown. Adding a step is adding an entry. The highlight follows its element as the window or any
   container scrolls or the layout changes, and a step whose element goes away is dropped.
@@ -1669,7 +1671,7 @@ values while loaded), such as *Q4_K_M · 256k ctx · up to 128k/agent (auto) · 
 36/36 layers GPU · 3.1 GB VRAM · llama.cpp*, *22/48 layers GPU · 9.8 GB VRAM + 11.2 GB RAM* when
 it would split, or *CPU · 6.2 GB RAM* on the CPU lane. The context meter below the input measures
 a local model's conversation against that per-agent ceiling, so compaction starts near the
-ceiling, not near the current reservation. The Local models panel shows the layers on the GPU
+ceiling, not near the current reservation. The Local models page shows the layers on the GPU
 (*36/36 layers on GPU*), says when the rest run on the CPU, and when a fixed KV pool was cut to
 fit the GPU. A local model that cannot run here (a vLLM folder off Linux, or on Windows before `imperium runtime vllm setup --wsl`) is
 listed but cannot be chosen. The new-session composer's model list is the same.
@@ -1677,10 +1679,10 @@ listed but cannot be chosen. The new-session composer's model list is the same.
 **Imperium Cloud model picker (implemented):** the Models panel's cloud button opens a picker over the catalogue of Imperium Cloud models. The daemon fetches the catalogue only while signed in (signed out the picker says so and nothing is asked of the cloud), each time the picker opens and otherwise at most once an hour, and keeps it in `<data>/cloud/catalogue.json`; if a refresh fails the last catalogue is shown with the reason. Each model shows its context window, its prices per million tokens in the account's currency with `A$` or `US$` (never a bare `$`; the daemon formats them, the app formats no amount), its capabilities and the data policy of every provider route (whether the provider trains on API data, how long it keeps it, zero data retention, regions). **Add to model table** writes a `[[models.catalog]]` row with `location = "cloud"`, the tier chosen in the picker (suggested from the model's output price), the tags `vision`, `reasoning` and `no-tools` from its capabilities, and its `context_window`; the add is the user's own call (`cloud.add_model`, through the app's own connection). A catalogue model is never routable, offered to agents or used by `prefer = "cloud"` until it has been added; added rows show in the table as *billed by Imperium Cloud*.
 
 **Favourite and hidden models (implemented):** every row of the Models panel (the model table,
-hosted and local) and of the Local models panel has a star (favourite) and an eye (hide). A
+hosted and local) and of the Local models page has a star (favourite) and an eye (hide). A
 model has one mark at most, so favouriting a hidden model shows it again. Marks are kept by the
 spec a session uses (`<runtime>:<id>` for a local model, the row's spec for a table row), so a
-local model marked in either panel is marked in both; they are app settings, saved in the
+local model marked in either place is marked in both; they are app settings, saved in the
 `settings` document in `desktop/` ([persistence](#settings-and-persistence-implemented)), and
 survive updates and reinstalls. In the model panels favourites come first, then the other
 models in the panel's own order, then the hidden ones in a collapsed *Hidden (n)* group at the
@@ -2065,7 +2067,7 @@ supervised child process and sends the recording to its OpenAI-compatible
 
 Not built: swapping an idle language model out to give whisper the GPU (it falls back to the
 CPU instead), streaming partial transcripts while still recording, and a status row for the
-server in the Local models panel (`model.residency` events do not carry it).
+server on the Local models page (`model.residency` events do not carry it).
 
 The microphone needs the operating system's permission. macOS asks the first time (the app's
 `Info.plist` carries the usage description); on Windows, WebView2 asks; a refusal shows how to
@@ -2079,15 +2081,15 @@ Each step below writes the user's `config.toml` through the settings table and a
 to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-from-the-app)).
 
 - **First run.** While no model is usable (no default, no table row with a configured endpoint,
-  no runnable local model), the new-session composer and the Local models panel show three
+  no runnable local model), the new-session composer and the Local models page show three
   cards, each with an icon, one line of explanation and one large action (`--control-h-lg`):
   *Add a model folder* (*Add folder*: the native folder picker; the folder is scanned at once and the
-  number of models found is reported), *Download from Hugging Face* (*Download*: opens the Local
-  models panel's download form), and *Connect an API endpoint* (*Connect*: a form of `Field`s for a
+  number of models found is reported), *Download from Hugging Face* (*Download*: on the Local models page it
+  opens the [model browser](#model-browser-implemented); in the composer it opens the Local models page), and *Connect an API endpoint* (*Connect*: a form of `Field`s for a
   name, base URL, API key, and an optional model, which then becomes the default; the key goes to
   the system keychain, `models.add_endpoint`). The cards stack in a narrow column and sit side by
   side in a wide one; failures show as `Notice`s.
-- **Local models off by default.** A card at the top of the panel holds the *Enabled* switch of
+- **Local models off by default.** A card at the top of the Local models page holds the *Enabled* switch of
   `models.local.enabled`. While it is off the card says so, with how to turn them on, and lists the
   house models (Emperor, Consul) as *off*; the models below carry an *off* badge, their *Use* and
   *Test* buttons are disabled, and setup (*Add folder*, *Download*, the download form) waits for
@@ -2098,9 +2100,14 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
 - **Rescan.** *Rescan* calls `models.rescan` (a plain re-read of `models.local` does not scan),
   shows a spinner while it works and then how many models it found and which are new or gone, or
   the error. It lists models as off when the switch is off and enables and starts nothing.
-- **Layout.** The Local models panel lists the models first, with a small, quiet *Rescan* (scan
-  the folders again) and *Configure* above them; then the skipped items and the Hugging Face
-  download form; and the *llama.cpp runtime* card at the bottom. It shows no free-memory summary
+- **Layout.** The Local models page (the model configuration dialog's first item under *Local
+  models*; it replaced the Local models panel) has the switch card, then a small, quiet *Rescan*
+  (scan the folders again) and *Find more models* (the model browser), the model folders, the
+  models, the skipped items, the Hugging Face download form with every download's progress
+  (a finished one can be dismissed), and the *llama.cpp runtime* card at the bottom. Saved
+  layouts that still place the old panel (the global layout and environments' own, imported
+  presets, and repository layout files) open without it (`layout/removedPanels.ts`). A model's own
+  switch saved on the page also drops an unsaved switch of that model in the dialog. It shows no free-memory summary
   (the [Resources panel](#resources-panel-implemented) does). The model tables use the shared
   `.table` and nothing in these panels has a fixed minimum width, so a side column of about 255 px
   (the default layout at 1024 px wide) shows every control inside it: the Models table drops its
@@ -2108,11 +2115,13 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   to lines under the name), and the Local models table drops the *On this machine* column below 52
   rem (the fit moves under the name) and below 44 rem becomes one block per model, its name and
   facts above its actions.
-- **Model folders.** Model folders are set in Settings → *Models*: *Add folder…* (the native
+- **Model folders.** The Local models page lists the folders scanned, with *Add folder* and a
+  button on each of `models.folders` that stops scanning it (its files stay); the download folder
+  is marked *downloads*. Model folders are also set in Settings → *Models*: *Add folder…* (the native
   folder picker; the folder is added to `models.folders` and scanned at once) and the *Model
   folders* list, one path per line, where a folder is removed (nothing in it is deleted). The
   first-run choices above also add one.
-- **Runtime.** A *llama.cpp runtime* card runs `runtime.status` when the panel opens: which
+- **Runtime.** A *llama.cpp runtime* card runs `runtime.status` when the page opens: which
   `llama-server` is used and where it comes from (*Your llama-server*, *Found on this computer*
   with how it was installed, such as winget or LM Studio, or *Imperium's build* with its
   release), its path, backend (*CUDA 13*, *Vulkan*, *CPU*, ...), whether the GPU is visible,
@@ -2149,8 +2158,12 @@ to the running daemon at once ([04](04-models-and-routing.md#setting-up-models-f
   when a projector is paired, *default*, quantisation, size, trained context and per-session
   context, and fit on this machine. *Use* makes it the default for new sessions (`models.use`),
   *Test* loads it and sends one short prompt, showing the reply, tokens, tokens per second and
-  load time under the row (`models.test`), and the sliders button opens the
-  [model configuration dialog](#model-configuration-dialog-implemented) on that model. Models
+  load time under the row (`models.test`); a loaded model has *Unload* (`models.unload`) instead;
+  a model in the download folder has *Remove*, which first asks (what is deleted, its size, and
+  that it cannot be undone) and then deletes the files (`models.remove` with the row's
+  repository, through the app's own connection); and the sliders button shows that model's
+  settings in the same dialog. Rows are told apart by path, since two repositories can give the
+  same model id. Models
   that cannot run here say why under the row. Items left out of the scan (image models,
   diffusers pipelines, unreadable files) are listed, with the reason, in a collapsed section.
 - **Benchmark.** [Settings → Models](#local-model-benchmark-implemented) can measure each local
@@ -2230,19 +2243,64 @@ Imperium's own fine-tuned open-weight models, each with a role blurb and an appr
 in a `.table` like the model lists (placeholders until the models are published). The catalogue is `apps/desktop/src/models/houseModels.ts`; an entry with no download
 source (both, today) shows a *Not yet available: still in training* badge under its name and has no button. An entry
 with a Hugging Face source gets a *Download* button that runs the same `models.hf_files` and
-`models.download` calls as the Local models panel's form. The ghost × icon button dismisses the card for good (the
+`models.download` calls as the Local models page's form. The ghost × icon button dismisses the card for good (the
 `houseModelsDismissed` setting), and it never shows once any model is present. Not built, until
 the models are fully trained: a hardware-based pick of size and quantisation, progress and resume
 on the card, checksum verification, and making the model the default after the download.
+
+## Model browser (implemented)
+
+The title bar's *Model browser* button (also *Open model browser* in the command palette, and
+*Find more models* on the Local models page) opens a modal for finding a model on the Hugging Face
+Hub and downloading it. Its layout follows the usual model-search window: the filters and results
+on the left, the selected repository on the right. It is `models/browser/` (rules in
+`browserModel.ts`, tested without a window).
+
+- **Filters and results.** A search box, then *Format* (GGUF for llama.cpp, or safetensors for
+  vLLM), *Task* (any, text generation, vision, embeddings) and *Sort* (most downloaded, most liked,
+  trending, recently updated). Typing searches a moment later (`models.hf_search`, 40 results);
+  each result shows the repository, uploader, downloads, likes, parameters and when it last
+  changed, with *gated* and *recommended* badges.
+- **Recommended for this machine.** With the search box empty the list is `models.recommend`'s
+  ranking for chat at 8K context: each with its fit, variant, size and reason, and *unknown
+  publisher* when the uploader is not one Imperium knows.
+- **The repository.** Its facts, a note when it is gated (downloading needs a token whose account
+  accepted the terms: `imperium secret set huggingface`), then the variants (`models.hf_files`):
+  weights, KV cache, total and a fit badge (*GPU*, *partial GPU*, *CPU*, *too large*) for each,
+  the recommended one highlighted (the recommendation's, else the daemon's default when it fits,
+  else the first that fits on the GPU), and *Download* with its progress in the row. A context
+  slider (2K to 128K, stopping at a trained context below 8K) and a KV cache type (*f16*, *q8_0*,
+  *q4_0*) recompute the KV cache from the per-token figures the daemon reports (full-attention
+  layers per token, plus sliding-window layers up to their window), and the total adds about
+  512 MiB for the runtime. At the daemon's own figures (its context, f16) the daemon's fit is
+  shown; elsewhere it is worked out with the daemon's rules for the runtime (GGUF can split across
+  GPU and RAM or run on the CPU; safetensors fit only all on the GPU, and only on Linux) against
+  this machine's VRAM and RAM. A KV figure the daemon marks as an estimate says *estimate*; an
+  unknown one says *unknown*, and the daemon's fit stands. A variant that does not fit cannot be
+  downloaded.
+- **Model card.** `models.hf_card`, shown as Markdown with no HTML, no images fetched (their alt
+  text shows) and no live links (a link shows as text with its address), its front matter left
+  out, under a note that the uploader wrote it. It is untrusted text.
+- **Downloads.** Downloads running or failed show above the content whatever is selected, each
+  with its progress and *Cancel*, or *Dismiss* once it failed; they include ones started
+  elsewhere (`models.downloads`, then `models.download_progress`). A finished download refreshes
+  the model lists.
+- **Local models off.** While `models.local.enabled` is off the browser says nothing is downloaded
+  and why, with *Turn on local models* (`config.set` through the app's own connection); searching
+  and comparing still work, and *Download* stays disabled until they are on.
 
 ## Model configuration dialog (implemented)
 
 A modal edits model settings. It uses the Settings window's shell (`Dialog`: the same
 sheet, sizing, header with the title and ×, navigation column, and Esc or a click on the backdrop
 to close), with a footer for its actions. It opens from *Configure models* in Settings (Models and
-Local runtime), from *Configure* in the Local models panel (on that model) and from *Configure* in
-the Models panel (on the model table). The navigation column has a *Search models* field and two
-groups, *Local models* (the models in `models.folders`) and *Model table*, each model with its
+Local runtime), from the title bar's *Local models* button (on the Local models page; over the
+dialog already open on another page it moves there, and it shows as pressed only while that page
+is shown), from the session's and the new-session model choices, and from *Configure* in the
+Models panel (on the model table). The navigation column has a *Search models* field and two
+groups, *Local models* (first the Local models page, described under
+[setting up models](#setting-up-models-implemented), then the models in `models.folders`) and
+*Model table*, each model with its
 badges; a model with an [alias](10-configuration.md#model-aliases) is listed by it, with its id
 beside it and on hover, and the search matches either. The selected model's alias (or id) is the
 heading.
@@ -2311,7 +2369,7 @@ model (`llamacpp:` or `vllm:`) shows that model's estimate; a hosted row says it
 
 **Use this model.** The switch turns a model off without forgetting its settings. Off, the model
 is greyed in the dialog's navigation (with an *off* badge) and its tables, dimmed with an *off*
-badge in the Models and Local models panels, left out of the session model selector (except for a session already on it, whose selector keeps
+badge in the Models panel and on the Local models page, left out of the session model selector (except for a session already on it, whose selector keeps
 showing it by its name with *(off)* and dimmed until another model is chosen), the new-session
 chooser and the command palette, never chosen by routing or by an escalation retry, not offered to
 agents (`list_models`) or the OpenAI-compatible API, and cannot start a session or be made the default
@@ -2337,7 +2395,7 @@ settings. A loaded model's badge reads `loaded · <in use>/<slots> busy · pool 
 
 A model's alias (`models/modelNames.ts`, from `models.list` and `models.local`) is what the interface
 names it by: the session model list and the command palette's *Use …* entries (the id in the
-description, and the palette's search matches either), the Models and Local models panels, the
+description, and the palette's search matches either), the Models panel, the Local models page, the
 Resources panel's loaded models, the session list's hover, the context breakdown, the telemetry table,
 the Agents panel and task lines, and notices such as *Switched model from … to …*. The real id or
 spec is the secondary text or hover. Ids and specs sent to the daemon and stored in settings are
