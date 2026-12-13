@@ -674,3 +674,293 @@ async fn folders_are_listed_inside_the_root_only() {
         .await;
     assert!(other.is_err());
 }
+
+fn show(session: &str, path: Option<&str>) -> imperium_protocol::methods::FilesListParams {
+    imperium_protocol::methods::FilesListParams {
+        show_ignored: true,
+        ..list_params(session, path)
+    }
+}
+
+async fn names(
+    daemon: &DaemonState,
+    params: imperium_protocol::methods::FilesListParams,
+) -> Vec<String> {
+    daemon
+        .files_list(params)
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect()
+}
+
+/// An ignored file is hidden unless `show_ignored`, and then marked; a nested `.gitignore`
+/// applies to its own folder only; `.git` counts as ignored; negations and folder patterns work.
+#[tokio::test]
+async fn ignored_entries_are_hidden_unless_asked_for() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    fs::create_dir_all(project.join("sub/deep")).unwrap();
+    fs::create_dir_all(project.join("target")).unwrap();
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::write(project.join(".gitignore"), "*.log\ntarget/\n!keep.log\n").unwrap();
+    fs::write(project.join("a.log"), "").unwrap();
+    fs::write(project.join("keep.log"), "").unwrap();
+    fs::write(project.join("a.txt"), "").unwrap();
+    fs::write(project.join("target/out.bin"), "").unwrap();
+    fs::write(project.join("sub/.gitignore"), "*.tmp\n").unwrap();
+    fs::write(project.join("sub/x.tmp"), "").unwrap();
+    fs::write(project.join("sub/x.log"), "").unwrap();
+    fs::write(project.join("sub/deep/y.tmp"), "").unwrap();
+    fs::write(project.join("top.tmp"), "").unwrap();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+
+    assert_eq!(
+        names(&daemon, list_params(&session, None)).await,
+        ["sub", ".gitignore", "a.txt", "keep.log", "top.tmp"]
+    );
+    let all = daemon.files_list(show(&session, None)).await.unwrap();
+    let marked: Vec<_> = all
+        .entries
+        .iter()
+        .filter(|entry| entry.ignored)
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(marked, [".git", "target", "a.log"]);
+    // The nested file hides `*.tmp` in its folder and below, and not above it.
+    assert_eq!(
+        names(&daemon, list_params(&session, Some("sub"))).await,
+        ["deep", ".gitignore"]
+    );
+    assert_eq!(
+        names(&daemon, list_params(&session, Some("sub/deep"))).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(&daemon, show(&session, Some("sub"))).await.len(),
+        5 - 1 // deep, .gitignore, x.log, x.tmp ... and the root's `*.log` hides x.log below
+    );
+    // An ignored folder hides what it holds, even when asked for by name.
+    assert!(
+        names(&daemon, list_params(&session, Some("target")))
+            .await
+            .is_empty()
+    );
+    let inside = daemon
+        .files_list(show(&session, Some("target")))
+        .await
+        .unwrap();
+    assert!(inside.entries.iter().all(|entry| entry.ignored));
+    assert_eq!(inside.entries.len(), 1);
+}
+
+/// A link to outside is listed with `link_outside` and its target's names are never listed; a
+/// link inside is not marked.
+#[tokio::test]
+async fn a_link_to_outside_is_marked_and_never_followed() {
+    use imperium_protocol::methods::FileEntryKind;
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    let (_keep_outside, outside) = folder();
+    fs::write(outside.join("secret.txt"), "OUTSIDE").unwrap();
+    fs::create_dir_all(project.join("real")).unwrap();
+    fs::write(project.join("real/a.txt"), "a").unwrap();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    if !link_dir(&outside, &project.join("out")) {
+        eprintln!("skipped: no link could be made on this runner");
+        return;
+    }
+    assert!(link_dir(&project.join("real"), &project.join("inside")));
+    let listed = daemon
+        .files_list(list_params(&session, None))
+        .await
+        .unwrap();
+    let out = listed.entries.iter().find(|e| e.name == "out").unwrap();
+    assert_eq!((out.kind, out.link_outside), (FileEntryKind::Link, true));
+    let inside = listed.entries.iter().find(|e| e.name == "inside").unwrap();
+    assert!(!inside.link_outside);
+    assert!(listed.entries.iter().all(|e| e.name != "secret.txt"));
+    assert!(
+        daemon
+            .files_list(list_params(&session, Some("out")))
+            .await
+            .is_err()
+    );
+    unlink_dir(&project.join("out"));
+    unlink_dir(&project.join("inside"));
+}
+
+/// A FIFO lists as `other`; 2500 entries list as 2000 with `truncated`.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pipe_lists_as_other() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(project.join("pipe"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    // A pipe named `.gitignore` must not make a listing wait.
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(project.join(".gitignore"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    let listed = tokio::time::timeout(
+        Duration::from_secs(10),
+        daemon.files_list(list_params(&session, None)),
+    )
+    .await
+    .expect("a pipe must not block a listing")
+    .unwrap();
+    let pipe = listed.entries.iter().find(|e| e.name == "pipe").unwrap();
+    assert_eq!(pipe.kind, imperium_protocol::methods::FileEntryKind::Other);
+}
+
+#[tokio::test]
+async fn more_than_two_thousand_entries_are_cut_with_truncated() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    for number in 0..2500 {
+        fs::write(project.join(format!("f{number:04}.txt")), "").unwrap();
+    }
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    let listed = daemon
+        .files_list(list_params(&session, None))
+        .await
+        .unwrap();
+    assert_eq!(listed.entries.len(), 2000);
+    assert!(listed.truncated);
+}
+
+fn locate(session: &str, path: &str) -> imperium_protocol::methods::FilesLocateParams {
+    imperium_protocol::methods::FilesLocateParams {
+        session_id: session.to_string(),
+        path: path.to_string(),
+    }
+}
+
+/// `locate` maps an absolute path and one relative to the working folder to `{root, path}`,
+/// picks the right root of several, and refuses anything outside (another session's folder, a
+/// link that leaves, `..`) with the reason.
+#[tokio::test]
+async fn locate_maps_paths_inside_and_refuses_the_rest() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, first) = folder();
+    let (_keep2, second) = folder();
+    let (_keep3, other_session) = folder();
+    fs::create_dir_all(first.join("src")).unwrap();
+    fs::write(first.join("src/a.rs"), "").unwrap();
+    fs::write(second.join("b.txt"), "").unwrap();
+    fs::write(other_session.join("c.txt"), "").unwrap();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(
+            &first.display().to_string(),
+            None,
+            SessionOptions {
+                folders: vec![second.display().to_string()],
+                ..SessionOptions::default()
+            },
+        )
+        .unwrap();
+    let session = session.id().to_string();
+    let _sibling = start(&daemon, &other_session);
+
+    let at = |located: imperium_protocol::methods::FilesLocateResult| (located.root, located.path);
+    let abs = first.join("src").join("a.rs").display().to_string();
+    assert_eq!(
+        at(daemon.files_locate(locate(&session, &abs)).await.unwrap()),
+        (0, "src/a.rs".to_string())
+    );
+    assert_eq!(
+        at(daemon
+            .files_locate(locate(&session, "src/a.rs"))
+            .await
+            .unwrap()),
+        (0, "src/a.rs".to_string())
+    );
+    assert_eq!(
+        at(daemon
+            .files_locate(locate(&session, "./src/../src/a.rs"))
+            .await
+            .unwrap()),
+        (0, "src/a.rs".to_string())
+    );
+    assert_eq!(
+        at(daemon
+            .files_locate(locate(
+                &session,
+                &second.join("b.txt").display().to_string()
+            ))
+            .await
+            .unwrap()),
+        (1, "b.txt".to_string())
+    );
+    // The root itself, and a file not made yet.
+    assert_eq!(
+        at(daemon
+            .files_locate(locate(&session, &first.display().to_string()))
+            .await
+            .unwrap()),
+        (0, String::new())
+    );
+    assert_eq!(
+        at(daemon
+            .files_locate(locate(&session, "src/new.rs"))
+            .await
+            .unwrap()),
+        (0, "src/new.rs".to_string())
+    );
+    // What the locate says the other methods read.
+    assert!(
+        daemon
+            .files_read(params(&session, 1, "b.txt"))
+            .await
+            .is_ok()
+    );
+
+    let sibling_file = other_session.join("c.txt").display().to_string();
+    for bad in [
+        sibling_file.as_str(),
+        "../",
+        "src/../../x",
+        "missing/../../x",
+        "a\0b",
+    ] {
+        let refused = daemon.files_locate(locate(&session, bad)).await;
+        let message = refused.expect_err(bad).to_string();
+        assert!(!message.is_empty(), "{bad}");
+    }
+    let message = daemon
+        .files_locate(locate(&session, &sibling_file))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("not inside any folder"), "{message}");
+
+    // A link inside the folder that leads out is outside.
+    if link_dir(&other_session, &first.join("gate")) {
+        let through = daemon.files_locate(locate(&session, "gate/c.txt")).await;
+        assert!(through.is_err(), "{through:?}");
+        unlink_dir(&first.join("gate"));
+    }
+    assert!(
+        daemon
+            .files_locate(locate("no-such-session", "a"))
+            .await
+            .is_err()
+    );
+}

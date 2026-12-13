@@ -1976,7 +1976,7 @@ mod tests {
     /// `session.run_tool`.
     #[tokio::test]
     async fn file_reads_are_answered_only_to_the_users_own_process() {
-        use imperium_protocol::methods::{FilesList, FilesRead, FilesRoots};
+        use imperium_protocol::methods::{FilesList, FilesLocate, FilesRead, FilesRoots};
         let calls = || {
             [
                 (FilesRoots::NAME, json!({"session_id": "no-such-session"})),
@@ -1987,6 +1987,10 @@ mod tests {
                 (
                     FilesRead::NAME,
                     json!({"session_id": "no-such-session", "root": 0, "path": "a.txt"}),
+                ),
+                (
+                    FilesLocate::NAME,
+                    json!({"session_id": "no-such-session", "path": "a.txt"}),
                 ),
             ]
         };

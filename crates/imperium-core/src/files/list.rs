@@ -1,18 +1,118 @@
 //! Listing one folder through a held directory: names, kinds and sizes, links not followed.
 
-use std::io;
+use std::io::{self, Read};
+use std::path::Path;
 
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, OpenOptions};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use imperium_protocol::methods::{FileEntry, FileEntryKind, FilesListResult};
 
 use super::FilesError;
 
+/// The longest `.gitignore` read; more is not applied (a hostile file must not cost memory).
+const MAX_IGNORE_FILE: u64 = 1024 * 1024;
+
 /// Most entries one listing returns.
 pub const MAX_ENTRIES: usize = 2000;
 
+/// The `.gitignore` files that apply to a folder: one matcher per folder from the root down to
+/// the listed one, each read through the held directory (so a link out is never followed).
+struct Ignores {
+    /// Shallowest first; each with how many leading names of the listed path its folder is.
+    levels: Vec<(usize, Gitignore)>,
+}
+
+impl Ignores {
+    fn load(dir: &Dir, names: &[&str]) -> Self {
+        let mut levels = Vec::new();
+        for depth in 0..=names.len() {
+            let mut relative: std::path::PathBuf = names[..depth].iter().collect();
+            relative.push(".gitignore");
+            if let Some(text) = read_ignore(dir, &relative) {
+                let mut builder = GitignoreBuilder::new("");
+                for line in text.lines() {
+                    // A bad pattern is skipped, as git skips it.
+                    let _ = builder.add_line(None, line);
+                }
+                if let Ok(matcher) = builder.build() {
+                    levels.push((depth, matcher));
+                }
+            }
+        }
+        Self { levels }
+    }
+
+    /// Whether `below` (names under the listed folder; the last is the entry itself) is hidden:
+    /// the deepest file with an opinion decides, as in git.
+    fn hides(&self, names: &[&str], below: &[&str], is_dir: bool) -> bool {
+        let full: Vec<&str> = names.iter().chain(below).copied().collect();
+        // Each folder on the way hides everything under it when it is itself ignored.
+        for end in 1..=full.len() {
+            let is_dir = end < full.len() || is_dir;
+            if self.decide(&full[..end], is_dir) == Some(true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn decide(&self, full: &[&str], is_dir: bool) -> Option<bool> {
+        for (depth, matcher) in self.levels.iter().rev() {
+            if *depth >= full.len() {
+                continue;
+            }
+            let relative: std::path::PathBuf = full[*depth..].iter().collect();
+            let found = matcher.matched(&relative, is_dir);
+            if found.is_ignore() {
+                return Some(true);
+            }
+            if found.is_whitelist() {
+                return Some(false);
+            }
+        }
+        None
+    }
+}
+
+/// A `.gitignore` as text, when it is a regular file the held directory can reach.
+fn read_ignore(dir: &Dir, relative: &Path) -> Option<String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // A pipe named `.gitignore` must not make the listing wait.
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = dir.open_with(relative, &options).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IGNORE_FILE).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Whether the link `name` in `target` leaves the root, or cannot be shown to stay inside it.
+fn leaves_root(target: &Dir, name: &str) -> bool {
+    match target.metadata(name) {
+        Ok(_) => false,
+        // A link to nothing leads nowhere, so nowhere outside.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        // Refused as outside, or anything unexpected: closed.
+        Err(_) => true,
+    }
+}
+
 /// Lists the folder `names` (checked spellings; the root when empty) below `dir`: folders
-/// first, then by name. A link is reported as a link, with its own metadata.
-pub(super) fn list(dir: &Dir, names: &[&str]) -> Result<FilesListResult, FilesError> {
+/// first, then by name. A link is reported as a link, with its own metadata, and marked when
+/// it leads outside. Entries a `.gitignore` hides (and `.git`) are left out unless
+/// `show_ignored`, and then marked.
+pub(super) fn list(
+    dir: &Dir,
+    names: &[&str],
+    show_ignored: bool,
+) -> Result<FilesListResult, FilesError> {
     let folder;
     let target = if names.is_empty() {
         dir
@@ -32,14 +132,11 @@ pub(super) fn list(dir: &Dir, names: &[&str]) -> Result<FilesListResult, FilesEr
             })?;
         &folder
     };
+    let ignores = Ignores::load(dir, names);
     let mut entries = Vec::new();
     let mut truncated = false;
     for entry in target.entries().map_err(FilesError::Io)? {
         let entry = entry.map_err(FilesError::Io)?;
-        if entries.len() == MAX_ENTRIES {
-            truncated = true;
-            break;
-        }
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -51,6 +148,15 @@ pub(super) fn list(dir: &Dir, names: &[&str]) -> Result<FilesListResult, FilesEr
             Some(found) if found.is_file() => FileEntryKind::File,
             _ => FileEntryKind::Other,
         };
+        let ignored =
+            name == ".git" || ignores.hides(names, &[name.as_str()], kind == FileEntryKind::Folder);
+        if ignored && !show_ignored {
+            continue;
+        }
+        if entries.len() == MAX_ENTRIES {
+            truncated = true;
+            break;
+        }
         let size = match (&metadata, kind) {
             (Some(found), FileEntryKind::File) => found.len(),
             _ => 0,
@@ -68,6 +174,8 @@ pub(super) fn list(dir: &Dir, names: &[&str]) -> Result<FilesListResult, FilesEr
             kind,
             size,
             modified_ms,
+            ignored,
+            link_outside: kind == FileEntryKind::Link && leaves_root(target, &name),
         });
     }
     entries.sort_by(|a, b| {

@@ -22,6 +22,7 @@
 //! reach are not all files its agents may read.
 
 mod list;
+mod locate;
 mod names;
 mod open;
 mod read;
@@ -35,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
 use imperium_protocol::methods::{
-    FileContent, FileRoot, FileRootKind, FilesListParams, FilesListResult, FilesReadParams,
-    SessionWorktree,
+    FileContent, FileRoot, FileRootKind, FilesListParams, FilesListResult, FilesLocateParams,
+    FilesLocateResult, FilesReadParams, SessionWorktree,
 };
 use imperium_tools::Workspace;
 use serde::{Deserialize, Serialize};
@@ -202,6 +203,19 @@ struct SessionFiles {
 impl SessionFiles {
     fn records(&self) -> Vec<RecordedRoot> {
         self.roots.iter().filter_map(Root::record).collect()
+    }
+
+    /// The canonical path each root was recorded with, by index.
+    fn canonicals(&self) -> Vec<Option<PathBuf>> {
+        self.roots
+            .iter()
+            .map(
+                |root| match &*root.state.lock().unwrap_or_else(PoisonError::into_inner) {
+                    RootState::Recorded { canonical, .. } => Some(canonical.clone()),
+                    RootState::Unrecorded(_) => None,
+                },
+            )
+            .collect()
     }
 }
 
@@ -542,13 +556,16 @@ impl DaemonState {
     pub async fn files_list(&self, params: FilesListParams) -> Result<FilesListResult, FilesError> {
         let files = self.session_files(&params.session_id)?;
         let path = params.path.unwrap_or_default();
+        let show_ignored = params.show_ignored;
         names::components(&path)?;
         let service = Arc::clone(&self.files);
         let work = {
             let files = Arc::clone(&files);
             move || {
                 let names = names::components(&path)?;
-                service.with_root(&files, params.root, |dir| list::list(dir, &names))
+                service.with_root(&files, params.root, |dir| {
+                    list::list(dir, &names, show_ignored)
+                })
             }
         };
         let (listed, rerecorded) = tokio::task::spawn_blocking(work)
@@ -558,6 +575,27 @@ impl DaemonState {
             self.record_root_ids(&files.id, &files.records());
         }
         Ok(listed)
+    }
+
+    /// `files.locate`: the `{root, path}` of an absolute path, or one relative to the working
+    /// folder, when it lies inside one of the session's roots.
+    pub async fn files_locate(
+        &self,
+        params: FilesLocateParams,
+    ) -> Result<FilesLocateResult, FilesError> {
+        let files = self.session_files(&params.session_id)?;
+        let service = Arc::clone(&self.files);
+        let work = {
+            let files = Arc::clone(&files);
+            move || locate::locate(&service, &files, &params.path)
+        };
+        let (located, rerecorded) = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| FilesError::Join(error.to_string()))??;
+        if rerecorded {
+            self.record_root_ids(&files.id, &files.records());
+        }
+        Ok(located)
     }
 
     fn session_files(&self, session_id: &str) -> Result<Arc<SessionFiles>, FilesError> {

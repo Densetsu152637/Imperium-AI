@@ -1,0 +1,100 @@
+//! `files.locate`: which of a session's roots a path lies in, and where below it.
+//!
+//! The path is resolved to its canonical form first (every link followed, so a link that leads
+//! out of a root leads out here too), then compared with the canonical paths the roots were
+//! recorded with; the root found is opened through the usual identity check. A path that is
+//! inside no root of this session, another session's worktree of the same repository included,
+//! is refused with the reason. Nothing is read or listed by this call.
+
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use imperium_protocol::methods::{FileRootKind, FilesLocateResult};
+
+use super::{FileService, FilesError, SessionFiles, names};
+
+/// The canonical form of `path`, which may name something that does not exist yet: the deepest
+/// existing folder is canonicalised and the names below it are kept as written (never `..`).
+fn resolve(path: &Path) -> Result<PathBuf, FilesError> {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut probe = path.to_path_buf();
+    loop {
+        match std::fs::canonicalize(&probe) {
+            Ok(mut canonical) => {
+                canonical.extend(tail.iter().rev());
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (probe.file_name(), probe.parent()) else {
+                    return Err(FilesError::Missing);
+                };
+                tail.push(name.to_owned());
+                probe = parent.to_path_buf();
+            }
+            Err(error) => return Err(FilesError::Open(error.to_string())),
+        }
+    }
+}
+
+pub(super) fn locate(
+    service: &FileService,
+    files: &SessionFiles,
+    given: &str,
+) -> Result<(FilesLocateResult, bool), FilesError> {
+    if given.contains('\0') {
+        return Err(FilesError::BadPath(format!(
+            "{given:?} holds a NUL character"
+        )));
+    }
+    let given_path = Path::new(given);
+    let absolute = if given_path.is_absolute() {
+        given_path.to_path_buf()
+    } else {
+        // The working folder: the first folder or worktree, else the first root.
+        let base = files
+            .roots
+            .iter()
+            .find(|root| root.kind != FileRootKind::Scratch)
+            .or_else(|| files.roots.first())
+            .ok_or(FilesError::NoRoot(0))?;
+        Path::new(&base.folder).join(given_path)
+    };
+    // `..` below a name that does not exist cannot be resolved by the file system; refuse it.
+    let resolved = resolve(&absolute)?;
+    let canonicals = files.canonicals();
+    // The deepest root that holds the path.
+    let found = canonicals
+        .iter()
+        .enumerate()
+        .filter_map(|(index, canonical)| {
+            let canonical = canonical.as_ref()?;
+            let below = resolved.strip_prefix(canonical).ok()?;
+            Some((index, canonical.components().count(), below.to_path_buf()))
+        })
+        .max_by_key(|(_, depth, _)| *depth);
+    let Some((index, _, below)) = found else {
+        return Err(FilesError::BadPath(format!(
+            "{given:?} is not inside any folder of this session (another session's worktree \
+             or a place outside its folders is not shown)"
+        )));
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for component in below.components() {
+        match component {
+            Component::Normal(name) => parts.push(
+                name.to_str()
+                    .ok_or_else(|| FilesError::BadPath("the path is not valid text".to_owned()))?
+                    .to_owned(),
+            ),
+            Component::CurDir => {}
+            _ => return Err(FilesError::Outside),
+        }
+    }
+    let path = parts.join("/");
+    // The same spelling rules as every other `files.*` path.
+    names::components(&path)?;
+    let root = u32::try_from(index).map_err(|_| FilesError::NoRoot(u32::MAX))?;
+    // Opening the root checks it is still the folder that was recorded.
+    let ((), rerecorded) = service.with_root(files, root, |_| Ok(()))?;
+    Ok((FilesLocateResult { root, path }, rerecorded))
+}
