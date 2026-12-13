@@ -156,15 +156,9 @@ pub(crate) async fn files(
         .files(&params.repo, &revision)
         .await
         .map_err(rpc_error)?;
-    let budget = match state.local_budget() {
-        Some(budget) => budget,
-        None => {
-            let probing = Arc::clone(&state);
-            tokio::task::spawn_blocking(move || crate::local::probed_budget(&probing.settings()))
-                .await
-                .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?
-        }
-    };
+    // The machine's whole memory, as `models.recommend` judges it: a variant's fit does not
+    // change with what is loaded or free at the moment.
+    let budget = download_budget(&state).await?;
     let variants = imperium_local::hf::variants(&files);
     let hub = state.hub();
     // The attention layout is the model's, not the quantisation's: one header (the smallest
@@ -176,13 +170,13 @@ pub(crate) async fn files(
         .and_then(|variant| variant.files.first())
     {
         Some(first) => Some(
-            layout(&state, &hub, &params.repo, &revision, first)
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|layout| match layout.shape {
-                    Some(shape) => Ok((shape, layout.trained)),
-                    None => Err(layout.reason.unwrap_or_default()),
-                }),
+            match layout(&state, &hub, &params.repo, &revision, first).await {
+                Ok(layout) => match layout.shape {
+                    Some(shape) => (Ok(shape), layout.trained),
+                    None => (Err(layout.reason.unwrap_or_default()), layout.trained),
+                },
+                Err(error) => (Err(error.to_string()), None),
+            },
         ),
         None => None,
     };
@@ -190,17 +184,16 @@ pub(crate) async fn files(
         .iter()
         .any(|variant| variant.weights == Weights::Safetensors)
     {
-        Some(
-            hub.config(&params.repo, &revision)
-                .await
-                .and_then(|config| {
-                    let trained = config
-                        .get("max_position_embeddings")
-                        .or_else(|| config["text_config"].get("max_position_embeddings"))
-                        .and_then(serde_json::Value::as_u64);
-                    KvShape::from_config(&config).map(|shape| (shape, trained))
-                }),
-        )
+        Some(match hub.config(&params.repo, &revision).await {
+            Ok(config) => {
+                let trained = config
+                    .get("max_position_embeddings")
+                    .or_else(|| config["text_config"].get("max_position_embeddings"))
+                    .and_then(serde_json::Value::as_u64);
+                (KvShape::from_config(&config), trained)
+            }
+            Err(error) => (Err(error), None),
+        })
     } else {
         None
     };
@@ -219,10 +212,14 @@ pub(crate) async fn files(
                     Weights::Safetensors => safetensors_kv.as_ref(),
                 };
                 let kv = match shape {
-                    Some(Ok((shape, trained))) => Kv::of(shape, kv_context(*trained)),
-                    Some(Err(why)) => Kv::unknown(why.clone()),
+                    Some((Ok(shape), trained)) => Kv::of(shape, kv_context(*trained)),
+                    Some((Err(why), _)) => Kv::unknown(why.clone()),
                     None => Kv::unknown("no file to read the attention layout from".into()),
                 };
+                let context_trained = shape
+                    .and_then(|(_, trained)| *trained)
+                    .and_then(|trained| u32::try_from(trained).ok())
+                    .filter(|trained| *trained > 0);
                 let size = variant.size_bytes();
                 let fit = match kv.bytes {
                     Some(kv_bytes) => imperium_local::suggest::fit_with_kv(
@@ -248,6 +245,7 @@ pub(crate) async fn files(
                     kv_window_bytes_per_token: None,
                     kv_estimate: None,
                     kv_reason: None,
+                    context_trained,
                 };
                 kv.fill_variant(&mut row);
                 row
@@ -259,6 +257,23 @@ pub(crate) async fn files(
         repo: params.repo,
         revision,
     })
+}
+
+/// What a model to download is judged against, by `models.hf_files` and `models.recommend`
+/// alike: the machine's total VRAM and RAM less the RAM headroom, as if nothing else were
+/// loaded ([`imperium_local::planner::Budget::total`]), from a fresh probe.
+async fn download_budget(
+    state: &Arc<DaemonState>,
+) -> Result<imperium_local::planner::Budget, ErrorObject> {
+    let settings = state.settings();
+    tokio::task::spawn_blocking(move || {
+        imperium_local::planner::Budget::total(
+            &imperium_local::hardware::probe(&settings.hardware),
+            settings.runtime.llamacpp.ram_headroom_mb * 1024 * 1024,
+        )
+    })
+    .await
+    .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))
 }
 
 /// The context length a Hub variant's KV cache is reported at: the trained context, at most
@@ -720,17 +735,7 @@ pub(crate) async fn recommend(
     let context = params.context.unwrap_or(8192).clamp(512, 1 << 20);
     let limit = params.limit.unwrap_or(5).clamp(1, 20) as usize;
     let settings = state.settings();
-    let budget = {
-        let settings = Arc::clone(&settings);
-        tokio::task::spawn_blocking(move || {
-            imperium_local::planner::Budget::total(
-                &imperium_local::hardware::probe(&settings.hardware),
-                settings.runtime.llamacpp.ram_headroom_mb * 1024 * 1024,
-            )
-        })
-        .await
-        .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?
-    };
+    let budget = download_budget(&state).await?;
     let hub = state.hub();
     let mut skipped = Vec::new();
     let mut wanted: Vec<Ranked> =

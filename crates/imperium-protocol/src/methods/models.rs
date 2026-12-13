@@ -825,9 +825,18 @@ pub struct HfVariant {
     pub files: Vec<String>,
     #[ts(type = "number")]
     pub size_bytes: u64,
-    /// How it would load on this machine when nothing else is loaded, estimated from its size.
+    /// How it would load on this machine when nothing else is loaded: its weights, the KV
+    /// cache at `kv_context` (a fifth of the weights when unknown) and the runtime's overhead,
+    /// against the machine's total VRAM and RAM less the RAM headroom, the budget
+    /// `models.recommend` uses.
     #[ts(type = "\"gpu\" | \"partial\" | \"cpu\" | \"none\"")]
     pub fit: String,
+    /// The context length the model was trained for (its header's `context_length`, or
+    /// `max_position_embeddings` in `config.json`), when known: the most a context-length
+    /// choice should offer. `kv_context` is the default the estimate is reported at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub context_trained: Option<u32>,
     /// Estimated KV cache, in bytes, at `kv_context` tokens with an f16 cache; absent when it
     /// could not be worked out (`kv_reason` says why).
     #[serde(default, skip_serializing_if = "Option::is_none")]

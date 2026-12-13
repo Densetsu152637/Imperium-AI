@@ -133,8 +133,12 @@ imperium models cancel dl-1
   `original/` are not.
 - **Fit.** `models.hf_files` estimates whether each choice fits this machine: weights, the KV
   cache (see [KV-cache estimates](#kv-cache-estimates-implemented)) and the runtime's overhead,
-  or, when the KV cache could not be worked out, a fifth of the weights in its place. The
-  answer is `gpu`, `partial`, `cpu`, or `none`, as in `models.local`. vLLM folders need Linux
+  or, when the KV cache could not be worked out, a fifth of the weights in its place. It is
+  judged against the machine's total VRAM and RAM less the RAM headroom, the budget
+  `models.recommend` uses, so the answer does not change with what is loaded at the moment. The
+  answer is `gpu`, `partial`, `cpu`, or `none`, as in `models.local`. Each variant also has
+  `context_trained`, the context the model was trained for when its header or `config.json`
+  says, the most a context-length choice should offer. vLLM folders need Linux
   (or WSL2 on Windows) and the GPU.
 - **Downloading.** Each file streams to `<file>.part`; an interrupted download resumes from it
   with a `Range` request (from scratch if the server ignores the range). The SHA256 is checked

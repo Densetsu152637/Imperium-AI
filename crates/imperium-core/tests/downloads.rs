@@ -30,7 +30,37 @@ fn gguf() -> Vec<u8> {
     bytes
 }
 
-/// A Hub with `acme/tiny-GGUF` (two quantisations) and `acme/gated` (needs a token).
+/// A GGUF header of a Llama-shaped model trained for 32768 tokens: 32 layers, 8 KV heads of
+/// 128 (128 KiB a token at f16).
+fn shaped_gguf() -> Vec<u8> {
+    let text = |out: &mut Vec<u8>, value: &str| {
+        out.extend((value.len() as u64).to_le_bytes());
+        out.extend(value.as_bytes());
+    };
+    let numbers = [
+        ("llama.block_count", 32u32),
+        ("llama.context_length", 32_768),
+        ("llama.embedding_length", 4096),
+        ("llama.attention.head_count", 32),
+        ("llama.attention.head_count_kv", 8),
+    ];
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend((numbers.len() as u64 + 1).to_le_bytes());
+    text(&mut bytes, "general.architecture");
+    bytes.extend(8u32.to_le_bytes());
+    text(&mut bytes, "llama");
+    for (key, value) in numbers {
+        text(&mut bytes, key);
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes
+}
+
+/// A Hub with `acme/tiny-GGUF` (two quantisations), `acme/shaped-GGUF` (one, with an attention
+/// layout and a trained context) and `acme/gated` (needs a token).
 async fn fake_hub() -> String {
     fake_hub_counting().await.0
 }
@@ -43,6 +73,7 @@ async fn fake_hub_counting() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         ("tiny-Q4_K_M.gguf".into(), gguf()),
         ("tiny-Q8_0.gguf".into(), [gguf(), vec![0; 64]].concat()),
         ("mmproj-tiny-F16.gguf".into(), [gguf(), vec![1; 8]].concat()),
+        ("shaped-Q4_K_M.gguf".into(), shaped_gguf()),
     ]);
     let listed = Arc::clone(&files);
     let tree = move |UrlPath((_, name, _)): UrlPath<(String, String, String)>,
@@ -52,8 +83,10 @@ async fn fake_hub_counting() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
             if name == "gated" && !headers.contains_key(header::AUTHORIZATION) {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
+            // acme/shaped-GGUF has its own file; every other repository the tiny ones.
             let entries: Vec<Value> = files
                 .iter()
+                .filter(|(path, _)| path.starts_with("shaped") == (name == "shaped-GGUF"))
                 .map(|(path, body)| {
                     json!({"type": "file", "path": path, "size": body.len(),
                            "lfs": {"oid": hex(&Sha256::digest(body))}})
@@ -95,11 +128,20 @@ async fn fake_hub_counting() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
 }
 
 async fn start_daemon(home: &std::path::Path, hub: String) -> Socket {
+    start_daemon_with(home, hub, |_| {}).await
+}
+
+async fn start_daemon_with(
+    home: &std::path::Path,
+    hub: String,
+    adjust: impl FnOnce(&mut imperium_config::Settings),
+) -> Socket {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}/rpc", listener.local_addr().unwrap());
     let mut settings = imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
         .settings()
         .unwrap();
+    adjust(&mut settings);
     // Local models are off by default, and nothing downloads while they are.
     settings.models.local.enabled = true;
     // `models.remove` is the user's own call; this test client stands in for the user.
@@ -630,4 +672,71 @@ async fn a_repeat_recommendation_reads_no_header_again() {
     .await
     .unwrap();
     assert_eq!(ranges.load(std::sync::atomic::Ordering::SeqCst), first);
+}
+
+/// `models.hf_files` judges fit against the machine's total memory, as `models.recommend` does,
+/// and reports the trained context beside the default the KV estimate is at.
+#[tokio::test]
+async fn files_and_recommendations_agree_on_fit_and_report_the_trained_context() {
+    let home = tempfile::tempdir().unwrap();
+    // No GPU and 4 GiB of RAM (2 GiB of it the headroom): everything is CPU-only.
+    let mut socket = start_daemon_with(home.path(), fake_hub().await, |settings| {
+        settings.hardware.vram_mb = Some(0);
+        settings.hardware.ram_mb = Some(4096);
+    })
+    .await;
+    let listed = call(
+        &mut socket,
+        2,
+        "models.hf_files",
+        json!({"repo": "acme/shaped-GGUF"}),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    let variant = &listed["variants"][0];
+    assert_eq!(variant["context_trained"], 32_768, "{listed}");
+    assert_eq!(variant["kv_context"], 8192);
+    assert_eq!(variant["kv_bytes_per_token"]["f16"], 131_072);
+    assert_eq!(variant["kv_estimate"], "exact");
+    // 1 GiB of KV at 8192 tokens, the runtime's overhead and the weights fit 2 GiB of RAM.
+    assert_eq!(variant["fit"], "cpu", "{listed}");
+    let tiny = call(
+        &mut socket,
+        3,
+        "models.hf_files",
+        json!({"repo": "acme/tiny-GGUF"}),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        tiny["variants"][0].get("context_trained").is_none(),
+        "{tiny}"
+    );
+    let recommended = call(
+        &mut socket,
+        4,
+        "models.recommend",
+        json!({"limit": 20}),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    let pick = recommended["recommendations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["repo"] == "acme/tiny-GGUF")
+        .unwrap_or_else(|| panic!("{recommended}"));
+    let same = tiny["variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == pick["variant"])
+        .unwrap();
+    assert_eq!(
+        pick["fit"], same["fit"],
+        "one budget for both: {pick} {same}"
+    );
 }
