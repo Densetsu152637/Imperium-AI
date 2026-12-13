@@ -1,5 +1,9 @@
 # 07 — Desktop interface
 
+This document describes the desktop interface as built. The rules a new or changed view must
+follow (surface tiers, tokens, states, accessibility, copy), with the checklist for briefs and
+reviews, are in [22, UI design principles](22-ui-design-principles.md).
+
 ## Implemented in phase 2
 
 - The Tauri 2 shell (`apps/desktop`) reads the daemon's endpoint file through a native command
@@ -765,6 +769,9 @@ the two drift apart. A column never draws narrower than its minimum, whatever pr
   `App.tsx` measures the window (`layout/useWidth.ts`; a reading of 0, a minimised window, keeps the last width) and `layout/Columns.tsx` draws what it returns.
 
 ## Theming
+
+The rules for using these tokens and components, and the values the UI touch-up moves them to, are
+in [22, UI design principles](22-ui-design-principles.md#colour-and-tokens).
 
 Design tokens (colour, type, spacing, radius, motion) are CSS custom properties. Themes are
 token sets; light, dark, and high-contrast ship by default. Fonts are user-selectable,
