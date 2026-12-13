@@ -874,6 +874,19 @@ pub struct HarnessSettings {
     /// can leave the conversation when the unit ends. `auto` is on for an agent whose own model
     /// runs on this machine. Off by default; with it off the conversation is unchanged.
     pub task_scope: HarnessMode,
+    /// Most tokens a scope's summary may take once the scope is ejected. A project's
+    /// environment file may only lower it.
+    pub task_scope_summary_tokens: u32,
+    /// A scope whose results are smaller than this many tokens is not ejected: a summary would
+    /// save little. A project's environment file may only lower it.
+    pub task_scope_min_tokens: u32,
+    /// Most MiB the scope store may take in all, for one session. Only the user's own
+    /// configuration may raise it: it bounds what leaves the session.
+    pub task_scope_store_mib: u32,
+    /// Most MiB one scope may take in the store; a scope past it is not ejected. Only the user's
+    /// own configuration may raise it, and [`HarnessSettings::task_scope_per_scope_bytes`] never
+    /// reports more than the whole store.
+    pub task_scope_max_mib: u32,
     /// Save a tool result too large for the conversation to a file in the session's results
     /// folder and show the agent a preview and the path (docs/03-agent-engine.md#large-tool-results).
     pub result_spill: bool,
@@ -946,6 +959,10 @@ impl Default for HarnessSettings {
             clarify_below: 0.7,
             tool_loading: HarnessMode::Off,
             task_scope: HarnessMode::Off,
+            task_scope_summary_tokens: 300,
+            task_scope_min_tokens: 1_500,
+            task_scope_store_mib: 512,
+            task_scope_max_mib: 64,
             result_spill: true,
             result_spill_min_chars: 4000,
             adaptive_effort: false,
@@ -964,6 +981,23 @@ impl Default for HarnessSettings {
             script_code_chars: 20_000,
             settings: BTreeMap::new(),
         }
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+impl HarnessSettings {
+    /// Most bytes the scope store may take for one session.
+    pub fn task_scope_store_bytes(&self) -> u64 {
+        u64::from(self.task_scope_store_mib) * MIB
+    }
+
+    /// Most bytes one scope may take in the store: `task_scope_max_mib`, never above the whole
+    /// store.
+    pub fn task_scope_per_scope_bytes(&self) -> u64 {
+        u64::from(self.task_scope_max_mib)
+            .min(u64::from(self.task_scope_store_mib))
+            .saturating_mul(MIB)
     }
 }
 
@@ -3410,4 +3444,49 @@ fn default_endpoint_kind() -> String {
 pub struct SecretRef {
     #[serde(deserialize_with = "crate::secrets::deserialize_stored")]
     pub secret: SecretName,
+}
+
+#[cfg(test)]
+mod task_scope_tests {
+    use super::*;
+
+    #[test]
+    fn task_scope_sizes_default_to_the_engine_constants() {
+        let harness = HarnessSettings::default();
+        assert_eq!(harness.task_scope, HarnessMode::Off);
+        assert_eq!(harness.task_scope_summary_tokens, 300);
+        assert_eq!(harness.task_scope_min_tokens, 1_500);
+        assert_eq!(harness.task_scope_store_bytes(), 512 * MIB);
+        assert_eq!(harness.task_scope_per_scope_bytes(), 64 * MIB);
+    }
+
+    #[test]
+    fn a_file_without_the_new_keys_loads_with_their_defaults() {
+        let harness: HarnessSettings = toml::from_str(
+            "task_scope = \"auto\"
+clarify = \"off\"
+unknown_key = 1",
+        )
+        .unwrap();
+        assert_eq!(harness.task_scope, HarnessMode::Auto);
+        assert_eq!(harness.clarify, HarnessMode::Off);
+        assert_eq!(harness.task_scope_summary_tokens, 300);
+        assert_eq!(harness.task_scope_store_mib, 512);
+    }
+
+    #[test]
+    fn the_sizes_round_trip_and_a_scope_never_outgrows_the_store() {
+        let harness: HarnessSettings = toml::from_str(
+            "task_scope_summary_tokens = 150
+task_scope_min_tokens = 800
+             task_scope_store_mib = 32
+task_scope_max_mib = 128",
+        )
+        .unwrap();
+        assert_eq!(harness.task_scope_summary_tokens, 150);
+        assert_eq!(harness.task_scope_min_tokens, 800);
+        assert_eq!(harness.task_scope_per_scope_bytes(), 32 * MIB);
+        let again: HarnessSettings = toml::from_str(&toml::to_string(&harness).unwrap()).unwrap();
+        assert_eq!(again, harness);
+    }
 }
