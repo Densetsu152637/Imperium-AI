@@ -44,7 +44,9 @@ import {
   countText,
   downloadBlock,
   estimateVariant,
+  isLinux,
   isSearch,
+  shownJobs,
   mergeJob,
   parametersText,
   percentOf,
@@ -85,6 +87,8 @@ export function ModelBrowser({
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  /** Failed downloads the user dismissed. */
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const changed = useRef(onLocalChanged);
   changed.current = onLocalChanged;
   const searching = isSearch(filters);
@@ -149,7 +153,7 @@ export function ModelBrowser({
 
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }));
   const blocked = downloadBlock(listing);
-  const running = jobs.filter((job) => job.state === "running" || job.state === "failed");
+  const running = shownJobs(jobs, dismissed, false);
   const recommendations = recommended?.recommendations ?? [];
 
   const nav = (
@@ -253,7 +257,11 @@ export function ModelBrowser({
         </Notice>
       )}
       {error && <Notice tone="danger">{error}</Notice>}
-      {running.length > 0 && <DownloadList jobs={running} onCancel={(id) => api?.cancel(id).catch((failure) => setError(message(failure)))} />}
+      {running.length > 0 && <DownloadList
+          jobs={running}
+          onCancel={(id) => api?.cancel(id).catch((failure) => setError(message(failure)))}
+          onDismiss={(id) => setDismissed((all) => new Set(all).add(id))}
+        />}
     </>
   );
 
@@ -290,8 +298,8 @@ export function ModelBrowser({
   );
 }
 
-/** Downloads running or failed, each with its progress and a Cancel. */
-function DownloadList({ jobs, onCancel }: { jobs: DownloadJob[]; onCancel: (jobId: string) => void }) {
+/** Downloads running or failed, each with its progress and a Cancel, or a Dismiss once it failed. */
+function DownloadList({ jobs, onCancel, onDismiss }: { jobs: DownloadJob[]; onCancel: (jobId: string) => void; onDismiss: (jobId: string) => void }) {
   return (
     <ul className="model-browser-downloads" aria-label="Downloads">
       {jobs.map((job) => {
@@ -307,6 +315,11 @@ function DownloadList({ jobs, onCancel }: { jobs: DownloadJob[]; onCancel: (jobI
             {job.state === "running" && (
               <button className="small" onClick={() => onCancel(job.job_id)} aria-label={`Cancel download of ${label}`}>
                 <X aria-hidden="true" /> Cancel
+              </button>
+            )}
+            {job.state === "failed" && (
+              <button className="small" onClick={() => onDismiss(job.job_id)} aria-label={`Dismiss the failed download of ${label}`}>
+                <X aria-hidden="true" /> Dismiss
               </button>
             )}
           </li>
@@ -391,6 +404,7 @@ function RepoDetail({
   }, [api, repo]);
 
   const budget = budgetOf(listing?.hardware);
+  const linux = isLinux(navigator.userAgent);
   const best = files ? recommendedVariant(files, recommendations) : null;
   const recommendation = recommendations.find((rec) => rec.repo === repo);
   const download = async (variant: string) => {
@@ -477,7 +491,7 @@ function RepoDetail({
             </thead>
             <tbody>
               {files.variants.map((variant) => {
-                const estimate = estimateVariant(variant, shownContext, kvType, budget);
+                const estimate = estimateVariant(variant, shownContext, kvType, budget, linux);
                 const job = runningJob(jobs, files.repo, variant.name);
                 return (
                   <tr key={variant.name} className={variant.name === best ? "recommended" : undefined}>

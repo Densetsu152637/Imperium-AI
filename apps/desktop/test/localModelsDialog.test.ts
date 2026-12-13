@@ -44,11 +44,14 @@ test("Remove asks first, then deletes through models.remove; Unload and folder r
     return (method === "models.remove" ? { model: "m-Q4_K_M", repo: "org/m-GGUF", files: ["a"], freed_bytes: 4.5 * GIB } : {}) as T;
   };
   assert.match(removeQuestion({ id: "m-Q4_K_M", alias: null, size_bytes: 4.5 * GIB }), /Delete m-Q4_K_M \(4\.5 GiB\).*cannot be undone/);
-  assert.equal(removedText(await removeModel(call, { id: "m-Q4_K_M" })), "Removed m-Q4_K_M, freeing 4.5 GiB.");
+  // The repository goes with the id: two repositories can give the same file name.
+  assert.equal(removedText(await removeModel(call, { id: "m-Q4_K_M", repo: "org/m-GGUF" })), "Removed m-Q4_K_M, freeing 4.5 GiB.");
+  await removeModel(call, { id: "local", repo: null });
   await unloadModel(call, { id: "m-Q4_K_M" });
   await removeFolder(call, "D:\\Models");
   assert.deepEqual(calls, [
-    { method: "models.remove", params: { model: "m-Q4_K_M" } },
+    { method: "models.remove", params: { model: "m-Q4_K_M", repo: "org/m-GGUF" } },
+    { method: "models.remove", params: { model: "local" } },
     { method: "models.unload", params: { model: "m-Q4_K_M" } },
     { method: "models.remove_folder", params: { path: "D:\\Models" } },
   ]);
@@ -62,6 +65,21 @@ test("the page keeps the panel's features: switch, folders, rescan, the models' 
   assert.match(page, /onUnload=\{\(\) => unload\(row\)\}/);
   assert.match(page, /removeModel\(asUser\(client\), row\)/, "deleting files goes through the app's own connection");
   assert.match(page, /confirmingRemove && \(/, "Remove waits for a yes");
+});
+
+test("rows and their state are keyed by path, so two repositories' models with one id stay apart", () => {
+  const page = src("models/local/LocalOverview.tsx");
+  for (const keyed of ["key={row.path}", "testing === row.path", "results[row.path]", "removing === row.path", "setRemoving(row.path)", "setTesting(row.path)"]) {
+    assert.ok(page.includes(keyed), keyed);
+  }
+  assert.doesNotMatch(page, /\[row\.id\]|=== row\.id\b|key=\{row\.id\}/);
+});
+
+test("saving a model's switch on the page drops that model's unsaved switch in the dialog", () => {
+  const page = src("models/local/LocalOverview.tsx");
+  assert.match(page, /onSwitched\?\.\(spec\);\s*onChanged\(\);/);
+  const dialog = src("models/ModelConfigDialog.tsx");
+  assert.match(dialog, /onModelSwitched=\{\(spec\) =>[\s\S]*?setLocalSwitches\(\(\{ \[spec\]: _saved, \.\.\.rest \}\) => rest\)/);
 });
 
 test("models.remove may be made through the app's own connection", () => {
@@ -96,7 +114,14 @@ test("the titlebar's tool group has the Local models button, which opens the dia
   const tools = app.slice(app.indexOf('<div className="titlebar-tools">'));
   const group = tools.slice(0, tools.indexOf("</div>"));
   assert.match(group, /label="Local models"/);
-  assert.match(group, /openLocalModels\(\)/);
+  // Pressed only while the Local models page shows; over another page of the dialog it moves there.
+  assert.match(group, /aria-expanded=\{localPageOpen\}/);
+  assert.match(group, /onClick=\{\(\) => \(localPageOpen \? setModelDialog\(null\) : openLocalModels\(\)\)\}/);
+  assert.match(app, /onLocalPage=\{setLocalPageOpen\}/);
+  const dialog = src("models/ModelConfigDialog.tsx");
+  assert.match(dialog, /useEffect\(\(\) => \{\s*setTab\(target\.tab\);\s*setSelected\(target\.id \?\? null\);\s*\}, \[target\]\);/);
+  assert.match(dialog, /useEffect\(\(\) => pageShown\.current\?\.\(overview\), \[overview\]\);/);
+  assert.match(dialog, /useEffect\(\(\) => \(\) => pageShown\.current\?\.\(false\), \[\]\);/);
   assert.ok(group.indexOf('label="Model browser"') < group.indexOf('label="Local models"'), "beside the model browser's");
   assert.match(app, /const openLocalModels = \(\) => setModelDialog\(\{ tab: "local" \}\);/);
 });

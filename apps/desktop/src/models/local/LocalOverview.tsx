@@ -90,6 +90,7 @@ export function LocalOverview({
   client,
   onConfigure,
   onOpenBrowser,
+  onModelSwitched,
 }: {
   listing: LocalModelListResult | null;
   onRefresh: () => void;
@@ -100,6 +101,8 @@ export function LocalOverview({
   onConfigure: (id: string) => void;
   /** Opens the model browser, to find more models. */
   onOpenBrowser?: () => void;
+  /** A model's own switch was saved (by spec), so the dialog drops an unsaved switch of it. */
+  onModelSwitched?: (spec: string) => void;
 }) {
   const hfInput = useRef<HTMLInputElement>(null);
   const showDownload = () => {
@@ -152,7 +155,7 @@ export function LocalOverview({
       </div>
       {rescan.kind === "failed" && <Notice tone="danger">{rescan.message}</Notice>}
       <FolderList listing={listing} client={client} onChanged={onRefresh} />
-      <ModelTable listing={listing} client={client} onChanged={onRefresh} onConfigure={onConfigure} />
+      <ModelTable listing={listing} client={client} onChanged={onRefresh} onConfigure={onConfigure} onSwitched={onModelSwitched} />
       {listing.skipped.length > 0 && (
         <details className="skipped">
           <summary className="muted">
@@ -292,12 +295,15 @@ function ModelTable({
   client,
   onChanged,
   onConfigure,
+  onSwitched,
 }: {
   listing: LocalModelListResult;
   client: DaemonClient | null;
   onChanged: () => void;
   onConfigure: (id: string) => void;
+  onSwitched?: (spec: string) => void;
 }) {
+  // Rows and their state are keyed by path: ids are file names, which two repositories can share.
   const [testing, setTesting] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, ModelTestResult | { error: string }>>({});
   const [error, setError] = useState<string | null>(null);
@@ -324,24 +330,24 @@ function ModelTable({
   };
   const test = async (row: LocalModelRow) => {
     if (!client) return;
-    setTesting(row.id);
+    setTesting(row.path);
     setResults((all) => {
-      const { [row.id]: _, ...rest } = all;
+      const { [row.path]: _, ...rest } = all;
       return rest;
     });
     try {
       const result = await client.call<ModelTestResult>("models.test", { model: localSpec(row) });
-      setResults((all) => ({ ...all, [row.id]: result }));
+      setResults((all) => ({ ...all, [row.path]: result }));
       onChanged();
     } catch (failure) {
-      setResults((all) => ({ ...all, [row.id]: { error: message(failure) } }));
+      setResults((all) => ({ ...all, [row.path]: { error: message(failure) } }));
     } finally {
       setTesting(null);
     }
   };
   /** Unload, or Remove after its yes: one at a time, with the outcome said below the table. */
   const act = async (row: LocalModelRow, work: () => Promise<string | null>) => {
-    setWorking(row.id);
+    setWorking(row.alias ?? row.id);
     setError(null);
     setNote(null);
     try {
@@ -364,7 +370,7 @@ function ModelTable({
     const spec = localSpec(row);
     return (
       <ModelRows
-        key={row.id}
+        key={row.path}
         row={row}
         isDefault={listing.default_model === spec}
         unusable={row.problem != null || rowIsOff(listing, row) || (row.placement === "none" && !row.loaded)}
@@ -372,19 +378,26 @@ function ModelTable({
         globalOff={!localEnabled(listing)}
         onSwitch={(on) => {
           setError(null);
-          if (client) setModelEnabled(savingAsUser(client), localSpec(row), on).then(onChanged, (failure) => setError(message(failure)));
+          if (!client) return;
+          setModelEnabled(savingAsUser(client), spec, on).then(
+            () => {
+              onSwitched?.(spec);
+              onChanged();
+            },
+            (failure) => setError(message(failure)),
+          );
         }}
         hidden={hidden}
         mark={markOf(marks, spec)}
-        testing={testing === row.id}
+        testing={testing === row.path}
         busy={testing !== null || working !== null}
-        result={results[row.id]}
+        result={results[row.path]}
         removable={canRemove(listing, row)}
-        confirmingRemove={removing === row.id}
+        confirmingRemove={removing === row.path}
         onUse={() => use(row)}
         onTest={() => void test(row)}
         onUnload={() => unload(row)}
-        onRemove={() => setRemoving(row.id)}
+        onRemove={() => setRemoving(row.path)}
         onConfirmRemove={() => remove(row)}
         onCancelRemove={() => setRemoving(null)}
         onSettings={() => onConfigure(row.id)}

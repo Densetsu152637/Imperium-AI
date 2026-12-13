@@ -19,6 +19,7 @@ import {
   downloadBlock,
   estimateVariant,
   fitOf,
+  isLinux,
   isSearch,
   kvBytes,
   mergeJob,
@@ -26,6 +27,7 @@ import {
   recommendedVariant,
   runningJob,
   searchParams,
+  shownJobs,
   updatedText,
   type Call,
 } from "../src/models/browser/browserModel.ts";
@@ -125,31 +127,47 @@ test("the KV cache follows the context and cache type, sliding-window layers cap
 test("the fit is the daemon's at its own figures and worked out here for other contexts and cache types", () => {
   const budget = { vram: 8 * GIB, ram: 16 * GIB, unified: false };
   const v = variant({ fit: "gpu" });
-  const atDefault = estimateVariant(v, 8192, "f16", budget);
+  const atDefault = estimateVariant(v, 8192, "f16", budget, false);
   assert.equal(atDefault.kv, 1 * GIB);
   assert.equal(atDefault.total, 4 * GIB + 1 * GIB + RUNTIME_OVERHEAD_BYTES);
   assert.equal(atDefault.fit, "gpu");
   assert.equal(atDefault.estimate, false);
   // 128K of f16 cache is 16 GiB: it no longer fits the GPU, but does split across GPU and RAM.
-  assert.equal(estimateVariant(v, 131072, "f16", budget).fit, "partial");
+  assert.equal(estimateVariant(v, 131072, "f16", budget, false).fit, "partial");
   // A quarter of that with a q4_0 cache.
-  assert.equal(estimateVariant(v, 32768, "q4_0", budget).fit, "gpu");
+  assert.equal(estimateVariant(v, 32768, "q4_0", budget, false).fit, "gpu");
   // Without a budget, or without a KV figure, the daemon's fit stands.
-  assert.equal(estimateVariant(v, 131072, "f16", null).fit, "gpu");
-  const unknown = estimateVariant(variant({ kv_bytes_per_token: undefined }), 131072, "f16", budget);
+  assert.equal(estimateVariant(v, 131072, "f16", null, false).fit, "gpu");
+  const unknown = estimateVariant(variant({ kv_bytes_per_token: undefined }), 131072, "f16", budget, false);
   assert.equal(unknown.kv, null);
   assert.equal(unknown.fit, "gpu");
   assert.equal(unknown.estimate, true);
-  assert.equal(estimateVariant(variant({ kv_estimate: "estimate" }), 8192, "f16", budget).estimate, true);
+  assert.equal(estimateVariant(variant({ kv_estimate: "estimate" }), 8192, "f16", budget, false).estimate, true);
 });
 
-test("fit badges: GPU, partial, CPU and too large", () => {
-  assert.equal(fitOf(6 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }), "gpu");
-  assert.equal(fitOf(12 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }), "partial");
-  assert.equal(fitOf(12 * GIB, { vram: 0, ram: 16 * GIB, unified: false }), "cpu");
-  assert.equal(fitOf(40 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }), "none");
-  assert.equal(fitOf(20 * GIB, { vram: 24 * GIB, ram: 24 * GIB, unified: true }), "gpu");
-  assert.equal(fitOf(30 * GIB, { vram: 24 * GIB, ram: 24 * GIB, unified: true }), "none");
+test("fit badges for GGUF: GPU, partial, CPU and too large", () => {
+  assert.equal(fitOf(6 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }, "llamacpp", false), "gpu");
+  assert.equal(fitOf(12 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }, "llamacpp", false), "partial");
+  assert.equal(fitOf(12 * GIB, { vram: 0, ram: 16 * GIB, unified: false }, "llamacpp", false), "cpu");
+  assert.equal(fitOf(40 * GIB, { vram: 8 * GIB, ram: 16 * GIB, unified: false }, "llamacpp", false), "none");
+  assert.equal(fitOf(20 * GIB, { vram: 24 * GIB, ram: 24 * GIB, unified: true }, "llamacpp", false), "gpu");
+  assert.equal(fitOf(30 * GIB, { vram: 24 * GIB, ram: 24 * GIB, unified: true }, "llamacpp", false), "none");
+});
+
+test("safetensors (vLLM) fit as the daemon has it: never off Linux, and only all on the GPU on Linux", () => {
+  const budget = { vram: 24 * GIB, ram: 64 * GIB, unified: false };
+  assert.equal(fitOf(6 * GIB, budget, "vllm", false), "none");
+  assert.equal(fitOf(6 * GIB, budget, "vllm", true), "gpu");
+  assert.equal(fitOf(30 * GIB, budget, "vllm", true), "none", "no split across RAM");
+  assert.equal(fitOf(6 * GIB, { ...budget, vram: 0 }, "ncm", true), "none");
+  // Moving the slider or the cache type never turns a vLLM variant the daemon refused into one that fits.
+  const refused = variant({ name: "safetensors", runtime: "vllm", fit: "none", size_bytes: 2 * GIB });
+  for (const context of [2048, 4096, 16384]) {
+    for (const type of ["f16", "q8_0", "q4_0"] as const) assert.equal(estimateVariant(refused, context, type, budget, false).fit, "none");
+  }
+  assert.equal(isLinux("Mozilla/5.0 (X11; Linux x86_64)"), true);
+  assert.equal(isLinux("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"), false);
+  assert.equal(isLinux("Mozilla/5.0 (Linux; Android 14)"), false);
 });
 
 test("the budget counts every GPU and the RAM less the daemon's headroom", () => {
@@ -192,6 +210,18 @@ test("downloads update in place as progress arrives, and the running one of a va
   jobs = mergeJob(jobs, { ...(a as object), done_bytes: 100, state: "done" } as never);
   assert.equal(runningJob(jobs, "org/m-GGUF", "Q4_K_M"), undefined);
   assert.equal(percentOf(jobs[0]), 100);
+});
+
+test("failed and finished downloads can be dismissed; running ones always show", () => {
+  const job = (id: string, state: string) => ({ job_id: id, state }) as never;
+  const jobs = [job("r", "running"), job("f", "failed"), job("c", "cancelled"), job("d", "done")];
+  const ids = (list: { job_id: string }[]) => list.map((j) => j.job_id);
+  assert.deepEqual(ids(shownJobs(jobs, new Set())), ["r", "f", "c", "d"]);
+  assert.deepEqual(ids(shownJobs(jobs, new Set(["f", "d", "r"]))), ["r", "c"]);
+  assert.deepEqual(ids(shownJobs(jobs, new Set(), false)), ["r", "f"], "the browser shows running and failed ones");
+  assert.deepEqual(ids(shownJobs(jobs, new Set(["f"]), false)), ["r"]);
+  assert.match(src("models/browser/ModelBrowser.tsx"), /Dismiss the failed download/);
+  assert.match(src("models/local/HfDownload.tsx"), /onDismiss=\{\(\) => setDismissed/);
 });
 
 test("while local models are off the browser says why nothing downloads and offers to turn them on", () => {

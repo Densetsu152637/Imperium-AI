@@ -11,6 +11,7 @@ import { Badge } from "../../components/Badge";
 import { Notice } from "../../components/Notice";
 import { Select } from "../../components/Select";
 import { Spinner } from "../../components/LoadingState";
+import { shownJobs } from "../browser/browserModel";
 
 const GIB = 1024 ** 3;
 
@@ -52,6 +53,9 @@ export function HfDownload({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  /** Finished downloads the user dismissed. */
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
+  const shown = shownJobs(jobs, dismissed);
 
   // Follow every download, including ones started elsewhere (the CLI, another window).
   useEffect(() => {
@@ -169,10 +173,15 @@ export function HfDownload({
         </div>
       )}
       {files && files.variants.length > 0 && <p className="muted">Saves to {files.download_dir}</p>}
-      {jobs.length > 0 && (
+      {shown.length > 0 && (
         <ul className="downloads" aria-label="Downloads">
-          {jobs.map((job) => (
-            <DownloadRow key={job.job_id} job={job} onCancel={() => cancel(job.job_id)} />
+          {shown.map((job) => (
+            <DownloadRow
+              key={job.job_id}
+              job={job}
+              onCancel={() => cancel(job.job_id)}
+              onDismiss={() => setDismissed((all) => new Set(all).add(job.job_id))}
+            />
           ))}
         </ul>
       )}
@@ -180,7 +189,7 @@ export function HfDownload({
   );
 }
 
-export function DownloadRow({ job, onCancel }: { job: DownloadJob; onCancel: () => void }) {
+export function DownloadRow({ job, onCancel, onDismiss }: { job: DownloadJob; onCancel: () => void; onDismiss: () => void }) {
   const percent = job.total_bytes > 0 ? Math.floor((job.done_bytes / job.total_bytes) * 100) : 0;
   let status: string;
   switch (job.state) {
@@ -208,6 +217,11 @@ export function DownloadRow({ job, onCancel }: { job: DownloadJob; onCancel: () 
         {job.state === "running" && (
           <button className="small" onClick={onCancel} aria-label={`Cancel download of ${label}`}>
             <X aria-hidden="true" /> Cancel
+          </button>
+        )}
+        {job.state !== "running" && (
+          <button className="small" onClick={onDismiss} aria-label={`Dismiss ${label}`}>
+            <X aria-hidden="true" /> Dismiss
           </button>
         )}
       </div>

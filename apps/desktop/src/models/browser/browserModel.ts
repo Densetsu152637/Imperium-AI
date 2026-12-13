@@ -146,8 +146,16 @@ export function budgetOf(hardware: HardwareInfo | null | undefined): Budget | nu
   };
 }
 
-/** How `total` bytes would load: all on the GPU, split, on the CPU, or not at all. */
-export function fitOf(total: number, budget: Budget): Fit {
+/** Whether the app runs on Linux, from the webview's user agent (Android is not Linux here). */
+export const isLinux = (userAgent: string): boolean => /linux/i.test(userAgent) && !/android/i.test(userAgent);
+
+/**
+ * How `total` bytes would load: all on the GPU, split, on the CPU, or not at all. As in the
+ * daemon (`suggest::fit_footprint`): GGUF (llama.cpp) can split across GPU and RAM or run on the
+ * CPU; safetensors (vLLM, NCM) run only on Linux and only all on the GPU.
+ */
+export function fitOf(total: number, budget: Budget, runtime: HfVariant["runtime"], linux: boolean): Fit {
+  if (runtime !== "llamacpp") return linux && budget.vram > 0 && total <= budget.vram ? "gpu" : "none";
   if (budget.unified) return total <= Math.max(budget.vram, budget.ram) ? "gpu" : "none";
   if (budget.vram > 0 && total <= budget.vram) return "gpu";
   if (total <= budget.vram + budget.ram) return budget.vram > 0 ? "partial" : "cpu";
@@ -166,14 +174,15 @@ export type VariantEstimate = {
 
 /**
  * A variant at the chosen context and cache type. At the daemon's own figures (its context, f16)
- * the daemon's fit is used as it is; elsewhere the fit is worked out here against `budget`, and
- * without a budget the daemon's stands.
+ * the daemon's fit is used as it is; elsewhere the fit is worked out here against `budget` by the
+ * daemon's rules for the variant's runtime (`linux`: the app runs on Linux), and without a budget
+ * the daemon's stands.
  */
-export function estimateVariant(variant: HfVariant, context: number, type: KvType, budget: Budget | null): VariantEstimate {
+export function estimateVariant(variant: HfVariant, context: number, type: KvType, budget: Budget | null, linux: boolean): VariantEstimate {
   const kv = kvBytes(variant, context, type);
   const total = variant.size_bytes + (kv ?? 0) + RUNTIME_OVERHEAD_BYTES;
   const daemonFigures = type === "f16" && context === (variant.kv_context ?? DEFAULT_CONTEXT);
-  const fit = daemonFigures || !budget || kv === null ? variant.fit : fitOf(total, budget);
+  const fit = daemonFigures || !budget || kv === null ? variant.fit : fitOf(total, budget, variant.runtime, linux);
   return { kv, total, fit, estimate: kv === null || variant.kv_estimate === "estimate" };
 }
 
@@ -212,6 +221,17 @@ export function recommendedVariant(files: HfFilesResult, recommendations: ModelR
 export function mergeJob(jobs: DownloadJob[], job: DownloadJob): DownloadJob[] {
   const index = jobs.findIndex((other) => other.job_id === job.job_id);
   return index < 0 ? [...jobs, job] : jobs.map((other, i) => (i === index ? job : other));
+}
+
+/**
+ * The downloads a list shows: every running one, and the finished ones (failed, cancelled, done)
+ * the user has not dismissed. With `finished: false` only running and failed ones, as the model
+ * browser shows them.
+ */
+export function shownJobs(jobs: DownloadJob[], dismissed: ReadonlySet<string>, finished = true): DownloadJob[] {
+  return jobs.filter(
+    (job) => job.state === "running" || (!dismissed.has(job.job_id) && (finished || job.state === "failed")),
+  );
 }
 
 /** How far a download has got, 0 to 100. */

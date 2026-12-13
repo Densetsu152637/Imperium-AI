@@ -3,7 +3,7 @@
 // (state.ts), a preset file imported in Settings → Panels (presets.ts), and a repository's
 // `.imperium/layout.json` (projectFile.ts, parsed as a preset). Each drops a removed panel
 // wherever it names it, so it neither keeps an empty place in a column nor reopens a window.
-// Pure (test/removedPanels.test.ts).
+// Pure (test/localModelsDialog.test.ts).
 
 import type { Arrangement } from "./arrangement.ts";
 import type { Modules } from "./placement.ts";

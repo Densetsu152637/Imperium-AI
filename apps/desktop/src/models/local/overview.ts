@@ -1,6 +1,6 @@
 // The local-models overview of the model configuration dialog (LocalOverview.tsx): which folders
 // are scanned and which one downloads go to, which models can be removed from disk, and the daemon
-// calls of Remove and Unload, as pure functions over an injected `call` (test/localOverview.test.ts).
+// calls of Remove and Unload, as pure functions over an injected `call` (test/localModelsDialog.test.ts).
 
 import type { LocalModelListResult, LocalModelRow, ModelRemoveResult } from "@imperium/protocol";
 
@@ -31,9 +31,13 @@ export function removeQuestion(row: Pick<LocalModelRow, "id" | "alias" | "size_b
   return `Delete ${row.alias ?? row.id} (${(row.size_bytes / 1024 ** 3).toFixed(1)} GiB) from disk? This cannot be undone; downloading it again fetches it anew.`;
 }
 
-/** Deletes a downloaded model's files (`models.remove`, the user's own call). */
-export const removeModel = (call: Call, row: Pick<LocalModelRow, "id">): Promise<ModelRemoveResult> =>
-  call<ModelRemoveResult>("models.remove", { model: row.id });
+/**
+ * Deletes a downloaded model's files (`models.remove`, the user's own call). The repository goes
+ * with the id: ids are file names, so two repositories can share one, and the daemon refuses such
+ * an id without it.
+ */
+export const removeModel = (call: Call, row: Pick<LocalModelRow, "id" | "repo">): Promise<ModelRemoveResult> =>
+  call<ModelRemoveResult>("models.remove", row.repo ? { model: row.id, repo: row.repo } : { model: row.id });
 
 /** What a removal did, in words. */
 export const removedText = (result: Pick<ModelRemoveResult, "model" | "freed_bytes">): string =>

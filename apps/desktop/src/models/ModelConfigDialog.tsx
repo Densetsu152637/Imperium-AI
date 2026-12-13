@@ -12,7 +12,7 @@
 // model chosen: the titlebar's Local models button opens it so.
 
 import { Boxes, Cpu, HardDrive, Search } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { LocalModelConfig, LocalModelListResult, ModelConfigResult, ModelSetConfigParams, TableModelConfig, TableModelSettings, LocalLaunchSettings } from "@imperium/protocol";
 import { matches, DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { Badge } from "../components/Badge";
@@ -48,6 +48,7 @@ export function ModelConfigDialog({
   onRefreshLocal,
   onListing,
   onOpenBrowser,
+  onLocalPage,
 }: {
   client: DaemonClient | null;
   target: ModelDialogTarget;
@@ -61,6 +62,8 @@ export function ModelConfigDialog({
   onListing?: (listing: LocalModelListResult) => void;
   /** Opens the model browser ("Find more models"). */
   onOpenBrowser?: () => void;
+  /** Says whether the Local models page is the one shown (false once the dialog closes). */
+  onLocalPage?: (shown: boolean) => void;
 }) {
   const { modelMarks } = useSettings();
   const [config, setConfig] = useState<ModelConfigResult | null>(null);
@@ -95,6 +98,15 @@ export function ModelConfigDialog({
   // Keep a valid selection. On the local tab no selection is the Local models page, and a model
   // that is gone goes back to it; on the table tab the first row, or the page when there is none.
   const overview = tab === "local" && selected === null;
+  // A new target while open (the titlebar's Local models button over Reconfigure's dialog) moves to it.
+  useEffect(() => {
+    setTab(target.tab);
+    setSelected(target.id ?? null);
+  }, [target]);
+  const pageShown = useRef(onLocalPage);
+  pageShown.current = onLocalPage;
+  useEffect(() => pageShown.current?.(overview), [overview]);
+  useEffect(() => () => pageShown.current?.(false), []);
   useEffect(() => {
     if (!config || overview) return;
     const ids = (tab === "local" ? config.local : config.table).map((m) => m.id);
@@ -466,6 +478,10 @@ export function ModelConfigDialog({
             setSelected(id);
           }}
           onOpenBrowser={onOpenBrowser}
+          onModelSwitched={(spec) =>
+            // Saved from the page: an unsaved switch of the same model in this dialog is out of date.
+            setLocalSwitches(({ [spec]: _saved, ...rest }) => rest)
+          }
         />
       )}
       {!overview && !config && !error && <LoadingState />}

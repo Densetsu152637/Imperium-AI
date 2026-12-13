@@ -314,6 +314,8 @@ export function App() {
   const [cloudPicker, setCloudPicker] = useState(false);
   // The model browser (models/browser/ModelBrowser.tsx), opened from the titlebar.
   const [showModelBrowser, setShowModelBrowser] = useState(false);
+  // Whether the model dialog shows its Local models page (the titlebar button's pressed state).
+  const [localPageOpen, setLocalPageOpen] = useState(false);
   const [localModels, setLocalModels] = useState<LocalModelListResult | null>(null);
   // Every view shows a model by its alias (modelNames.ts).
   useEffect(() => setModelAliases(modelTable?.models ?? [], localModels?.models ?? []), [modelTable, localModels]);
@@ -1838,8 +1840,9 @@ export function App() {
           />
           <IconButton
             icon={Cpu}
-            onClick={() => (modelDialog ? setModelDialog(null) : openLocalModels())}
-            aria-expanded={modelDialog !== null}
+            // Closes the page when it is shown; otherwise opens it, or moves an open model dialog to it.
+            onClick={() => (localPageOpen ? setModelDialog(null) : openLocalModels())}
+            aria-expanded={localPageOpen}
             label="Local models"
             tooltip="Local models: folders, downloads, the runtime, and each model's settings"
           />
@@ -1994,6 +1997,7 @@ export function App() {
             setModelDialog(null);
             setShowModelBrowser(true);
           }}
+          onLocalPage={setLocalPageOpen}
         />
       )}
       {envWindow && (envWindow.id === null || environments.some((env) => env.id === envWindow.id)) && (
