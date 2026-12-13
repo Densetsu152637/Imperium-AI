@@ -10,6 +10,7 @@ pub mod migrate;
 pub mod packs;
 pub mod permissions;
 pub mod profile;
+pub mod read_only;
 pub mod rules;
 pub mod settings;
 

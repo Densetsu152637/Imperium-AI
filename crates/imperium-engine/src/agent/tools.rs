@@ -193,10 +193,18 @@ impl Agent {
             })
             .collect();
         // A named agent's file narrows what it is offered, never widens it.
-        match self.named.as_ref().and_then(|named| named.tools.as_deref()) {
+        let (tools, groups) = match self.named.as_ref().and_then(|named| named.tools.as_deref()) {
             Some(allowed) => narrow_tools(tools, groups, allowed),
             None => (tools, groups),
-        }
+        };
+        // A bare-tool deny rule (`Bash`, `WebFetch`, `mcp__github`) takes the tool off the list,
+        // from the next call on; a call to it is refused by the rule all the same.
+        let permissions = self.workspace.permissions();
+        tools
+            .into_iter()
+            .zip(groups)
+            .filter(|(tool, _)| !permissions.removes_tool(&tool.name))
+            .unzip()
     }
 
     /// Why a call to `name` is refused when this agent runs as a named agent whose file lists
