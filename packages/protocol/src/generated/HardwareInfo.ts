@@ -9,4 +9,9 @@ overridden: boolean,
 /**
  * Memory local models may use: free VRAM, and free RAM less the headroom.
  */
-budget_vram_bytes: number, budget_ram_bytes: number, };
+budget_vram_bytes: number, budget_ram_bytes: number, 
+/**
+ * Free space on the drive holding `models.download_dir` (the nearest folder of it that
+ * exists), when it could be read.
+ */
+download_dir_free_bytes?: number, };

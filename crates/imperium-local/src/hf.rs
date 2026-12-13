@@ -34,9 +34,10 @@ pub struct RepoFile {
 }
 
 /// What a set of files is served by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Weights {
     /// GGUF files, served by llama.cpp.
+    #[default]
     Gguf,
     /// A Hugging Face folder of safetensors, served by vLLM.
     Safetensors,
@@ -173,6 +174,84 @@ pub struct Progress<'a> {
     pub total: u64,
 }
 
+/// What to search the Hub for ([`Hub::search`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Search {
+    /// Words in the repository name.
+    pub query: Option<String>,
+    /// The Hub's `pipeline_tag`, such as `text-generation`.
+    pub task: Option<String>,
+    /// The library tag the repository must have.
+    pub library: Weights,
+    pub sort: SearchSort,
+    /// At most this many results, 1 to [`MAX_SEARCH_LIMIT`].
+    pub limit: u32,
+}
+
+/// The most results one search asks for.
+pub const MAX_SEARCH_LIMIT: u32 = 100;
+/// The most of a model card read ([`Hub::card`]).
+pub const MAX_CARD_BYTES: usize = 64 * 1024;
+
+/// How search results are ordered, most first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SearchSort {
+    #[default]
+    Downloads,
+    Likes,
+    Trending,
+    Updated,
+}
+
+impl SearchSort {
+    /// Reads `downloads`, `likes`, `trending` or `updated`.
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text.trim().to_ascii_lowercase().as_str() {
+            "downloads" => SearchSort::Downloads,
+            "likes" => SearchSort::Likes,
+            "trending" => SearchSort::Trending,
+            "updated" | "recent" => SearchSort::Updated,
+            _ => return None,
+        })
+    }
+
+    /// The Hub's name for the order.
+    fn hub_key(self) -> &'static str {
+        match self {
+            SearchSort::Downloads => "downloads",
+            SearchSort::Likes => "likes",
+            SearchSort::Trending => "trendingScore",
+            SearchSort::Updated => "lastModified",
+        }
+    }
+}
+
+/// One repository a search found. Every string is the uploader's text: data, not instructions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSummary {
+    pub repo: String,
+    pub author: String,
+    pub downloads: u64,
+    pub likes: u64,
+    /// Downloads need a token and accepted terms.
+    pub gated: bool,
+    /// ISO 8601, as the Hub writes it.
+    pub updated: Option<String>,
+    pub task: Option<String>,
+    pub tags: Vec<String>,
+    /// Parameters, from the Hub's reading of the GGUF or safetensors header.
+    pub parameters: Option<u64>,
+    /// A chat template ships with it, or the Hub tags it conversational.
+    pub chat: bool,
+}
+
+/// A model card ([`Hub::card`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub text: String,
+    pub truncated: bool,
+}
+
 /// A Hub to list and download from. The token is sent as `Authorization: Bearer` and is never
 /// logged or shown by `Debug`.
 #[derive(Clone)]
@@ -278,6 +357,86 @@ impl Hub {
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(files)
+    }
+
+    /// Searches the Hub's models (`/api/models`), with the fields a model browser shows.
+    pub async fn search(&self, search: &Search) -> Result<Vec<ModelSummary>, HfError> {
+        let library = match search.library {
+            Weights::Gguf => "gguf",
+            Weights::Safetensors => "safetensors",
+        };
+        let mut url = format!(
+            "{}/api/models?filter={library}&sort={}&direction=-1&limit={}",
+            self.endpoint,
+            search.sort.hub_key(),
+            search.limit.clamp(1, MAX_SEARCH_LIMIT)
+        );
+        if let Some(query) = search
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            url.push_str(&format!("&search={}", encode(query)));
+        }
+        if let Some(task) = search
+            .task
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            url.push_str(&format!("&pipeline_tag={}", encode(task)));
+        }
+        for field in [
+            "author",
+            "downloads",
+            "likes",
+            "lastModified",
+            "tags",
+            "pipeline_tag",
+            "gated",
+            "gguf",
+            "safetensors",
+        ] {
+            url.push_str(&format!("&expand%5B%5D={field}"));
+        }
+        let response = self.get(&url, None, SEARCH, "").await?;
+        let listing: serde_json::Value =
+            response.json().await.map_err(|error| HfError::Listing {
+                repo: SEARCH.into(),
+                message: error.to_string(),
+            })?;
+        let entries = listing.as_array().ok_or_else(|| HfError::Listing {
+            repo: SEARCH.into(),
+            message: "expected a list of models".into(),
+        })?;
+        Ok(entries.iter().filter_map(summary).collect())
+    }
+
+    /// The repository's model card (`README.md`), at most [`MAX_CARD_BYTES`]; empty when it has
+    /// none.
+    pub async fn card(&self, repo: &str, revision: &str) -> Result<Card, HfError> {
+        check_repo(repo)?;
+        let url = format!(
+            "{}/{repo}/resolve/{}/README.md",
+            self.endpoint,
+            encode(revision)
+        );
+        let response = match self.get(&url, None, repo, revision).await {
+            Ok(response) => response,
+            Err(HfError::NotFound { .. }) => {
+                return Ok(Card {
+                    text: String::new(),
+                    truncated: false,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let (bytes, truncated) = read_capped(response, MAX_CARD_BYTES, &url).await?;
+        Ok(Card {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            truncated,
+        })
     }
 
     /// Downloads `files` from `repo` into `dir`, keeping each file's path in the repository.
@@ -475,6 +634,75 @@ impl Hub {
             },
         })
     }
+}
+
+/// What a search's errors name in place of a repository.
+const SEARCH: &str = "the Hub's model search";
+
+/// Reads at most `cap` bytes of a response body, dropping the rest unread; says whether there
+/// was more.
+async fn read_capped(
+    response: reqwest::Response,
+    cap: usize,
+    url: &str,
+) -> Result<(Vec<u8>, bool), HfError> {
+    let mut bytes = Vec::new();
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|error| HfError::Http {
+            url: url.to_string(),
+            message: error.to_string(),
+        })?;
+        let room = cap - bytes.len();
+        if chunk.len() > room {
+            bytes.extend_from_slice(&chunk[..room]);
+            return Ok((bytes, true));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((bytes, false))
+}
+
+/// One entry of the Hub's model listing; `None` when it has no usable id.
+fn summary(entry: &serde_json::Value) -> Option<ModelSummary> {
+    let repo = entry["id"].as_str().or_else(|| entry["modelId"].as_str())?;
+    check_repo(repo).ok()?;
+    let text = |key: &str| entry[key].as_str().map(str::to_string);
+    let tags: Vec<String> = entry["tags"]
+        .as_array()
+        .map(|tags| {
+            tags.iter()
+                .filter_map(|tag| tag.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    // `gated` is false, or `"auto"` / `"manual"` for the kind of approval.
+    let gated = match &entry["gated"] {
+        serde_json::Value::Bool(gated) => *gated,
+        serde_json::Value::String(kind) => !kind.is_empty() && kind != "false",
+        _ => false,
+    };
+    let parameters = entry["gguf"]["total"]
+        .as_u64()
+        .or_else(|| entry["safetensors"]["total"].as_u64())
+        .filter(|total| *total > 0);
+    let chat = entry["gguf"]["chat_template"]
+        .as_str()
+        .is_some_and(|template| !template.is_empty())
+        || tags.iter().any(|tag| tag == "conversational");
+    Some(ModelSummary {
+        repo: repo.to_string(),
+        author: text("author")
+            .unwrap_or_else(|| repo.split('/').next().unwrap_or_default().to_string()),
+        downloads: entry["downloads"].as_u64().unwrap_or(0),
+        likes: entry["likes"].as_u64().unwrap_or(0),
+        gated,
+        updated: text("lastModified"),
+        task: text("pipeline_tag"),
+        tags,
+        parameters,
+        chat,
+    })
 }
 
 /// Reads the first `len` bytes of an interrupted download into `hasher`.
@@ -797,6 +1025,10 @@ pub(crate) mod fake {
         pub token: Option<String>,
         /// Paths whose downloads stop after this many bytes.
         pub truncate_at: BTreeMap<String, usize>,
+        /// What `/api/models` answers.
+        pub search: Vec<serde_json::Value>,
+        /// Ignore `Range` and send whole files, as some servers do.
+        pub ignore_ranges: bool,
     }
 
     #[derive(Debug, Default)]
@@ -804,6 +1036,8 @@ pub(crate) mod fake {
         pub repo: Mutex<Repo>,
         /// Range headers seen, by path.
         pub ranges: Mutex<Vec<(String, Option<String>)>>,
+        /// Query strings of searches.
+        pub searches: Mutex<Vec<String>>,
     }
 
     fn authorised(shared: &Shared, headers: &HeaderMap) -> bool {
@@ -840,6 +1074,23 @@ pub(crate) mod fake {
         axum::Json(entries).into_response()
     }
 
+    async fn search(
+        State(shared): State<Arc<Shared>>,
+        axum::extract::RawQuery(query): axum::extract::RawQuery,
+        headers: HeaderMap,
+    ) -> Response {
+        if !authorised(&shared, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        shared
+            .searches
+            .lock()
+            .unwrap()
+            .push(query.unwrap_or_default());
+        let repo = shared.repo.lock().unwrap();
+        axum::Json(repo.search.clone()).into_response()
+    }
+
     async fn resolve(
         State(shared): State<Arc<Shared>>,
         UrlPath((_owner, _name, _revision, path)): UrlPath<(String, String, String, String)>,
@@ -862,17 +1113,22 @@ pub(crate) mod fake {
             return StatusCode::NOT_FOUND.into_response();
         };
         let mut body = body.clone();
-        let start = range
+        // `bytes=<start>-` or `bytes=<start>-<end>` (inclusive).
+        let (start, end) = range
             .as_deref()
+            .filter(|_| !repo.ignore_ranges)
             .and_then(|range| range.strip_prefix("bytes="))
-            .and_then(|range| range.strip_suffix('-'))
-            .and_then(|start| start.parse::<usize>().ok());
+            .and_then(|range| range.split_once('-'))
+            .map_or((None, None), |(start, end)| {
+                (start.parse::<usize>().ok(), end.parse::<usize>().ok())
+            });
         if let Some(cut) = repo.truncate_at.get(&path) {
             body.truncate(*cut);
         }
         match start {
             Some(start) if start <= body.len() => {
-                (StatusCode::PARTIAL_CONTENT, body[start..].to_vec()).into_response()
+                let end = end.map_or(body.len(), |end| (end + 1).min(body.len()));
+                (StatusCode::PARTIAL_CONTENT, body[start..end].to_vec()).into_response()
             }
             _ => body.into_response(),
         }
@@ -883,8 +1139,10 @@ pub(crate) mod fake {
         let shared = Arc::new(Shared {
             repo: Mutex::new(repo),
             ranges: Mutex::default(),
+            searches: Mutex::default(),
         });
         let app = Router::new()
+            .route("/api/models", get(search))
             .route("/api/models/{owner}/{name}/tree/{revision}", get(tree))
             .route("/{owner}/{name}/resolve/{revision}/{*path}", get(resolve))
             .with_state(Arc::clone(&shared));
@@ -1133,6 +1391,76 @@ mod tests {
         assert!(matches!(error, HfError::Checksum { .. }), "{error}");
         assert!(!dir.path().join("m-Q4_K_M.gguf").exists());
         assert!(!dir.path().join("m-Q4_K_M.gguf.part").exists());
+    }
+
+    #[tokio::test]
+    async fn searches_ask_for_the_fields_shown_and_read_them() {
+        let mut fake = repo(&[]);
+        fake.search = vec![
+            serde_json::json!({
+                "id": "acme/Chat-7B-GGUF", "author": "acme", "downloads": 1200, "likes": 30,
+                "gated": false, "lastModified": "2026-11-01T00:00:00.000Z",
+                "pipeline_tag": "text-generation", "tags": ["gguf", "conversational"],
+                "gguf": {"total": 7_000_000_000u64, "architecture": "llama"}
+            }),
+            serde_json::json!({
+                "id": "acme/Locked-GGUF", "downloads": 5, "likes": 0, "gated": "manual",
+                "tags": ["gguf"], "safetensors": {"total": 3_000_000_000u64}
+            }),
+            serde_json::json!({"id": "../escape"}),
+            serde_json::json!({"id": "acme/Templated", "gguf": {"chat_template": "{{ x }}"}}),
+        ];
+        let (url, shared) = serve(fake).await;
+        let hub = Hub::new(&url, None);
+        let found = hub
+            .search(&Search {
+                query: Some("chat 7b".into()),
+                task: Some("text-generation".into()),
+                library: Weights::Gguf,
+                sort: SearchSort::Trending,
+                limit: 500,
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 3, "an unsafe id is dropped: {found:?}");
+        assert_eq!(found[0].repo, "acme/Chat-7B-GGUF");
+        assert_eq!(found[0].parameters, Some(7_000_000_000));
+        assert!(found[0].chat && !found[0].gated);
+        assert_eq!(
+            found[0].updated.as_deref(),
+            Some("2026-11-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            found[1].author, "acme",
+            "the owner when the Hub names no author"
+        );
+        assert!(found[1].gated && !found[1].chat);
+        assert_eq!(found[1].parameters, Some(3_000_000_000));
+        assert!(found[2].chat, "a chat template makes a chat model");
+        let query = shared.searches.lock().unwrap()[0].clone();
+        for part in [
+            "filter=gguf",
+            "sort=trendingScore",
+            "limit=100",
+            "search=chat%207b",
+            "pipeline_tag=text-generation",
+            "expand%5B%5D=gated",
+            "expand%5B%5D=gguf",
+        ] {
+            assert!(query.contains(part), "{part} in {query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn model_cards_are_capped_and_a_missing_one_is_empty() {
+        let long = "x".repeat(MAX_CARD_BYTES + 10);
+        let (url, _) = serve(repo(&[("README.md", long.as_bytes())])).await;
+        let card = Hub::new(&url, None).card("o/r", "main").await.unwrap();
+        assert_eq!(card.text.len(), MAX_CARD_BYTES);
+        assert!(card.truncated);
+        let (url, _) = serve(repo(&[])).await;
+        let card = Hub::new(&url, None).card("o/r", "main").await.unwrap();
+        assert_eq!((card.text.as_str(), card.truncated), ("", false));
     }
 
     #[tokio::test]

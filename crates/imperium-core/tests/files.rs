@@ -584,3 +584,93 @@ async fn an_etag_changes_with_the_file() {
         .unwrap();
     assert_ne!(first.etag, changed.etag);
 }
+
+fn list_params(session: &str, path: Option<&str>) -> imperium_protocol::methods::FilesListParams {
+    imperium_protocol::methods::FilesListParams {
+        session_id: session.to_string(),
+        root: 0,
+        path: path.map(str::to_string),
+    }
+}
+
+/// `files.list`: a folder's entries, folders first; links listed as links and never followed
+/// out of the root; spelling refused as `files.read` refuses it.
+#[tokio::test]
+async fn folders_are_listed_inside_the_root_only() {
+    use imperium_protocol::methods::FileEntryKind;
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    let (_keep_outside, outside) = folder();
+    fs::write(outside.join("secret.txt"), "OUTSIDE").unwrap();
+    fs::create_dir_all(project.join("src/deep")).unwrap();
+    fs::write(project.join("src/a.txt"), "hello").unwrap();
+    fs::write(project.join("b.txt"), "bb").unwrap();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    let linked = link_dir(&outside, &project.join("out"));
+
+    let top = daemon
+        .files_list(list_params(&session, None))
+        .await
+        .unwrap();
+    let names: Vec<_> = top.entries.iter().map(|e| e.name.as_str()).collect();
+    if linked {
+        assert_eq!(names, ["src", "b.txt", "out"]);
+        let out = top.entries.iter().find(|e| e.name == "out").unwrap();
+        assert_eq!(out.kind, FileEntryKind::Link);
+    } else {
+        assert_eq!(names, ["src", "b.txt"]);
+    }
+    assert_eq!(top.entries[1].size, 2);
+    assert!(!top.truncated);
+
+    let src = daemon
+        .files_list(list_params(&session, Some("src")))
+        .await
+        .unwrap();
+    let names: Vec<_> = src
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.kind))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("deep", FileEntryKind::Folder),
+            ("a.txt", FileEntryKind::File)
+        ]
+    );
+
+    for bad in ["../", "/etc", "C:/x", r"src\deep"] {
+        let refused = daemon.files_list(list_params(&session, Some(bad))).await;
+        assert!(refused.is_err(), "{bad}: {refused:?}");
+    }
+    assert!(
+        daemon
+            .files_list(list_params(&session, Some("b.txt")))
+            .await
+            .is_err()
+    );
+    assert!(
+        daemon
+            .files_list(list_params(&session, Some("nope")))
+            .await
+            .is_err()
+    );
+    if linked {
+        let through = daemon.files_list(list_params(&session, Some("out"))).await;
+        assert!(
+            through.is_err(),
+            "a link out must not be listed: {through:?}"
+        );
+        unlink_dir(&project.join("out"));
+    }
+    let other = daemon
+        .files_list(imperium_protocol::methods::FilesListParams {
+            session_id: "no-such-session".into(),
+            root: 0,
+            path: None,
+        })
+        .await;
+    assert!(other.is_err());
+}

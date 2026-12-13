@@ -84,8 +84,9 @@ use imperium_protocol::methods::{
     EnvironmentUpdateParams,
 };
 use imperium_protocol::methods::{
-    HfFiles, ModelDownload, ModelDownloadCancel, ModelDownloadCancelParams,
+    HfCard, HfFiles, HfSearch, ModelDownload, ModelDownloadCancel, ModelDownloadCancelParams,
     ModelDownloadCancelResult, ModelDownloads, ModelDownloadsParams, ModelDownloadsResult,
+    ModelRecommend, ModelRemove,
 };
 use imperium_protocol::methods::{
     McpCatalog, McpCatalogParams, McpInstall, McpList, McpListParams, McpLogin, McpLogout,
@@ -1972,10 +1973,14 @@ mod tests {
     /// `session.run_tool`.
     #[tokio::test]
     async fn file_reads_are_answered_only_to_the_users_own_process() {
-        use imperium_protocol::methods::{FilesRead, FilesRoots};
+        use imperium_protocol::methods::{FilesList, FilesRead, FilesRoots};
         let calls = || {
             [
                 (FilesRoots::NAME, json!({"session_id": "no-such-session"})),
+                (
+                    FilesList::NAME,
+                    json!({"session_id": "no-such-session", "root": 0}),
+                ),
                 (
                     FilesRead::NAME,
                     json!({"session_id": "no-such-session", "root": 0, "path": "a.txt"}),

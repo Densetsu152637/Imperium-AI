@@ -443,6 +443,13 @@ impl LocalRuntime {
                     // The daemon's listing marks the models the user switched off.
                     enabled: true,
                     own_enabled: true,
+                    kv_bytes: None,
+                    kv_context: None,
+                    kv_bytes_per_token: None,
+                    kv_window: None,
+                    kv_window_bytes_per_token: None,
+                    kv_estimate: None,
+                    kv_reason: None,
                 }
             })
             .collect();
@@ -485,6 +492,8 @@ impl LocalRuntime {
                 overridden: self.hardware.overridden,
                 budget_vram_bytes: budget.vram_bytes,
                 budget_ram_bytes: budget.ram_bytes,
+                // Filled by `models.local` (`rpc/models.rs`), which reads the disk.
+                download_dir_free_bytes: None,
             }),
             runtime: Some(RuntimeInfo {
                 pack,

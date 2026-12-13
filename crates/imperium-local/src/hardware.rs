@@ -135,6 +135,38 @@ pub fn platform() -> String {
 }
 
 /// Probes the machine, then applies `overrides`.
+/// Free bytes on the drive that holds `path`, or would hold it once made: the disk whose mount
+/// point is the longest prefix of the nearest folder of `path` that exists. `None` when no
+/// disk could be matched.
+pub fn free_bytes_at(path: &std::path::Path) -> Option<u64> {
+    let existing = path.ancestors().find(|folder| folder.exists())?;
+    let canonical = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disk_for(
+        &canonical,
+        disks
+            .list()
+            .iter()
+            .map(|disk| (disk.mount_point(), disk.available_space())),
+    )
+}
+
+/// The free space of the mount point that is the longest prefix of `path`.
+fn disk_for<'a>(
+    path: &std::path::Path,
+    disks: impl Iterator<Item = (&'a std::path::Path, u64)>,
+) -> Option<u64> {
+    // A canonical Windows path starts with the verbatim prefix; mount points are written `C:\`.
+    let plain = path
+        .to_str()
+        .and_then(|text| text.strip_prefix(r"\\?\"))
+        .map_or_else(|| path.to_path_buf(), std::path::PathBuf::from);
+    disks
+        .filter(|(mount, _)| plain.starts_with(mount))
+        .max_by_key(|(mount, _)| mount.as_os_str().len())
+        .map(|(_, free)| free)
+}
+
 pub fn probe(overrides: &HardwareSettings) -> Hardware {
     let mut system = sysinfo::System::new();
     system.refresh_memory();
@@ -242,6 +274,23 @@ fn parse_nvidia_smi(csv: &str) -> Vec<Gpu> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_disk_is_the_longest_mount_point_holding_the_path() {
+        use std::path::Path;
+        let disks = [
+            (Path::new("/"), 10),
+            (Path::new("/data"), 20),
+            (Path::new("/data/models/x"), 30),
+        ];
+        let free = |path: &str| disk_for(Path::new(path), disks.iter().copied());
+        assert_eq!(free("/data/models/a"), Some(20));
+        assert_eq!(free("/home/me"), Some(10));
+        assert_eq!(free("/data"), Some(20));
+        assert_eq!(disk_for(Path::new("/x"), std::iter::empty()), None);
+        // Any folder on this machine is on some disk.
+        assert!(free_bytes_at(&std::env::temp_dir().join("not/made/yet")).is_some());
+    }
 
     #[test]
     fn nvidia_smi_rows_become_gpus() {

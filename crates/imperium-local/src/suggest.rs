@@ -190,7 +190,19 @@ impl Fit {
 /// How a model of `size_bytes` would load within `budget`, estimated from its size alone (the
 /// KV cache as a fifth of the weights). vLLM needs the GPU and Linux.
 pub fn fit(size_bytes: u64, weights: Weights, budget: Budget) -> Fit {
-    let footprint = Footprint::estimate(size_bytes);
+    fit_footprint(Footprint::estimate(size_bytes), weights, budget)
+}
+
+/// Like [`fit`], with a known KV cache of `kv_bytes` in place of the size-based guess.
+pub fn fit_with_kv(size_bytes: u64, kv_bytes: u64, weights: Weights, budget: Budget) -> Fit {
+    let footprint = Footprint {
+        kv_bytes,
+        ..Footprint::estimate(size_bytes)
+    };
+    fit_footprint(footprint, weights, budget)
+}
+
+fn fit_footprint(footprint: Footprint, weights: Weights, budget: Budget) -> Fit {
     let placement = match weights {
         Weights::Gguf => place(footprint, budget),
         Weights::Safetensors if cfg!(target_os = "linux") => place_on_gpu(footprint, budget),
@@ -311,6 +323,237 @@ fn quant_rank(variant: &Variant) -> usize {
         .iter()
         .position(|quant| quant.eq_ignore_ascii_case(&variant.name))
         .unwrap_or(QUANT_PREFERENCE.len())
+}
+
+/// Uploaders whose repositories are known: model makers and the main quantisers. Others are
+/// recommended with `known_publisher` false, for the caller to check first.
+pub const KNOWN_PUBLISHERS: &[&str] = &[
+    "allenai",
+    "bartowski",
+    "CohereForAI",
+    "deepseek-ai",
+    "ggml-org",
+    "google",
+    "HuggingFaceTB",
+    "ibm-granite",
+    "lmstudio-community",
+    "meta-llama",
+    "microsoft",
+    "mistralai",
+    "moonshotai",
+    "nvidia",
+    "openai",
+    "Qwen",
+    "unsloth",
+    "zai-org",
+];
+
+/// Whether `repo`'s owner is in [`KNOWN_PUBLISHERS`] (ignoring case).
+pub fn known_publisher(repo: &str) -> bool {
+    let owner = repo.split('/').next().unwrap_or_default();
+    KNOWN_PUBLISHERS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(owner))
+}
+
+/// Where a recommendation came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The curated `[[models.suggestions]]`.
+    Curated,
+    /// A Hub search.
+    Search,
+}
+
+impl Source {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::Curated => "curated",
+            Source::Search => "search",
+        }
+    }
+}
+
+/// A repository to rank, with its file listing.
+#[derive(Debug, Clone)]
+pub struct Ranked {
+    pub repo: String,
+    pub source: Source,
+    /// Parameters, when the Hub says; otherwise guessed from a variant's size.
+    pub parameters: Option<u64>,
+    /// When it last changed (ISO 8601, which sorts as text).
+    pub updated: Option<String>,
+    pub downloads: u64,
+    /// Count the projector toward the size (a vision model).
+    pub mmproj: bool,
+    pub files: Vec<RepoFile>,
+}
+
+/// One model to offer ([`recommend`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recommendation {
+    pub repo: String,
+    pub variant: String,
+    pub weights: Weights,
+    pub model_id: String,
+    pub size_bytes: u64,
+    pub fit: Fit,
+    pub parameters: Option<u64>,
+    pub source: Source,
+    pub known_publisher: bool,
+    pub reason: String,
+}
+
+/// KV bytes per token of context assumed per billion parameters when the model's layout is not
+/// read, and the bounds of that guess. Grouped-query models of 7 to 14B use about 100 to 200
+/// KiB a token at f16; the guess leans high so a recommendation is not too tight.
+const KV_PER_BILLION: u64 = 16 * 1024;
+const KV_PER_TOKEN_MIN: u64 = 32 * 1024;
+const KV_PER_TOKEN_MAX: u64 = 512 * 1024;
+
+/// The KV cache allowed for `context` tokens of a model with `parameters` (or, unknown, a
+/// fifth of its weights, as [`Footprint::estimate`] assumes).
+pub fn kv_allowance(parameters: Option<u64>, weights_bytes: u64, context: u32) -> u64 {
+    match parameters {
+        Some(parameters) => {
+            let per_token = (parameters / 1_000_000_000)
+                .max(1)
+                .saturating_mul(KV_PER_BILLION)
+                .clamp(KV_PER_TOKEN_MIN, KV_PER_TOKEN_MAX);
+            per_token.saturating_mul(u64::from(context))
+        }
+        None => Footprint::estimate(weights_bytes).kv_bytes,
+    }
+}
+
+/// Bits per weight of the usual quantisations, to guess a parameter count from a file size.
+fn bits_per_weight(quant: &str) -> f64 {
+    match quant.to_ascii_uppercase().as_str() {
+        "F32" | "FP32" => 32.0,
+        "F16" | "BF16" | "FP16" | "SAFETENSORS" => 16.0,
+        "Q8_0" | "FP8" => 8.5,
+        "Q6_K" => 6.6,
+        "Q5_K_M" | "Q5_K_S" | "Q5_0" | "Q5_1" => 5.6,
+        "Q4_K_M" | "Q4_K_S" | "Q4_0" | "Q4_1" | "IQ4_NL" | "MXFP4" => 4.8,
+        "IQ4_XS" => 4.3,
+        "Q3_K_L" | "Q3_K_M" | "Q3_K_S" | "IQ3_M" | "IQ3_S" | "IQ3_XS" | "IQ3_XXS" => 3.9,
+        "Q2_K" | "Q2_K_S" | "IQ2_M" | "IQ2_S" | "IQ2_XS" | "IQ2_XXS" => 3.0,
+        _ => 5.0,
+    }
+}
+
+/// A parameter count guessed from a variant's size and quantisation.
+pub fn guess_parameters(size_bytes: u64, quant: &str) -> u64 {
+    (size_bytes as f64 * 8.0 / bits_per_weight(quant)) as u64
+}
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// Ranks `candidates` for a machine with `budget` (see [`Budget::total`]) and a KV cache of
+/// `context` tokens, best first, at most `limit`, one variant per repository:
+///
+/// 1. how it fits (GPU, then partial offload, then CPU; never one that does not fit),
+/// 2. more parameters (the capability proxy),
+/// 3. more recently updated, then more downloads.
+///
+/// Each repository's variant is its best fit, then [`QUANT_PREFERENCE`], then the smaller.
+/// Safetensors folders count only where vLLM runs (Linux): elsewhere GGUF only.
+pub fn recommend(
+    candidates: &[Ranked],
+    budget: Budget,
+    context: u32,
+    limit: usize,
+) -> Vec<Recommendation> {
+    type Key = (
+        Fit,
+        std::cmp::Reverse<u64>,
+        std::cmp::Reverse<String>,
+        std::cmp::Reverse<u64>,
+    );
+    let mut ranked: Vec<(Key, Recommendation)> = Vec::new();
+    for candidate in candidates {
+        if ranked.iter().any(|(_, r)| r.repo == candidate.repo) {
+            continue;
+        }
+        let extra = if candidate.mmproj {
+            projector_size(&candidate.files)
+        } else {
+            0
+        };
+        let mut best: Option<((Fit, usize, u64), Recommendation)> = None;
+        for variant in variants(&candidate.files) {
+            if variant.weights == Weights::Safetensors && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let size = variant.size_bytes() + extra;
+            let parameters = candidate
+                .parameters
+                .unwrap_or_else(|| guess_parameters(variant.size_bytes(), &variant.name));
+            let kv = kv_allowance(Some(parameters), size, context);
+            let fit = fit_with_kv(size, kv, variant.weights, budget);
+            if fit == Fit::None {
+                continue;
+            }
+            let key = (fit, quant_rank(&variant), size);
+            if best.as_ref().is_some_and(|(best_key, _)| *best_key <= key) {
+                continue;
+            }
+            let known = known_publisher(&candidate.repo);
+            let reason = format!(
+                "{}: {:.1} GiB of weights and about {:.1} GiB of KV cache for {context} tokens, \
+                 against {:.1} GiB of VRAM and {:.1} GiB of RAM; about {:.1}B parameters{}{}",
+                match fit {
+                    Fit::Gpu => "fits on the GPU",
+                    Fit::Partial => "fits with some layers on the CPU",
+                    _ => "runs on the CPU only",
+                },
+                size as f64 / GIB,
+                kv as f64 / GIB,
+                budget.vram_bytes as f64 / GIB,
+                budget.ram_bytes as f64 / GIB,
+                parameters as f64 / 1e9,
+                match candidate.source {
+                    Source::Curated => "; from the curated list",
+                    Source::Search => "",
+                },
+                if known {
+                    ""
+                } else {
+                    "; the uploader is not a publisher Imperium knows: check the repository"
+                },
+            );
+            best = Some((
+                key,
+                Recommendation {
+                    repo: candidate.repo.clone(),
+                    variant: variant.name.clone(),
+                    weights: variant.weights,
+                    model_id: variant.model_id(&candidate.repo),
+                    size_bytes: size,
+                    fit,
+                    parameters: Some(parameters),
+                    source: candidate.source,
+                    known_publisher: known,
+                    reason,
+                },
+            ));
+        }
+        if let Some(((fit, _, _), recommendation)) = best {
+            let key = (
+                fit,
+                std::cmp::Reverse(recommendation.parameters.unwrap_or(0)),
+                std::cmp::Reverse(candidate.updated.clone().unwrap_or_default()),
+                std::cmp::Reverse(candidate.downloads),
+            );
+            ranked.push((key, recommendation));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, recommendation)| recommendation)
+        .collect()
 }
 
 #[cfg(test)]
@@ -505,6 +748,117 @@ mod tests {
         // The medium one (6 GiB with its projector) no longer fits the GPU; the small one does.
         let tight = pick(&listed, machine(5, 32)).unwrap();
         assert_eq!((tight.repo.as_str(), tight.fit), ("a/small-GGUF", Fit::Gpu));
+    }
+
+    fn ranked(repo: &str, parameters: Option<u64>, updated: &str, files: Vec<RepoFile>) -> Ranked {
+        Ranked {
+            repo: repo.into(),
+            source: Source::Search,
+            parameters,
+            updated: Some(updated.into()),
+            downloads: 10,
+            mmproj: false,
+            files,
+        }
+    }
+
+    #[test]
+    fn recommendations_rank_fit_then_parameters_then_recency() {
+        const B: u64 = 1_000_000_000;
+        let candidates = [
+            // 14B: Q4_K_M at 8.5 GiB only fits partly on an 8 GiB GPU.
+            ranked(
+                "acme/big-GGUF",
+                Some(14 * B),
+                "2026-01-01",
+                vec![
+                    file("big-Q4_K_M.gguf", 17 * GIB / 2),
+                    file("big-Q8_0.gguf", 15 * GIB),
+                ],
+            ),
+            // Two 4B models that fit on the GPU: the newer one first.
+            ranked(
+                "acme/old-GGUF",
+                Some(4 * B),
+                "2025-01-01",
+                vec![file("old-Q4_K_M.gguf", 5 * GIB / 2)],
+            ),
+            ranked(
+                "other/new-GGUF",
+                Some(4 * B),
+                "2026-06-01",
+                vec![
+                    file("new-Q4_K_M.gguf", 5 * GIB / 2),
+                    file("new-Q8_0.gguf", 4 * GIB),
+                ],
+            ),
+            // 7B on the GPU beats both 4B models.
+            ranked(
+                "Qwen/mid-GGUF",
+                Some(7 * B),
+                "2024-01-01",
+                vec![file("mid-Q4_K_M.gguf", 9 * GIB / 2)],
+            ),
+            // Fits nowhere.
+            ranked(
+                "acme/huge-GGUF",
+                Some(400 * B),
+                "2026-12-01",
+                vec![file("huge-Q4_K_M.gguf", 200 * GIB)],
+            ),
+        ];
+        let picks = recommend(&candidates, machine(8, 32), 8192, 10);
+        let order: Vec<_> = picks.iter().map(|p| p.repo.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "Qwen/mid-GGUF",
+                "other/new-GGUF",
+                "acme/old-GGUF",
+                "acme/big-GGUF"
+            ]
+        );
+        assert_eq!(picks[0].fit, Fit::Gpu);
+        assert_eq!(picks[3].fit, Fit::Partial);
+        // The preferred quantisation among equal fits.
+        assert_eq!(picks[1].variant, "Q4_K_M");
+        assert!(picks[0].known_publisher && !picks[1].known_publisher);
+        assert!(
+            picks[1].reason.contains("not a publisher"),
+            "{}",
+            picks[1].reason
+        );
+        assert!(
+            picks[0].reason.contains("8192 tokens"),
+            "{}",
+            picks[0].reason
+        );
+        assert_eq!(recommend(&candidates, machine(8, 32), 8192, 2).len(), 2);
+        // A longer context leaves less room: the 7B no longer fits the GPU whole.
+        let long = recommend(&candidates, machine(8, 32), 131_072, 10);
+        assert_ne!(long[0].repo, "Qwen/mid-GGUF");
+    }
+
+    #[test]
+    fn the_total_budget_counts_all_memory_less_the_headroom() {
+        let hardware = crate::hardware::Hardware {
+            gpus: vec![crate::hardware::Gpu {
+                name: "g".into(),
+                vendor: "nvidia".into(),
+                vram_total_bytes: 16 * GIB,
+                vram_free_bytes: 2 * GIB,
+                driver: None,
+            }],
+            ram_total_bytes: 64 * GIB,
+            ram_available_bytes: 10 * GIB,
+            cpu_cores: 8,
+            unified_memory: false,
+            overridden: false,
+            vram_overridden: false,
+        };
+        let total = Budget::total(&hardware, 4 * GIB);
+        assert_eq!((total.vram_bytes, total.ram_bytes), (16 * GIB, 60 * GIB));
+        assert_eq!(Budget::of(&hardware, 4 * GIB).vram_bytes, 2 * GIB);
     }
 
     #[test]

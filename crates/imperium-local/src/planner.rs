@@ -38,6 +38,16 @@ impl Budget {
             unified: hardware.unified_memory,
         }
     }
+
+    /// Memory `hardware` has in all, keeping `ram_headroom_bytes` of RAM for everything else:
+    /// what a model could use with nothing else loaded, for choosing what to download.
+    pub fn total(hardware: &Hardware, ram_headroom_bytes: u64) -> Self {
+        Budget {
+            vram_bytes: hardware.vram_total_bytes(),
+            ram_bytes: hardware.ram_total_bytes.saturating_sub(ram_headroom_bytes),
+            unified: hardware.unified_memory,
+        }
+    }
 }
 
 /// How a model would be loaded.
