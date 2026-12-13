@@ -1087,3 +1087,171 @@ async fn serve_router(app: Router) -> String {
     tokio::spawn(async move { axum::serve(listener, app).await });
     url
 }
+
+/// A local site whose pages `/page/{n}` answer after a pause (a status 500 for the pages in
+/// `failing`), recording the path of each request as it arrives and how many were in flight at
+/// once.
+async fn page_site(failing: Vec<u32>) -> (String, Arc<InFlight>, Arc<Mutex<Vec<String>>>) {
+    let flight = Arc::new(InFlight::default());
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let (held, seen) = (Arc::clone(&flight), Arc::clone(&arrivals));
+    let site = serve_router(Router::new().route(
+        "/page/{n}",
+        get(move |axum::extract::Path(n): axum::extract::Path<u32>| {
+            let (held, seen, failing) = (Arc::clone(&held), Arc::clone(&seen), failing.clone());
+            async move {
+                seen.lock().unwrap().push(format!("/page/{n}"));
+                held.hold().await;
+                if failing.contains(&n) {
+                    return (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        [("content-type", "text/plain")],
+                        format!("broken page {n}"),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "text/plain")],
+                    format!("page number {n}"),
+                )
+            }
+        }),
+    ))
+    .await;
+    (site, flight, arrivals)
+}
+
+/// Runs a step of `web_fetch` calls (ids `w1`..) of `urls` against the real web tools, with
+/// only `127.0.0.1` an allowed domain. When a call asks, `answer` is the decision and
+/// `at_question` is given the paths the site has seen so far. Returns the tool messages.
+async fn run_fetches(
+    urls: Vec<String>,
+    answer: PermissionDecision,
+    at_question: impl FnOnce(&[String]),
+    arrivals: &Arc<Mutex<Vec<String>>>,
+) -> Vec<(String, String)> {
+    let calls = urls
+        .iter()
+        .enumerate()
+        .map(|(index, url)| call(&format!("w{}", index + 1), "web_fetch", json!({"url": url})))
+        .collect();
+    let (fake, url) = serve_calls(calls).await;
+    let provider = Arc::new(WebTools {
+        web: Web::new(None),
+        allow_domains: vec!["127.0.0.1".into()],
+        browser: None,
+        downloads: None,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let session = start_full(
+        &url,
+        Workspace::new(dir.path()).unwrap(),
+        4,
+        None,
+        vec![provider as Arc<dyn ToolProvider>],
+    );
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let mut at_question = Some(at_question);
+    loop {
+        match next(&mut events).await {
+            SessionEvent::PermissionRequested { request_id, .. } => {
+                if let Some(check) = at_question.take() {
+                    check(&arrivals.lock().unwrap());
+                }
+                session.respond(request_id, answer.clone()).unwrap();
+            }
+            SessionEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    let results = tool_messages(&fake.requests.lock().unwrap()[1]);
+    results
+}
+
+/// `localhost` is not an allowed domain (`127.0.0.1` is) but reaches the same local site.
+fn asking(site: &str, n: u32) -> String {
+    format!("{}/page/{n}", site.replace("127.0.0.1", "localhost"))
+}
+
+#[tokio::test]
+async fn a_web_fetch_that_asks_starts_only_after_its_approval_while_the_allowed_ones_overlap() {
+    let (site, flight, arrivals) = page_site(vec![]).await;
+    let urls = vec![
+        format!("{site}/page/1"),
+        format!("{site}/page/2"),
+        asking(&site, 3),
+        format!("{site}/page/4"),
+    ];
+    let results = run_fetches(
+        urls,
+        PermissionDecision::Allow,
+        |seen| {
+            let mut seen = seen.to_vec();
+            seen.sort();
+            // The two allowed fetches ahead of the question already ran, together; the asking
+            // one and the one after it have not started.
+            assert_eq!(seen, ["/page/1", "/page/2"], "{seen:?}");
+        },
+        &arrivals,
+    )
+    .await;
+    assert_eq!(flight.peak.load(Ordering::SeqCst), 2);
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["w1", "w2", "w3", "w4"]);
+    for (n, (_, text)) in results.iter().enumerate() {
+        assert!(text.contains(&format!("page number {}", n + 1)), "{text}");
+    }
+    // The asking fetch started after the two that ran ahead.
+    let seen = arrivals.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    assert_eq!(seen[2], "/page/3", "{seen:?}");
+}
+
+#[tokio::test]
+async fn a_web_fetch_whose_approval_is_denied_never_runs_and_the_others_are_intact() {
+    let (site, _flight, arrivals) = page_site(vec![]).await;
+    let urls = vec![
+        format!("{site}/page/1"),
+        format!("{site}/page/2"),
+        asking(&site, 3),
+    ];
+    let results = run_fetches(
+        urls,
+        PermissionDecision::Deny,
+        |seen| assert_eq!(seen.len(), 2, "{seen:?}"),
+        &arrivals,
+    )
+    .await;
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["w1", "w2", "w3"]);
+    assert!(results[0].1.contains("page number 1"), "{results:?}");
+    assert!(results[1].1.contains("page number 2"), "{results:?}");
+    assert!(!results[2].1.contains("page number 3"), "{results:?}");
+    assert!(
+        !arrivals
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == "/page/3"),
+        "the refused fetch reached the site"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_web_fetch_among_overlapping_ones_is_reported_on_its_own_result_in_order() {
+    let (site, flight, arrivals) = page_site(vec![2]).await;
+    let urls = (1..=3).map(|n| format!("{site}/page/{n}")).collect();
+    let results = run_fetches(urls, PermissionDecision::Allow, |_| {}, &arrivals).await;
+    assert_eq!(flight.peak.load(Ordering::SeqCst), 3);
+    let ids: Vec<&str> = results.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["w1", "w2", "w3"]);
+    assert!(results[0].1.contains("page number 1"), "{results:?}");
+    assert!(results[2].1.contains("page number 3"), "{results:?}");
+    let failed = &results[1].1;
+    assert!(!failed.contains("page number"), "{failed}");
+    assert!(
+        failed.contains("500") || failed.to_lowercase().contains("error"),
+        "{failed}"
+    );
+}
