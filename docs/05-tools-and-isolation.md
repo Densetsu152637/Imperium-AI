@@ -1557,6 +1557,32 @@ the class nor that list.
   is a best effort there. The `os` tier hides the endpoint file and socket and makes the
   configuration folder read-only, which is what makes this hold.
 
+### Ratio harness calls (implemented in part)
+
+A Ratio harness's tool calls ([03](03-agent-engine.md#ratio-harness-tool-calls-implemented-in-part))
+pass every check a model's call passes, in the same order, and one before them: the **call
+scope** of the harness frame that makes the call.
+
+1. **The frame's record.** The frame's scope is read from Imperium's own record of the frames it
+   opened, never from what Ratio passes with the call: a frame forged wider than what was opened
+   gets what was opened. A tool outside the frame's tool set is refused (`attenuation`).
+2. **Secrecy.** A labelled argument to a sink (a command, the network, a write, an MCP server,
+   `call_tool`) is refused (`secrecy`), read both from the call's flag and from the values
+   themselves, so a call that bypassed Ratio's own guard is refused too.
+3. **The frame's mode, rules and folders** (`imperium_policy::scope`). A frame only narrows: its
+   deny rules refuse, its ask rules ask every time, a frame in plan mode refuses what is not a
+   read, and a frame confined to folders refuses a file tool's path outside them and every
+   command (no folder confines a command). Its allow rules and a wider mode count for nothing; a
+   frame in the session's own mode adds nothing to the session's decision.
+4. **The native path:** the agent's tool limits and profile, the tool's validation, the
+   session's deny rules, plan mode, the safety floor (asked every time, `user_only` where the
+   floor says so), capped turns, ask rules, allows and the mode, `tool.before` hooks, approval
+   and events, then the tool in the session's isolation tier. A headless run's command is
+   refused while no throwaway sandbox is available, as a model's is.
+
+Tests run each permission path twice in the same session, once as a model's call and once as
+the harness's, and require the same result, events and permission requests.
+
 ### Git rules (implemented)
 
 Two rules about git come from the agent policy and are enforced by the floor, not left to

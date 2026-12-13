@@ -1493,9 +1493,39 @@ and what it writes and makes belongs to that frame.
   harness agent has no agent record of its own.
 - **Not yet.** A prompt Imperium would have to render itself (`context.append_user`, and the
   `instructions` of `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render
-  function is in the pin; the conversation is unchanged and no model is called. Tool calls and
-  dispatch on a conversation come with stage 3, and `context.system`, `system_default`,
-  `messages`, `tokens` and `fits` wait for Ratio to give a host a way to build their values.
+  function is in the pin; the conversation is unchanged and no model is called.
+  `context.system`, `system_default`, `messages`, `tokens` and `fits` wait for Ratio to give a
+  host a way to build their values.
+
+## Ratio harness tool calls (implemented in part)
+
+A harness's own tool calls (`tools.call_tool(name, arguments)` and `tools.mcp_call`) are
+dispatched through the agent whose turn the harness runs, exactly as the native loop runs a
+model's call ([permissions](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)).
+The turn serves them between the harness's steps: each call goes to the agent, which runs it
+through `run_tool` and hands back the text the model would be shown and how the call ended. The
+call has the same `tool_started` and `tool_finished` events and permission requests a model's
+call has.
+
+- **The session frame's tools** are the agent's tool universe at that moment (after its profile
+  and a variant's edits); a call to any other tool is refused (`Denied { by: attenuation }`).
+- **Outcomes.** A call that ran and succeeded returns `{ call_id, name, text }`; one that failed
+  raises `ToolFailed` with the tool's message; one refused before it ran raises `Denied { by }`
+  with the refusal's kind (`rule`, `mode`, `floor`, `user`, `profile`, `hook` for a
+  `tool.before` hook's block, `attenuation`, `secrecy`).
+- **Cancellation** follows Imperium's class table (reads `abort`, web reads remote `abort`,
+  browser tools drained within 120 s, every other tool drained within an hour). A call cancelled
+  while it waits for an approval is withdrawn: its request is taken back from the session's
+  broker, a later answer is refused as expired, and the call never runs. A started `abort` call
+  is dropped; a started `drain` call runs to its end, deadline or bound, and its result is
+  discarded. After `session.control stop` every call drains.
+- **Not yet.** A model's calls on a conversation (`tools.dispatch`, `tools.dispatch_all`,
+  `tools.refuse`) answer `Unsupported`, and `model.chat` offers the model no tools: the pinned
+  Ratio (host API 4) has no way for a host to hand a program the tool calls a model made or to
+  build a `ToolResult`'s outcome. The typed tool built-ins (`tools.read_file` and the rest)
+  answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
+  by name meanwhile. Emperor, which dispatches its model's calls, therefore cannot yet run its
+  loop headless.
 
 ## Running evals through the harness (implemented)
 
@@ -1536,7 +1566,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
-| `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
+| `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
