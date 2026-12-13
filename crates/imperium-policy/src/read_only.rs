@@ -1576,6 +1576,7 @@ const GIT_REV_PARSE: Flags = Flags {
         "--show-toplevel",
         "--show-prefix",
         "--show-cdup",
+        "--git-dir",
         "--absolute-git-dir",
         "--git-common-dir",
         "--is-inside-work-tree",
@@ -1847,7 +1848,8 @@ mod flag_guard {
         "--stdin",
         "--ext-diff",
         "--textconv",
-        // `git rev-parse --git-dir` only prints; a valued one is caught by the value review.
+        // Not `--git-dir`: `git rev-parse --git-dir` is a valueless query that only prints, and
+        // `--git-dir=x` fails the value review and `git --git-dir=x` the subcommand-first rule.
         "--work-tree",
         "--no-index",
         "--paginate",

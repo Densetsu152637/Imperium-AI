@@ -535,6 +535,8 @@ fn git_flags_that_name_files_or_run_programs_are_not_in_the_set() {
         "git stash show --output=x".into(),
         "git branch -D main".into(),
         "git tag -d v1".into(),
+        "git --git-dir=x log".into(),
+        "git rev-parse --git-dir=x".into(),
         format!("git diff --no-index README.md {key}"),
     ] {
         assert!(asks(decision(&on, &line)), "{line}");
@@ -568,6 +570,7 @@ fn listed_flags_keep_a_line_in_the_set() {
         "git branch -vv",
         "git branch --list feat*",
         "git rev-parse --abbrev-ref HEAD",
+        "git rev-parse --git-dir",
         "git ls-files -m",
         "git stash list",
     ] {
