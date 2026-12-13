@@ -1307,7 +1307,10 @@ async fn a_review_waiting_on_an_unanswered_approval_is_stopped_and_stays_restric
             break notice.params["id"].as_u64().unwrap();
         }
     };
-    assert_ne!(first, asked_again, "the call is asked again as a new request");
+    assert_ne!(
+        first, asked_again,
+        "the call is asked again as a new request"
+    );
     assert!(fixture.daemon.approvals().respond(asked_again, false));
     until("the turn to end", || {
         session.permission_mode() == imperium_api::PermissionMode::Default
