@@ -100,7 +100,10 @@ fn a_terminal_outside_the_gate_gets_command_caps_where_it_is() {
 #[test]
 fn a_terminal_without_a_unit_has_none_and_takes_no_caps() {
     let dir = work_dir();
-    let pty: Arc<Pty> = spawn_pty(shell_spec(dir.path()));
+    // Explicitly none: `IMPERIUM_TEST_UNIT=1` would give the spec a unit.
+    let mut spec = shell_spec(dir.path());
+    spec.limits = None;
+    let pty: Arc<Pty> = spawn_pty(spec);
     assert!(pty.unit().is_none());
     assert!(!pty.set_caps(Caps::default()).expect("no unit, no error"));
     pty.end();

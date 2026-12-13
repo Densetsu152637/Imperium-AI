@@ -460,7 +460,13 @@ impl Terminator {
         }
         // The unit is the final stop: on Linux `cgroup.kill` where the cgroup is delegated, on
         // macOS the unit's group and its members.
-        if let Some(unit) = &self.unit {
+        // A supervisor still ending its tree (inside its own cap) is left alone, as above: the
+        // backstop stops the unit after its deadline instead.
+        #[cfg(target_os = "linux")]
+        let still = still_ending.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let still = false;
+        if !still && let Some(unit) = &self.unit {
             unit.stop();
         }
         close_master(&self.master);
@@ -474,6 +480,7 @@ impl Terminator {
             return;
         };
         let shared = Arc::clone(&self.shared);
+        let unit = self.unit.clone();
         let _ = thread::Builder::new()
             .name("imperium-pty-backstop".into())
             .spawn(move || {
@@ -483,6 +490,10 @@ impl Terminator {
                     let _ =
                         rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
                     let _ = sweep::sweep(sid, false);
+                }
+                // The supervisor is done or killed: the unit's final stop.
+                if let Some(unit) = unit {
+                    unit.stop();
                 }
             });
     }

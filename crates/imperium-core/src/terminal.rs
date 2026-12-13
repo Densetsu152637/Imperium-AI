@@ -61,6 +61,9 @@ pub enum TerminalError {
     Spawn(#[from] SpawnError),
     #[error("the terminal could not start: {0}")]
     Join(String),
+    /// A terminal reached from outside the desktop gate could not be put under caps (L13).
+    #[error("a terminal reached from outside the desktop gate could not be capped: {0}")]
+    Uncapped(String),
 }
 
 /// What a terminal is, for lists.
@@ -110,15 +113,32 @@ pub enum Origin {
 
 impl Terminal {
     /// Puts the terminal under the `command` caps where it is (L13), once. A terminal created
-    /// or typed into from outside the gate stays capped until it closes. Fails closed: when the
-    /// caps cannot be set the caller must not let the input through.
-    pub fn reach_outside_gate(&self) -> Result<(), imperium_limits::LimitError> {
+    /// or typed into from outside the gate stays capped until it closes.
+    ///
+    /// Fails closed in `enforce` mode: a terminal with no unit, or with no command caps to set,
+    /// or whose unit refuses them, is an error, and the caller must not let the input through.
+    /// In `warn` or `off` mode, or where the daemon has no caps at all, the terminal is only
+    /// flagged and logged once; raising the mode later applies to terminals reached afterwards.
+    pub fn reach_outside_gate(&self) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         if self.capped.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if let Some(caps) = crate::limits::state().and_then(|state| state.terminal_command_caps()) {
-            self.pty.set_caps(caps)?;
+        match crate::limits::current() {
+            Some(state) if state.enforcing() => {
+                let caps = state
+                    .terminal_command_caps()
+                    .ok_or_else(|| "there are no command caps to set".to_owned())?;
+                match self.pty.set_caps(caps) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("the terminal has no unit to cap".to_owned()),
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            _ => tracing::warn!(
+                terminal = %self.id,
+                "a terminal reached from outside the desktop gate runs uncapped: caps are off or                  only warn, or the daemon has no cap units"
+            ),
         }
         self.capped.store(true, Ordering::SeqCst);
         Ok(())
@@ -345,7 +365,7 @@ impl DaemonState {
         spec.rows = rows;
         // The shell runs in a `terminal` unit with no caps (S2); where the daemon has none,
         // the terminal keeps its own job or supervisor.
-        spec.limits = crate::limits::state().and_then(|state| state.terminal_unit(session_id));
+        spec.limits = crate::limits::current().and_then(|state| state.terminal_unit(session_id));
         // `spec.supervisor` and `spec.daemon` stay `None`: the Linux supervisor is this very
         // executable (`/proc/self/exe pty-supervisor`) watching this very process. They are
         // never taken from a caller.
@@ -377,7 +397,7 @@ impl DaemonState {
             && let Err(error) = terminal.reach_outside_gate()
         {
             end_in_background(vec![terminal]);
-            return Err(TerminalError::Spawn(SpawnError::from(error)));
+            return Err(TerminalError::Uncapped(error));
         }
         let info = terminal.info();
         // Inserted first, then checked: archive and delete take the session out of the map

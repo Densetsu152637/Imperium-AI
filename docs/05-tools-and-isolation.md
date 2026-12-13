@@ -2433,8 +2433,15 @@ those spawn sites follow.
   pass the desktop gate is switched to the `command` caps **where it is** (`Pty::set_caps`: the
   job's or cgroup's limits are set in place, nothing is moved): it then counts in its session's
   aggregate (`Limits::adopted_session_memory`, added by the daemon, since the OS does not hold it
-  in the session) and is listed by `Limits::adopted_capped` for the watchdog. The daemon's
-  wiring of the gate and the watchdog's use of that list follow.
+  in the session) and is listed by `Limits::adopted_capped` for the watchdog. The daemon wires
+  this: only the production desktop gate (`TerminalGate::is_desktop_gate`) leaves a terminal
+  uncapped; a terminal opened or typed into through any other gate is capped at that moment.
+  In `enforce` mode that fails closed (a terminal with no unit, or whose caps are refused, is
+  not opened and its input is refused); in `warn` or `off` mode it is flagged and logged once,
+  and raising the mode later applies to terminals reached afterwards, not to ones already
+  flagged. Still to come: the daemon stopping a session's largest unit when the aggregate
+  (including these terminals) is over, and the watchdog's victim order, which must list such a
+  terminal and never a gated one (stages 6 and 8).
 - **Commands.** A foreground or background `run_command`, a scheduled command and an
   environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
   `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested

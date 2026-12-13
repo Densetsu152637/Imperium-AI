@@ -200,7 +200,9 @@ fn terminal_error(error: TerminalError) -> ErrorObject {
     let code = match &error {
         TerminalError::NoSession(_) | TerminalError::Archived(_) => codes::SESSION_NOT_FOUND,
         TerminalError::Stopping => codes::DAEMON_STOPPING,
-        TerminalError::Spawn(_) | TerminalError::Join(_) => codes::INTERNAL_ERROR,
+        TerminalError::Spawn(_) | TerminalError::Join(_) | TerminalError::Uncapped(_) => {
+            codes::INTERNAL_ERROR
+        }
         TerminalError::Disabled
         | TerminalError::Remote
         | TerminalError::SessionLimit
@@ -720,9 +722,9 @@ impl Connection {
                             })?;
                     // Input from outside the gate puts the terminal under caps first (L13).
                     if self.terminal_origin() == crate::terminal::Origin::Outside {
-                        terminal.reach_outside_gate().map_err(|error| {
-                            ErrorObject::new(codes::INTERNAL_ERROR, error.to_string())
-                        })?;
+                        terminal
+                            .reach_outside_gate()
+                            .map_err(|error| terminal_error(TerminalError::Uncapped(error)))?;
                     }
                     terminal.pty().write(&bytes).map_err(|error| {
                         ErrorObject::new(codes::INVALID_PARAMS, error.to_string())

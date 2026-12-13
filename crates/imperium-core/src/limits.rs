@@ -312,6 +312,18 @@ impl LimitsState {
     /// Records this start (the mechanism and root, and anything raised since the last one) and
     /// publishes the status. Returns the state, also reachable through [`state`].
     pub fn start(paths: &Paths, outcome: Outcome) -> Option<Arc<Self>> {
+        Self::start_with(paths, outcome, true)
+    }
+
+    /// [`LimitsState::start`] with no cap units, as a daemon whose units could not be set up.
+    /// For tests; there is no such switch in a release build.
+    #[cfg(feature = "testing")]
+    #[must_use]
+    pub fn start_without_units(paths: &Paths, outcome: Outcome) -> Option<Arc<Self>> {
+        Self::start_with(paths, outcome, false)
+    }
+
+    fn start_with(paths: &Paths, outcome: Outcome, units: bool) -> Option<Arc<Self>> {
         let (effective, ram_bytes) = Self::load(paths)?;
         let state = Arc::new(Self {
             paths: paths.clone(),
@@ -322,7 +334,7 @@ impl LimitsState {
                 ram_bytes,
                 files: Self::file_stamps(paths),
             }),
-            limits: make_limits(&outcome, &effective),
+            limits: units.then(|| make_limits(&outcome, &effective)).flatten(),
         });
         let mechanism = state.outcome.mechanism.as_str().to_owned();
         let root = state
@@ -491,6 +503,13 @@ impl LimitsState {
         })
     }
 
+    /// Whether caps are enforced (`limits.mode = "enforce"`), the mode in which a terminal that
+    /// cannot be capped is refused (L13).
+    #[must_use]
+    pub fn enforcing(&self) -> bool {
+        self.effective().mode == LimitMode::Enforce
+    }
+
     /// The `command` caps a terminal reached from outside the desktop gate runs under (L13);
     /// `None` when caps are off or only warn.
     #[must_use]
@@ -584,6 +603,30 @@ impl imperium_tools::CapSource for LimitsState {
 #[must_use]
 pub fn state() -> Option<&'static Arc<LimitsState>> {
     STATE.get()
+}
+
+/// What a test installs in place of [`install`]'s global state.
+#[cfg(feature = "testing")]
+static OVERRIDE: Mutex<Option<Arc<LimitsState>>> = Mutex::new(None);
+
+/// Makes `state` the daemon's caps for terminals in this process, or `None` to go back to the
+/// installed ones. For tests; there is no such switch in a release build.
+#[cfg(feature = "testing")]
+pub fn set_state_for_tests(state: Option<Arc<LimitsState>>) {
+    *OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner) = state;
+}
+
+/// The caps in force for a new terminal: the installed state (or a test's).
+pub(crate) fn current() -> Option<Arc<LimitsState>> {
+    #[cfg(feature = "testing")]
+    if let Some(state) = OVERRIDE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return Some(state);
+    }
+    STATE.get().cloned()
 }
 
 /// A setting changed through `config.set` (`peer` is the caller's process id when known).

@@ -94,6 +94,8 @@ fn main() {
         terminals_turned_off_are_refused,
         a_remote_runtime_session_and_an_archived_session_are_refused,
         protocol::a_client_with_the_daemon_token_cannot_open_or_type_into_a_terminal,
+        protocol::a_terminal_reached_outside_the_gate_gets_command_caps,
+        protocol::a_terminal_that_cannot_be_capped_is_refused_outside_the_gate,
         protocol::a_token_holder_claiming_a_desktop_lease_is_refused,
         protocol::the_gate_runs_once_per_connection,
         protocol::open_prints_the_workspace_root_and_a_resize_reaches_the_shell,
