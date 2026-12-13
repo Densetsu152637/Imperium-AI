@@ -840,8 +840,11 @@ frames, the native window and every `color-mix` read them.
 under the pointer, with keyboard focus, or pressed paints a state layer, `--state-hover`,
 `--state-focus` or `--state-press` (8, 10 and 12 % of white in dark; 6, 8 and 10 % of navy in
 light); `--surface-hover` and `--surface-active` are the hover and press layers under their old
-names. A selected row paints the wash `--accent-soft`, and `--selected-hover` or
-`--selected-press` in place of it: a state layer is never stacked on the wash. Links read `--link`.
+names. A selected row paints the wash `--accent-soft`. `--selected-hover` and `--selected-press`
+are defined to replace the wash under the pointer and on press, so that a state layer is never
+stacked on it, and `--state-focus` for an unselected row with keyboard focus; these three are
+defined and contrast-checked but not applied yet (see *Defined, not yet applied* below). Links
+read `--link`.
 The other values a stylesheet may not spell out are `--opacity-faint`, `--opacity-disabled` and
 `--opacity-rest` (the only opacities besides 0 and 1), `--tracking-caps` and `--tracking-brand`
 (the only letter-spacings) and `--stroke-bold`; `test/styleTokens.test.ts` fails on a literal
@@ -849,7 +852,8 @@ opacity, letter-spacing or blur radius as it does on a literal colour.
 
 **Accents (implemented):** thirteen. White is the default: a white fill with navy ink in dark, a
 navy fill with white ink in light. Because white cannot say "link" or "selected" by hue, links use
-`--link` and a selected row is the wash, never colour alone. The twelve colours keep their fills;
+`--link`; a selected row is today the wash alone (10 % of white in dark), and gains a 2 px accent
+bar and medium weight with the rails. The twelve colours keep their fills;
 their text and focus values were re-tuned for the navy and ice surfaces. Each accent has a dark and a light
 value (fill, hover, wash, the two selected layers, ink, accent text, focus) under
 `:root[data-accent="…"]` and `:root[data-theme="light"][data-accent="…"]`; `settings.ts` sets
@@ -898,14 +902,23 @@ accent text on the selected layers, and for `--danger`, `--ok`, `--warn` and `--
 focus ring and control edges; and 4.5:1 for accent ink on the fill and its hover. It also fails if
 a backdrop stop is outside the two bounds, if a glass token is not its opaque partner in reduced
 mode, and if a token a mod frame is built with is translucent or reads a glass token. In dark the
-context breakdown's data colours stand 3:1 off every surface. The lowest text ratio is 4.97 in
-both themes (subtle text on a selected, pressed row).
+context breakdown's data colours stand 3:1 off every surface. `--danger`, `--ok` and `--warn` also
+reach 4.5:1 as text on their own soft fills (`--danger-soft`, `--ok-soft`, `--warn-soft`) over every
+row. With the white accent the lowest ratio of a text colour is 4.97 in both themes (subtle text on
+a selected, pressed row); the lowest of all is accent-coloured text on a selected layer, which the
+coloured accents were tuned to just clear: 4.58 in dark (orange) and 4.60 in light (lime).
+
+**Defined, not yet applied:** this stage sets the tokens and the glass tiers; the shapes follow
+with the components and panels. No stylesheet reads `--selected-hover`, `--selected-press`,
+`--state-focus`, `--code-bg`, `--glass-shine`, `--pane-gap`, `--radius-xl` or `--ease-enter` yet,
+and a selected row has no accent bar or heavier weight and keeps the wash when hovered.
 
 **Blur cost (measured 2026-12-13):** frame intervals while a reply streams (a delta every 30 ms)
 in headless Edge on an RTX 5080 at 240 Hz: at 1440 × 900 and 3840 × 2160, glass and reduced both
 have a median of 4.2 ms and a 95th percentile of 4.3 to 8.3 ms, at rest (nothing is blurred) and
 with a dialog open over the streaming transcript (the one blurred layer). The budget is 16.7 ms.
-An integrated GPU was not measured.
+Not measured: an integrated GPU, and WebKitGTK on Linux, where it is also unverified that
+`backdrop-filter` renders.
 
 **Shared components (implemented):** plain React and CSS, in `components/` with their rules in
 `styles/primitives.css` (the dialog, menu and popover rules in `styles/dialog.css`). A component

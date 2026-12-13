@@ -119,7 +119,7 @@
 
 .model-setting-row.unavailable th,
 .model-setting-row.unavailable td {
-  opacity: var(--opacity-rest);
+  opacity: var(--opacity-disabled);
 }
 
 .model-setting-row.warn output {

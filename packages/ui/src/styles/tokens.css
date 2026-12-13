@@ -136,9 +136,12 @@
   --surface-raised-hover: color-mix(in srgb, var(--surface-raised), var(--text) 7%); /* a raised control under the pointer */
   --code-bg: #060b18; /* code blocks, diffs and terminals: opaque on every tier */
 
-  /* State layers: painted over a surface under the pointer, focus or press. A selected row paints
-     --accent-soft (the wash), and --selected-hover or --selected-press in place of it: a state
-     layer is never stacked on the wash. */
+  /* State layers: painted over a surface under the pointer, focus or press. The rule they are
+     defined for: a selected row paints --accent-soft (the wash), and --selected-hover or
+     --selected-press in place of it, so a state layer is never stacked on the wash. Today the
+     stylesheets read these through --surface-hover and --surface-active, and a selected row keeps
+     the wash under the pointer; --state-focus and the selected layers are applied with the
+     components and the rails (UI plan, UIX/2 and UIX/3). */
   --state-hover: rgb(255 255 255 / 0.08);
   --state-focus: rgb(255 255 255 / 0.1);
   --state-press: rgb(255 255 255 / 0.12);
@@ -327,8 +330,9 @@
 /* Accents, dark: the fill, its hover, the wash that draws a selected row, the layers that replace
    the wash under the pointer and on press, ink for text on the fill, accent as text, and the
    focus ring. White is the default until settings.ts sets data-accent; because white cannot say
-   "link" or "selected" by hue, links read --link and a selected row is the wash plus a bar and a
-   heavier weight. The twelve colours keep their fills; their text and focus values are lightened
+   "link" or "selected" by hue, links read --link, and a selected row is to be the wash plus a bar
+   and a heavier weight (the bar and weight come with the rails, UIX/3; until then it is the wash
+   alone). The twelve colours keep their fills; their text and focus values are lightened
    until they reach 4.5:1 on the wash over every surface and glass composite. */
 :root,
 :root[data-accent="white"] {

@@ -309,7 +309,7 @@ textarea.field {
 }
 
 .field:disabled {
-  opacity: var(--opacity-rest);
+  opacity: var(--opacity-disabled);
 }
 
 .field::placeholder {

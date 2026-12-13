@@ -1831,7 +1831,7 @@ button.task-open:hover {
 }
 
 .compare-column.archived {
-  opacity: var(--opacity-rest);
+  opacity: var(--opacity-disabled);
 }
 
 .compare-column > header {

@@ -2,7 +2,7 @@
 // all thirteen accents, on every opaque surface and on the worst-case composite of every glass tier,
 // text meets 4.5:1 bare and under each layer a row can paint (the selected wash, hover, focus,
 // press, selected-hover, selected-press), accent ink meets 4.5:1 on the accent, and the focus ring
-// and control edges meet 3:1. The glass worst cases follow where a tier may sit (glass.css):
+// and control edges meet 3:1; status colours meet 4.5:1 bare and on their own soft fills. The glass worst cases follow where a tier may sit (glass.css):
 // tiers 0 and 1 over the worst stop of the backdrop, tier 2 over those two composites (and over
 // tier 3, for a card in a dialog), tier 3 over pure white (dark) or pure black (light).
 // Run with `pnpm test` (node's test runner).
@@ -241,6 +241,10 @@ function failures(theme: string, accent: string, transparency: string): string[]
     need(`--accent-text on ${row.name}`, ratio(get("--accent-text").rgb, row.rgb), 4.5);
     for (const layer of SELECTED_LAYERS) need(`--accent-text on ${layer} over ${row.name}`, ratio(get("--accent-text").rgb, over(get(layer), row.rgb)), 4.5);
     for (const status of ["--danger", "--ok", "--warn", "--link"]) need(`${status} on ${row.name}`, ratio(get(status).rgb, row.rgb), 4.5);
+    // A notice or badge writes its status colour on that colour's own soft fill.
+    for (const status of ["--danger", "--ok", "--warn"]) {
+      need(`${status} on ${status}-soft over ${row.name}`, ratio(get(status).rgb, over(get(`${status}-soft`), row.rgb)), 4.5);
+    }
     need(`--focus on ${row.name}`, ratio(get("--focus").rgb, row.rgb), 3);
     need(`--border-control on ${row.name}`, ratio(get("--border-control").rgb, row.rgb), 3);
   }
