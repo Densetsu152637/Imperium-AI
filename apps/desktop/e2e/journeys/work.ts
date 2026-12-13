@@ -1,0 +1,113 @@
+// The work panels' journeys: J9 (Review) and J11 (Local models).
+
+import { fakeLocalModels, fakeReview } from "../fake-data.ts";
+import { expect } from "../fixtures.ts";
+import { openApp, panel, type Journey } from "./journey.ts";
+
+/** J9. Review: change the Since checkpoint, accept one hunk, reject one file, commit, open a pull request. End: the PR card is bound. */
+export const J9: Journey = {
+  id: "J9",
+  title: "review: since, accept a hunk, reject a file, commit, pull request",
+  async run({ page, daemon }) {
+    const done = fakeReview(daemon, "s1");
+    await openApp(page);
+    const review = panel(page, "Review");
+    const files = review.getByRole("list", { name: "Changed files" });
+    await expect(files.getByRole("listitem")).toHaveCount(2);
+
+    // Since: review from the second checkpoint on.
+    const since = review.getByRole("combobox", { name: "Review changes since this checkpoint" });
+    await since.click();
+    await page.getByRole("listbox", { name: "Review changes since this checkpoint" }).getByRole("option", { name: /^#2/ }).click();
+    await expect(since).toHaveText(/#2/);
+    await expect.poll(() => done.since.at(-1)).toBe(2);
+
+    // Accept one change of the first file: it leaves the list, the file's other change stays.
+    const parser = files.getByRole("listitem").filter({ hasText: "src/parser.rs" });
+    await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(2);
+    await parser.getByRole("button", { name: "Accept this change" }).first().click();
+    await expect(parser.getByRole("button", { name: "Accept this change" })).toHaveCount(1);
+    await expect(parser.getByText("let last = tokens.len();")).toHaveCount(0);
+
+    // Reject the second file whole.
+    await files.getByRole("listitem").filter({ hasText: "notes/scratch.md" }).getByRole("button", { name: "Reject this file" }).click();
+    await expect(files.getByRole("listitem")).toHaveCount(1);
+    expect(daemon.called<{ hunk: string; action: string }>("session.review_hunk").map((call) => [call.hunk, call.action])).toEqual([
+      ["h1", "accept"],
+      ["file:f2", "reject"],
+    ]);
+
+    // Commit: asked first, done once confirmed.
+    const message = review.getByRole("textbox", { name: "Commit message" });
+    await expect(message).toHaveValue("Fix the off-by-one in the parser");
+    await review.getByRole("button", { name: "Commit", exact: true }).click();
+    const confirm = review.getByRole("alertdialog", { name: "Confirm" });
+    await expect(confirm).toContainText("Commit 1 file to demo?");
+    await confirm.getByRole("button", { name: "Commit", exact: true }).click();
+    await expect(review.getByText("Committed 1 file as c0ffee0123.")).toBeVisible();
+    expect(done.committed).toEqual(["Fix the off-by-one in the parser"]);
+
+    // Pull request: the same, and the session's card is bound to it.
+    await review.getByRole("button", { name: "Open pull request" }).click();
+    await expect(confirm).toContainText("Push the branch and open a pull request?");
+    await confirm.getByRole("button", { name: "Open", exact: true }).click();
+    await expect(review.getByText("Opened https://github.com/imperium/demo/pull/7")).toBeVisible();
+    const card = panel(page, "Session").getByRole("region", { name: "Pull request" });
+    await expect(card).toContainText("#7");
+    await expect(card.getByRole("list", { name: "Status" })).toBeVisible();
+    await expect(panel(page, "Session").getByRole("button", { name: "Bind a pull request" })).toHaveCount(0);
+    expect(done.opened).toBe(true);
+  },
+};
+
+/**
+ * J11. Local models: turn them on, install the runtime (approve), download a model, test it.
+ * End: the model shows *Loaded*.
+ *
+ * Written against the Local models window as it is on `experimental`; the model-browser redesign
+ * (PR #487) may move these steps, and the journey follows it when it lands.
+ */
+export const J11: Journey = {
+  id: "J11",
+  title: "local models: turn on, install the runtime, download, test",
+  async run({ page, daemon }) {
+    const local = fakeLocalModels(daemon);
+    await openApp(page);
+    await page.getByRole("banner").getByRole("button", { name: "Local models" }).click();
+    const models = page.getByRole("dialog", { name: "Models" });
+
+    // Off by default: nothing downloads until the switch is on.
+    const enabled = models.getByRole("switch", { name: "Enabled: local models" });
+    await expect(enabled).not.toBeChecked();
+    await expect(models.getByRole("button", { name: "List files" })).toBeDisabled();
+    await enabled.click();
+    await expect(enabled).toBeChecked();
+
+    // The runtime: what would be downloaded is shown first, and only the yes starts it.
+    const runtime = models.getByRole("region", { name: "llama.cpp runtime" });
+    await expect(runtime.getByText("not ready")).toBeVisible();
+    await runtime.getByRole("button", { name: /^Download llama\.cpp/ }).click();
+    const confirm = runtime.getByRole("group", { name: "Confirm download" });
+    await expect(confirm).toContainText("llama.cpp b6000");
+    expect(daemon.called("runtime.install")).toEqual([]);
+    await confirm.getByRole("button", { name: "Download and install" }).click();
+    await expect(runtime.getByText("ready", { exact: true })).toBeVisible();
+    expect(daemon.called("runtime.install")).toEqual([{ release: "b6000" }]);
+
+    // A model from Hugging Face.
+    const download = models.getByRole("region", { name: "Download from Hugging Face" });
+    await download.getByRole("textbox", { name: "Repository" }).fill("house/tiny-GGUF");
+    await download.getByRole("button", { name: "List files" }).click();
+    await expect(download.getByRole("combobox", { name: "Quantisation" })).toHaveText(/Q4_K_M/);
+    await download.getByRole("button", { name: "Download", exact: true }).click();
+    const row = models.getByRole("row", { name: /^tiny-q4 / });
+    await expect(row).toBeVisible();
+    await expect(row).not.toContainText("loaded");
+
+    // Test loads it and sends one prompt; the model stays loaded.
+    await row.getByRole("button", { name: "Test", exact: true }).click();
+    await expect(row).toContainText(/loaded · 0\/1 busy/);
+    await expect(row.getByRole("button", { name: "Unload" })).toBeVisible();
+    expect(local.models.map((model) => [model.id, model.loaded])).toEqual([["tiny-q4", true]]);
+  },
+};
