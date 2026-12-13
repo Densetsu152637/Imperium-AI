@@ -39,6 +39,9 @@ method events.unsubscribe
 method files.list
 method files.read
 method files.roots
+method harnesses.check
+method harnesses.list
+method harnesses.source
 method initiative.dismiss
 method initiative.get
 method initiative.review

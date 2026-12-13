@@ -89,6 +89,11 @@ pub struct PromptPreview {
     /// How tools are offered (the mode, the core and the deferred names).
     #[serde(default)]
     pub tool_loading: Option<EvalToolLoading>,
+    /// With `options.harness` (`--print-prompt --harness`, 0.103): the harness's entry, its
+    /// pinned identity and texts; `system_prompt` is then the main conversation's prompt as the
+    /// entry sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<super::HarnessPromptPreview>,
 }
 
 /// Everything an evaluation session is set up with.
@@ -401,7 +406,7 @@ pub const EVAL_SANDBOX_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion
 /// apply the changes nor honour a grant), so the CLI refuses any of them there.
 pub const EVAL_SANDBOX_RUN_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
     major: 0,
-    minor: 103,
+    minor: 106,
 };
 
 /// Whether a daemon speaking `protocol` runs an evaluation's commands in a throwaway sandbox.

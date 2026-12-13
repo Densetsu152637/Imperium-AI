@@ -74,6 +74,7 @@ impl Connection {
                         "set_permission_mode" => {
                             self.user_only_widening(false, "change a session's permission mode")
                         }
+                        "set_harness" => self.user_only("change a session's harness"),
                         // Resuming starts the session's turns again, as a message would.
                         "resume" | "resume_now" | "unarchive" => {
                             self.steering_gate(&params.session_id, "resume this session")
@@ -688,6 +689,16 @@ impl Connection {
         // whose own permissions allow more (path grants, allow rules) is the user's own call: an
         // agent's command starting one would run under rules wider than its own. The request
         // itself names no mode or profile (unknown fields are ignored).
+        // A harness other than the native loop is the user's own choice (RatioHost D8): an
+        // agent's command, a mod's page, a paired phone or the MCP bridge cannot pick the loop
+        // a session runs.
+        if params
+            .harness
+            .as_deref()
+            .is_some_and(|spec| spec.trim() != "native")
+        {
+            self.user_only("select a session's harness")?;
+        }
         let target = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.environments().get(env),
             (None, Some(dir)) => self
@@ -732,6 +743,7 @@ impl Connection {
             worktree_branch: params.worktree_branch.clone(),
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),
+            harness: params.harness.clone(),
             ..SessionOptions::default()
         };
         let created = match (&params.environment_id, &params.project_dir) {
@@ -904,6 +916,20 @@ impl Connection {
                     Some(session.set_model(model).await.map_err(switch_error)?)
                 }
                 "compact" => Some(session.compact().await.map_err(switch_error)?),
+                "set_harness" => {
+                    let spec = params.harness.as_deref().ok_or_else(|| {
+                        ErrorObject::new(codes::INVALID_PARAMS, "set_harness needs harness")
+                    })?;
+                    let (harness, previous, _notices) = state
+                        .set_harness(&session, spec)
+                        .await
+                        .map_err(|(code, message)| ErrorObject::new(code, message))?;
+                    return Ok(SessionControlResult {
+                        harness: Some(harness),
+                        previous_harness: Some(previous),
+                        ..SessionControlResult::default()
+                    });
+                }
                 "set_effort" => {
                     let effort = params
                         .effort
