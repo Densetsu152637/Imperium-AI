@@ -44,7 +44,6 @@ import {
   cardFacts,
   cardLabel,
   closesMenu,
-  footJobs,
   menuKey,
   updatedShort,
   variantStatus,
@@ -314,7 +313,7 @@ test("failed and finished downloads can be dismissed; running ones always show",
   assert.deepEqual(ids(shownJobs(jobs, new Set(["f", "d", "r"]))), ["r", "c"]);
   assert.deepEqual(ids(shownJobs(jobs, new Set(), false)), ["r", "f"], "the browser shows running and failed ones");
   assert.deepEqual(ids(shownJobs(jobs, new Set(["f"]), false)), ["r"]);
-  assert.match(src("models/browser/ModelBrowser.tsx"), /Dismiss the failed download/);
+  assert.ok(src("models/browser/ModelBrowser.tsx").includes("onClick={() => onDismiss(status.job.job_id)}>Dismiss"), "a failed download of the chosen quantisation can be dismissed");
   assert.match(src("models/local/HfDownload.tsx"), /onDismiss=\{\(\) => setDismissed/);
 });
 
@@ -567,15 +566,4 @@ test("a press outside the menu closes it; on the menu, its chevron or a Select's
   assert.equal(closesMenu(plain, false, true), false);
   assert.equal(closesMenu(inSelectList, false, false), false);
   assert.equal(closesMenu(null, false, false), true);
-});
-
-test("another quantisation of the open repository downloading stays listed with its Cancel", () => {
-  const job = (id: string, repo: string, variant: string, state = "running") => ({ job_id: id, repo, variant, state, done_bytes: 1, total_bytes: 2 }) as never;
-  const jobs = [job("a", "org/m-GGUF", "Q4_K_M"), job("b", "org/m-GGUF", "Q8_0"), job("c", "other/x", "Q4_K_M"), job("d", "org/m-GGUF", "Q2_K", "failed")];
-  const ids = (list: { job_id: string }[]) => list.map((j) => j.job_id);
-  // The header shows Q4_K_M: only that job is left to it.
-  assert.deepEqual(ids(footJobs(jobs, new Set(), "org/m-GGUF", "q4_k_m")), ["b", "c", "d"]);
-  assert.deepEqual(ids(footJobs(jobs, new Set(["d"]), "org/m-GGUF", "Q4_K_M")), ["b", "c"]);
-  assert.deepEqual(ids(footJobs(jobs, new Set(), null, null)), ["a", "b", "c", "d"]);
-  assert.match(src("models/browser/ModelBrowser.tsx"), /const others = footJobs\(jobs, dismissed, selected, shownVariant\);/);
 });

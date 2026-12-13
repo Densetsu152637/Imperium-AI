@@ -169,6 +169,7 @@ import { setDoc, subscribeDoc } from "./shared/store";
 import { useDaemon } from "./shared/DaemonControl";
 import { ModelConfigDialog } from "./models/ModelConfigDialog";
 import { ModelBrowser } from "./models/browser/ModelBrowser";
+import { DownloadTray } from "./models/downloads/DownloadTray";
 import { modelAliases, modelName, setModelAliases } from "./models/modelNames";
 import { hiddenSpecs } from "./models/modelPrefs";
 import { UpdateControl, useUpdates } from "./shared/UpdateControl";
@@ -2029,7 +2030,10 @@ export function App() {
         />
       )}
       {status.kind !== "connected" && <ConnectionBanner status={status} onConnect={connect} daemon={daemon} />}
-      <FailureToasts toasts={failureToasts} onDismiss={dismissFailureToast} />
+      <FailureToasts toasts={failureToasts} onDismiss={dismissFailureToast}>
+        {/* Every model download, wherever it started, until it ends (models/downloads). */}
+        {!isDetached && <DownloadTray client={client} />}
+      </FailureToasts>
       {editingLayout && (
         <div className="layout-editor-bar" role="region" aria-label="Layout editor">
           <span className="muted">

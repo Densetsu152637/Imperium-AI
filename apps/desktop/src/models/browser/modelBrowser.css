@@ -1,5 +1,5 @@
 /* Model browser: a large bare dialog (dialog.css) in two columns. The list column holds the search,
-   the filter row, the result cards and other downloads; the detail pane holds the header with the
+   the filter row and the result cards; the detail pane holds the header with the
    split Download control and its menu, the memory strip, and the model card, which scrolls on its
    own. Colours come from the theme tokens: the fit lines use ok, accent, warn, muted and danger. */
 
@@ -193,30 +193,6 @@
   margin: 0;
   padding: 0 var(--sp-2);
   font-size: var(--fs-sm);
-}
-
-.model-browser-downloads {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
-  margin: 0;
-  padding: var(--sp-2) 0 0;
-  border-top: 1px solid var(--border);
-  list-style: none;
-}
-
-.model-browser-downloads li {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) calc(72 * var(--px)) auto auto;
-  align-items: center;
-  gap: var(--sp-2);
-  font-size: var(--fs-xs);
-}
-
-.model-browser-download-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* ---- The detail pane ---- */

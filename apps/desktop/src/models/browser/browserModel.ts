@@ -579,17 +579,6 @@ export function closesMenu(target: { closest(selector: string): unknown } | null
   return !inMenu && !onChevron && !target?.closest(".select-list");
 }
 
-/**
- * The downloads listed at the foot of the result list: every one running or failed, except the one
- * the open repository's Download control shows (its chosen quantisation), so another quantisation
- * of the open repository stays reachable.
- */
-export function footJobs(jobs: DownloadJob[], dismissed: ReadonlySet<string>, repo: string | null, shownVariant: string | null): DownloadJob[] {
-  return shownJobs(jobs, dismissed, false).filter(
-    (job) => !(repo !== null && job.repo === repo && shownVariant !== null && job.variant.toLowerCase() === shownVariant.toLowerCase()),
-  );
-}
-
 /** The list selection after an arrow key: one step, stopping at the ends; the first on the first press. */
 export function moveIndex(index: number, delta: 1 | -1, length: number): number {
   if (length === 0) return -1;

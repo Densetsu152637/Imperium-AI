@@ -2323,14 +2323,36 @@ the close button in the top-right corner; `Dialog`'s `bare` variant). It is `mod
 - **Downloads.** While the chosen quantisation downloads, the split control is its progress bar
   with the percentage and *Cancel*; once it is done (or found among the local models) it says
   *Downloaded* with *Open Local models*, which closes the browser and opens the model dialog's
-  Local models page. A failed download says why, with *Dismiss*. Every other download, running or
-  failed (other repositories', and other quantisations of the open one), is listed at the foot of
-  the list column with the same controls; they
-  include ones started elsewhere (`models.downloads`, then `models.download_progress`). A
-  finished download refreshes the model lists.
+  Local models page. A failed download says why, with *Dismiss*. Every download, this one and any
+  other, is also in the [model downloads card](#model-downloads-card-implemented); the browser
+  keeps no list of its own. A finished download refreshes the model lists.
 - **Local models off.** While `models.local.enabled` is off the browser says nothing is downloaded
   and why, with *Turn on local models* (`config.set` through the app's own connection); searching
   and comparing still work, and *Download* stays disabled until they are on.
+
+## Model downloads card (implemented)
+
+Model downloads are tracked app-wide in a card at the bottom-right of the main window, under any
+failure toasts in the same corner stack, whether or not the model browser is open (it stays above
+the browser's sheet). It is `models/downloads/` (rules in `trayRows.ts`, tested without a window).
+
+- **What it lists.** Every download the daemon reports, wherever it started (the model browser,
+  the Local models page, the CLI): those running when the app connects (`models.downloads`), then
+  each `models.download_progress`. One card stacks them, a row each: the model and quantisation, a
+  progress bar, and *42% · 1.7 GiB of 4.0 GiB · 50.0 MiB/s · about 1 min left* (the speed and time
+  left once a second of readings is in, over the last 10 seconds), with *Cancel*
+  (`models.download_cancel`).
+- **How long.** A running download stays until it ends. A finished one says *Downloaded*, and a
+  cancelled one *Cancelled*, for about 2 seconds, then goes. A failed one shows its error and goes
+  after the user has had it in front of them for 10 seconds: the time counts only while the window
+  is shown (`document.visibilityState`) and focused and the card is on screen (an
+  `IntersectionObserver`), and pauses otherwise; *Dismiss* removes it at once. The card hides
+  when no row is left.
+- **Placement and access.** The corner stack sits just above the composer's send button when it
+  would otherwise cover it (a narrow or one-column layout). The card is a labelled region
+  (*Model downloads*) whose buttons are reachable by keyboard and named for their download; a
+  polite live region says each download's state (*downloading*, *downloaded*, *cancelled*,
+  *failed*), not every percentage. Its entrance is still under reduced motion.
 
 ## Model configuration dialog (implemented)
 

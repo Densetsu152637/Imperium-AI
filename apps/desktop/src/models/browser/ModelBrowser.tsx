@@ -59,7 +59,6 @@ import {
   recommendedVariant,
   searchItems,
   closesMenu,
-  footJobs,
   menuKey,
   splitRepo,
   startContext,
@@ -109,8 +108,6 @@ export function ModelBrowser({
   /** The card the arrow keys are on. */
   const [active, setActive] = useState(-1);
   const [jobs, setJobs] = useState<DownloadJob[]>([]);
-  /** The quantisation the open repository's Download control shows; its download is not repeated at the foot of the list. */
-  const [shownVariant, setShownVariant] = useState<string | null>(null);
   /** Failed downloads the user dismissed. */
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const changed = useRef(onLocalChanged);
@@ -196,8 +193,6 @@ export function ModelBrowser({
 
   const set = (patch: Partial<Filters>) => setFilters((current) => ({ ...current, ...patch }));
   const blocked = downloadBlock(listing);
-  // Downloads of other repositories show at the foot of the list; the open one's in its button.
-  const others = footJobs(jobs, dismissed, selected, shownVariant);
 
   const open = (index: number) => {
     const item = items[index];
@@ -297,13 +292,6 @@ export function ModelBrowser({
           {!searching && !recommended && client && <p className="muted model-browser-empty">Working out what fits…</p>}
           {!searching && recommended && items.length === 0 && <p className="muted model-browser-empty">Nothing to recommend; search instead.</p>}
           {searching && results && results.length === 0 && !loading && <p className="muted model-browser-empty">No models match.</p>}
-          {others.length > 0 && (
-            <DownloadList
-              jobs={others}
-              onCancel={(id) => api?.cancel(id).catch((failure) => setError(message(failure)))}
-              onDismiss={(id) => setDismissed((all) => new Set(all).add(id))}
-            />
-          )}
         </aside>
         <section className="model-browser-detail" aria-label="Model details">
           {blocked && (
@@ -348,7 +336,6 @@ export function ModelBrowser({
               onCancel={(id) => api.cancel(id).catch((failure) => setError(message(failure)))}
               onDismiss={(id) => setDismissed((all) => new Set(all).add(id))}
               onOpenLocalModels={onOpenLocalModels}
-              onShownVariant={setShownVariant}
             />
           )}
         </section>
@@ -392,37 +379,6 @@ function ResultCard({ item }: { item: ListItem }) {
         {facts.updated && <span>{facts.updated}</span>}
       </span>
     </>
-  );
-}
-
-/** Downloads of other repositories, running or failed, each with its progress and a Cancel, or a Dismiss once it failed. */
-function DownloadList({ jobs, onCancel, onDismiss }: { jobs: DownloadJob[]; onCancel: (jobId: string) => void; onDismiss: (jobId: string) => void }) {
-  return (
-    <ul className="model-browser-downloads" aria-label="Downloads">
-      {jobs.map((job) => {
-        const label = `${job.repo} ${job.variant}`;
-        const percent = percentOf(job);
-        return (
-          <li key={job.job_id} className={`download ${job.state}`}>
-            <span className="model-browser-download-name">{label}</span>
-            <progress max={100} value={percent} aria-label={`${label} progress`} />
-            <span className="muted" role="status">
-              {job.state === "failed" ? `failed: ${job.message ?? "no reason given"}` : `${percent}%`}
-            </span>
-            {job.state === "running" && (
-              <button className="small" onClick={() => onCancel(job.job_id)} aria-label={`Cancel download of ${label}`}>
-                <X aria-hidden="true" /> Cancel
-              </button>
-            )}
-            {job.state === "failed" && (
-              <button className="small" onClick={() => onDismiss(job.job_id)} aria-label={`Dismiss the failed download of ${label}`}>
-                <X aria-hidden="true" /> Dismiss
-              </button>
-            )}
-          </li>
-        );
-      })}
-    </ul>
   );
 }
 
@@ -475,7 +431,6 @@ function RepoDetail({
   onCancel,
   onDismiss,
   onOpenLocalModels,
-  onShownVariant,
 }: {
   api: Api;
   repo: string;
@@ -492,8 +447,6 @@ function RepoDetail({
   onCancel: (jobId: string) => void;
   onDismiss: (jobId: string) => void;
   onOpenLocalModels?: () => void;
-  /** Says which quantisation the Download control shows. */
-  onShownVariant: (name: string | null) => void;
 }) {
   const [files, setFiles] = useState<HfFilesResult | null>(null);
   const [card, setCard] = useState<HfCardResult | null>(null);
@@ -531,8 +484,6 @@ function RepoDetail({
   const best = files ? recommendedVariant(files, recommendations) : null;
   const variant = files?.variants.find((candidate) => candidate.name === (chosen ?? best)) ?? files?.variants[0] ?? null;
   const recommendation = recommendations.find((rec) => rec.repo === repo);
-  const shownName = variant?.name ?? null;
-  useEffect(() => onShownVariant(shownName), [shownName, onShownVariant]);
   const { name, owner } = splitRepo(repo);
   const url = hubUrl(repo);
   const steps = files ? contextSteps(files) : CONTEXT_STEPS;
