@@ -35,6 +35,9 @@ use crate::ToolError;
 const DRAIN: Duration = Duration::from_secs(2);
 /// Longest label a notice carries, in characters.
 const LABEL_CHARS: usize = 200;
+/// How long a unit's count of leftover processes may lag the processes that are really there.
+const SETTLE: Duration = Duration::from_millis(500);
+const SETTLE_POLL: Duration = Duration::from_millis(10);
 /// How often a unit's use is compared with its caps (`near_limit`, and `warned` in warn mode).
 const WATCH_POLL: Duration = Duration::from_millis(500);
 /// How often a container whose caps are not enforced is polled with `stats`.
@@ -1154,21 +1157,27 @@ impl Capped {
     }
 
     /// The names of the processes the main one started that still run (a unit counts them
-    /// while it lives), at most a few.
-    pub(crate) fn leftovers(&self) -> Vec<String> {
-        match &self.kind {
-            Kind::Unit(unit) => {
-                let count = unit.usage().processes;
-                if count == 0 {
-                    return Vec::new();
-                }
-                let mut names = unit.process_names();
-                names.truncate(usize::try_from(count).unwrap_or(usize::MAX));
-                // A host that cannot name them still counts them.
-                names.resize_with(usize::try_from(count).unwrap_or(0), || "?".to_owned());
-                names
+    /// while it lives), at most a few. A count the names do not account for is read again for
+    /// up to [`SETTLE`]: a job (Windows) still counts a process for a moment after it exited, so
+    /// a command that left nothing could otherwise be reported as leaving an unnamed one.
+    pub(crate) async fn leftovers(&self) -> Vec<String> {
+        let Kind::Unit(unit) = &self.kind else {
+            return Vec::new();
+        };
+        let started = std::time::Instant::now();
+        loop {
+            let count = usize::try_from(unit.usage().processes).unwrap_or(usize::MAX);
+            if count == 0 {
+                return Vec::new();
             }
-            Kind::Plain(_) => Vec::new(),
+            let mut names = unit.process_names();
+            if names.len() >= count || started.elapsed() >= SETTLE {
+                names.truncate(count);
+                // A host that cannot name them still counts them.
+                names.resize_with(count, || "?".to_owned());
+                return names;
+            }
+            tokio::time::sleep(SETTLE_POLL).await;
         }
     }
 
@@ -1349,7 +1358,7 @@ pub(crate) async fn run_with(
         Outcome::Limited(text) => (None, Some(text)),
         Outcome::Stopped => (None, None),
     };
-    let leftovers = capped.leftovers();
+    let leftovers = capped.leftovers().await;
     let lingering = if leftovers.is_empty() {
         None
     } else {
