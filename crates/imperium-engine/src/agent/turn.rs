@@ -387,9 +387,16 @@ impl Agent {
         if self.labelled != 0 && !self.model.local {
             return self.refuse_labelled(text, attachments);
         }
+        // The harness is read once, at the turn's start: a switch takes effect at the next one.
+        let ratio_harness = self
+            .shared
+            .ratio_harness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if self.can_delegate
             && self.id == ROOT_AGENT
-            && let Some(harness) = self.shared.ratio_harness.clone()
+            && let Some(harness) = ratio_harness
         {
             return self
                 .run_ratio_turn(&harness, text, attachments, context.is_some())

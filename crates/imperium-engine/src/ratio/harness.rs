@@ -57,6 +57,8 @@ pub struct Harness {
     pub tape: Option<HarnessTape>,
     /// The root agent's store, opened (and restored) on its first turn.
     pub store: Arc<Mutex<Option<AgentStore>>>,
+    /// The interpreter's limits for a turn (`ratio.limits`).
+    pub limits: Limits,
 }
 
 /// A run's tape (`imperium run --ratio-tape`).
@@ -249,7 +251,7 @@ pub(crate) async fn run(
         &host,
         &harness.program,
         &input,
-        Limits::default(),
+        harness.limits,
         CancelToken::new(),
         TurnExtras { store, tape },
     )

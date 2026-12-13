@@ -68,7 +68,7 @@ pub use harness::{Harness, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL};
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
 pub use observe::{CallDone, Observer, SafePoints, TextSink};
 pub use ops::{MAX_SETTING_BYTES, MainMessage, RunRecord};
-pub use program::{Program, ProgramError, compile};
+pub use program::{MainSystemText, Program, ProgramError, compile};
 pub use store::{AgentStore, Batch, DISCARDED, Head, Keys, MemoryJournal, StoreJournal};
 pub use turn::{Reply, TapeMode, TurnExtras, TurnInput, TurnOutcome, run_turn, run_turn_with};
 
