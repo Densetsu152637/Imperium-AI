@@ -359,17 +359,40 @@ def test_the_stage_2a_modules_exist():
     assert {"build.py", "worker.py", "framing.py"} <= names
 
 
+GUARDED = {"os", "subprocess", "msvcrt"}
+
+
+def guarded_uses(source: str) -> tuple[list[str], dict[str, set[str]]]:
+    """How a module reaches `os`, `subprocess` and `msvcrt`: the bypasses, and the attributes.
+
+    A bypass is `from <guarded> import ...` or `import <guarded> as <alias>`; the attribute
+    sets are of `<guarded>.<attr>` on the plain names, so nothing can hide behind an alias.
+    """
+    tree = ast.parse(source)
+    bypasses: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] in GUARDED:
+            bypasses.append(f"line {node.lineno}: from {node.module} import")
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in GUARDED and (
+                    alias.asname is not None or "." in alias.name
+                ):
+                    bypasses.append(f"line {node.lineno}: import {alias.name} as/dotted")
+    used: dict[str, set[str]] = {name: set() for name in GUARDED}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id in GUARDED:
+                used[node.value.id].add(node.attr)
+    return bypasses, used
+
+
 def test_worker_uses_os_narrowly():
     """The worker's `os` exception covers `os._exit` and `os.getpid`, nothing else."""
-    tree = ast.parse((PACKAGE / "worker.py").read_text(encoding="utf-8"))
-    used = {
-        node.attr
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute)
-        and isinstance(node.value, ast.Name)
-        and node.value.id == "os"
-    }
-    assert used == {"_exit", "getpid", "write"}  # `write`: the hook's refusal frame
+    bypasses, used = guarded_uses((PACKAGE / "worker.py").read_text(encoding="utf-8"))
+    assert bypasses == []
+    assert used["os"] == {"_exit", "getpid", "write"}  # `write`: the hook's refusal frame
+    assert used["subprocess"] == used["msvcrt"] == set()
 
 
 def test_the_r2_exception_is_per_module():
@@ -440,19 +463,26 @@ def test_the_stage_3_modules_exist_and_sympy_stays_in_three():
 
 def test_broker_uses_os_and_subprocess_narrowly():
     """The broker's exemptions cover handle files and one exception class, nothing else."""
-    tree = ast.parse((PACKAGE / "broker.py").read_text(encoding="utf-8"))
-    used = {
-        (node.value.id, node.attr)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
-    }
-    assert {attr for name, attr in used if name == "os"} == {
-        "O_WRONLY",
-        "O_RDONLY",
-        "fdopen",
-        "environ",
-    }
-    assert {attr for name, attr in used if name == "subprocess"} == {"TimeoutExpired"}
+    bypasses, used = guarded_uses((PACKAGE / "broker.py").read_text(encoding="utf-8"))
+    assert bypasses == []
+    assert used["os"] == {"O_WRONLY", "O_RDONLY", "fdopen", "environ"}
+    assert used["subprocess"] == {"TimeoutExpired"}
+    assert used["msvcrt"] == {"open_osfhandle"}
+
+
+def test_the_narrow_pins_catch_each_bypass():
+    for source in (
+        "from os import execv",
+        "from subprocess import Popen",
+        "from msvcrt import open_osfhandle",
+        "import os as o\no.spawnv(1, 2, 3)",
+        "import subprocess as sp",
+        "import os.path",
+    ):
+        assert guarded_uses(source)[0] != [], source
+    bypasses, used = guarded_uses("import os\nos.execv('x', [])\nimport msvcrt\nmsvcrt.getch()")
+    assert bypasses == []
+    assert used["os"] == {"execv"} and used["msvcrt"] == {"getch"}
 
 
 def test_the_broker_exemption_is_per_module():
