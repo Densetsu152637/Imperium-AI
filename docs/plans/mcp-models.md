@@ -1,6 +1,6 @@
 # Plan: MCP harness model tools and harness completion
 
-Revision: 2026-12-13 (revision 1)
+Revision: 2026-12-13 (revision 2: plan gate applied; see Gate decisions, which override earlier text)
 
 Goals:
 - G1: the daemon can search the Hugging Face Hub (`models.hf_search`), rank candidates for this machine (`models.recommend`), remove a downloaded model (`models.remove`, only under `models.download_dir`), and reports free disk space for the download folder in `HardwareInfo`; `models.download` refuses with a clear error when the download exceeds free space (unit tests against a fake Hub via `HF_ENDPOINT`).
@@ -19,7 +19,7 @@ Relevant paths: `crates/imperium-local/src/{hf.rs,suggest.rs,hardware.rs}`, `cra
 
 | ID | Status | Depends on | Owner | Paths |
 | -- | ------ | ---------- | ----- | ----- |
-| M1 | pending | none | implementer | `crates/imperium-local/src/{hf.rs,suggest.rs,hardware.rs}`, `crates/imperium-protocol/**`, `packages/protocol/src/generated/**`, `crates/imperium-core/src/{rpc/models.rs,downloads.rs}`, their tests |
+| M1 | pending | none | implementer | `crates/imperium-local/{Cargo.toml,src/hf.rs,src/suggest.rs,src/hardware.rs}`, `crates/imperium-core/src/rpc/files.rs` (new `files.list`), `crates/imperium-core/src/rpc.rs` (dispatch), `crates/imperium-protocol/**`, `packages/protocol/src/generated/**`, `crates/imperium-core/src/{rpc/models.rs,downloads.rs}`, their tests |
 | M2 | pending | M1 | implementer | `crates/imperium-cli/src/{mcp_serve.rs,mcp_serve/**,main.rs or the mcp-serve args}`, `crates/imperium-cli/tests/mcp_serve.rs` |
 | M3 | pending | M2 | implementer | `crates/imperium-cli/src/{mcp_serve.rs,mcp_serve/**}`, `crates/imperium-cli/tests/mcp_serve.rs`, `crates/imperium-core/src/rpc/files.rs` (read only unless a method is missing) |
 | M4 | pending | M2, M3 | implementer | `docs/{04-models-and-routing.md,20-claude-harness.md}` |
@@ -37,6 +37,17 @@ graph TD
 ```
 
 Ready set: M1. Critical path: M1, M2, M3, M4.
+
+## Gate decisions (revision 2, binding)
+
+- Protocol: one minor bump for this branch, all protocol, generated TS and `snapshots/methods.txt` changes in M1, including a new read-only `files.list {root, path?}` (M3 consumes it). If settings-consolidation (PR #482) merges first, rebase and take the next minor.
+- Session files (M3): `list_session_files`/`read_session_file` work only for sessions this MCP connection started (track ids), confined to that session's environment folders (canonicalized, no symlink or junction escape), `max_bytes` default 256 KiB and hard cap 4 MiB; test that another session's files are refused.
+- `models.remove` (M1): removes only models the daemon downloaded (record downloads in a manifest under the data folder at completion), canonicalizes and refuses symlink/junction escapes, refuses a loaded, default, in-use or still-downloading model; the MCP `remove_model` tool requires `confirm` echoing the repo and size returned by `list_local_models`.
+- Disk (M1): enable the `sysinfo` disk feature in `crates/imperium-local/Cargo.toml`; measure the nearest existing ancestor of `download_dir`; subtract bytes still to come for running jobs and count existing `.part` bytes; refuse when the remaining need exceeds free space minus a 2 GiB margin.
+- `hf_search`: `task` maps to `pipeline_tag`, `sort=trending` to `trendingScore`; Hub search has no sizes, so `recommend` fetches trees for at most 10 candidates, 3 at a time, and drops gated repos the token cannot download.
+- `recommend` ranking: only instruct/chat models (tags or a chat template); fit first (a total-VRAM/RAM budget constructor beside `Budget::of`), then parameter count, then recency and downloads as tiebreaks; flag uploaders outside a known-publisher list; on Windows recommend GGUF only (safetensors fit is Linux/WSL2).
+- G3: `download_model` takes `max_bytes` (default 40 GiB) and the MCP server allows one concurrent download.
+- M2 adds `set_default_model` (`models.use`) and `runtime_status` (llama.cpp/vLLM availability and the install command to run), since a GGUF is useless without a runtime.
 
 ## Node M1: daemon methods
 
