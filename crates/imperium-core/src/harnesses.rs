@@ -15,8 +15,21 @@
 //! duties of Ratio's `Registry` trait). A package reads only its entry file and what that imports,
 //! through the loader, once, and is compiled from what was read. Plugins', projects' and authored
 //! packages arrive in later stages and are refused by name until then.
+//!
+//! One registry serves every `user:` package at once ([`UserRegistry`]), so a package loaded by
+//! path or from `<config>/harnesses/` can import another `user:` package (the user's own folder
+//! first, then the shipped one).
+//!
+//! **Selection** ([`select`], RatioHost D8): what `--harness`, `--profile`, `session.create`'s
+//! `harness`, `set_harness` and `harness.select` name is a harness profile, a package or a
+//! file. A bare name is a profile when one has that name (the user's `<config>/agents/`, then the
+//! built-in profiles named after the shipped packages), else a package (`std`, then `user`); a
+//! qualified name is a package; a path ending `.ratio` is a package of its own root.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use imperium_extensions::AgentDef;
 
 use imperium_engine::ratio::lang::{
     MemoryRegistry, PackageId, PackageName, Registry, RegistryError, RelPath, Source,
@@ -32,6 +45,8 @@ pub struct Resolved {
     pub program: Program,
     /// `std`, `user (shipped)`, `user` or `project`.
     pub source: String,
+    /// The folder or file it was read from; `None` for a built-in or shipped package.
+    pub path: Option<PathBuf>,
 }
 
 /// The names of the packages this build ships.
@@ -176,29 +191,106 @@ impl Registry for DiskPackage {
     }
 }
 
-fn shipped_package(name: &str) -> Result<Option<MemoryRegistry>, String> {
-    let files: Vec<_> = SHIPPED.iter().filter(|(p, _, _)| *p == name).collect();
-    if files.is_empty() {
-        return Ok(None);
-    }
-    let id = package_id(Source::User, name)?;
+/// Every package this build ships, as `user:` packages.
+fn shipped_registry() -> Result<MemoryRegistry, String> {
     let mut registry = MemoryRegistry::new();
-    for (_, path, source) in files {
-        let rel = RelPath::parse(path).map_err(|e| format!("{path}: {e:?}"))?;
-        registry.add_file(&id, rel, source.as_bytes().to_vec());
+    for name in shipped() {
+        let id = package_id(Source::User, name)?;
+        for (_, path, source) in SHIPPED.iter().filter(|(p, _, _)| *p == name) {
+            let rel = RelPath::parse(path).map_err(|e| format!("{path}: {e:?}"))?;
+            registry.add_file(&id, rel, source.as_bytes().to_vec());
+        }
+        registry.set_entry(
+            &id,
+            RelPath::parse("main.ratio").map_err(|e| format!("{e:?}"))?,
+        );
     }
-    registry.set_entry(
-        &id,
-        RelPath::parse("main.ratio").map_err(|e| format!("{e:?}"))?,
-    );
-    Ok(Some(registry))
+    Ok(registry)
 }
 
-fn compiled(registry: &dyn Registry, name: &str, source: &str) -> Result<Resolved, String> {
+/// The registry a package is compiled from: the package itself when it is a file of its own
+/// root, and every `user:` package, from `<config>/harnesses/<name>/` when the user has that
+/// folder, else the one this build ships. A user's folder replaces the shipped package of its
+/// name whole: their files are never mixed.
+struct UserRegistry {
+    folder: PathBuf,
+    primary: Option<DiskPackage>,
+    shipped: MemoryRegistry,
+}
+
+impl UserRegistry {
+    fn new(config_dir: &Path, primary: Option<DiskPackage>) -> Result<UserRegistry, String> {
+        Ok(UserRegistry {
+            folder: config_dir.join("harnesses"),
+            primary,
+            shipped: shipped_registry()?,
+        })
+    }
+
+    /// The user's own folder of package `name`, when there is one (or a link where it would be,
+    /// which [`DiskPackage::open`] then refuses).
+    fn user_folder(&self, name: &PackageName) -> Option<DiskPackage> {
+        let root = self.folder.join(name.as_str());
+        (root.exists() || is_link(&root) || is_link(&self.folder)).then(|| DiskPackage {
+            id: PackageId::new(Source::User, name.clone()),
+            root,
+            entry: RelPath::parse("main.ratio").expect("a relative path"),
+        })
+    }
+}
+
+impl Registry for UserRegistry {
+    fn find(&self, source: &Source, name: &PackageName) -> Result<Option<RelPath>, RegistryError> {
+        if let Some(primary) = &self.primary
+            && primary.id.source == *source
+            && primary.id.name == *name
+        {
+            return Ok(Some(primary.entry.clone()));
+        }
+        if *source != Source::User {
+            return Ok(None);
+        }
+        match self.user_folder(name) {
+            Some(disk) => Ok(Some(disk.entry)),
+            None => self.shipped.find(source, name),
+        }
+    }
+
+    fn read(
+        &self,
+        package: &PackageId,
+        path: &RelPath,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, RegistryError> {
+        if let Some(primary) = &self.primary
+            && primary.id == *package
+        {
+            return primary.open(path, max_bytes);
+        }
+        if package.source != Source::User {
+            return Err(RegistryError::NotFound);
+        }
+        if is_link(&self.folder) {
+            return Err(RegistryError::Link);
+        }
+        match self.user_folder(&package.name) {
+            Some(disk) => disk.open(path, max_bytes),
+            None => self.shipped.read(package, path, max_bytes),
+        }
+    }
+}
+
+fn compiled(
+    registry: &dyn Registry,
+    name: &str,
+    source: &str,
+    path: Option<PathBuf>,
+) -> Result<Resolved, String> {
     let program = compile(registry, name).map_err(|e| e.to_string())?;
     Ok(Resolved {
         program,
         source: source.to_owned(),
+        path,
     })
 }
 
@@ -206,19 +298,15 @@ fn compiled(registry: &dyn Registry, name: &str, source: &str) -> Result<Resolve
 fn user_package(name: &str, config_dir: &Path) -> Result<Option<Resolved>, String> {
     let qualified = format!("user:{name}");
     let package = config_dir.join("harnesses").join(name);
+    let registry = UserRegistry::new(config_dir, None)?;
     if package.exists() || is_link(&package) {
-        let folder = harness_folder(config_dir)?;
-        let disk = DiskPackage {
-            id: package_id(Source::User, name)?,
-            root: folder.join(name),
-            entry: RelPath::parse("main.ratio").map_err(|e| format!("{e:?}"))?,
-        };
-        return compiled(&disk, &qualified, "user").map(Some);
+        harness_folder(config_dir)?;
+        return compiled(&registry, &qualified, "user", Some(package)).map(Some);
     }
-    match shipped_package(name)? {
-        Some(registry) => compiled(&registry, &qualified, "user (shipped)").map(Some),
-        None => Ok(None),
+    if !shipped().contains(&name) {
+        return Ok(None);
     }
+    compiled(&registry, &qualified, "user (shipped)", None).map(Some)
 }
 
 fn std_package(name: &str) -> Result<Option<Resolved>, String> {
@@ -228,7 +316,7 @@ fn std_package(name: &str) -> Result<Option<Resolved>, String> {
     {
         return Ok(None);
     }
-    compiled(&MemoryRegistry::new(), &format!("std:{name}"), "std").map(Some)
+    compiled(&MemoryRegistry::new(), &format!("std:{name}"), "std", None).map(Some)
 }
 
 /// Whether `path` lies in `folder`, lexically or once resolved.
@@ -289,7 +377,8 @@ fn path_package(path: &Path, config_dir: &Path) -> Result<Resolved, String> {
             .to_path_buf(),
         entry: RelPath::parse(&entry).map_err(|e| format!("{entry}: {e:?}"))?,
     };
-    compiled(&disk, &format!("{label}:{stem}"), label)
+    let registry = UserRegistry::new(config_dir, Some(disk))?;
+    compiled(&registry, &format!("{label}:{stem}"), label, Some(real))
 }
 
 /// Resolves what a run names as its harness: a package or the absolute path of a `.ratio` file.
@@ -327,6 +416,488 @@ pub fn resolve(spec: &str, config_dir: &Path) -> Result<Resolved, String> {
     }
 }
 
+/// `ratio.limits` as the interpreter's limits, clamped to Ratio's maxima.
+pub fn limits(settings: &imperium_config::RatioLimits) -> imperium_engine::ratio::lang::Limits {
+    imperium_engine::ratio::lang::Limits {
+        steps: settings.steps,
+        heap: settings.heap_mb.saturating_mul(1024 * 1024),
+        call_depth: u32::try_from(settings.call_depth).unwrap_or(u32::MAX),
+    }
+    .clamped()
+}
+
+/// What a selection names: the native loop, or a package with what its profile adds.
+#[derive(Debug, Clone)]
+pub enum Choice {
+    Native {
+        /// The profile that chose it, when one did.
+        profile: Option<String>,
+    },
+    Ratio(Box<Selection>),
+}
+
+/// A selected package, pinned: the compiled program is what runs until the user selects again.
+#[derive(Debug, Clone)]
+pub struct Selection {
+    pub resolved: Resolved,
+    /// The harness profile the name was, when it was one.
+    pub profile: Option<String>,
+    /// Where that profile came from (`user`, `builtin`, `plugin:<name>`, `project`).
+    pub profile_origin: Option<String>,
+    /// `[harness.settings]` for this agent: the user's own, with the profile's
+    /// `harness_settings` merged in for the package when the profile is the user's or built in.
+    pub settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// What to tell the user (a plugin or project profile's settings that were ignored).
+    pub notices: Vec<String>,
+}
+
+/// The profiles a bare name can be: the user's own (`<config>/agents/`), any others the caller
+/// found (plugins', a trusted project's), then the built-in ones named after the shipped
+/// packages; the first of a name wins.
+pub fn profiles(config_dir: &Path, others: &[AgentDef]) -> (Vec<AgentDef>, Vec<String>) {
+    let (user, notices) =
+        imperium_extensions::agents::discover(&[imperium_extensions::AgentFolder::new(
+            config_dir.join("agents"),
+            "user",
+        )]);
+    let mut all = user;
+    for agent in others
+        .iter()
+        .cloned()
+        .chain(imperium_extensions::builtin_profiles(&shipped()))
+    {
+        if !all.iter().any(|a| a.name == agent.name) {
+            all.push(agent);
+        }
+    }
+    (all, notices)
+}
+
+/// Whether a profile's `harness_settings` may reach `meta.setting`: only the user's own
+/// configuration and the built-in source, never a plugin's or a project's file.
+fn settings_trusted(origin: &str) -> bool {
+    origin == "user" || origin == imperium_extensions::BUILTIN_ORIGIN
+}
+
+/// Resolves a selection (`--harness`, `--profile`, `session.create`'s `harness`, `set_harness`,
+/// `harness.select`): `native`, a profile, a package or a `.ratio` file. `settings` is
+/// `[harness.settings]` of the user's own configuration.
+///
+/// # Errors
+///
+/// As [`resolve`], and a profile whose `harness` does not resolve.
+pub fn select(
+    spec: &str,
+    profiles: &[AgentDef],
+    settings: &BTreeMap<String, BTreeMap<String, String>>,
+    config_dir: &Path,
+) -> Result<Choice, String> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec == "native" {
+        return Ok(Choice::Native { profile: None });
+    }
+    let bare = !spec.contains(':') && !spec.ends_with(".ratio");
+    let profile = bare
+        .then(|| profiles.iter().find(|p| p.name == spec))
+        .flatten();
+    let Some(profile) = profile else {
+        return Ok(Choice::Ratio(Box::new(Selection {
+            resolved: runnable(resolve(spec, config_dir)?)?,
+            profile: None,
+            profile_origin: None,
+            settings: settings.clone(),
+            notices: Vec::new(),
+        })));
+    };
+    let package = match profile.harness.as_deref() {
+        None | Some("native") => {
+            return Ok(Choice::Native {
+                profile: Some(profile.name.clone()),
+            });
+        }
+        Some(harness) => harness.strip_prefix("ratio:").unwrap_or(harness),
+    };
+    let resolved = resolve(package, config_dir)
+        .and_then(runnable)
+        .map_err(|e| format!("the profile {} names {package}: {e}", profile.name))?;
+    let mut merged = settings.clone();
+    let mut notices = Vec::new();
+    if !profile.harness_settings.is_empty() {
+        if settings_trusted(&profile.origin) {
+            merged
+                .entry(resolved.program.name.clone())
+                .or_default()
+                .extend(profile.harness_settings.clone());
+        } else {
+            notices.push(format!(
+                "the {} profile {}'s harness_settings were ignored: only your own profiles \
+                 and the built-in ones configure a harness",
+                profile.origin, profile.name
+            ));
+        }
+    }
+    Ok(Choice::Ratio(Box::new(Selection {
+        resolved,
+        profile: Some(profile.name.clone()),
+        profile_origin: Some(profile.origin.clone()),
+        settings: merged,
+        notices,
+    })))
+}
+
+/// `resolved`, when its `@turn` entry can run as a session's or a run's loop.
+fn runnable(resolved: Resolved) -> Result<Resolved, String> {
+    match &resolved.program.turn_problem {
+        Some(problem) => Err(problem.clone()),
+        None => Ok(resolved),
+    }
+}
+
+/// Whether qualified package `name` matches one of `patterns` (`harness.offered`): a pattern
+/// is a qualified name, or a prefix ending in `*` (`std:*`, `plugin:p/*`).
+pub fn offered(name: &str, patterns: &[String]) -> bool {
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.trim();
+        match pattern.strip_suffix('*') {
+            Some(prefix) => prefix.contains(':') && name.starts_with(prefix),
+            None => pattern == name,
+        }
+    })
+}
+
+/// A package a model names (`spawn_agent`'s `harness`, `run_harness`): only a qualified or
+/// bare package name, never a profile or a file, and only one `harness.offered` matches once
+/// resolved.
+///
+/// # Errors
+///
+/// A path, a name outside `harness.offered`, or what [`resolve`] refuses.
+pub fn resolve_offered(
+    name: &str,
+    patterns: &[String],
+    config_dir: &Path,
+) -> Result<Resolved, String> {
+    let name = name.trim();
+    if name.ends_with(".ratio") || name.contains(['/', '\\']) && !name.starts_with("plugin:") {
+        return Err(format!(
+            "`{name}`: a model can name only an offered package"
+        ));
+    }
+    // A bare name is checked as each name it could resolve to, before anything is compiled.
+    let candidates: Vec<String> = if name.contains(':') {
+        vec![name.to_owned()]
+    } else {
+        vec![format!("std:{name}"), format!("user:{name}")]
+    };
+    if !candidates.iter().any(|c| offered(c, patterns)) {
+        return Err(format!("`{name}` is not in harness.offered"));
+    }
+    let resolved = resolve(name, config_dir)?;
+    if !offered(&resolved.program.name, patterns) {
+        return Err(format!(
+            "`{name}` is {}, which is not in harness.offered",
+            resolved.program.name
+        ));
+    }
+    Ok(resolved)
+}
+
+/// One package as `harnesses.list` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub name: String,
+    pub version: Option<String>,
+    /// `std`, `user`, `user (shipped)`.
+    pub source: String,
+    pub path: Option<PathBuf>,
+    pub hash: Option<String>,
+    pub closure_hash: Option<String>,
+    pub has_turn: bool,
+    /// Why it does not compile.
+    pub diagnostics: Option<String>,
+    pub offered: bool,
+    /// Whether it is the one a name resolves to: a shipped package the user's folder of the
+    /// same name replaces is listed with `active: false`.
+    pub active: bool,
+}
+
+fn listed(
+    name: String,
+    source: &str,
+    path: Option<PathBuf>,
+    result: Result<Resolved, String>,
+    offered_by: &[String],
+    active: bool,
+) -> Listed {
+    let offered = offered(&name, offered_by);
+    match result {
+        Ok(resolved) => Listed {
+            version: resolved.program.version.clone(),
+            hash: Some(resolved.program.hash.clone()),
+            closure_hash: Some(resolved.program.closure_hash.clone()),
+            has_turn: resolved.program.turn_entry().is_some(),
+            diagnostics: resolved.program.turn_problem.clone(),
+            name,
+            source: source.to_owned(),
+            path,
+            offered,
+            active,
+        },
+        Err(error) => Listed {
+            name,
+            version: None,
+            source: source.to_owned(),
+            path,
+            hash: None,
+            closure_hash: None,
+            has_turn: false,
+            diagnostics: Some(error),
+            offered,
+            active,
+        },
+    }
+}
+
+/// Every package a name can reach: the built-in `std:` packages, the user's folders under
+/// `<config>/harnesses/` and the packages this build ships, each compiled now.
+pub fn list(config_dir: &Path, offered_by: &[String]) -> Vec<Listed> {
+    let mut out = Vec::new();
+    for package in imperium_engine::ratio::lang::std_packages() {
+        let name = format!("std:{}", package.name);
+        let result =
+            std_package(package.name).and_then(|found| found.ok_or_else(|| "not found".to_owned()));
+        out.push(listed(name, "std", None, result, offered_by, true));
+    }
+    let folder = config_dir.join("harnesses");
+    let mut user_names: Vec<String> = Vec::new();
+    if !is_link(&folder)
+        && let Ok(entries) = std::fs::read_dir(&folder)
+    {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if entry.file_type().is_ok_and(|t| t.is_dir()) && PackageName::parse(&name).is_ok() {
+                user_names.push(name);
+            }
+        }
+    }
+    user_names.sort();
+    for name in &user_names {
+        let result = user_package(name, config_dir)
+            .and_then(|found| found.ok_or_else(|| "not found".to_owned()));
+        let path = Some(folder.join(name));
+        out.push(listed(
+            format!("user:{name}"),
+            "user",
+            path,
+            result,
+            offered_by,
+            true,
+        ));
+    }
+    let shipped_registry = shipped_registry();
+    for name in shipped() {
+        let qualified = format!("user:{name}");
+        let result = shipped_registry
+            .clone()
+            .and_then(|registry| compiled(&registry, &qualified, "user (shipped)", None));
+        let active = !user_names.iter().any(|u| u == name);
+        out.push(listed(
+            qualified,
+            "user (shipped)",
+            None,
+            result,
+            offered_by,
+            active,
+        ));
+    }
+    out
+}
+
+/// One source file of a package (`harnesses.source`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub path: String,
+    pub text: String,
+}
+
+/// Longest file `harnesses.source` returns.
+const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+
+/// The source files of the package `spec` resolves to (a selection of its own, `std:`, `user:`
+/// or a file): what was compiled for its hash, read through the same registry rules. Read-only.
+///
+/// # Errors
+///
+/// As [`resolve`].
+pub fn source(spec: &str, config_dir: &Path) -> Result<(Resolved, Vec<SourceFile>), String> {
+    let resolved = resolve(spec, config_dir)?;
+    let name = resolved.program.name.clone();
+    let mut files = Vec::new();
+    match name.split_once(':') {
+        Some(("std", bare)) => {
+            if let Some(package) = imperium_engine::ratio::lang::std_packages()
+                .iter()
+                .find(|p| p.name == bare)
+            {
+                for file in package.files {
+                    files.push(SourceFile {
+                        path: file.path.to_owned(),
+                        text: file.source.to_owned(),
+                    });
+                }
+            }
+        }
+        Some((_, bare)) => match &resolved.path {
+            None => {
+                for (_, path, text) in SHIPPED.iter().filter(|(p, _, _)| *p == bare) {
+                    files.push(SourceFile {
+                        path: (*path).to_owned(),
+                        text: (*text).to_owned(),
+                    });
+                }
+            }
+            Some(path) => {
+                let (root, source) = if path.is_dir() {
+                    (path.clone(), Source::User)
+                } else {
+                    let label = resolved.source.as_str();
+                    (
+                        path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                        if label == "user" {
+                            Source::User
+                        } else {
+                            Source::Project
+                        },
+                    )
+                };
+                let disk = DiskPackage {
+                    id: package_id(source, bare)?,
+                    root: root.clone(),
+                    entry: RelPath::parse("main.ratio").map_err(|e| format!("{e:?}"))?,
+                };
+                let mut paths = Vec::new();
+                ratio_files(&root, "", 0, &mut paths);
+                paths.sort();
+                for rel in paths {
+                    let Ok(parsed) = RelPath::parse(&rel) else {
+                        continue;
+                    };
+                    if let Ok(bytes) = disk.open(&parsed, MAX_SOURCE_BYTES) {
+                        files.push(SourceFile {
+                            path: rel,
+                            text: String::from_utf8_lossy(&bytes).into_owned(),
+                        });
+                    }
+                }
+            }
+        },
+        None => {}
+    }
+    Ok((resolved, files))
+}
+
+/// The `.ratio` files under `dir`, relative to the package root, not through links.
+fn ratio_files(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 4 || is_link(dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let path = entry.path();
+        if is_link(&path) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => ratio_files(&path, &rel, depth + 1, out),
+            Ok(kind) if kind.is_file() && name.ends_with(".ratio") => out.push(rel),
+            _ => {}
+        }
+    }
+}
+
+/// Runs the `test` blocks of the package `spec` names (a package or a `.ratio` file) against
+/// Ratio's testing host: scripted, so no model, tool or file outside the package's fixtures is
+/// touched. A shipped package's fixtures are not embedded in this build, so its tests run
+/// without them.
+///
+/// # Errors
+///
+/// When the package does not resolve, load or check, or the runner cannot start.
+pub fn test(
+    spec: &str,
+    config_dir: &Path,
+) -> Result<imperium_engine::ratio::lang::test::TestReport, String> {
+    use imperium_engine::ratio::lang::test::{TestFiles, TestOptions};
+    let resolved = resolve(spec, config_dir)?;
+    let name = resolved.program.name.clone();
+    if let Some(bare) = name.strip_prefix("std:") {
+        return imperium_engine::ratio::lang::test::run_std(bare, &TestOptions::default())
+            .map_err(|e| format!("{name}: {e:?}"));
+    }
+    let (primary, files) = match &resolved.path {
+        Some(path) if path.is_dir() => (
+            None,
+            TestFiles::Disk {
+                base: path.clone(),
+                fixtures: "fixtures".into(),
+                golden: "golden".into(),
+            },
+        ),
+        Some(file) => {
+            let stem = file
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let (source, _) = name.split_once(':').unwrap_or(("project", ""));
+            let source = if source == "user" {
+                Source::User
+            } else {
+                Source::Project
+            };
+            let root = file.parent().map(Path::to_path_buf).unwrap_or_default();
+            let entry = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (
+                Some(DiskPackage {
+                    id: package_id(source, &stem)?,
+                    root: root.clone(),
+                    entry: RelPath::parse(&entry).map_err(|e| format!("{entry}: {e:?}"))?,
+                }),
+                TestFiles::Disk {
+                    base: root,
+                    fixtures: format!("{stem}.fixtures"),
+                    golden: format!("{stem}.golden"),
+                },
+            )
+        }
+        None => (None, TestFiles::None),
+    };
+    let registry = UserRegistry::new(config_dir, primary)?;
+    let qualified = imperium_engine::ratio::lang::QualifiedName::parse(&name)
+        .map_err(|e| format!("{name}: {e:?}"))?;
+    let builtin = imperium_engine::ratio::lang::StdRegistry::embedded();
+    let loaded = imperium_engine::ratio::lang::Loader::new(&registry, &builtin).load(&qualified);
+    let options = TestOptions {
+        files,
+        ..TestOptions::default()
+    };
+    imperium_engine::ratio::lang::test::run(&loaded, &options).map_err(|e| format!("{name}: {e:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +927,187 @@ mod tests {
             assert!(resolve(spec, home.path()).is_err(), "{spec}");
         }
         assert!(resolve("no_such_harness", home.path()).is_err());
+    }
+    fn ratio(choice: Choice) -> Selection {
+        match choice {
+            Choice::Ratio(selection) => *selection,
+            Choice::Native { .. } => panic!("native"),
+        }
+    }
+
+    /// Copies the shipped consul into `<config>/harnesses/consul/` with another version.
+    fn user_consul(home: &Path, version: &str) -> PathBuf {
+        let folder = home.join("harnesses").join("consul");
+        for (_, path, text) in SHIPPED.iter().filter(|(p, _, _)| *p == "consul") {
+            let file = folder.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let mut text =
+                text.replacen("version: \"0.1.0\"", &format!("version: \"{version}\""), 1);
+            if *path == "main.ratio" {
+                text.push_str(&format!("\nconst RH4_MARK = \"{version}\"\n"));
+            }
+            std::fs::write(file, text).unwrap();
+        }
+        folder
+    }
+
+    /// `--harness consul` (the built-in profile) and `--harness user:consul` (the package) pin
+    /// the same program.
+    #[test]
+    fn an_entry_another_package_shadows_is_refused_not_run_as_the_other() {
+        // Emperor imports Consul, whose `@turn` entry is also `main.ratio::turn`: Ratio finds
+        // an entry by module path and name only, so Emperor's would start Consul's.
+        let home = tempfile::tempdir().unwrap();
+        let (profiles, _) = profiles(home.path(), &[]);
+        let empty = BTreeMap::new();
+        let error = select("emperor", &profiles, &empty, home.path()).unwrap_err();
+        assert!(
+            error.contains("cannot run") && error.contains("user:consul"),
+            "{error}"
+        );
+        assert!(select("user:emperor", &profiles, &empty, home.path()).is_err());
+        let listed = list(home.path(), &[]);
+        let emperor = listed.iter().find(|l| l.name == "user:emperor").unwrap();
+        assert!(!emperor.has_turn && emperor.hash.is_some());
+        assert!(
+            emperor
+                .diagnostics
+                .as_deref()
+                .is_some_and(|d| d.contains("cannot run"))
+        );
+        let consul = listed.iter().find(|l| l.name == "user:consul").unwrap();
+        assert!(consul.has_turn && consul.diagnostics.is_none());
+    }
+
+    #[test]
+    fn the_consul_profile_and_package_give_the_same_hash() {
+        let home = tempfile::tempdir().unwrap();
+        let (profiles, _) = profiles(home.path(), &[]);
+        let empty = BTreeMap::new();
+        let profile = ratio(select("consul", &profiles, &empty, home.path()).unwrap());
+        let package = ratio(select("user:consul", &profiles, &empty, home.path()).unwrap());
+        assert_eq!(profile.profile.as_deref(), Some("consul"));
+        assert_eq!(profile.resolved.program.hash, package.resolved.program.hash);
+        assert!(matches!(
+            select("native", &profiles, &empty, home.path()).unwrap(),
+            Choice::Native { profile: None }
+        ));
+    }
+
+    /// `<config>/harnesses/consul/` replaces the shipped package, `list` says which one runs,
+    /// and a file changed after a selection does not change what that selection runs.
+    #[test]
+    fn the_users_folder_replaces_the_shipped_package_and_a_selection_is_pinned() {
+        let home = tempfile::tempdir().unwrap();
+        let shipped_hash = resolve("user:consul", home.path()).unwrap().program.hash;
+        let folder = user_consul(home.path(), "9.0.0");
+        let pinned = resolve("user:consul", home.path()).unwrap();
+        assert_eq!(pinned.source, "user");
+        assert_eq!(pinned.program.version.as_deref(), Some("9.0.0"));
+        assert_ne!(pinned.program.hash, shipped_hash);
+        let listed = list(home.path(), &["std:*".to_owned()]);
+        let rows: Vec<_> = listed.iter().filter(|l| l.name == "user:consul").collect();
+        assert_eq!(rows.len(), 2, "{listed:?}");
+        let user = rows.iter().find(|l| l.source == "user").unwrap();
+        let shipped = rows.iter().find(|l| l.source == "user (shipped)").unwrap();
+        assert!(user.active && !shipped.active);
+        assert_eq!(user.hash.as_deref(), Some(pinned.program.hash.as_str()));
+        assert!(!user.offered, "only std:* is offered");
+        assert!(listed.iter().any(|l| l.name == "std:default" && l.active));
+        // Changed on disk: the pinned program is unchanged; a new selection sees the change.
+        let main = folder.join("main.ratio");
+        let text = std::fs::read_to_string(&main).unwrap();
+        std::fs::write(&main, text.replace("9.0.0", "9.0.1")).unwrap();
+        assert_eq!(pinned.program.version.as_deref(), Some("9.0.0"));
+        let again = resolve("user:consul", home.path()).unwrap();
+        assert_ne!(again.program.hash, pinned.program.hash);
+        let (_, files) = source("user:consul", home.path()).unwrap();
+        assert!(
+            files
+                .iter()
+                .any(|f| f.path == "main.ratio" && f.text.contains("9.0.1"))
+        );
+        assert!(files.iter().any(|f| f.path == "methods.ratio"));
+    }
+
+    /// A model names only packages `harness.offered` matches, and never a file.
+    #[test]
+    fn a_model_cannot_name_a_package_outside_harness_offered() {
+        let home = tempfile::tempdir().unwrap();
+        let std_only = vec!["std:*".to_owned()];
+        assert!(resolve_offered("consul", &std_only, home.path()).is_err());
+        assert!(resolve_offered("user:consul", &std_only, home.path()).is_err());
+        assert!(resolve_offered("std:default", &std_only, home.path()).is_ok());
+        assert!(resolve_offered("default", &std_only, home.path()).is_ok());
+        let consul = vec!["user:consul".to_owned()];
+        assert!(resolve_offered("consul", &consul, home.path()).is_ok());
+        assert!(resolve_offered("user:emperor", &consul, home.path()).is_err());
+        let file = home.path().join("x.ratio");
+        let all = vec!["user:*".to_owned(), "project:*".to_owned()];
+        assert!(resolve_offered(&file.to_string_lossy(), &all, home.path()).is_err());
+        assert!(
+            !offered("user:consul", &["*".to_owned()]),
+            "a bare * names no source"
+        );
+    }
+
+    /// A user profile's `harness_settings` reach that package's settings; a plugin's or a
+    /// project's are ignored with a notice.
+    #[test]
+    fn only_a_users_or_builtin_profile_configures_its_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("careful.md"),
+            "---\nname: careful\ndescription: d\nharness: ratio:user:consul\n\
+             harness_settings:\n  methods: \"warrant,defeater\"\n---\nBody\n",
+        )
+        .unwrap();
+        let mut plugin = imperium_extensions::builtin_profiles(&["consul"]).remove(0);
+        plugin.name = "loud".into();
+        plugin.origin = "plugin:p".into();
+        plugin
+            .harness_settings
+            .insert("methods".into(), "everything".into());
+        let (profiles, notices) = profiles(home.path(), &[plugin]);
+        assert!(notices.is_empty(), "{notices:?}");
+        let mut user_settings = BTreeMap::new();
+        user_settings.insert(
+            "user:consul".to_owned(),
+            BTreeMap::from([("calculator".to_owned(), "x".to_owned())]),
+        );
+        let careful = ratio(select("careful", &profiles, &user_settings, home.path()).unwrap());
+        let consul = &careful.settings["user:consul"];
+        assert_eq!(consul["methods"], "warrant,defeater");
+        assert_eq!(consul["calculator"], "x", "the user's own settings stay");
+        assert!(careful.notices.is_empty());
+        let loud = ratio(select("loud", &profiles, &user_settings, home.path()).unwrap());
+        assert!(!loud.settings["user:consul"].contains_key("methods"));
+        assert!(
+            loud.notices[0].contains("were ignored"),
+            "{:?}",
+            loud.notices
+        );
+        // Another agent's selection of the package does not get the profile's settings.
+        let plain = ratio(select("user:consul", &profiles, &user_settings, home.path()).unwrap());
+        assert!(!plain.settings["user:consul"].contains_key("methods"));
+    }
+
+    /// A file loaded by path imports another `user:` package through the combined registry.
+    #[test]
+    fn a_package_by_path_can_import_a_user_package() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("harnesses");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("wrapper.ratio");
+        std::fs::write(
+            &file,
+            "meta { name: \"wrapper\", version: \"0.1.0\" }\n\
+             import user:consul { PRINCEPS }\n",
+        )
+        .unwrap();
+        let resolved = resolve(&file.to_string_lossy(), home.path());
+        assert!(resolved.is_ok(), "{:?}", resolved.err());
     }
 }

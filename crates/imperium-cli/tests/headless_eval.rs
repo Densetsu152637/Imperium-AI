@@ -2612,3 +2612,100 @@ async fn a_headless_task_invokes_a_plugin_skill_by_name() {
     let error = run(&mut client, refused.args).await.unwrap_err();
     assert!(error.to_string().contains("is not a folder"), "{error:#}");
 }
+
+/// A user package whose `@turn` entry appends `ROLE` to the engine's system prompt.
+const APPENDER: &str = r#"meta {
+  name: "greeter",
+  version: "1.0.0",
+  description: "A test entry that appends to the main system prompt",
+}
+
+pub const ROLE = "You greet the user before anything else."
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, system_append: prompt { system ROLE } }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  { text: "hi", status: ReplyStatus.done }
+}
+"#;
+
+/// `--print-prompt --harness <package>` prints the engine's assembled prompt followed by the
+/// entry's `system_append` text, the offered tools, the IR and closure hashes, the `prompts`
+/// lines and the package's fixed texts, and calls no model (no endpoint is given at all).
+/// `--profile` is the same flag, and without `ratio.enabled` it is refused.
+#[tokio::test]
+async fn print_prompt_with_a_harness_shows_its_entry_and_pins() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let folder = daemon.config_dir().join("harnesses").join("greeter");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("main.ratio"), APPENDER).unwrap();
+    let native = daemon.print_prompt(&["--context-tokens", "32768"]).await;
+    let outcome = daemon
+        .print_prompt(&["--context-tokens", "32768", "--harness", "user:greeter"])
+        .await;
+    assert_eq!(outcome.code, 0, "{:#}", outcome.json);
+    let out = &outcome.json;
+    let harness = &out["harness"];
+    assert_eq!(harness["harness"]["name"], "user:greeter");
+    let registry = imperium_core::harnesses::resolve("user:greeter", &daemon.config_dir())
+        .expect("the registry resolves the package");
+    assert_eq!(harness["harness"]["hash"], registry.program.hash.as_str());
+    assert_eq!(
+        harness["harness"]["closure_hash"],
+        registry.program.closure_hash.as_str()
+    );
+    assert_eq!(harness["main_system"], "append");
+    let appended = harness["main_system_text"]
+        .as_str()
+        .expect("the entry's text");
+    assert!(appended.contains("You greet the user"), "{appended}");
+    let prompt = out["system_prompt"].as_str().unwrap();
+    let base = native.json["system_prompt"].as_str().unwrap();
+    assert!(prompt.starts_with(base), "the engine's prompt comes first");
+    assert!(prompt.ends_with(appended), "the entry's text follows it");
+    assert_ne!(out["prompt_hash"], native.json["prompt_hash"]);
+    assert!(
+        harness["prompts"].as_array().is_some_and(|lines| lines
+            .iter()
+            .all(|l| l.as_str().unwrap().starts_with("prompts "))),
+        "{harness:#}"
+    );
+    assert!(
+        harness["constants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "main.ratio::ROLE"),
+        "{harness:#}"
+    );
+    assert!(!tool_names(out).is_empty(), "the offered tools are printed");
+    let alias = daemon
+        .print_prompt(&["--context-tokens", "32768", "--profile", "user:greeter"])
+        .await;
+    assert_eq!(alias.json["system_prompt"], out["system_prompt"]);
+    // A profile: Consul's entry sets no system prompt, so the engine's prints unchanged.
+    let consul = daemon
+        .print_prompt(&["--context-tokens", "32768", "--harness", "consul"])
+        .await;
+    assert_eq!(consul.code, 0, "{:#}", consul.json);
+    assert_eq!(consul.json["harness"]["harness"]["profile"], "consul");
+    assert_eq!(consul.json["harness"]["main_system"], "none");
+    assert_eq!(consul.json["system_prompt"], native.json["system_prompt"]);
+    // Emperor's `@turn` entry has the module path and name of Consul's, which it imports, and
+    // this Ratio release finds an entry by those alone: it is refused rather than run as
+    // Consul's.
+    let mut list = strings(&["--print-prompt", "--harness", "emperor"]);
+    list.extend(strings(&["--context-tokens", "32768"]));
+    let error = try_run(&daemon, &list)
+        .await
+        .expect_err("Emperor is refused");
+    assert!(format!("{error:#}").contains("cannot run"), "{error:#}");
+    let off = Daemon::start("").await;
+    let mut list = strings(&["--print-prompt", "--harness", "consul"]);
+    list.extend(strings(&["--context-tokens", "32768"]));
+    let error = try_run(&off, &list).await.expect_err("refused");
+    assert!(format!("{error:#}").contains("ratio.enabled"), "{error:#}");
+}

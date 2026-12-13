@@ -10,7 +10,7 @@
 
 mod record;
 mod replay;
-mod variant;
+pub(crate) mod variant;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -147,6 +147,8 @@ pub(crate) struct Prepared {
     pub preview: bool,
     /// The Ratio harness the root agent runs (`--harness`), resolved when the session is made.
     pub harness: Option<String>,
+    /// `--print-prompt --harness`: the harness whose entry the preview shows.
+    pub preview_harness: Option<String>,
     /// `--model-alias`: each name to the run's own model (`None`) or another model id at its
     /// endpoint.
     pub aliases: BTreeMap<String, Option<String>>,
@@ -304,10 +306,8 @@ impl Prepared {
                 }
             }),
         };
-        if options.harness.is_some() && preview {
-            return Err(
-                "--print-prompt --harness arrives with harness profiles (RatioHost stage 4)".into(),
-            );
+        if options.ratio_tape.is_some() && preview {
+            return Err("--print-prompt does not record or replay a tape".into());
         }
         // Micro-units of money per million tokens, as Ratio's model cards price.
         let micros = |usd: f64| (usd * 1_000_000.0).round().max(0.0) as u64;
@@ -366,7 +366,18 @@ impl Prepared {
             timeout_s: options.timeout_s,
             subagent_replay,
             preview,
-            harness: options.harness.clone(),
+            // A preview runs the native loop for the engine's assembled prompt and adds the
+            // harness's entry to it afterwards (`preview_harness`), so no harness turn runs.
+            harness: if preview {
+                None
+            } else {
+                options.harness.clone()
+            },
+            preview_harness: if preview {
+                options.harness.clone()
+            } else {
+                None
+            },
             aliases,
             cost_cap: options.cost_ceiling_usd.map(micros),
             token_cap: options.token_ceiling,
@@ -381,6 +392,7 @@ impl Prepared {
         &self,
         resolved: crate::harnesses::Resolved,
         settings: &imperium_config::Settings,
+        harness_settings: BTreeMap<String, BTreeMap<String, String>>,
     ) -> Result<Harness, String> {
         let program = resolved.program;
         *self
@@ -402,7 +414,7 @@ impl Prepared {
             program,
             source: resolved.source,
             aliases: self.aliases.clone(),
-            settings: settings.harness.settings.clone(),
+            settings: harness_settings,
             headless: true,
             cost_cap: self.cost_cap,
             token_cap: self.token_cap,
@@ -412,6 +424,7 @@ impl Prepared {
             journal: Arc::new(MemoryJournal::default()) as Arc<dyn StoreJournal>,
             tape: self.tape.clone(),
             store: Arc::default(),
+            limits: crate::harnesses::limits(&settings.ratio.limits),
         })
     }
 }
@@ -651,6 +664,7 @@ impl EvalRun {
                 .map(variant::tool_entry)
                 .collect(),
             tool_loading: result.tool_loading,
+            harness: None,
         })
     }
 }

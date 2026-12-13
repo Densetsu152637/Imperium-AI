@@ -1440,6 +1440,55 @@ Transcripts, the subagent task tree, and the files agents attached or made expor
 journal as Markdown or JSON, running or archived (`session.export`,
 [07](07-desktop-ui.md#exporting-transcripts-implemented)).
 
+## Ratio harness selection (implemented)
+
+RatioHost stage 4. What a session's root agent runs is chosen by the user only, needs
+`ratio.enabled` in the user's own configuration, and is pinned when chosen:
+
+- **Names.** `native`; a **harness profile** (a bare name matching one of your
+  `<config>/agents/` files with a `harness` field, else a built-in profile named after a package
+  Imperium ships: `emperor`, `consul`, `aedile`, `apparitor`, `quaestor`, each
+  `ratio:user:<name>`); a package (`std:<name>`, `user:<name>`, or a bare name: `std`, then
+  `user`); or the absolute path of a `.ratio` file. `consul` and `user:consul` pin the same
+  program. `user:<name>` is `<config>/harnesses/<name>/` when that folder exists, which replaces
+  the shipped package whole; one registry serves every `user:` package, so a package loaded by
+  path or from your folder can import another `user:` package.
+- **An entry that cannot run.** Ratio finds an entry by module path and name only, so a
+  package whose `@turn` entry has the module path and name of an item in a package it imports
+  would start that package's code instead. Such a package is refused when selected (and
+  `harnesses.list` shows why): Emperor, which imports Consul and whose entry is
+  `main.ratio::turn` as Consul's is, is refused until a Ratio release finds an entry by package.
+- **Where.** `imperium run --harness` (or `--profile`); `session.create`'s `harness`;
+  `session.control` `set_harness`; `harness.select` for sessions a person starts. Selecting a
+  harness other than `native` through `session.create` or `set_harness` is the user's own call
+  (`-32005` to an agent's command, a mod's page, a paired phone or the MCP bridge), and so is
+  `config.set` of `ratio.*` and `harness.*` (`-32005`).
+- **Pinning.** A selection is compiled once; that program runs until the user selects again,
+  whatever happens to the files (`harnesses.list` shows the newer hash). `set_harness` takes
+  effect at the next turn and is refused while a turn runs (`-32006`); its result has the new and
+  the previous `{ name, version, hash, closure_hash, source, profile }`, and `SessionSummary.harness`
+  shows what runs. The selection is recorded with the session; a resumed session recompiles it
+  and, when the hash differs from the recorded one, runs the native loop with a notice instead of
+  another version.
+- **Profiles' settings.** A profile's `harness_settings` reach `meta.setting` for that agent only,
+  and only from your own profiles or the built-in ones
+  ([06](06-extensibility.md#named-agents-implemented)).
+- **Offered packages.** A model may name only packages `harness.offered` matches, never a file or
+  a profile (`crate::harnesses::resolve_offered`); the model-facing tools that use it arrive with
+  dispatch.
+- **Read-only methods.** `harnesses.list` (packages with source, hash, whether it runs or is
+  replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
+  `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).
+  `imperium harness list | check | test` call them. None installs, edits or deletes a package.
+- **`--print-prompt --harness`** prints, without calling a model, the main conversation's system
+  prompt as the entry sees it (the engine's assembled prompt followed by the entry's
+  `system_append`, or its `system` for a `std` or `user` package), the offered tools, and under
+  `harness` the package's name, version, IR and closure hashes, the IR's `prompts` lines and its
+  fixed texts (`constants`). The entry's prompt is found by opening the entry on Ratio's scripted
+  host, which runs no effect.
+- **Hooks** get `harness` (`native` or the package's name) on `session.start`, `session.end`,
+  `turn.start` and `turn.end`.
+
 ## Ratio harness conversations (implemented)
 
 A Ratio harness (`--harness`, behind `ratio.enabled`) reaches the engine's conversations through
@@ -1536,7 +1585,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
-| `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
+| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |

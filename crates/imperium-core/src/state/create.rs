@@ -895,12 +895,28 @@ impl DaemonState {
         let eval_flags = eval.as_ref().map(|eval| eval.flags.clone());
         // A run's Ratio harness: only when the user's own
         // configuration turns `ratio.enabled` on and the environment's does not turn it off.
+        // An interactive session's: what `session.create` named, what a resumed session
+        // recorded, else `harness.select` for a session a person starts.
+        let mut interactive_harness = None;
         let ratio_harness = match eval.as_ref() {
             Some(eval) => match &eval.harness {
-                Some(spec) => Some(self.ratio_harness(eval, spec, settings)?),
+                Some(spec) => self.ratio_harness(eval, spec, settings)?,
                 None => None,
             },
-            None => None,
+            None => {
+                let local = model.as_ref().is_some_and(|model| model.local);
+                let chosen = self.interactive_selection(
+                    &id,
+                    &options,
+                    settings,
+                    remember.then_some(journal_path.as_path()),
+                    local,
+                    &mut notices,
+                )?;
+                let harness = chosen.as_ref().and_then(|(harness, _, _)| harness.clone());
+                interactive_harness = chosen.map(|(_, info, spec)| (info, spec));
+                harness
+            }
         };
         let session = Session::spawn_with(
             SessionConfig {
@@ -1092,6 +1108,12 @@ impl DaemonState {
             if let Err(error) = write_meta(&path, &meta.to_string()) {
                 tracing::warn!(path = %path.display(), %error, "could not record the session");
             }
+        }
+        if let Some((info, spec)) = interactive_harness {
+            if remember {
+                self.record_harness(&id, &info, &spec);
+            }
+            self.set_session_harness_info(&id, Some(info));
         }
         if options.run_now {
             session.run_now().release();
@@ -1293,14 +1315,100 @@ impl DaemonState {
 }
 
 impl DaemonState {
-    /// The Ratio harness an evaluation run names, checked against `ratio.enabled` (the user's
-    /// own, narrowed by the environment's) and resolved through the harness registry.
+    /// The harness an interactive session starts with, compiled and pinned: the one
+    /// `session.create` named; for a resumed session, the one its record names (recompiled:
+    /// when the files changed since, the session runs the native loop and says so rather than
+    /// running another version); else `harness.select` for a session a person starts.
+    /// `Ok(None)`: the native loop with nothing to record.
+    #[allow(clippy::type_complexity)]
+    fn interactive_selection(
+        &self,
+        id: &str,
+        options: &SessionOptions,
+        settings: &imperium_config::Settings,
+        journal: Option<&Path>,
+        local: bool,
+        notices: &mut Vec<String>,
+    ) -> Result<
+        Option<(
+            Option<Arc<imperium_engine::ratio::Harness>>,
+            imperium_protocol::methods::HarnessInfo,
+            String,
+        )>,
+        CreateError,
+    > {
+        use crate::harnesses::Choice;
+        let recorded = options.resume_id.as_ref().and_then(|_| {
+            let text = std::fs::read_to_string(self.meta_path(id)).ok()?;
+            let meta: serde_json::Value = serde_json::from_str(&text).ok()?;
+            Self::recorded_harness(meta.as_object()?)
+        });
+        let attended_start = options.resume_id.is_none()
+            && !options.background
+            && !options.persistent
+            && options.launcher.is_none();
+        let (spec, pinned_hash) = match (&options.harness, recorded) {
+            (Some(spec), _) => (spec.clone(), None),
+            (None, Some((spec, hash))) => (spec, hash),
+            // `harness.select` is the user's own setting, never an environment's.
+            (None, None) if attended_start => match &self.settings().harness.select {
+                Some(spec) if spec.trim() != "native" => (spec.clone(), None),
+                _ => return Ok(None),
+            },
+            (None, None) => return Ok(None),
+        };
+        let choice = match self.select_harness(&spec, settings) {
+            Ok(choice) => choice,
+            // A resumed session or the default selection that no longer resolves runs the
+            // native loop with a notice; a selection the caller made now is refused.
+            Err(error) if options.harness.is_none() => {
+                notices.push(format!("{error}; this session runs the native loop"));
+                return Ok(None);
+            }
+            Err(error) => return Err(CreateError::Harness(error)),
+        };
+        match choice {
+            Choice::Native { profile } => Ok(Some((
+                None,
+                imperium_protocol::methods::HarnessInfo {
+                    profile,
+                    ..imperium_protocol::methods::HarnessInfo::native()
+                },
+                spec,
+            ))),
+            Choice::Ratio(selection) => {
+                if let Some(pinned) = pinned_hash
+                    && pinned != selection.resolved.program.hash
+                {
+                    notices.push(format!(
+                        "The harness {spec} changed since this session pinned it (hash {pinned}); \
+                         the session runs the native loop until you select a harness again"
+                    ));
+                    return Ok(None);
+                }
+                notices.extend(selection.notices.iter().cloned());
+                let harness = self
+                    .session_harness(id, journal, &selection, settings, local)
+                    .map_err(CreateError::Harness)?;
+                Ok(Some((
+                    Some(Arc::new(harness)),
+                    super::harness::info(&selection),
+                    spec,
+                )))
+            }
+        }
+    }
+
+    /// The Ratio harness an evaluation run names (`--harness`: a profile, a package or a file),
+    /// checked against `ratio.enabled` (the user's own, narrowed by the environment's) and
+    /// selected as a session's is, so a profile's `harness_settings` reach the package.
+    /// `Ok(None)`: the selection is the native loop.
     fn ratio_harness(
         &self,
         eval: &crate::eval::Prepared,
         spec: &str,
         settings: &imperium_config::Settings,
-    ) -> Result<Arc<imperium_engine::ratio::Harness>, CreateError> {
+    ) -> Result<Option<Arc<imperium_engine::ratio::Harness>>, CreateError> {
         if !settings.ratio.enabled {
             let why = if self.settings().ratio.enabled {
                 "the environment's .imperium/config.toml turns `ratio.enabled` off"
@@ -1312,10 +1420,18 @@ impl DaemonState {
                 "--harness {spec} was refused: {why}"
             )));
         }
-        let resolved = crate::harnesses::resolve(spec, self.paths.config_dir())
-            .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
-        eval.harness_for(resolved, settings)
-            .map(Arc::new)
+        let choice = crate::harnesses::select(
+            spec,
+            &self.harness_profiles(),
+            &settings.harness.settings,
+            self.paths.config_dir(),
+        )
+        .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
+        let crate::harnesses::Choice::Ratio(selection) = choice else {
+            return Ok(None);
+        };
+        eval.harness_for(selection.resolved, settings, selection.settings)
+            .map(|harness| Some(Arc::new(harness)))
             .map_err(CreateError::Harness)
     }
 }
