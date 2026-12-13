@@ -656,7 +656,6 @@ impl Agent {
         }
         // An "always allow" rule would not lift the cap, so none is offered.
         let suggested = suggested.filter(|_| !self.workspace.permissions().is_capped());
-        let (request_id, answer) = self.shared.broker.request();
         // A call a program made says so, after the bridge's marker when there is one.
         let summary = if self.in_program() {
             format!("{}{summary}", script::SUMMARY_PREFIX)
@@ -670,11 +669,63 @@ impl Agent {
             summary
         };
         let summary = summary.as_str();
+        let suggested = suggested.map(wire_rule);
+        // Asked again when a stop took the request back while it waited.
+        let (decision, capped_when_asked) = loop {
+            let (request_id, answer) = self.shared.broker.request();
+            if let Some(outcome) = self
+                .ask_once(
+                    request_id,
+                    answer,
+                    tool,
+                    summary,
+                    suggested.clone(),
+                    user_only,
+                )
+                .await
+            {
+                break outcome;
+            }
+            // Stopped while it waited: the call waits for the resume, asleep to the local
+            // runtime (which may swap the model out and save the slot), as a stopped agent does.
+            let _asleep = self
+                .local_models()
+                .map(|local| local.waiting(&self.model.model, &self.holder()));
+            let mut stop = self.shared.controls.stop_signal();
+            let _ = stop.wait_for(|stopped| !*stopped).await;
+        };
+        match decision {
+            PermissionDecision::Allow => true,
+            PermissionDecision::AllowForSession => {
+                // An approval made in a capped turn covers this call only: remembered, it
+                // would outlive the cap and let the tool run unasked in later turns.
+                if !(capped_when_asked || self.workspace.permissions().is_capped()) {
+                    self.shared.allow_for_session(tool, target);
+                }
+                true
+            }
+            PermissionDecision::Deny => false,
+        }
+    }
+
+    /// Raises permission request `request_id` and waits for its answer; with it, whether the
+    /// permissions were capped when it was asked. `None` when the user stopped the session
+    /// first: the request is taken back unanswered (a stopped session asks nothing; the model
+    /// is not told the user refused) and the caller asks again on resume.
+    async fn ask_once(
+        &self,
+        request_id: u64,
+        answer: tokio::sync::oneshot::Receiver<PermissionDecision>,
+        tool: &str,
+        summary: &str,
+        suggested: Option<imperium_protocol::permissions::PermissionRule>,
+        user_only: bool,
+    ) -> Option<(PermissionDecision, bool)> {
         self.emit(SessionEvent::PermissionRequested {
             request_id,
             tool: tool.to_string(),
             summary: summary.to_string(),
-            suggested_rule: suggested.map(wire_rule),
+            suggested_rule: suggested,
             user_only: user_only.then_some(true),
         });
         // Observers only, started detached: a hook cannot answer the request, so it cannot widen
@@ -705,22 +756,33 @@ impl Agent {
                     }
                 }
             }
-            None => answer.await.unwrap_or(PermissionDecision::Deny),
+            None => {
+                let mut stop = self.shared.controls.stop_signal();
+                let answered = tokio::select! {
+                    answer = &mut answer => Some(answer.unwrap_or(PermissionDecision::Deny)),
+                    Ok(_) = stop.wait_for(|stopped| *stopped) => None,
+                };
+                match answered {
+                    Some(decision) => decision,
+                    // An answer that took the request before the stop still counts.
+                    None if !self.shared.broker.cancel(request_id) => {
+                        answer.await.unwrap_or(PermissionDecision::Deny)
+                    }
+                    None => {
+                        self.emit(SessionEvent::PermissionWithdrawn {
+                            request_id,
+                            reason: "the session was stopped; the call is asked again on resume"
+                                .into(),
+                        });
+                        self.shared.emitter.resolve_asking(&self.id);
+                        return None;
+                    }
+                }
+            }
         };
         self.note_program_wait(waited.elapsed());
         drop(waiting);
-        match decision {
-            PermissionDecision::Allow => true,
-            PermissionDecision::AllowForSession => {
-                // An approval made in a capped turn covers this call only: remembered, it
-                // would outlive the cap and let the tool run unasked in later turns.
-                if !(capped_when_asked || self.workspace.permissions().is_capped()) {
-                    self.shared.allow_for_session(tool, target);
-                }
-                true
-            }
-            PermissionDecision::Deny => false,
-        }
+        Some((decision, capped_when_asked))
     }
 
     /// Runs a provider's tool: its check, then `tool.before` hooks, the required-context rule,
