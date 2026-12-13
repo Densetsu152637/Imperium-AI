@@ -910,6 +910,25 @@ mod tests {
     }
 
     #[test]
+    fn a_read_of_the_app_file_is_applied_only_when_non_empty_and_read_twice() {
+        let table = |text: &str| Some(text.parse::<Table>().unwrap());
+        let (good, edited) = (table("a = 1"), table("a = 2"));
+        let mut pending = None;
+        // Empty or missing: never applied, and it forgets a pending edit.
+        assert!(!settled(&good, &mut pending, &Some(Table::new())));
+        assert!(!settled(&good, &mut pending, &None));
+        // A change waits for a second identical read.
+        assert!(!settled(&good, &mut pending, &edited));
+        assert!(settled(&good, &mut pending, &edited));
+        // A change that differs between polls (half written) restarts the wait.
+        assert!(!settled(&good, &mut pending, &edited));
+        assert!(!settled(&good, &mut pending, &table("a = 3")));
+        assert!(settled(&good, &mut pending, &table("a = 3")));
+        // Unchanged: nothing to apply.
+        assert!(!settled(&good, &mut pending, &good));
+    }
+
+    #[test]
     fn a_ceiling_below_the_start_is_not_reported_below_it() {
         assert_eq!(effective(&launch(16_384, 4096, false)).pool_max, 16_384);
     }
