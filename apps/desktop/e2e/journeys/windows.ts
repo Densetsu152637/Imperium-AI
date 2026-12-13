@@ -76,13 +76,15 @@ export const J10: Journey = {
     await knownGap(KNOWN_GAPS.transparencySetting, () =>
       expect(settings.getByRole("combobox", { name: "Transparency" })).toBeVisible({ timeout: 1_000 }),
     );
-    // The theme applies at once.
-    const background = () =>
+    // The theme applies at once: the page paints a light background (under forced colours the
+    // system's colours replace the theme's, so there is nothing of the theme to see).
+    const light = () =>
       page.evaluate(() => {
+        if (matchMedia("(forced-colors: active)").matches) return true;
         const [r, g, b] = (getComputedStyle(document.body).backgroundColor.match(/\d+/g) ?? ["0", "0", "0"]).map(Number);
-        return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.8;
       });
-    await expect.poll(background).toBeGreaterThan(0.8);
+    await expect.poll(light).toBe(true);
     await settings.getByRole("button", { name: "Close settings" }).click();
     await expect(settings).toHaveCount(0);
     await expect(open).toBeFocused();
@@ -97,7 +99,7 @@ export const J10: Journey = {
     });
     await page.reload({ waitUntil: "commit" });
     await expect(page.getByRole("status", { name: "Loading Imperium" })).toBeVisible();
-    expect(await background()).toBeGreaterThan(0.8);
+    expect(await light()).toBe(true);
     release();
     await expect(page.getByRole("status", { name: "Loading Imperium" })).toHaveCount(0);
 
@@ -108,7 +110,7 @@ export const J10: Journey = {
     await expect(settings.getByRole("combobox", { name: "Density" })).toHaveText("Compact");
     await expect(settings.getByRole("radio", { name: "Violet" })).toBeChecked();
     await expect(settings.getByRole("switch", { name: "Reduce motion" })).toBeChecked();
-    expect(await background()).toBeGreaterThan(0.8);
+    expect(await light()).toBe(true);
   },
 };
 

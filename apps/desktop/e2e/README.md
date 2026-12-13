@@ -1,0 +1,47 @@
+# End-to-end checks
+
+The desktop interface driven in Chromium and WebKit against a fake daemon. Run with
+`pnpm --filter @imperium/desktop e2e` (the `web` job of CI does, through `scripts/check-web.sh`).
+
+## The harness
+
+| File | What it is |
+| --- | --- |
+| `fake-daemon.ts` | A WebSocket JSON-RPC server that answers as `imperium-core` does: the handshake, what the app asks at start, `session.create` and `session.control`, and whatever a test registers with `on`. `live(sessionId)` scripts a session (turns, streamed text, tool calls, permission requests, the queue, subagents); `fail(method, message)` makes a call fail; `drop()` and `resume()` take the daemon away and bring it back. Its own checks are `fake-daemon.test.ts` (`pnpm test`). |
+| `fake-data.ts` | The data journeys give the daemon, typed by `@imperium/protocol`: a model table, connectors (`fakeConnectors`), plugins (`fakePlugins`), a review with two files (`fakeReview`), local models and the runtime (`fakeLocalModels`). |
+| `tauri-stand-in.ts` | Replaces Tauri's native side in the page. It keeps the documents the app stores for the life of the tab, so a reload opens as it was left, and hands a native command a test registered (`native.on`) to that test. It checks no access rule. |
+| `fixtures.ts` | The `test` to import: `daemon`, `terminals`, `native`, and the option `store` (local documents that replace the seeded settings and layout). The seed has the first-run tour skipped and every first-use tip seen. |
+
+## Journeys
+
+`journeys/` holds the usability journeys of the UI plan (J1 to J16 and J19) as functions over the
+page and the fake daemon; `journeys.spec.ts` runs each to its end state at 1440 × 900 in the dark
+theme. They select by role and accessible name, never by class, so restyling does not break them.
+
+After a journey's last step, in reduced-transparency mode:
+
+1. `transparency.ts`: no element computes a `backdrop-filter`. Once the app has glass (UIX/1 fills
+   in `APP_GLASS`), also that the `--glass-*` tokens and the elements painted with them are opaque.
+   `transparency.spec.ts` proves both halves against `glass-fixture.css`: they pass in reduced mode
+   and under forced colours, and fail in glass mode.
+2. `a11y.ts`: axe-core (WCAG 2.1 A and AA) reports no serious or critical violation.
+3. `matrix.ts`: a screenshot in dark, light and reduced transparency at 1440 × 900, 1024 × 700 and
+   560 × 800, under `test-results/matrix/<browser>/<journey>/`. CI keeps them as the `e2e-matrix`
+   artefact. Nothing compares them with a baseline.
+
+`forced-colours.spec.ts` is J18: J3, J5, J10 and J13 again under emulated forced colours
+(Chromium only), with computed-style checks that each state differs from its neighbour.
+
+## What is known to fail
+
+Three lists record what `experimental` does not do yet, each entry assigned to the stage of the UI
+plan that fixes it. A listed item that starts passing fails the run until it is removed, where the
+check can tell.
+
+| List | Holds |
+| --- | --- |
+| `KNOWN_GAPS` in `journeys/journey.ts` | Parts of a journey's end state the app does not reach (`knownGap`). |
+| `KNOWN_VIOLATIONS` in `a11y.ts` | axe rules with serious or critical violations today. A rule not listed fails the journey that finds it. |
+| `KNOWN` in `forced-colours.spec.ts` | States that look alike under forced colours. Empty today. |
+
+A run lists the open ones as annotations (`known gap`, `known violation`) on each test.

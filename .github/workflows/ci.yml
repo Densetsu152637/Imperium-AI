@@ -160,11 +160,22 @@ jobs:
       - if: steps.browsers.outputs.cache-hit == 'true'
         run: pnpm --filter @imperium/desktop exec playwright install-deps chromium webkit
       - run: bash scripts/check-web.sh
+      # The journeys' end states in every theme and window size (apps/desktop/e2e/matrix.ts), for a
+      # person and for browser verification; kept whether the checks passed or not.
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-matrix
+          path: apps/desktop/test-results/matrix
+          if-no-files-found: ignore
+          retention-days: 7
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-traces
-          path: apps/desktop/test-results
+          path: |
+            apps/desktop/test-results
+            !apps/desktop/test-results/matrix
           if-no-files-found: ignore
           retention-days: 7
 

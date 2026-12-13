@@ -101,16 +101,6 @@ export const J4: Journey = {
 export const J5: Journey = {
   id: "J5",
   title: "permissions and an approval",
-  store: {
-    layout: {
-      arrangement: [
-        { id: "left", panels: ["projects", "sessions", "approvals"] },
-        { id: "main", panels: ["session"] },
-      ],
-      environment: "env-demo",
-      session: "s1",
-    },
-  },
   async run({ page, daemon }) {
     const live = daemon.live("s1");
     const answered: { id: number; approve: boolean }[] = [];
@@ -393,17 +383,21 @@ export const J16: Journey = {
     await session.getByText("Finding 60 of the audit.").hover();
     await page.mouse.wheel(0, -600);
     await expect(session.getByRole("button", { name: /Jump to latest/ })).toBeVisible();
-    const inView = async (): Promise<string[]> => {
-      const seen: string[] = [];
-      for (const finding of await session.getByText(/^Finding \d+ of the audit\.$/).all()) {
-        if ((await finding.boundingBox()) && (await finding.evaluate((node) => {
-          const box = node.getBoundingClientRect();
-          const pane = node.closest("[data-panel]")!.getBoundingClientRect();
-          return box.top >= pane.top && box.bottom <= pane.bottom;
-        }))) seen.push((await finding.textContent()) ?? "");
-      }
-      return seen;
-    };
+    // The findings wholly inside the transcript's scrolling area, read in one step so a transcript
+    // that changes meanwhile cannot leave a stale element behind.
+    const inView = (): Promise<string[]> =>
+      session.getByText(/^Finding \d+ of the audit\.$/).evaluateAll((findings) =>
+        findings
+          .filter((finding) => {
+            let scroller = finding.parentElement;
+            while (scroller && !/auto|scroll/.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+            if (!scroller) return false;
+            const box = finding.getBoundingClientRect();
+            const area = scroller.getBoundingClientRect();
+            return box.top >= area.top && box.bottom <= area.bottom;
+          })
+          .map((finding) => finding.textContent ?? ""),
+      );
     const before = await inView();
     expect(before.length).toBeGreaterThan(0);
     expect(before).not.toContain("Finding 60 of the audit.");
