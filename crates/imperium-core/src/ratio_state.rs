@@ -55,13 +55,36 @@ pub fn session_keys(secrets: &dyn SecretStore, session: &str) -> Result<Keys, St
     let name = key_name(session)?;
     if let Some(stored) = secrets.load(&name).map_err(|e| e.to_string())? {
         let bytes = decode_hex(&stored).ok_or("the session's Ratio key is malformed")?;
-        return Ok(Keys::derive(&bytes));
+        return Ok(Keys::derive(&bytes).with_user_tape(&user_tape_key(secrets)?));
     }
     let (key, keys) = Keys::fresh()?;
     secrets
         .store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))
         .map_err(|e| e.to_string())?;
-    Ok(keys)
+    Ok(keys.with_user_tape(&user_tape_key(secrets)?))
+}
+
+/// The secret name of the user's tape key.
+const TAPE_KEY: &str = "imperium.ratio.tape-key";
+
+/// The user's tape key: one secret key per user (in the daemon's secret store, made from the
+/// operating system's generator on first use, never sent to a client), under which every run's
+/// and session's tape names a labelled value, so the same value has the same digest in every
+/// tape and a tape replays in another run. A session's other purpose keys stay its own.
+///
+/// # Errors
+///
+/// When the secret store cannot be read or written, or holds a malformed key.
+pub fn user_tape_key(secrets: &dyn SecretStore) -> Result<[u8; 32], String> {
+    let name = secret(TAPE_KEY.to_owned())?;
+    if let Some(stored) = secrets.load(&name).map_err(|e| e.to_string())? {
+        return decode_hex(&stored).ok_or_else(|| "the Ratio tape key is malformed".to_owned());
+    }
+    let (key, _) = Keys::fresh()?;
+    secrets
+        .store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))
+        .map_err(|e| e.to_string())?;
+    Ok(key)
 }
 
 /// Removes what the secret store holds for a session's Ratio state (when it is deleted).
@@ -171,14 +194,38 @@ mod tests {
         let secrets = MemorySecrets::new();
         let first = session_keys(&secrets, "s1-abc").unwrap();
         let again = session_keys(&secrets, "s1-abc").unwrap();
-        assert_eq!(first.tape(), again.tape());
+        assert_eq!(first.redact(), again.redact());
         let other = session_keys(&secrets, "s2").unwrap();
-        assert_ne!(first.tape(), other.tape());
+        assert_ne!(first.redact(), other.redact());
         forget_session(&secrets, "s1-abc", &["root"]);
         assert_ne!(
-            session_keys(&secrets, "s1-abc").unwrap().tape(),
-            first.tape()
+            session_keys(&secrets, "s1-abc").unwrap().redact(),
+            first.redact()
         );
+    }
+
+    /// RatioHost stage 4 (carried from 1c): tapes name a labelled value under the user's key,
+    /// so the digest is the same in every session and run of that user, and differs for
+    /// another user (another secret store).
+    #[test]
+    fn tapes_digest_under_the_users_key_across_sessions_and_runs() {
+        let secrets = MemorySecrets::new();
+        let one = session_keys(&secrets, "s1").unwrap();
+        let two = session_keys(&secrets, "s2").unwrap();
+        assert_eq!(one.tape(), two.tape(), "the same user's sessions");
+        let user = user_tape_key(&secrets).unwrap();
+        assert_eq!(user_tape_key(&secrets).unwrap(), user, "made once");
+        let run = Keys::fresh().unwrap().1.with_user_tape(&user);
+        assert_eq!(run.tape(), one.tape(), "a run's tape and a session's");
+        assert_ne!(
+            run.redact(),
+            one.redact(),
+            "the other purposes stay per session"
+        );
+        forget_session(&secrets, "s1", &["root"]);
+        assert_eq!(session_keys(&secrets, "s1").unwrap().tape(), one.tape());
+        let elsewhere = MemorySecrets::new();
+        assert_ne!(session_keys(&elsewhere, "s1").unwrap().tape(), one.tape());
     }
 
     /// The batches go to a file beside the journal and the head to the secret store; a store

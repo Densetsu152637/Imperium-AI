@@ -393,6 +393,7 @@ impl Prepared {
         resolved: crate::harnesses::Resolved,
         settings: &imperium_config::Settings,
         harness_settings: BTreeMap<String, BTreeMap<String, String>>,
+        user_tape_key: Option<&[u8; 32]>,
     ) -> Result<Harness, String> {
         let program = resolved.program;
         *self
@@ -408,8 +409,13 @@ impl Prepared {
             turn: None,
         });
         // A run never resumes: its key and its store's journal live as long as it does
-        // (a resumable session keeps them in the secret store, `crate::ratio_state`).
+        // (a resumable session keeps them in the secret store, `crate::ratio_state`). Its tape
+        // names labelled values under the user's tape key, so a tape replays in another run.
         let (_, keys): ([u8; 32], Keys) = Keys::fresh()?;
+        let keys = match user_tape_key {
+            Some(user) => keys.with_user_tape(user),
+            None => keys,
+        };
         Ok(Harness {
             program,
             source: resolved.source,

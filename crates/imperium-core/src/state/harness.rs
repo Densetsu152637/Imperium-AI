@@ -163,7 +163,9 @@ impl DaemonState {
             ),
             // A session that is not remembered keeps its Ratio state in memory.
             None => (
-                imperium_engine::ratio::Keys::fresh()?.1,
+                imperium_engine::ratio::Keys::fresh()?
+                    .1
+                    .with_user_tape(&crate::ratio_state::user_tape_key(self.secrets().as_ref())?),
                 Arc::new(MemoryJournal::default()),
             ),
         };

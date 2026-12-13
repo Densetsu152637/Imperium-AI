@@ -113,11 +113,130 @@ fn harness_folder(config_dir: &Path) -> Result<PathBuf, String> {
     Ok(folder)
 }
 
+/// Whether the folder open as `dir` holds an entry named exactly `name` (even on a
+/// case-insensitive file system), read from the handle.
+#[cfg(unix)]
+fn holds_exactly(dir: &rustix::fd::OwnedFd, name: &str) -> Result<bool, RegistryError> {
+    let mut entries = rustix::fs::Dir::read_from(dir).map_err(|_| RegistryError::Other)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry.map_err(|_| RegistryError::Other)?;
+        if entry.file_name().to_bytes() == name.as_bytes() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `components` under `root`, walked by handle: `root` opened without following a link, then
+/// each folder with `openat(O_NOFOLLOW | O_DIRECTORY)` on the one before and the file with
+/// `openat(O_NOFOLLOW)`, so a link anywhere on the way is refused and nothing is looked up by
+/// path again.
+#[cfg(unix)]
+fn open_beneath(root: &Path, components: &[&str]) -> Result<std::fs::File, RegistryError> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+    let refused = |error: Errno| match error {
+        Errno::NOENT => RegistryError::NotFound,
+        Errno::LOOP | Errno::NOTDIR | Errno::MLINK => RegistryError::Link,
+        _ => RegistryError::Other,
+    };
+    let folder = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut dir = rustix::fs::open(root, folder, Mode::empty()).map_err(refused)?;
+    let Some((last, folders)) = components.split_last() else {
+        return Err(RegistryError::NotFound);
+    };
+    for component in folders {
+        if !holds_exactly(&dir, component)? {
+            return Err(RegistryError::NotFound);
+        }
+        dir = rustix::fs::openat(&dir, *component, folder, Mode::empty()).map_err(refused)?;
+    }
+    if !holds_exactly(&dir, last)? {
+        return Err(RegistryError::NotFound);
+    }
+    let file = rustix::fs::openat(
+        &dir,
+        *last,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(refused)?;
+    Ok(std::fs::File::from(file))
+}
+
+/// The Windows equivalent of the walk by handle: each folder from `root` down is opened as
+/// itself (`FILE_FLAG_OPEN_REPARSE_POINT`, so a reparse point is opened, seen and refused rather
+/// than followed) and held open without `FILE_SHARE_DELETE` until the file is open, so none of
+/// them can be renamed, removed or replaced by a link meanwhile; the file is opened the same way.
+#[cfg(windows)]
+fn open_beneath(root: &Path, components: &[&str]) -> Result<std::fs::File, RegistryError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    let open = |at: &Path, folder: bool| -> Result<std::fs::File, RegistryError> {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+        if folder {
+            // Held without `FILE_SHARE_DELETE`: the folder cannot be renamed or removed.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let handle = options.open(at).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => RegistryError::NotFound,
+            _ => RegistryError::Other,
+        })?;
+        let metadata = handle.metadata().map_err(|_| RegistryError::Other)?;
+        if crate::plugin_records::is_link(&metadata) || reparse(&metadata) {
+            return Err(RegistryError::Link);
+        }
+        if folder && !metadata.is_dir() {
+            return Err(RegistryError::NotFound);
+        }
+        Ok(handle)
+    };
+    let mut held = vec![open(root, true)?];
+    let mut at = root.to_path_buf();
+    for (index, component) in components.iter().enumerate() {
+        // The name on disk must be exactly this one: the folder is held, so its listing is of
+        // the folder the walk is in.
+        let exact = std::fs::read_dir(&at)
+            .map_err(|_| RegistryError::Other)?
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_str() == Some(*component));
+        if !exact {
+            return Err(RegistryError::NotFound);
+        }
+        at.push(component);
+        if index + 1 == components.len() {
+            let file = open(&at, false)?;
+            drop(held);
+            return Ok(file);
+        }
+        held.push(open(&at, true)?);
+    }
+    Err(RegistryError::NotFound)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_beneath(root: &Path, components: &[&str]) -> Result<std::fs::File, RegistryError> {
+    let mut at = root.to_path_buf();
+    for component in components {
+        at.push(component);
+        if is_link(&at) {
+            return Err(RegistryError::Link);
+        }
+    }
+    crate::plugin_records::open_nofollow(&at).map_err(|_| RegistryError::Link)
+}
+
 /// One package on disk, read lazily through Ratio's loader: only its entry file and the files it
-/// imports are opened. Each file is reached one component at a time from the package's root,
-/// refusing links, names that only match case-insensitively, then opened once without following
-/// a link, and that handle checked (a regular file, not a reparse point, a single name) and read,
-/// up to the loader's limit.
+/// imports are opened. Each file is reached by handle from the package's root
+/// ([`open_beneath`]), refusing links and names that only match case-insensitively, and the
+/// file's own handle checked (a regular file, not a reparse point, a single name) and read, up
+/// to the loader's limit.
 struct DiskPackage {
     id: PackageId,
     root: PathBuf,
@@ -129,24 +248,11 @@ impl DiskPackage {
         if is_link(&self.root) {
             return Err(RegistryError::Link);
         }
-        let mut at = self.root.clone();
-        for component in path.as_str().split('/') {
-            // The name on disk must be exactly this one, even on a case-insensitive file system.
-            let exact = std::fs::read_dir(&at)
-                .map_err(|_| RegistryError::Other)?
-                .filter_map(Result::ok)
-                .any(|e| e.file_name().to_str() == Some(component));
-            if !exact {
-                return Err(RegistryError::NotFound);
-            }
-            at.push(component);
-            if is_link(&at) {
-                return Err(RegistryError::Link);
-            }
-        }
-        // Opened once, without following a link at its last part, and every check made on that
-        // handle, so the file cannot be swapped between the checks and the read.
-        let file = crate::plugin_records::open_nofollow(&at).map_err(|_| RegistryError::Link)?;
+        let components: Vec<&str> = path.as_str().split('/').collect();
+        // Reached by handle from the package's root, one component at a time, so no folder on
+        // the way can be swapped for a link between a check and the open; every check on the
+        // file is then made on its own handle, so it cannot be swapped before the read.
+        let file = open_beneath(&self.root, &components)?;
         let metadata = file.metadata().map_err(|_| RegistryError::Other)?;
         if crate::plugin_records::is_link(&metadata) {
             return Err(RegistryError::Link);
@@ -953,6 +1059,60 @@ pub fn test(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder link where `at` is, to `target`: a symbolic link on Unix, a junction (which
+    /// needs no privilege) on Windows.
+    fn link_folder(target: &Path, at: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(at)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+    }
+
+    /// RatioHost stage 4 (carried from 1c): a package's files are reached by handle from its
+    /// root; a folder on the way that is a link, and a name that matches only without regard to
+    /// case, are refused.
+    #[test]
+    fn a_package_file_is_reached_by_handle_and_a_linked_folder_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("pkg");
+        std::fs::create_dir_all(root.join("sub/deeper")).unwrap();
+        std::fs::write(root.join("sub/deeper/a.ratio"), "a").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("b.ratio"), "b").unwrap();
+        link_folder(elsewhere.path(), &root.join("linked"));
+        let disk = DiskPackage {
+            id: package_id(Source::User, "pkg").unwrap(),
+            root,
+            entry: RelPath::parse("main.ratio").unwrap(),
+        };
+        let rel = |p: &str| RelPath::parse(p).unwrap();
+        assert_eq!(disk.open(&rel("sub/deeper/a.ratio"), 16), Ok(b"a".to_vec()));
+        assert_eq!(
+            disk.open(&rel("linked/b.ratio"), 16),
+            Err(RegistryError::Link)
+        );
+        assert_eq!(
+            disk.open(&rel("sub/missing.ratio"), 16),
+            Err(RegistryError::NotFound)
+        );
+        assert_eq!(
+            disk.open(&rel("Sub/deeper/a.ratio"), 16),
+            Err(RegistryError::NotFound)
+        );
+        assert_eq!(
+            disk.open(&rel("sub/deeper/a.ratio"), 0),
+            Err(RegistryError::TooLarge)
+        );
+    }
 
     #[test]
     fn the_shipped_harnesses_are_embedded() {
