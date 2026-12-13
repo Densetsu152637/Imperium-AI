@@ -5,10 +5,8 @@
 import { KeyRound, Puzzle, RefreshCw, ShieldCheck, Trash } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { InstalledPlugin, PluginsListResult, SkillInfo } from "@imperium/protocol";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { Switch } from "../components/Switch";
 import { SecretsForm } from "./SecretsForm";
 import { matches, plain } from "./model";

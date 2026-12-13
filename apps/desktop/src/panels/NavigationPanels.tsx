@@ -12,7 +12,7 @@ import { useState, type KeyboardEvent } from "react";
 
 import type { EnvironmentInfo, SessionStatus } from "@imperium/protocol";
 
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState } from "@imperium/ui";
 import { Menu } from "../components/Menu";
 import { environmentById } from "../environments/byId";
 import { Select } from "../components/Select";

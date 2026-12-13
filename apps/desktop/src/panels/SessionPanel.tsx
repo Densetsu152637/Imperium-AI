@@ -7,8 +7,6 @@
 
 import { Bot, CornerDownRight, Gauge, GitBranch, GitCompare, Paperclip, Pencil, Play, ShieldCheck, ShieldPlus, SlidersHorizontal, Square, Trash, X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 
 import type {
   BuiltinCommand,
@@ -32,16 +30,12 @@ import { ProjectIcon, projectName, type ProjectIcons } from "../environments/pro
 import { entryForEvent } from "../sessions/sessionSearch";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 import { describeRule } from "../components/PermissionsEditor";
-import { Badge } from "../components/Badge";
+import { Badge, Markdown, Notice, ThinkingBlock, ToolCall, ToolGroup } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { Menu } from "../components/Menu";
-import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
-import { ThinkingBlock } from "../components/ThinkingBlock";
-import { ToolCall } from "../components/ToolCall";
 import { JumpToLatest } from "../components/JumpToLatest";
-import { ToolGroup } from "../components/ToolGroup";
 import { useFollowScroll } from "../sessions/useFollowScroll";
 import { WaitLine } from "../components/WaitLine";
 import { modelName, useModelNames } from "../models/modelNames";
@@ -803,7 +797,7 @@ export function EntryView({
       return (
         <div className="message assistant prose" {...{ [COMMENT_TARGET]: "" }}>
           {branch("Branch from here: continue a copy of the conversation up to this reply")}
-          {rendered ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{entry.text}</ReactMarkdown> : <pre>{entry.text}</pre>}
+          {rendered ? <Markdown>{entry.text}</Markdown> : <pre>{entry.text}</pre>}
         </div>
       );
     case "thinking":

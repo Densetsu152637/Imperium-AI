@@ -176,7 +176,7 @@ import { UpdateControl, useUpdates } from "./shared/UpdateControl";
 import { cachedSessions, type Cache } from "./shared/cache";
 import { ConnectionBanner, type Status } from "./shared/ConnectionBanner";
 import { useLaunchFocus, useWindows } from "./shared/useWindows";
-import { Badge } from "./components/Badge";
+import { Badge } from "@imperium/ui";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
 import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";

@@ -7,8 +7,7 @@ import { useEffect, useState, type FormEvent, type RefObject } from "react";
 import type { DownloadJob, HfFilesResult, ModelDownloadsResult } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
-import { Badge } from "../../components/Badge";
-import { Notice } from "../../components/Notice";
+import { Badge, Notice } from "@imperium/ui";
 import { Select } from "../../components/Select";
 import { Spinner } from "../../components/LoadingState";
 import { shownJobs } from "../browser/browserModel";

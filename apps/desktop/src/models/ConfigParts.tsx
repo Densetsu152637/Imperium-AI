@@ -2,7 +2,7 @@
 
 import { Info } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Badge } from "../components/Badge";
+import { Badge } from "@imperium/ui";
 import { Switch } from "../components/Switch";
 import { Tooltip } from "../components/Tooltip";
 import { estimateValue, kvLabel, type MemoryEstimate } from "./modelMemory";

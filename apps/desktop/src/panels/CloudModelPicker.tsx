@@ -10,11 +10,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { CloudCatalogueModel, CloudCatalogueResult } from "@imperium/protocol";
 
-import { Badge } from "../components/Badge";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { Dialog } from "../components/Dialog";
-import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { Select } from "../components/Select";
 import {
   addCloudModel,

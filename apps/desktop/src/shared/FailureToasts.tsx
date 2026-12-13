@@ -5,7 +5,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { cornerBottom } from "../models/downloads/trayRows";
 import type { FailureToast } from "./failureNotices";
 

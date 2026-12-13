@@ -14,16 +14,12 @@
 
 import { Check, ChevronDown, Download, ExternalLink, Heart, Lock, PackageSearch, Search, Sparkles, Star, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
 import type { DownloadJob, HfCardResult, HfFilesResult, HfModelSummary, HfVariant, LocalModelListResult, ModelRecommendResult } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
 
-import { Badge } from "../../components/Badge";
+import { Badge, EmptyState, Markdown, type MarkdownComponents, Notice } from "@imperium/ui";
 import { Dialog } from "../../components/Dialog";
-import { EmptyState } from "../../components/EmptyState";
 import { LoadingState, Spinner } from "../../components/LoadingState";
-import { Notice } from "../../components/Notice";
 import { Select } from "../../components/Select";
 import { callAsUser } from "../../daemon/userCall";
 import { openExternal } from "../../shared/openExternal";
@@ -386,7 +382,7 @@ function ResultCard({ item }: { item: ListItem }) {
  * The card's Markdown with nothing live: raw HTML is dropped, images are not fetched (their alt text
  * shows), and links show as text with their address beside, so nothing in the card opens a page.
  */
-const CARD_COMPONENTS: Components = {
+const CARD_COMPONENTS: MarkdownComponents = {
   a: ({ children, href }) => (
     <span className="model-card-link" title={href ?? undefined}>
       {children}
@@ -401,9 +397,9 @@ function ModelCard({ card }: { card: HfCardResult }) {
   if (!body) return <p className="muted">This repository has no model card.</p>;
   return (
     <div className="model-card" aria-label="Model card">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={CARD_COMPONENTS}>
+      <Markdown skipHtml components={CARD_COMPONENTS}>
         {body}
-      </ReactMarkdown>
+      </Markdown>
       {card.truncated && <p className="muted">The card is longer than 64 KiB; the rest is on the Hub.</p>}
     </div>
   );

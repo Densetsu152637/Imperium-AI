@@ -465,6 +465,7 @@ mods/                   Bundled UI mods (opt-in), such as imperium-nursery
 packages/protocol/      Generated TypeScript protocol types
 packages/mod-sdk/       UI mod SDK (@imperium/mod-sdk)
 packages/client/        Daemon client shared by the desktop and phone apps (@imperium/client)
+packages/ui/            Presentational components, markdown and style tokens shared by both (@imperium/ui)
 examples/mods/          Example UI mods
 runtimes/               Pinned runtime versions (llama.cpp ref, vLLM version)
 policy/                 Bundled default policy pack (pinned snapshot)

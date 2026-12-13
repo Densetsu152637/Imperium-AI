@@ -9,9 +9,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 import type { CatalogServer, ConfigSetResult, McpCatalogResult, McpListResult, McpLoginResult, McpLogoutResult, McpRemoveResult, McpSaveResult, McpServerInfo, McpStatus, PluginInfo } from "@imperium/protocol";
 import { Dialog } from "../components/Dialog";
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
+import { EmptyState, Notice } from "@imperium/ui";
 import { Tabs, tabPanelProps } from "../components/Tabs";
-import { EmptyState } from "../components/EmptyState";
 import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { AgentFilesView } from "../agentFiles/AgentFilesView";

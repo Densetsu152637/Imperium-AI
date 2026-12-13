@@ -6,12 +6,10 @@ import { Cpu, Globe, Gpu, MemoryStick, PowerOff, Server } from "lucide-react";
 import { useEffect, useState, type ComponentType, type ReactNode } from "react";
 import type { ResourceSnapshot } from "@imperium/protocol";
 import type { DaemonClient } from "@imperium/client";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
 import { ModelName } from "../components/ModelName";
-import { Notice } from "../components/Notice";
 
 /** Samples kept for the sparklines: two minutes at one every two seconds. */
 const HISTORY = 60;

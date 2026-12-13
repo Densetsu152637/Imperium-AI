@@ -9,7 +9,7 @@ import { Search, SearchX } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { Dialog } from "../components/Dialog";
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState } from "@imperium/ui";
 import { Kbd } from "../components/Kbd";
 import { useSettings } from "../settings/settings";
 import { bindingFor, isCapturing, triggers } from "../settings/shortcuts";

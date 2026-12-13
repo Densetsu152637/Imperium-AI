@@ -8,7 +8,7 @@ import { useEffect, useState } from "react";
 import type { DownloadJob, SessionControlResult, SuggestionRespondResult } from "@imperium/protocol";
 
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import type { DaemonClient, SuggestionEntry } from "@imperium/client";
 
 const GIB = 1024 * 1024 * 1024;

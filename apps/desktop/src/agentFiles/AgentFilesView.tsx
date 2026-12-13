@@ -7,12 +7,10 @@
 
 import { ArrowLeft, Bot, Pencil, Plus, Trash } from "lucide-react";
 import { useEffect, useMemo, useSyncExternalStore, type ReactNode } from "react";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { Field } from "../components/Field";
 import { Menu } from "../components/Menu";
 import { LoadingState, Spinner } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import {

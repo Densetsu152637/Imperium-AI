@@ -4,7 +4,7 @@
 import { useState } from "react";
 
 import { type ToolEntry, clipText, formatToolDuration, prettyArguments } from "@imperium/client";
-import { ToolState } from "./ToolState";
+import { ToolState } from "./ToolState.tsx";
 
 export function ToolCall({ entry }: { entry: ToolEntry }) {
   // The body renders only while open, so a long transcript keeps one summary line per call.

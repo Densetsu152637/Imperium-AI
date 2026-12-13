@@ -18,11 +18,10 @@ import type {
   SessionRewindResult,
 } from "@imperium/protocol";
 
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Notice, type NoticeTone } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { LoadingState } from "../components/LoadingState";
 import { Menu } from "../components/Menu";
-import { Notice, type NoticeTone } from "../components/Notice";
 import { Select } from "../components/Select";
 import type { DaemonClient, SessionState } from "@imperium/client";
 import { type Caller, userCaller } from "../daemon/userCall";

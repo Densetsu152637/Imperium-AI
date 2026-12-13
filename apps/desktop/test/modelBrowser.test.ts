@@ -332,7 +332,7 @@ test("the model card is untrusted text: front matter left out, no HTML, no image
   assert.equal(cardBody("---\nlicense: mit\ntags: [a]\n---\n# Title\n\nBody"), "# Title\n\nBody");
   assert.equal(cardBody("# No front matter"), "# No front matter");
   const browser = src("models/browser/ModelBrowser.tsx");
-  assert.match(browser, /<ReactMarkdown[^>]*\bskipHtml\b/);
+  assert.match(browser, /<Markdown[^>]*\bskipHtml\b/);
   assert.match(browser, /img: \(\{ alt \}\)/);
   assert.match(browser, /a: \(\{ children, href \}\) => \(\s*<span/);
   assert.doesNotMatch(browser, /rehype-raw|dangerouslySetInnerHTML|<img\b|<a\b/);

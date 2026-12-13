@@ -2,7 +2,7 @@
 
 import type { SessionStatus } from "@imperium/protocol";
 
-import { Badge, type BadgeTone } from "../components/Badge";
+import { Badge, type BadgeTone } from "@imperium/ui";
 import { formatResumeTime, type SessionState } from "@imperium/client";
 
 const STATUS: Record<SessionStatus, { mark: string; label: string }> = {

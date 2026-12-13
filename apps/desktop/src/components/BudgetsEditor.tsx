@@ -23,7 +23,7 @@ import { describeUsage, formatShare } from "../models/budgets";
 import { type DaemonClient, formatTokens } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { LoadingState } from "./LoadingState";
-import { Notice } from "./Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "./Select";
 import { Row } from "./SettingsRow";
 

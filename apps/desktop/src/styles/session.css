@@ -771,7 +771,7 @@
   opacity: 0.7;
 }
 
-/* What the core is doing before the agent's first output (components/WaitLine.tsx). */
+/* What the core is doing before the agent's first output (packages/ui components/WaitLine.tsx). */
 .wait-line {
   display: flex;
   flex-wrap: wrap;
