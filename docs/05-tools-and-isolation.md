@@ -1162,7 +1162,7 @@ Claude Code:
   `grep`; `Edit` covers `write_file` and `edit_file`; `WebFetch` is `web_fetch`; `WebSearch` is
   `web_search`; `Agent(name)` is `spawn_agent`; `mcp__<server>__<tool>` as written. Imperium's own
   names are accepted as aliases (`run_command(cargo test *)`). Other tools keep their names.
-- **`Bash(...)`.** A whole-text glob where `*` matches any text; a trailing ` *` or `:*` also
+- **`Bash(...)`.** A whole-text glob where `*` matches any text; a trailing `:*`, or a `*` after a space, also
   matches the bare command (`ls *` matches `ls`). The line is read both as `sh` and as `cmd` read
   it: it splits at `;`, `&&`, `||`, `|`, `|&`, `&` and newlines, wrappers (`timeout`, `nice`,
   `nohup`, `xargs`, ...) are stripped before matching, and deny and ask rules also match inside
