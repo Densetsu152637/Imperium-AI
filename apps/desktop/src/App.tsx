@@ -897,7 +897,7 @@ export function App() {
 
   /** Sends a message: it starts a turn, waits in the queue while one runs, or (steer) joins it. */
   const send = (text: string, mode: SendMode, attachments: Attachment[] = []) => {
-    if (!client || !selected) return;
+    if (!client || !selected) return Promise.resolve(false);
     const params: SessionSendParams = {
       session_id: selected,
       text,
@@ -905,7 +905,7 @@ export function App() {
       typed: true,
       ...(attachments.length > 0 ? { attachments } : {}),
     };
-    void sendWithBudget(client, params);
+    return sendWithBudget(client, params);
   };
 
   /** A slash command (`/init`, `/code-review`, `/security-review`): the daemon sends its built-in prompt as a user turn. */
@@ -941,7 +941,7 @@ export function App() {
   const turnCaller = (sessionId: string, daemon: Pick<DaemonClient, "call">) =>
     turnCallerFor(sessionsRef.current[sessionId]?.summary, userCaller, daemon);
 
-  const sendWithBudget = async (daemon: DaemonClient, params: SessionSendParams) => {
+  const sendWithBudget = async (daemon: DaemonClient, params: SessionSendParams): Promise<boolean> => {
     const id = params.session_id;
     const current = sessionsRef.current[id];
     // A message for a busy session waits in the queue, which shows it; a new session is idle.
@@ -949,14 +949,17 @@ export function App() {
     if (starts) changeSession(id, (session) => markSent(session, params.text));
     try {
       await turnCaller(id, daemon).call("session.send", params);
+      return true;
     } catch (error) {
       const stop = budgetStop(error);
       if (stop?.action === "ask") {
         changeSession(id, (session) => updateSent(session.sent ? session : markSent(session, params.text), stop.message));
-        return;
+        // The message waits for the user's answer; it is not lost.
+        return true;
       }
       changeSession(id, (session) => updateSent(session, undefined));
       if (!stop || stop.action === "block") report(error);
+      return false;
     }
   };
 

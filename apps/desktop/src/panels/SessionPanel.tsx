@@ -67,6 +67,8 @@ import {
 import { SentAttachments } from "../components/AttachmentChips";
 import { reasoningAvailable } from "../sessions/effort";
 import { Composer } from "./Composer";
+import { COMMENT_TARGET, CommentLayer, useSessionComments } from "./CommentLayer";
+import { comments as commentStore } from "../sessions/comments";
 import { CompareForm } from "./ComparePanel";
 import { ContextBreakdownView } from "./ContextBreakdown";
 import { ModelSuggestionCard } from "./ModelSuggestionCard";
@@ -92,7 +94,7 @@ type Props = {
   session: SessionState;
   icons: ProjectIcons;
   /** Sends a message: `queue` starts a turn, or waits while one runs; `steer` joins the running turn. */
-  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void;
+  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void | Promise<boolean | void>;
   /** A slash command: has the daemon send its built-in prompt (`session.builtin`). */
   onCommand?: (command: BuiltinCommand, args: string) => void;
   /** Edits, removes, or steers a queued message (`session.queue`). */
@@ -213,8 +215,9 @@ export function SessionPanel({
   const conversation = follow.ref;
   const send: Props["onSend"] = (text, mode, attachments) => {
     follow.resume();
-    onSend(text, mode, attachments);
+    return onSend(text, mode, attachments);
   };
+  const pendingComments = useSessionComments(sessionId);
 
   // A search hit: after any scroll to the end, bring its entry into view and mark it briefly.
   useEffect(() => {
@@ -386,6 +389,7 @@ export function SessionPanel({
         )}
       </div>
       <JumpToLatest follow={follow} />
+      <CommentLayer sessionId={sessionId} container={conversation} />
 
       {archived && (
         <div className="archived-note" role="status">
@@ -502,6 +506,9 @@ export function SessionPanel({
         client={client}
         placeholder={composerHint(settings.sendKey === "enter", session.busy)}
         onSend={send}
+        comments={pendingComments}
+        onRemoveComment={(id) => commentStore.remove(sessionId, id)}
+        onCommentsSent={(ids) => commentStore.drop(sessionId, ids)}
         onCommand={onCommand && ((command, args) => {
           follow.resume();
           onCommand(command, args);
@@ -794,7 +801,7 @@ export function EntryView({
       );
     case "assistant":
       return (
-        <div className="message assistant prose">
+        <div className="message assistant prose" {...{ [COMMENT_TARGET]: "" }}>
           {branch("Branch from here: continue a copy of the conversation up to this reply")}
           {rendered ? <ReactMarkdown remarkPlugins={[remarkGfm]}>{entry.text}</ReactMarkdown> : <pre>{entry.text}</pre>}
         </div>

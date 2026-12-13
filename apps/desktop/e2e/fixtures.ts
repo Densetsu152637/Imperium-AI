@@ -20,6 +20,9 @@ const LAYOUT = {
   session: "s1",
 };
 
+/** Settings of a user who has seen the first-run tour, whose backdrop would otherwise cover the page and intercept clicks. */
+const SETTINGS = { version: 1, tour: { outcome: "skipped", at: "2026-01-01T00:00:00.000Z" } };
+
 type Fixtures = { daemon: FakeDaemon; terminals: FakeTerminals; app: void };
 
 export const test = base.extend<Fixtures>({
@@ -48,7 +51,7 @@ export const test = base.extend<Fixtures>({
         if ("error" in answer) throw new Error(answer.error.message);
         return answer.result;
       });
-      await page.addInitScript(installTauri, { connection: daemon.connection(), store: { layout: LAYOUT } });
+      await page.addInitScript(installTauri, { connection: daemon.connection(), store: { layout: LAYOUT, settings: SETTINGS } });
       await use();
     },
     { auto: true },

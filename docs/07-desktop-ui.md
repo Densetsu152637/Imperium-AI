@@ -2083,6 +2083,42 @@ The microphone needs the operating system's permission. macOS asks the first tim
 allow it in the system's privacy settings. No Tauri capability is involved (recording is a web
 API), and on Linux it depends on WebKitGTK's media support.
 
+### Comments on the assistant's replies (implemented)
+
+Select text inside one assistant message and a **Comment** button appears under the selection
+(it is a button in the page, so it is reached by Tab after selecting with the keyboard too). It
+opens an input anchored there: Enter adds the comment, Escape cancels. A selection in a user
+message, in a tool call, or one that runs across two messages offers no button. While a comment
+is being written or pending, its excerpt is highlighted with the CSS Custom Highlight API
+(`::highlight(review-comment)`), which marks the text without changing the transcript's
+elements; switching Markdown rendering off or on rebuilds the text, and a highlight on it is then
+lost (the comment stays).
+
+Pending comments are listed above the composer, numbered in the order they were added, each
+with its excerpt and a button (`Remove comment N`) to drop it. There is one list per session,
+kept in memory only: it survives switching to another session and back, but not a restart.
+
+On send, the message is each comment in order (the excerpt as a quoted block, a blank line, then
+the comment), then the composer's own text, all separated by blank lines. The excerpt is trimmed,
+cut after 500 characters with an ellipsis, and has a `>` and a space before every line:
+
+```text
+> drops the last token
+> It never reads past the delimiter.
+
+Is this the off-by-one?
+
+Please fix both.
+```
+
+A send with comments and no text is allowed. A message with comments is never a slash command or
+a skill invocation. The list clears once the daemon accepted the message (a used-up budget that
+asks first counts as accepted: the message waits for the answer) and stays after a failed send,
+so the comments are not lost. Nothing changes in the protocol or the daemon: only the user
+message text is shaped. The pure part (quoting, message assembly, the per-session lists, where a
+selection may be commented on) is `apps/desktop/src/sessions/comments.ts`; the button and input
+are `panels/CommentLayer.tsx`, the list `components/CommentList.tsx`.
+
 ## Setting up models (implemented)
 
 Models already on disk are set up from the app, with no config file edit and no daemon restart.

@@ -44,6 +44,8 @@ import {
   type Chip,
 } from "../sessions/attachments";
 import { ComposerChips } from "../components/AttachmentChips";
+import { CommentList } from "../components/CommentList";
+import { composeWithComments, type ReviewComment } from "../sessions/comments";
 import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
 import { SlashPicker, slashOptionId } from "../components/SlashPicker";
 import { IconButton } from "../components/IconButton";
@@ -81,7 +83,13 @@ type Props = {
   hidden: boolean;
   client: DaemonClient | null;
   placeholder: string;
-  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void;
+  /** Sends the message; a promise settling `false` says it failed (pending comments then stay). */
+  onSend: (text: string, mode: SendMode, attachments: Attachment[]) => void | Promise<boolean | void>;
+  /** The session's pending comments on the assistant's replies, listed above the message box and sent with it. */
+  comments?: readonly ReviewComment[];
+  onRemoveComment?: (id: number) => void;
+  /** The comments a send carried went through: drop them. */
+  onCommentsSent?: (ids: number[]) => void;
   /** A slash command, with what followed it; without it (a subagent's view) it is an ordinary message. */
   onCommand?: (command: BuiltinCommand, args: string) => void;
   /** Text to put in the message box (a message branched from, to edit); `nonce` repeats it. */
@@ -96,7 +104,19 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 /** Matches the picker asks for at a time. */
 const MENTION_LIMIT = 8;
 
-export function Composer({ sessionId, busy, hidden, client, placeholder, onSend, onCommand, prefill = null }: Props) {
+export function Composer({
+  sessionId,
+  busy,
+  hidden,
+  client,
+  placeholder,
+  onSend,
+  comments = [],
+  onRemoveComment,
+  onCommentsSent,
+  onCommand,
+  prefill = null,
+}: Props) {
   const settings = useSettings();
   const [draft, setDraft] = useState("");
   const [chips, setChips] = useState<Chip[]>([]);
@@ -413,19 +433,28 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
 
   // ---- Sending ----
 
-  const ready = canSend(draft, chips);
+  // Comments alone make a message, once nothing is still uploading.
+  const ready = canSend(draft, chips) || (comments.length > 0 && !chips.some((chip) => chip.state === "uploading"));
   // While the agent works the composer stays open and sending always queues the message for
   // after the turn; a queued message's Steer button moves it into the running turn. The one
   // shortcut that steers directly is Ctrl+Shift+Enter.
   const send = (mode: SendMode = "queue") => {
-    if (!canSend(draft, chips)) return;
-    const slash = chips.length === 0 ? parseSlash(draft) : null;
+    if (!ready) return;
+    const slash = chips.length === 0 && comments.length === 0 ? parseSlash(draft) : null;
     if (slash && onCommand) {
       onCommand(builtinOf(slash.command), slash.rest);
     } else {
       // A skill starts a turn of its own, so it is queued even when asked to steer.
-      const invokes = skillInvocation(draft, skills ?? []) !== null;
-      onSend(composeMessage(draft, chips), invokes ? "queue" : mode, readyAttachments(chips));
+      const invokes = comments.length === 0 && skillInvocation(draft, skills ?? []) !== null;
+      const text = composeWithComments(comments, composeMessage(draft, chips));
+      const result = onSend(text, invokes ? "queue" : mode, readyAttachments(chips));
+      // The comments leave with the message once it went through; a failed send keeps them.
+      if (comments.length > 0) {
+        const ids = comments.map((comment) => comment.id);
+        void Promise.resolve(result).then((ok) => {
+          if (ok !== false) onCommentsSent?.(ids);
+        }, () => undefined);
+      }
     }
     setDraft("");
     setChips([]);
@@ -469,6 +498,7 @@ export function Composer({ sessionId, busy, hidden, client, placeholder, onSend,
           )}
         </div>
       )}
+      <CommentList comments={comments} onRemove={(id) => onRemoveComment?.(id)} />
       <ComposerChips
         chips={chips}
         onRemove={(key) => {
