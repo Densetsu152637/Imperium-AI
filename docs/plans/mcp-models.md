@@ -3,6 +3,7 @@
 Revision: 2026-12-13 (revision 6: both model buttons sit in the titlebar's right-hand tool group, per the user)
 
 Goals:
+
 - G1: the daemon can search the Hugging Face Hub (`models.hf_search`), rank candidates for this machine (`models.recommend`), remove a downloaded model (`models.remove`, only under `models.download_dir`), and reports free disk space for the download folder in `HardwareInfo`; `models.download` refuses with a clear error when the download exceeds free space (unit tests against a fake Hub via `HF_ENDPOINT`).
 - G2: `imperium mcp-serve` serves model tools: `hardware_info`, `list_models` (models usable for `start_session`), `list_local_models`, `search_models`, `recommend_models`, `model_files`, `model_card`, `download_model`, `wait_for_download`, `cancel_download`, `remove_model`, `set_default_model`, `runtime_status` (tests in `crates/imperium-cli/tests/mcp_serve.rs`).
 - G3: tools that spend bandwidth or disk (`download_model`, `remove_model`) are off unless `mcp-serve` is started with `--allow-models`, honour `models.local.enabled` (and say how to enable it when off), never expose the Hugging Face token, and return Hub metadata wrapped as untrusted data; a gated repo returns an error naming `imperium secret set huggingface` (tests).
