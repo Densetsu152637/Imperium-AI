@@ -139,7 +139,10 @@ imperium models cancel dl-1
   `models.recommend` uses, so the answer does not change with what is loaded at the moment. The
   answer is `gpu`, `partial`, `cpu`, or `none`, as in `models.local`. Each variant also has
   `context_trained`, the context the model was trained for when its header or `config.json`
-  says, the most a context-length choice should offer. vLLM folders need Linux
+  says, the most a context-length choice should offer. `models.local`'s `HardwareInfo` reports
+  that budget as `budget_total_vram_bytes` (the GPUs models are planned on) and
+  `budget_total_ram_bytes` (RAM less the headroom), so a client judges fit at other contexts
+  against exactly what the daemon uses. vLLM folders need Linux
   (or WSL2 on Windows) and the GPU.
 - **Downloading.** Each file streams to `<file>.part`; an interrupted download resumes from it
   with a `Range` request (from scratch if the server ignores the range). The SHA256 is checked
@@ -246,7 +249,10 @@ weights, so a client can show what a model needs at a chosen context length and 
   `kv_bytes_per_token` gives the bytes per token of the full-attention layers for `f16`, `q8_0`
   and `q4_0` caches (blocks of 32 with a 2-byte scale), and `kv_window` with
   `kv_window_bytes_per_token` the windowed layers, so a client works out any context as
-  `full × context + window × min(context, kv_window)`. `kv_estimate` is `exact` or `estimate`;
+  `full × context + window × min(context, kv_window)`. `overhead_base_bytes` and
+  `overhead_bytes_per_token` give the runtime overhead at any context as
+  `max(512 MiB, overhead_base_bytes + overhead_bytes_per_token × context)` (absent when the
+  header gives no embedding width or vocabulary: 512 MiB flat), the same figure the planner uses. `kv_estimate` is `exact` or `estimate`;
   `kv_reason` says why there is no estimate (no header could be read, no layer count) or what it
   leaves out.
 
@@ -861,7 +867,7 @@ model and the machine allow (`imperium-local/src/context.rs`):
 A growth restart reads the prompts of agents whose slots could not be restored again, and costs a
 server start; doubling keeps restarts to a few per session. Not measured on hardware yet: the
 restore of a slot into a larger or smaller pool, the compute buffers llama.cpp allocates for
-large contexts (the planner still counts a flat runtime overhead), and how closely the slots'
+large contexts (the planner's context-aware overhead is a conservative estimate that calibration corrects), and how closely the slots'
 token counts track the cells in use on real workloads (an unreadable `/slots` leaves shrinking
 to the reserved tokens).
 
