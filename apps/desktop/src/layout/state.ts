@@ -6,7 +6,8 @@ import { getDoc, setDoc, subscribeDoc } from "../shared/store";
 import type { Arrangement } from "./arrangement";
 import type { Modules } from "./placement.ts";
 import { layoutWithoutRemoved } from "./removedPanels.ts";
-import { readModules, sanitizeOverrides, type Overrides } from "./shapes.ts";
+import { introduceClosed } from "./closedPanels.ts";
+import { DEFAULT_CLOSED, readModules, sanitizeOverrides, type Overrides } from "./shapes.ts";
 
 export type Layout = {
   /** Proportions per split, by key ("columns", "stack.left", ...). */
@@ -15,6 +16,8 @@ export type Layout = {
   arrangement: Arrangement | null;
   /** Panels the user closed. */
   hidden: string[];
+  /** Panels that start closed and have been closed once here: after that, opening one is the user's choice (`introduceClosed`). */
+  introduced: string[];
   /** Module panels placed inside other panels, by host (placement.ts). */
   modules: Modules;
   /** Environments' own arrangement, closed panels and modules, by environment id; they fall back to the global ones (shapes.ts). */
@@ -50,7 +53,8 @@ export type DetachedPanel = {
 const EMPTY: Layout = {
   sizes: {},
   arrangement: null,
-  hidden: [],
+  hidden: [...DEFAULT_CLOSED],
+  introduced: [...DEFAULT_CLOSED],
   modules: {},
   overrides: {},
   collapsed: [],
@@ -71,7 +75,7 @@ let layout: Layout | null = null;
 
 /** The saved document with the newer fields made sound: a damaged one falls back to its default. */
 function read(saved: Partial<Layout> | undefined): Layout {
-  return { ...EMPTY, ...saved, modules: readModules(saved?.modules, false) ?? {}, overrides: sanitizeOverrides(saved?.overrides) };
+  return { ...EMPTY, ...saved, introduced: Array.isArray(saved?.introduced) ? saved.introduced : saved ? [] : [...DEFAULT_CLOSED], modules: readModules(saved?.modules, false) ?? {}, overrides: sanitizeOverrides(saved?.overrides) };
 }
 
 export function getLayout(): Layout {
@@ -82,6 +86,12 @@ export function getLayout(): Layout {
     const current = layoutWithoutRemoved(layout);
     if (current) {
       layout = current;
+      setDoc("layout", layout);
+    }
+    // A saved layout meets the panels that start closed once; a new one already has them closed.
+    const introduced = saved ? introduceClosed(layout) : null;
+    if (introduced) {
+      layout = introduced;
       setDoc("layout", layout);
     }
     if (!saved) {
@@ -119,5 +129,5 @@ export function updateLayout(patch: Partial<Layout>): void {
  * instead of the global one.
  */
 export function resetLayout(keep: Partial<Layout> = {}): void {
-  updateLayout({ sizes: {}, arrangement: null, hidden: [], modules: {}, collapsed: [], detached: {}, ...keep });
+  updateLayout({ sizes: {}, arrangement: null, hidden: [...DEFAULT_CLOSED], modules: {}, collapsed: [], detached: {}, ...keep });
 }

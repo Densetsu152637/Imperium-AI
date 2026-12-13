@@ -872,8 +872,24 @@ pub struct HarnessSettings {
     pub tool_loading: HarnessMode,
     /// Tag the material each unit of work (a plan step, a finished subagent task) loads, so it
     /// can leave the conversation when the unit ends. `auto` is on for an agent whose own model
-    /// runs on this machine. Off by default; with it off the conversation is unchanged.
+    /// runs on this machine, never for a knowledge agent. Off by default; with it off the
+    /// conversation is unchanged. A project's files cannot set it (they ignore every
+    /// `[harness]` key); an agent may only lower it (see [`HarnessSettings::narrows`]).
     pub task_scope: HarnessMode,
+    /// Most tokens a scope's summary may take once the scope is ejected. A project's files
+    /// cannot set it (they ignore every `[harness]` key); an agent may only lower it.
+    pub task_scope_summary_tokens: u32,
+    /// A scope whose results are smaller than this many tokens is not ejected: a summary would
+    /// save little. A project's files cannot set it; an agent may only raise it (fewer scopes
+    /// leave).
+    pub task_scope_min_tokens: u32,
+    /// Most MiB the scope store may take in all, for one session: it bounds what leaves the
+    /// session. A project's files cannot set it; an agent may only lower it.
+    pub task_scope_store_mib: u32,
+    /// Most MiB one scope may take in the store; a scope past it is not ejected.
+    /// [`HarnessSettings::task_scope_per_scope_bytes`] never reports more than the whole store.
+    /// A project's files cannot set it; an agent may only lower it.
+    pub task_scope_max_mib: u32,
     /// Save a tool result too large for the conversation to a file in the session's results
     /// folder and show the agent a preview and the path (docs/03-agent-engine.md#large-tool-results).
     pub result_spill: bool,
@@ -950,6 +966,10 @@ impl Default for HarnessSettings {
             clarify_below: 0.7,
             tool_loading: HarnessMode::Off,
             task_scope: HarnessMode::Off,
+            task_scope_summary_tokens: 300,
+            task_scope_min_tokens: 1_500,
+            task_scope_store_mib: 512,
+            task_scope_max_mib: 64,
             result_spill: true,
             result_spill_min_chars: 4000,
             adaptive_effort: false,
@@ -970,6 +990,67 @@ impl Default for HarnessSettings {
             select: None,
             offered: vec!["std:*".into()],
         }
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+impl HarnessSettings {
+    /// Whether setting `key` to `value` (null: back to the default) only narrows what the
+    /// task-scope settings let leave the session, so an agent may do it: `task_scope` no higher
+    /// than now (`off` < `auto` < `on`), the summary size and the two store sizes no higher,
+    /// the smallest scope to eject no lower. Any other key, or a value of another kind, is
+    /// not a narrowing.
+    pub fn narrows(&self, key: &str, value: &serde_json::Value) -> bool {
+        let defaults = HarnessSettings::default();
+        let number = |default: u32| -> Option<u32> {
+            match value {
+                serde_json::Value::Null => Some(default),
+                other => other.as_u64().and_then(|n| u32::try_from(n).ok()),
+            }
+        };
+        let rank = |mode: HarnessMode| match mode {
+            HarnessMode::Off => 0,
+            HarnessMode::Auto => 1,
+            HarnessMode::On => 2,
+        };
+        match key {
+            "harness.task_scope" => {
+                let new = match value {
+                    serde_json::Value::Null => Some(defaults.task_scope),
+                    serde_json::Value::String(text) => match text.as_str() {
+                        "off" => Some(HarnessMode::Off),
+                        "auto" => Some(HarnessMode::Auto),
+                        "on" => Some(HarnessMode::On),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                new.is_some_and(|new| rank(new) <= rank(self.task_scope))
+            }
+            "harness.task_scope_summary_tokens" => number(defaults.task_scope_summary_tokens)
+                .is_some_and(|new| new <= self.task_scope_summary_tokens),
+            "harness.task_scope_store_mib" => number(defaults.task_scope_store_mib)
+                .is_some_and(|new| new <= self.task_scope_store_mib),
+            "harness.task_scope_max_mib" => number(defaults.task_scope_max_mib)
+                .is_some_and(|new| new <= self.task_scope_max_mib),
+            "harness.task_scope_min_tokens" => number(defaults.task_scope_min_tokens)
+                .is_some_and(|new| new >= self.task_scope_min_tokens),
+            _ => false,
+        }
+    }
+
+    /// Most bytes the scope store may take for one session.
+    pub fn task_scope_store_bytes(&self) -> u64 {
+        u64::from(self.task_scope_store_mib) * MIB
+    }
+
+    /// Most bytes one scope may take in the store: `task_scope_max_mib`, never above the whole
+    /// store.
+    pub fn task_scope_per_scope_bytes(&self) -> u64 {
+        u64::from(self.task_scope_max_mib)
+            .min(u64::from(self.task_scope_store_mib))
+            .saturating_mul(MIB)
     }
 }
 
@@ -3567,4 +3648,74 @@ fn default_endpoint_kind() -> String {
 pub struct SecretRef {
     #[serde(deserialize_with = "crate::secrets::deserialize_stored")]
     pub secret: SecretName,
+}
+
+#[cfg(test)]
+mod task_scope_tests {
+    use super::*;
+
+    #[test]
+    fn task_scope_sizes_default_to_the_engine_constants() {
+        let harness = HarnessSettings::default();
+        assert_eq!(harness.task_scope, HarnessMode::Off);
+        assert_eq!(harness.task_scope_summary_tokens, 300);
+        assert_eq!(harness.task_scope_min_tokens, 1_500);
+        assert_eq!(harness.task_scope_store_bytes(), 512 * MIB);
+        assert_eq!(harness.task_scope_per_scope_bytes(), 64 * MIB);
+    }
+
+    #[test]
+    fn a_file_without_the_new_keys_loads_with_their_defaults() {
+        let harness: HarnessSettings = toml::from_str(
+            "task_scope = \"auto\"
+clarify = \"off\"
+unknown_key = 1",
+        )
+        .unwrap();
+        assert_eq!(harness.task_scope, HarnessMode::Auto);
+        assert_eq!(harness.clarify, HarnessMode::Off);
+        assert_eq!(harness.task_scope_summary_tokens, 300);
+        assert_eq!(harness.task_scope_store_mib, 512);
+    }
+
+    #[test]
+    fn the_sizes_round_trip_and_a_scope_never_outgrows_the_store() {
+        let harness: HarnessSettings = toml::from_str(
+            "task_scope_summary_tokens = 150
+task_scope_min_tokens = 800
+             task_scope_store_mib = 32
+task_scope_max_mib = 128",
+        )
+        .unwrap();
+        assert_eq!(harness.task_scope_summary_tokens, 150);
+        assert_eq!(harness.task_scope_min_tokens, 800);
+        assert_eq!(harness.task_scope_per_scope_bytes(), 32 * MIB);
+        let again: HarnessSettings = toml::from_str(&toml::to_string(&harness).unwrap()).unwrap();
+        assert_eq!(again, harness);
+    }
+
+    #[test]
+    fn an_agent_may_only_narrow_what_task_scopes_let_leave() {
+        use serde_json::json;
+        let mut harness = HarnessSettings {
+            task_scope: HarnessMode::Auto,
+            ..HarnessSettings::default()
+        };
+        assert!(harness.narrows("harness.task_scope", &json!("off")));
+        assert!(harness.narrows("harness.task_scope", &json!("auto")));
+        assert!(!harness.narrows("harness.task_scope", &json!("on")));
+        assert!(!harness.narrows("harness.task_scope", &json!(true)));
+        assert!(harness.narrows("harness.task_scope", &json!(null)));
+        harness.task_scope = HarnessMode::Off;
+        assert!(!harness.narrows("harness.task_scope", &json!("auto")));
+        assert!(harness.narrows("harness.task_scope_summary_tokens", &json!(100)));
+        assert!(!harness.narrows("harness.task_scope_summary_tokens", &json!(301)));
+        assert!(harness.narrows("harness.task_scope_store_mib", &json!(512)));
+        assert!(!harness.narrows("harness.task_scope_store_mib", &json!(513)));
+        assert!(!harness.narrows("harness.task_scope_max_mib", &json!(65)));
+        assert!(harness.narrows("harness.task_scope_min_tokens", &json!(3000)));
+        assert!(!harness.narrows("harness.task_scope_min_tokens", &json!(100)));
+        assert!(!harness.narrows("harness.task_scope_min_tokens", &json!("x")));
+        assert!(!harness.narrows("harness.clarify", &json!("off")));
+    }
 }
