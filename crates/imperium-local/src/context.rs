@@ -215,10 +215,7 @@ impl KvShape {
         }
         let heads = info.head_count.ok_or("the header gives no head count")?;
         let kv_heads = info.head_count_kv.unwrap_or(heads);
-        let head_dim = match info.embedding_length {
-            Some(width) => Some(width / heads.max(1)),
-            None => None,
-        };
+        let head_dim = info.embedding_length.map(|width| width / heads.max(1));
         let key = info
             .key_length
             .or(head_dim)
