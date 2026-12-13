@@ -626,7 +626,8 @@ impl EnvironmentConfig {
                     };
                     let mut entries = ratio.limits.entries_mut();
                     for (leaf, requested) in limits {
-                        let Some((_, current)) = entries.iter_mut().find(|(k, _)| *k == leaf.as_str())
+                        let Some((_, current)) =
+                            entries.iter_mut().find(|(k, _)| *k == leaf.as_str())
                         else {
                             out.refused
                                 .push(format!("ratio.limits.{leaf}: not a Ratio limit"));
@@ -643,9 +644,9 @@ impl EnvironmentConfig {
                                 **current
                             )),
                             Some(_) => {}
-                            None => out.refused.push(format!(
-                                "ratio.limits.{leaf}: expected a whole number"
-                            )),
+                            None => out
+                                .refused
+                                .push(format!("ratio.limits.{leaf}: expected a whole number")),
                         }
                     }
                 }
@@ -1417,7 +1418,11 @@ offered = [\"user:*\"]",
         assert_eq!(ratio.limits.steps, 10, "lowered");
         assert_eq!(ratio.limits.depth, 4, "not raised");
         assert_eq!(ratio.secret_paths, vec!["~/.ssh/*", "secrets/*"]);
-        assert_eq!(ratio.secret_commands, vec!["pass "], "an empty list removes nothing");
+        assert_eq!(
+            ratio.secret_commands,
+            vec!["pass "],
+            "an empty list removes nothing"
+        );
         assert!(ratio.trusted_projects.is_empty());
         assert_eq!(out.settings.harness.select.as_deref(), Some("native"));
         assert_eq!(out.settings.harness.offered, vec!["std:*"]);
@@ -1435,8 +1440,11 @@ offered = [\"user:*\"]",
                 out.refused
             );
         }
-        let looser = project(&[("config.toml", "[ratio]
-trust = \"allow\"")]);
+        let looser = project(&[(
+            "config.toml",
+            "[ratio]
+trust = \"allow\"",
+        )]);
         let out = applied(&looser, user);
         assert_eq!(out.settings.ratio.trust, crate::RatioTrust::Ask);
         assert!(

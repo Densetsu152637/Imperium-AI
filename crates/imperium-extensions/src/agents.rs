@@ -763,7 +763,10 @@ mod tests {
             agent.harness_settings.get("methods").map(String::as_str),
             Some("warrant,defeater")
         );
-        assert_eq!(agent.harness_settings.get("depth").map(String::as_str), Some("2"));
+        assert_eq!(
+            agent.harness_settings.get("depth").map(String::as_str),
+            Some("2")
+        );
         let file = |front: &str| format!("---\nname: a\ndescription: d\n{front}\n---\nB");
         let native = parse_ok(&file("harness: native"));
         assert_eq!(native.harness.as_deref(), Some("native"));
