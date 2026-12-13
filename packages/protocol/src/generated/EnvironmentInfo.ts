@@ -62,7 +62,8 @@ permissions: PermissionSet,
 project_worktrees: boolean, 
 /**
  * This environment's own folder for its sessions' git worktrees, as
- * `<folder>/<repo>/<branch>`. None: the global `sessions.worktree_dir` applies.
+ * `<folder>/<repo>/<branch>`, overriding `worktrees.*`. None: the global `worktrees.*`
+ * applies.
  */
 worktree_dir: string | null, 
 /**

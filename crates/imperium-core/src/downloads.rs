@@ -232,11 +232,16 @@ pub(crate) async fn files(
                     Weights::Gguf => gguf_experts.map(|share| share.experts(size)),
                     Weights::Safetensors => None,
                 };
+                let overhead = match shape {
+                    Some((Ok(shape), trained)) => shape.overhead(u64::from(kv_context(*trained))),
+                    _ => imperium_local::planner::RUNTIME_OVERHEAD_BYTES,
+                };
                 let (fit, cpu_moe_layers) = match kv.bytes {
                     Some(kv_bytes) => {
                         let (fit, layers) = imperium_local::suggest::fit_moe(
                             size,
                             kv_bytes,
+                            overhead,
                             variant.weights,
                             budget,
                             experts.unwrap_or_default(),
@@ -1237,6 +1242,8 @@ mod tests {
     #[test]
     fn kv_estimates_carry_the_figures_to_recompute_them() {
         let shape = KvShape {
+            embedding: None,
+            vocab: None,
             full_elements: 10,
             window_elements: 32,
             window: Some(1024),

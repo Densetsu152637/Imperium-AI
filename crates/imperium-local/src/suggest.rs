@@ -198,9 +198,18 @@ pub fn fit(size_bytes: u64, weights: Weights, budget: Budget) -> Fit {
 }
 
 /// Like [`fit`], with a known KV cache of `kv_bytes` in place of the size-based guess.
-pub fn fit_with_kv(size_bytes: u64, kv_bytes: u64, weights: Weights, budget: Budget) -> Fit {
+/// `overhead_bytes` is the runtime's need beside the weights and the cache
+/// ([`crate::planner::runtime_overhead`]).
+pub fn fit_with_kv(
+    size_bytes: u64,
+    kv_bytes: u64,
+    overhead_bytes: u64,
+    weights: Weights,
+    budget: Budget,
+) -> Fit {
     let footprint = Footprint {
         kv_bytes,
+        overhead_bytes,
         ..Footprint::estimate(size_bytes)
     };
     fit_footprint(footprint, weights, budget)
@@ -213,16 +222,18 @@ pub fn fit_with_kv(size_bytes: u64, kv_bytes: u64, weights: Weights, budget: Bud
 pub fn fit_moe(
     size_bytes: u64,
     kv_bytes: u64,
+    overhead_bytes: u64,
     weights: Weights,
     budget: Budget,
     experts: Experts,
 ) -> (Fit, u32) {
-    let plain = fit_with_kv(size_bytes, kv_bytes, weights, budget);
+    let plain = fit_with_kv(size_bytes, kv_bytes, overhead_bytes, weights, budget);
     if plain == Fit::Gpu || weights != Weights::Gguf || experts.layers == 0 || budget.unified {
         return (plain, 0);
     }
     let footprint = Footprint {
         kv_bytes,
+        overhead_bytes,
         experts: Experts {
             in_ram: imperium_config::CpuMoeLayers::Auto,
             ..experts
@@ -587,7 +598,14 @@ pub fn recommend(
                 .experts
                 .map(|share| share.experts(variant.size_bytes()))
                 .unwrap_or_default();
-            let (fit, cpu_moe_layers) = fit_moe(size, kv, variant.weights, budget, experts);
+            let overhead = candidate
+                .kv
+                .as_ref()
+                .map_or(crate::planner::RUNTIME_OVERHEAD_BYTES, |shape| {
+                    shape.overhead(u64::from(context))
+                });
+            let (fit, cpu_moe_layers) =
+                fit_moe(size, kv, overhead, variant.weights, budget, experts);
             if fit == Fit::None {
                 continue;
             }
@@ -961,6 +979,8 @@ mod tests {
         // guess from 30B parameters is five times that. Its Q4_K_M is about 17.3 GiB.
         const B: u64 = 1_000_000_000;
         let shape = crate::context::KvShape {
+            embedding: None,
+            vocab: None,
             full_elements: 48 * 4 * 256,
             window_elements: 0,
             window: None,
@@ -1018,7 +1038,7 @@ mod tests {
     }
 
     /// Qwen3-Coder-30B-A3B-Instruct UD-Q4_K_XL: about 17.7 GB, 48 layers each with 128 experts
-    /// (about 95% of the weights), 4 KV heads of 128.
+    /// (about 95% of the weights), 4 KV heads of 128, 2048 wide, a vocabulary of 151,936.
     fn qwen3_coder() -> (u64, ExpertShare, crate::context::KvShape) {
         let share = ExpertShare {
             share_ppm: 950_000,
@@ -1026,6 +1046,8 @@ mod tests {
             layers: 48,
         };
         let shape = crate::context::KvShape {
+            embedding: Some(2048),
+            vocab: Some(151_936),
             full_elements: 48 * 4 * 256,
             window_elements: 0,
             window: None,
@@ -1042,15 +1064,37 @@ mod tests {
         // model does not fit, but it does with the experts of the first layers in RAM.
         let kv = shape.bytes(65_536, crate::context::CacheType::Q8_0);
         assert_eq!(kv, 65_536 * 52_224);
+        // The runtime's overhead at 64K: 256 MiB, 512 × 151,936 × 4 bytes of logits and
+        // 65,536 × 2048 × 8 bytes of context buffers, about 1.55 GiB.
+        let overhead = shape.overhead(65_536);
+        assert_eq!(
+            overhead,
+            256 * 1024 * 1024 + 512 * 151_936 * 4 + 65_536 * 2048 * 8
+        );
         let budget = machine(16, 64);
-        assert_eq!(fit_with_kv(size, kv, Weights::Gguf, budget), Fit::Partial);
-        let (fit, layers) = fit_moe(size, kv, Weights::Gguf, budget, share.experts(size));
+        assert_eq!(
+            fit_with_kv(size, kv, overhead, Weights::Gguf, budget),
+            Fit::Partial
+        );
+        let (fit, layers) = fit_moe(
+            size,
+            kv,
+            overhead,
+            Weights::Gguf,
+            budget,
+            share.experts(size),
+        );
         assert_eq!(fit, Fit::GpuExpertsInRam);
-        assert!((10..=30).contains(&layers), "{layers} layers");
+        assert_eq!(layers, 16, "experts of 16 layers in RAM");
+        // The flat 512 MiB the planner used before planned three fewer.
+        let flat = crate::planner::RUNTIME_OVERHEAD_BYTES;
+        let (_, before) = fit_moe(size, kv, flat, Weights::Gguf, budget, share.experts(size));
+        assert_eq!(before, 13);
         // Fewer layers than that leave too much on the GPU.
         let experts = share.experts(size);
         let footprint = Footprint {
             kv_bytes: kv,
+            overhead_bytes: overhead,
             experts: Experts {
                 in_ram: imperium_config::CpuMoeLayers::Layers(layers - 1),
                 ..experts
@@ -1060,16 +1104,23 @@ mod tests {
         assert!(!place(footprint, budget).unwrap().all_layers_on_gpu);
         // On a 24 GiB GPU it fits whole; a dense model of the same size never gets the fit.
         assert_eq!(
-            fit_moe(size, kv, Weights::Gguf, machine(24, 64), experts),
+            fit_moe(size, kv, overhead, Weights::Gguf, machine(24, 64), experts),
             (Fit::Gpu, 0)
         );
         assert_eq!(
-            fit_moe(size, kv, Weights::Gguf, budget, Experts::default()),
+            fit_moe(
+                size,
+                kv,
+                overhead,
+                Weights::Gguf,
+                budget,
+                Experts::default()
+            ),
             (Fit::Partial, 0)
         );
         // vLLM folders never get it.
         assert_ne!(
-            fit_moe(size, kv, Weights::Safetensors, budget, experts).0,
+            fit_moe(size, kv, overhead, Weights::Safetensors, budget, experts).0,
             Fit::GpuExpertsInRam
         );
         // It ranks between the GPU and a partial offload.

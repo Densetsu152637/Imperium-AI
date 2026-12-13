@@ -89,6 +89,11 @@ use imperium_protocol::methods::{
     ModelRecommend, ModelRemove,
 };
 use imperium_protocol::methods::{
+    LegacyWorktreeDir, WorktreesList, WorktreesListParams, WorktreesLocation,
+    WorktreesLocationParams, WorktreesLocationResult, WorktreesMerge, WorktreesMergeParams,
+    WorktreesRemove, WorktreesRemoveParams, WorktreesSync, WorktreesSyncParams,
+};
+use imperium_protocol::methods::{
     McpCatalog, McpCatalogParams, McpInstall, McpList, McpListParams, McpLogin, McpLogout,
     McpRemove, McpSave, McpSetEnabled, McpTest,
 };
@@ -129,10 +134,6 @@ use imperium_protocol::methods::{
 use imperium_protocol::methods::{SessionControl, SessionControlParams, SessionControlResult};
 use imperium_protocol::methods::{
     SessionQueue, SessionQueueParams, SessionQueueResult, SessionSendResult,
-};
-use imperium_protocol::methods::{
-    WorktreesList, WorktreesListParams, WorktreesMerge, WorktreesMergeParams, WorktreesRemove,
-    WorktreesRemoveParams, WorktreesSync, WorktreesSyncParams,
 };
 use imperium_protocol::workspaces::{
     WorkspacesMove, WorkspacesOpen, WorkspacesWhere, WorkspacesWhereParams,
@@ -1863,6 +1864,8 @@ mod tests {
             ),
             (WorktreesMerge::NAME, json!({"path": "/nowhere/worktree"})),
             (WorktreesSync::NAME, json!({"path": "/nowhere/worktree"})),
+            (WorktreesLocation::NAME, json!({})),
+            (WorktreesLocation::NAME, json!({"move_legacy": true})),
         ]
     }
 

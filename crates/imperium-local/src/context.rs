@@ -179,6 +179,12 @@ pub struct KvShape {
     pub exact: bool,
     /// What the estimate leaves out, when it is not exact.
     pub note: Option<String>,
+    /// The embedding width and the vocabulary, which size the runtime's compute buffers
+    /// ([`crate::planner::runtime_overhead`]); absent when the header does not say.
+    #[serde(default)]
+    pub embedding: Option<u64>,
+    #[serde(default)]
+    pub vocab: Option<u64>,
 }
 
 impl KvShape {
@@ -186,6 +192,11 @@ impl KvShape {
     pub fn bytes_per_token(&self, cache: CacheType) -> (u64, u64) {
         let bytes = |elements: u64| (elements as f64 * cache.element_bytes()).ceil() as u64;
         (bytes(self.full_elements), bytes(self.window_elements))
+    }
+
+    /// The runtime's overhead beside the weights and the cache at `context` tokens.
+    pub fn overhead(&self, context: u64) -> u64 {
+        crate::planner::runtime_overhead(context, self.embedding, self.vocab)
     }
 
     /// The cache for `context` tokens.
@@ -206,6 +217,8 @@ impl KvShape {
         if let Some(rank) = info.kv_lora_rank {
             let rope = info.rope_dimension_count.unwrap_or(0);
             return Ok(KvShape {
+                embedding: info.embedding_length,
+                vocab: info.vocab_size,
                 full_elements: layers.saturating_mul(rank + rope),
                 window_elements: 0,
                 window: None,
@@ -235,6 +248,8 @@ impl KvShape {
         };
         let mut shape = match windowed {
             Some(windowed) => KvShape {
+                embedding: info.embedding_length,
+                vocab: info.vocab_size,
                 full_elements: (layers - windowed.min(layers)).saturating_mul(per_layer),
                 window_elements: windowed.min(layers).saturating_mul(per_layer),
                 window: (windowed > 0).then_some(info.sliding_window).flatten(),
@@ -242,6 +257,8 @@ impl KvShape {
                 note: None,
             },
             None => KvShape {
+                embedding: info.embedding_length,
+                vocab: info.vocab_size,
                 full_elements: layers.saturating_mul(per_layer),
                 window_elements: 0,
                 window: None,
@@ -276,6 +293,8 @@ impl KvShape {
         if let Some(rank) = number("kv_lora_rank") {
             let rope = number("qk_rope_head_dim").unwrap_or(0);
             return Ok(KvShape {
+                embedding: number("hidden_size"),
+                vocab: number("vocab_size"),
                 full_elements: layers.saturating_mul(rank + rope),
                 window_elements: 0,
                 window: None,
@@ -316,6 +335,8 @@ impl KvShape {
             (true, None) => (0, false),
         };
         Ok(KvShape {
+            embedding: number("hidden_size"),
+            vocab: number("vocab_size"),
             full_elements: (layers - windowed.min(layers)).saturating_mul(per_layer),
             window_elements: windowed.min(layers).saturating_mul(per_layer),
             window: (windowed > 0).then_some(window).flatten(),

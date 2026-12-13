@@ -739,4 +739,20 @@ async fn files_and_recommendations_agree_on_fit_and_report_the_trained_context()
         pick["fit"], same["fit"],
         "one budget for both: {pick} {same}"
     );
+
+    // `models.local` reports that budget: no GPU, 4 GiB of RAM less the 2 GiB headroom.
+    downloaded(&mut socket, 5, json!({"repo": "acme/tiny-GGUF"})).await;
+    let local = call(&mut socket, 6, "models.local", json!({}), &mut Vec::new())
+        .await
+        .unwrap();
+    let hardware = &local["hardware"];
+    assert_eq!(hardware["budget_total_vram_bytes"], 0, "{hardware}");
+    assert_eq!(
+        hardware["budget_total_ram_bytes"],
+        2 * 1024 * 1024 * 1024u64,
+        "{hardware}"
+    );
+    assert_eq!(hardware["unified_memory"], false);
+    // With no VRAM in that budget, the fit is the CPU's, as hf_files said.
+    assert_eq!(variant["fit"], "cpu");
 }

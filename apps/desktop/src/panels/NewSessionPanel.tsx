@@ -21,6 +21,7 @@ import { HouseModelCard } from "./HouseModelCard";
 import { modelIsOff } from "../models/modelAvailability";
 import { asSpec, modelOptions } from "./ModelSelect";
 import { ModelSetup } from "./ModelSetup";
+import { WORKTREE_LABELS } from "../environments/environmentSections";
 
 export type NewSessionOptions = {
   environmentId: string;
@@ -291,9 +292,9 @@ export function NewSessionPanel({
           </>
         )}
         {hasGit && (
-          <label className="option-row new-session-worktree" title="Start on a new git worktree and branch">
-            <Switch checked={worktree && !narrowed} onChange={setWorktree} label="Start in a worktree" disabled={narrowed} />
-            Start in a worktree
+          <label className="option-row new-session-worktree" title={WORKTREE_LABELS.newSessionHint}>
+            <Switch checked={worktree && !narrowed} onChange={setWorktree} label={WORKTREE_LABELS.newSession} disabled={narrowed} />
+            {WORKTREE_LABELS.newSession}
           </label>
         )}
         <span className="session-footer-spacer" />

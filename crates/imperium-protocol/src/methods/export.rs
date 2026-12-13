@@ -242,7 +242,8 @@ pub struct EnvironmentInfo {
     #[serde(default = "yes")]
     pub project_worktrees: bool,
     /// This environment's own folder for its sessions' git worktrees, as
-    /// `<folder>/<repo>/<branch>`. None: the global `sessions.worktree_dir` applies.
+    /// `<folder>/<repo>/<branch>`, overriding `worktrees.*`. None: the global `worktrees.*`
+    /// applies.
     #[serde(default)]
     pub worktree_dir: Option<String>,
     /// The built-in Home environment: always present, listed first, never deleted, and the

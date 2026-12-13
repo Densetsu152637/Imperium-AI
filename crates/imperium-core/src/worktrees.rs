@@ -56,8 +56,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Today's behaviour with the given folder (an environment's or `sessions.worktree_dir`):
-    /// from `HEAD`, no more limits than the defaults.
+    /// The defaults with the given folder as `<folder>/<repo>/<branch>` (no folder: in the
+    /// repository): from `HEAD`, no more limits than the defaults. Sessions use
+    /// [`Self::from_settings`]; this is for a writer set made without settings.
     pub fn legacy(dir: Option<&Path>) -> Layout {
         Layout {
             place: dir.map_or(Place::InRepo, |dir| Place::Under(dir.to_path_buf())),
@@ -1031,6 +1032,45 @@ mod tests {
             ..Layout::legacy(None)
         };
         let refused = create(&[plain(&top)], "imperium/x", &layout).unwrap_err();
+        assert!(refused.contains("inside the repository"), "{refused}");
+        assert!(!top.join("trees").exists(), "no folder was made");
+    }
+
+    /// A plain folder (no placeholders) is resolved as `<folder>/{repo}/{branch}` by the one
+    /// resolver, and the inside-the-repository refusal applies to it as to a template.
+    #[test]
+    fn a_plain_custom_folder_resolves_with_repo_and_branch_and_is_refused_inside_the_repository() {
+        let (_keep, top) = repo();
+        let data = tempfile::tempdir().unwrap();
+        let settings = |folder: &str| {
+            let toml = format!("[worktrees]\nlocation = 'custom'\ncustom_path = '{folder}'");
+            imperium_config::Config::from_layers([
+                imperium_config::Layer::defaults(),
+                imperium_config::Layer::new(
+                    imperium_config::Source::User("u".into()),
+                    toml.parse().unwrap(),
+                ),
+            ])
+            .settings()
+            .unwrap()
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let layout =
+            Layout::from_settings(&settings(&plain(outside.path())), None, data.path(), "s");
+        let name = top.file_name().unwrap().to_string_lossy().into_owned();
+        let target = layout.target(&top, "imperium/x").unwrap();
+        assert_eq!(
+            normalised(&target),
+            normalised(&outside.path().join(&name).join(folder_name("imperium/x")))
+        );
+
+        let inside = Layout::from_settings(
+            &settings(&format!("{}/trees", plain(&top))),
+            None,
+            data.path(),
+            "s",
+        );
+        let refused = create(&[plain(&top)], "imperium/x", &inside).unwrap_err();
         assert!(refused.contains("inside the repository"), "{refused}");
         assert!(!top.join("trees").exists(), "no folder was made");
     }

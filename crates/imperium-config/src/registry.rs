@@ -129,10 +129,10 @@ pub static SETTINGS: &[SettingDef] = &[
     def("daemon.socket", "Local socket", Bool, "Also listen on a local socket only your user can open (a Unix domain socket, or a Windows named pipe), speaking the same protocol with the same token, which the `imperium` command needs for evaluation runs and the desktop app for plugin approvals, and which an SSH forward can reach. On by default."),
     def("agents.max_steps", "Steps per turn", Integer, "Model calls an agent may make in one turn before it stops."),
     def("agents.resume_days", "Resume sessions (days)", Integer, "Sessions active within this many days continue after the daemon restarts."),
-    live(def("sessions.worktree_dir", "Worktree folder", PathKind, "Deprecated: use worktrees.location. Where sessions started in a git worktree put it, as <folder>/<repo>/<branch>; an absolute folder without { or }. Only the user changes it, as with worktrees.*. Empty: inside the repository, in .worktrees/<branch> (excluded from git). While worktrees.location is in-repo, a folder set here still applies, as worktrees.location = custom with this layout.")),
-    live(choice("worktrees.mode", "Worktree mode", &["off", "on-request", "per-session"], "When sessions start on a git worktree: off (a request for one shares the folders instead, with a warning in the session.create result; writer subagents share the session's folders too), on-request (a session asks with worktree: true, and a writer subagent with access: write; today's behaviour), or per-session (every new session in a git environment starts on one unless it asks not to). A session's writers keep the worktree settings it started with: a change reaches them from the next session.")),
+    live(def("sessions.worktree_dir", "Worktree folder", PathKind, "Deprecated: use worktrees.location. Where sessions started in a git worktree put it, as <folder>/<repo>/<branch>; an absolute folder without { or }. Only the user changes it, as with worktrees.*. Empty: inside the repository, in .worktrees/<branch> (excluded from git). While worktrees.location is in-repo, a folder set here still applies, as worktrees.location = custom with this layout; with any other worktrees.location it has no effect and the config warnings say so. Settings → Worktrees moves it there (Move to Worktrees settings, which rewrites only your config.toml); the settings window no longer shows it.")),
+    live(choice("worktrees.mode", "Worktrees for new sessions (default)", &["off", "on-request", "per-session"], "When sessions start on a git worktree: off (a request for one shares the folders instead, with a warning in the session.create result; writer subagents share the session's folders too), on-request (a session asks with worktree: true, and a writer subagent with access: write; today's behaviour), or per-session (every new session in a git environment starts on one unless it asks not to). A session's writers keep the worktree settings it started with: a change reaches them from the next session.")),
     live(choice("worktrees.location", "Worktree location", &["in-repo", "data", "sibling", "custom"], "Where worktrees go: in-repo (<repo>/.worktrees/<branch>, excluded from git), data (<data>/worktrees/<repo>-<8 hex>/<branch>), sibling (<repo>/../<repo>.worktrees/<branch>), or custom (worktrees.custom_path). An environment's own worktree folder wins over this. A running session's writers keep the location it started with: a change reaches them from the next session.")),
-    live(def("worktrees.custom_path", "Custom worktree path", STRING, "The path template for worktrees.location = custom: absolute, outside the repository, and with {branch}, {session} or {task} in it so each worktree gets its own folder; {repo}, {branch}, {session} and {task} are filled in.")),
+    live(def("worktrees.custom_path", "Custom worktree path", STRING, "Where worktrees go with worktrees.location = custom: an absolute folder outside the repository. A plain folder such as D:\\Worktrees is fine: worktrees go in <folder>/<repo>/<branch>. Placeholders are optional: a template with {repo}, {branch}, {session} or {task} sets the layout itself, and then needs {branch}, {session} or {task} so each worktree gets its own folder. Until it is set, worktrees.location = custom keeps worktrees in the repository.")),
     live(def("worktrees.branch_prefix", "Worktree branch prefix", STRING, "What the branch of a session's or writer's worktree starts with, such as imperium/. Empty, or ending in / or -, and valid at the start of a git branch name and in a Windows folder name. A running session's writers keep the prefix it started with: a change reaches them from the next session.")),
     live(def("worktrees.base", "Worktree base", STRING, "What a new worktree starts from: head (the repository's current HEAD; a writer always starts from its delegator's HEAD when that is itself a worktree), default (the remote's default branch, else HEAD), or a ref name. It is ignored when the environment's folder is itself a linked worktree: the new worktree starts from where that one is. A running session's writers keep the base it started with: a change reaches them from the next session.")),
     live(choice("worktrees.cleanup", "Worktree cleanup", &["manual", "on-archive", "on-merge"], "When worktrees are removed on their own: manual (only session.delete with remove_worktrees does), on-archive (archiving a session removes its and its writers' worktrees), or on-merge (a clean merge removes the merged worktree).")),
@@ -143,7 +143,7 @@ pub static SETTINGS: &[SettingDef] = &[
     live(def("models.default", "Default model", STRING, "Model for new sessions, as <endpoint>:<model>.")),
     live(def("models.folders", "Model folders", PathList, "Folders scanned for GGUF models, LM Studio and Hugging Face cache folders, and Hugging Face model folders; scanned again at once when changed.")),
     live(def("models.local.enabled", "Local models", Bool, "Local models (llama.cpp, vLLM) are off until you turn them on: while off, none is routed to, picked for a session, started, downloaded or installed, though they and their runtimes stay listed (as off) and can be set up. Each model also has its own switch; a local model runs only when both are on. The daemon writes it once, at the first start of the version that introduced it: on if you had set up local models before (a model folder or download folder with models, a local model row, per-model settings, a custom llama-server, a local default), else off. After that an unset value means off, and adding a folder or a download folder never turns it on. Downloads and runtime installs are refused while it is off. An agent cannot turn it on.")),
-    def("models.download_dir", "Download folder", PathKind, "Where Hugging Face downloads go (absolute). Defaults to the first model folder, else <data>/models."),
+    def("models.download_dir", "Model downloads folder", PathKind, "Where Hugging Face downloads go (absolute). Defaults to the first model folder, else <data>/models."),
     live(choice("models.effort", "Reasoning effort", &["low", "medium", "high", "max"], "How hard models that can reason think before answering, for new sessions; each session can change its own. Models that cannot reason are sent nothing.")),
     live(def("models.suggest_downloads", "Suggest model downloads", Bool, "Sessions offer to download a suitable local model from Hugging Face when the best one available is poor for the task. Nothing downloads without your consent.")),
     live(choice("models.list_models", "Model list for agents", LIST_MODELS, "Which agents of new sessions get list_models, which lists the models they may delegate to with their cards and whether each fits in memory: root (the agent that delegates), all (subagents too), or off.")),
@@ -276,7 +276,7 @@ pub static SETTINGS: &[SettingDef] = &[
     def("web.browser", "Browser tools", Bool, "Offer browser tools (Chrome, Chromium, or Edge over CDP)."),
     def("web.browser_path", "Browser path", PathKind, "The browser to drive; found automatically when empty."),
     def("web.headless", "Headless browser", Bool, "Run the browser without a window."),
-    def("web.download_dir", "Downloads folder", PathKind, "Where browser_download saves files, an absolute folder. Empty means a downloads folder in the session's scratch folder."),
+    def("web.download_dir", "Browser downloads folder", PathKind, "Where browser_download saves files, an absolute folder. Empty means a downloads folder in the session's scratch folder."),
     def("web.download_max_mb", "Largest download (MB)", Integer, "The largest file browser_download saves; 0 turns downloads off. Browsers never download on their own."),
     choice("media.image.backend", "Image backend", &["openai", "comfyui"], "Image generation through an images API endpoint or ComfyUI."),
     def("media.image.endpoint", "Image endpoint", STRING, "The [endpoints] entry for the openai backend."),
@@ -493,27 +493,87 @@ pub fn set_user_setting(
     value: &Json,
     env: impl IntoIterator<Item = (String, String)>,
 ) -> Result<SettingState, SetError> {
-    let def = setting(key).ok_or_else(|| SetError::UnknownKey(key.to_string()))?;
-    if crate::layers::ENVIRONMENT_ONLY_SETTINGS.contains(&key) {
-        return Err(SetError::InvalidValue {
-            key: key.to_string(),
-            message: format!(
-                "{key} is read only from the environment (IMPERIUM_{}), never from a file, so it                  cannot be set here",
-                key.to_ascii_uppercase().replace('.', "__")
-            ),
-        });
+    let mut states = set_user_settings(paths, &[(key, value.clone())], env)?;
+    Ok(states.remove(0))
+}
+
+/// [`set_user_setting`] for several keys at once: all are written, or none (the file is
+/// restored), and the checks that span keys see every new value together. For a method that
+/// saves a group of settings (`api.set`); `config.set` writes one key.
+pub fn set_user_settings(
+    paths: &Paths,
+    writes: &[(&str, Json)],
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Result<Vec<SettingState>, SetError> {
+    // Nothing to write: the file is not touched (or made).
+    if writes.is_empty() {
+        return Ok(Vec::new());
     }
-    let new = match value {
-        Json::Null => None,
-        value => Some(
-            to_toml(def, value).map_err(|message| SetError::InvalidValue {
+    let mut edits = Vec::with_capacity(writes.len());
+    for (key, value) in writes {
+        let def = setting(key).ok_or_else(|| SetError::UnknownKey(key.to_string()))?;
+        if crate::layers::ENVIRONMENT_ONLY_SETTINGS.contains(key) {
+            return Err(SetError::InvalidValue {
                 key: key.to_string(),
-                message,
-            })?,
-        ),
-    };
-    let config = edit_user_file(paths, env, |document| edit(document, key, new))?;
-    Ok(state(def, &config, &default_values()))
+                message: format!(
+                    "{key} is read only from the environment (IMPERIUM_{}), never from a file, so it cannot be set here",
+                    key.to_ascii_uppercase().replace('.', "__")
+                ),
+            });
+        }
+        let new = match value {
+            Json::Null => None,
+            value => Some(
+                to_toml(def, value).map_err(|message| SetError::InvalidValue {
+                    key: key.to_string(),
+                    message,
+                })?,
+            ),
+        };
+        edits.push((def, new));
+    }
+    let keys: Vec<&str> = writes.iter().map(|(key, _)| *key).collect();
+    let config = edit_written_keys(paths, env, &keys, |document| {
+        for (def, new) in &edits {
+            edit(document, def.key, new.clone())?;
+        }
+        Ok(())
+    })?;
+    let defaults = default_values();
+    Ok(edits
+        .iter()
+        .map(|(def, _)| state(def, &config, &defaults))
+        .collect())
+}
+
+/// The checks a setting gets when it is written, whichever method writes it (`config.set`,
+/// `runtime.set_server`, `api.set`), beyond what loading validates: filesystem checks, which
+/// must not fail a start when a file goes missing later, and checks of what a value lets in.
+/// `written` are the keys being written; `settings` the configuration with them.
+fn check_written(written: &[&str], settings: &crate::Settings) -> Result<(), String> {
+    let api = &settings.api.openai_compatible;
+    if written.iter().any(|key| {
+        matches!(
+            *key,
+            "api.openai_compatible.bind" | "api.openai_compatible.allow_lan"
+        )
+    }) {
+        crate::OpenAiApiSettings::listen_ip(&api.bind, api.allow_lan)?;
+    }
+    if written.contains(&"api.openai_compatible.expose") {
+        crate::OpenAiApiSettings::check_expose(&api.expose, &settings.models)?;
+    }
+    if written.contains(&"runtime.llamacpp.custom_path")
+        && let Some(path) = settings
+            .runtime
+            .llamacpp
+            .custom_path
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+    {
+        crate::check_llama_server(path)?;
+    }
+    Ok(())
 }
 
 /// The one-time migration of the local-models switch (`models.local.enabled`), run at the
@@ -552,13 +612,127 @@ pub fn migrate_local_switch(
             std::fs::read_dir(&downloads).is_ok_and(|mut found| found.next().is_some());
         written = Some(settings.models.local.enabled || downloaded);
     }
-    edit_user_file(paths, env, |document| {
-        if let Some(on) = written {
-            edit(document, "models.local.enabled", Some(on.into()))?;
-        }
-        edit(document, "models.local.migrated", Some(true.into()))
-    })?;
+    edit_written_keys(
+        paths,
+        env,
+        &["models.local.enabled", "models.local.migrated"],
+        |document| {
+            if let Some(on) = written {
+                edit(document, "models.local.enabled", Some(on.into()))?;
+            }
+            edit(document, "models.local.migrated", Some(true.into()))
+        },
+    )?;
     Ok(written)
+}
+
+/// The deprecated `sessions.worktree_dir` and what moving it to `[worktrees]` does
+/// ([`move_legacy_worktree_dir`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyWorktreeDir {
+    /// The folder as set; `None` when no layer sets it (then there is nothing to move).
+    pub dir: Option<String>,
+    /// The layer that sets it.
+    pub source: Option<Source>,
+    /// Whether it decides where worktrees go: it is valid and `worktrees.location` is left at
+    /// `in-repo`. Otherwise a non-default location supersedes it, or it is ignored as invalid.
+    pub in_effect: bool,
+    /// The `worktrees.custom_path` it becomes (with `worktrees.location = "custom"`) when it is
+    /// in effect: the same folders as today, `<dir>/{repo}/{branch}`.
+    pub custom_path: Option<String>,
+    /// Why it cannot be moved here; `None` when it can.
+    pub refused: Option<String>,
+    /// Whether the user file was rewritten.
+    pub moved: bool,
+}
+
+/// Moves `sessions.worktree_dir` out of the user's `config.toml`: while it is in effect it is
+/// written as `worktrees.location = "custom"` with `worktrees.custom_path = "<dir>/{repo}/{branch}"`
+/// (so worktrees keep going to the same folders), and the old key is removed; when a set
+/// `worktrees.location` supersedes it, or it is ignored as invalid, it is only removed. Only the
+/// user file is written: a value from an environment variable or the app settings file is
+/// refused (`refused` says where to change it), and so is a move whose `[worktrees]` keys another
+/// layer would override. With `dry_run`, or nothing to move, nothing is written. Never run on
+/// load: the user starts it.
+pub fn move_legacy_worktree_dir(
+    paths: &Paths,
+    env: impl IntoIterator<Item = (String, String)>,
+    dry_run: bool,
+) -> Result<LegacyWorktreeDir, SetError> {
+    const KEY: &str = "sessions.worktree_dir";
+    let env: Vec<(String, String)> = env.into_iter().collect();
+    let unreadable = |error: ConfigError| SetError::UserFile {
+        path: paths.user_config_file(),
+        message: error.to_string(),
+    };
+    let config = load(paths, None, env.clone()).map_err(unreadable)?;
+    let set = config
+        .explain(KEY)
+        .and_then(|explained| Some((explained.value.as_str()?, explained.source.cloned())))
+        .filter(|(dir, _)| !dir.is_empty())
+        .map(|(dir, source)| (dir.to_string(), source));
+    let Some((dir, source)) = set else {
+        return Ok(LegacyWorktreeDir {
+            dir: None,
+            source: None,
+            in_effect: false,
+            custom_path: None,
+            refused: None,
+            moved: false,
+        });
+    };
+    let settings = config.settings().map_err(unreadable)?;
+    let effective = settings.worktrees.effective_location(&settings.sessions);
+    let in_effect = settings.sessions.worktree_dir.is_some()
+        && settings.worktrees.chosen_location() == crate::WorktreeLocation::InRepo;
+    let custom_path = in_effect.then_some(effective.custom_path);
+    let other_layer = |key: &str| {
+        config
+            .explain(key)
+            .and_then(|explained| explained.source)
+            .filter(|source| !matches!(source, Source::Default | Source::User(_)))
+            .map(|source| {
+                format!(
+                    "{key} is set by the {source}, which Imperium does not rewrite; change or \
+                     remove it there"
+                )
+            })
+    };
+    let refused = other_layer(KEY).or_else(|| {
+        in_effect
+            .then(|| {
+                ["worktrees.location", "worktrees.custom_path"]
+                    .into_iter()
+                    .find_map(other_layer)
+            })
+            .flatten()
+    });
+    let mut result = LegacyWorktreeDir {
+        dir: Some(dir),
+        source,
+        in_effect,
+        custom_path,
+        refused,
+        moved: false,
+    };
+    if dry_run || result.refused.is_some() {
+        return Ok(result);
+    }
+    let custom_path = result.custom_path.clone();
+    edit_written_keys(
+        paths,
+        env,
+        &[KEY, "worktrees.custom_path", "worktrees.location"],
+        |document| {
+            if let Some(template) = custom_path {
+                edit(document, "worktrees.custom_path", Some(template.into()))?;
+                edit(document, "worktrees.location", Some("custom".into()))?;
+            }
+            edit(document, KEY, None)
+        },
+    )?;
+    result.moved = true;
+    Ok(result)
 }
 
 /// Applies `change` to the user's `config.toml` (creating it when missing) and saves it, keeping
@@ -568,6 +742,17 @@ pub fn migrate_local_switch(
 pub(crate) fn edit_user_file(
     paths: &Paths,
     env: impl IntoIterator<Item = (String, String)>,
+    change: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+) -> Result<Config, SetError> {
+    edit_written_keys(paths, env, &[], change)
+}
+
+/// [`edit_user_file`] for a change that writes the registry keys `written`, which also get the
+/// checks made only when a value is written ([`check_written`]).
+fn edit_written_keys(
+    paths: &Paths,
+    env: impl IntoIterator<Item = (String, String)>,
+    written: &[&str],
     change: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
 ) -> Result<Config, SetError> {
     let _guard = USER_FILE
@@ -598,7 +783,8 @@ pub(crate) fn edit_user_file(
     })?;
     write(&path, &document.to_string())?;
     let checked = load(paths, None, env).and_then(|config| {
-        config.settings()?;
+        let settings = config.settings()?;
+        check_written(written, &settings).map_err(ConfigError::Inconsistent)?;
         match config
             .worktree_warnings()
             .into_iter()
@@ -1444,5 +1630,190 @@ worktree_dir = 'relative'
                 .worktree_warnings()
                 .is_empty()
         );
+    }
+
+    fn trees() -> &'static str {
+        if cfg!(windows) { "C:/trees" } else { "/trees" }
+    }
+
+    /// The move rewrites the user file so worktrees keep going to the same folders, and takes
+    /// the old key out; a dry run and a second run write nothing.
+    #[test]
+    fn moving_the_legacy_worktree_dir_keeps_the_same_folders() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let file = format!("# mine\n[sessions]\nworktree_dir = '{}/'\n", trees());
+        std::fs::write(paths.user_config_file(), &file).unwrap();
+        let before = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
+        let before = before.worktrees.effective_location(&before.sessions);
+
+        let report = move_legacy_worktree_dir(&paths, [], true).unwrap();
+        assert_eq!(
+            report.dir.as_deref(),
+            Some(format!("{}/", trees()).as_str())
+        );
+        assert_eq!(report.source.as_ref().map(Source::kind), Some("user"));
+        assert!(report.in_effect && report.refused.is_none() && !report.moved);
+        assert_eq!(
+            std::fs::read_to_string(paths.user_config_file()).unwrap(),
+            file
+        );
+
+        let moved = move_legacy_worktree_dir(&paths, [], false).unwrap();
+        assert!(moved.moved);
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(!text.contains("worktree_dir"), "{text}");
+        assert!(text.contains("# mine"), "{text}");
+        let after = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
+        assert_eq!(after.worktrees.location, crate::WorktreeLocation::Custom);
+        assert_eq!(after.worktrees.effective_location(&after.sessions), before);
+
+        let again = move_legacy_worktree_dir(&paths, [], false).unwrap();
+        assert!(again.dir.is_none() && !again.moved);
+    }
+
+    #[test]
+    fn moving_the_legacy_worktree_dir_beside_a_pending_custom_location_keeps_its_folder() {
+        // `location = "custom"` with no path yet counts as in-repo, so the old key still
+        // decides where worktrees go: it is in effect, and moving it keeps the same folders.
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            format!(
+                "[worktrees]\nlocation = 'custom'\n[sessions]\nworktree_dir = '{}'\n",
+                trees()
+            ),
+        )
+        .unwrap();
+        let effective = |paths: &Paths| {
+            let settings = load(paths, None, owned(&[])).unwrap().settings().unwrap();
+            settings.worktrees.effective_location(&settings.sessions)
+        };
+        let before = effective(&paths);
+        assert_eq!(before.location, crate::WorktreeLocation::Custom);
+        let report = move_legacy_worktree_dir(&paths, [], true).unwrap();
+        assert!(report.in_effect, "{report:?}");
+        assert!(report.custom_path.is_some(), "{report:?}");
+        let moved = move_legacy_worktree_dir(&paths, [], false).unwrap();
+        assert!(moved.moved);
+        assert_eq!(effective(&paths), before);
+        let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+        assert!(!text.contains("worktree_dir"), "{text}");
+    }
+
+    /// Beside a chosen `worktrees.location` the old key has no effect: the move only removes it.
+    #[test]
+    fn moving_a_superseded_legacy_worktree_dir_only_removes_it() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        // Setting a location while the old key is there is allowed (only reported).
+        std::fs::write(
+            paths.user_config_file(),
+            format!("[sessions]\nworktree_dir = '{}'\n", trees()),
+        )
+        .unwrap();
+        set_user_setting(&paths, "worktrees.location", &Json::from("sibling"), []).unwrap();
+        let moved = move_legacy_worktree_dir(&paths, [], false).unwrap();
+        assert!(moved.moved && !moved.in_effect && moved.custom_path.is_none());
+        let settings = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
+        assert_eq!(settings.sessions.worktree_dir, None);
+        assert_eq!(
+            settings.worktrees.location,
+            crate::WorktreeLocation::Sibling
+        );
+    }
+
+    /// Only the user file is rewritten: a value from an environment variable or the app
+    /// settings file is refused with where to change it, and a project's file is never a layer.
+    #[test]
+    fn moving_the_legacy_worktree_dir_from_another_layer_is_refused() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let variable = [(
+            "IMPERIUM_SESSIONS__WORKTREE_DIR".to_string(),
+            trees().to_string(),
+        )];
+        let refused = move_legacy_worktree_dir(&paths, variable.clone(), false).unwrap();
+        assert_eq!(refused.source.as_ref().map(Source::kind), Some("env"));
+        assert!(!refused.moved);
+        let reason = refused.refused.unwrap();
+        assert!(
+            reason.contains("IMPERIUM_SESSIONS__WORKTREE_DIR"),
+            "{reason}"
+        );
+        assert!(!paths.user_config_file().exists());
+
+        let app = paths.app_models_file();
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::write(&app, format!("[sessions]\nworktree_dir = '{}'\n", trees())).unwrap();
+        let refused = move_legacy_worktree_dir(&paths, [], false).unwrap();
+        assert_eq!(refused.source.as_ref().map(Source::kind), Some("app"));
+        assert!(refused.refused.is_some() && !refused.moved);
+        assert!(
+            std::fs::read_to_string(&app)
+                .unwrap()
+                .contains("worktree_dir")
+        );
+        assert!(!paths.user_config_file().exists());
+        std::fs::remove_file(&app).unwrap();
+
+        // In the user file, but the location it would become is overridden by a variable.
+        std::fs::write(
+            paths.user_config_file(),
+            format!("[sessions]\nworktree_dir = '{}'\n", trees()),
+        )
+        .unwrap();
+        let overridden = [("IMPERIUM_WORKTREES__CUSTOM_PATH".to_string(), String::new())];
+        let refused = move_legacy_worktree_dir(&paths, overridden, false).unwrap();
+        assert!(refused.refused.unwrap().contains("worktrees.custom_path"));
+
+        // A project's own file is never merged, so it is never moved or written.
+        let project = tempfile::tempdir().unwrap();
+        let own = project.path().join(".imperium").join("config.toml");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        let text = format!("[sessions]\nworktree_dir = '{}'\n", trees());
+        std::fs::write(&own, &text).unwrap();
+        std::fs::remove_file(paths.user_config_file()).unwrap();
+        let nothing = move_legacy_worktree_dir(&paths, [], false).unwrap();
+        assert!(nothing.dir.is_none() && !nothing.moved);
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), text);
+    }
+
+    /// The user's report: a plain folder for `worktrees.custom_path` was refused with "must
+    /// contain {branch}, {session} or {task}". Both keys now go in either order, one
+    /// `config.set` each, and the folder is stored as given.
+    #[test]
+    fn a_custom_location_and_a_plain_folder_are_set_in_either_order() {
+        let folder = if cfg!(windows) {
+            r"D:\My Worktrees"
+        } else {
+            "/srv/My Worktrees"
+        };
+        let orders = [
+            [
+                ("worktrees.location", Json::from("custom")),
+                ("worktrees.custom_path", Json::from(folder)),
+            ],
+            [
+                ("worktrees.custom_path", Json::from(folder)),
+                ("worktrees.location", Json::from("custom")),
+            ],
+        ];
+        for order in orders {
+            let (_home, paths) = home();
+            for (key, value) in &order {
+                set_user_setting(&paths, key, value, [])
+                    .unwrap_or_else(|error| panic!("{key}: {error}"));
+            }
+            let settings = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
+            assert_eq!(settings.worktrees.custom_path, folder);
+            let effective = settings.worktrees.effective_location(&settings.sessions);
+            assert_eq!(effective.location, crate::WorktreeLocation::Custom);
+            assert_eq!(
+                effective.custom_path,
+                format!("{folder}/{{repo}}/{{branch}}")
+            );
+        }
     }
 }

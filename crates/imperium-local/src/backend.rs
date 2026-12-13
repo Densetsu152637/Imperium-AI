@@ -627,6 +627,20 @@ mod tests {
                 "{args:?}"
             );
         }
+        // With the user's own flag the spec carries their count (the settings parse it), and
+        // only their flag reaches the server.
+        let mut own = launch.clone();
+        own.extra_args = vec!["--n-cpu-moe".into(), "8".into()];
+        own.cpu_moe_layers = 8;
+        let args = own.args();
+        let flags: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| *arg == "--n-cpu-moe")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(flags.len(), 1, "only the user's own: {args:?}");
+        assert_eq!(args[flags[0] + 1], "8");
     }
 
     fn defaults() -> LlamaCppSettings {

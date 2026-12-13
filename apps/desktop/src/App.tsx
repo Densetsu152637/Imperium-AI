@@ -1818,7 +1818,7 @@ export function App() {
               : "Disconnected"}
         </span>
         <span className="spacer" />
-        <UpdateControl updates={updates} onOpen={() => setShowSettings(true)} />
+        <UpdateControl updates={updates} onOpen={() => { setSettingsRequest({ section: "updates" }); setShowSettings(true); }} />
         {morePanels.length > 0 && (
           <Menu
             label="More panels"

@@ -1229,20 +1229,21 @@ The rules and the daemon calls live in `plugins/model.ts` and `plugins/trust.ts`
 **Settings** (title bar, or Ctrl+,) opens a window with sections on the left and search across
 every setting:
 
-- **Imperium:** General (reopen where you left off, start imperium-core with the app), Appearance
+- **Imperium:** General (reopen where you left off), Appearance
   (theme, accent colour, interface, message, and code scale, line length, density, message font,
   reduce motion), Chat (send key, Markdown, code wrapping, following new output, the
   [push-to-talk](#attachments-and-voice-input-implemented) key),
   Notifications (sounds, a title badge, and system notifications; see
   [notifications](#notifications-implemented)), Panels (show or
-  hide each panel, reset the layout), Keyboard (the shortcuts, rebindable; see [rebindable shortcuts](#rebindable-shortcuts-implemented)), Daemon (start, stop, restart, log, keep
-  running), Updates (installed version with **Check for updates** and **Check and install**,
+  hide each panel, reset the layout), Keyboard (the shortcuts, rebindable; see [rebindable shortcuts](#rebindable-shortcuts-implemented)), Daemon (start imperium-core with the app; start, stop,
+  restart, log, keep running; and the daemon's own `daemon.*` network settings, so Daemon and
+  Network are one section), Updates (installed version with **Check for updates** and **Check and install**,
   channel, how often to check, and checking when the computer starts; see
   [desktop updates](11-ci-cd.md#desktop-updates); choosing the other channel and checking
   offers that channel's latest build even when its version number is lower: the section says
   which build it would install, notes when the number is older, and installs only after
   **Install** is pressed, and a channel with no release says so), and Connectors (opens the Connectors
-  window, with the MCP and plugin settings).
+  window; the `mcp.*` and `extensions.*` settings are here and nowhere else).
 - **Accent colours:** twelve, shown as a row of swatches in hue order (cyan, teal, green, lime,
   amber, orange, rose, magenta, violet, indigo, blue, silver); the chosen one is ringed.
 - **Layout:** every section uses the same rows, and every row starts on one left edge, the
@@ -1254,9 +1255,19 @@ every setting:
   under a setting use the same edge. Tables (Keyboard, the benchmark) start their first column
   on it. Inline loading, error, empty and warning states in a section use the shared `LoadingState`,
   `Notice` and `EmptyState`, left-aligned on the same edge rather than centred; the benchmark's model picker is a `Select`.
-- **Agent and daemon:** every setting the daemon exposes through `config.describe`, grouped by
-  section (models, local runtime, memory, workflow, web, media, isolation, GitHub, pets, phone,
-  resuming, network). *Personality* is a select of the personalities `personalities.list`
+- **Agent and daemon:** every setting the daemon exposes through `config.describe`, each in exactly
+  one pane. A key keeps its name and registry section (its first segment); the window maps
+  sections to panes, many to one (`SECTION_PANES` in `src/settings/sections.ts`, with per-key
+  overrides), and the sidebar, each pane and search all go through that map: Agents (`agents`,
+  `harness`, `context`, `limits`), Personality, Models (`models`, `routing`, `runtime`,
+  `hardware`), Knowledge (`knowledge`, and `routing.knowledge_model`), Memory, Workflow, Web and
+  browser, Media and voice (`media`, `voice`), Isolation, GitHub, Pets, Phone, Sessions
+  (`sessions`, `resume`, `attachments`, `terminal`) and Worktrees. `daemon.*` shows under
+  Daemon, `mcp.*` and `extensions.*` under Connectors, `permissions.*` under Permissions, `api.*`
+  in the API section's own controls, and `workspaces.root` under Data and storage. Search matches
+  a key's label, description, key and the label of the pane it shows in. The deprecated
+  `sessions.worktree_dir` shows in no pane (Settings → Worktrees offers to move it; see
+  [worktrees](14-projects-and-automation.md#worktrees)). *Personality* is a select of the personalities `personalities.list`
   returns, by name, with the default marked, local ones labelled, and None.
   Changes go to the user config file through `config.set` and apply when the daemon restarts
   (the window offers the restart), except Personality, which applies to new sessions at once.
@@ -1452,7 +1463,7 @@ it and when it resets.
 *Configuration file* section reports what the environment's own `.imperium/config.toml` changes
 (`environments.config`): the files read, whether the folder is in `mcp.trusted_projects`, what
 was applied, and what was refused. The new-session panel has an *Only this subfolder* field and a
-*Read-only* switch for an environment with a folder (both turn *Start in a worktree* off); a
+*Read-only* switch for an environment with a folder (both turn *Start in a new worktree* off); a
 read-only session is marked `[read-only]` in `imperium session list`
 ([14](14-projects-and-automation.md#narrowed-sessions-implemented)).
 
@@ -1522,8 +1533,8 @@ becomes an environment of its own, keeping the icon it had.
 or *SSH* with that runtime's fields (the image and an optional running container, the
 distribution, or the host), *Test*, which calls `environments.test_runtime` for the saved
 runtime and shows its answer in green or red (for example *Docker is running but image rust:1
-is not present; get it with: docker pull rust:1*), and the *Project worktrees* switch (on by default, disabled for a remote runtime), which opens the
-folders' [git worktrees](14-projects-and-automation.md#worktrees) to its sessions, and the *Worktrees folder* field beside it (empty uses the *Worktree folder* of Settings → Sessions; disabled for a remote runtime), where sessions of this environment started in a worktree, and its writer subagents, put theirs. They apply
+is not present; get it with: docker pull rust:1*), and the *Use the repositories' existing worktrees* switch (on by default, disabled for a remote runtime), which opens the
+folders' existing [git worktrees](14-projects-and-automation.md#worktrees) to its sessions and makes none, and the *Worktree folder override* field beside it, where sessions of this environment started in a new worktree, and its writer subagents, put theirs instead of the location in Settings → Worktrees (its placeholder shows that inherited location, from `worktrees.location`; with a remote runtime a notice says the override applies to this machine only, rather than dropping a typed folder). They apply
 with *Create* or *Save*. For a remote runtime the folders are paths inside it
 ([runtimes](14-projects-and-automation.md#runtimes-implemented)), typed in with *Add path*
 instead of the folder picker.
@@ -1553,7 +1564,7 @@ session's options under it, in the same footer row an open session uses: the *En
 (the selected one, else the first, pinned ones leading), the *Model* (the model table and local
 models, as in the [session footer](#environments-and-sessions-implemented); it starts on
 `models.default`, read with `config.describe`, and offers *No model* when none is configured),
-and *Start in a worktree*, shown only for a local environment with a folder inside a git
+and *Start in a new worktree* (it creates a new git worktree and branch for this session; `worktrees.mode` in Settings → Worktrees is the default for new sessions), shown only for a local environment with a folder inside a git
 repository (`environments.list` and `environments.changed` name those in `git`). Sending (Enter,
 or Ctrl+Enter, as set in Settings) creates the session with `session.create` (`environment_id`,
 `model`, `worktree`) and sends the message to it; the send button alone starts it without one.

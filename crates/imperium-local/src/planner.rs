@@ -12,6 +12,36 @@ use crate::scan::LocalModel;
 
 /// Compute buffers and runtime state llama.cpp needs beyond weights and KV cache.
 pub const RUNTIME_OVERHEAD_BYTES: u64 = 512 * 1024 * 1024;
+/// The fixed part of [`runtime_overhead`]: the GPU runtime's context and small buffers.
+pub const BASE_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Tokens llama.cpp computes in one step (`--ubatch-size`, its default), which sizes the logits
+/// buffer.
+const UBATCH_TOKENS: u64 = 512;
+/// Bytes of compute buffer per token of context per unit of embedding width: f32 working
+/// buffers that scale with the context (attention, the flash-attention tiles, the K and V views),
+/// counted twice to stay on the safe side.
+const CONTEXT_BUFFER_BYTES: u64 = 2 * 4;
+
+/// What llama.cpp needs beside the weights and the KV cache for a context of `context` tokens:
+/// a base, the logits of one step (`ubatch × vocabulary × 4` bytes), and buffers that grow with
+/// the context (`context × embedding × 8` bytes). It never plans below the flat
+/// [`RUNTIME_OVERHEAD_BYTES`], and is that flat figure when the header gives neither the
+/// embedding width nor the vocabulary. [`Footprint::calibrated`] corrects it per model and
+/// split from measurements.
+pub fn runtime_overhead(context: u64, embedding: Option<u64>, vocab: Option<u64>) -> u64 {
+    let (Some(embedding), Some(vocab)) = (embedding, vocab) else {
+        return RUNTIME_OVERHEAD_BYTES;
+    };
+    let logits = UBATCH_TOKENS.saturating_mul(vocab).saturating_mul(4);
+    let buffers = context
+        .saturating_mul(embedding)
+        .saturating_mul(CONTEXT_BUFFER_BYTES);
+    BASE_OVERHEAD_BYTES
+        .saturating_add(logits)
+        .saturating_add(buffers)
+        .max(RUNTIME_OVERHEAD_BYTES)
+}
+
 /// Assumed when a header lacks what the KV estimate needs: a fifth of the weights.
 pub(crate) const UNKNOWN_KV_FRACTION: f64 = 0.2;
 /// Layers assumed for a model whose header has not been read (one not downloaded yet), so a
@@ -192,7 +222,11 @@ impl Footprint {
                 .and_then(|layers| u32::try_from(layers).ok()),
             max_gpu_layers: launch.max_gpu_layers,
             draft: DraftMemory::default(),
-            overhead_bytes: RUNTIME_OVERHEAD_BYTES,
+            overhead_bytes: runtime_overhead(
+                u64::from(launch.pool_tokens),
+                model.info.embedding_length,
+                model.info.vocab_size,
+            ),
             experts: Experts::of_info(&model.info, launch.cpu_moe_layers),
         }
     }
@@ -508,6 +542,63 @@ mod tests {
             draft: DraftMemory::default(),
             overhead_bytes: RUNTIME_OVERHEAD_BYTES,
         }
+    }
+
+    #[test]
+    fn the_runtime_overhead_grows_with_the_context_and_never_falls_below_the_flat_figure() {
+        // Without the embedding width or the vocabulary: the flat figure.
+        assert_eq!(
+            runtime_overhead(131_072, None, Some(1)),
+            RUNTIME_OVERHEAD_BYTES
+        );
+        assert_eq!(
+            runtime_overhead(131_072, Some(4096), None),
+            RUNTIME_OVERHEAD_BYTES
+        );
+        // A small context of a small model: the flat figure is the floor.
+        assert_eq!(
+            runtime_overhead(1024, Some(1024), Some(32_000)),
+            RUNTIME_OVERHEAD_BYTES
+        );
+        // An 8B model (4096 wide, 128K vocabulary): 256 MiB, 250 MiB of logits, and 8 bytes per
+        // token per width unit of context.
+        let at = |context| runtime_overhead(context, Some(4096), Some(128_256));
+        assert_eq!(
+            at(32_768),
+            BASE_OVERHEAD_BYTES + 512 * 128_256 * 4 + 32_768 * 4096 * 8
+        );
+        assert!(
+            at(131_072) > 4 * at(32_768) / 2,
+            "it grows with the context"
+        );
+        // And a model's footprint takes it at its pool.
+        let mut model = crate::scan::LocalModel {
+            id: "m".into(),
+            path: "m.gguf".into(),
+            parts: 1,
+            size_bytes: 4 * GIB,
+            info: crate::gguf::GgufInfo {
+                block_count: Some(32),
+                embedding_length: Some(4096),
+                head_count: Some(32),
+                head_count_kv: Some(8),
+                vocab_size: Some(128_256),
+                ..crate::gguf::GgufInfo::default()
+            },
+            mmproj: None,
+            repo: None,
+            format: crate::scan::Format::Gguf,
+        };
+        let launch = |pool_tokens| launch(1, pool_tokens, "f16", "f16");
+        assert_eq!(
+            Footprint::of(&model, &launch(32_768)).overhead_bytes,
+            at(32_768)
+        );
+        model.info.vocab_size = None;
+        assert_eq!(
+            Footprint::of(&model, &launch(32_768)).overhead_bytes,
+            RUNTIME_OVERHEAD_BYTES
+        );
     }
 
     #[test]
