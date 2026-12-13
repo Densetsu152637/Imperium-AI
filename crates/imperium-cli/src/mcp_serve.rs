@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod models;
+mod workspace;
 
 use crate::mcp_bridge::{Bridge, BridgeOptions};
 use imperium_client::{Client, ClientError};
@@ -172,6 +173,8 @@ pub(crate) struct Hub {
     download: Arc<Mutex<Option<String>>>,
     /// Sessions this connection started: the only ones whose files it may read.
     started: Arc<Mutex<HashSet<String>>>,
+    /// The model `create_environment` was given, per environment id, for `start_session`.
+    env_models: Arc<Mutex<HashMap<String, String>>>,
 }
 
 /// The reply text of a session, handed to each wait that streams it.
@@ -222,6 +225,7 @@ impl Hub {
             options,
             download: Arc::new(Mutex::new(None)),
             started: Arc::new(Mutex::new(HashSet::new())),
+            env_models: Arc::new(Mutex::new(HashMap::new())),
         };
         let pump = tokio::spawn(pump(client, receiver, link, reconnect));
         (hub, pump)
@@ -841,10 +845,15 @@ async fn run_tool(
         "respond_permission" => respond_permission(hub, args).await,
         "answer_questions" => answer_questions(hub, args).await,
         "stop_session" => stop_session(hub, args).await,
-        other => match models::run(hub, other, args).await {
-            Some(result) => result,
-            None => Err(format!("unknown tool {other}")),
-        },
+        other => {
+            if let Some(result) = models::run(hub, other, args).await {
+                return result;
+            }
+            match workspace::run(hub, other, args).await {
+                Some(result) => result,
+                None => Err(format!("unknown tool {other}")),
+            }
+        }
     }
 }
 
@@ -999,6 +1008,15 @@ async fn start_session(
         (Some(_), Some(_)) => return Err("give environment or project_dir, not both".into()),
         (Some(name), None) => {
             let id = resolve_environment(hub, name).await?;
+            let remembered = hub
+                .env_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .cloned();
+            if let (Some(model), None) = (remembered, text_arg(args, "model")) {
+                params.insert("model".into(), json!(model));
+            }
             params.insert("environment_id".into(), json!(id));
         }
         (None, Some(dir)) => {
@@ -1926,6 +1944,7 @@ fn tools() -> Vec<Value> {
     ]
     .into_iter()
     .chain(models::tools())
+    .chain(workspace::tools())
     .collect()
 }
 

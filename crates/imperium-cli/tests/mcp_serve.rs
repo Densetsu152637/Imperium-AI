@@ -1911,6 +1911,9 @@ async fn model_tools_are_listed_and_the_spending_ones_are_off_by_default() {
         "remove_model",
         "set_default_model",
         "runtime_status",
+        "create_environment",
+        "list_session_files",
+        "read_session_file",
     ] {
         assert!(
             names.iter().any(|n| n == expected),
@@ -2090,4 +2093,96 @@ async fn a_model_is_found_downloaded_and_removed_through_the_harness() {
             .join("data/models/acme/tiny-GGUF/tiny-Q4_K_M.gguf")
             .exists()
     );
+}
+
+#[tokio::test]
+async fn session_files_are_shown_only_to_the_connection_that_started_the_session() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("notes.txt"), "remember the milk\n").unwrap();
+    std::fs::create_dir(project.path().join("src")).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with(
+        &CONFIG.replace("{URL}", "http://127.0.0.1:9/v1"),
+        data.path(),
+    ))
+    .await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut other = initialized(Harness::start(&endpoint).await).await;
+
+    let created = harness
+        .ok(
+            "create_environment",
+            json!({"name": "Files test",
+                   "folders": [project.path().to_string_lossy()],
+                   "model": "fake:other"}),
+        )
+        .await;
+    assert_eq!(created["model"], "fake:other");
+    let started = harness
+        .ok("start_session", json!({"environment": "Files test"}))
+        .await;
+    assert_eq!(started["model"], "fake:other", "{started}");
+    let session = started["session_id"].clone();
+
+    let listed = harness
+        .ok("list_session_files", json!({"session_id": session}))
+        .await;
+    let names: Vec<_> = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["src", "notes.txt"], "{listed}");
+    assert!(
+        listed["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|root| root["kind"] != "scratch")
+    );
+    let read = harness
+        .ok(
+            "read_session_file",
+            json!({"session_id": session, "path": "notes.txt"}),
+        )
+        .await;
+    let text = read["text"].as_str().unwrap();
+    assert!(text.contains("trust=\"untrusted\"") && text.contains("remember the milk"));
+    let partial = harness
+        .ok(
+            "read_session_file",
+            json!({"session_id": session, "path": "notes.txt", "max_bytes": 4}),
+        )
+        .await;
+    assert_eq!(partial["truncated"], true, "{partial}");
+    assert!(!partial["text"].as_str().unwrap().contains("milk"));
+    for bad in ["../notes.txt", "/etc/passwd", "C:/Windows/win.ini"] {
+        let (failed, _) = harness
+            .tool(
+                "read_session_file",
+                json!({"session_id": session, "path": bad}),
+            )
+            .await;
+        assert!(failed, "{bad}");
+    }
+    // Another connection did not start it, so it is refused there.
+    let (failed, error) = other
+        .tool("list_session_files", json!({"session_id": session}))
+        .await;
+    assert!(failed);
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .contains("not started by this"),
+        "{error}"
+    );
+    let (failed, _) = other
+        .tool(
+            "read_session_file",
+            json!({"session_id": session, "path": "notes.txt"}),
+        )
+        .await;
+    assert!(failed);
 }
