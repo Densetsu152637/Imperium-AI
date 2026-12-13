@@ -213,11 +213,23 @@ fn a_fork_loop_is_gone_after_end_within_the_bound() {
     let begun = Instant::now();
     let pty = Pty::spawn(spec(SHELL, &["-c", script], dir.path())).unwrap();
     assert!(
-        begun.elapsed() < Duration::from_secs(2),
+        begun.elapsed() < BOUND / 2,
         "spawning a fork loop took {:?}",
         begun.elapsed()
     );
     let supervisor = pty.pid().unwrap();
+    // The walk settled: with a unit, no descendant of the supervisor sits outside its cgroup (a
+    // walk that gave up would have refused the spawn).
+    let cgroup_of = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+    let unit_cgroup = cgroup_of(supervisor).expect("the supervisor's cgroup");
+    for member in session_members(supervisor) {
+        if let Some(own) = cgroup_of(member) {
+            assert_eq!(
+                own, unit_cgroup,
+                "process {member} is outside the terminal's unit"
+            );
+        }
+    }
     wait_until("the loop to be forking", || {
         session_members(supervisor).len() > 20
     });

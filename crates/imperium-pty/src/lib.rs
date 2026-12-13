@@ -830,6 +830,10 @@ impl Pty {
             if let Some(unit) = &unit {
                 unit.stop();
             }
+            // With no unit, this kill takes the supervisor before it walks its descendants, so
+            // what left the session (a `setsid` job) is left to the session sweep in `run`. A
+            // terminal that could not start its threads is out of tasks, and a supervisor ending
+            // its tree needs tasks of its own, so the kill comes first.
             if let Some(mut child) = lock(&child).take() {
                 let _ = child.kill();
                 let _ = child.wait();

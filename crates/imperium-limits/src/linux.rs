@@ -10,8 +10,8 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
-    path::Path,
     os::fd::OwnedFd,
+    path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -192,22 +192,29 @@ impl Limits {
                 // still outside it is moved (and followed). A fork loop therefore adds nothing
                 // after the first pass; the pass and time caps are a backstop for a process
                 // that keeps leaving the unit.
-                let started = std::time::Instant::now();
-                for _ in 0..ADOPT_PASSES {
-                    let before = moved.len();
+                let converged = converge(ADOPT_PASSES, ADOPT_WALK, || {
+                    let mut grew = false;
                     for (&child, stat) in &proc_table() {
                         if moved.contains(&stat.ppid)
                             && !moved.contains(&child)
                             && !in_cgroup(child, &unit.path)
                         {
                             moved.insert(child);
+                            grew = true;
                             // It may have exited since the listing.
                             let _ = unit.join(child);
                         }
                     }
-                    if moved.len() == before || started.elapsed() > ADOPT_WALK {
-                        break;
-                    }
+                    grew
+                });
+                // Fail closed: descendants left outside the unit would escape its kill and caps.
+                if !converged {
+                    return Err(LimitError {
+                        stage: "adopt",
+                        message: format!(
+                            "the processes of {raw} did not settle into their unit within                              {ADOPT_PASSES} passes or {ADOPT_WALK:?}"
+                        ),
+                    });
                 }
                 Kind::Cgroup(unit)
             }
@@ -698,6 +705,24 @@ const ADOPT_PASSES: usize = 8;
 /// The longest that walk lasts.
 const ADOPT_WALK: Duration = Duration::from_secs(1);
 
+/// Runs `pass` (true when it moved a process) until one moves nothing: `true`. `false` when
+/// `passes` or `budget` ran out first, the last pass still having moved something.
+fn converge(passes: usize, budget: Duration, mut pass: impl FnMut() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    for _ in 0..passes {
+        if !pass() {
+            return true;
+        }
+        if started.elapsed() > budget {
+            return false;
+        }
+    }
+    false
+}
+
+/// The cgroup2 mount.
+const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+
 /// Whether `pid` is in the cgroup at `unit` (a process that is gone is not).
 fn in_cgroup(pid: i32, unit: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
@@ -706,7 +731,7 @@ fn in_cgroup(pid: i32, unit: &Path) -> bool {
     text.lines()
         .find_map(|line| line.strip_prefix("0::"))
         .map(|rel| rel.trim().trim_start_matches('/'))
-        .is_some_and(|rel| !rel.is_empty() && unit.ends_with(rel))
+        .is_some_and(|rel| !rel.is_empty() && Path::new(CGROUP_MOUNT).join(rel) == unit)
 }
 
 /// Every process on the machine, by id.
@@ -755,6 +780,28 @@ fn memory_of(pid: i32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tree three levels deep takes three passes to move and a fourth to see it is done.
+    #[test]
+    fn a_walk_that_runs_out_of_passes_does_not_converge() {
+        let deeper = |levels: &mut u32| {
+            let grew = *levels > 0;
+            *levels = levels.saturating_sub(1);
+            grew
+        };
+        let mut levels = 3;
+        assert!(!converge(1, Duration::from_secs(5), || deeper(&mut levels)));
+        let mut levels = 3;
+        assert!(converge(4, Duration::from_secs(5), || deeper(&mut levels)));
+        // A walk that never stops is cut by its time budget too.
+        assert!(!converge(usize::MAX, Duration::ZERO, || true));
+    }
+
+    #[test]
+    fn a_process_is_in_a_cgroup_only_by_its_exact_path() {
+        let me = i32::try_from(std::process::id()).unwrap();
+        assert!(!in_cgroup(me, Path::new("/sys/fs/cgroup/no/such/unit")));
+    }
 
     #[test]
     fn session_names_are_cleaned() {
