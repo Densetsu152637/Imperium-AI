@@ -1460,8 +1460,11 @@ memory were smaller.
 The budget is the free VRAM and the available RAM less `runtime.llamacpp.ram_headroom_mb`,
 measured at start and again every 30 s by the [residency
 controller](#residency-controller-implemented) (VRAM always, RAM while no model is loaded);
-loaded models reserve what the planner estimated (the runtime overhead starts at 512 MiB and
-is [calibrated](#memory-estimate-calibration-implemented)). `backend = "auto"` picks `cuda13` for an NVIDIA driver of the
+loaded models reserve what the planner estimated. The runtime overhead beside the weights and
+the KV cache grows with the context: 256 MiB, the logits of one 512-token step
+(`512 × vocabulary × 4` bytes) and buffers of `context × embedding width × 8` bytes, from the
+GGUF header, never below 512 MiB (and 512 MiB when the header gives neither the width nor the
+vocabulary). It is [calibrated](#memory-estimate-calibration-implemented) per model and split. `backend = "auto"` picks `cuda13` for an NVIDIA driver of the
 580 series or newer, `cuda12` for older drivers, `vulkan` for an AMD or Intel GPU, `metal` on
 Apple Silicon, and `cpu` otherwise; set `rocm` explicitly.
 
