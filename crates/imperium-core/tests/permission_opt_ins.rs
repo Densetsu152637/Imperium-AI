@@ -100,8 +100,17 @@ fn the_opt_in_settings_are_off_and_only_the_user_turns_them_on() {
         try_call(&mut user, "config.set", json!({"key": key, "value": true}))
             .unwrap_or_else(|error| panic!("{key}: {}", error.message));
     }
-    let permissions = &state.settings().permissions;
-    assert!(permissions.read_only_commands);
-    assert!(permissions.check_redirect_targets);
-    assert!(permissions.accept_edits_commands);
+    // Saved to the user's file, which the daemon reads back when it reloads its settings.
+    let saved =
+        std::fs::read_to_string(imperium_config::Paths::under(home.path()).user_config_file())
+            .unwrap();
+    let saved: toml::Table = saved.parse().unwrap();
+    for key in KEYS {
+        let name = key.strip_prefix("permissions.").unwrap();
+        assert_eq!(
+            saved["permissions"][name].as_bool(),
+            Some(true),
+            "{key}: {saved}"
+        );
+    }
 }
