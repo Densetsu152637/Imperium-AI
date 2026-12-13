@@ -2832,3 +2832,62 @@ async fn the_run_folder_goes_when_the_client_stops_mid_run() {
     }
     assert!(!copy.exists(), "{} outlived the run", copy.display());
 }
+
+async fn wait_until_gone(copy: &std::path::Path, seconds: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    while copy.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(!copy.exists(), "{} outlived the run", copy.display());
+}
+
+#[tokio::test]
+async fn the_run_folder_goes_when_the_client_is_killed_mid_command() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = commands_endpoint(&["pwd", "sleep 60"]).await;
+    let list = run_args("Wait.", workspace.path(), &url, &["--json"]);
+    let mut client = daemon.client().await;
+    let runner = tokio::spawn(async move {
+        let _ = run(&mut client, args(&list)).await;
+    });
+    // The second request carries `pwd`'s result: `sleep 60` is about to run, or running.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(seen.lock().unwrap().len() >= 2, "the run never got going");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let copy = copy_from(&command_result(&seen, 0));
+    assert!(copy.exists());
+    // The client goes without a word: its connection closes.
+    runner.abort();
+    let _ = runner.await;
+    wait_until_gone(&copy, 20).await;
+}
+
+#[tokio::test]
+async fn a_deadline_stops_a_command_that_is_still_writing_before_the_copy_is_read() {
+    if !throwaway_or_skip() {
+        return;
+    }
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = commands_endpoint(&["pwd", "while :; do echo x >> grow.txt; done"]).await;
+    let outcome = daemon
+        .run(&run_args(
+            "Write forever.",
+            workspace.path(),
+            &url,
+            &["--json", "--timeout-s", "4"],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(out["exit_reason"], "timeout", "{out:#}");
+    assert!(out["sandbox"]["error"].is_null(), "{out:#}");
+    let copy = copy_from(&command_result(&seen, 0));
+    wait_until_gone(&copy, 20).await;
+}

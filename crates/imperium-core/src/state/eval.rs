@@ -124,10 +124,11 @@ impl DaemonState {
                 let Some(session) = session.upgrade() else {
                     return;
                 };
-                // Its commands stop and the copy is read back before the end is recorded.
+                // The session stops first, then its commands (the one running too) are killed
+                // and waited for, then the copy is read back, all before the end is recorded.
+                session.stop();
                 run.end_sandbox(&session);
                 run.mark_timeout();
-                session.stop();
                 let id = session.id().to_string();
                 drop(session);
                 tokio::time::sleep(EVAL_GRACE).await;

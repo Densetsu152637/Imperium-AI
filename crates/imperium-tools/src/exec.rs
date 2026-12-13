@@ -134,8 +134,18 @@ pub(crate) async fn run_command(
         scope,
         workspace.owner(),
     )?;
-    let output =
-        caps::run_with(process, spec, None, timeout, container.map(|run| run.guard)).await?;
+    // Counted while it runs, so ending a throwaway sandbox halts it first.
+    let foreground = workspace.processes().foreground();
+    let output = caps::run_with(
+        process,
+        spec,
+        None,
+        timeout,
+        container.map(|run| run.guard),
+        Some(&foreground),
+    )
+    .await?;
+    drop(foreground);
     if let Some(lingering) = output.lingering {
         workspace.processes().keep(lingering);
     }

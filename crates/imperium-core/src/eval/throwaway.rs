@@ -85,6 +85,8 @@ pub(crate) fn status(
 pub(crate) struct State {
     /// The `sandbox` block: set when the session is made, completed at the end.
     status: Option<EvalSandbox>,
+    /// The caller's workspace the copy was made from (none for a run in Home).
+    original: Option<PathBuf>,
     /// The run folder with its copy, until the run ends or the session goes.
     prepared: Option<Prepared>,
     /// What the session's commands are built with.
@@ -252,6 +254,7 @@ impl State {
             .collect();
         self.status = Some(status);
         self.apply = options.apply && making.workspace.is_some();
+        self.original = making.workspace.map(Path::to_path_buf);
         self.disk_total = Some(start.bytes.saturating_add(disk_cap));
         self.prepared = Some(prepared);
         self.tier = Some(tier.clone());
@@ -263,6 +266,11 @@ impl State {
         self.tier
             .as_ref()
             .map(|tier| tier.workspace().to_path_buf())
+    }
+
+    /// The caller's workspace the copy was made from.
+    pub(crate) fn original_folder(&self) -> Option<PathBuf> {
+        self.original.clone()
     }
 
     /// What the session's commands are built with.

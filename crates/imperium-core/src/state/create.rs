@@ -485,8 +485,21 @@ impl DaemonState {
             // session's only folder); the environment's path grants, which name host folders,
             // do not apply there (its read grants are the run's own `--sandbox-read`).
             if let Some(tier) = eval.run.sandbox_tier() {
+                // Rules naming the original's paths (`Read(/abs/orig/secrets/**)`) cover the
+                // copy too: the session's folder is the copy.
+                let mut permissions = workspace.permissions().clone();
+                if let Some(original) = eval.run.sandbox_original() {
+                    let mut from = vec![original.display().to_string()];
+                    if let Ok(real) = original.canonicalize() {
+                        from.push(real.display().to_string());
+                    }
+                    let from: Vec<&str> = from.iter().map(String::as_str).collect();
+                    permissions = permissions
+                        .with_paths_mirrored(&from, &tier.workspace().display().to_string());
+                }
                 workspace = workspace
                     .without_grants()
+                    .with_permissions(permissions)
                     .with_sandbox(imperium_tools::Sandbox::Throwaway(tier));
             }
             // A remote runtime's folders are reached only through its client, a process on

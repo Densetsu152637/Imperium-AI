@@ -419,13 +419,7 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     if !setup.options.sandbox_options.is_default()
         && !imperium_protocol::methods::runs_eval_sandboxes(protocol)
     {
-        bail!(
-            "the daemon speaks protocol {}.{}, older than {}.{}, and does not read the              --sandbox-* options: restart or upgrade the daemon",
-            protocol.major,
-            protocol.minor,
-            imperium_protocol::methods::EVAL_SANDBOX_RUN_PROTOCOL.major,
-            imperium_protocol::methods::EVAL_SANDBOX_RUN_PROTOCOL.minor
-        );
+        bail!(old_daemon_message(protocol));
     }
     // A daemon older than Ratio harnesses drops `harness` and `model_aliases` unread and runs the
     // native loop, which the run would report and score as the harness: refused here.
@@ -616,6 +610,17 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     Ok(Outcome { json, code })
 }
 
+/// Why `--sandbox-*` options are refused on a daemon speaking `protocol`.
+fn old_daemon_message(protocol: imperium_protocol::ProtocolVersion) -> String {
+    format!(
+        "the daemon speaks protocol {}.{}, older than {}.{}, and does not read the          --sandbox-* options: restart or upgrade the daemon",
+        protocol.major,
+        protocol.minor,
+        imperium_protocol::methods::EVAL_SANDBOX_RUN_PROTOCOL.major,
+        imperium_protocol::methods::EVAL_SANDBOX_RUN_PROTOCOL.minor
+    )
+}
+
 /// `--sandbox-*`: grants made absolute here (the daemon checks them against the floor), and each
 /// `--sandbox-env` variable with this shell's value (one this shell does not have is not passed).
 fn sandbox_options(args: &RunArgs) -> anyhow::Result<EvalSandboxOptions> {
@@ -628,6 +633,17 @@ fn sandbox_options(args: &RunArgs) -> anyhow::Result<EvalSandboxOptions> {
                 .map(|path| path.display().to_string())
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    // The key of the run's own endpoint is the daemon's call to make and never the commands'.
+    if let Some(key) = &args.api_key_env
+        && args
+            .sandbox_env
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(key))
+    {
+        bail!(
+            "--sandbox-env {key} is the variable --api-key-env reads the endpoint's key from:              a command in the sandbox does not get it"
+        );
+    }
     let env = args
         .sandbox_env
         .iter()
@@ -1254,5 +1270,52 @@ mod tests {
         );
         assert!(split_model("http://h/v1", None).is_err());
         assert!(split_model("ftp://h#m", None).is_err());
+    }
+
+    #[test]
+    fn the_old_daemon_refusal_reads_as_one_sentence() {
+        let old = imperium_protocol::ProtocolVersion {
+            major: 0,
+            minor: 90,
+        };
+        let required = imperium_protocol::methods::EVAL_SANDBOX_RUN_PROTOCOL;
+        assert_eq!(
+            old_daemon_message(old),
+            format!(
+                "the daemon speaks protocol 0.90, older than {}.{}, and does not read the                  --sandbox-* options: restart or upgrade the daemon",
+                required.major, required.minor
+            )
+        );
+    }
+
+    fn parsed(extra: &[&str]) -> RunArgs {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            run: RunArgs,
+        }
+        let mut argv = vec![
+            "x",
+            "--headless",
+            "--task",
+            "t",
+            "--workspace",
+            ".",
+            "--root-model",
+            "http://h/v1#m",
+        ];
+        argv.extend_from_slice(extra);
+        <Cli as clap::Parser>::try_parse_from(argv).unwrap().run
+    }
+
+    #[test]
+    fn the_endpoint_key_variable_is_not_passed_to_commands() {
+        let args = parsed(&["--api-key-env", "LLM_CRED", "--sandbox-env", "llm_cred"]);
+        let error = sandbox_options(&args).unwrap_err().to_string();
+        assert!(error.contains("--sandbox-env llm_cred"), "{error}");
+        assert!(error.contains("--api-key-env"), "{error}");
+        // Another variable is still passed.
+        let args = parsed(&["--api-key-env", "LLM_CRED", "--sandbox-env", "OTHER_VAR"]);
+        assert!(sandbox_options(&args).is_ok());
     }
 }

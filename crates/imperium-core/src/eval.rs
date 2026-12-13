@@ -669,6 +669,11 @@ impl EvalRun {
         self.throwaway_state().copy_folder()
     }
 
+    /// The workspace the run's copy was made from, when it has a throwaway sandbox.
+    pub(crate) fn sandbox_original(&self) -> Option<std::path::PathBuf> {
+        self.throwaway_state().original_folder()
+    }
+
     /// The tier the session's commands run under, when it has a throwaway sandbox.
     pub(crate) fn sandbox_tier(&self) -> Option<imperium_tools::Throwaway> {
         self.throwaway_state().tier()
@@ -694,15 +699,18 @@ impl EvalRun {
         let weak = Arc::downgrade(session);
         let run = Arc::downgrade(self);
         self.throwaway_state().watch_disk(move || {
+            // Commands first (the running one too): the end is recorded, and the copy may then
+            // be read back, only once nothing writes it.
+            if let Some(session) = weak.upgrade() {
+                session.stop();
+                session.stop_processes_now();
+            }
             if let Some(run) = run.upgrade() {
                 let mut progress = run.progress.lock().unwrap_or_else(PoisonError::into_inner);
                 progress.ended.get_or_insert(EvalEnd {
                     reason: "limit".into(),
                     message: Some("the run folder grew past its disk cap".into()),
                 });
-            }
-            if let Some(session) = weak.upgrade() {
-                session.stop();
             }
         });
     }

@@ -192,6 +192,55 @@ impl Permissions {
         }
     }
 
+    /// The same rules with each deny or ask rule whose absolute pattern names a path under
+    /// `from` repeated for the same path under `to`: the session works in a copy of `from`, and
+    /// a rule written for the original must cover the copy as well. Allow rules are not
+    /// repeated (the copy gets no more freedom than the original).
+    pub fn with_paths_mirrored(self, from: &[&str], to: &str) -> Self {
+        let normal = |path: &str| path.replace('\\', "/").trim_end_matches('/').to_string();
+        let to = normal(to);
+        let from: Vec<String> = from.iter().map(|path| normal(path)).collect();
+        let fold = cfg!(windows);
+        let mut mirrored = Vec::new();
+        let all = self
+            .global
+            .get()
+            .into_iter()
+            .chain(self.environment.get())
+            .chain(self.fixed.iter().cloned());
+        for rule in all {
+            if rule.action == RuleAction::Allow {
+                continue;
+            }
+            let pattern = expand_home(&rule.pattern).replace('\\', "/");
+            if !is_absolute_pattern(pattern.trim()) {
+                continue;
+            }
+            let pattern = pattern.trim();
+            for root in &from {
+                let Some(head) = pattern.get(..root.len()) else {
+                    continue;
+                };
+                let same = if fold {
+                    head.eq_ignore_ascii_case(root)
+                } else {
+                    head == root
+                };
+                let rest = &pattern[root.len()..];
+                if same && (rest.is_empty() || rest.starts_with('/')) {
+                    mirrored.push(PermissionRule {
+                        pattern: format!("{to}{rest}"),
+                        ..rule.clone()
+                    });
+                    break;
+                }
+            }
+        }
+        let mut fixed = self.fixed;
+        fixed.extend(mirrored);
+        Permissions { fixed, ..self }
+    }
+
     /// The same rules, starting in `mode` (a handle of its own, not shared with `self`).
     pub fn with_mode(self, mode: PermissionMode) -> Self {
         Permissions {
@@ -1823,6 +1872,38 @@ mod tests {
     }
 
     use RuleAction::{Allow, Ask, Deny};
+
+    #[test]
+    fn a_deny_on_an_original_path_covers_the_copy_but_an_allow_does_not_travel() {
+        let rules = Permissions::new(
+            SharedRules::new(vec![
+                rule("read_file", "/orig/secrets/**", Deny),
+                rule("read_file", "/orig/ask.txt", Ask),
+                rule("read_file", "/orig/open/**", Allow),
+                rule("read_file", "/elsewhere/x", Deny),
+                rule("read_file", "/orig-other/x", Deny),
+            ]),
+            SharedRules::default(),
+        )
+        .with_paths_mirrored(&["/orig"], "/copy");
+        let target = |p: &str| path(p, Some("rel"));
+        assert_eq!(
+            rules.evaluate("read_file", &target("/copy/secrets/key")),
+            Some(Deny)
+        );
+        assert_eq!(
+            rules.evaluate("read_file", &target("/copy/ask.txt")),
+            Some(Ask)
+        );
+        assert_eq!(rules.evaluate("read_file", &target("/copy/open/a")), None);
+        assert_eq!(rules.evaluate("read_file", &target("/copy/x")), None);
+        assert_eq!(rules.evaluate("read_file", &target("/copy-other/x")), None);
+        // The original's own rules stand.
+        assert_eq!(
+            rules.evaluate("read_file", &target("/orig/secrets/key")),
+            Some(Deny)
+        );
+    }
 
     #[test]
     fn fixed_rules_add_to_the_users_rules_and_never_weaken_them() {

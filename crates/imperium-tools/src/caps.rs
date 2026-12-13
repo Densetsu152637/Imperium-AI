@@ -1313,7 +1313,7 @@ pub async fn run_capped(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<CappedOutput, ToolError> {
-    run_with(command, spec, stdin, timeout, None).await
+    run_with(command, spec, stdin, timeout, None, None).await
 }
 
 pub(crate) async fn run_with(
@@ -1322,7 +1322,13 @@ pub(crate) async fn run_with(
     stdin: Option<&[u8]>,
     timeout: Duration,
     container: Option<ContainerGuard>,
+    foreground: Option<&crate::processes::Foreground>,
 ) -> Result<CappedOutput, ToolError> {
+    // Registered before the command starts, so a halt sent meanwhile is not missed.
+    let mut notified = std::pin::pin!(foreground.map(crate::processes::Foreground::halted));
+    if let Some(notified) = notified.as_mut().as_pin_mut() {
+        notified.enable();
+    }
     let mut capped = Capped::spawn(command, spec, stdin.is_some(), container)?;
     if let (Some(bytes), Some(mut pipe)) = (stdin, capped.stdin.take()) {
         // A command that exits without reading its input is not an error.
@@ -1331,7 +1337,21 @@ pub(crate) async fn run_with(
     }
     let out = Reader::start(capped.stdout.take());
     let err = Reader::start(capped.stderr.take());
-    let outcome = match tokio::time::timeout(timeout, capped.wait()).await {
+    let halted = async {
+        match notified.as_mut().as_pin_mut() {
+            Some(notified) => notified.await,
+            None => std::future::pending().await,
+        }
+    };
+    let outcome = tokio::select! {
+        () = halted => {
+            // The run's folder is about to be read back or deleted: nothing may write it.
+            capped.kill().await;
+            out.task.abort();
+            err.task.abort();
+            return Err(ToolError::Io("stopped: the run ended".into()));
+        }
+        outcome = tokio::time::timeout(timeout, capped.wait()) => match outcome {
         Ok(outcome) => outcome,
         Err(_) => {
             // The whole tree, and a container's guard then removes the container.
@@ -1340,6 +1360,7 @@ pub(crate) async fn run_with(
             err.task.abort();
             return Err(ToolError::Timeout(timeout.as_secs()));
         }
+        },
     };
     let drain = DRAIN.min(timeout);
     let stdout = out.finish(drain).await;
@@ -1618,12 +1639,46 @@ mod tests {
         let scope = CapScope::default();
         let spec = RunSpec::new(CapClass::Command, "echo", &scope, None);
         let command = crate::shell("echo hi");
-        let output = run_with(command, spec, None, Duration::from_secs(30), None)
+        let output = run_with(command, spec, None, Duration::from_secs(30), None, None)
             .await
             .unwrap();
         assert_eq!(output.code, Some(0));
         assert!(String::from_utf8_lossy(&output.stdout).contains("hi"));
         assert!(output.limited.is_none());
         assert!(output.leftovers.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_everything_now_halts_a_foreground_command_and_waits_for_it() {
+        let processes = crate::processes::Processes::default();
+        let foreground = processes.foreground();
+        let task = tokio::spawn(async move {
+            let scope = CapScope::default();
+            let spec = RunSpec::new(CapClass::Command, "sleep", &scope, None);
+            let command = crate::shell("sleep 30");
+            run_with(
+                command,
+                spec,
+                None,
+                Duration::from_secs(60),
+                None,
+                Some(&foreground),
+            )
+            .await
+            .map(|_| ())
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stopper = processes.clone();
+        let started = std::time::Instant::now();
+        tokio::task::spawn_blocking(move || stopper.stop_all_now())
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(8));
+        // It was stopped by the halt, not by running out its time, and it is gone.
+        match task.await.unwrap() {
+            Err(ToolError::Io(text)) => assert!(text.contains("the run ended"), "{text}"),
+            other => panic!("{other:?}"),
+        }
     }
 }
