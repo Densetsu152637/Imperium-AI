@@ -681,7 +681,8 @@ is the Consul escalation workflow, whose content is the harnesses', not the engi
   it when it starts, like the rest of the configuration.
 - **Rejections** are counted per subagent task within one root turn, one `agent_rejected` event
   each (`task_id`, `kind`, `count`, `threshold`, protocol 0.108), and only for the kinds the
-  user listed. `approval_declined`: the user declined an approval the task asked for.
+  user listed. `approval_declined`: a person declined an approval the task asked for (an approval that timed
+  out, such as a program's time for approvals running out, is not a decline).
   `tool_failed`: a tool of the task ran and returned an error status; a call that never ran (a
   rule, the profile, a hook or bad arguments refused it) and a command's exit code (a failing
   test run, `grep` finding nothing) are not rejections. `critic_rejected`: a critic the engine
@@ -707,7 +708,10 @@ is the Consul escalation workflow, whose content is the harnesses', not the engi
   harnesses as subagents are RH-6); the independent critic of the takeover's result, the caps
   (per turn, per session, a token cap), the hand-back and question cards, a stable task lineage
   across a respawn with the same brief, journal replay of counts, the headless `escalation`
-  JSON and the client views.
+  JSON and the client views. Also deferred: the binding to a user-pinned policy pack (N3); the
+  profile is bound by name only. The once-per-task flag is in memory only, so a daemon restart or
+  a resumed session can take the same task over again (N2 owns persistence). `spawn_agent` offers
+  its `critiques` argument only while escalation is bound.
 
 ### Knowledge agents (implemented)
 

@@ -7,9 +7,9 @@
 use imperium_protocol::session::RejectionKind;
 
 use super::*;
-use crate::escalation::{Offered, TaskState, Takeover, narrowed_tools};
+use crate::escalation::{Offered, Takeover, TaskState, narrowed_tools};
 
-/// What a declined approval tells the model; the engine recognises a declined action by it.
+/// What a declined approval tells the model.
 pub(super) const DENIED: &str = "The user denied this action.";
 
 impl Agent {
@@ -19,13 +19,13 @@ impl Agent {
     /// permission system's or the model's own mistake, not a rejection. A command's exit code
     /// is no error status, so a test run that fails or a `grep` that finds nothing is no
     /// rejection either.
-    pub(super) fn note_tool_ended(&self, ok: bool, output: &str, ran: bool) {
+    pub(super) fn note_tool_ended(&self, ok: bool, declined: bool, ran: bool) {
         if ok || self.id == ROOT_AGENT || !self.shared.escalation.bound() {
             return;
         }
         let kind = if ran {
             RejectionKind::ToolFailed
-        } else if output == DENIED {
+        } else if declined {
             RejectionKind::ApprovalDeclined
         } else {
             return;
@@ -36,7 +36,10 @@ impl Agent {
     /// A critic the engine started for another task finished: its structured result, never its
     /// prose, decides. A verdict that fails a goal (`pass: false`) is a rejection of the task it
     /// critiques.
-    pub(super) fn note_critic_result(&self, result: Option<&imperium_protocol::subagent_result::SubagentResult>) {
+    pub(super) fn note_critic_result(
+        &self,
+        result: Option<&imperium_protocol::subagent_result::SubagentResult>,
+    ) {
         let Some(target) = self.shared.escalation.critic_target(&self.id) else {
             return;
         };
@@ -87,10 +90,10 @@ impl Agent {
         };
         match self.shared.escalation.offer(&state) {
             Offered::Continue => {}
-            Offered::Refused(message) => self.shared.emitter.emit(
-                task,
-                SessionEvent::Notice { message },
-            ),
+            Offered::Refused(message) => self
+                .shared
+                .emitter
+                .emit(task, SessionEvent::Notice { message }),
             Offered::Takeover(profile) => {
                 self.shared.emitter.emit(
                     task,
@@ -105,10 +108,12 @@ impl Agent {
                 );
                 // A running task stops at its next step and the takeover runs as its next turn
                 // (`run_subagent`). One that already finished is resumed now.
-                if !own
-                    && let Err(not_idle) = self.resume_for_takeover(task)
-                {
-                    tracing::debug!(task, not_idle, "the takeover waits for the task's next step");
+                if !own && let Err(not_idle) = self.resume_for_takeover(task) {
+                    tracing::debug!(
+                        task,
+                        not_idle,
+                        "the takeover waits for the task's next step"
+                    );
                 }
             }
         }
@@ -185,7 +190,9 @@ impl Agent {
     pub(super) fn stop_for_takeover(&self, usage: Usage, calls: u32) -> TurnOutcome {
         self.checkpoint();
         TurnOutcome {
-            text: format!("Stopped after {calls} model calls so that a takeover could continue the task."),
+            text: format!(
+                "Stopped after {calls} model calls so that a takeover could continue the task."
+            ),
             ok: true,
             paused: false,
             cost_usd: self.turn_cost.total(self.cost(&usage)),
@@ -201,7 +208,10 @@ impl Agent {
 
 /// The takeover's first message: the hook's brief, then the profile's own instructions (an agent
 /// file of the user's, or a built-in profile) as a labelled block.
-pub(super) fn takeover_text(takeover: &Takeover, profile: &imperium_extensions::AgentDef) -> String {
+pub(super) fn takeover_text(
+    takeover: &Takeover,
+    profile: &imperium_extensions::AgentDef,
+) -> String {
     if profile.prompt.trim().is_empty() {
         return takeover.brief.clone();
     }

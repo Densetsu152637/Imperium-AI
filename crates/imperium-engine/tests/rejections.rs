@@ -11,14 +11,16 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
+use imperium_config::{HarnessMode, HarnessSettings};
 use imperium_engine::escalation::{
-    Binding, BoundHook, EscalationConfig, EscalationHook, TaskState, Takeover,
+    Binding, BoundHook, EscalationConfig, EscalationHook, Takeover, TaskState,
 };
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
     AgentEvent, PermissionDecision, ROOT_AGENT, RejectionKind, SessionEvent,
 };
+use imperium_script::{Call, FakeRunner, FakeStep, MontyObject, ScriptRunner};
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
 
@@ -31,6 +33,8 @@ enum Work {
     OneFailingRead,
     /// Asks to write a file until two requests were declined, then gives up.
     DeclinedWrites,
+    /// Runs one program (`run_script`) that asks to write two files, then gives up.
+    ScriptedWrites,
     /// Runs a command that exits with code 3 until two ran, then gives up.
     ExpectedExits,
     /// Answers `done`, ending with a result that fails a goal when its brief says `critic`.
@@ -131,16 +135,17 @@ impl Fake {
                     "read_file",
                     json!({"path": format!("missing-{done}.txt")}),
                 ),
-                Work::OneFailingRead if done < 1 => call(
-                    "r0",
-                    "read_file",
-                    json!({"path": "missing.txt"}),
-                ),
+                Work::OneFailingRead if done < 1 => {
+                    call("r0", "read_file", json!({"path": "missing.txt"}))
+                }
                 Work::DeclinedWrites if done < 2 => call(
                     &format!("w{done}"),
                     "write_file",
                     json!({"path": format!("out-{done}.txt"), "content": "x"}),
                 ),
+                Work::ScriptedWrites if done < 1 => {
+                    call("s0", "run_script", json!({"code": "print(1)"}))
+                }
                 Work::ExpectedExits if done < 2 => call(
                     &format!("c{done}"),
                     "run_command",
@@ -182,6 +187,16 @@ async fn serve(fake: Arc<Fake>) -> String {
 }
 
 fn start(url: &str, dir: &std::path::Path, escalation: Option<EscalationConfig>) -> Session {
+    start_with(url, dir, escalation, HarnessSettings::default(), None)
+}
+
+fn start_with(
+    url: &str,
+    dir: &std::path::Path,
+    escalation: Option<EscalationConfig>,
+    harness: HarnessSettings,
+    script: Option<FakeRunner>,
+) -> Session {
     Session::spawn_with(
         SessionConfig {
             id: "s".into(),
@@ -215,13 +230,13 @@ fn start(url: &str, dir: &std::path::Path, escalation: Option<EscalationConfig>)
             resume_policy: imperium_engine::default_resume_policy(),
             instructions: None,
             personality: None,
-            max_steps: 8,
+            max_steps: 16,
             auto_compact: false,
             auto_compact_at: None,
             attended: true,
             attachments: Default::default(),
             auto_permissions: Default::default(),
-            harness: Default::default(),
+            harness,
             keep_agent_state: true,
             background: None,
             checkpoints: None,
@@ -232,6 +247,7 @@ fn start(url: &str, dir: &std::path::Path, escalation: Option<EscalationConfig>)
         },
         SessionOptions {
             escalation,
+            script: script.map(|runner| Arc::new(runner) as Arc<dyn ScriptRunner>),
             ..SessionOptions::default()
         },
     )
@@ -277,6 +293,15 @@ async fn run(
     answer: PermissionDecision,
     settled: impl Fn(&[AgentEvent]) -> bool,
 ) -> Vec<AgentEvent> {
+    run_answering(session, Some(answer), settled).await
+}
+
+/// [`run`], where `None` leaves every permission request unanswered.
+async fn run_answering(
+    session: &Session,
+    answer: Option<PermissionDecision>,
+    settled: impl Fn(&[AgentEvent]) -> bool,
+) -> Vec<AgentEvent> {
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
     let mut seen = Vec::new();
@@ -286,7 +311,9 @@ async fn run(
             .await
             .expect("an event within 30 s")
             .unwrap();
-        if let SessionEvent::PermissionRequested { request_id, .. } = &event.event {
+        if let (SessionEvent::PermissionRequested { request_id, .. }, Some(answer)) =
+            (&event.event, answer)
+        {
             session.respond(*request_id, answer).unwrap();
         }
         if let SessionEvent::TurnFailed { message } = &event.event {
@@ -370,7 +397,11 @@ async fn unbound_nothing_is_recorded_or_emitted() {
     let session = start(&url, dir.path(), None);
     let seen = run(&session, PermissionDecision::Allow, never_settled).await;
     assert!(rejections(&seen).is_empty());
-    assert!(!notices(&seen).iter().any(|text| text.contains("escalation")));
+    assert!(
+        !notices(&seen)
+            .iter()
+            .any(|text| text.contains("escalation"))
+    );
     assert_eq!(reports(&seen, "t1"), ["gave up"]);
     // Two failed reads and the last reply: the task was not stopped or resumed.
     assert_eq!(fake.subagent_requests().len(), 3);
@@ -486,6 +517,92 @@ async fn declined_approvals_count() {
     assert!(last_user(&takeover).contains("stays denied"));
 }
 
+/// A program of a task that waits for approvals only so long: the request nobody answered is
+/// withdrawn, and the next one is denied unasked. No person declined either, so neither counts
+/// as `approval_declined`.
+#[tokio::test]
+async fn an_approval_that_timed_out_is_not_a_declined_one() {
+    let fake = Fake::new(Work::ScriptedWrites, delegate("work"));
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (config, hook) = bound(&[RejectionKind::ApprovalDeclined], 1);
+    let harness = HarnessSettings {
+        dereference: HarnessMode::Off,
+        state: HarnessMode::Off,
+        hints: HarnessMode::Off,
+        clarify: HarnessMode::Off,
+        code_mode: HarnessMode::On,
+        script_approval_wait_secs: 1,
+        ..HarnessSettings::default()
+    };
+    let runner = FakeRunner::new().script(vec![write_call("a.txt"), write_call("b.txt")]);
+    let session = start_with(&url, dir.path(), Some(config), harness, Some(runner));
+    let seen = run_answering(&session, None, never_settled).await;
+    // The program asked once and the second write was denied unasked.
+    let asked = seen
+        .iter()
+        .filter(|event| matches!(event.event, SessionEvent::PermissionRequested { .. }))
+        .count();
+    assert_eq!(asked, 1, "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event.event, SessionEvent::PermissionWithdrawn { .. })),
+        "{seen:?}"
+    );
+    assert!(rejections(&seen).is_empty(), "{:?}", rejections(&seen));
+    assert_eq!(hook.calls.load(Ordering::SeqCst), 0);
+    assert!(!dir.path().join("a.txt").exists());
+    assert!(!dir.path().join("b.txt").exists());
+}
+
+fn write_call(path: &str) -> FakeStep {
+    FakeStep::Call(Call {
+        function: "write_file".into(),
+        args: Vec::new(),
+        kwargs: vec![
+            (MontyObject::string("path"), MontyObject::string(path)),
+            (MontyObject::string("content"), MontyObject::string("x")),
+        ],
+    })
+}
+
+/// Unbound, `spawn_agent` is offered as it always was: no `critiques`. Bound, it is there.
+#[tokio::test]
+async fn critiques_is_offered_only_when_escalation_is_bound() {
+    fn critiques_offered(fake: &Fake) -> bool {
+        let root: Vec<Value> = fake
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| !is_subagent(body))
+            .cloned()
+            .collect();
+        let spawn = root
+            .first()
+            .and_then(|body| body["tools"].as_array())
+            .and_then(|tools| {
+                tools
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "spawn_agent")
+            })
+            .expect("the root is offered spawn_agent")
+            .clone();
+        spawn["function"]["parameters"]["properties"]
+            .get("critiques")
+            .is_some()
+    }
+    for (bind, offered) in [(false, false), (true, true)] {
+        let fake = Fake::new(Work::OneFailingRead, delegate("work"));
+        let url = serve(Arc::clone(&fake)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _) = bound(&[RejectionKind::ToolFailed], 2);
+        let session = start(&url, dir.path(), bind.then_some(config));
+        run(&session, PermissionDecision::Allow, never_settled).await;
+        assert_eq!(critiques_offered(&fake), offered, "bound: {bind}");
+    }
+}
+
 #[tokio::test]
 async fn an_exit_code_the_task_expects_is_no_rejection() {
     let fake = Fake::new(Work::ExpectedExits, delegate("work"));
@@ -568,10 +685,7 @@ async fn only_the_engines_critics_count() {
             json!({"brief": "critic: review t1", "role": "critic"}),
         ),
         // A leaf whose structured result fails a goal.
-        (
-            "spawn_agent",
-            json!({"brief": "reject-as-leaf: review t1"}),
-        ),
+        ("spawn_agent", json!({"brief": "reject-as-leaf: review t1"})),
         ("await_tasks", json!({})),
         // A critic of a task that does not exist, and of the root.
         (
@@ -605,11 +719,9 @@ async fn only_the_engines_critics_count() {
     let refused: Vec<String> = seen
         .iter()
         .filter_map(|event| match &event.event {
-            SessionEvent::ToolFinished { ok: false, output, .. }
-                if event.agent_id == ROOT_AGENT =>
-            {
-                Some(output.clone())
-            }
+            SessionEvent::ToolFinished {
+                ok: false, output, ..
+            } if event.agent_id == ROOT_AGENT => Some(output.clone()),
             _ => None,
         })
         .collect();

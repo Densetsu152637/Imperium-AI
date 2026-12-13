@@ -1245,7 +1245,10 @@ Take care.
             .map(|profile| (profile.name.as_str(), profile.origin.as_str()))
             .collect();
         assert_eq!(origins.get("careful"), Some(&"user"));
-        assert_eq!(origins.get("consul"), Some(&imperium_extensions::BUILTIN_ORIGIN));
+        assert_eq!(
+            origins.get("consul"),
+            Some(&imperium_extensions::BUILTIN_ORIGIN)
+        );
         // Only the user's own files and the built-in profiles: no plugin's or project's.
         assert!(
             origins
