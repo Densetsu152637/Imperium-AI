@@ -1135,6 +1135,12 @@ impl Method for ModelRemove {
 pub struct ModelRemoveParams {
     /// The model's id in `models.local`, with or without its `llamacpp:`/`vllm:` prefix.
     pub model: String,
+    /// The repository it was downloaded from (`owner/name`, the row's `repo`). Model ids are
+    /// file names, so two repositories can give the same one: without `repo` such an id is
+    /// refused as ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

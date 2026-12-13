@@ -163,6 +163,7 @@ pub(crate) async fn files(
         Some(first) => Some(
             hub.gguf_header(&params.repo, &revision, &first.path)
                 .await
+                .map_err(|error| error.to_string())
                 .and_then(|info| {
                     let trained = info.context_length;
                     KvShape::from_gguf(&info).map(|shape| (shape, trained))
@@ -729,6 +730,8 @@ pub(crate) async fn recommend(
                 downloads: 0,
                 mmproj: candidate.mmproj,
                 files: Vec::new(),
+                kv: None,
+                gated: false,
             })
             .collect();
     let search = Search {
@@ -779,29 +782,54 @@ pub(crate) async fn recommend(
                     downloads: model.downloads,
                     mmproj: need == Need::Vision,
                     files: Vec::new(),
+                    kv: None,
+                    gated: model.gated,
                 });
             }
         }
         Err(error) => skipped.push(format!("the Hub search failed: {error}")),
     }
-    let listed: Vec<(Ranked, Result<Vec<RepoFile>, HfError>)> =
-        futures_util::stream::iter(wanted.into_iter().map(|candidate| {
+    // Each candidate's listing, then the header of its smallest GGUF (one `Range` request in
+    // most cases): its KV layout replaces the guess from the parameter count, and a refusal
+    // there is a repository the token cannot download (a gated one whose terms it has not
+    // accepted), which is left out.
+    let listed: Vec<(Ranked, Result<(), String>)> =
+        futures_util::stream::iter(wanted.into_iter().map(|mut candidate| {
             let hub = hub.clone();
             async move {
-                let files = hub.files(&candidate.repo, DEFAULT_REVISION).await;
-                (candidate, files)
+                let files = match hub.files(&candidate.repo, DEFAULT_REVISION).await {
+                    Ok(files) => files,
+                    Err(error) => return (candidate, Err(error.to_string())),
+                };
+                let first = imperium_local::hf::variants(&files)
+                    .into_iter()
+                    .filter(|variant| variant.weights == Weights::Gguf)
+                    .min_by_key(imperium_local::hf::Variant::size_bytes)
+                    .and_then(|variant| variant.files.first().cloned());
+                candidate.files = files;
+                if let Some(first) = first {
+                    match hub
+                        .gguf_header(&candidate.repo, DEFAULT_REVISION, &first.path)
+                        .await
+                    {
+                        Ok(info) => candidate.kv = KvShape::from_gguf(&info).ok(),
+                        Err(error) if error.no_access() => {
+                            return (candidate, Err(error.to_string()));
+                        }
+                        // Unreadable: rank it on the guess.
+                        Err(_) => {}
+                    }
+                }
+                (candidate, Ok(()))
             }
         }))
         .buffered(RECOMMEND_PARALLEL)
         .collect()
         .await;
     let mut ranked = Vec::new();
-    for (mut candidate, files) in listed {
-        match files {
-            Ok(files) => {
-                candidate.files = files;
-                ranked.push(candidate);
-            }
+    for (candidate, outcome) in listed {
+        match outcome {
+            Ok(()) => ranked.push(candidate),
             // A gated repository the token cannot download, a missing one, the network.
             Err(error) => skipped.push(format!("{}: {error}", candidate.repo)),
         }
@@ -852,17 +880,7 @@ pub(crate) async fn remove(
     }
     let downloads = state.downloads();
     let recorded = downloads.recorded(&state);
-    let entry = recorded
-        .iter()
-        .rev()
-        .find(|entry| entry.model == wanted || bare_id(&entry.model) == id)
-        .cloned()
-        .ok_or_else(|| {
-            invalid(format!(
-                "{wanted} was not downloaded by Imperium (or was downloaded before downloads \
-                 were recorded), so it is not removed here; delete its files yourself"
-            ))
-        })?;
+    let entry = recorded_entry(&recorded, wanted, params.repo.as_deref()).map_err(invalid)?;
     if downloads
         .list()
         .iter()
@@ -897,7 +915,10 @@ pub(crate) async fn remove(
     let download_dir = settings.models.download_dir(state.data_dir());
     let expected = destination(&state, &entry.repo);
     let files = {
-        let entry = entry.clone();
+        // A file another recorded model in the same folder lists (a shared vision projector)
+        // stays for that model.
+        let mut entry = entry.clone();
+        entry.files = exclusive_files(&entry, &recorded);
         tokio::task::spawn_blocking(move || removable(&download_dir, &expected, &entry))
             .await
             .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?
@@ -951,6 +972,56 @@ pub(crate) async fn remove(
             .collect(),
         freed_bytes: freed,
     })
+}
+
+/// The recorded download `wanted` names, from `repo` when given. Model ids are file names, so
+/// several repositories can share one: then `repo` must say which.
+fn recorded_entry(
+    recorded: &[Downloaded],
+    wanted: &str,
+    repo: Option<&str>,
+) -> Result<Downloaded, String> {
+    let id = bare_id(wanted);
+    let repo = repo.map(str::trim).filter(|repo| !repo.is_empty());
+    let matching: Vec<&Downloaded> = recorded
+        .iter()
+        .filter(|entry| entry.model == wanted || bare_id(&entry.model) == id)
+        .filter(|entry| repo.is_none_or(|repo| entry.repo == repo))
+        .collect();
+    let mut repos: Vec<&str> = matching.iter().map(|entry| entry.repo.as_str()).collect();
+    repos.sort_unstable();
+    repos.dedup();
+    if repos.len() > 1 {
+        return Err(format!(
+            "{wanted} names models downloaded from several repositories ({}); pass repo to say \
+             which",
+            repos.join(", ")
+        ));
+    }
+    matching
+        .last()
+        .map(|entry| (*entry).clone())
+        .ok_or_else(|| {
+            let from = repo.map(|repo| format!(" from {repo}")).unwrap_or_default();
+            format!(
+                "{wanted}{from} was not downloaded by Imperium (or was downloaded before downloads \
+             were recorded), so it is not removed here; delete its files yourself"
+            )
+        })
+}
+
+/// The files of `entry` that no other recorded download in the same folder lists.
+fn exclusive_files(entry: &Downloaded, recorded: &[Downloaded]) -> Vec<String> {
+    entry
+        .files
+        .iter()
+        .filter(|file| {
+            !recorded
+                .iter()
+                .any(|other| other != entry && other.dir == entry.dir && other.files.contains(file))
+        })
+        .cloned()
+        .collect()
 }
 
 /// The files of a recorded download that may be deleted, with their sizes: the record's folder

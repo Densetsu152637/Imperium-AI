@@ -4,4 +4,10 @@ export type ModelRemoveParams = {
 /**
  * The model's id in `models.local`, with or without its `llamacpp:`/`vllm:` prefix.
  */
-model: string, };
+model: string, 
+/**
+ * The repository it was downloaded from (`owner/name`, the row's `repo`). Model ids are
+ * file names, so two repositories can give the same one: without `repo` such an id is
+ * refused as ambiguous.
+ */
+repo?: string, };

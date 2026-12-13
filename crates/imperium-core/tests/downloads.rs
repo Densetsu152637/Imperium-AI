@@ -35,6 +35,7 @@ async fn fake_hub() -> String {
     let files: Arc<Vec<(String, Vec<u8>)>> = Arc::new(vec![
         ("tiny-Q4_K_M.gguf".into(), gguf()),
         ("tiny-Q8_0.gguf".into(), [gguf(), vec![0; 64]].concat()),
+        ("mmproj-tiny-F16.gguf".into(), [gguf(), vec![1; 8]].concat()),
     ]);
     let listed = Arc::clone(&files);
     let tree = move |UrlPath((_, name, _)): UrlPath<(String, String, String)>,
@@ -471,4 +472,111 @@ async fn a_downloaded_model_can_be_removed_and_nothing_else_can() {
             .contains("not downloaded"),
         "{again}"
     );
+}
+
+/// Starts a download and waits for it to finish.
+async fn downloaded(socket: &mut Socket, id: i64, params: Value) {
+    let mut seen = Vec::new();
+    let job = call(socket, id, "models.download", params, &mut seen)
+        .await
+        .unwrap();
+    let mut done = seen
+        .iter()
+        .any(|n| n["params"]["job_id"] == job["job_id"] && n["params"]["state"] == "done");
+    while !done {
+        let message = next(socket).await;
+        if message["params"]["job_id"] != job["job_id"] {
+            continue;
+        }
+        assert_ne!(message["params"]["state"], "failed", "{message}");
+        done = message["params"]["state"] == "done";
+    }
+}
+
+/// Model ids are file names: two repositories with the same file are told apart by `repo`, and
+/// a projector two variants share stays while one of them is left.
+#[tokio::test]
+async fn removal_is_bound_to_the_repository_and_keeps_shared_files() {
+    let home = tempfile::tempdir().unwrap();
+    let mut socket = start_daemon(home.path(), fake_hub().await).await;
+    let models = home.path().join("data/models");
+    downloaded(
+        &mut socket,
+        2,
+        json!({"repo": "acme/tiny-GGUF", "quant": "Q4_K_M", "mmproj": true}),
+    )
+    .await;
+    downloaded(
+        &mut socket,
+        3,
+        json!({"repo": "acme/tiny-GGUF", "quant": "Q8_0", "mmproj": true}),
+    )
+    .await;
+    downloaded(
+        &mut socket,
+        4,
+        json!({"repo": "acme/twin-GGUF", "quant": "Q4_K_M"}),
+    )
+    .await;
+    let tiny = models.join("acme/tiny-GGUF");
+    let twin = models.join("acme/twin-GGUF");
+    assert!(tiny.join("mmproj-tiny-F16.gguf").is_file());
+    assert!(twin.join("tiny-Q4_K_M.gguf").is_file());
+
+    // The same id from two repositories: refused without the repository.
+    let error = call(
+        &mut socket,
+        5,
+        "models.remove",
+        json!({"model": "tiny-Q4_K_M"}),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap_err();
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("several repositories") && message.contains("acme/twin-GGUF"),
+        "{message}"
+    );
+    // With it, only that repository's file goes.
+    let removed = call(
+        &mut socket,
+        6,
+        "models.remove",
+        json!({"model": "tiny-Q4_K_M", "repo": "acme/twin-GGUF"}),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed["repo"], "acme/twin-GGUF");
+    assert!(!twin.join("tiny-Q4_K_M.gguf").exists());
+    assert!(tiny.join("tiny-Q4_K_M.gguf").is_file());
+
+    // The Q4_K_M of acme/tiny-GGUF goes, and the projector the Q8_0 also uses stays.
+    call(
+        &mut socket,
+        7,
+        "models.remove",
+        json!({"model": "tiny-Q4_K_M", "repo": "acme/tiny-GGUF"}),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!tiny.join("tiny-Q4_K_M.gguf").exists());
+    assert!(
+        tiny.join("mmproj-tiny-F16.gguf").is_file(),
+        "the Q8_0 still uses it"
+    );
+    // The last one that lists it takes it along.
+    call(
+        &mut socket,
+        8,
+        "models.remove",
+        json!({"model": "tiny-Q8_0"}),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert!(!tiny.join("mmproj-tiny-F16.gguf").exists());
+    assert!(!tiny.exists());
 }

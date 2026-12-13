@@ -448,7 +448,7 @@ impl Hub {
         repo: &str,
         revision: &str,
         path: &str,
-    ) -> Result<crate::gguf::GgufInfo, String> {
+    ) -> Result<crate::gguf::GgufInfo, HeaderError> {
         self.gguf_header_in(repo, revision, path, HEADER_CHUNK, HEADER_CAP)
             .await
     }
@@ -460,9 +460,9 @@ impl Hub {
         path: &str,
         chunk: u64,
         cap: u64,
-    ) -> Result<crate::gguf::GgufInfo, String> {
-        check_repo(repo).map_err(|error| error.to_string())?;
-        check_path(repo, path).map_err(|error| error.to_string())?;
+    ) -> Result<crate::gguf::GgufInfo, HeaderError> {
+        check_repo(repo)?;
+        check_path(repo, path)?;
         let url = self.file_url(repo, revision, path);
         let mut sparse = Sparse::new(chunk, cap);
         loop {
@@ -470,31 +470,26 @@ impl Hub {
             sparse.missing = None;
             let parsed = crate::gguf::read(&mut sparse);
             let Some(index) = sparse.missing.take() else {
-                return parsed.map_err(|error| match error {
-                    crate::gguf::GgufError::Io(_) if sparse.past_cap => {
-                        format!("the header is larger than the {cap} bytes read")
-                    }
-                    error => error.to_string(),
+                return parsed.map_err(|error| {
+                    HeaderError::Read(match error {
+                        crate::gguf::GgufError::Io(_) if sparse.past_cap => {
+                            format!("the header is larger than the {cap} bytes read")
+                        }
+                        error => error.to_string(),
+                    })
                 });
             };
             let start = index * chunk;
             let range = format!("bytes={start}-{}", start + chunk - 1);
-            let response = self
-                .get(&url, Some(&range), repo, revision)
-                .await
-                .map_err(|error| error.to_string())?;
+            let response = self.get(&url, Some(&range), repo, revision).await?;
             if response.status() == StatusCode::PARTIAL_CONTENT {
                 let room = usize::try_from(chunk).unwrap_or(usize::MAX);
-                let (bytes, _) = read_capped(response, room, &url)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let (bytes, _) = read_capped(response, room, &url).await?;
                 sparse.chunks.insert(index, bytes);
             } else {
                 // The whole file came back: keep what the cap allows, and drop the rest unread.
                 let room = usize::try_from(cap).unwrap_or(usize::MAX);
-                let (bytes, _) = read_capped(response, room, &url)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let (bytes, _) = read_capped(response, room, &url).await?;
                 let size = usize::try_from(chunk).unwrap_or(usize::MAX);
                 for (number, piece) in bytes.chunks(size).enumerate() {
                     sparse.chunks.insert(number as u64, piece.to_vec());
@@ -728,6 +723,31 @@ impl Hub {
                 message: format!("HTTP {status}"),
             },
         })
+    }
+}
+
+/// Why a GGUF header could not be read from the Hub ([`Hub::gguf_header`]).
+#[derive(Debug, thiserror::Error)]
+pub enum HeaderError {
+    /// The Hub refused or failed the request: access (a token, accepted terms), the network.
+    #[error(transparent)]
+    Hub(#[from] HfError),
+    /// What came back is not a readable header within the cap.
+    #[error("{0}")]
+    Read(String),
+}
+
+impl HeaderError {
+    /// The token cannot download from the repository: none, refused, or terms not accepted.
+    pub fn no_access(&self) -> bool {
+        matches!(
+            self,
+            HeaderError::Hub(
+                HfError::TokenNeeded { .. }
+                    | HfError::TokenRefused { .. }
+                    | HfError::Forbidden { .. }
+            )
+        )
     }
 }
 
@@ -1693,13 +1713,32 @@ mod tests {
         let error = hub
             .gguf_header_in("o/r", "main", "m.gguf", 1024, 4096)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("larger than"), "{error}");
         let error = hub
             .gguf_header_in("o/r", "main", "missing.gguf", 1024, 4096)
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("not found"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_header_the_token_cannot_read_says_so() {
+        let mut fake = repo(&[("m.gguf", &big_header())]);
+        fake.token = Some("hf_good".into());
+        let (url, _) = serve(fake).await;
+        let error = Hub::new(&url, None)
+            .gguf_header("o/r", "main", "m.gguf")
+            .await
+            .unwrap_err();
+        assert!(error.no_access(), "{error}");
+        let read = Hub::new(&url, Some("hf_good".into()))
+            .gguf_header("o/r", "main", "m.gguf")
+            .await
+            .unwrap();
+        assert_eq!(read.block_count, Some(32));
     }
 
     #[tokio::test]

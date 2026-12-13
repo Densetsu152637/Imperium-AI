@@ -2186,3 +2186,81 @@ async fn session_files_are_shown_only_to_the_connection_that_started_the_session
         .await;
     assert!(failed);
 }
+
+#[tokio::test]
+async fn two_downloads_asked_for_at_once_start_only_one() {
+    let (mut harness, _data) = model_harness(true, true, Some(fake_hub().await)).await;
+    // Both calls go out before either is answered, for two different repositories.
+    for (id, repo) in [(901, "acme/tiny-GGUF"), (902, "acme/other-GGUF")] {
+        harness
+            .send(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                         "params": {"name": "download_model",
+                                    "arguments": {"repo": repo, "quant": "Q8_0"}}}))
+            .await;
+    }
+    let mut outcomes = Vec::new();
+    while outcomes.len() < 2 {
+        let reply = harness.read().await;
+        if reply["id"] == 901 || reply["id"] == 902 {
+            let result = &reply["result"];
+            let body: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            outcomes.push((result["isError"].as_bool().unwrap(), body));
+        }
+    }
+    let started: Vec<_> = outcomes.iter().filter(|(failed, _)| !failed).collect();
+    assert_eq!(started.len(), 1, "{outcomes:?}");
+    let refused = outcomes.iter().find(|(failed, _)| *failed).unwrap();
+    assert!(
+        refused.1["error"]
+            .as_str()
+            .unwrap()
+            .contains("one download at a time"),
+        "{refused:?}"
+    );
+    finished_download(&mut harness, &started[0].1["job"]).await;
+    // Once it ended, the slot is free again.
+    let next = harness
+        .ok("download_model", json!({"repo": "acme/other-GGUF"}))
+        .await;
+    finished_download(&mut harness, &next["job"]).await;
+}
+
+#[tokio::test]
+async fn a_removal_deletes_the_confirmed_repositorys_files_only() {
+    let (mut harness, data) = model_harness(true, true, Some(fake_hub().await)).await;
+    for repo in ["acme/tiny-GGUF", "acme/twin-GGUF"] {
+        let job = harness.ok("download_model", json!({"repo": repo})).await;
+        finished_download(&mut harness, &job["job"]).await;
+    }
+    // Both files are named tiny-Q4_K_M.gguf: the listing shows the first, from acme/tiny-GGUF.
+    let local = harness.ok("list_local_models", json!({})).await;
+    let row = local["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "tiny-Q4_K_M")
+        .cloned()
+        .unwrap_or_else(|| panic!("{local}"));
+    assert_eq!(row["repo"], "acme/tiny-GGUF");
+    // Confirming the other repository matches no listed row.
+    let (failed, error) = harness
+        .tool(
+            "remove_model",
+            json!({"model": "tiny-Q4_K_M",
+                   "confirm": {"repo": "acme/twin-GGUF", "size_bytes": row["size_bytes"]}}),
+        )
+        .await;
+    assert!(failed, "{error}");
+    let removed = harness
+        .ok(
+            "remove_model",
+            json!({"model": "tiny-Q4_K_M",
+                   "confirm": {"repo": row["repo"], "size_bytes": row["size_bytes"]}}),
+        )
+        .await;
+    assert_eq!(removed["repo"], "acme/tiny-GGUF");
+    let models = data.path().join("data/models");
+    assert!(!models.join("acme/tiny-GGUF/tiny-Q4_K_M.gguf").exists());
+    assert!(models.join("acme/twin-GGUF/tiny-Q4_K_M.gguf").is_file());
+}
