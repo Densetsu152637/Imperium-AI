@@ -27,7 +27,8 @@ import { shortcutHolding } from "./shortcuts";
 import { type Updates, UpdateSettings } from "../shared/UpdateControl";
 import { LayoutRows, type LayoutControls } from "./LayoutRows";
 import { FIELDS, type Field } from "./fields";
-import { CONFIG_SECTIONS, APP_SECTIONS, PERMISSIONS_SECTION, BUDGETS_SECTION, API_SECTION, AGENT_CHANGES_SECTION, TAIL_SECTIONS, SECTION_ICONS, type Section } from "./sections";
+import { CONFIG_SECTIONS, APP_SECTIONS, PERMISSIONS_SECTION, BUDGETS_SECTION, API_SECTION, AGENT_CHANGES_SECTION, TAIL_SECTIONS, SECTION_ICONS, OWN_CONTROL_PANES, paneEntries, paneOf, searchEntries, type Section } from "./sections";
+import { WorktreeLocationNotice } from "./WorktreeLocationNotice";
 import { FieldRow } from "./FieldRow";
 import { WorkspacesRootRow } from "./WorkspacesRootRow";
 import { PersonalityRow } from "./PersonalityRow";
@@ -110,9 +111,9 @@ export function SettingsWindow(props: Props) {
   };
 
   const configSections: Section[] = useMemo(() => {
-    const present = new Set((config?.entries ?? []).map((entry) => entry.section));
+    const present = new Set((config?.entries ?? []).map(paneOf));
     return Object.entries(CONFIG_SECTIONS)
-      .filter(([id]) => present.has(id) || !config)
+      .filter(([id]) => present.has(`config:${id}`) || !config)
       .map(([id, label]) => ({ id: `config:${id}`, label, group: "Agent and daemon" }));
   }, [config]);
   const sections = [...APP_SECTIONS, ...configSections, PERMISSIONS_SECTION, BUDGETS_SECTION, API_SECTION, AGENT_CHANGES_SECTION, ...TAIL_SECTIONS];
@@ -173,12 +174,13 @@ export function SettingsWindow(props: Props) {
       ),
     );
 
+  /** The daemon settings a pane with controls of its own shows below them. */
+  const paneRows = (pane: string) => (config && !OWN_CONTROL_PANES.has(pane) ? configRows(paneEntries(config.entries, pane)) : null);
+
   const body = (): ReactNode => {
     if (query.trim()) {
       const fields = FIELDS.filter((field) => matches(query, field.label, field.description, field.section));
-      const entries = (config?.entries ?? []).filter((entry) =>
-        matches(query, entry.label, entry.description, entry.key, CONFIG_SECTIONS[entry.section] ?? entry.section),
-      );
+      const entries = searchEntries(config?.entries ?? [], query);
       if (fields.length + entries.length === 0) return <EmptyState title={`No settings match “${query}”.`} />;
       return (
         <>
@@ -191,8 +193,15 @@ export function SettingsWindow(props: Props) {
       const id = section.slice("config:".length);
       if (!client) return <EmptyState title="Connect to imperium-core to change these settings." />;
       if (!config) return <LoadingState />;
-      const rows = configRows(config.entries.filter((entry) => entry.section === id));
-      if (id !== "models" && id !== "runtime") return rows;
+      const rows = configRows(paneEntries(config.entries, section));
+      if (id === "worktrees")
+        return (
+          <>
+            <WorktreeLocationNotice onMoved={loadConfig} />
+            {rows}
+          </>
+        );
+      if (id !== "models") return rows;
       return (
         <>
           <Row
@@ -248,10 +257,16 @@ export function SettingsWindow(props: Props) {
       case "shortcuts":
         return <ShortcutsSection settings={settings} onChange={onChange} />;
       case "daemon":
-        return props.daemon ? (
-          <DaemonSettings daemon={props.daemon} />
-        ) : (
-          <EmptyState title="The daemon is managed here only in the desktop app." />
+        return (
+          <>
+            {fieldRows(FIELDS.filter((field) => field.section === "daemon"))}
+            {props.daemon ? (
+              <DaemonSettings daemon={props.daemon} />
+            ) : (
+              <EmptyState title="The daemon is managed here only in the desktop app." />
+            )}
+            {paneRows("daemon")}
+          </>
         );
       case "updates":
         return props.updates ? (
@@ -275,11 +290,18 @@ export function SettingsWindow(props: Props) {
                 <Puzzle aria-hidden="true" /> Open plugins
               </button>
             </Row>
-            {config && configRows(config.entries.filter((entry) => entry.section === "mcp" || entry.section === "extensions"))}
+            {paneRows("connectors")}
           </>
         );
       case "permissions":
-        return client ? <PermissionsSection client={client} /> : <EmptyState title="Connect to imperium-core to change permissions." />;
+        return client ? (
+          <>
+            <PermissionsSection client={client} />
+            {paneRows("permissions")}
+          </>
+        ) : (
+          <EmptyState title="Connect to imperium-core to change permissions." />
+        );
       case "budgets":
         return client ? <BudgetsSection client={client} /> : <EmptyState title="Connect to imperium-core to manage budgets." />;
       case "api":
@@ -291,7 +313,12 @@ export function SettingsWindow(props: Props) {
           <EmptyState title="Connect to imperium-core to see what agents changed." />
         );
       case "data":
-        return <DataSection userFile={config?.user_file ?? null} settings={settings} onChange={onChange} onResetLayout={props.onResetLayout} />;
+        return (
+          <>
+            <DataSection userFile={config?.user_file ?? null} settings={settings} onChange={onChange} onResetLayout={props.onResetLayout} />
+            {paneRows("data")}
+          </>
+        );
       case "about":
         return <AboutSection updates={props.updates} client={client} onStartTour={props.onStartTour} />;
       default: {
