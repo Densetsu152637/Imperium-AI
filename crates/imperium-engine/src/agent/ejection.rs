@@ -27,6 +27,11 @@ impl Agent {
             .for_agent(self.scope_agent())
     }
 
+    /// Takes this agent out of task scopes for good (a knowledge agent: `auto` is off for it).
+    pub(super) fn leave_task_scopes(&mut self) {
+        self.scopes.disable();
+    }
+
     /// The sizes that bound this agent's ejection (`harness.task_scope_*`).
     fn scope_limits(&self) -> scope_eject::ScopeLimits {
         scope_eject::ScopeLimits::from_settings(&self.shared.harness)
@@ -55,6 +60,17 @@ impl Agent {
     /// one no available model may read, stays for good.
     pub(super) async fn eject_closed_scopes(&mut self) {
         if !self.scopes.enabled() || self.single_call || self.fork.is_some() {
+            return;
+        }
+        // An agent kept as knowledge keeps its own context on purpose, also when it became one
+        // after its scopes opened.
+        if self
+            .shared
+            .agents
+            .summary(&self.id)
+            .is_some_and(|summary| summary.knowledge.is_some())
+        {
+            self.scopes.disable();
             return;
         }
         let len = self.messages.len();

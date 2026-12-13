@@ -1821,8 +1821,8 @@ worktree_dir = 'relative'
         }
     }
 
-    /// The task-scope sizes read and write through `config get/set`, and an agent cannot change
-    /// them or `harness.task_scope` (a setting outside the agent list is the user's).
+    /// The task-scope sizes read and write through `config get/set`, and they are user-only in the
+    /// policy list (the daemon lets an agent only narrow them: `HarnessSettings::narrows`).
     #[test]
     fn the_task_scope_sizes_round_trip_and_are_the_users_alone() {
         let (_home, paths) = home();
