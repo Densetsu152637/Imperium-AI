@@ -113,16 +113,30 @@ pub(crate) struct AgentSide {
     pub(crate) observer: Option<Arc<dyn Observer>>,
 }
 
-/// The turn's usage, as the stream charged it.
-#[derive(Debug, Default)]
-struct Spent(Mutex<RatioUsage>);
+/// The turn's usage, as the stream charged it, each call told to the observer.
+#[derive(Default)]
+struct Spent {
+    total: Mutex<RatioUsage>,
+    observer: Option<Arc<dyn Observer>>,
+}
 
 impl UsageSink for Spent {
     fn charge(&self, _spec: &str, usage: &RatioUsage) {
-        let mut total = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut total = self.total.lock().unwrap_or_else(PoisonError::into_inner);
         total.input_tokens += usage.input_tokens;
         total.output_tokens += usage.output_tokens;
         total.cost += usage.cost;
+    }
+
+    fn charge_call(&self, spec: &str, usage: &RatioUsage, duration: std::time::Duration) {
+        self.charge(spec, usage);
+        if let Some(observer) = &self.observer {
+            observer.model_call_completed(
+                spec,
+                usage,
+                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            );
+        }
     }
 }
 
@@ -152,7 +166,10 @@ pub(crate) async fn run(
     text: &str,
     index: i64,
 ) -> (HarnessTurn, Usage) {
-    let spent = Arc::new(Spent::default());
+    let spent = Arc::new(Spent {
+        total: Mutex::default(),
+        observer: side.observer.clone(),
+    });
     let mut config = HostConfig::new(side.runtime.clone(), scope(harness, &side));
     let location = if side.local {
         Location::Local
@@ -218,6 +235,7 @@ pub(crate) async fn run(
     config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");
     config.text = side.text.clone();
     config.observer = side.observer.clone();
+    config.redact_key = Some(harness.keys.redact());
     let host = RatioHost::new(config);
     let input = TurnInput {
         message: text.to_owned(),
@@ -291,7 +309,7 @@ pub(crate) async fn run(
     if let Some(watch) = &harness.watch {
         watch.turn(&turn);
     }
-    let spent = *spent.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let spent = *spent.total.lock().unwrap_or_else(PoisonError::into_inner);
     let usage = Usage {
         prompt_tokens: spent.input_tokens,
         completion_tokens: spent.output_tokens,

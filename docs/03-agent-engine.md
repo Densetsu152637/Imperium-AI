@@ -1503,11 +1503,30 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
 - **Offered packages.** A model may name only packages `harness.offered` matches, never a file or
   a profile (`crate::harnesses::resolve_offered`); the model-facing tools that use it arrive with
   dispatch. `start_session`'s `harness` of the MCP bridge follows the same limit.
-- **Deferred to RH-4b.** Redaction at the daemon boundary with `k_redact`, the per-user tape key,
-  the `openat` walk of a package's folders, a `ModelCallCompleted` event per harness model call
-  (and aliases priced from their own card) are not in this stage. `--print-prompt --harness
-  emperor` waits for a Ratio release that finds an entry by package (Emperor is refused until
-  then).
+- **Redaction with `k_redact`.** A labelled value the host shows outside the daemon is
+  `[secret: <digest>]`, the digest HMAC-SHA-256 of the value's text under the session's
+  `k_redact` (a purpose key of the session key, never sent to a client): an approval's summary
+  (what a client or a paired phone is asked), an event's argument (`log.*`, `trace.event`,
+  `session.stream`, `session.notify`) and the text of a turn whose reply is labelled (its deltas
+  are never streamed; the conversation keeps the reply, for a later turn on a local model). The
+  same value has the same digest within a session and another under another session's key. With
+  `ratio.secrets` off, as it is by default, no value is labelled.
+- **The tape key is per user.** A tape names a labelled value by its digest under the user's tape
+  key (`imperium.ratio.tape-key` in the secret store, made on first use), not the session's, so a
+  digest verifies and a tape replays across runs and sessions of that user. When the secret store
+  cannot be read, a run's tape uses a key of its own and replays only in that run.
+- **A package is read by handle.** A package's files are reached from its root one component at
+  a time by handle: on Unix the root with `O_NOFOLLOW | O_DIRECTORY`, each folder with
+  `openat(O_NOFOLLOW | O_DIRECTORY)` on the one before and the file with `openat(O_NOFOLLOW)`; on
+  Windows each folder opened as itself (a reparse point is refused, never followed) and held
+  without `FILE_SHARE_DELETE` until the file is open, so no folder on the way can be renamed or
+  replaced by a link meanwhile. A name that matches only without regard to case is refused.
+- **Per-call usage.** A harness turn emits a `model_call_completed` for each model call any of
+  its frames makes (also a cancelled or failed one), priced with the session model's prices,
+  which every call of the harness reaches, besides the turn's total in `turn_completed`.
+- **Not yet.** An alias that names another model is still priced as the session's model (the
+  call goes to the session's model today). `--print-prompt --harness emperor` waits for a Ratio
+  release that finds an entry by package (Emperor is refused until then).
 - **Read-only methods.** `harnesses.list` (packages with source, hash, whether it runs or is
   replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).

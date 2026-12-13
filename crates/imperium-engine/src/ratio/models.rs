@@ -127,6 +127,11 @@ pub(super) fn cost_of(card: &Card, input: u64, output: u64) -> u64 {
 pub trait UsageSink: Send + Sync {
     /// A model call to `spec` used `usage` (also a cancelled or failed one).
     fn charge(&self, spec: &str, usage: &Usage);
+    /// The same, with how long the call took; told once per call, in place of
+    /// [`charge`](Self::charge), which it calls unless a sink wants the time too.
+    fn charge_call(&self, spec: &str, usage: &Usage, _duration: std::time::Duration) {
+        self.charge(spec, usage);
+    }
 }
 
 /// Resolves at `at`, or never. Only polled inside a task on Imperium's runtime.
@@ -318,6 +323,7 @@ struct Charge {
     card: Card,
     input: u64,
     counts: Arc<Counts>,
+    started: std::time::Instant,
     done: bool,
 }
 
@@ -338,7 +344,7 @@ impl Charge {
         }
         self.done = true;
         if let Some(sink) = &self.sink {
-            sink.charge(&self.spec, usage);
+            sink.charge_call(&self.spec, usage, self.started.elapsed());
         }
     }
 }
@@ -370,6 +376,7 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
         card: req.entry.card,
         input: req.input_estimate,
         counts: Arc::clone(&counts),
+        started,
         done: false,
     };
     let over = Arc::new(tokio::sync::Notify::new());

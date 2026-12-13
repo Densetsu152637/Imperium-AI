@@ -216,6 +216,7 @@ impl Agent {
         let bridge = Arc::new(RatioEvents {
             shared: Arc::clone(&self.shared),
             agent: self.id.clone(),
+            pricing: model.pricing,
         });
         let system = match self.messages.first() {
             Some(ChatMessage::System { content }) => content.clone(),
@@ -293,7 +294,15 @@ impl Agent {
                     cost_usd: self.cost(&usage),
                     steps: 1,
                 });
-                self.outcome(reply.text, true, usage)
+                // A labelled reply stays whole in the conversation (a later turn on a local
+                // model reads it) but leaves the daemon only as its `k_redact` digest: its
+                // deltas were never streamed, and the turn's text is the placeholder.
+                let text = if reply.labels.is_empty() {
+                    reply.text
+                } else {
+                    crate::ratio::redacted(&harness.keys.redact(), &reply.text)
+                };
+                self.outcome(text, true, usage)
             }
             Err((kind, message)) => {
                 if labelled {
@@ -1531,6 +1540,8 @@ pub(super) fn millis(duration: std::time::Duration) -> u64 {
 struct RatioEvents {
     shared: Arc<Shared>,
     agent: String,
+    /// The prices of the turn's model, which every call of the harness reaches.
+    pricing: Option<imperium_api::Pricing>,
 }
 
 impl crate::ratio::TextSink for RatioEvents {
@@ -1570,6 +1581,29 @@ impl crate::ratio::Observer for RatioEvents {
                 },
                 finish: done.finish.to_owned(),
                 duration_ms: done.duration_ms,
+            },
+        );
+    }
+
+    fn model_call_completed(&self, spec: &str, usage: &::ratio::host::Usage, duration_ms: u64) {
+        let usage = Usage {
+            prompt_tokens: usage.input_tokens,
+            completion_tokens: usage.output_tokens,
+            cached_tokens: 0,
+            charged: None,
+            cost_unknown: false,
+        };
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::ModelCallCompleted {
+                model: spec.to_owned(),
+                usage: token_usage(&usage),
+                duration_ms,
+                queue_wait_ms: None,
+                time_to_first_token_ms: None,
+                tokens_per_sec: None,
+                cost_usd: usage.cost(self.pricing.as_ref()),
+                cost_currency: None,
             },
         );
     }

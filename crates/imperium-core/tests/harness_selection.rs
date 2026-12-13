@@ -578,3 +578,65 @@ async fn a_resume_that_cannot_know_its_profiles_narrowing_is_refused() {
     assert_eq!(restarted.resume_sessions(), 0, "refused");
     assert!(restarted.session(&id).is_none());
 }
+
+/// A user package that makes one model call through the name `princeps` (the session's model).
+const ONE_CALL: &str = r#"meta { name: "probe", version: "0.1.0", description: "One model call" }
+
+const PROBE_MODEL: ModelRef = "princeps"
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, model: PROBE_MODEL }
+{
+  let said = model.generate(prompt {
+    system "Answer in one word."
+    data turn.message as "question"
+  })
+  { text: said, status: ReplyStatus.done }
+}
+"#;
+
+/// RatioHost stage 4 (carried from 1b): a harness turn reports each of its model calls as a
+/// `model_call_completed`, as the native loop does, besides the turn's total.
+#[tokio::test]
+async fn a_harness_turn_reports_each_model_call() {
+    use imperium_protocol::session::SessionEvent;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = recording_model(Arc::clone(&requests)).await;
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon_at(home.path(), &url, "[ratio]\nenabled = true");
+    let config = imperium_config::Paths::under(home.path())
+        .config_dir()
+        .to_path_buf();
+    std::fs::create_dir_all(config.join("harnesses/probe")).unwrap();
+    std::fs::write(config.join("harnesses/probe/main.ratio"), ONE_CALL).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let (session, mut events) = state
+        .create_session_with(
+            &project.path().to_string_lossy(),
+            None,
+            imperium_core::SessionOptions {
+                harness: Some("user:probe".into()),
+                ..imperium_core::SessionOptions::default()
+            },
+        )
+        .expect("the harness session starts");
+    session.send("hello".into()).unwrap();
+    let mut calls = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match events.recv().await.unwrap().event {
+                SessionEvent::ModelCallCompleted { model, usage, .. } => calls.push((model, usage)),
+                SessionEvent::TurnCompleted { .. } => break,
+                SessionEvent::TurnFailed { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn ends");
+    assert_eq!(requests.lock().unwrap().len(), 1, "one model call");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "fake:m");
+    assert!(calls[0].1.prompt_tokens > 0, "{calls:?}");
+}
