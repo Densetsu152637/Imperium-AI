@@ -193,6 +193,9 @@ fn print_update_available(check: &RuntimeUpdateCheck) {
     });
     let target = match (check.target.as_str(), &check.target_dir) {
         ("beside", Some(dir)) => format!(" into a new folder beside yours ({dir})"),
+        ("machine", Some(dir)) => {
+            format!(" machine-wide into {dir} (an administrator prompt follows)")
+        }
         _ => String::new(),
     };
     println!(
@@ -454,11 +457,13 @@ async fn offered_release(
 }
 
 /// Says exactly what installing `release` for `packs` downloads (source, build, size and the
-/// SHA-256 digest each file is verified against) and asks for the yes; false when it was not
-/// given. The release shown is the one installed: it is not read again.
+/// SHA-256 digest each file is verified against) and where it goes (machine-wide `destination`,
+/// after an administrator prompt, or why for this user only), and asks for the yes; false when
+/// it was not given. The release shown is the one installed: it is not read again.
 fn approve_release(
     release: &imperium_local::runtime::Release,
     packs: &[String],
+    destination: &Result<std::path::PathBuf, String>,
     yes: bool,
 ) -> anyhow::Result<bool> {
     let planned = plan(release, packs, GITHUB_API)
@@ -474,6 +479,14 @@ fn approve_release(
     for digest in &planned.digests {
         println!("  {digest}");
     }
+    match destination {
+        Ok(dir) => println!(
+            "It goes machine-wide in {}, for every user of this computer: an administrator              prompt follows, naming llama.cpp {} and that folder (declined, it is installed for              you only)",
+            dir.join(&planned.release).display(),
+            planned.release
+        ),
+        Err(why) => println!("It is installed for you only ({why})"),
+    }
     crate::vllm::confirm("Download and install it?", yes)
 }
 
@@ -486,6 +499,9 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     refuse_while_local_off(&settings, "installing the llama.cpp runtime")?;
     let hardware = probe(&settings.hardware);
+    let destination = imperium_local::runtime_shared::machine_wide_offer(
+        &imperium_local::runtime::Roots::of(&paths),
+    );
     let packs = match &pack {
         Some(pack) => vec![pack.clone()],
         None => update_packs(&settings.runtime.llamacpp.backend, &hardware),
@@ -495,7 +511,7 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()?;
         let release = offered_release(&http).await?;
-        if !approve_release(&release, &packs, yes)? {
+        if !approve_release(&release, &packs, &destination, yes)? {
             println!("Nothing was downloaded.");
             return Ok(());
         }
@@ -512,7 +528,7 @@ pub fn install_runtime(pack: Option<String>, yes: bool) -> anyhow::Result<()> {
             let pinned = fetch_release(&http, GITHUB_API, llama_cpp_ref())
                 .await
                 .context("could not read llama.cpp's pinned release from GitHub")?;
-            if !approve_release(&pinned, &packs, yes)? {
+            if !approve_release(&pinned, &packs, &destination, yes)? {
                 println!("Nothing more was downloaded.");
                 return Ok(());
             }
@@ -591,6 +607,9 @@ pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
             println!("  {digest}");
         }
         match (check.target.as_str(), &check.target_dir) {
+            ("machine", Some(dir)) => println!(
+                "It goes machine-wide in {dir}, for every user of this computer: an administrator                  prompt follows, naming llama.cpp {latest} and that folder (declined, it is                  installed for you only); the build in use is kept for rollback"
+            ),
             ("beside", Some(dir)) => println!(
                 "It goes in a new folder beside yours ({dir}); your folder is left as it is and \
                  Imperium uses the new one once it starts and sees the GPU"

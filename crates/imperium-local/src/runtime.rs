@@ -2168,7 +2168,10 @@ echo 'version: 6000 (abc)'
         let mut settings = llama_settings();
         assert_eq!(server_path(&settings, &roots, &machine).1, machine_wide);
         // The user's explicit choice.
-        assert_eq!(installed_server(&packs, &roots, true).unwrap().server, newer);
+        assert_eq!(
+            installed_server(&packs, &roots, true).unwrap().server,
+            newer
+        );
         settings.prefer_user_build = true;
         assert_eq!(server_path(&settings, &roots, &machine).1, newer);
         // Preferring their own with none installed still uses the machine-wide build.
@@ -2198,7 +2201,10 @@ echo 'version: 6000 (abc)'
         };
         assert_eq!(installed_server(&packs, &roots, false), None);
         let mine = fake_build(user.path(), llama_cpp_ref(), &packs[0]);
-        assert_eq!(installed_server(&packs, &roots, false).unwrap().server, mine);
+        assert_eq!(
+            installed_server(&packs, &roots, false).unwrap().server,
+            mine
+        );
     }
 
     #[test]

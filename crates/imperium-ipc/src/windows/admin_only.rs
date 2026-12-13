@@ -127,7 +127,10 @@ pub fn other_writer(path: &Path, guard: Guard) -> io::Result<Option<String>> {
         // starting at `SidStart` inside the entry.
         let (mask, sid) = unsafe {
             let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
-            ((*allowed).Mask, (&raw mut (*allowed).SidStart).cast::<c_void>())
+            (
+                (*allowed).Mask,
+                (&raw mut (*allowed).SidStart).cast::<c_void>(),
+            )
         };
         if mask & guard.rights() == 0 {
             continue;
@@ -159,7 +162,10 @@ fn sid_text(sid: PSID) -> io::Result<String> {
 ///
 /// When Windows refuses the change (the caller is not an administrator).
 pub fn restrict_folder_to_administrators(path: &Path) -> io::Result<()> {
-    set_protected_dacl(path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)")
+    set_protected_dacl(
+        path,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)",
+    )
 }
 
 #[cfg(test)]
@@ -181,7 +187,10 @@ mod tests {
         );
         let cmd = system.join("System32").join("cmd.exe");
         assert_eq!(other_writer(&cmd, Guard::Contents).unwrap(), None);
-        assert_eq!(other_writer(&system.join("System32"), Guard::Contents).unwrap(), None);
+        assert_eq!(
+            other_writer(&system.join("System32"), Guard::Contents).unwrap(),
+            None
+        );
         // The drive root lets users add folders, which an ancestor may allow.
         let root = cmd.ancestors().last().unwrap();
         assert_eq!(other_writer(root, Guard::Ancestor).unwrap(), None);

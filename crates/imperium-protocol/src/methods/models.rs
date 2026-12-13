@@ -636,11 +636,13 @@ pub struct RuntimeUpdateCheck {
     pub current: Option<String>,
     /// `latest` is a newer build than `current`.
     pub available: bool,
-    /// Where updating would put it: `managed` (beside Imperium's other builds; the one in use
-    /// stays for rollback), `beside` (a new folder next to the llama.cpp folder
+    /// Where updating would put it: `machine` (the machine-wide folder `target_dir` names, for
+    /// every user, after an administrator prompt; declined, it goes to the user's own folder),
+    /// `managed` (beside Imperium's other builds in the user's folder; the one in use stays for
+    /// rollback), `beside` (a new folder next to the llama.cpp folder
     /// `runtime.llamacpp.custom_path` names, which is never modified), or `unsupported` (this
     /// install is updated another way; `message` says how).
-    #[ts(type = "\"managed\" | \"beside\" | \"unsupported\"")]
+    #[ts(type = "\"machine\" | \"managed\" | \"beside\" | \"unsupported\"")]
     pub target: String,
     /// The folder the new build would be installed in.
     pub target_dir: Option<String>,

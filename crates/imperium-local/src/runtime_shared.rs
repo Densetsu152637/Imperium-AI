@@ -168,7 +168,8 @@ fn digest(
 /// is owned by root and writable by no one else (a group-writable folder only for group 0).
 /// Otherwise why not. Links in `path` are resolved first.
 pub fn admin_only(path: &Path, strict: usize) -> Result<(), String> {
-    let path = std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let path =
+        std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))?;
     for (depth, part) in path.ancestors().enumerate() {
         if part.as_os_str().is_empty() {
             continue;
@@ -209,7 +210,10 @@ fn part_admin_only(part: &Path, _strict: bool) -> Result<(), String> {
 
 #[cfg(not(any(windows, unix)))]
 fn part_admin_only(part: &Path, _strict: bool) -> Result<(), String> {
-    Err(format!("{}: permissions cannot be checked here", part.display()))
+    Err(format!(
+        "{}: permissions cannot be checked here",
+        part.display()
+    ))
 }
 
 /// Whether the program an elevated install would run (this executable) can be changed only by
@@ -412,10 +416,8 @@ fn place_build(built: &Path, target: &Path) -> Result<(), PromoteError> {
         .unwrap_or_default();
     let aside = target.with_file_name(format!(".old-{name}"));
     let _ = std::fs::remove_dir_all(&aside);
-    std::fs::rename(target, &aside).map_err(io(format!(
-        "{} (in use; the build there is kept)",
-        shown()
-    )))?;
+    std::fs::rename(target, &aside)
+        .map_err(io(format!("{} (in use; the build there is kept)", shown())))?;
     if let Err(error) = std::fs::rename(built, target) {
         let _ = std::fs::rename(&aside, target);
         return Err(PromoteError::Io(shown(), error));
@@ -741,8 +743,7 @@ pub async fn install_for_machine(
     let staging = roots.user.join("runtimes").join(STAGING);
     let _ = std::fs::remove_dir_all(&staging);
     let place = Place::KeepArchives(staging.clone());
-    let installed =
-        install_first_working_at(http, release, &place, packs, verify, progress).await;
+    let installed = install_first_working_at(http, release, &place, packs, verify, progress).await;
     let mut installed = match installed {
         Ok(installed) => installed,
         Err(error) => {
@@ -752,7 +753,10 @@ pub async fn install_for_machine(
     };
     let build = pack_dir_in(&staging, &installed.release, &installed.pack);
     let to_machine = match select(release, &installed.pack) {
-        None => Err(format!("llama.cpp {} has no {} build", installed.release, installed.pack)),
+        None => Err(format!(
+            "llama.cpp {} has no {} build",
+            installed.release, installed.pack
+        )),
         Some(selection) => {
             let archives = kept_archives(&staging, &installed.pack);
             let (build, machine_dir) = (build.clone(), machine_dir.clone());
@@ -792,7 +796,9 @@ pub async fn install_for_machine(
                 Placed {
                     installed,
                     shared: false,
-                    note: format!("installed for this user only, not machine-wide: {why}{shadowed}"),
+                    note: format!(
+                        "installed for this user only, not machine-wide: {why}{shadowed}"
+                    ),
                 }
             })
         }
@@ -942,7 +948,11 @@ mod tests {
         let mut left: Vec<String> = std::fs::read_dir(releases_root(machine))
             .into_iter()
             .flatten()
-            .chain(std::fs::read_dir(releases_root(machine).join(tag)).into_iter().flatten())
+            .chain(
+                std::fs::read_dir(releases_root(machine).join(tag))
+                    .into_iter()
+                    .flatten(),
+            )
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with('.'))
@@ -1146,8 +1156,18 @@ mod tests {
         let names: Vec<&str> = files.iter().map(|(path, _, _)| path.as_str()).collect();
         match result {
             Err(error) => {
-                assert!(error.needs_elevation() || matches!(error, PromoteError::Io(..)), "{error}");
-                assert_eq!(names, ["bin/extra.dll", "bin/ggml.dll", &format!("bin/{}", server_name())]);
+                assert!(
+                    error.needs_elevation() || matches!(error, PromoteError::Io(..)),
+                    "{error}"
+                );
+                assert_eq!(
+                    names,
+                    [
+                        "bin/extra.dll",
+                        "bin/ggml.dll",
+                        &format!("bin/{}", server_name())
+                    ]
+                );
                 assert_eq!(server_text(&machine, RELEASE), "server old");
             }
             Ok(_) => {
@@ -1166,18 +1186,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(server_text(&machine, RELEASE), "server new");
-        assert!(hidden_left(&machine, RELEASE).is_empty(), "{:?}", hidden_left(&machine, RELEASE));
+        assert!(
+            hidden_left(&machine, RELEASE).is_empty(),
+            "{:?}",
+            hidden_left(&machine, RELEASE)
+        );
     }
 
-    /// Opens `file` so that it cannot be deleted or renamed while open, as Windows holds a
-    /// running program's files.
+    /// Opens `file` so that it can be read but not deleted or renamed while open, as Windows
+    /// holds a running program's files.
     fn hold(file: &Path) -> std::fs::File {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .read(true)
-                .share_mode(0)
+                .share_mode(1) // FILE_SHARE_READ only
                 .open(file)
                 .unwrap()
         }

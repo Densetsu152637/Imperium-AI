@@ -400,49 +400,76 @@ everyone reads, instead of one private copy per user:
 | Linux | `/opt/imperium` | `/opt/imperium/runtimes/llama.cpp/<ref>/imperium-runtime-llama.cpp-<build>/bin/llama-server` |
 | macOS | `/Library/Application Support/Imperium` | same layout; no elevated install yet (see below) |
 
+- **Approval.** Before anything is downloaded, `imperium runtime install`, `imperium runtime
+  update` and the app's *Download and install* step say where the build goes: machine-wide in
+  `<machine>/runtimes/llama.cpp/<ref>` for every user, with an administrator prompt to follow
+  that names the release and that folder (`runtime.check_update`'s `target` is `machine`), or
+  for this user only and why.
 - **Install and update.** `runtime.install` and `runtime.update` (Imperium's own build) download,
   verify and smoke-test the build as the user, exactly as above, in
-  `<data>/runtimes/machine-staging`. The daemon then lists every file of the verified build with
-  its SHA-256 in a request file and copies the build into place: directly when it may write the
-  machine-wide folder (it runs as an administrator or root), otherwise through **one** elevated
-  run of its own executable, `imperium-core runtime-promote --request <file> --sha256 <hex>`
-  (the UAC prompt on Windows, `pkexec` on Linux). No shell runs: on Windows the program is
-  started with `ShellExecuteExW` (`runas`) and each argument quoted for `CommandLineToArgvW`.
-- **What the elevated run does, and nothing else.** It refuses a request whose bytes do not hash
-  to the `--sha256` it was given, a release that is not `b<digits>`, a build name that is not
-  `<os>-<arch>-<backend>`, a file path that is absolute or has `..`, `\`, `:` or an empty
-  part, and a build without `llama-server`. It works out the machine-wide folder itself (never
-  from its command line), copies only the listed files, refuses a link in the staged build
-  rather than follow it, hashes each copy as it writes it into an administrators-only staging
-  folder beside the releases, and renames the build into place only when every file matched
-  (a build of the same release already there is kept when identical, else replaced). Then it
-  switches `active.json` (written to a temporary file and renamed, so a reader sees the old or
-  the new build, never a half-written one) and keeps the build used before for rollback, at most
-  two. It reports only an exit code (3: request refused, 4: a file changed after it was
-  verified, 5: could not write) and writes nothing into the user's folders. Any failure leaves
-  the build in use and `active.json` as they were. Back as the user, the daemon checks the build
-  in place against the digests again and that `active.json` names it.
-- **Permissions.** On Windows the folders inherit Program Files' permissions (administrators and
-  the system write, users read and run); on Linux folders are `0755` and files `0755` or `0644`,
-  owned by root.
+  `<data>/runtimes/machine-staging`, keeping the verified release archives. The build then goes
+  machine-wide: directly when the daemon may write the machine-wide folder (it runs as an
+  administrator or root), otherwise through **one** elevated run of its own executable,
+  `imperium-core runtime-promote --release <ref> --pack <build> --to <machine> --archives
+  <folder>` (the UAC prompt on Windows, whose details show that command line; `pkexec` on
+  Linux). No shell runs: on Windows the program is started with `ShellExecuteExW` (`runas`) and
+  each argument quoted for `CommandLineToArgvW`.
+- **Only an administrators-only program is elevated.** Before the prompt, the daemon checks that
+  its executable, the folder it is in and every folder above it can be changed only by the
+  system, Administrators or TrustedInstaller (Windows: owner and allow entries; Unix: owned by
+  root and writable by no one else), so no other account can replace it or plant a DLL beside it.
+  Imperium installed for one user fails this (the Windows installer's default per-user mode puts
+  it in `%LOCALAPPDATA%\Programs`, which the user owns): it never elevates, keeps the build for
+  this user and says *machine-wide runtimes need Imperium installed for all users
+  (per-machine)*. Installing Imperium per-machine (under Program Files) is what enables the
+  machine-wide runtime; the installer's mode is not changed by this.
+- **What the elevated run trusts: nothing from the user's side.** Its command line names only
+  the release (`b<digits>`), the build (`<os>-<arch>-<backend>`), the machine-wide folder, which
+  must be exactly the one it works out itself (never the `ProgramFiles` variable), and the folder
+  the archives were downloaded to. It reads the release's asset list and SHA-256 digests from
+  GitHub's API itself, over TLS, picks the build's assets from it, copies each archive (opened
+  without following a link at its name, and checked to be that file once open) into an
+  administrators-only staging folder beside the releases while hashing it, refuses any whose
+  digest differs from the release's, and unpacks the build there from those copies itself, with
+  the same guarded unpacking as any install. Links in the folders above an archive only change
+  which bytes are read, and those must match the release. The finished build is renamed into
+  place: a build of the same release already there is kept when identical; otherwise it is
+  renamed aside first, the new one renamed in, and the old one removed only then (renamed back if
+  that fails), so a build whose files are in use stays whole and in use. Then `active.json` is
+  switched (a temporary file renamed, so a reader sees the old or the new build) and the build
+  used before is kept for rollback, at most two. It reports only an exit code (3: request
+  refused, 4: an archive does not match the release, 5: could not write, 6: the release could not
+  be read from GitHub, 7: the machine-wide folder is not administrators-only) and writes nothing
+  into the user's folders. Back as the user, the daemon checks that the build in place holds
+  exactly the files of the build it verified and smoke-tested, and that `active.json` names it.
+- **Permissions.** The elevated run gives `<machine>/runtimes` a protected list on Windows
+  (system and Administrators full control, Users read and run, inherited by everything below)
+  and checks it and every folder above it are administrators-only before writing; on Unix
+  folders are `0755`, files `0755` or `0644` and `active.json` `0644`, owned by root. Readers use
+  the machine-wide builds only while `runtimes/llama.cpp` and every folder above it pass the same
+  check: a machine-wide folder another account could have written is never run from.
 - **Without elevation the build stays the user's.** When the prompt is declined, the user has no
-  administrator rights, no prompt can be shown (no desktop, no polkit agent), or the OS has none
-  (macOS for now), the verified build moves to `<data>/runtimes/llama.cpp/` and is switched to
-  there, and the install's message says *installed for this user only, not machine-wide
-  (reason)*. `imperium runtime install` prints it, and the app's runtime card shows it once the
-  install is done. With `IMPERIUM_HOME` set (a self-contained home, every test) there is no
-  machine-wide folder: nothing is read from or written to it.
+  administrator rights, no prompt can be shown (no desktop, no polkit agent), Imperium is
+  installed per-user, or the OS has no elevated install (macOS for now), the verified build moves
+  to `<data>/runtimes/llama.cpp/` and is switched to there, and the install's message says
+  *installed for this user only, not machine-wide: (reason)*. `imperium runtime install` prints
+  it, and the app's runtime card shows it once the install is done. With `IMPERIUM_HOME` set (a
+  self-contained home, every test) there is no machine-wide folder: nothing is read from or
+  written to it.
 - **Which build is used.** In each folder the build is chosen as below ([which
-  `llama-server`](#runtimes)); between the two, the machine-wide build wins unless the user's own
-  is for a newer release, or the same release in a build earlier in the list (an update the user
-  installed for themselves after declining elevation takes effect). So after updating Imperium,
+  `llama-server`](#runtimes)); between the two, a machine-wide build installed in an
+  administrators-only folder wins over every build of the user's own, whatever its release, so
+  one shared install serves every account. The user's builds are used when there is none, or
+  first when the user turns on `runtime.llamacpp.prefer_user_build`. So after updating Imperium,
   the first run reads a machine-wide build as soon as one is installed and verified, and stops
   using the user's earlier copy. That copy is **not** deleted by Imperium: remove
   `<data>/runtimes/llama.cpp/` yourself once the machine-wide build works (on Windows
   `%LOCALAPPDATA%\Imperium\data\runtimes\llama.cpp`, on Linux
   `~/.local/share/imperium/runtimes/llama.cpp`, on macOS
-  `~/Library/Application Support/Imperium/runtimes/llama.cpp`). `imperium runtime use --build`
-  switches only the user's own builds and is refused while a machine-wide build is installed.
+  `~/Library/Application Support/Imperium/runtimes/llama.cpp`). An update the user installs for
+  themselves after declining elevation is used only with `prefer_user_build` on (the install's
+  message says so). `imperium runtime use --build` switches only the user's own builds and is
+  refused while a machine-wide build is in use, unless `prefer_user_build` is on.
 - **Other tools.** Any tool that accepts a path to `llama-server` or `llama-cli` can use the
   machine-wide build: read the release from `<machine>/runtimes/llama.cpp/active.json` (or the
   server path `imperium runtime status` prints) and point the tool at

@@ -31,7 +31,9 @@ use imperium_local::runtime_check::{self, home_dir};
 use imperium_local::runtime_release::{
     Checked, beside_container, due, newer, now_s, plan, read_cache, update_packs, write_cache,
 };
-use imperium_local::runtime_shared::{elevate_with_helper, install_for_machine};
+use imperium_local::runtime_shared::{
+    ELEVATE_WITH_HELPER, install_for_machine, machine_wide_offer,
+};
 use imperium_local::runtime_update::{
     ExternalUpdate, InstallKind, external_update, install_kind, upgrade_command,
 };
@@ -566,12 +568,18 @@ pub(crate) fn describe(
     let usable = planned.as_ref().and_then(|planned| planned.as_ref().ok());
     let newer_build = latest.as_deref().is_some_and(|tag| newer(tag, current));
     let supported = !matches!(route, Route::Unsupported(_));
+    // Machine-wide (after an administrator prompt naming the release and the folder) when it
+    // can be, else the user's folder.
+    let machine_wide = matches!(route, Route::Managed)
+        .then(|| machine_wide_offer(&state.runtime_roots()).ok())
+        .flatten();
     let target_dir = latest.as_deref().and_then(|tag| match &route {
-        // Machine-wide when it can be (an administrator's yes), else the user's folder.
-        Route::Managed => {
-            let roots = state.runtime_roots();
-            Some(releases_root(roots.shared.as_deref().unwrap_or(&roots.user)).join(tag))
-        }
+        Route::Managed => Some(
+            machine_wide
+                .clone()
+                .unwrap_or_else(|| releases_root(state.data_dir()))
+                .join(tag),
+        ),
         Route::Beside(container) => Some(container.join(tag)),
         Route::Unsupported(_) => None,
     });
@@ -600,6 +608,7 @@ pub(crate) fn describe(
         current: current.map(|build| format!("b{build}")),
         available: newer_build && supported && usable.is_some(),
         target: match route {
+            Route::Managed if machine_wide.is_some() => "machine",
             Route::Managed => "managed",
             Route::Beside(_) => "beside",
             Route::Unsupported(_) => "unsupported",
@@ -720,7 +729,7 @@ async fn run_update(
                 packs,
                 &verify,
                 &progress,
-                elevate_with_helper,
+                ELEVATE_WITH_HELPER,
             )
             .await
             .map_err(|error| error.to_string())?;

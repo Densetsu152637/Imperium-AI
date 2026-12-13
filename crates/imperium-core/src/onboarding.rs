@@ -24,7 +24,7 @@ use imperium_local::runtime_check::{
     self, find_existing, find_unverified, has_cuda_backend, home_dir,
 };
 use imperium_local::runtime_release::{Checked, SOURCE, plan, read_cache, update_packs};
-use imperium_local::runtime_shared::{elevate_with_helper, install_for_machine};
+use imperium_local::runtime_shared::{ELEVATE_WITH_HELPER, install_for_machine};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     LocalModelListResult, ModelAddEndpointParams, ModelAddEndpointResult, ModelFolderParams,
@@ -854,14 +854,18 @@ pub(crate) async fn set_server(
         // downloaded. The daemon switches `active.json` itself, after the caller was found to be
         // the user's own, and goes back to the installed runtime so that build is the one used.
         // Only the user's own builds switch here; the machine-wide install needs an
-        // administrator and, while it is installed, is used for its release or newer.
-        if let Some(shared) = state.runtime_roots().shared
-            && !imperium_local::runtime::installed_refs(&shared).is_empty()
+        // administrator and, while it is installed, is the one used unless the user prefers
+        // their own builds (`runtime.llamacpp.prefer_user_build`).
+        let roots = state.runtime_roots();
+        if let Some(shared) = roots.readable_shared()
+            && !imperium_local::runtime::installed_refs(shared).is_empty()
+            && !state.settings().runtime.llamacpp.prefer_user_build
         {
             return Err(invalid(format!(
-                "llama.cpp is installed machine-wide in {}; switching builds changes only this \
-                 user's own installs, so install the build you want instead",
-                imperium_local::runtime::releases_root(&shared).display()
+                "llama.cpp is installed machine-wide in {} and is the build used; switching \
+                 builds changes only this user's own installs, so turn on \
+                 runtime.llamacpp.prefer_user_build first, or install the build you want",
+                imperium_local::runtime::releases_root(shared).display()
             )));
         }
         let data_dir = state.data_dir().to_path_buf();
@@ -1072,7 +1076,7 @@ pub(crate) async fn install_runtime(
                     &packs,
                     &smoke_test(&hardware, false),
                     &progress,
-                    elevate_with_helper,
+                    ELEVATE_WITH_HELPER,
                 )
                 .await
             }
