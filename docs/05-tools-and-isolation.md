@@ -2436,8 +2436,8 @@ those spawn sites follow.
   in the session) and is listed by `Limits::adopted_capped` for the watchdog. The daemon wires
   this: only the production desktop gate (`TerminalGate::is_desktop_gate`) leaves a terminal
   uncapped; a terminal opened or typed into through any other gate is capped at that moment.
-  In `enforce` mode that fails closed (a terminal with no unit, or whose caps are refused, is
-  not opened and its input is refused); in `warn` or `off` mode it is flagged and logged once,
+  In `enforce` mode that fails closed (a terminal with no unit, or whose caps are refused, or a
+  daemon whose settings say `enforce` but whose cap state failed to start, is not opened and its input is refused); in `warn` or `off` mode it is flagged and logged once,
   and raising the mode later applies to terminals reached afterwards, not to ones already
   flagged. Still to come: the daemon stopping a session's largest unit when the aggregate
   (including these terminals) is over, and the watchdog's victim order, which must list such a

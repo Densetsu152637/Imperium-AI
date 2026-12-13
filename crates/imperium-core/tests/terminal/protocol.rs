@@ -1287,3 +1287,40 @@ pub(super) async fn a_terminal_that_cannot_be_capped_is_refused_outside_the_gate
     assert!(code(&refused).is_some(), "{refused:?}");
     fixture.state.stop_terminals(BOUND).await;
 }
+
+/// L13, fail closed: the settings say `enforce` but the daemon has no cap state at all (its
+/// bootstrap failed): a terminal reached from outside the gate is refused the same way.
+pub(super) async fn enforce_with_no_cap_state_refuses_a_terminal_outside_the_gate() {
+    let fixture = fixture(&format!(
+        "{}[limits]
+mode = \"enforce\"
+",
+        known_shell()
+    ));
+    imperium_core::limits::set_state_for_tests(None);
+    let session = fixture.session();
+    let mut outside = admitted(&fixture.state).await;
+    let refused = call(
+        &mut outside,
+        "terminal.open",
+        json!({"session_id": session, "cols": 80, "rows": 24}),
+    )
+    .await;
+    assert!(code(&refused).is_some(), "{refused:?}");
+    assert!(fixture.state.terminals().list(&session).is_empty());
+    let mut desktop = connect(
+        Connection::new(Arc::clone(&fixture.state)).as_desktop_app_for_tests(),
+        "desktop",
+    )
+    .await;
+    let id = open(&mut desktop, &fixture.state, &session).await;
+    ok(&mut outside, "terminal.attach", json!({"terminal_id": id})).await;
+    let refused = call(
+        &mut outside,
+        "terminal.input",
+        json!({"terminal_id": id, "data": input("echo hi")}),
+    )
+    .await;
+    assert!(code(&refused).is_some(), "{refused:?}");
+    fixture.state.stop_terminals(BOUND).await;
+}

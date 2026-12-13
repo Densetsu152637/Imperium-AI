@@ -723,7 +723,7 @@ impl Connection {
                     // Input from outside the gate puts the terminal under caps first (L13).
                     if self.terminal_origin() == crate::terminal::Origin::Outside {
                         terminal
-                            .reach_outside_gate()
+                            .reach_outside_gate(self.state.settings().limits.mode)
                             .map_err(|error| terminal_error(TerminalError::Uncapped(error)))?;
                     }
                     terminal.pty().write(&bytes).map_err(|error| {

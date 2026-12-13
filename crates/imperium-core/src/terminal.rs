@@ -117,9 +117,9 @@ impl Terminal {
     ///
     /// Fails closed in `enforce` mode: a terminal with no unit, or with no command caps to set,
     /// or whose unit refuses them, is an error, and the caller must not let the input through.
-    /// In `warn` or `off` mode, or where the daemon has no caps at all, the terminal is only
+    /// In `warn` or `off` mode the terminal is only
     /// flagged and logged once; raising the mode later applies to terminals reached afterwards.
-    pub fn reach_outside_gate(&self) -> Result<(), String> {
+    pub fn reach_outside_gate(&self, configured: imperium_config::LimitMode) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         if self.capped.load(Ordering::SeqCst) {
             return Ok(());
@@ -134,6 +134,11 @@ impl Terminal {
                     Ok(false) => return Err("the terminal has no unit to cap".to_owned()),
                     Err(error) => return Err(error.to_string()),
                 }
+            }
+            // The settings say `enforce` but there is no cap state (the bootstrap failed): the
+            // mode cannot be honoured, so the terminal is refused like one with no unit.
+            None if configured == imperium_config::LimitMode::Enforce => {
+                return Err("the daemon has no cap state to enforce with".to_owned());
             }
             _ => tracing::warn!(
                 terminal = %self.id,
@@ -394,7 +399,7 @@ impl DaemonState {
             capped: std::sync::atomic::AtomicBool::new(false),
         });
         if origin == Origin::Outside
-            && let Err(error) = terminal.reach_outside_gate()
+            && let Err(error) = terminal.reach_outside_gate(self.settings().limits.mode)
         {
             end_in_background(vec![terminal]);
             return Err(TerminalError::Uncapped(error));
