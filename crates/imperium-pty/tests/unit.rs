@@ -8,7 +8,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{spawn_pty, wait_for, work_dir};
-use imperium_limits::{Caps, Config, Limits};
+use imperium_limits::{Caps, Limits};
 use imperium_pty::{Pty, Spec, UnitRequest};
 
 #[cfg(unix)]
@@ -19,36 +19,8 @@ fn cmd() -> std::path::PathBuf {
     common::system32("cmd.exe")
 }
 
-/// The host's units. `None` when a Linux test has no delegated subtree and may skip.
 fn make_limits() -> Option<Arc<Limits>> {
-    #[cfg(target_os = "linux")]
-    {
-        let Some(parent) = std::env::var_os("IMPERIUM_TEST_CGROUP") else {
-            assert!(
-                std::env::var("IMPERIUM_REQUIRE_CGROUP").as_deref() != Ok("1"),
-                "IMPERIUM_REQUIRE_CGROUP=1 but IMPERIUM_TEST_CGROUP is not set"
-            );
-            return None;
-        };
-        let root = imperium_limits::cgroup::prepare_child(std::path::Path::new(&parent), "pty")
-            .expect("the test's cgroup root");
-        Some(Arc::new(
-            Limits::new(Config {
-                cgroup_root: Some(root),
-                // Adopting does not start a process through the launcher.
-                launcher: Some(imperium_limits::Launcher {
-                    program: "/bin/false".into(),
-                    args: Vec::new(),
-                }),
-                ..Config::default()
-            })
-            .expect("limits on the delegated subtree"),
-        ))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Some(Arc::new(Limits::new(Config::default()).expect("limits")))
-    }
+    common::make_limits()
 }
 
 fn with_unit(mut spec: Spec, limits: &Arc<Limits>) -> Spec {
@@ -156,9 +128,9 @@ fn the_supervisor_ends_a_stubborn_tree_with_cgroup_kill_in_a_delegated_unit() {
     assert!(common::alive(job));
     pty.end();
     common::wait_gone("the stubborn descendant", job);
-    let trace = std::fs::read_to_string(&trace).unwrap_or_default();
-    assert!(
-        trace.lines().any(|line| line == "cgroup kill"),
-        "the supervisor walked the tree instead of using cgroup.kill: {trace:?}"
-    );
+    // The supervisor writes the line after the kill, once it has reaped: wait for it.
+    common::wait_until("the supervisor to report cgroup.kill", || {
+        std::fs::read_to_string(&trace)
+            .is_ok_and(|text| text.lines().any(|line| line == "cgroup kill"))
+    });
 }

@@ -479,6 +479,36 @@ pub fn install(state: Arc<LimitsState>) {
     });
 }
 
+impl LimitsState {
+    /// The unit a terminal's shell is adopted into (S2: the `terminal` class, no caps); `None`
+    /// when the daemon has no units.
+    #[must_use]
+    pub fn terminal_unit(&self, session: &str) -> Option<imperium_pty::UnitRequest> {
+        Some(imperium_pty::UnitRequest {
+            limits: Arc::clone(self.limits.as_ref()?),
+            session: Some(session.to_owned()),
+            label: "terminal".to_owned(),
+        })
+    }
+
+    /// The `command` caps a terminal reached from outside the desktop gate runs under (L13);
+    /// `None` when caps are off or only warn.
+    #[must_use]
+    pub fn terminal_command_caps(&self) -> Option<Caps> {
+        let effective = self.effective();
+        if effective.mode != LimitMode::Enforce {
+            return None;
+        }
+        let caps = &effective.commands;
+        Some(Caps {
+            memory_bytes: Some(caps.memory_bytes),
+            processes: Some(caps.processes),
+            tasks: Some(caps.tasks),
+            cpu_percent: caps.cpu_percent,
+        })
+    }
+}
+
 impl imperium_tools::CapSource for LimitsState {
     fn plan(&self, class: Class, scope: &CapScope) -> Option<Plan> {
         let limits = self.limits.as_ref()?;

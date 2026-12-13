@@ -324,7 +324,10 @@ jobs:
         shell: bash
         env:
           IMPERIUM_REQUIRE_CGROUP: "1"
-        run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-pty --test unit -- --nocapture --test-threads=1
+          # Every terminal of the crate's tests (the fork bomb, the supervisor's stop tests) runs
+          # in a unit, so the terminal plan's stop tests pass through Limits::adopt.
+          IMPERIUM_TEST_UNIT: "1"
+        run: bash scripts/ci/limits-cgroup.sh cargo test --locked -p imperium-pty -- --nocapture --test-threads=1
       # The throwaway sandbox's caps tests (a fork bomb, a memory hog) need the delegated subtree.
       - name: Sandbox caps tests (delegated cgroup)
         if: runner.os == 'Linux'

@@ -358,7 +358,16 @@ fn sweep(dir: &OwnedFd, prefix: &str, keep: Option<&str>) {
         }
     }
     for name in names {
+        remove_kill_child(dir, &name);
         let _ = rmdir_at(dir, &name);
+    }
+}
+
+/// The terminal supervisor's `k` child group (`cgroup.kill`, L8): a unit that still has one
+/// cannot be removed, so a dropped or stale unit removes it first (best effort).
+fn remove_kill_child(parent: &OwnedFd, name: &str) {
+    if let Ok(unit) = open_dir_at(parent, name) {
+        let _ = rmdir_at(&unit, "k");
     }
 }
 
@@ -432,6 +441,7 @@ impl UnitCgroup {
 
 impl Drop for UnitCgroup {
     fn drop(&mut self) {
+        let _ = rmdir_at(&self.dir, "k");
         let _ = rmdir_at(&self.parent, &self.name);
     }
 }
