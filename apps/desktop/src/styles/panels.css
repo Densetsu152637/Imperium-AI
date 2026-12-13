@@ -786,12 +786,11 @@
   overflow-wrap: anywhere;
 }
 
+/* A path the user may act on is never cut: it wraps. */
 .files-folder {
   min-width: 0;
-  overflow: hidden;
   font-size: var(--fs-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .files-copied {
@@ -854,7 +853,7 @@
 
 .files-viewer .cm-scroller.cm-scroller {
   font-family: inherit;
-  line-height: 1.5;
+  line-height: var(--lh-prose);
 }
 
 .files-viewer .cm-gutters.cm-gutters {
@@ -891,7 +890,7 @@
   border: 1px solid var(--warn);
   border-radius: var(--radius-xs);
   font-size: var(--fs-xs);
-  line-height: 1.2;
+  line-height: var(--lh-tight);
 }
 
 /* Search and go to line: the editor's panel, drawn as the app's own controls. */

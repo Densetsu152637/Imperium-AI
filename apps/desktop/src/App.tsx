@@ -126,7 +126,7 @@ import { ApprovalsPanel } from "./panels/ApprovalsPanel";
 import { BrowserPanel } from "./panels/BrowserPanel";
 import { FilesPanel } from "./panels/FilesPanel";
 import { filesMenu } from "./files/menu.ts";
-import { onOpenRequest } from "./files/openAt.ts";
+import { onOpenRequest, setOpenAtSession } from "./files/openAt.ts";
 import { useFiles } from "./files/useFiles.ts";
 import { PreviewPanel } from "./panels/PreviewPanel";
 import { localEnabled } from "./models/localModels";
@@ -1568,6 +1568,10 @@ export function App() {
   const openFilesPanel = useRef(openPanel);
   openFilesPanel.current = openPanel;
   useEffect(() => (isDetached ? undefined : onOpenRequest(() => openFilesPanel.current("files"))), [isDetached]);
+  // A request made with no session open is dropped, not kept for the next one.
+  useEffect(() => {
+    if (!isDetached) setOpenAtSession(Boolean(selected));
+  }, [isDetached, selected]);
   /** Opens the session a step from the open one, in the order the Sessions panel lists them. */
   const cycleSession = (delta: 1 | -1) => {
     const scope = envView ? environment : null;

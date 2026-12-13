@@ -37,7 +37,7 @@ import {
   type FileCaller,
 } from "../src/files/content.ts";
 import { filesMenu } from "../src/files/menu.ts";
-import { hasOpenRequest, onOpenRequest, openAt, takeOpenRequest } from "../src/files/openAt.ts";
+import { hasOpenRequest, onOpenRequest, openAt, setOpenAtSession, takeOpenRequest } from "../src/files/openAt.ts";
 import { introduceClosed } from "../src/layout/closedPanels.ts";
 import { DEFAULT_CLOSED } from "../src/layout/shapes.ts";
 import { PANEL_SHORTCUTS, SHORTCUT_ACTIONS } from "../src/settings/shortcuts.ts";
@@ -209,7 +209,16 @@ test("every character the editor draws as a marker is one the notice counts", ()
   }
   // Line breaks and tabs are never markers: they are the text's shape.
   for (const code of [0x09, 0x0a, 0x0d, 0x20, 0x41]) assert.ok(!drawn.includes(code));
+  for (const code of [0x2061, 0x2064, 0x206a, 0x206f, 0x034f, 0xfe00, 0xfe0f, 0x115f, 0x1160, 0x3164, 0xffa0]) assert.ok(drawn.includes(code), `U+${code.toString(16)} is not drawn`);
   for (const code of drawn) assert.equal(Object.values(markerCounts(String.fromCharCode(code))).reduce((sum, n) => sum + n, 0), 1, `U+${code.toString(16)}`);
+});
+
+test("tag characters outside the first plane are marked and counted too", () => {
+  const tag = String.fromCodePoint(0xe0041);
+  assert.equal(markerCounts(`a${tag}b`).zeroWidth, 1);
+  assert.deepEqual(markerLabel(0xe0041), { code: "U+E0041", name: "Tag character" });
+  assert.equal(visibleName(`name${tag}.txt`), "name‹U+E0041›.txt");
+  assert.equal(visibleName("a⁢b"), "a‹U+2062›b");
 });
 
 // ---- paths --------------------------------------------------------------------------------------
@@ -246,6 +255,10 @@ test("a finished write_file or edit_file names its file; nothing else does", () 
   assert.equal(editedPath(tool("read_file", { path: "src/a.rs" })), null);
   assert.equal(editedPath({ kind: "tool", tool: "write_file", ok: true, arguments: "{not json" }), null);
   assert.equal(editedPath({ kind: "assistant" }), null);
+  assert.equal(editedPath({ kind: "tool", tool: "write_file", ok: true, arguments: '{"path": "src/a \\"b\\".rs", "content": "xx' }), 'src/a "b".rs', "truncated: the path is read from the text");
+  assert.equal(editedPath({ kind: "tool", tool: "edit_file", ok: true, arguments: '{"content": "xx", "file_path": "b.rs", "conte' }), "b.rs");
+  assert.equal(editedPath({ kind: "tool", tool: "write_file", ok: true, arguments: '{"path": "src/cut' }), null, "cut inside the path");
+  assert.equal(editedPath({ kind: "tool", tool: "write_file", ok: true, arguments: "{" + '"content": "' + "x".repeat(9000) }), null);
   assert.deepEqual(finishedEdits([tool("read_file", { path: "x" }), tool("write_file", { path: "a" }), tool("edit_file", { path: "b" })]).map((edit) => edit.path), ["a", "b"]);
 });
 
@@ -296,6 +309,19 @@ test("openAt waits for the panel, tells the app to show it, and is taken once", 
   takeOpenRequest();
 });
 
+test("an openAt made with no session open is dropped, not kept for the next session", () => {
+  setOpenAtSession(false);
+  openAt(0, "a.txt");
+  assert.equal(hasOpenRequest(), false);
+  setOpenAtSession(true);
+  assert.equal(hasOpenRequest(), false);
+  openAt(0, "b.txt");
+  assert.equal(hasOpenRequest(), true);
+  setOpenAtSession(false);
+  assert.equal(hasOpenRequest(), false, "forgotten when the session closes");
+  setOpenAtSession(true);
+});
+
 // ---- the menu and the shortcut ------------------------------------------------------------------
 
 test("the header menu needs an open file, and a text file for search and go to line", () => {
@@ -310,6 +336,11 @@ test("the header menu needs an open file, and a text file for search and go to l
   const plain = { kind: "file", view: viewOf(text("a")) } as const;
   assert.deepEqual(items(plain, file), { "Find in file": true, "Go to line": true, Refresh: true, "Copy path": true, "Copy relative path": true });
   assert.equal(items(plain, file, false).Refresh, false, "offline");
+  // A disabled item says why in visible text, never only in a native title.
+  for (const item of filesMenu({ ...base, shown: { kind: "none" }, file: null, connected: true })) {
+    assert.ok(item.disabled && item.reason, item.label);
+    assert.equal(item.title, undefined);
+  }
 });
 
 test("Toggle files is a rebindable shortcut for the Files panel", () => {

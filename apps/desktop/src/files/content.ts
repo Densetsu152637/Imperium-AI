@@ -73,13 +73,33 @@ const NAMED: Readonly<Record<number, Named>> = {
   0x2029: { name: "Paragraph separator", kind: "other" },
 };
 
+/** Ranges of invisible characters that have no single name: [first, last, name]. All count as zero-width. */
+const INVISIBLE_RANGES: readonly (readonly [number, number, string])[] = [
+  [0x034f, 0x034f, "Combining grapheme joiner"],
+  [0x115f, 0x1160, "Hangul filler"],
+  [0x2061, 0x2064, "Invisible operator"],
+  [0x206a, 0x206f, "Deprecated format control"],
+  [0x3164, 0x3164, "Hangul filler"],
+  [0xfe00, 0xfe0f, "Variation selector"],
+  [0xffa0, 0xffa0, "Halfwidth Hangul filler"],
+  [0xe0000, 0xe007f, "Tag character"],
+  [0xe0100, 0xe01ef, "Variation selector"],
+];
+
+const invisibleRange = (code: number) => INVISIBLE_RANGES.find(([first, last]) => code >= first && code <= last);
+
 /**
  * Every character the viewer marks, as a regular expression with a character class: the named
- * ones above, the C0 and C1 control characters except the tab, and the specials block. Shared by
- * the editor (it draws a marker for each) and by `markerCounts` (it counts them), so the notice
- * and the markers cannot disagree.
+ * ones above, the invisible ranges, the C0 and C1 control characters except the tab, and the
+ * specials block. Shared by the editor (it draws a marker for each) and by `markerCounts` (it
+ * counts them), so the notice and the markers cannot disagree. Unicode mode: the tag block is
+ * outside the first plane.
  */
-export const MARKED_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060\u2066-\u2069\ufeff\ufff9-\ufffc]/;
+export const MARKED_CHARS =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u206f\u3164\ufe00-\ufe0f\ufeff\uffa0\ufff9-\ufffc\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/u;
+
+/** A fresh global copy of `MARKED_CHARS` (the flag keeps its Unicode mode). */
+const markedAll = (): RegExp => new RegExp(MARKED_CHARS.source, "gu");
 
 const hex = (code: number): string => `U+${code.toString(16).toUpperCase().padStart(4, "0")}`;
 
@@ -87,18 +107,21 @@ const hex = (code: number): string => `U+${code.toString(16).toUpperCase().padSt
 export function markerLabel(code: number): { code: string; name: string } {
   const named = NAMED[code];
   if (named) return { code: hex(code), name: named.name };
+  const range = invisibleRange(code);
+  if (range) return { code: hex(code), name: range[2] };
   if (code === 0x7f || (code >= 0x80 && code <= 0x9f) || code < 0x20) return { code: hex(code), name: "Control character" };
   return { code: hex(code), name: "Special character" };
 }
+
+const kindOf = (code: number): MarkerClass => NAMED[code]?.kind ?? (invisibleRange(code) ? "zero-width" : "other");
 
 export type MarkerCounts = { bidi: number; zeroWidth: number; other: number };
 
 /** How many of each kind of marked character `text` holds. */
 export function markerCounts(text: string): MarkerCounts {
   const counts: MarkerCounts = { bidi: 0, zeroWidth: 0, other: 0 };
-  const all = new RegExp(MARKED_CHARS.source, "g");
-  for (const match of text.matchAll(all)) {
-    const kind = NAMED[match[0].charCodeAt(0)]?.kind;
+  for (const match of text.matchAll(markedAll())) {
+    const kind = kindOf(match[0].codePointAt(0) ?? 0);
     if (kind === "bidi") counts.bidi += 1;
     else if (kind === "zero-width") counts.zeroWidth += 1;
     else counts.other += 1;
@@ -117,8 +140,7 @@ export function markerNotice(counts: MarkerCounts): string | null {
 
 /** A file name or path as text, with each marked character written out (`U+202E`), so a name cannot hide in the panel's own chrome. */
 export function visibleName(name: string): string {
-  const all = new RegExp(MARKED_CHARS.source, "g");
-  return name.replace(all, (char) => `‹${hex(char.charCodeAt(0))}›`);
+  return name.replace(markedAll(), (char) => `‹${hex(char.codePointAt(0) ?? 0)}›`);
 }
 
 // ---- view models --------------------------------------------------------------------------------
@@ -284,12 +306,28 @@ const EDIT_TOOLS = new Set(["write_file", "edit_file"]);
 /** The path argument of a finished, successful `write_file` or `edit_file` call; null for anything else. */
 export function editedPath(entry: ToolRow): string | null {
   if (entry.kind !== "tool" || entry.ok !== true || !entry.tool || !EDIT_TOOLS.has(entry.tool)) return null;
+  const path = argumentPath(entry.arguments ?? "");
+  return path !== null && path !== "" ? path : null;
+}
+
+/**
+ * The `path` (or `file_path`) string of a tool call's arguments. The daemon cuts the arguments it
+ * reports at a fixed length, so a large `write_file` arrives as broken JSON: when parsing fails the
+ * first such string is read straight from the text.
+ */
+function argumentPath(text: string): string | null {
   try {
-    const args = JSON.parse(entry.arguments ?? "") as { path?: unknown; file_path?: unknown };
-    const path = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : null;
-    return path && path !== "" ? path : null;
+    const args = JSON.parse(text) as { path?: unknown; file_path?: unknown };
+    return typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : null;
   } catch {
-    return null;
+    const found = /"(?:path|file_path)"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(text);
+    if (!found) return null;
+    try {
+      const value: unknown = JSON.parse(found[1]);
+      return typeof value === "string" ? value : null;
+    } catch {
+      return null;
+    }
   }
 }
 

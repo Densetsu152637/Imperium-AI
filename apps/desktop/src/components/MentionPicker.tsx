@@ -6,6 +6,8 @@ import { File, Folder } from "lucide-react";
 
 import type { SessionFile } from "@imperium/protocol";
 
+import { visibleName } from "../files/content.ts";
+
 type Props = {
   id: string;
   files: SessionFile[];
@@ -43,10 +45,10 @@ export function MentionPicker({ id, files, index, truncated, onChoose, onHover, 
           >
             {file.directory ? <Folder aria-hidden="true" /> : <File aria-hidden="true" />}
             <span className="mention-name">
-              {name}
+              {visibleName(name)}
               {file.directory && "/"}
             </span>
-            {folder && <span className="mention-folder muted">{folder}</span>}
+            {folder && <span className="mention-folder muted">{visibleName(folder)}</span>}
           </li>
         );
       })}

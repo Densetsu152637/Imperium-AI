@@ -54,7 +54,7 @@ function baseExtensions(label: string, language: Compartment): Extension[] {
     // A read-only view is not focusable by default; the keyboard reaches it, scrolls it and searches it from here.
     EditorView.contentAttributes.of({ tabindex: "0", "aria-readonly": "true", "aria-label": label }),
     lineNumbers(),
-    highlightSpecialChars({ specialChars: new RegExp(MARKED_CHARS.source, "g"), render: (code) => marker(code) }),
+    highlightSpecialChars({ specialChars: new RegExp(MARKED_CHARS.source, "gu"), render: (code) => marker(code) }),
     syntaxHighlighting(classHighlighter),
     search({ top: true }),
     keymap.of(searchKeymap),

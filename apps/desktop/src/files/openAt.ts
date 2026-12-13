@@ -10,9 +10,12 @@ type Listener = () => void;
 
 const listeners = new Set<Listener>();
 let pending: OpenRequest | null = null;
+/** Whether a session is open; the app reports it (`setOpenAtSession`). Starts true so a caller that never reports it behaves as before. */
+let sessionOpen = true;
 
-/** Asks the Files panel to show `path` of root `root`, at `line` and `column` when given. Shows the panel if it is closed. */
+/** Asks the Files panel to show `path` of root `root`, at `line` and `column` when given. Shows the panel if it is closed. Does nothing when no session is open. */
 export function openAt(root: number, path: string, line?: number, column?: number): void {
+  if (!sessionOpen) return;
   pending = { root, path, ...(line !== undefined ? { line } : {}), ...(column !== undefined ? { column } : {}) };
   for (const listener of [...listeners]) listener();
 }
@@ -33,4 +36,10 @@ export function takeOpenRequest(): OpenRequest | null {
 /** Whether a request waits. */
 export function hasOpenRequest(): boolean {
   return pending !== null;
+}
+
+/** Tells the module whether a session is open: a request made with none is dropped, and one waiting when the last session closes is forgotten, so neither lands in the next session. */
+export function setOpenAtSession(open: boolean): void {
+  sessionOpen = open;
+  if (!open) pending = null;
 }
