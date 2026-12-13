@@ -1,4 +1,5 @@
 use super::*;
+use ::ratio::host::DeniedBy;
 
 impl Agent {
     /// Who this agent is for the permission floor: the root agent, or a subagent, whose `git
@@ -773,14 +774,14 @@ impl Agent {
             floor_override,
         );
         if let Decision::Refuse(why) = decision {
-            return finish(false, refused(why, &summary));
+            return finish(false, self.refusal(why, refused(why, &summary)));
         }
         if matches!(decision, Decision::Ask { .. }) && self.fork.is_some() {
             return finish(false, fork::ask_refusal(&summary));
         }
         match self.before_tool(name, arguments).await {
             Hooked::Run => {}
-            Hooked::Blocked(blocked) => return finish(false, blocked),
+            Hooked::Blocked(blocked) => return finish(false, self.blocked(blocked)),
             Hooked::Rewrite(new) => {
                 *lock(&self.pending_rewrite) = Some(new);
                 return String::new();
@@ -824,10 +825,15 @@ impl Agent {
                     )
                     .await
             {
-                return finish(false, "The user denied this action.".into());
+                return finish(
+                    false,
+                    self.denied(DeniedBy::User, "The user denied this action.".into()),
+                );
             }
         }
-        let started = self.tool_started(call, name, summary);
+        let Some(started) = self.tool_started(call, name, summary) else {
+            return finish(false, WITHDRAWN.into());
+        };
         let emit = |event: ToolEvent| {
             if let Some(event) = tool_event(event) {
                 self.emit(event);
@@ -853,8 +859,19 @@ impl Agent {
         self.tool_finished(call, name, ok, output, Some(started))
     }
 
-    /// Announces a tool call that is about to run; returns when it started.
-    pub(super) fn tool_started(&self, call: &ToolCall, tool: &str, summary: String) -> Instant {
+    /// Announces a tool call that is about to run; returns when it started. `None` when the
+    /// harness call it runs for was withdrawn (cancelled while it waited): it must not run.
+    pub(super) fn tool_started(
+        &self,
+        call: &ToolCall,
+        tool: &str,
+        summary: String,
+    ) -> Option<Instant> {
+        if let Some(gate) = lock(&self.dispatch_gate).as_ref()
+            && !gate.start()
+        {
+            return None;
+        }
         self.call_started.store(true, Ordering::SeqCst);
         self.emit(SessionEvent::ToolStarted {
             call_id: call.id.clone(),
@@ -863,7 +880,30 @@ impl Agent {
             arguments: Some(truncate(&call.function.arguments, EVENT_TOOL_CHARS)),
             parent_call_id: self.program_parent(),
         });
-        Instant::now()
+        Some(Instant::now())
+    }
+
+    /// Notes what refused the running call before it ran (for a harness call's outcome), and
+    /// passes the model's text through.
+    pub(super) fn denied(&self, by: DeniedBy, text: String) -> String {
+        *lock(&self.refused_by) = Some(crate::ratio::CallOutcome::Denied(by));
+        text
+    }
+
+    /// [`Self::denied`] for a refusal of the permission judge.
+    pub(super) fn refusal(&self, why: Refusal, text: String) -> String {
+        let by = match why {
+            Refusal::Rule => DeniedBy::Rule,
+            Refusal::Plan => DeniedBy::Mode,
+            Refusal::Protected | Refusal::Configuration | Refusal::SubagentPush => DeniedBy::Floor,
+        };
+        self.denied(by, text)
+    }
+
+    /// Notes that a `tool.before` hook blocked the running call.
+    pub(super) fn blocked(&self, text: String) -> String {
+        *lock(&self.refused_by) = Some(crate::ratio::CallOutcome::Blocked(text.clone()));
+        text
     }
 
     /// Announces a tool call's end and passes its output through; `started` is absent for a
@@ -1080,7 +1120,10 @@ impl Agent {
         // `tool_search` only reads the agent's own tool list, so neither a question's fork nor
         // an initiative review limits it (the tools it leads to are limited when they run).
         if name == TOOL_SEARCH && self.reactive() {
-            let started = self.tool_started(call, name, "search for tools".to_string());
+            let Some(started) = self.tool_started(call, name, "search for tools".to_string())
+            else {
+                return self.tool_finished(call, name, false, WITHDRAWN.into(), None);
+            };
             let (ok, output) = match self.tool_search(arguments) {
                 Ok(output) => (true, output),
                 Err(error) => (false, format!("error: {error}")),
@@ -1088,6 +1131,7 @@ impl Agent {
             return self.tool_finished(call, name, ok, output, Some(started));
         }
         if let Some(refusal) = self.early_refusal(name, true) {
+            let refusal = self.denied(DeniedBy::Profile, refusal);
             return self.tool_finished(call, name, false, refusal, None);
         }
         if name == script::RUN_SCRIPT {
@@ -1186,7 +1230,8 @@ impl Agent {
         ) && !start_allowed
             && self.workspace.permissions().mode() == PermissionMode::Plan
         {
-            return self.tool_finished(call, name, false, refused(Refusal::Plan, summary), None);
+            let text = self.refusal(Refusal::Plan, refused(Refusal::Plan, summary));
+            return self.tool_finished(call, name, false, text, None);
         }
         // A turn the daemon woke from text other people wrote asks before anything that changes
         // state outside the conversation (starting agents and sessions, saving or editing
@@ -1235,12 +1280,14 @@ impl Agent {
                     call,
                     name,
                     false,
-                    "The user denied this action.".into(),
+                    self.denied(DeniedBy::User, "The user denied this action.".into()),
                     None,
                 );
             }
         }
-        let started = self.tool_started(call, name, summary.to_string());
+        let Some(started) = self.tool_started(call, name, summary.to_string()) else {
+            return self.tool_finished(call, name, false, WITHDRAWN.into(), None);
+        };
         let result = match tool {
             AgentTool::UpdatePlan => self.update_plan(arguments),
             AgentTool::SpawnAgent => self.spawn_agent(arguments).await,
@@ -1334,14 +1381,14 @@ impl Agent {
             .permissions()
             .judge(self.caller(), tool, &target, kind, None);
         if let Decision::Refuse(why) = decision {
-            return finish(false, refused(why, &summary));
+            return finish(false, self.refusal(why, refused(why, &summary)));
         }
         if matches!(decision, Decision::Ask { .. }) && self.fork.is_some() {
             return finish(false, fork::ask_refusal(&summary));
         }
         match self.before_tool(tool, &hook_arguments).await {
             Hooked::Run => {}
-            Hooked::Blocked(blocked) => return finish(false, blocked),
+            Hooked::Blocked(blocked) => return finish(false, self.blocked(blocked)),
             Hooked::Rewrite(new) => {
                 *lock(&self.pending_rewrite) = Some(new);
                 return String::new();
@@ -1392,13 +1439,18 @@ impl Agent {
                     )
                     .await
             {
-                return finish(false, "The user denied this action.".into());
+                return finish(
+                    false,
+                    self.denied(DeniedBy::User, "The user denied this action.".into()),
+                );
             }
         }
         if invocation.access() == Access::Execute {
             self.shared.activity.note_command();
         }
-        let started = self.tool_started(call, tool, summary);
+        let Some(started) = self.tool_started(call, tool, summary) else {
+            return finish(false, WITHDRAWN.into());
+        };
         // A read that ran with the others of its step already has its output.
         let (result, started) = self.read_result(call, &invocation, started).await;
         let (ok, output) = match result {
@@ -1523,6 +1575,9 @@ pub(super) fn manifest_event(manifest: &LoadManifest) -> SessionEvent {
 }
 
 /// What a call that auto mode did not get to decide reports when the session was stopped.
+/// What a harness call is told when it was withdrawn before it ran.
+pub(super) const WITHDRAWN: &str = "The call was withdrawn before it ran, so it did not run.";
+
 pub(super) const STOPPED_BEFORE_RUNNING: &str =
     "The session was stopped before this call ran, so it did not run.";
 

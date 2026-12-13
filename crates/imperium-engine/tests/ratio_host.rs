@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use imperium_engine::ratio::{
-    AgentStore, Answer, Batch, DISCARDED, Head, HostConfig, Keys, LastUsage, MAX_SETTING_BYTES,
-    MemoryJournal, ModelEntry, Program, RatioHost, StoreJournal, TapeMode, TurnExtras, TurnInput,
-    UsageSink, compile, run_turn, run_turn_with,
+    AgentStore, Answer, Batch, CallOutcome, ClassTable, DISCARDED, DispatchCall, DispatchFuture,
+    Dispatched, Dispatcher, Head, HostConfig, Keys, LastUsage, MAX_SETTING_BYTES, MemoryJournal,
+    ModelEntry, Program, RatioHost, StoreJournal, TapeMode, TurnExtras, TurnInput, UsageSink,
+    compile, run_turn, run_turn_with,
 };
 use imperium_models::{ChatClient, ChatFuture, ChatRequest, Completion, TokenFuture, Tokenizer};
 use ratio::frame::{
@@ -445,8 +446,9 @@ fn every_engine_operation_of_consuls_program_is_answered() {
                 effect(&cancel),
                 op(builtin, Vec::new()),
             ));
+            // Ratio's contract: only its testing host answers the script operations.
             assert!(
-                matches!(refused, Err(HostError::Unsupported { .. })),
+                matches!(refused, Err(HostError::Invalid { .. })),
                 "{builtin}"
             );
             continue;
@@ -744,9 +746,84 @@ fn call(tool: &str, builtin: &str) -> ToolInvocation {
     }
 }
 
+/// The fixture's tools, run as a dispatcher runs a session's: `slow_read` and `slow_remote`
+/// take five seconds, `never_drain` never ends, `needs_approval` waits for the desk's answer
+/// (its pending request registered with the call's gate), and every other tool answers at once.
+/// Each marks its gate started right before it runs, and runs nothing when that fails.
+#[derive(Debug)]
+struct FixtureTools;
+
+impl Dispatcher for FixtureTools {
+    fn dispatch(&self, call: DispatchCall) -> DispatchFuture {
+        // The request is queued when the call is made, before its future is polled.
+        let pending = (call.name == "needs_approval").then(|| {
+            let (id, answer) = call.desk.ask("tool", "needs_approval".to_owned());
+            let desk = Arc::clone(&call.desk);
+            call.gate.on_withdraw(move || {
+                desk.take_back(id);
+            });
+            answer
+        });
+        Box::pin(async move {
+            let ran = |text: &str| Dispatched {
+                text: text.to_owned(),
+                outcome: CallOutcome::Ok,
+            };
+            if let Some(answer) = pending {
+                let approved = answer.await.is_ok_and(|a| a.approve);
+                if !approved {
+                    return Dispatched {
+                        text: "The user denied this action.".to_owned(),
+                        outcome: CallOutcome::Denied(DeniedBy::User),
+                    };
+                }
+            }
+            if !call.gate.start() {
+                return Dispatched {
+                    text: "withdrawn".to_owned(),
+                    outcome: CallOutcome::Failed,
+                };
+            }
+            match call.name.as_str() {
+                "slow_read" | "slow_remote" => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    ran("slow")
+                }
+                "never_drain" => std::future::pending().await,
+                _ => ran("done"),
+            }
+        })
+    }
+}
+
+/// The fixture's class table: the user's configuration classes its tools.
+fn fixture_classes() -> ClassTable {
+    ClassTable::default()
+        .with("slow_read", ratio::host::ToolClass::abort(false))
+        .read_only_mcp("slow_remote")
+        .with(
+            "never_drain",
+            ratio::host::ToolClass::drain(Duration::from_secs(2)),
+        )
+}
+
 impl Fixture for ImperiumFixture {
     fn host(&self, scope: &Scope) -> Arc<dyn Host> {
-        let concrete = host_with(&self.runtime, scope.clone(), Vec::new());
+        let (client, _) = scripted(|_| "hello".to_owned());
+        let hosted = Card {
+            prices: Some(Prices {
+                input: 0,
+                output: 0,
+            }),
+            local: false,
+            ..local_card()
+        };
+        let mut config = HostConfig::new(self.runtime.handle().clone(), scope.clone());
+        config.models = vec![entry("hosted", client, Location::Cloud, hosted)];
+        config.headless = true;
+        config.dispatcher = Some(Arc::new(FixtureTools));
+        config.classes = fixture_classes();
+        let concrete = RatioHost::new(config);
         let host: Arc<dyn Host> = concrete.clone();
         lock(&self.made).push((Arc::clone(&host), concrete));
         host
@@ -766,8 +843,8 @@ impl Fixture for ImperiumFixture {
         }
     }
 
-    fn tool_table(&self, _host: &Arc<dyn Host>) -> Vec<String> {
-        Vec::new()
+    fn tool_table(&self, host: &Arc<dyn Host>) -> Vec<String> {
+        self.concrete(host).classes().names()
     }
 
     fn answer_approval(&self, host: &Arc<dyn Host>, approve: bool, for_session: bool) -> bool {
@@ -782,7 +859,9 @@ impl Fixture for ImperiumFixture {
         (false, false)
     }
 
-    fn stop_session(&self, _host: &Arc<dyn Host>) {}
+    fn stop_session(&self, host: &Arc<dyn Host>) {
+        self.concrete(host).stop_session();
+    }
 
     fn hosted_model(&self) -> ModelRef {
         ModelRef(Arc::from("hosted"))
@@ -816,12 +895,16 @@ impl Fixture for ImperiumFixture {
     }
 }
 
-/// Ratio's frame cases (`ratio::host_tests::frames`): a child wider than Imperium's record of
-/// its parent in any dimension is refused, also when the parent context was forged wider, and a
-/// forged kind is refused. The sink and cancellation cases come with dispatch in stage 3.
+/// Ratio's whole contract suite (`ratio::host_tests::run_all`) against `RatioHost`: the frame
+/// cases (a child wider than Imperium's record of its parent in any dimension is refused, also
+/// when the parent context was forged wider, and a forged kind is refused), every secrecy sink
+/// through the raw trait, the cancellation cases (the class table bounded, abort acknowledged,
+/// a remote abort abandoned, a drain failed at its bound, deadlines, withdrawal and a late
+/// answer discarded, an answer that starts the call, a session stop draining), the script
+/// operations and the decoding cases.
 #[test]
-fn contract_frames() {
-    ratio::host_tests::frames(&ImperiumFixture {
+fn contract_all() {
+    ratio::host_tests::run_all(&ImperiumFixture {
         runtime: runtime(),
         made: Mutex::new(Vec::new()),
     });

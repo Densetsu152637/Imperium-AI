@@ -226,6 +226,18 @@ impl RatioHost {
             // A task's `raw` is a `Json` value, which a host cannot build through Ratio's public
             // API at the pin: the run's task is not given (Consul then takes its defaults).
             "eval.task" => Ok(Value::none()),
+            // Fixtures, scripted models and tools are the testing host's alone: no session acts on them.
+            "eval.fixture" | "eval.script_model" | "eval.script_tool" => Err(HostError::Invalid {
+                message: format!(
+                    "`{}` is for Ratio's testing host only; a session never scripts a model or a                      tool",
+                    op.builtin
+                ),
+            }),
+            // A model's calls on a conversation (see `gate::NO_DISPATCH_SEAM`).
+            "tools.refuse" => Err(HostError::unsupported(format!(
+                "`tools.refuse`: {}",
+                super::gate::NO_DISPATCH_SEAM
+            ))),
             "eval.is_headless" => Ok(Value::bool(self.headless)),
             "eval.label" => {
                 let key = text_arg(op, "key").unwrap_or_default();

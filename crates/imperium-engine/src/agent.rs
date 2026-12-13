@@ -233,6 +233,11 @@ pub(crate) struct Agent {
     /// Whether the latest tool call succeeded (only successful file calls load instruction
     /// files).
     last_tool_ok: std::sync::atomic::AtomicBool,
+    /// The gate of the harness call this agent is running for its Ratio harness, if any: the
+    /// call starts through it, and a pending approval registers its withdrawal with it.
+    dispatch_gate: Mutex<Option<Arc<crate::ratio::CallGate>>>,
+    /// What refused the call running now before it ran, for a harness call's outcome.
+    refused_by: Mutex<Option<crate::ratio::CallOutcome>>,
     /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
     budget_stopped: bool,
     /// What the turn running now has cost.
@@ -554,6 +559,8 @@ impl Agent {
             compact_skip_noticed: false,
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
+            dispatch_gate: Mutex::new(None),
+            refused_by: Mutex::new(None),
             budget_stopped: false,
             turn_cost: turn::TurnCost::default(),
             bridged: std::sync::atomic::AtomicBool::new(false),

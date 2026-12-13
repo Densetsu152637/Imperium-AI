@@ -31,6 +31,7 @@ const _: () = assert!(::ratio::HOST_API_VERSION == 4);
 mod approvals;
 mod conv;
 mod frames;
+mod gate;
 mod harness;
 mod models;
 mod observe;
@@ -40,6 +41,7 @@ mod store;
 mod turn;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -63,6 +65,10 @@ pub use ::ratio as lang;
 
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
 pub use conv::{ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
+pub use gate::{
+    BROWSER_BOUND, CallGate, CallOutcome, ClassTable, DispatchCall, DispatchFuture, Dispatched,
+    Dispatcher, call_scope, check_secrecy, check_tools, is_sink,
+};
 pub(crate) use harness::{AgentSide, run as run_harness_turn};
 pub use harness::{Harness, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL};
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
@@ -117,6 +123,12 @@ pub struct HostConfig {
     pub observer: Option<Arc<dyn Observer>>,
     /// What waits for the next safe point (steering, background notices).
     pub safe_points: Option<Arc<dyn SafePoints>>,
+    /// Runs the program's tool calls through the engine's dispatch (the agent whose turn the
+    /// harness runs). Without one, a tool call is checked and then answered `Unsupported`.
+    pub dispatcher: Option<Arc<dyn Dispatcher>>,
+    /// The class table's entries from the user's configuration (read-only MCP tools, MCP
+    /// timeouts).
+    pub classes: ClassTable,
 }
 
 impl HostConfig {
@@ -140,6 +152,8 @@ impl HostConfig {
             text: None,
             observer: None,
             safe_points: None,
+            dispatcher: None,
+            classes: ClassTable::default(),
         }
     }
 }
@@ -156,7 +170,7 @@ pub struct RatioHost {
     usage: Option<Arc<dyn UsageSink>>,
     headless: bool,
     settings: ops::Settings,
-    desk: ApprovalDesk,
+    desk: Arc<ApprovalDesk>,
     seed: Mutex<[u8; 32]>,
     events: Mutex<Vec<String>>,
     notices: Mutex<Vec<String>>,
@@ -176,6 +190,12 @@ pub struct RatioHost {
     announced: Mutex<std::collections::BTreeSet<i64>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
     changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
+    dispatcher: Option<Arc<dyn Dispatcher>>,
+    classes: ClassTable,
+    /// Set by `session.control stop`: every call in flight then drains.
+    stopped: Arc<AtomicBool>,
+    /// Numbers a program's own calls (`ratio-<n>`).
+    calls: AtomicU64,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -228,14 +248,8 @@ impl RatioHost {
     /// `turn.changes`: the files the turn has changed, from the session's checkpoint. Read
     /// only; the frame's scope must allow the tool, and the source leaves out what the agent
     /// could not read through its tools.
-    fn turn_changes(&self, frame: &FrameCtx) -> HostFuture<Result<ToolOutcome, HostError>> {
+    fn turn_changes(&self) -> HostFuture<Result<ToolOutcome, HostError>> {
         let tool = crate::turn_changes::TOOL;
-        if !frame.scope.tools.allows(tool) {
-            return ready(Err(HostError::Denied {
-                by: DeniedBy::Attenuation,
-                message: format!("`{tool}` is outside the frame's tools"),
-            }));
-        }
         let Some(source) = self.changes.clone() else {
             return ready(Err(HostError::NotFound {
                 message: format!("no tool `{tool}`: this session has no change set"),
@@ -278,7 +292,7 @@ impl RatioHost {
             usage: config.usage,
             headless: config.headless,
             settings: Arc::new(config.harness_settings),
-            desk: ApprovalDesk::default(),
+            desk: Arc::new(ApprovalDesk::default()),
             seed: Mutex::new(fresh_seed()),
             events: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
@@ -295,7 +309,21 @@ impl RatioHost {
             announced: Mutex::new(std::collections::BTreeSet::new()),
             prepared: Mutex::new(None),
             changes: config.changes,
+            dispatcher: config.dispatcher,
+            classes: config.classes,
+            stopped: Arc::new(AtomicBool::new(false)),
+            calls: AtomicU64::new(0),
         })
+    }
+
+    /// `session.control stop`: every call in flight drains, whatever its class.
+    pub fn stop_session(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// The class table this host answers `tool_class` from.
+    pub fn classes(&self) -> &ClassTable {
+        &self.classes
     }
 
     /// The session's scope, as the host was made with it.
@@ -907,17 +935,18 @@ impl Host for RatioHost {
     fn call_tool(
         self: Arc<Self>,
         frame: FrameCtx,
-        _cx: EffectCtx,
+        cx: EffectCtx,
         call: ToolInvocation,
     ) -> HostFuture<Result<ToolOutcome, HostError>> {
-        if &*call.tool == crate::turn_changes::TOOL {
-            return self.turn_changes(&frame);
+        match self.begin_call(&frame, &call) {
+            Ok(gate::Begun::Changes) => self.turn_changes(),
+            Ok(gate::Begun::Dispatch(dispatch)) => self.dispatch_call(dispatch, cx, call.in_defer),
+            Err(e) => ready(Err(e)),
         }
-        ready(Err(no_tools(&call.tool)))
     }
 
-    fn tool_class(&self, _frame: &FrameCtx, _tool: &str) -> ToolClass {
-        ToolClass::UNLISTED
+    fn tool_class(&self, _frame: &FrameCtx, tool: &str) -> ToolClass {
+        self.classes.class(tool)
     }
 
     fn is_secret_path(&self, _frame: &FrameCtx, _path: &str) -> bool {
