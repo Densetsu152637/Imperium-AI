@@ -31,9 +31,35 @@ const SETTINGS = {
   tipsSeen: FIRST_USE_TIPS.map((tip) => tip.id),
 };
 
-type Fixtures = { daemon: FakeDaemon; terminals: FakeTerminals; app: void };
+type Options = {
+  /** Local documents that replace the seeded ones, by name (`settings`, `layout`, `cache`, `mods`). */
+  store: Record<string, unknown>;
+};
 
-export const test = base.extend<Fixtures>({
+/** The native commands a test answers itself, and those the app asked for. */
+export class NativeCommands {
+  /** Every command answered here, in order, with its arguments. */
+  readonly calls: { command: string; args: Record<string, unknown> }[] = [];
+  private readonly handlers = new Map<string, (args: Record<string, unknown>) => unknown>();
+
+  /** Registers (or replaces) the answer to a native command. */
+  on(command: string, handler: (args: Record<string, unknown>) => unknown): this {
+    this.handlers.set(command, handler);
+    return this;
+  }
+
+  async handle(command: string, args: Record<string, unknown>): Promise<{ handled: boolean; value?: unknown }> {
+    const handler = this.handlers.get(command);
+    if (!handler) return { handled: false };
+    this.calls.push({ command, args });
+    return { handled: true, value: await handler(args) };
+  }
+}
+
+type Fixtures = { daemon: FakeDaemon; terminals: FakeTerminals; native: NativeCommands; app: void };
+
+export const test = base.extend<Fixtures & Options>({
+  store: [{}, { option: true }],
   // eslint-disable-next-line no-empty-pattern
   daemon: async ({}, use) => {
     const daemon = new FakeDaemon();
@@ -48,10 +74,16 @@ export const test = base.extend<Fixtures>({
     await page.exposeFunction("__fakeTerminal", (command: string, args: Record<string, unknown>) => terminals.handle(command, args));
     await use(terminals);
   },
+  native: async ({ page }, use) => {
+    const native = new NativeCommands();
+    await page.exposeFunction("__fakeNative", (command: string, args: Record<string, unknown>) => native.handle(command, args));
+    await use(native);
+  },
   // Installs the stand-in; tests that need a daemon or terminals list those fixtures as well.
   app: [
-    async ({ page, daemon, terminals }, use) => {
+    async ({ page, daemon, terminals, native, store }, use) => {
       void terminals;
+      void native;
       // `runtime_user_call` (the app's own connection) goes to the same fake daemon; an error
       // answer is thrown, as the native command rejects with the daemon's message.
       await page.exposeFunction("__fakeUserCall", async (method: string, params: unknown) => {
@@ -59,11 +91,11 @@ export const test = base.extend<Fixtures>({
         if ("error" in answer) throw new Error(answer.error.message);
         return answer.result;
       });
-      await page.addInitScript(installTauri, { connection: daemon.connection(), store: { layout: LAYOUT, settings: SETTINGS } });
+      await page.addInitScript(installTauri, { connection: daemon.connection(), store: { layout: LAYOUT, settings: SETTINGS, ...store } });
       await use();
     },
     { auto: true },
   ],
 });
 
-export { expect };
+export { expect, LAYOUT, SETTINGS };
