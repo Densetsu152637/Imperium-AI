@@ -573,9 +573,9 @@ impl super::RatioHost {
     }
 
     /// The checks of a model's calls on a conversation: each must be pending on it (once), and
-    /// then each is checked on its own. A tool the frame narrowed away (in the session's set,
-    /// not the frame's) is refused here as `Denied { attenuation }`, and a call with labelled
-    /// arguments as `Denied { secrecy }`; a tool outside the session's own set goes to the
+    /// then each is checked on its own. A tool outside the frame's set is refused here as
+    /// `Denied { attenuation }`, and a call with labelled arguments as `Denied { secrecy }`;
+    /// only in a frame whose tool set is the session's own does a tool outside it go to the
     /// agent, which refuses it as the native loop refuses a model's call to it (a tool the
     /// profile removed, an unknown name), so the twins are decided alike.
     fn begin_model_calls(
@@ -621,7 +621,10 @@ impl super::RatioHost {
             .into_iter()
             .map(|c| {
                 let name = c.name.to_string();
-                if !scope.tools.allows(&name) && self.scope.tools.allows(&name) {
+                // Only a frame with the session's own tool set hands an outside tool to the
+                // agent: a narrower frame never lets one through, whatever the agent would do.
+                let narrowed = self.scope.tools.allows(&name) || scope.tools != self.scope.tools;
+                if !scope.tools.allows(&name) && narrowed {
                     let text = format!(
                         "error: {name} is not among this harness frame's tools; it was not run."
                     );

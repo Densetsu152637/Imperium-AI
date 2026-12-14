@@ -1581,9 +1581,9 @@ scope** of the harness frame that makes the call.
    refused while no throwaway sandbox is available, as a model's is.
 
 A model's calls a harness dispatches (`tools.dispatch`, `tools.dispatch_all`) pass the same
-checks. A tool outside the session's own set (one the profile removed, an unknown name) skips
-the frame's refusal and goes to the agent, which refuses it as the native loop does, so the
-model sees the same refusal either way.
+checks. In a frame whose tool set is the session's own, a tool outside it (one the profile
+removed, an unknown name) goes to the agent, which refuses it as the native loop does, so the
+model sees the same refusal either way; a narrower frame refuses it (`attenuation`).
 
 Tests run each permission path in the same session as a model's call in the native loop, as
 the harness's own call and as a model's call the harness dispatches, and require the same

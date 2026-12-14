@@ -1635,8 +1635,9 @@ model's own call id.
   returned as a `ToolResult` with its outcome: `ok`, `failed`, `denied { by }` or
   `blocked { hook }`. A tool the frame narrowed away (in the session's set, not the frame's) is
   refused before the agent sees it (`attenuation`), and one with labelled arguments too
-  (`secrecy`); a tool outside the session's own set goes to the agent, which refuses it as the
-  native loop refuses a model's call to it (a tool the profile removed, an unknown name).
+  (`secrecy`); in a frame whose tool set is the session's own, a tool outside it goes to the
+  agent, which refuses it as the native loop refuses a model's call to it (a tool the profile
+  removed, an unknown name), while a narrower frame refuses it (`attenuation`).
   `tools.refuse` answers a pending call without running it: the model is shown
   `Not run: <reason>`, the program gets `refused { reason }`.
 - **Outcomes of a program's own call.** One that ran and succeeded returns
