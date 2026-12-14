@@ -9,9 +9,9 @@ updates.
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
 | `ci.yml`            | Pull requests, pushes to `main` and `experimental`, merge queue | Required checks; single gate job `CI gate` |
-| `build.yml`         | Called by release workflows only                     | Builds desktop bundles and CLI archives       |
+| `build.yml`         | Called by release workflows and `bundle-check.yml` only | Builds desktop bundles and CLI archives (all OSes, or the ones its `os` input names) |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
-| `experimental.yml`  | Pushes to `experimental`, manual run on it           | Experimental-channel GitHub pre-release       |
+| `experimental.yml`  | Pushes to `experimental` that change more than Markdown under `docs/`, manual run on it | Experimental-channel GitHub pre-release, each OS published on its own |
 | `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Pushes to `experimental`, weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
@@ -280,7 +280,51 @@ Each channel keeps one release. After a new release is published,
 experimental build replaces the last one, a stable main release replaces every other main
 release, and a main pre-release replaces only the last pre-release (so the stable release the
 main update feed points at stays). Deleting after publishing means the feed never points at
-nothing. Runtime-pack releases are never touched.
+nothing. Runtime-pack releases are never touched. On the experimental channel an older release
+also stays while it holds the newest build of some OS (below).
+
+**Experimental: each OS on its own.** `experimental.yml` builds Linux, Windows and macOS as three
+separate calls of `build.yml` and publishes each OS as soon as its own bundles are built, without
+waiting for the others: Linux usually lands in 10–18 minutes, Windows in 20–26, macOS (Apple
+silicon only, below) after its single-architecture build. Before an OS publishes, the `CI result`
+job (`scripts/ci/ci-os-status.sh`, read-only, `actions: read`) waits for the `CI` workflow run of
+the same push and decides per OS (`scripts/ci/ci-os-verdict.sh`): a job belongs to the OS its name
+names (`windows`, `macos`, `ubuntu` or `linux`, as in `rust (windows-latest)`); a job naming no OS
+(`docs`, `web`, `deny`, ...) is shared and counts for every OS; `CI gate` is left out. An OS passes
+only when the run has finished and all of its jobs and all shared jobs passed or were skipped; it
+fails as soon as one of them failed, was cancelled or timed out, and when CI has not finished
+after 150 minutes. An OS that did not pass is not published for that version (the run summary
+says why), and its installs stay on their last good build.
+
+The first OS to finish creates the version's pre-release and the others add to it; they can run
+at the same time. Creating the tag through the API is atomic, so exactly one creates the release
+(with its files in one step: `gh` publishes the release only after its files are uploaded); the
+others wait for it and upload into it. Each OS uploads two parts beside its bundles,
+`feed-<os>.json` (its updater entries) and `SHA256SUMS-<os>`, and then rebuilds the release's
+`latest.json`, `SHA256SUMS` and notes from every part present (`scripts/ci/experimental-merge.sh`),
+reading them back until they match: whichever OS writes last reads back and corrects a file
+written from fewer parts. The notes list the OSes the release holds.
+
+`latest.json` keeps the updater's format, one version with an entry per platform, and lists only
+the platforms whose OS has published that version. It cannot point a missing platform at its
+previous build: the feed has one version, so that install would be offered its own build again
+and again. An install whose platform is not in the newest release's feed stays on its build
+(builds from this change on treat it as up to date; older builds report a failed check and retry
+after an hour, until their OS arrives). Pruning keeps, besides the new release, the newest
+release that holds each OS's build (`SHA256SUMS-<os>`; a release from before this split holds
+every OS), so an OS whose build did not pass CI keeps its last good build downloadable
+(`scripts/ci/experimental-prune-plan.sh`).
+
+Experimental macOS builds are Apple silicon (`aarch64-apple-darwin`) only, which halves the
+slowest build; `release.yml` keeps the universal build for main releases. The experimental feed
+therefore has a `darwin-aarch64` entry and no `darwin-x86_64` one: Intel Macs on the experimental
+channel stay on their last experimental build (switching them to main gets universal builds).
+
+Pushes that change only Markdown under `docs/` (CI's documentation fast path) start no
+experimental build. `scripts/ci/test-experimental-publish.sh` tests the matrix, the CI verdict,
+the feed merge and pruning on fixtures (`scripts/ci/fixtures/experimental/`) in the `prepare` job,
+before anything publishes. The experimental run itself still runs one at a time (`concurrency:
+experimental`), so a later push waits for the earlier run's publishing to finish.
 
 `X.Y.Z` is the version in `apps/desktop/src-tauri/tauri.conf.json`. Experimental builds keep its
 `X.Y` and use the experimental workflow's run number as the patch, so every experimental build
@@ -352,7 +396,9 @@ number when it is) and asks for confirmation (`update_switch_install`). Nothing 
 quit or by a login check while a switch waits. Once the switch is installed the running build
 carries the new channel's version, the chosen and installed channels match again, and the
 no-downgrade rule resumes. When the chosen channel has no release (or its release has no
-`latest.json`) the status says so. The signature check and the feed handling are the same for a
+`latest.json`) the status says so. When the newest release's feed has no entry for this platform (an
+experimental OS that has not published that version yet, or an Intel Mac on experimental; see
+"Experimental: each OS on its own") the app stays on its build and reports it as up to date. The signature check and the feed handling are the same for a
 switch.
 
 Each release carries `latest.json`, written by `scripts/ci/updater-manifest.sh` from the signed
@@ -372,6 +418,7 @@ Losing the key means installed apps can no longer update, so keep a copy outside
 | Windows x86_64    | `windows-latest`   | MSI, NSIS (`.exe`)             | `imperium-windows-x64.tar.gz`          |
 | Windows arm64     | `windows-11-arm`   | NSIS                           | `imperium-windows-arm64.tar.gz`        |
 | macOS universal   | `macos-latest`     | `.app`, DMG                    | `imperium-macos-universal.tar.gz`      |
+| macOS arm64 (experimental only) | `macos-latest` | `.app`, DMG              | `imperium-macos-arm64.tar.gz`          |
 
 - Each desktop bundle is a complete install: `build-desktop.sh` builds `imperium-core`, the
   `imperium` CLI and code mode's script worker `imperium-script` (which the daemon finds beside
@@ -408,7 +455,13 @@ Losing the key means installed apps can no longer update, so keep a copy outside
   approvals are `dialog-only`.
 - MSI and RPM reject the hyphen in pre-release versions, so pre-release and experimental builds
   ship NSIS on Windows and AppImage and deb on Linux.
-- Every release includes `SHA256SUMS`.
+- Every release includes `SHA256SUMS`. An experimental release also has each OS's `SHA256SUMS-<os>`
+  and `feed-<os>.json`, from which its `SHA256SUMS` and `latest.json` are built.
+- `build.yml` takes `os` (`all`, or a comma-separated list of `linux`, `windows`, `macos`) and
+  `macos_target` (`universal` or `arm64`); the defaults, `all` and `universal`, are what
+  `release.yml` and `bundle-check.yml` build. `scripts/ci/build-matrix.sh` turns them into the
+  matrix. Rust builds are cached per bundle (`Swatinem/rust-cache`, keyed by the bundle id) and
+  the pnpm store by `actions/setup-node`.
 
 ## Runtime packs
 
