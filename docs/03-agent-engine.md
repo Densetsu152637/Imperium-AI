@@ -363,8 +363,13 @@ than in a sequential run.
   run only when the permission judge lets it run without asking (`CallKind::Read` and
   `Decision::Run`), no `tool.before` or `tool.after` hook matches its tool, and none of the
   checks `run_tool_once` makes first (`early_refusal`, shared with the run check: a fork's, a launcher's, the agent's tool list, permission
-  profile and dropped tools) would refuse it. A provider tool (`web_fetch`, MCP, browser) is not
-  run ahead by default: its kind is `Other`, which carries no read-only promise. A provider opts
+  profile and dropped tools) would refuse it. A provider tool is not
+  run ahead by default: its kind is `Other`, which carries no read-only promise. Of the shipped
+  providers only `WebTools` opts in, for `web_fetch` and `web_search` (a GET or a query,
+  nothing written; a fetch of a domain that is not allowed asks, so it is never run ahead).
+  The `browser_*` tools share one page and stay in order. MCP tools stay in order too: a
+  server's `readOnlyHint` is only a claim by a server the user does not control, and no setting
+  yet says which servers' hints to trust. A provider opts
   a tool in with `ToolProvider::read_only(name)` (default `false`, so nothing changes until a
   provider says so): the call then runs ahead when its `check` is valid, does not ask, runs no
   command and needs no workflow context, the tool does not always ask, and the judge lets it run;

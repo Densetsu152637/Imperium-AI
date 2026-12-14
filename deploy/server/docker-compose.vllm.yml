@@ -1,0 +1,46 @@
+# A vLLM server for one model, as its own service beside the daemon (see docker-compose.llamacpp.yml
+# for the shape). Name the model folder under the imperium-models volume:
+#   VLLM_MODEL=Qwen3-8B docker compose -f docker-compose.yml -f docker-compose.vllm.yml up -d
+# Needs the NVIDIA Container Toolkit. Not run in CI: CI renders this file and runs check-compose.py
+# on it. The image is pinned by digest; its tag is VLLM_DOCKER_IMAGE in runtimes/vllm.env.
+services:
+  vllm:
+    image: vllm/vllm-openai:v0.11.0@sha256:014a95f21c9edf6abe0aea6b07353f96baa4ec291c427bb1176dc7c93a85845c
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Shared memory for tensor parallelism: instead of `ipc: host`.
+    shm_size: ${VLLM_SHM_SIZE:-8gb}
+    tmpfs:
+      - /tmp:size=4g,mode=1777
+    environment:
+      HOME: /tmp/home
+      HF_HUB_OFFLINE: "1"
+    command:
+      - --model
+      - /models/${VLLM_MODEL:?set VLLM_MODEL to a model folder in the imperium-models volume}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${GPU_COUNT:-1}
+              capabilities: [gpu]
+    volumes:
+      - imperium-models:/models:ro
+    networks: [models]
+
+  imperium:
+    networks: [default, models]
+    environment:
+      IMPERIUM_ENDPOINTS__VLLM__BASE_URL: http://vllm:8000/v1
+
+networks:
+  models:
+    internal: true

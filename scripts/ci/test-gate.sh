@@ -5,7 +5,7 @@
 set -euo pipefail
 
 gate="$(cd "$(dirname "$0")" && pwd)/gate.sh"
-heavy='rust deny script-worker limits limits-dbus confine-24 sandbox-noble web python python-cas harnesses presence-e2e'
+heavy='rust deny script-worker limits limits-dbus confine-24 sandbox-noble web python python-cas harnesses presence-e2e server'
 
 # needs code docs_only base_green heavy-result [job=result...]: a needs object with every heavy job
 # at heavy-result, every component present, presence true, and the overrides applied.
@@ -14,7 +14,7 @@ needs() {
   shift 4
   json="$(jq -n --arg code "$code" --arg d "$docs_only" --arg b "$base_green" '{
     detect: {result: "success", outputs: {rust: "true", web: "true", python: "true",
-      python_cas: "true", harnesses: "true", presence: "true", rust_affected: "true",
+      python_cas: "true", harnesses: "true", presence: "true", server: "true", rust_affected: "true",
       rust_script_worker: "true", rust_limits: "true", rust_confine: "true", rust_sandbox: "true",
       rust_dbus: "true", code: $code, docs_only: $d,
       base_green: $b}},
@@ -63,6 +63,9 @@ expect "rust skipped though affected" fail true false false success rust=skipped
 expect "script-worker unaffected skips it" pass true false false success \
   script-worker=skipped output:rust_script_worker=false
 expect "script-worker ran though unaffected" fail true false false success output:rust_script_worker=false
+expect "code, no server change skips the server job" pass true false false success \
+  server=skipped output:server=false
+expect "code, the server job ran without a server change" fail true false false success output:server=false
 expect "fast path, everything heavy skipped" pass false true true skipped
 expect "fast path, a heavy job ran anyway" fail false true true skipped rust=success
 expect "code=false without docs_only" fail false false true skipped

@@ -33,7 +33,7 @@
   gap: var(--sp-2);
   font-size: var(--fs-md);
   font-weight: var(--fw-semibold);
-  letter-spacing: 0.16em;
+  letter-spacing: var(--tracking-brand);
   text-transform: uppercase;
   background: var(--wordmark);
   -webkit-background-clip: text;
@@ -297,7 +297,7 @@
 
 .divider:hover::after,
 .divider:active::after {
-  opacity: 0.75;
+  opacity: var(--opacity-rest);
 }
 
 /* Side rails: flat surfaces; panels are open sections rather than boxes. */
@@ -564,7 +564,7 @@ button.icon-only.panel-tool .lucide {
 }
 
 .editing-layout .panel-body {
-  opacity: 0.45;
+  opacity: var(--opacity-disabled);
 }
 
 /* The session's header is hidden outside the editor; in it, it is the handle like any other. */
@@ -580,7 +580,7 @@ button.icon-only.panel-tool .lucide {
 }
 
 .panel.drag-source {
-  opacity: 0.4;
+  opacity: var(--opacity-faint);
 }
 
 /* Where a dragged panel lands: a line above a panel, at a column's end, or at a column's edge. */

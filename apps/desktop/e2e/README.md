@@ -20,10 +20,11 @@ theme. They select by role and accessible name, never by class, so restyling doe
 
 After a journey's last step, in reduced-transparency mode:
 
-1. `transparency.ts`: no element computes a `backdrop-filter`. Once the app has glass (UIX/1 fills
-   in `APP_GLASS`), also that the `--glass-*` tokens and the elements painted with them are opaque.
-   `transparency.spec.ts` proves both halves against `glass-fixture.css`: they pass in reduced mode
-   and under forced colours, and fail in glass mode.
+1. `transparency.ts`: no element computes a `backdrop-filter`, and the `--glass-*` tokens and the
+   elements painted with them are opaque (`APP_GLASS`: the app's tokens, and the selectors read from
+   `packages/ui/src/styles/glass.css`). `transparency.spec.ts` proves both halves twice, against
+   `glass-fixture.css` and against the app: they pass in reduced mode and under forced colours (with
+   the setting on Glass), and fail in glass mode.
 2. `a11y.ts`: axe-core (WCAG 2.1 A and AA) reports no serious or critical violation.
 3. `matrix.ts`: a screenshot in dark, light and reduced transparency at 1440 × 900, 1024 × 700 and
    560 × 800, under `test-results/matrix/<browser>/<journey>/`. CI keeps them as the `e2e-matrix`

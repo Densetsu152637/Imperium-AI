@@ -55,6 +55,7 @@ mod plugin_suggestions;
 mod pr_monitor;
 mod project_agent;
 pub mod ratio_state;
+pub mod remote_tls;
 pub mod residency;
 mod resources;
 mod review;
