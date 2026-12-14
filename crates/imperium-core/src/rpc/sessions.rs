@@ -1141,6 +1141,9 @@ impl Connection {
         // whose own permissions allow more is the user's own to start or steer.
         self.steering_gate(&params.session_id, "send a message to this session")?;
         let session = self.session(&params.session_id)?;
+        // Anyone but the harness that made the session writing to it takes it over.
+        self.state
+            .release_taken_over(&params.session_id, self.release_id);
         // A message that starts a turn waits on the session's budgets; steering
         // joins a running turn, which always finishes.
         let steering = params.mode == Some(imperium_protocol::session::SendMode::Steer)

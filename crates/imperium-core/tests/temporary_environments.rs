@@ -589,3 +589,80 @@ async fn a_session_in_the_users_environment_is_not_released() {
     assert!(!is_archived(&mut watcher, &session));
     assert!(environment(&mut watcher, &mine).is_some());
 }
+
+fn idle(state: &Arc<DaemonState>, session: &str) -> bool {
+    state
+        .session(session)
+        .is_some_and(|live| live.status().0 == imperium_protocol::session::SessionStatus::Idle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unarchived_released_session_stays_while_its_environment_lives() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let url = slow_model().await;
+    let state = daemon_with_model(home.path(), &url);
+    let mut user = connect(&state);
+    let mut caller = connect(&state);
+    let (session, env) = start_released(&mut caller, &folder);
+    // A sibling keeps the temporary environment alive.
+    let _sibling = start_in(&mut user, &env);
+    drop(caller);
+    until("the session to be archived", || {
+        is_archived(&mut user, &session)
+    })
+    .await;
+    assert!(environment(&mut user, &env).is_some());
+
+    call(
+        &mut user,
+        "session.control",
+        json!({"session_id": session, "action": "unarchive"}),
+    );
+    // Well past the grace: the user took it over, so it is not released again.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!is_archived(&mut user, &session));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_someone_but_the_owner_keeps_an_orphaned_session() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let url = slow_model().await;
+    let state = daemon_with_model(home.path(), &url);
+    state.set_release_grace(std::time::Duration::from_millis(1_500));
+    let mut user = connect(&state);
+    let mut caller = connect(&state);
+    let (session, _env) = start_released(&mut caller, &folder);
+    drop(caller);
+    call(
+        &mut user,
+        "session.send",
+        json!({"session_id": session, "text": "hello"}),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(3_000)).await;
+    assert!(idle(&state, &session));
+    assert!(!is_archived(&mut user, &session), "the user took it over");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_from_the_owner_keeps_the_release_mark() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let url = slow_model().await;
+    let state = daemon_with_model(home.path(), &url);
+    let mut user = connect(&state);
+    let mut caller = connect(&state);
+    let (session, _env) = start_released(&mut caller, &folder);
+    call(
+        &mut caller,
+        "session.send",
+        json!({"session_id": session, "text": "hello"}),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    drop(caller);
+    until("the session to be archived", || {
+        is_archived(&mut user, &session)
+    })
+    .await;
+}

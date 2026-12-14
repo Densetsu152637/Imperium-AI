@@ -580,6 +580,7 @@ impl DaemonState {
         let Some(archived) = self.archived_map().remove(id) else {
             return Err(ArchiveError::NotFound(id.to_string()));
         };
+        self.forget_release(id);
         let path = self.meta_path(id);
         let restore = |state: &Self| {
             state
@@ -597,6 +598,8 @@ impl DaemonState {
                 "status",
                 "status_detail",
                 "pull_request_url",
+                // Someone resuming the session takes it over from the harness that made it.
+                super::release::META_FIELD,
             ] {
                 fields.remove(key);
             }

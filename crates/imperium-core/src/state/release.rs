@@ -246,6 +246,32 @@ impl DaemonState {
         true
     }
 
+    /// A message to session `id` from connection `sender`: when the session is marked and
+    /// `sender` is not the connection that owns it, someone else has taken it over and its mark
+    /// is cleared, so the session is no longer released when it goes idle. The owner's own
+    /// messages keep the mark.
+    pub(crate) fn release_taken_over(&self, id: &str, sender: u64) {
+        let taken = {
+            let mut owners = self.releases.owners();
+            match owners.get(id) {
+                Some(Owner::Connection(by)) if *by == sender => false,
+                Some(_) => owners.remove(id).is_some(),
+                None => false,
+            }
+        };
+        if taken {
+            self.clear_release_mark(id);
+        }
+    }
+
+    /// Drops session `id`'s persisted mark, with its in-memory one.
+    pub(super) fn clear_release_mark(&self, id: &str) {
+        self.forget_release(id);
+        self.update_meta(id, |meta| {
+            meta.remove(META_FIELD);
+        });
+    }
+
     /// Forgets session `id`'s mark, once it is archived or deleted or is no longer one to release.
     pub(super) fn forget_release(&self, id: &str) {
         self.releases.owners().remove(id);
