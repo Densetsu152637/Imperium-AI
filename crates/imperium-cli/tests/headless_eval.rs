@@ -1071,7 +1071,9 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
         ]}"#,
     );
     let mut input = String::new();
-    for row in 0..200 {
+    // Large enough to be stored as an artefact (past 75% of the window) while the fixed
+    // prompt and tools still fit the window, which a request is never sent past.
+    for row in 0..1200 {
         input.push_str(&format!("NEEDLE row {row:06} lorem ipsum dolor sit\n"));
     }
     let (url, _) = endpoint_with(|index, body| match index {
@@ -1085,7 +1087,7 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
                 .to_string();
             tool_call_body(
                 "delegate_chunks",
-                &json!({"artefact_id": id, "chunk_tokens": 100,
+                &json!({"artefact_id": id, "chunk_tokens": 600,
                     "brief": "list the rows", "reduce": "merge the lists"}),
             )
         }
@@ -1098,7 +1100,7 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
             &input,
             workspace.path(),
             &url,
-            &["--context-tokens", "1000", "--subagent-replay", &recordings],
+            &["--context-tokens", "16000", "--subagent-replay", &recordings],
         ))
         .await;
     let out = &outcome.json;
