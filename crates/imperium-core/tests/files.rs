@@ -853,6 +853,33 @@ async fn a_link_to_a_network_share_is_marked_outside() {
     unlink_dir(&project.join("unc"));
 }
 
+/// A link to a path below the root that runs through another link to a network share is marked
+/// outside, and the share is never opened.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_link_through_an_in_root_link_to_a_share_is_marked_outside() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    let share = Path::new(r"\\imperium-test-host.invalid\share");
+    if !link_dir(share, &project.join("l2"))
+        || !link_dir(&project.join("l2").join("x"), &project.join("chain"))
+    {
+        eprintln!("skipped: no link could be made on this runner");
+        unlink_dir(&project.join("l2"));
+        return;
+    }
+    let listed = daemon
+        .files_list(list_params(&session, None))
+        .await
+        .unwrap();
+    let chain = listed.entries.iter().find(|e| e.name == "chain").unwrap();
+    assert!(chain.link_outside);
+    unlink_dir(&project.join("chain"));
+    unlink_dir(&project.join("l2"));
+}
+
 /// A FIFO lists as `other`.
 #[cfg(unix)]
 #[tokio::test]

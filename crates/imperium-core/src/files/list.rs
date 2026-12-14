@@ -117,13 +117,63 @@ fn is_local_absolute(path: &Path) -> bool {
     }
 }
 
+/// One path component as compared lexically: a drive letter folded to upper case (so `C:` and
+/// `\\?\c:` agree), a name folded to lower case on Windows, and the root marker.
+fn component_key(component: std::path::Component<'_>) -> Option<String> {
+    use std::path::Component;
+    match component {
+        #[cfg(windows)]
+        Component::Prefix(prefix) => match prefix.kind() {
+            std::path::Prefix::Disk(letter) | std::path::Prefix::VerbatimDisk(letter) => {
+                Some(char::from(letter).to_ascii_uppercase().to_string())
+            }
+            _ => None,
+        },
+        #[cfg(not(windows))]
+        Component::Prefix(_) => None,
+        Component::RootDir => Some("/".to_owned()),
+        Component::Normal(name) => {
+            let name = name.to_str()?;
+            Some(if cfg!(windows) {
+                name.to_lowercase()
+            } else {
+                name.to_owned()
+            })
+        }
+        Component::CurDir | Component::ParentDir => None,
+    }
+}
+
+/// The part of the absolute `destination` below `root`, compared by components and without
+/// touching the filesystem; `None` when it does not lie under the root (or climbs with `..`).
+fn below_root(root: &Path, destination: &Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut wanted = destination.components();
+    for held in root.components() {
+        let found = wanted.next()?;
+        if component_key(held)? != component_key(found)? {
+            return None;
+        }
+    }
+    let mut rest = std::path::PathBuf::new();
+    for component in wanted {
+        match component {
+            Component::Normal(name) => rest.push(name),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(rest)
+}
+
 /// Whether the link `name` in `target` leaves the root, or cannot be shown to stay inside it.
 ///
 /// A held directory refuses an absolute link target (a Windows junction is one) however
-/// harmless, so such a target is resolved here: it stays inside only when it canonicalises to a
-/// place under the root's own canonical path `root`. One that resolves elsewhere, or not at all,
-/// leaves it.
-fn leaves_root(target: &Dir, name: &str, root: Option<&Path>) -> bool {
+/// harmless, so such a target is judged here without opening anything outside the root: it must
+/// be a plain drive or rooted path that lexically lies under the root's own canonical path
+/// `root`, and the part below the root is then looked up through the held root directory `dir`,
+/// which refuses any escape. One that does not, or cannot be shown to, leaves it.
+fn leaves_root(dir: &Dir, target: &Dir, name: &str, root: Option<&Path>) -> bool {
     match target.metadata(name) {
         Ok(_) => false,
         // A link to nothing leads nowhere, so nowhere outside.
@@ -135,12 +185,22 @@ fn leaves_root(target: &Dir, name: &str, root: Option<&Path>) -> bool {
             let Ok(destination) = target.read_link_contents(name) else {
                 return true;
             };
-            // Only a plain drive or rooted path is opened to resolve it: a UNC or device
-            // path chosen by whoever made the link could reach out over the network.
+            // A UNC or device path chosen by whoever made the link is never looked at.
             if !is_local_absolute(&destination) {
                 return true;
             }
-            !std::fs::canonicalize(&destination).is_ok_and(|found| found.starts_with(root))
+            let Some(rest) = below_root(root, &destination) else {
+                return true;
+            };
+            let looked_up = if rest.as_os_str().is_empty() {
+                dir.dir_metadata()
+            } else {
+                dir.metadata(&rest)
+            };
+            match looked_up {
+                Ok(_) => false,
+                Err(error) => error.kind() != io::ErrorKind::NotFound,
+            }
         }
     }
 }
@@ -211,7 +271,7 @@ pub(super) fn list(
             .map_or(0, |since| {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             });
-        let link_outside = kind == FileEntryKind::Link && leaves_root(target, &name, root);
+        let link_outside = kind == FileEntryKind::Link && leaves_root(dir, target, &name, root);
         entries.push(FileEntry {
             name,
             kind,
@@ -231,4 +291,50 @@ pub(super) fn list(
         truncated = true;
     }
     Ok(FilesListResult { entries, truncated })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_plain_local_absolute_path_is_resolved() {
+        let windows = cfg!(windows);
+        for (path, local) in [
+            (r"\\h\s", false),
+            (r"\\?\UNC\h\s", false),
+            (r"\\.\pipe\x", false),
+            (r"\\?\GLOBALROOT\x", false),
+            (r"C:x", false),
+            (r"\x", false),
+            (r"C:\x", windows),
+            (r"\\?\C:\x", windows),
+            ("/x", !windows),
+            ("x", false),
+        ] {
+            assert_eq!(is_local_absolute(Path::new(path)), local, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_target_is_below_the_root_by_whole_components() {
+        let (root, inside, beside, climbing) = if cfg!(windows) {
+            (
+                r"\\?\C:\Work\p",
+                r"c:\work\P\a\b",
+                r"C:\Work\p-x\a",
+                r"C:\Work\p\..\q",
+            )
+        } else {
+            ("/work/p", "/work/p/a/b", "/work/p-x/a", "/work/p/../q")
+        };
+        let root = Path::new(root);
+        assert_eq!(
+            below_root(root, Path::new(inside)),
+            Some(std::path::PathBuf::from("a").join("b"))
+        );
+        assert_eq!(below_root(root, root), Some(std::path::PathBuf::new()));
+        assert_eq!(below_root(root, Path::new(beside)), None);
+        assert_eq!(below_root(root, Path::new(climbing)), None);
+    }
 }
