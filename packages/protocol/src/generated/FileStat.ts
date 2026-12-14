@@ -11,4 +11,14 @@ exists: boolean, size?: number, modified_ms?: number, file_id?: string,
 /**
  * SHA-256 of the file's bytes, with `with_hash`.
  */
-hash?: string, };
+hash?: string, 
+/**
+ * The path is a folder (it exists; it has no size or identity here).
+ */
+folder?: boolean, 
+/**
+ * Why the file was not opened (a mount point, a reparse point, a file that cannot be
+ * opened): it is there, and nothing else is known. An entry with no `file_id` and no
+ * `hash` means unknown, never unchanged.
+ */
+refusal?: string, };

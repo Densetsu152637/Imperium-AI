@@ -410,7 +410,7 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
   ancestors come from the open handle (`openat(fd, "..")` on Unix, the handle's final path on
   Windows), never from the spelling asked for. `files.stat` takes `{session_id, files: [{root, path}],
   with_hash?}` (at most 50) and returns `{files: [{root, path, exists, size?, modified_ms?, file_id?,
-  hash?}]}`; `files.baseline` takes `{session_id, root, path}` and returns `{source, text?,
+  hash?, folder?, refusal?}]}` (a folder says `folder`; a file the open refused says `refusal`; an entry with no `file_id` and no `hash` means unknown, never unchanged); `files.baseline` takes `{session_id, root, path}` and returns `{source, text?,
   agent_changed_this_session}`, the file at the session's last checkpoint (`checkpoint`), else at
   `HEAD` (`head`), else `none` for a new file. Both open like `files.read`, are refused to a phone and
   to anything but the user's own process, and are not offered to agents.

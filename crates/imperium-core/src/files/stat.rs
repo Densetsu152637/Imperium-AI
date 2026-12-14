@@ -27,6 +27,8 @@ pub(super) fn stat_one(
         modified_ms: None,
         file_id: None,
         hash: None,
+        folder: false,
+        refusal: None,
     };
     let mut opened = match judge::open(dir, canonical, names) {
         Ok(opened) => opened,
@@ -35,12 +37,14 @@ pub(super) fn stat_one(
         // A folder is there; it has no size to report.
         Err(FilesError::NotAFile) => {
             stat.exists = true;
+            stat.folder = true;
             return Ok(stat);
         }
         // Refused as a file (a mount point, a reparse point, one that cannot be opened): it is
         // there, and nothing about it is reported. The other files of the call still answer.
-        Err(FilesError::Open(_)) => {
+        Err(FilesError::Open(why)) => {
             stat.exists = true;
+            stat.refusal = Some(why);
             return Ok(stat);
         }
         Err(error) => return Err(error),

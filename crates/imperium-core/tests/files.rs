@@ -1857,4 +1857,23 @@ async fn a_refused_file_does_not_fail_the_rest_of_a_stat_batch() {
         found.files[1].exists && found.files[1].size.is_none() && found.files[1].file_id.is_none()
     );
     assert!(!found.files[2].exists);
+    assert!(found.files[1].refusal.is_some() && !found.files[1].folder);
+    assert!(found.files[0].refusal.is_none());
+}
+
+/// A folder is answered as a folder, with no refusal; neither carries an id or a hash.
+#[tokio::test]
+async fn a_folder_in_a_stat_batch_says_it_is_a_folder() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    fs::create_dir_all(project.join("dir")).unwrap();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    let found = daemon
+        .files_stat(stat_params(&session, &["dir"], true))
+        .await
+        .unwrap();
+    let entry = &found.files[0];
+    assert!(entry.exists && entry.folder && entry.refusal.is_none());
+    assert!(entry.file_id.is_none() && entry.hash.is_none());
 }

@@ -367,6 +367,16 @@ pub struct FileStat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub hash: Option<String>,
+    /// The path is a folder (it exists; it has no size or identity here).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub folder: bool,
+    /// Why the file was not opened (a mount point, a reparse point, a file that cannot be
+    /// opened): it is there, and nothing else is known. An entry with no `file_id` and no
+    /// `hash` means unknown, never unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refusal: Option<String>,
 }
 
 /// `files.baseline`: the file as it was at the session's last checkpoint (or at `HEAD` when it
