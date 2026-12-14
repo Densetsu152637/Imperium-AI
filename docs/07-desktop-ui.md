@@ -356,6 +356,43 @@ downloaded until Download is clicked. The answers go through `session.suggestion
 
 Not yet: themes beyond light and dark.
 
+### Files panel (implemented)
+
+The **Files** panel reads one file of the open session at a time, read-only. It is closed by
+default (a layout saved before it existed has it closed once, then keeps the user's choice) and
+opens from Settings → Panels, the command palette (*Open Files*) and **Toggle files** (Ctrl+Shift+F,
+rebindable). It follows the open session: switching away and back returns to the file that session
+had open. Nothing is read while it is closed or the daemon is away; the content on screen stays and
+is read again when the connection returns.
+
+- **Open.** A search box over the session's files (`session.files`, which hides what agents may not
+  touch, as `@` mentions do) opens a file; `name:12` or `name:12:3` opens it at that line and
+  column. `openAt(root, path, line, column)` (`src/files/openAt.ts`) is the entry point the file
+  tree, transcript links and Review rows call: it shows the panel if it is closed, then the
+  panel takes the request. `root` is an index from `files.roots`.
+- **Viewer.** CodeMirror 6, read-only (`EditorState.readOnly` and `EditorView.editable` false), with
+  line numbers, search (Ctrl+F, or *Find in file*), go to line (*Go to line*), selection and a
+  language loaded on demand from `@codemirror/language-data`. The text is a document of text
+  nodes: a file that holds markup or script shows as source and runs nothing. The line a request
+  named is marked with an edge as well as a wash. Syntax colours use the text, accent and warn tokens (checked in tokenContrast.test.ts).
+- **States.** No session (*New session*), nothing open (*Find a file*), reading (the shared loading
+  state), a read that failed (a `danger` Notice with *Try again*), and the daemon away (a Notice
+  that the last content is shown; the search is disabled). A text file shows its line count, size
+  and encoding (UTF-8, UTF-16 LE or BE) and the daemon's note (invalid bytes shown as U+FFFD). A
+  binary file is a card with the daemon's reason. An image the daemon sniffs (PNG, JPEG, GIF, WebP,
+  BMP, ICO) is drawn from a `data:` URL; one over 10 MiB, or in any other format, is a card.
+- **Caps.** Up to 4 MiB is loaded, in 1 MiB reads; a larger file shows its first 4 MiB and says so.
+  Highlighting is off above 1 MiB or for a line over 10,000 characters.
+- **Markers.** Bidirectional controls, zero-width characters and control characters are drawn as
+  visible `U+XXXX` markers named for assistive technology, and a notice counts the first two kinds
+  (the "trojan source" case). File names in the header are written the same way.
+- **Re-read.** The open file is read again when a `write_file` or `edit_file` call that names it
+  finishes, when the window gains focus, and on *Refresh*; a read whose `etag` is the one on
+  screen changes nothing.
+- **Menu.** The panel's ⋯ menu holds *Find in file*, *Go to line*, *Refresh*, *Copy path* and *Copy
+  relative path*; what a copy did is said beside the file name.
+- The panel is built in: mods cannot wrap or replace it, and it takes no modules.
+
 ## Shell
 
 Tauri 2 with a React + TypeScript + Vite frontend. The Tauri Rust side is thin: it attaches to a
@@ -997,7 +1034,7 @@ combination; **Reset** returns one to its default. The rebindable ones are the c
 (Ctrl+K), Settings (Ctrl+,), stop or resume the session (Ctrl+.), the next and previous session
 (Ctrl+PageDown, Ctrl+PageUp; the open sessions in the order the Sessions panel lists them, wrapping,
 archived ones skipped), and showing or hiding the Environments (Ctrl+Shift+E), Sessions
-(Ctrl+Shift+S), Review (Ctrl+Shift+D), Models (Ctrl+Shift+M) and Usage (Ctrl+Shift+U) panels (a
+(Ctrl+Shift+S), Review (Ctrl+Shift+D), Models (Ctrl+Shift+M), Usage (Ctrl+Shift+U) and Files (Ctrl+Shift+F) panels (a
 hidden or detached panel is brought forward, a docked one closed); the session and panel
 shortcuts work in the main window (not while a dialog is open, and not on a held key), and the palette lists them beside their commands. Every binding here is rebindable; Ctrl+S in the environment and model dialogs saves only without Shift, so Ctrl+Shift+S still reaches the Sessions panel. On macOS Cmd stands for
 Ctrl, and a chord is stored as "Mod+Shift+K" so a binding means the same everywhere. Sending

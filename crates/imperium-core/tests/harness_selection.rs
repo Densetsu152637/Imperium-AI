@@ -20,7 +20,13 @@ fn daemon(home: &Path, extra: &str) -> Arc<DaemonState> {
     std::fs::write(paths.user_config_file(), config).unwrap();
     let loaded =
         imperium_config::load(&paths, None, std::iter::empty::<(String, String)>()).unwrap();
-    let state = DaemonState::new(paths, loaded.settings().unwrap(), None);
+    // An in-memory secret store: the real OS keychain blocks on a headless macOS runner.
+    let state = DaemonState::with_secrets(
+        paths,
+        loaded.settings().unwrap(),
+        None,
+        Arc::new(imperium_config::MemorySecrets::new()),
+    );
     state.remember_config(&loaded);
     state
 }
@@ -207,7 +213,13 @@ fn daemon_at(home: &Path, url: &str, extra: &str) -> Arc<DaemonState> {
     std::fs::write(paths.user_config_file(), config).unwrap();
     let loaded =
         imperium_config::load(&paths, None, std::iter::empty::<(String, String)>()).unwrap();
-    let state = DaemonState::new(paths, loaded.settings().unwrap(), None);
+    // An in-memory secret store: the real OS keychain blocks on a headless macOS runner.
+    let state = DaemonState::with_secrets(
+        paths,
+        loaded.settings().unwrap(),
+        None,
+        Arc::new(imperium_config::MemorySecrets::new()),
+    );
     state.remember_config(&loaded);
     state
 }

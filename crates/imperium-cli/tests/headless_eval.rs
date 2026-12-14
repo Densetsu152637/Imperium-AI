@@ -54,7 +54,13 @@ impl Daemon {
         ])
         .settings()
         .unwrap();
-        let state = DaemonState::new(Paths::under(data.path()), settings, None);
+        // An in-memory secret store: the real OS keychain blocks on a headless macOS runner.
+        let state = DaemonState::with_secrets(
+            Paths::under(data.path()),
+            settings,
+            None,
+            Arc::new(imperium_config::MemorySecrets::new()),
+        );
         // The tests reach the daemon over loopback TCP; the command uses the local socket.
         state.allow_eval_over_tcp();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2703,7 +2709,7 @@ async fn a_run_with_a_profile_that_sets_a_model_says_it_is_not_applied() {
     let notices = out["notices"].to_string();
     assert!(
         notices.contains(
-            "The profile pinned sets the model other:big, which a run does not apply: it runs on              the model --model names"
+            "The profile pinned sets the model other:big, which a run does not apply: it runs on the model --model names"
         ),
         "{notices}"
     );
