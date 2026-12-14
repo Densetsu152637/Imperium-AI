@@ -1072,8 +1072,9 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
     );
     let mut input = String::new();
     // Large enough to be stored as an artefact (past 75% of the window) while the fixed
-    // prompt and tools still fit the window, which a request is never sent past.
-    for row in 0..1200 {
+    // prompt and tools still fit the window, which a request is never sent past. 1300 rows of
+    // 40 chars is about 13000 tokens, clear of the strict 12000 threshold of a 16000 window.
+    for row in 0..1300 {
         input.push_str(&format!("NEEDLE row {row:06} lorem ipsum dolor sit\n"));
     }
     let (url, _) = endpoint_with(|index, body| match index {
