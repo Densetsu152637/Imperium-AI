@@ -671,6 +671,7 @@ pub harness turn(turn: Turn) -> Reply
     }
     // E3: a reply the guard may replace must leave the conversation holding what the user is shown,
     // so the steering the model call would take is taken first and the mark is set after it.
+    // Steering that arrives during the call is not in the rolled-back range; it stays after the reply.
     let armed = guard_due(tool_free, guarded, not maybe.is_none(session.plan()))
     if armed {
       context.safe_point(conv)
@@ -689,11 +690,7 @@ pub harness turn(turn: Turn) -> Reply
       var answer = reply.text
       if armed {
         guarded = true
-        answer = closed_book(turn.message, reply.text)
-        if answer != reply.text {
-          context.rollback(conv, before)
-          context.append_assistant(conv, answer)
-        }
+        answer = settle(conv, before, turn.message, reply.text)
       }
       // The end of the turn (`finish`): the final-diff gate reviews the turn's changes against the
       // plan's goal and checks, under the plan gate's stop rules, and acceptance-changing findings
@@ -1069,12 +1066,27 @@ pub fn guard_enabled() -> Bool {
   true
 }
 
-/// The fewest words a reply needs to be an answer worth probing; shorter ones are greetings and thanks.
-pub const MIN_GUARDED_WORDS = 4
+/// Replies that are only a greeting or thanks, matched whole, trimmed and case-insensitively (a
+/// terse factual answer such as "Lyon." is the main closed-book risk, so length never exempts).
+const SOCIAL = ["hi", "hello", "thanks", "thank you", "you're welcome"]
 
-/// A reply the guard leaves alone: a clarifying question (it ends with "?") or a short remark.
+/// A reply the guard leaves alone: a clarifying question (it ends with "?") or exactly a greeting
+/// or thanks from the `SOCIAL` list.
 pub fn skips_guard(drafted: Untrusted<Str>) -> Bool {
-  text.ends_with(text.trim(drafted), "?") or list.len(text.words(drafted)) < MIN_GUARDED_WORDS
+  let t = text.trim(drafted)
+  text.ends_with(t, "?") or list.contains(SOCIAL, text.lower(t))
+}
+
+/// Runs the guard on a final reply the model call just appended to `conv` (after `before`), and
+/// when it changed the reply, replaces that message so the history holds the text the user is shown.
+@allow(model_guard)
+pub fn settle(conv: Conversation, before: Mark, question: Str, drafted: Untrusted<Str>) -> Untrusted<Str> {
+  let shown = closed_book(question, drafted)
+  if shown != drafted {
+    context.rollback(conv, before)
+    context.append_assistant(conv, shown)
+  }
+  shown
 }
 
 /// What the guard does once the probe has run: the reply stands unless a lookup is needed.
@@ -1118,7 +1130,7 @@ pub fn closed_book(question: Str, drafted: Untrusted<Str>) -> Untrusted<Str> {
     eval.metric("emperor_closed_book_skipped", 1.0)
     return drafted
   }
-  eval.metric("emperor_closed_book_turns", 1.0)
+  eval.metric("emperor_closed_book_checks", 1.0)
   match result(|| think.needs_lookup(question)) {
     Ok { value } => after_probe(question, drafted, value),
     Err { error } => {
@@ -1318,13 +1330,27 @@ test "the guard is due only before any tool call, any plan, or an earlier run" {
   assert(not guard_due(true, true, false), "once it has run")
 }
 
+test "settle leaves the shown text in the history exactly once" {
+  let conv = context.new()
+  let before = context.mark(conv)
+  context.append_assistant(conv, LYON_REPLY)
+  script_split_probe()
+  script_tier(PARIS, 0.0)
+  assert_eq(settle(conv, before, QUESTION, LYON_REPLY), "Paris")
+  let said = text.show(context.messages(conv))
+  assert_eq(list.len(text.split(said, "Paris")), 2)
+  assert(not text.contains(said, "Lyon"), "the drafted reply is gone")
+}
+
 test "a short reply or a clarifying question is not guarded" {
   // No probe is scripted: a probe call here would fail the test.
-  assert_eq(closed_book(QUESTION, "Glad to help."), "Glad to help.")
+  assert_eq(closed_book(QUESTION, "Thanks"), "Thanks")
   assert_eq(closed_book(QUESTION, "Which file do you mean by the parser, the old one or the new one?"), "Which file do you mean by the parser, the old one or the new one?")
-  assert(skips_guard("Hello there"), "three words are a greeting")
+  assert(skips_guard(" Thank you "), "thanks, trimmed")
+  assert(skips_guard("Hello"), "a greeting, any case")
+  assert(not skips_guard("Lyon."), "a terse factual answer is guarded")
   assert(skips_guard("Do you want the long answer or the short one? "), "a question, even with trailing space")
-  assert(not skips_guard("Paris is the capital of France."), "a statement of four words or more is guarded")
+  assert(not skips_guard("Paris is the capital of France."), "a statement is guarded")
 }
 
 test "a probe that fails leaves the reply unchanged" {
