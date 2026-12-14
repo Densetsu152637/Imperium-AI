@@ -465,6 +465,7 @@ async fn run_command(
     let scope = imperium_tools::CapScope {
         session: None,
         environment,
+        server: None,
     };
     let spec =
         imperium_tools::RunSpec::new(imperium_tools::CapClass::Command, command, &scope, None);

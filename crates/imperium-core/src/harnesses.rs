@@ -1465,28 +1465,38 @@ mod tests {
         folder
     }
 
-    /// `--harness consul` (the built-in profile) and `--harness user:consul` (the package) pin
-    /// the same program.
+    /// Emperor imports Consul, whose `@turn` entry is also `main.ratio::turn`. Ratio 0.7.0
+    /// finds an entry within its own package, so Emperor's entry is Emperor's and it runs
+    /// (RH-3); it was refused while Ratio found an entry by module path and name only.
     #[test]
-    fn an_entry_another_package_shadows_is_refused_not_run_as_the_other() {
-        // Emperor imports Consul, whose `@turn` entry is also `main.ratio::turn`: Ratio finds
-        // an entry by module path and name only, so Emperor's would start Consul's.
+    fn an_entry_another_package_shadows_is_run_as_its_own() {
         let home = tempfile::tempdir().unwrap();
         let (profiles, _) = profiles(home.path(), &[]);
         let empty = BTreeMap::new();
-        let error = select(
-            "emperor",
-            &profiles,
-            &empty,
-            home.path(),
-            &Sources::none(),
-            &[],
-        )
-        .unwrap_err();
-        assert!(
-            error.contains("cannot run") && error.contains("user:consul"),
-            "{error}"
+        let emperor = ratio(
+            select(
+                "emperor",
+                &profiles,
+                &empty,
+                home.path(),
+                &Sources::none(),
+                &[],
+            )
+            .unwrap(),
         );
+        let consul = ratio(
+            select(
+                "consul",
+                &profiles,
+                &empty,
+                home.path(),
+                &Sources::none(),
+                &[],
+            )
+            .unwrap(),
+        );
+        assert_eq!(emperor.profile.as_deref(), Some("emperor"));
+        assert_ne!(emperor.resolved.program.hash, consul.resolved.program.hash);
         assert!(
             select(
                 "user:emperor",
@@ -1496,17 +1506,12 @@ mod tests {
                 &Sources::none(),
                 &[]
             )
-            .is_err()
+            .is_ok()
         );
         let listed = list(home.path(), &[], &Sources::none());
         let emperor = listed.iter().find(|l| l.name == "user:emperor").unwrap();
-        assert!(!emperor.has_turn && emperor.hash.is_some());
-        assert!(
-            emperor
-                .diagnostics
-                .as_deref()
-                .is_some_and(|d| d.contains("cannot run"))
-        );
+        assert!(emperor.has_turn && emperor.hash.is_some());
+        assert!(emperor.diagnostics.is_none(), "{:?}", emperor.diagnostics);
         let consul = listed.iter().find(|l| l.name == "user:consul").unwrap();
         assert!(consul.has_turn && consul.diagnostics.is_none());
     }

@@ -473,8 +473,8 @@ pub async fn stream_chat_seam(
 }
 
 /// A raw completion (no chat template) on the endpoint's `/completions` route: `prompt` as the
-/// model reads it, the reply streamed to `on_text`. The seam's temperature and log
-/// probabilities apply; its schema, tool choice and thinking cap have no meaning here and are
+/// model reads it, the reply streamed to `on_text`. The seam's temperature, other sampling
+/// fields and log probabilities apply; its schema, tool choice and thinking cap have no meaning here and are
 /// not sent.
 pub async fn stream_completion(
     http: &reqwest::Client,
@@ -505,6 +505,7 @@ pub async fn stream_completion(
     {
         body["temperature"] = json!(temperature);
     }
+    seam.apply_sampling(&mut body, support, model);
     let asked_logprobs = support.logprobs && seam.logprobs.is_some();
     if asked_logprobs {
         // The completions route takes the alternatives' count as `logprobs` itself.
@@ -1002,6 +1003,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::seam::SamplingFields;
     use axum::Router;
     use axum::routing::post;
 
@@ -1080,6 +1082,8 @@ mod tests {
             schema: Some(r#"{"type":"string"}"#.into()),
             logprobs: Some(2),
             temperature: Some(0.25),
+            top_p: Some(0.8),
+            top_k: Some(20),
             thinking_cap: Some(999),
             ..RequestSeam::default()
         };
@@ -1096,6 +1100,10 @@ mod tests {
                     logprobs: true,
                     raw: false,
                     temperature: true,
+                    sampling: SamplingFields {
+                        top_k: false,
+                        ..SamplingFields::ALL
+                    },
                 },
             }),
             |_| {},
@@ -1111,6 +1119,8 @@ mod tests {
         assert_eq!(body["logprobs"], true);
         assert_eq!(body["top_logprobs"], 2);
         assert_eq!(body["temperature"], 0.25);
+        assert_eq!(body["top_p"], 0.8);
+        assert!(body.get("top_k").is_none(), "this endpoint sends no top_k");
         assert!(
             !body.to_string().contains("999"),
             "the thinking cap is reserved"
@@ -1184,6 +1194,7 @@ mod tests {
             &RequestSeam {
                 logprobs: Some(1),
                 temperature: Some(0.0),
+                top_k: Some(5),
                 schema: Some("{}".into()),
                 ..RequestSeam::default()
             },
@@ -1192,6 +1203,7 @@ mod tests {
                 logprobs: true,
                 raw: true,
                 temperature: true,
+                sampling: SamplingFields::ALL,
             },
             |t| streamed.push_str(t),
         )
@@ -1205,6 +1217,7 @@ mod tests {
         assert_eq!(body["prompt"], "2+2=");
         assert!(body.get("messages").is_none() && body.get("response_format").is_none());
         assert_eq!(body["max_tokens"], 4);
+        assert_eq!(body["top_k"], 5);
     }
 
     #[tokio::test]
