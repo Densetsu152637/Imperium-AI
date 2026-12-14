@@ -376,8 +376,7 @@ Imperium-Auto-Fix: session s1"
         owned.owner_checkout = true;
         let halt = ensure_on_branch(&owned)
             .await
-            .err()
-            .expect("not a git folder");
+            .expect_err("not a git folder");
         assert_eq!(halt.status, "failed");
         assert_eq!(
             halt.text,
