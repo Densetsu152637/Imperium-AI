@@ -55,9 +55,17 @@ impl Frame {
     /// A frame, or an error when `body` is longer than [`MAX_FRAME_BODY`].
     pub fn new(kind: FrameKind, peer_id: u32, body: Vec<u8>) -> Result<Self, DecodeError> {
         if body.len() > MAX_FRAME_BODY {
-            return Err(DecodeError::TooLong { what: "frame body", len: body.len(), max: MAX_FRAME_BODY });
+            return Err(DecodeError::TooLong {
+                what: "frame body",
+                len: body.len(),
+                max: MAX_FRAME_BODY,
+            });
         }
-        Ok(Self { kind, peer_id, body })
+        Ok(Self {
+            kind,
+            peer_id,
+            body,
+        })
     }
 
     /// The kind.
@@ -101,16 +109,27 @@ impl Frame {
     /// read, and the `len` field must match the bytes that follow it.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() > MAX_FRAME_LEN {
-            return Err(DecodeError::TooLong { what: "frame", len: bytes.len(), max: MAX_FRAME_LEN });
+            return Err(DecodeError::TooLong {
+                what: "frame",
+                len: bytes.len(),
+                max: MAX_FRAME_LEN,
+            });
         }
         let mut r = Reader::new(bytes);
         let kind_byte = r.u8()?;
-        let kind = FrameKind::from_u8(kind_byte).ok_or(DecodeError::Unknown { what: "frame kind", value: kind_byte.into() })?;
+        let kind = FrameKind::from_u8(kind_byte).ok_or(DecodeError::Unknown {
+            what: "frame kind",
+            value: kind_byte.into(),
+        })?;
         let peer_id = r.u32()?;
         let len = usize::from(r.u16()?);
         let body = r.bytes(len)?.to_vec();
         r.finish()?;
-        Ok(Self { kind, peer_id, body })
+        Ok(Self {
+            kind,
+            peer_id,
+            body,
+        })
     }
 }
 
@@ -129,7 +148,10 @@ impl PeerKind {
         match value {
             1 => Ok(Self::Pairing),
             2 => Ok(Self::Bound),
-            other => Err(DecodeError::Unknown { what: "peer kind", value: other.into() }),
+            other => Err(DecodeError::Unknown {
+                what: "peer kind",
+                value: other.into(),
+            }),
         }
     }
 }
@@ -189,7 +211,12 @@ impl CloseReason {
             5 => Self::Revoked,
             6 => Self::Integrity,
             7 => Self::Timeout,
-            other => return Err(DecodeError::Unknown { what: "close code", value: other }),
+            other => {
+                return Err(DecodeError::Unknown {
+                    what: "close code",
+                    value: other,
+                });
+            }
         };
         r.finish()?;
         Ok(reason)
@@ -240,14 +267,18 @@ impl RelayMessage {
     /// The frame carrying this message.
     pub fn to_frame(&self) -> Result<Frame, DecodeError> {
         match self {
-            Self::Open { peer_id, kind } => Frame::new(FrameKind::Open, *peer_id, vec![*kind as u8]),
+            Self::Open { peer_id, kind } => {
+                Frame::new(FrameKind::Open, *peer_id, vec![*kind as u8])
+            }
             Self::Data { peer_id, message } => {
                 if message.is_empty() {
                     return Err(DecodeError::Invalid("empty data frame"));
                 }
                 Frame::new(FrameKind::Data, *peer_id, message.clone())
             }
-            Self::Close { peer_id, reason } => Frame::new(FrameKind::Close, *peer_id, reason.encode()),
+            Self::Close { peer_id, reason } => {
+                Frame::new(FrameKind::Close, *peer_id, reason.encode())
+            }
             Self::Credit { peer_id, bytes } => {
                 check_credit(*bytes)?;
                 Frame::new(FrameKind::Credit, *peer_id, bytes.to_be_bytes().to_vec())
@@ -277,9 +308,15 @@ impl RelayMessage {
                 if body.is_empty() {
                     return Err(DecodeError::Invalid("empty data frame"));
                 }
-                Self::Data { peer_id, message: body.to_vec() }
+                Self::Data {
+                    peer_id,
+                    message: body.to_vec(),
+                }
             }
-            FrameKind::Close => Self::Close { peer_id, reason: CloseReason::decode(body)? },
+            FrameKind::Close => Self::Close {
+                peer_id,
+                reason: CloseReason::decode(body)?,
+            },
             FrameKind::Credit => {
                 let mut r = Reader::new(body);
                 let bytes = r.u32()?;

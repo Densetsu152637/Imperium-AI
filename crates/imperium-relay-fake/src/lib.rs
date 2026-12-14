@@ -62,7 +62,7 @@ pub enum Tamper {
     Drop(Direction, u64),
     /// Deliver the frame twice.
     Replay(Direction, u64),
-    /// Hold the frame and deliver it after the next one.
+    /// Hold the frame and deliver it after the next one in the same direction.
     Swap(Direction, u64),
 }
 
@@ -114,7 +114,7 @@ struct State {
     revoked: HashSet<(Addr, [u8; KEY_LEN])>,
     tamper: Tamper,
     data_seen: [u64; 2],
-    held: Option<(u64, Vec<u8>)>,
+    held: Option<(Direction, u64, Vec<u8>)>,
     recorded: Vec<Vec<u8>>,
     pushes: Vec<PushRequest>,
 }
@@ -151,7 +151,9 @@ impl FakeRelay {
             recorded: Vec::new(),
             pushes: Vec::new(),
         };
-        Self { state: Arc::new(Mutex::new(state)) }
+        Self {
+            state: Arc::new(Mutex::new(state)),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -211,10 +213,19 @@ impl FakeRelay {
         let challenge = random_bytes();
         state.links.insert(
             id,
-            LinkState { account, endpoint, phase: Phase::Challenged(challenge), inbox: VecDeque::new(), closed: false },
+            LinkState {
+                account,
+                endpoint,
+                phase: Phase::Challenged(challenge),
+                inbox: VecDeque::new(),
+                closed: false,
+            },
         );
         state.deliver(id, Control::Challenge(challenge).encode());
-        Ok(Link { id, relay: self.clone() })
+        Ok(Link {
+            id,
+            relay: self.clone(),
+        })
     }
 }
 
@@ -238,13 +249,21 @@ impl Link {
     /// The next message the relay sent this link, if any.
     #[must_use]
     pub fn recv(&self) -> Option<Vec<u8>> {
-        self.relay.lock().links.get_mut(&self.id).and_then(|l| l.inbox.pop_front())
+        self.relay
+            .lock()
+            .links
+            .get_mut(&self.id)
+            .and_then(|l| l.inbox.pop_front())
     }
 
     /// Whether the relay closed this link.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.relay.lock().links.get(&self.id).is_none_or(|l| l.closed)
+        self.relay
+            .lock()
+            .links
+            .get(&self.id)
+            .is_none_or(|l| l.closed)
     }
 }
 
@@ -277,13 +296,19 @@ impl State {
 
     /// Closes a link and every peer that runs over it.
     fn close_link(&mut self, link: u64) {
-        let Some(state) = self.links.get_mut(&link) else { return };
+        let Some(state) = self.links.get_mut(&link) else {
+            return;
+        };
         if state.closed {
             return;
         }
         state.closed = true;
-        let affected: Vec<u32> =
-            self.peers.iter().filter(|(_, p)| p.daemon_link == link || p.phone_link == link).map(|(id, _)| *id).collect();
+        let affected: Vec<u32> = self
+            .peers
+            .iter()
+            .filter(|(_, p)| p.daemon_link == link || p.phone_link == link)
+            .map(|(id, _)| *id)
+            .collect();
         for peer_id in affected {
             self.close_peer(peer_id, CloseReason::Normal);
         }
@@ -291,7 +316,9 @@ impl State {
     }
 
     fn close_peer(&mut self, peer_id: u32, reason: CloseReason) {
-        let Some(peer) = self.peers.remove(&peer_id) else { return };
+        let Some(peer) = self.peers.remove(&peer_id) else {
+            return;
+        };
         let close = RelayMessage::Close { peer_id, reason };
         self.deliver_frame(peer.daemon_link, &close);
         self.deliver_frame(peer.phone_link, &close);
@@ -301,26 +328,42 @@ impl State {
     }
 
     fn receive(&mut self, link: u64, bytes: &[u8]) {
-        let Ok(message) = LinkMessage::decode(bytes) else {
-            return self.refuse(link);
+        let (control, frame) = match LinkMessage::decode(bytes) {
+            Ok(LinkMessage::Control(control)) => (Some(*control), None),
+            Ok(LinkMessage::Frame(frame)) => (None, Some(frame)),
+            Err(_) => return self.refuse(link),
         };
-        let Some(state) = self.links.get(&link) else { return };
-        match (&state.phase, state.endpoint, message) {
-            (Phase::Challenged(challenge), Endpoint::Daemon, LinkMessage::Control(Control::Register(register))) => {
+        let Some(state) = self.links.get(&link) else {
+            return;
+        };
+        match (&state.phase, state.endpoint, control, frame) {
+            (
+                Phase::Challenged(challenge),
+                Endpoint::Daemon,
+                Some(Control::Register(register)),
+                None,
+            ) => {
                 let challenge = *challenge;
                 self.register(link, &register, &challenge);
             }
-            (Phase::Challenged(challenge), Endpoint::Phone, LinkMessage::Control(Control::Connect(connect))) => {
+            (
+                Phase::Challenged(challenge),
+                Endpoint::Phone,
+                Some(Control::Connect(connect)),
+                None,
+            ) => {
                 let challenge = *challenge;
                 self.connect(link, &connect, &challenge);
             }
-            (Phase::Daemon { key, .. }, _, LinkMessage::Control(Control::Revoke(revoke))) => {
+            (Phase::Daemon { key, .. }, _, Some(Control::Revoke(revoke)), None) => {
                 if revoke.verify(key) {
                     self.revoked.insert((revoke.addr, revoke.phone.to_bytes()));
                     let affected: Vec<u32> = self
                         .peers
                         .iter()
-                        .filter(|(_, p)| p.addr == revoke.addr && p.phone_key == Some(revoke.phone.to_bytes()))
+                        .filter(|(_, p)| {
+                            p.addr == revoke.addr && p.phone_key == Some(revoke.phone.to_bytes())
+                        })
                         .map(|(id, _)| *id)
                         .collect();
                     for peer_id in affected {
@@ -330,25 +373,34 @@ impl State {
                     self.refuse(link);
                 }
             }
-            (Phase::Daemon { key, .. }, _, LinkMessage::Frame(frame)) => {
+            (Phase::Daemon { key, .. }, _, None, Some(frame)) => {
                 let key = *key;
-                self.from_daemon(link, &key, &frame);
+                self.on_daemon_frame(link, &key, &frame);
             }
-            (Phase::Phone { peer_id }, _, LinkMessage::Frame(frame)) => {
+            (Phase::Phone { peer_id }, _, None, Some(frame)) => {
                 let peer_id = *peer_id;
-                self.from_phone(link, peer_id, frame);
+                self.on_phone_frame(link, peer_id, frame);
             }
             _ => self.refuse(link),
         }
     }
 
-    fn register(&mut self, link: u64, register: &imperium_remote_proto::control::Register, challenge: &[u8; 32]) {
+    fn register(
+        &mut self,
+        link: u64,
+        register: &imperium_remote_proto::control::Register,
+        challenge: &[u8; 32],
+    ) {
         let Some(addr) = register.verify(challenge, &self.host) else {
             return self.refuse(link);
         };
         let account = self.links[&link].account;
         let key_bytes = register.daemon.to_bytes();
-        if self.key_owner.get(&key_bytes).is_some_and(|owner| *owner != account) {
+        if self
+            .key_owner
+            .get(&key_bytes)
+            .is_some_and(|owner| *owner != account)
+        {
             return self.refuse(link);
         }
         self.key_owner.insert(key_bytes, account);
@@ -357,14 +409,23 @@ impl State {
         }
         self.daemons.insert(addr, DaemonEntry { account, link });
         if let Some(state) = self.links.get_mut(&link) {
-            state.phase = Phase::Daemon { key: register.daemon };
+            state.phase = Phase::Daemon {
+                key: register.daemon,
+            };
         }
         self.deliver(link, Control::Accepted.encode());
     }
 
-    fn connect(&mut self, link: u64, connect: &imperium_remote_proto::control::Connect, challenge: &[u8; 32]) {
+    fn connect(
+        &mut self,
+        link: u64,
+        connect: &imperium_remote_proto::control::Connect,
+        challenge: &[u8; 32],
+    ) {
         let account = self.links[&link].account;
-        let Some((daemon_link, daemon_account)) = self.daemons.get(&connect.addr).map(|d| (d.link, d.account)) else {
+        let Some((daemon_link, daemon_account)) =
+            self.daemons.get(&connect.addr).map(|d| (d.link, d.account))
+        else {
             return self.refuse(link);
         };
         let daemon_key = self.links.get(&daemon_link).and_then(|l| match l.phase {
@@ -393,7 +454,15 @@ impl State {
         };
         let peer_id = self.next_peer;
         self.next_peer += 1;
-        self.peers.insert(peer_id, Peer { daemon_link, phone_link: link, addr: connect.addr, phone_key });
+        self.peers.insert(
+            peer_id,
+            Peer {
+                daemon_link,
+                phone_link: link,
+                addr: connect.addr,
+                phone_key,
+            },
+        );
         if let Some(state) = self.links.get_mut(&link) {
             state.phase = Phase::Phone { peer_id };
         }
@@ -401,7 +470,7 @@ impl State {
         self.deliver_frame(daemon_link, &RelayMessage::Open { peer_id, kind });
     }
 
-    fn from_daemon(&mut self, link: u64, key: &RelayPublicKey, frame: &Frame) {
+    fn on_daemon_frame(&mut self, link: u64, key: &RelayPublicKey, frame: &Frame) {
         let Ok(message) = RelayMessage::from_frame(frame) else {
             return self.refuse(link);
         };
@@ -431,7 +500,7 @@ impl State {
         }
     }
 
-    fn from_phone(&mut self, link: u64, peer_id: u32, frame: Frame) {
+    fn on_phone_frame(&mut self, link: u64, peer_id: u32, frame: Frame) {
         let frame = frame.with_peer_id(peer_id);
         let Ok(message) = RelayMessage::from_frame(&frame) else {
             return self.refuse(link);
@@ -469,10 +538,12 @@ impl State {
                 self.deliver(to, bytes.clone());
                 self.deliver(to, bytes);
             }
-            Tamper::Swap(d, nth) if hit(d, nth) => self.held = Some((to, bytes)),
+            Tamper::Swap(d, nth) if hit(d, nth) => self.held = Some((direction, to, bytes)),
             _ => {
                 self.deliver(to, bytes);
-                if let Some((held_to, held)) = self.held.take() {
+                if self.held.as_ref().is_some_and(|(d, _, _)| *d == direction)
+                    && let Some((_, held_to, held)) = self.held.take()
+                {
                     self.deliver(held_to, held);
                 }
             }

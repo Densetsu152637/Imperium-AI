@@ -49,7 +49,9 @@ fn vectors() -> String {
     let mut out = String::new();
     for (name, value) in lines {
         let name = match name {
-            "register" | "connect" | "ticket-pairing" | "ticket-bound" | "revoke" | "push" => format!("signature_{name}"),
+            "register" | "connect" | "ticket-pairing" | "ticket-bound" | "revoke" | "push" => {
+                format!("signature_{name}")
+            }
             other => other.to_owned(),
         };
         out.push_str(&format!("{name} = {value}\n"));

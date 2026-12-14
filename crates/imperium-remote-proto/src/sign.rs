@@ -25,8 +25,14 @@ pub enum SignatureType {
 
 impl SignatureType {
     /// Every type, for cross-type tests.
-    pub const ALL: [Self; 6] =
-        [Self::Register, Self::Connect, Self::TicketPairing, Self::TicketBound, Self::Revoke, Self::Push];
+    pub const ALL: [Self; 6] = [
+        Self::Register,
+        Self::Connect,
+        Self::TicketPairing,
+        Self::TicketBound,
+        Self::Revoke,
+        Self::Push,
+    ];
 
     /// The `<type>` label in the domain string.
     #[must_use]
@@ -61,6 +67,11 @@ pub fn sign(key: &RelaySigningKey, ty: SignatureType, fields: &[u8]) -> [u8; SIG
 
 /// Whether `signature` is `key`'s signature over `fields` as a message of type `ty`.
 #[must_use]
-pub fn verify(key: &RelayPublicKey, ty: SignatureType, fields: &[u8], signature: &[u8; SIGNATURE_LEN]) -> bool {
+pub fn verify(
+    key: &RelayPublicKey,
+    ty: SignatureType,
+    fields: &[u8],
+    signature: &[u8; SIGNATURE_LEN],
+) -> bool {
     key.verify_raw(&ty.message(fields), signature)
 }

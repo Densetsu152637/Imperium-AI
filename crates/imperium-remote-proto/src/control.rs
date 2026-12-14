@@ -18,7 +18,9 @@ use thiserror::Error;
 use crate::DecodeError;
 use crate::codec::{Reader, put_long_bytes, put_short_bytes};
 use crate::frame::{Frame, FrameKind, PeerKind};
-use crate::keys::{ADDR_LEN, Addr, KEY_LEN, PairingProof, RelayPublicKey, RelaySigningKey, SIGNATURE_LEN};
+use crate::keys::{
+    ADDR_LEN, Addr, KEY_LEN, PairingProof, RelayPublicKey, RelaySigningKey, SIGNATURE_LEN,
+};
 use crate::limits::{MAX_LINK_MESSAGE, MAX_PUSH_SEALED, MAX_RELAY_HOST};
 use crate::random_bytes;
 use crate::sign::{self, SignatureType};
@@ -53,7 +55,11 @@ impl RelayHost {
             return Err(DecodeError::Invalid("relay host"));
         }
         if host.len() > MAX_RELAY_HOST {
-            return Err(DecodeError::TooLong { what: "relay host", len: host.len(), max: MAX_RELAY_HOST });
+            return Err(DecodeError::TooLong {
+                what: "relay host",
+                len: host.len(),
+                max: MAX_RELAY_HOST,
+            });
         }
         Ok(Self(host))
     }
@@ -65,7 +71,12 @@ impl RelayHost {
     }
 }
 
-fn challenge_fields(challenge: &[u8; NONCE_LEN], nonce: &[u8; NONCE_LEN], host: &RelayHost, addr: &Addr) -> Vec<u8> {
+fn challenge_fields(
+    challenge: &[u8; NONCE_LEN],
+    nonce: &[u8; NONCE_LEN],
+    host: &RelayHost,
+    addr: &Addr,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 * NONCE_LEN + 1 + host.0.len() + ADDR_LEN);
     out.extend_from_slice(challenge);
     out.extend_from_slice(nonce);
@@ -91,7 +102,11 @@ impl Register {
         let daemon = key.public();
         let nonce = random_bytes();
         let fields = challenge_fields(challenge, &nonce, host, &Addr::of_daemon(&daemon));
-        Self { daemon, nonce, signature: sign::sign(key, SignatureType::Register, &fields) }
+        Self {
+            daemon,
+            nonce,
+            signature: sign::sign(key, SignatureType::Register, &fields),
+        }
     }
 
     /// The daemon's address when the signature verifies against the challenge the relay sent
@@ -100,7 +115,13 @@ impl Register {
     pub fn verify(&self, challenge: &[u8; NONCE_LEN], host: &RelayHost) -> Option<Addr> {
         let addr = Addr::of_daemon(&self.daemon);
         let fields = challenge_fields(challenge, &self.nonce, host, &addr);
-        sign::verify(&self.daemon, SignatureType::Register, &fields, &self.signature).then_some(addr)
+        sign::verify(
+            &self.daemon,
+            SignatureType::Register,
+            &fields,
+            &self.signature,
+        )
+        .then_some(addr)
     }
 }
 
@@ -122,7 +143,10 @@ impl Clone for ConnectAuth {
     fn clone(&self) -> Self {
         match self {
             Self::Pairing(proof) => Self::Pairing(PairingProof::from_bytes(&proof.to_bytes())),
-            Self::Bound { nonce, signature } => Self::Bound { nonce: *nonce, signature: *signature },
+            Self::Bound { nonce, signature } => Self::Bound {
+                nonce: *nonce,
+                signature: *signature,
+            },
         }
     }
 }
@@ -153,15 +177,33 @@ impl Connect {
     /// A pairing connect.
     #[must_use]
     pub fn pairing(addr: Addr, ticket: Ticket, proof: PairingProof) -> Self {
-        Self { addr, ticket, auth: ConnectAuth::Pairing(proof) }
+        Self {
+            addr,
+            ticket,
+            auth: ConnectAuth::Pairing(proof),
+        }
     }
 
     /// A bound connect, signed by the phone's relay key.
     #[must_use]
-    pub fn bound(phone: &RelaySigningKey, addr: Addr, ticket: Ticket, challenge: &[u8; NONCE_LEN], host: &RelayHost) -> Self {
+    pub fn bound(
+        phone: &RelaySigningKey,
+        addr: Addr,
+        ticket: Ticket,
+        challenge: &[u8; NONCE_LEN],
+        host: &RelayHost,
+    ) -> Self {
         let nonce = random_bytes();
-        let signature = sign::sign(phone, SignatureType::Connect, &challenge_fields(challenge, &nonce, host, &addr));
-        Self { addr, ticket, auth: ConnectAuth::Bound { nonce, signature } }
+        let signature = sign::sign(
+            phone,
+            SignatureType::Connect,
+            &challenge_fields(challenge, &nonce, host, &addr),
+        );
+        Self {
+            addr,
+            ticket,
+            auth: ConnectAuth::Bound { nonce, signature },
+        }
     }
 
     /// The relay's stateless checks: the ticket against the daemon registered at `addr`, then
@@ -177,7 +219,11 @@ impl Connect {
         self.ticket.verify(daemon, &self.addr, now)?;
         match (&self.ticket.body, &self.auth) {
             (TicketBody::Pairing { proof_hash }, ConnectAuth::Pairing(proof)) => {
-                if proof.matches_hash(proof_hash) { Ok(PeerKind::Pairing) } else { Err(ConnectError::BadProof) }
+                if proof.matches_hash(proof_hash) {
+                    Ok(PeerKind::Pairing)
+                } else {
+                    Err(ConnectError::BadProof)
+                }
             }
             (TicketBody::Bound { phone }, ConnectAuth::Bound { nonce, signature }) => {
                 let fields = challenge_fields(challenge, nonce, host, &self.addr);
@@ -210,7 +256,12 @@ impl Revoke {
     #[must_use]
     pub fn sign(daemon: &RelaySigningKey, phone: RelayPublicKey, issued_at: u64) -> Self {
         let addr = Addr::of_daemon(&daemon.public());
-        let mut revoke = Self { addr, phone, issued_at, signature: [0; SIGNATURE_LEN] };
+        let mut revoke = Self {
+            addr,
+            phone,
+            issued_at,
+            signature: [0; SIGNATURE_LEN],
+        };
         revoke.signature = sign::sign(daemon, SignatureType::Revoke, &revoke.fields());
         revoke
     }
@@ -227,7 +278,12 @@ impl Revoke {
     #[must_use]
     pub fn verify(&self, daemon: &RelayPublicKey) -> bool {
         Addr::of_daemon(daemon) == self.addr
-            && sign::verify(daemon, SignatureType::Revoke, &self.fields(), &self.signature)
+            && sign::verify(
+                daemon,
+                SignatureType::Revoke,
+                &self.fields(),
+                &self.signature,
+            )
     }
 }
 
@@ -269,10 +325,21 @@ impl PushRequest {
         sealed: Vec<u8>,
     ) -> Result<Self, DecodeError> {
         if sealed.len() > MAX_PUSH_SEALED {
-            return Err(DecodeError::TooLong { what: "sealed push", len: sealed.len(), max: MAX_PUSH_SEALED });
+            return Err(DecodeError::TooLong {
+                what: "sealed push",
+                len: sealed.len(),
+                max: MAX_PUSH_SEALED,
+            });
         }
         let addr = Addr::of_daemon(&daemon.public());
-        let mut request = Self { addr, push_handle, kind, opaque_id, sealed, signature: [0; SIGNATURE_LEN] };
+        let mut request = Self {
+            addr,
+            push_handle,
+            kind,
+            opaque_id,
+            sealed,
+            signature: [0; SIGNATURE_LEN],
+        };
         request.signature = sign::sign(daemon, SignatureType::Push, &request.fields());
         Ok(request)
     }
@@ -290,7 +357,8 @@ impl PushRequest {
     /// Whether `daemon` signed this request for its own address.
     #[must_use]
     pub fn verify(&self, daemon: &RelayPublicKey) -> bool {
-        Addr::of_daemon(daemon) == self.addr && sign::verify(daemon, SignatureType::Push, &self.fields(), &self.signature)
+        Addr::of_daemon(daemon) == self.addr
+            && sign::verify(daemon, SignatureType::Push, &self.fields(), &self.signature)
     }
 
     /// The `push` frame body.
@@ -309,13 +377,25 @@ impl PushRequest {
         let kind = match r.u8()? {
             1 => PushKind::Alert,
             2 => PushKind::Wake,
-            other => return Err(DecodeError::Unknown { what: "push kind", value: other.into() }),
+            other => {
+                return Err(DecodeError::Unknown {
+                    what: "push kind",
+                    value: other.into(),
+                });
+            }
         };
         let opaque_id = r.array()?;
         let sealed = r.long_bytes("sealed push", MAX_PUSH_SEALED)?.to_vec();
         let signature = r.array()?;
         r.finish()?;
-        Ok(Self { addr, push_handle, kind, opaque_id, sealed, signature })
+        Ok(Self {
+            addr,
+            push_handle,
+            kind,
+            opaque_id,
+            sealed,
+            signature,
+        })
     }
 }
 
@@ -384,15 +464,27 @@ impl Control {
             TAG_CHALLENGE => Self::Challenge(r.array()?),
             TAG_REGISTER => {
                 let daemon = RelayPublicKey::from_bytes(&r.array()?)?;
-                Self::Register(Register { daemon, nonce: r.array()?, signature: r.array()? })
+                Self::Register(Register {
+                    daemon,
+                    nonce: r.array()?,
+                    signature: r.array()?,
+                })
             }
             TAG_CONNECT => {
                 let addr = Addr(r.array()?);
                 let ticket = Ticket::read(r)?;
                 let auth = match r.u8()? {
                     AUTH_PAIRING => ConnectAuth::Pairing(PairingProof::from_bytes(&r.array()?)),
-                    AUTH_BOUND => ConnectAuth::Bound { nonce: r.array()?, signature: r.array()? },
-                    other => return Err(DecodeError::Unknown { what: "connect auth", value: other.into() }),
+                    AUTH_BOUND => ConnectAuth::Bound {
+                        nonce: r.array()?,
+                        signature: r.array()?,
+                    },
+                    other => {
+                        return Err(DecodeError::Unknown {
+                            what: "connect auth",
+                            value: other.into(),
+                        });
+                    }
                 };
                 Self::Connect(Connect { addr, ticket, auth })
             }
@@ -401,9 +493,19 @@ impl Control {
             TAG_REVOKE => {
                 let addr = Addr(r.array()?);
                 let phone = RelayPublicKey::from_bytes(&r.array()?)?;
-                Self::Revoke(Revoke { addr, phone, issued_at: r.u64()?, signature: r.array()? })
+                Self::Revoke(Revoke {
+                    addr,
+                    phone,
+                    issued_at: r.u64()?,
+                    signature: r.array()?,
+                })
             }
-            other => return Err(DecodeError::Unknown { what: "link message tag", value: other.into() }),
+            other => {
+                return Err(DecodeError::Unknown {
+                    what: "link message tag",
+                    value: other.into(),
+                });
+            }
         })
     }
 }
@@ -413,15 +515,19 @@ impl Control {
 pub enum LinkMessage {
     /// A relay frame.
     Frame(Frame),
-    /// A control message.
-    Control(Control),
+    /// A control message (boxed: it is much larger than a frame header).
+    Control(Box<Control>),
 }
 
 impl LinkMessage {
     /// Decodes one link message, refusing input over [`MAX_LINK_MESSAGE`] bytes before reading.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.len() > MAX_LINK_MESSAGE {
-            return Err(DecodeError::TooLong { what: "link message", len: bytes.len(), max: MAX_LINK_MESSAGE });
+            return Err(DecodeError::TooLong {
+                what: "link message",
+                len: bytes.len(),
+                max: MAX_LINK_MESSAGE,
+            });
         }
         let first = *bytes.first().ok_or(DecodeError::Truncated)?;
         if FrameKind::from_u8(first).is_some() {
@@ -430,7 +536,7 @@ impl LinkMessage {
         let mut r = Reader::new(&bytes[1..]);
         let control = Control::read(first, &mut r)?;
         r.finish()?;
-        Ok(Self::Control(control))
+        Ok(Self::Control(Box::new(control)))
     }
 
     /// Encodes the message.

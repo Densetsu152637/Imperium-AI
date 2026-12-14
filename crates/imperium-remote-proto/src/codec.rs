@@ -44,7 +44,11 @@ impl<'a> Reader<'a> {
     }
 
     /// A field with a two-byte length prefix, at most `max` bytes.
-    pub(crate) fn long_bytes(&mut self, what: &'static str, max: usize) -> Result<&'a [u8], DecodeError> {
+    pub(crate) fn long_bytes(
+        &mut self,
+        what: &'static str,
+        max: usize,
+    ) -> Result<&'a [u8], DecodeError> {
         let len = usize::from(self.u16()?);
         if len > max {
             return Err(DecodeError::TooLong { what, len, max });
@@ -54,7 +58,11 @@ impl<'a> Reader<'a> {
 
     /// Succeeds only when every byte was read.
     pub(crate) fn finish(self) -> Result<(), DecodeError> {
-        if self.buf.is_empty() { Ok(()) } else { Err(DecodeError::TrailingBytes) }
+        if self.buf.is_empty() {
+            Ok(())
+        } else {
+            Err(DecodeError::TrailingBytes)
+        }
     }
 }
 

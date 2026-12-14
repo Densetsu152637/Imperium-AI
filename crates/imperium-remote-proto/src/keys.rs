@@ -82,7 +82,8 @@ impl RelayPublicKey {
     /// Parses a public key, refusing bytes that are not a valid Ed25519 point or that are a
     /// small-order (weak) point.
     pub fn from_bytes(bytes: &[u8; KEY_LEN]) -> Result<Self, DecodeError> {
-        let key = VerifyingKey::from_bytes(bytes).map_err(|_| DecodeError::Invalid("relay public key"))?;
+        let key = VerifyingKey::from_bytes(bytes)
+            .map_err(|_| DecodeError::Invalid("relay public key"))?;
         if key.is_weak() {
             return Err(DecodeError::Invalid("relay public key"));
         }
@@ -169,21 +170,31 @@ impl NoiseKeypair {
     /// Panics if the Noise library cannot generate a key (no random source).
     #[must_use]
     pub fn generate() -> Self {
-        let builder = snow::Builder::new(crate::noise::PAIRING_PATTERN.parse().expect("pattern parses"));
+        let builder = snow::Builder::new(
+            crate::noise::PAIRING_PATTERN
+                .parse()
+                .expect("pattern parses"),
+        );
         let mut pair = builder.generate_keypair().expect("X25519 key generation");
         let mut private = Zeroizing::new([0u8; KEY_LEN]);
         private.copy_from_slice(&pair.private);
         pair.private.zeroize();
         let mut public = [0u8; KEY_LEN];
         public.copy_from_slice(&pair.public);
-        Self { private, public: NoisePublicKey(public) }
+        Self {
+            private,
+            public: NoisePublicKey(public),
+        }
     }
 
     /// The key pair from a stored private key.
     #[must_use]
     pub fn from_private(private: &[u8; KEY_LEN]) -> Self {
         let public = x25519_public(private);
-        Self { private: Zeroizing::new(*private), public: NoisePublicKey(public) }
+        Self {
+            private: Zeroizing::new(*private),
+            public: NoisePublicKey(public),
+        }
     }
 
     /// The private key, for storage in the platform's secret store.
@@ -205,7 +216,10 @@ impl NoiseKeypair {
 
 impl fmt::Debug for NoiseKeypair {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NoiseKeypair").field("public", &self.public).field("private", &"<redacted>").finish()
+        f.debug_struct("NoiseKeypair")
+            .field("public", &self.public)
+            .field("private", &"<redacted>")
+            .finish()
     }
 }
 
@@ -213,7 +227,9 @@ impl fmt::Debug for NoiseKeypair {
 /// derivation (a one-way `N` handshake would need a peer; snow derives it when the key is set).
 fn x25519_public(private: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
     use snow::resolvers::{CryptoResolver as _, DefaultResolver};
-    let mut dh = DefaultResolver.resolve_dh(&snow::params::DHChoice::Curve25519).expect("X25519 is built in");
+    let mut dh = DefaultResolver
+        .resolve_dh(&snow::params::DHChoice::Curve25519)
+        .expect("X25519 is built in");
     dh.set(private);
     let mut out = [0u8; KEY_LEN];
     out.copy_from_slice(dh.pubkey());
@@ -258,8 +274,10 @@ impl PairingSecret {
         let hk = Hkdf::<Sha256>::new(Some(&salt), self.0.as_slice());
         let mut psk = Zeroizing::new([0u8; KEY_LEN]);
         let mut proof = Zeroizing::new([0u8; KEY_LEN]);
-        hk.expand(PSK_INFO, psk.as_mut_slice()).expect("32 bytes is a valid HKDF-SHA-256 length");
-        hk.expand(PROOF_INFO, proof.as_mut_slice()).expect("32 bytes is a valid HKDF-SHA-256 length");
+        hk.expand(PSK_INFO, psk.as_mut_slice())
+            .expect("32 bytes is a valid HKDF-SHA-256 length");
+        hk.expand(PROOF_INFO, proof.as_mut_slice())
+            .expect("32 bytes is a valid HKDF-SHA-256 length");
         (Psk(psk), PairingProof(proof))
     }
 }

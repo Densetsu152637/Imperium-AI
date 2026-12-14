@@ -12,7 +12,9 @@ use thiserror::Error;
 
 use crate::DecodeError;
 use crate::codec::Reader;
-use crate::keys::{ADDR_LEN, Addr, KEY_LEN, PairingProof, RelayPublicKey, RelaySigningKey, SIGNATURE_LEN};
+use crate::keys::{
+    ADDR_LEN, Addr, KEY_LEN, PairingProof, RelayPublicKey, RelaySigningKey, SIGNATURE_LEN,
+};
 use crate::limits::{BOUND_TICKET_LIFETIME_SECS, CLOCK_SKEW_SECS, PAIRING_TICKET_LIFETIME_SECS};
 use crate::sign::{self, SignatureType};
 
@@ -82,7 +84,14 @@ impl Ticket {
         not_after: u64,
         ticket_id: [u8; TICKET_ID_LEN],
     ) -> Self {
-        Self::signed(daemon, TicketBody::Pairing { proof_hash: proof.hash() }, not_after, ticket_id)
+        Self::signed(
+            daemon,
+            TicketBody::Pairing {
+                proof_hash: proof.hash(),
+            },
+            not_after,
+            ticket_id,
+        )
     }
 
     /// Signs a bound ticket for the phone holding `phone`.
@@ -96,9 +105,20 @@ impl Ticket {
         Self::signed(daemon, TicketBody::Bound { phone }, not_after, ticket_id)
     }
 
-    fn signed(daemon: &RelaySigningKey, body: TicketBody, not_after: u64, ticket_id: [u8; TICKET_ID_LEN]) -> Self {
+    fn signed(
+        daemon: &RelaySigningKey,
+        body: TicketBody,
+        not_after: u64,
+        ticket_id: [u8; TICKET_ID_LEN],
+    ) -> Self {
         let addr = Addr::of_daemon(&daemon.public());
-        let mut ticket = Self { addr, body, not_after, ticket_id, signature: [0; SIGNATURE_LEN] };
+        let mut ticket = Self {
+            addr,
+            body,
+            not_after,
+            ticket_id,
+            signature: [0; SIGNATURE_LEN],
+        };
         ticket.signature = sign::sign(daemon, ticket.signature_type(), &ticket.fields());
         ticket
     }
@@ -140,17 +160,29 @@ impl Ticket {
     /// Checks, in this order, that the ticket names `addr`, that its signature verifies under
     /// `daemon` and its own type, that it has not expired at `now`, and that its `not_after` is
     /// no further from `now` than its kind's lifetime plus clock skew.
-    pub fn verify(&self, daemon: &RelayPublicKey, addr: &Addr, now: u64) -> Result<(), TicketError> {
+    pub fn verify(
+        &self,
+        daemon: &RelayPublicKey,
+        addr: &Addr,
+        now: u64,
+    ) -> Result<(), TicketError> {
         if self.addr != *addr || Addr::of_daemon(daemon) != *addr {
             return Err(TicketError::WrongAddr);
         }
-        if !sign::verify(daemon, self.signature_type(), &self.fields(), &self.signature) {
+        if !sign::verify(
+            daemon,
+            self.signature_type(),
+            &self.fields(),
+            &self.signature,
+        ) {
             return Err(TicketError::BadSignature);
         }
         if now > self.not_after {
             return Err(TicketError::Expired);
         }
-        let ceiling = now.saturating_add(self.lifetime()).saturating_add(CLOCK_SKEW_SECS);
+        let ceiling = now
+            .saturating_add(self.lifetime())
+            .saturating_add(CLOCK_SKEW_SECS);
         if self.not_after > ceiling {
             return Err(TicketError::LifetimeTooLong);
         }
@@ -184,12 +216,25 @@ impl Ticket {
         let key: [u8; KEY_LEN] = r.array()?;
         let body = match kind {
             KIND_PAIRING => TicketBody::Pairing { proof_hash: key },
-            KIND_BOUND => TicketBody::Bound { phone: RelayPublicKey::from_bytes(&key)? },
-            other => return Err(DecodeError::Unknown { what: "ticket kind", value: other.into() }),
+            KIND_BOUND => TicketBody::Bound {
+                phone: RelayPublicKey::from_bytes(&key)?,
+            },
+            other => {
+                return Err(DecodeError::Unknown {
+                    what: "ticket kind",
+                    value: other.into(),
+                });
+            }
         };
         let not_after = r.u64()?;
         let ticket_id = r.array()?;
         let signature = r.array()?;
-        Ok(Self { addr, body, not_after, ticket_id, signature })
+        Ok(Self {
+            addr,
+            body,
+            not_after,
+            ticket_id,
+            signature,
+        })
     }
 }

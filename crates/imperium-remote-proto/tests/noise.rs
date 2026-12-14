@@ -16,7 +16,12 @@ struct Setup {
 fn setup() -> Setup {
     let addr = Addr::of_daemon(&RelaySigningKey::generate().public());
     let (psk, _) = PairingSecret::generate().derive(&addr);
-    Setup { daemon: NoiseKeypair::generate(), phone: NoiseKeypair::generate(), addr, psk }
+    Setup {
+        daemon: NoiseKeypair::generate(),
+        phone: NoiseKeypair::generate(),
+        addr,
+        psk,
+    }
 }
 
 fn handshake(s: &Setup, mode: Mode<'_>) -> (Channel, Channel) {
@@ -45,7 +50,10 @@ fn send(from: &mut Channel, to: &mut Channel, message: &[u8]) -> Vec<u8> {
 fn pairing_handshake_round_trip() {
     let s = setup();
     let (mut phone, mut daemon) = handshake(&s, Mode::Pairing(&s.psk));
-    assert_eq!(send(&mut phone, &mut daemon, b"{\"jsonrpc\":\"2.0\"}"), b"{\"jsonrpc\":\"2.0\"}");
+    assert_eq!(
+        send(&mut phone, &mut daemon, b"{\"jsonrpc\":\"2.0\"}"),
+        b"{\"jsonrpc\":\"2.0\"}"
+    );
     assert_eq!(send(&mut daemon, &mut phone, b"reply"), b"reply");
     assert_eq!(send(&mut phone, &mut daemon, b""), b"");
 }
@@ -64,27 +72,47 @@ fn keys_survive_storage() {
     let restored = NoiseKeypair::from_private(&s.daemon.private_bytes());
     assert_eq!(restored.public(), s.daemon.public());
     let relay = RelaySigningKey::generate();
-    assert_eq!(RelaySigningKey::from_seed(&relay.to_seed()).public(), relay.public());
+    assert_eq!(
+        RelaySigningKey::from_seed(&relay.to_seed()).public(),
+        relay.public()
+    );
 }
 
 #[test]
 fn large_messages_are_chunked_and_reassembled() {
     let s = setup();
     let (mut phone, mut daemon) = handshake(&s, Mode::Bound);
-    let big: Vec<u8> = (0..(3 * MAX_CHUNK_PAYLOAD + 17)).map(|i| (i % 251) as u8).collect();
-    assert_eq!(phone.seal(&big).unwrap().len(), 4);
-    assert_eq!(send(&mut phone, &mut daemon, &big), big);
+    let big: Vec<u8> = (0..(3 * MAX_CHUNK_PAYLOAD + 17))
+        .map(|i| (i % 251) as u8)
+        .collect();
+    let chunks = phone.seal(&big).unwrap();
+    assert_eq!(chunks.len(), 4);
+    let opened: Vec<_> = chunks.iter().map(|c| daemon.open(c).unwrap()).collect();
+    assert!(opened[..3].iter().all(Option::is_none));
+    assert_eq!(opened[3].as_deref(), Some(big.as_slice()));
     let max = vec![1u8; MAX_REASSEMBLED];
     assert_eq!(send(&mut daemon, &mut phone, &max).len(), MAX_REASSEMBLED);
-    assert_eq!(phone.seal(&vec![0u8; MAX_REASSEMBLED + 1]), Err(NoiseError::TooLarge));
+    assert_eq!(
+        phone.seal(&vec![0u8; MAX_REASSEMBLED + 1]),
+        Err(NoiseError::TooLarge)
+    );
 }
 
 #[test]
 fn wrong_psk_is_refused_before_any_answer() {
     let s = setup();
     let (other_psk, _) = PairingSecret::generate().derive(&s.addr);
-    let (_, m1) = Initiator::start(Mode::Pairing(&other_psk), &s.phone, &s.daemon.public(), &s.addr).unwrap();
-    assert_eq!(Responder::read(Mode::Pairing(&s.psk), &s.daemon, &s.addr, &m1).unwrap_err(), NoiseError::Handshake);
+    let (_, m1) = Initiator::start(
+        Mode::Pairing(&other_psk),
+        &s.phone,
+        &s.daemon.public(),
+        &s.addr,
+    )
+    .unwrap();
+    assert_eq!(
+        Responder::read(Mode::Pairing(&s.psk), &s.daemon, &s.addr, &m1).unwrap_err(),
+        NoiseError::Handshake
+    );
 }
 
 #[test]
@@ -92,7 +120,8 @@ fn a_bound_handshake_cannot_pass_as_pairing() {
     let s = setup();
     let (_, m1) = Initiator::start(Mode::Bound, &s.phone, &s.daemon.public(), &s.addr).unwrap();
     assert!(Responder::read(Mode::Pairing(&s.psk), &s.daemon, &s.addr, &m1).is_err());
-    let (_, m1) = Initiator::start(Mode::Pairing(&s.psk), &s.phone, &s.daemon.public(), &s.addr).unwrap();
+    let (_, m1) =
+        Initiator::start(Mode::Pairing(&s.psk), &s.phone, &s.daemon.public(), &s.addr).unwrap();
     assert!(Responder::read(Mode::Bound, &s.daemon, &s.addr, &m1).is_err());
 }
 
@@ -102,7 +131,10 @@ fn wrong_daemon_key_is_refused() {
     let impostor = NoiseKeypair::generate();
     for mode in [Mode::Pairing(&s.psk), Mode::Bound] {
         let (_, m1) = Initiator::start(mode, &s.phone, &impostor.public(), &s.addr).unwrap();
-        assert_eq!(Responder::read(mode, &s.daemon, &s.addr, &m1).unwrap_err(), NoiseError::Handshake);
+        assert_eq!(
+            Responder::read(mode, &s.daemon, &s.addr, &m1).unwrap_err(),
+            NoiseError::Handshake
+        );
     }
     // A responder that is not the daemon the phone expects cannot answer message 1 either: the
     // phone sent message 1 to the daemon's key, so an impostor cannot read it.
@@ -116,13 +148,19 @@ fn mismatched_prologue_fails_the_handshake() {
     let other_addr = Addr::of_daemon(&RelaySigningKey::generate().public());
     for mode in [Mode::Pairing(&s.psk), Mode::Bound] {
         let (_, m1) = Initiator::start(mode, &s.phone, &s.daemon.public(), &other_addr).unwrap();
-        assert_eq!(Responder::read(mode, &s.daemon, &s.addr, &m1).unwrap_err(), NoiseError::Handshake);
+        assert_eq!(
+            Responder::read(mode, &s.daemon, &s.addr, &m1).unwrap_err(),
+            NoiseError::Handshake
+        );
     }
     // Version and kind are in the prologue too.
     let pairing = imperium_remote_proto::noise::prologue(&s.addr, PeerKind::Pairing);
     let bound = imperium_remote_proto::noise::prologue(&s.addr, PeerKind::Bound);
     assert_ne!(pairing, bound);
-    assert_eq!(&pairing[18..20], &imperium_remote_proto::PROTOCOL_VERSION.to_be_bytes());
+    assert_eq!(
+        &pairing[18..20],
+        &imperium_remote_proto::PROTOCOL_VERSION.to_be_bytes()
+    );
 }
 
 #[test]
@@ -133,9 +171,15 @@ fn tampered_handshake_messages_are_refused() {
         for i in 0..m1.len() {
             let mut bad = m1.clone();
             bad[i] ^= 0x01;
-            assert!(Responder::read(mode, &s.daemon, &s.addr, &bad).is_err(), "byte {i} of message 1");
+            assert!(
+                Responder::read(mode, &s.daemon, &s.addr, &bad).is_err(),
+                "byte {i} of message 1"
+            );
         }
-        let (_, m2) = Responder::read(mode, &s.daemon, &s.addr, &m1).unwrap().accept().unwrap();
+        let (_, m2) = Responder::read(mode, &s.daemon, &s.addr, &m1)
+            .unwrap()
+            .accept()
+            .unwrap();
         let mut bad = m2.clone();
         let last = bad.len() - 1;
         bad[last] ^= 0x80;
@@ -149,9 +193,15 @@ fn replayed_message_one_gives_a_session_the_phone_cannot_finish() {
     // initiator state is gone, so no session forms; a new initiator never accepts it.
     let s = setup();
     let (_, m1) = Initiator::start(Mode::Bound, &s.phone, &s.daemon.public(), &s.addr).unwrap();
-    let (_, m2_replayed) = Responder::read(Mode::Bound, &s.daemon, &s.addr, &m1).unwrap().accept().unwrap();
+    let (_, m2_replayed) = Responder::read(Mode::Bound, &s.daemon, &s.addr, &m1)
+        .unwrap()
+        .accept()
+        .unwrap();
     let (fresh, _) = Initiator::start(Mode::Bound, &s.phone, &s.daemon.public(), &s.addr).unwrap();
-    assert_eq!(fresh.finish(&m2_replayed).unwrap_err(), NoiseError::Handshake);
+    assert_eq!(
+        fresh.finish(&m2_replayed).unwrap_err(),
+        NoiseError::Handshake
+    );
 }
 
 #[test]

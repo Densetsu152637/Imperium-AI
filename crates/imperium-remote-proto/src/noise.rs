@@ -106,7 +106,9 @@ fn builder<'a>(
         .and_then(|b| b.prologue(prologue))
         .map_err(|_| NoiseError::Handshake)?;
     if let Mode::Pairing(psk) = mode {
-        builder = builder.psk(1, psk.bytes()).map_err(|_| NoiseError::Handshake)?;
+        builder = builder
+            .psk(1, psk.bytes())
+            .map_err(|_| NoiseError::Handshake)?;
     }
     Ok(builder)
 }
@@ -117,7 +119,9 @@ fn read_empty(state: &mut snow::HandshakeState, message: &[u8]) -> Result<(), No
         return Err(NoiseError::TooLarge);
     }
     let mut payload = Zeroizing::new(vec![0u8; MAX_NOISE_MESSAGE]);
-    let len = state.read_message(message, &mut payload).map_err(|_| NoiseError::Handshake)?;
+    let len = state
+        .read_message(message, &mut payload)
+        .map_err(|_| NoiseError::Handshake)?;
     if len != 0 {
         return Err(NoiseError::UnexpectedPayload);
     }
@@ -126,7 +130,9 @@ fn read_empty(state: &mut snow::HandshakeState, message: &[u8]) -> Result<(), No
 
 fn write_empty(state: &mut snow::HandshakeState) -> Result<Vec<u8>, NoiseError> {
     let mut out = vec![0u8; MAX_NOISE_MESSAGE];
-    let len = state.write_message(&[], &mut out).map_err(|_| NoiseError::Handshake)?;
+    let len = state
+        .write_message(&[], &mut out)
+        .map_err(|_| NoiseError::Handshake)?;
     out.truncate(len);
     Ok(out)
 }
@@ -177,16 +183,25 @@ pub struct Responder {
 
 impl std::fmt::Debug for Responder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Responder").field("remote", &self.remote).finish_non_exhaustive()
+        f.debug_struct("Responder")
+            .field("remote", &self.remote)
+            .finish_non_exhaustive()
     }
 }
 
 impl Responder {
     /// Reads message 1. For pairing, a message 1 made without the right PSK, for another
     /// daemon static key, or with another prologue fails here, before any state is kept.
-    pub fn read(mode: Mode<'_>, local: &NoiseKeypair, addr: &Addr, message: &[u8]) -> Result<Self, NoiseError> {
+    pub fn read(
+        mode: Mode<'_>,
+        local: &NoiseKeypair,
+        addr: &Addr,
+        message: &[u8],
+    ) -> Result<Self, NoiseError> {
         let prologue = prologue(addr, mode.kind());
-        let mut state = builder(mode, local, &prologue)?.build_responder().map_err(|_| NoiseError::Handshake)?;
+        let mut state = builder(mode, local, &prologue)?
+            .build_responder()
+            .map_err(|_| NoiseError::Handshake)?;
         read_empty(&mut state, message)?;
         let remote = remote_static(&state)?;
         Ok(Self { state, remote })
@@ -206,8 +221,10 @@ impl Responder {
 }
 
 fn remote_static(state: &snow::HandshakeState) -> Result<NoisePublicKey, NoiseError> {
-    let bytes: [u8; KEY_LEN] =
-        state.get_remote_static().and_then(|s| s.try_into().ok()).ok_or(NoiseError::Handshake)?;
+    let bytes: [u8; KEY_LEN] = state
+        .get_remote_static()
+        .and_then(|s| s.try_into().ok())
+        .ok_or(NoiseError::Handshake)?;
     Ok(NoisePublicKey(bytes))
 }
 
@@ -223,17 +240,30 @@ pub struct Channel {
 
 impl std::fmt::Debug for Channel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Channel").field("remote", &self.remote).field("poisoned", &self.poisoned).finish_non_exhaustive()
+        f.debug_struct("Channel")
+            .field("remote", &self.remote)
+            .field("poisoned", &self.poisoned)
+            .finish_non_exhaustive()
     }
 }
 
 impl Channel {
     fn from_handshake(state: snow::HandshakeState) -> Result<Self, NoiseError> {
         let remote = remote_static(&state)?;
-        let handshake_hash: [u8; 32] =
-            state.get_handshake_hash().try_into().map_err(|_| NoiseError::Handshake)?;
-        let transport = state.into_transport_mode().map_err(|_| NoiseError::Handshake)?;
-        Ok(Self { transport, remote, handshake_hash, pending: Zeroizing::new(Vec::new()), poisoned: false })
+        let handshake_hash: [u8; 32] = state
+            .get_handshake_hash()
+            .try_into()
+            .map_err(|_| NoiseError::Handshake)?;
+        let transport = state
+            .into_transport_mode()
+            .map_err(|_| NoiseError::Handshake)?;
+        Ok(Self {
+            transport,
+            remote,
+            handshake_hash,
+            pending: Zeroizing::new(Vec::new()),
+            poisoned: false,
+        })
     }
 
     /// The peer's Noise static key.
@@ -335,7 +365,10 @@ mod tests {
         let phone = NoiseKeypair::generate();
         let addr = Addr::of_daemon(&RelaySigningKey::generate().public());
         let (init, m1) = Initiator::start(Mode::Bound, &phone, &daemon.public(), &addr).unwrap();
-        let (resp, m2) = Responder::read(Mode::Bound, &daemon, &addr, &m1).unwrap().accept().unwrap();
+        let (resp, m2) = Responder::read(Mode::Bound, &daemon, &addr, &m1)
+            .unwrap()
+            .accept()
+            .unwrap();
         (init.finish(&m2).unwrap(), resp)
     }
 
