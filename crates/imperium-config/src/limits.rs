@@ -940,7 +940,10 @@ mod tests {
         assert_eq!(big.session.tasks, 32_768);
         // 8% of 64 GiB, and 75% of RAM less that.
         assert_eq!(big.reserve_bytes, 64 * GIB / 100 * 8);
-        assert_eq!(big.total.memory_bytes, (48 * GIB - big.reserve_bytes) / MIB * MIB);
+        assert_eq!(
+            big.total.memory_bytes,
+            (48 * GIB - big.reserve_bytes) / MIB * MIB
+        );
         assert_eq!(big.mode, LimitMode::Enforce);
         assert_eq!(big.models_mode, LimitMode::Warn);
         assert!(big.watchdog_enabled);
