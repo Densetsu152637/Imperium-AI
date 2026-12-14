@@ -657,9 +657,29 @@ async fn a_harness_turn_reports_each_model_call() {
 }
 
 /// The session's notices that say its Ratio state or tapes are kept in memory only.
-fn memory_notices(state: &Arc<DaemonState>, id: &str) -> Vec<String> {
+///
+/// The notices are emitted by the session's own task, so one turn runs first (it may fail: the
+/// endpoint is unreachable) and the history is read after it ends.
+async fn memory_notices(state: &Arc<DaemonState>, id: &str) -> Vec<String> {
     use imperium_protocol::session::SessionEvent;
     let session = state.session(id).unwrap();
+    let mut events = session.subscribe();
+    session.send("hi".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.agent_id == "root"
+                && matches!(
+                    event.event,
+                    SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+                )
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the turn ends");
     let (history, _) = session.subscribe_with_history();
     history
         .iter()
@@ -690,7 +710,7 @@ async fn a_harness_session_without_a_secret_store_says_it_cannot_be_resumed() {
     .await
     .expect("a missing store never fails a start");
     let id = created["session_id"].as_str().unwrap().to_owned();
-    let notices = memory_notices(&state, &id);
+    let notices = memory_notices(&state, &id).await;
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("cannot be resumed"), "{notices:?}");
 }
@@ -709,5 +729,5 @@ async fn a_harness_session_with_a_secret_store_has_no_memory_only_notice() {
     .await
     .unwrap();
     let id = created["session_id"].as_str().unwrap().to_owned();
-    assert_eq!(memory_notices(&state, &id), Vec::<String>::new());
+    assert_eq!(memory_notices(&state, &id).await, Vec::<String>::new());
 }
