@@ -692,3 +692,88 @@ impl DaemonState {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use imperium_config::{Config, Layer, Paths};
+    use imperium_protocol::methods::{EnvironmentCreateParams, EvalOptions};
+
+    use super::*;
+
+    const GREETER: &str = r#"meta {
+  name: "greeter",
+  version: "1.0.0",
+  description: "A test entry",
+}
+
+pub const ROLE = "You greet the user before anything else."
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, system_append: prompt { system ROLE } }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  { text: "hi", status: ReplyStatus.done }
+}
+"#;
+
+    /// An evaluation run (`--harness plugin:acme/greeter`) in an environment that switches the
+    /// plugin off must not get the plugin's harness; in one that does not, it does.
+    #[tokio::test]
+    async fn an_evaluation_run_honours_the_environments_plugin_disables() {
+        let home = tempfile::tempdir().unwrap();
+        let plugins = tempfile::tempdir().unwrap();
+        let acme = plugins.path().join("acme");
+        let write = |path: std::path::PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            acme.join(".claude-plugin/plugin.json"),
+            r#"{"name": "acme"}"#,
+        );
+        write(acme.join("harnesses/greeter/main.ratio"), GREETER);
+        let mut settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        settings.ratio.enabled = true;
+        settings.extensions.plugin_dirs = vec![plugins.path().to_path_buf()];
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let folder = tempfile::tempdir().unwrap();
+        let environment = state
+            .environments()
+            .create(EnvironmentCreateParams {
+                name: "Work".into(),
+                folders: vec![folder.path().display().to_string()],
+                ..EnvironmentCreateParams::default()
+            })
+            .unwrap()
+            .id;
+        let options: EvalOptions = serde_json::from_value(serde_json::json!({
+            "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
+            "harness": "plugin:acme/greeter",
+        }))
+        .unwrap();
+        let run = || {
+            let prepared = Arc::new(crate::eval::Prepared::new(&options, false).unwrap());
+            state
+                .create_eval(Some(&environment), None, prepared)
+                .map(|(session, _)| session)
+        };
+
+        // The plugin is on: the harness is found, so the run starts.
+        let session = run().unwrap_or_else(|error| panic!("the harness is offered: {error}"));
+        drop(session);
+
+        // The environment switches the plugin off: the harness is not offered.
+        state
+            .environments()
+            .set_plugin(&environment, "acme", false)
+            .unwrap();
+        let Err(error) = run() else {
+            panic!("a plugin the environment disables must not supply the harness");
+        };
+        assert!(error.to_string().contains("acme"), "{error}");
+    }
+}

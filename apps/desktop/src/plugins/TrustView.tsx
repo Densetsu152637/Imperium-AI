@@ -155,7 +155,7 @@ export function TrustView({
         <Notice tone="warn" title="Approving lets this plugin run what is listed below">
           {preview.hooks.length + preview.servers.length > 0
             ? "It runs on your computer with your permissions, outside Imperium's tool sandbox. This list shows what the plugin declares. Any script it runs can still fetch and run more code."
-            : "A Ratio harness runs in Ratio's interpreter as the session's agent loop, with this plugin's trust: it decides what the model is asked and which tools are called. This list shows what the plugin declares."}
+            : "A Ratio harness runs in the Ratio interpreter as the session's agent loop, with this plugin's trust. This list shows what the plugin declares."}
         </Notice>
       ) : (
         <Notice tone="warn" title={`Approving lets this ${preview.source_kind === "skill" ? "skill" : "plugin"} add to every later session`}>
