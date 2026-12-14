@@ -16,6 +16,7 @@ LINK = re.compile(r"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"
 REFERENCE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+.*)?$", re.MULTILINE)
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$", re.MULTILINE)
+EXPLICIT_ANCHOR = re.compile(r"<a\s+(?:id|name)=\"([^\"]+)\"")
 EXTERNAL = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
@@ -50,14 +51,16 @@ def anchors(path: Path, cache: dict[Path, set[str]]) -> set[str]:
         seen: dict[str, int] = {}
         found: set[str] = set()
         # Inline code in a heading keeps its text in the anchor (backticks are punctuation).
-        text = strip_code(path.read_text(encoding="utf-8"), inline=False)
-        for heading in HEADING.findall(text):
+        body = strip_code(path.read_text(encoding="utf-8"), inline=False)
+        for heading in HEADING.findall(body):
             text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)  # links keep their text
             text = re.sub(r"<[^>]+>", "", text).strip().lower()
             slug = re.sub(r"[^\w\- ]", "", text).replace(" ", "-")
             count = seen.get(slug, 0)
             seen[slug] = count + 1
             found.add(slug if count == 0 else f"{slug}-{count}")
+        # GitHub also resolves an explicit `<a id="...">` anchor placed in the prose.
+        found.update(name.lower() for name in EXPLICIT_ANCHOR.findall(body))
         cache[path] = found
     return cache[path]
 

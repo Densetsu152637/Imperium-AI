@@ -49,7 +49,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 /// A self-signed TLS server that answers a client's WebSocket handshake like the daemon.
-async fn serve(versions: &'static [&'static rustls::SupportedProtocolVersion]) -> Server {
+async fn serve(versions: &[&'static rustls::SupportedProtocolVersion]) -> Server {
     let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let certificate = certified.cert.der().clone();
     let pin = SpkiPin::of_certificate(certificate.as_ref()).unwrap();
