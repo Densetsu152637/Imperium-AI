@@ -156,23 +156,33 @@ impl RequestSeam {
             return written;
         }
         let on = support.sampling;
-        if on.top_p && let Some(v) = self.top_p {
+        if on.top_p
+            && let Some(v) = self.top_p
+        {
             body["top_p"] = json!(v);
             written.top_p = true;
         }
-        if on.top_k && let Some(v) = self.top_k {
+        if on.top_k
+            && let Some(v) = self.top_k
+        {
             body["top_k"] = json!(v);
             written.top_k = true;
         }
-        if on.seed && let Some(v) = self.seed {
+        if on.seed
+            && let Some(v) = self.seed
+        {
             body["seed"] = json!(v);
             written.seed = true;
         }
-        if on.min_p && let Some(v) = self.min_p {
+        if on.min_p
+            && let Some(v) = self.min_p
+        {
             body["min_p"] = json!(v);
             written.min_p = true;
         }
-        if on.frequency_penalty && let Some(v) = self.frequency_penalty {
+        if on.frequency_penalty
+            && let Some(v) = self.frequency_penalty
+        {
             body["frequency_penalty"] = json!(v);
             written.frequency_penalty = true;
         }

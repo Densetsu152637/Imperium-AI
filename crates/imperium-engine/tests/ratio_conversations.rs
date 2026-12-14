@@ -11,8 +11,7 @@ use imperium_engine::ratio::{
 };
 use imperium_models::{
     ChatClient, ChatFuture, ChatRequest, Completion, Enforced, RequestSeam, SamplingFields,
-    SeamCompletion,
-    SeamFuture, SeamSupport, StreamDelta, TokenLogprob,
+    SeamCompletion, SeamFuture, SeamSupport, StreamDelta, TokenLogprob,
 };
 use ratio::frame::{
     Card, Context, FrameCtx, FrameKind, FrameOrigin, Ledgers, Location, MainSystem, Mode, Scope,
@@ -1058,7 +1057,10 @@ fn per_call_sampling_goes_only_where_it_is_applied() {
     let notices = host.notices();
     assert!(notices.iter().any(|n| n.contains("a top-k")), "{notices:?}");
     assert!(notices.iter().any(|n| n.contains("a min-p")), "{notices:?}");
-    assert!(!notices.iter().any(|n| n.contains("a top-p")), "{notices:?}");
+    assert!(
+        !notices.iter().any(|n| n.contains("a top-p")),
+        "{notices:?}"
+    );
 
     // A reasoning model takes none of them.
     let reasoning = endpoint(support);
@@ -1075,7 +1077,13 @@ fn per_call_sampling_goes_only_where_it_is_applied() {
     generate(&host, req, None).expect("replies");
     let seam = reasoning.calls()[0].seam.clone();
     assert_eq!(
-        (seam.top_p, seam.top_k, seam.seed, seam.min_p, seam.frequency_penalty),
+        (
+            seam.top_p,
+            seam.top_k,
+            seam.seed,
+            seam.min_p,
+            seam.frequency_penalty
+        ),
         (None, None, None, None, None)
     );
     assert!(
