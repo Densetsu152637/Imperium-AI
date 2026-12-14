@@ -284,36 +284,68 @@ nothing. Runtime-pack releases are never touched. On the experimental channel an
 also stays while it holds the newest build of some OS (below).
 
 **Experimental: each OS on its own.** `experimental.yml` builds Linux, Windows and macOS as three
-separate calls of `build.yml` and publishes each OS as soon as its own bundles are built, without
-waiting for the others: Linux usually lands in 10–18 minutes, Windows in 20–26, macOS (Apple
-silicon only, below) after its single-architecture build. Before an OS publishes, the `CI result`
-job (`scripts/ci/ci-os-status.sh`, read-only, `actions: read`) waits for the `CI` workflow run of
-the same push and decides per OS (`scripts/ci/ci-os-verdict.sh`): a job belongs to the OS its name
-names (`windows`, `macos`, `ubuntu` or `linux`, as in `rust (windows-latest)`); a job naming no OS
-(`docs`, `web`, `deny`, ...) is shared and counts for every OS; `CI gate` is left out. An OS passes
-only when the run has finished and all of its jobs and all shared jobs passed or were skipped; it
-fails as soon as one of them failed, was cancelled or timed out, and when CI has not finished
-after 150 minutes. An OS that did not pass is not published for that version (the run summary
-says why), and its installs stay on their last good build.
+separate calls of `build.yml` and publishes each OS as soon as its own bundles are built and CI
+has passed it, without waiting for the other OSes: Linux usually lands in 10–18 minutes, Windows
+in 20–26, macOS (Apple silicon only, below) after its single-architecture build.
 
-The first OS to finish creates the version's pre-release and the others add to it; they can run
-at the same time. Creating the tag through the API is atomic, so exactly one creates the release
-(with its files in one step: `gh` publishes the release only after its files are uploaded); the
-others wait for it and upload into it. Each OS uploads two parts beside its bundles,
-`feed-<os>.json` (its updater entries) and `SHA256SUMS-<os>`, and then rebuilds the release's
-`latest.json`, `SHA256SUMS` and notes from every part present (`scripts/ci/experimental-merge.sh`),
-reading them back until they match: whichever OS writes last reads back and corrects a file
-written from fewer parts. The notes list the OSes the release holds.
+**CI per OS.** One `CI result (<os>)` job per OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
+read-only, `actions: read`) waits, while the bundles build, for the `CI` workflow run of the same
+push and applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
+
+- A job belongs to the OS its name names (`windows`, `macos`, `ubuntu` or `linux`, as in
+  `rust (windows-latest)` or `presence-e2e / presence e2e (linux)`). A job naming no OS (`docs`,
+  `web`, `deny`, ...) is shared and counts for every OS. Every `CI gate*` job and
+  `stable-markers` are left out: they aggregate other jobs rather than check anything.
+- A job is fine when it finished as success, skipped or neutral (skips come from CI's own change
+  detection, so an OS whose legs were all skipped passes). An OS fails as soon as one of its jobs
+  or a shared job finished any other way (failure, cancelled, timed out, ...).
+- An OS passes when all those jobs finished fine and no more can appear: when the run has
+  finished, or when every job of `ci.yml` (`scripts/ci/ci-expected-jobs.sh` lists them) has been
+  created, since each needs only `detect`. A slow macOS leg therefore holds back neither Windows
+  nor Linux. A finished run with no job for an OS fails it, and an OS still undecided after 150
+  minutes counts as failed.
+
+An OS that did not pass is not published for that version (the run summary says why), and its
+installs stay on their last good build. The stability markers (`experimental-stable-<os>`, the
+`stable-markers` job on branch `ci/macos-nonblocking-experimental`) should apply this same rule
+by calling `ci-os-verdict.sh`, so a marker and a publish never disagree.
+
+**Creating and joining the release.** The OSes of one version can publish at the same time, and
+a job can be rerun. The job that creates the version's tag (an atomic API call, so exactly one
+does) creates the release: it makes a draft marked as its OS's, uploads its files into it and
+publishes it, so installs never see a half-uploaded release. Every other job waits for the
+published release and uploads into it. Recovery is idempotent
+(`scripts/ci/publish-experimental.sh`):
+
+- If another release of the tag was published first (a takeover, below), the creator deletes its
+  draft and uploads into that release instead of failing.
+- A rerun that finds its own OS's draft (its earlier attempt stopped) uploads into it and
+  publishes it.
+- A tag with no release and no draft for about three minutes (the creator stopped at once), or
+  with only drafts older than 25 minutes (it stopped while uploading), is taken over: the waiter
+  makes its own draft and publishes it. Publishing is first come, first served; a later publisher
+  deletes its draft and uploads into the winner. Pruning deletes leftover drafts.
+
+Each OS uploads its bundles first and only then its two parts, `feed-<os>.json` (its updater
+entries) and `SHA256SUMS-<os>`, so no part names a file that is not there yet. It then rebuilds
+the release's `latest.json`, `SHA256SUMS` and notes from every part present
+(`scripts/ci/experimental-merge.sh`, which also drops a feed entry whose installer is not among
+the release's assets), reading them back until they match: whichever OS writes last reads back
+and corrects a file written from fewer parts. The notes list the OSes the release holds.
 
 `latest.json` keeps the updater's format, one version with an entry per platform, and lists only
 the platforms whose OS has published that version. It cannot point a missing platform at its
 previous build: the feed has one version, so that install would be offered its own build again
-and again. An install whose platform is not in the newest release's feed stays on its build
-(builds from this change on treat it as up to date; older builds report a failed check and retry
-after an hour, until their OS arrives). Pruning keeps, besides the new release, the newest
-release that holds each OS's build (`SHA256SUMS-<os>`; a release from before this split holds
-every OS), so an OS whose build did not pass CI keeps its last good build downloadable
-(`scripts/ci/experimental-prune-plan.sh`).
+and again. An install following experimental whose platform is not in the newest release's feed
+stays on its build: builds from this change on report it as up to date (the updater's
+`TargetNotFound`/`TargetsNotFound`); older builds report a failed check and retry after an hour,
+until their OS arrives. On main a missing platform stays an error, since a main release must
+carry every platform, and a switch to experimental says the channel has no build for this
+platform. Pruning keeps, besides the new release, the newest release that holds each OS's build
+(`SHA256SUMS-<os>`; a release from before this split holds every OS), so an OS whose build did
+not pass CI keeps its last good build downloadable. It also deletes drafts of an already
+published tag or of an older version, and touches only tags of the form `vX.Y.N-experimental`
+(or the older `vX.Y.N-experimental.M`) (`scripts/ci/experimental-prune-plan.sh`).
 
 Experimental macOS builds are Apple silicon (`aarch64-apple-darwin`) only, which halves the
 slowest build; `release.yml` keeps the universal build for main releases. The experimental feed
@@ -322,8 +354,10 @@ channel stay on their last experimental build (switching them to main gets unive
 
 Pushes that change only Markdown under `docs/` (CI's documentation fast path) start no
 experimental build. `scripts/ci/test-experimental-publish.sh` tests the matrix, the CI verdict,
-the feed merge and pruning on fixtures (`scripts/ci/fixtures/experimental/`) in the `prepare` job,
-before anything publishes. The experimental run itself still runs one at a time (`concurrency:
+the job list, the feed merge, pruning and the publisher itself (against a fake GitHub in which
+creating a tag and publishing are atomic: three OSes at once, a creator that loses the publish,
+an own draft, a stale draft and an orphaned tag) on fixtures (`scripts/ci/fixtures/experimental/`)
+in the `prepare` job, before anything publishes. The experimental run itself still runs one at a time (`concurrency:
 experimental`), so a later push waits for the earlier run's publishing to finish.
 
 `X.Y.Z` is the version in `apps/desktop/src-tauri/tauri.conf.json`. Experimental builds keep its
@@ -396,9 +430,11 @@ number when it is) and asks for confirmation (`update_switch_install`). Nothing 
 quit or by a login check while a switch waits. Once the switch is installed the running build
 carries the new channel's version, the chosen and installed channels match again, and the
 no-downgrade rule resumes. When the chosen channel has no release (or its release has no
-`latest.json`) the status says so. When the newest release's feed has no entry for this platform (an
-experimental OS that has not published that version yet, or an Intel Mac on experimental; see
-"Experimental: each OS on its own") the app stays on its build and reports it as up to date. The signature check and the feed handling are the same for a
+`latest.json`) the status says so. When an install follows experimental and the newest release's feed has
+no entry for its platform (that OS has not published the version yet, or an Intel Mac; see
+"Experimental: each OS on its own"), the app stays on its build and reports it as up to date. A
+switch to experimental reports that the channel has no build for this platform, and a main feed
+without the platform stays a failed check. The signature check and the feed handling are the same for a
 switch.
 
 Each release carries `latest.json`, written by `scripts/ci/updater-manifest.sh` from the signed
