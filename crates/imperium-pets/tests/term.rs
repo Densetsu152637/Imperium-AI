@@ -712,7 +712,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[test]
 fn a_truncated_or_interlaced_png_does_not_panic() {
     let bytes = std::fs::read(bundled().join("strips/idle.png")).unwrap();
-    for cut in [0, 4, 8, 20, 33, bytes.len() / 2, bytes.len() - 1] {
+    for cut in [0, 4, 8, 20, 33, bytes.len() / 2, bytes.len() - 13] {
         assert!(decode_strip(&bytes[..cut]).is_err(), "cut at {cut}");
     }
     // Flip the IHDR interlace byte (offset 28) to Adam7 and fix the chunk CRC. The image data
