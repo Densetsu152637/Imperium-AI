@@ -187,7 +187,7 @@ impl Agent {
             .ratio_cancel
             .clone()
             .filter(|_| sub.is_some())
-            .unwrap_or_else(::ratio::CancelToken::new);
+            .unwrap_or_default();
         let shared = Arc::clone(&self.shared);
         let _cancel_entry = (sub.is_some() && self.ratio_cancel.is_none()).then(|| {
             crate::ratio::CancelEntry::register(&shared.ratio_cancels, &self.id, cancel.clone())
