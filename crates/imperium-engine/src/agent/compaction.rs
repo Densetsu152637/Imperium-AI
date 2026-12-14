@@ -698,7 +698,10 @@ mod trim_tests {
 
     #[test]
     fn a_trim_lowers_the_reported_size_by_what_it_freed_instead_of_dropping_it() {
-        assert_eq!(reported_after_trim(Some((12, 9_000)), 2_500), Some((12, 6_500)));
+        assert_eq!(
+            reported_after_trim(Some((12, 9_000)), 2_500),
+            Some((12, 6_500))
+        );
         assert_eq!(reported_after_trim(Some((12, 1_000)), 2_500), Some((12, 0)));
         assert_eq!(reported_after_trim(None, 2_500), None);
     }

@@ -140,7 +140,6 @@ fn start_in(
     .unwrap()
 }
 
-
 /// Sends `text` and returns the events up to the turn's end (completed or failed).
 async fn turn(session: &Session, text: &str) -> Vec<SessionEvent> {
     let mut events = session.subscribe();
@@ -220,8 +219,7 @@ async fn a_failed_summary_stubs_old_tool_results_and_keeps_the_brief_and_the_rec
             .as_array()
             .unwrap()
             .iter()
-            .filter(|message| message["role"] == "assistant"
-                && message["tool_calls"].is_array())
+            .filter(|message| message["role"] == "assistant" && message["tool_calls"].is_array())
             .count(),
         results.len()
     );
@@ -243,16 +241,18 @@ async fn a_conversation_that_cannot_fit_the_window_fails_the_turn_without_a_requ
     let fake = Arc::new(Fake::default());
     let url = serve(Arc::clone(&fake)).await;
     let dir = tempfile::tempdir().unwrap();
-    // A single brief far larger than the window, with no tool result to trim and no compaction.
-    let session = start_in(&url, dir.path(), None, WINDOW);
+    // A window smaller than the system prompt and tools alone (about 5,200 tokens): nothing in
+    // the conversation can be trimmed, and compaction is off.
+    let session = start_in(&url, dir.path(), None, 4_000);
 
-    let events = turn(&session, &"word ".repeat(40_000)).await;
+    let events = turn(&session, "hello").await;
 
     let failure = events.iter().find_map(|event| match event {
         SessionEvent::TurnFailed { message } => Some(message.clone()),
         _ => None,
     });
-    let message = failure.expect("the turn failed");
+    let message =
+        failure.unwrap_or_else(|| panic!("the turn failed: {events:?} requests {}", fake.total()));
     assert!(message.contains("does not fit"), "{message}");
     assert_eq!(fake.total(), 0, "no request was sent");
 }
