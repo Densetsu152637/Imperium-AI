@@ -409,7 +409,8 @@ fn a_promotion_skips_the_load_check_but_not_lane_capacity() {
 }
 
 #[test]
-fn an_old_message_time_does_not_shorten_the_defer_or_starvation_clocks() {
+fn an_old_message_time_does_not_shorten_the_queue_clocks() {
+    // Defer: an old message time still yields to a busy machine until it has waited in the gate.
     let rig = Rig::new();
     let lane = model("m");
     rig.lane(&lane, 2);
@@ -424,6 +425,23 @@ fn an_old_message_time_does_not_shorten_the_defer_or_starvation_clocks() {
     assert!(!old.runs());
     rig.advance(1);
     assert!(old.runs(), "max_defer counts from when the gate queued it");
+
+    // Starvation: an old message time does not make a swap-blocked ticket starved on arrival.
+    let rig = Rig::new();
+    let (x, y) = (model("x"), model("y"));
+    rig.lane(&x, 2);
+    rig.lane(&y, 1);
+    rig.advance(1_000_000);
+    let mut x1 = rig.submit("a", "x1", &x);
+    assert!(x1.runs());
+    let mut y1 = rig.submit_request(TurnRequest::new("a", "y1", y.clone()).enqueued_at(1));
+    assert!(!y1.runs());
+    let mut x2 = rig.submit("a", "x2", &x);
+    assert!(x2.runs(), "y1 is not starved yet, so x keeps taking work");
+    x2.finish();
+    rig.advance(600_000);
+    let mut x3 = rig.submit("a", "x3", &x);
+    assert!(!x3.runs(), "after 600 s in the queue y1 drains x");
 }
 
 #[test]
@@ -860,4 +878,101 @@ fn the_status_names_what_each_queued_ticket_waits_on() {
         .map(|o| (o.origin.as_str(), o.running, o.queued))
         .collect();
     assert_eq!(origins, [("a", 2, 1), ("b", 0, 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_drop_and_release_race_without_leaking_or_over_admitting() {
+    const WAITERS: u64 = 50;
+    const PERMITS: usize = 3;
+    let machine = Arc::new(FakeMachine(Mutex::new(Env::quiet(0))));
+    let clock = Arc::new(ManualClock::default());
+    let lane = model("m");
+    machine
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .lanes
+        .insert(
+            lane.clone(),
+            LaneSpec {
+                permits: PERMITS,
+                placement: None,
+            },
+        );
+    let gate = Arc::new(Gate::new(Policy::default(), machine, clock));
+    let live = Arc::new(AtomicU64::new(0));
+    let peak = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let ticker = {
+        let (gate, stop) = (gate.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                gate.tick();
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+
+    let mut tasks = Vec::new();
+    for n in 0..WAITERS {
+        let (gate, lane, live, peak) = (gate.clone(), lane.clone(), live.clone(), peak.clone());
+        tasks.push(tokio::spawn(async move {
+            // A fixed xorshift per waiter: the same choices on every run.
+            let mut rng = (n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = move || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng
+            };
+            let session = format!("s{n}");
+            let admission = gate
+                .enqueue(TurnRequest::new("a", &session, lane))
+                .expect("not refused");
+            match next() % 3 {
+                0 => drop(admission),
+                1 => {
+                    let canceller = gate.clone();
+                    let session = session.clone();
+                    let cancel = tokio::spawn(async move {
+                        tokio::task::yield_now().await;
+                        TurnGate::cancel(&*canceller, &session, None);
+                    });
+                    if let Ok(permit) = admission.wait.await {
+                        hold(&live, &peak, permit, next() % 4).await;
+                    }
+                    cancel.await.expect("cancel task");
+                }
+                _ => {
+                    if let Ok(permit) = admission.wait.await {
+                        hold(&live, &peak, permit, next() % 4).await;
+                    }
+                }
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("waiter task");
+    }
+    stop.store(true, Ordering::SeqCst);
+    ticker.await.expect("ticker");
+    gate.tick();
+
+    let snapshot = gate.snapshot();
+    assert_eq!((snapshot.queued_total, snapshot.running_total), (0, 0));
+    assert!(
+        peak.load(Ordering::SeqCst) <= PERMITS as u64,
+        "a lane never ran more turns than it has permits"
+    );
+}
+
+async fn hold(live: &AtomicU64, peak: &AtomicU64, permit: Permit, yields: u64) {
+    let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+    peak.fetch_max(now, Ordering::SeqCst);
+    for _ in 0..yields {
+        tokio::task::yield_now().await;
+    }
+    live.fetch_sub(1, Ordering::SeqCst);
+    drop(permit);
 }
