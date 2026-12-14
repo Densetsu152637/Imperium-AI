@@ -36,20 +36,8 @@ pub async fn output(
     command: tokio::process::Command,
     label: &str,
 ) -> io::Result<Output> {
-    let scope = CapScope::default();
-    let spec = RunSpec::new(class, label, &scope, None);
     // No time limit of its own: the helper's callers bound it (or never did).
-    let done = run_capped(command, spec, None, Duration::MAX)
-        .await
-        .map_err(into_io)?;
-    if let Some(text) = done.limited {
-        return Err(io::Error::other(text));
-    }
-    Ok(Output {
-        status: exit_status(done.code),
-        stdout: done.stdout,
-        stderr: done.stderr,
-    })
+    run_unit(class, command, label, None, None).await
 }
 
 /// [`output`] for a caller that waits on a thread: runs `command` in a unit when the daemon has
@@ -63,20 +51,68 @@ pub fn output_blocking(
     label: &str,
 ) -> io::Result<Output> {
     let mut command = command;
-    let Some(runtime) = RUNTIME.get().filter(|runtime| {
+    match output_in_unit(class, &mut command, label, None, None) {
+        Some(result) => result,
+        None => command.output(),
+    }
+}
+
+/// Runs `command` in a unit when the daemon has caps and its runtime can supervise the unit
+/// (`input` is written to its standard input; the whole tree is stopped after `timeout`, an
+/// [`io::ErrorKind::TimedOut`] error). `None` when it cannot: the caller then runs `command` as
+/// it always did, and `command` is untouched. When it runs, `command` is spent (the unit took its
+/// program, arguments and environment), so a caller keeps whatever it needs to report from it.
+///
+/// # Errors
+/// As [`output`].
+pub fn output_in_unit(
+    class: CapClass,
+    command: &mut std::process::Command,
+    label: &str,
+    input: Option<&[u8]>,
+    timeout: Option<Duration>,
+) -> Option<io::Result<Output>> {
+    let runtime = RUNTIME.get().filter(|runtime| {
         runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
             && crate::caps::has_source()
-    }) else {
-        return command.output();
-    };
-    let command = tokio::process::Command::from(command);
+    })?;
+    let program = command.get_program().to_owned();
+    let command = tokio::process::Command::from(std::mem::replace(
+        command,
+        std::process::Command::new(program),
+    ));
     // The unit's supervisor runs on the daemon's runtime, which this thread may be one of the
     // workers of, so the work goes to a thread of its own and this one waits for it.
-    std::thread::scope(|scope| {
+    Some(std::thread::scope(|scope| {
         scope
-            .spawn(|| runtime.block_on(output(class, command, label)))
+            .spawn(|| runtime.block_on(run_unit(class, command, label, input, timeout)))
             .join()
             .unwrap_or_else(|_| Err(io::Error::other("the helper's thread panicked")))
+    }))
+}
+
+async fn run_unit(
+    class: CapClass,
+    command: tokio::process::Command,
+    label: &str,
+    input: Option<&[u8]>,
+    timeout: Option<Duration>,
+) -> io::Result<Output> {
+    let scope = CapScope::default();
+    let spec = RunSpec::new(class, label, &scope, None);
+    let done = run_capped(command, spec, input, timeout.unwrap_or(Duration::MAX))
+        .await
+        .map_err(|error| match error {
+            ToolError::Timeout(_) => io::Error::new(io::ErrorKind::TimedOut, error.to_string()),
+            other => into_io(other),
+        })?;
+    if let Some(text) = done.limited {
+        return Err(io::Error::other(text));
+    }
+    Ok(Output {
+        status: exit_status(done.code),
+        stdout: done.stdout,
+        stderr: done.stderr,
     })
 }
 

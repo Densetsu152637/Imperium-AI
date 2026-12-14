@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use imperium_api::{PromptInfo, Sampler, SamplingFuture, SamplingRequest, ToolSpec};
-use imperium_tools::{CapClass, CapScope, Ended, RunSpec, SpawnIo, Supervised};
+use imperium_tools::{CapClass, CapScope, EndWatch, Ended, RunSpec, SpawnIo, Supervised};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
@@ -158,37 +158,69 @@ struct Server {
     /// The prompts it listed when it started, for slash commands.
     prompts: Vec<PromptInfo>,
     live: tokio::sync::Mutex<Live>,
-    /// When a cap-stopped server was started again, newest last.
-    restarts: Mutex<VecDeque<Instant>>,
+    restarts: Mutex<Restarts>,
+}
+
+/// When a cap-stopped server was started again, and whether it has been given up on.
+#[derive(Default)]
+struct Restarts {
+    /// The starts inside the window, newest last.
+    starts: VecDeque<Instant>,
+    /// Set when a start was refused: no start is made again, whatever time has passed, until the
+    /// session starts the server (a new [`Server`]).
+    given_up: bool,
+}
+
+impl Restarts {
+    /// Whether the server may be started again at `now`, and counts the start when it may.
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.given_up {
+            return false;
+        }
+        while self
+            .starts
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > RESTART_WINDOW)
+        {
+            self.starts.pop_front();
+        }
+        if self.starts.len() >= RESTARTS {
+            self.given_up = true;
+            return false;
+        }
+        self.starts.push_back(now);
+        true
+    }
 }
 
 impl Server {
-    /// The client to ask. A stdio server that a cap stopped is started again first, unless it
-    /// has been started [`RESTARTS`] times in the last [`RESTART_WINDOW`]: then the call fails
-    /// with the reason, and the server stays failed until the session starts it again.
-    async fn client(&self) -> Result<Arc<Client>, String> {
+    /// The client to ask, with a view of how its process ends. A stdio server that a cap stopped
+    /// is started again first, unless it has been started [`RESTARTS`] times in the last
+    /// [`RESTART_WINDOW`]: then the call fails with the reason, and the server stays failed
+    /// (for good, not for another window) until the session starts it again.
+    async fn client(&self) -> Result<(Arc<Client>, Option<EndWatch>), String> {
         let mut live = self.live.lock().await;
         let stopped = match live.process.as_ref().and_then(Supervised::ended) {
             Some(Ended::Limited(text)) => text,
-            _ => return Ok(Arc::clone(&live.client)),
+            _ => {
+                let watch = live.process.as_ref().map(Supervised::watch);
+                return Ok((Arc::clone(&live.client), watch));
+            }
         };
         {
-            let mut restarts = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
-            let now = Instant::now();
-            while restarts
-                .front()
-                .is_some_and(|at| now.duration_since(*at) > RESTART_WINDOW)
-            {
-                restarts.pop_front();
-            }
-            if restarts.len() >= RESTARTS {
+            let allowed = self
+                .restarts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .allow(Instant::now());
+            if !allowed {
                 return Err(format!(
-                    "MCP server {} stays failed: {stopped} It was stopped {RESTARTS} times in                      {} minutes and is not started again until the session starts it.",
+                    "MCP server {} stays failed: {stopped} It was stopped {RESTARTS} times in \
+                        {} minutes and is not started again until the session starts it.",
                     self.name,
                     RESTART_WINDOW.as_secs() / 60
                 ));
             }
-            restarts.push_back(now);
         }
         let (client, process) = launch(&self.spec, self.auth.clone()).await?;
         if let Err(error) = initialize(&client, &self.spec).await {
@@ -200,20 +232,23 @@ impl Server {
         }
         live.client = Arc::clone(&client);
         live.process = process;
-        Ok(client)
+        let watch = live.process.as_ref().map(Supervised::watch);
+        Ok((client, watch))
     }
 
     /// The text for a call that failed on the transport when a cap stopped the server (the
     /// process's ending can trail its pipe closing a little).
-    async fn stopped_by_cap(&self) -> Option<String> {
-        let live = self.live.lock().await;
-        let process = live.process.as_ref()?;
-        if let Some(Ended::Limited(text)) = process.ended() {
+    ///
+    /// `watch` is the view of the process the call talked to, taken before the call: another call
+    /// may have started the server again since, and the cap's text is the old process's.
+    async fn stopped_by_cap(watch: Option<&EndWatch>) -> Option<String> {
+        let watch = watch?;
+        if let Some(Ended::Limited(text)) = watch.ended() {
             return Some(text);
         }
         // Not yet known: the pipe closed first. A short wait settles it; a server that just
         // died of something else costs this much.
-        match process.ended_within(SETTLE).await {
+        match watch.ended_within(SETTLE).await {
             Some(Ended::Limited(text)) => Some(text),
             _ => None,
         }
@@ -343,7 +378,7 @@ impl McpServers {
             .into_iter()
             .map(|(name, value)| (name, Value::String(value)))
             .collect();
-        let client = server.client().await?;
+        let (client, watch) = server.client().await?;
         let got = match client
             .request(
                 "prompts/get",
@@ -353,8 +388,7 @@ impl McpServers {
         {
             Ok(got) => got,
             Err(error) => {
-                return Err(server
-                    .stopped_by_cap()
+                return Err(Server::stopped_by_cap(watch.as_ref())
                     .await
                     .unwrap_or_else(|| error.to_string()));
             }
@@ -405,7 +439,7 @@ impl McpServers {
             server: &server.name,
         });
         // A stdio server a cap stopped is started again here, within the restart rule.
-        let client = server.client().await?;
+        let (client, watch) = server.client().await?;
         let ask =
             |method: &'static str, params: Value| client.request_with(method, params, sampling);
         // Set when a request failed on the transport rather than the server answering: the
@@ -512,7 +546,9 @@ impl McpServers {
         match result {
             // A call in flight when a cap stopped the server fails with the cap's own text.
             Err(message) if transport.load(Ordering::SeqCst) => {
-                Err(server.stopped_by_cap().await.unwrap_or(message))
+                Err(Server::stopped_by_cap(watch.as_ref())
+                    .await
+                    .unwrap_or(message))
             }
             other => other,
         }
@@ -588,7 +624,9 @@ async fn start(spec: ServerSpec, auth: Option<Arc<dyn TokenSource>>) -> Result<S
         && is_own_bridge(command, args)
     {
         return Err(format!(
-            "{} is Imperium's own MCP server (`imperium mcp-serve`), which is for other              agents to use Imperium: it is not started from inside Imperium, so tool              calls cannot loop back into this daemon",
+            "{} is Imperium's own MCP server (`imperium mcp-serve`), which is for other \
+                agents to use Imperium: it is not started from inside Imperium, so tool \
+                calls cannot loop back into this daemon",
             spec.name
         ));
     }
@@ -617,7 +655,7 @@ async fn start(spec: ServerSpec, auth: Option<Arc<dyn TokenSource>>) -> Result<S
         tools,
         prompts,
         live: tokio::sync::Mutex::new(Live { client, process }),
-        restarts: Mutex::new(VecDeque::new()),
+        restarts: Mutex::default(),
     })
 }
 
@@ -942,6 +980,30 @@ mod tests {
             &["-y", "@modelcontextprotocol/server-filesystem"]
         ));
         assert!(!own("other-server", &["mcp-serve"]));
+    }
+
+    #[test]
+    fn a_server_started_three_times_in_the_window_is_given_up_for_good() {
+        let start = Instant::now();
+        let mut restarts = Restarts::default();
+        for round in 0..RESTARTS {
+            assert!(restarts.allow(start + Duration::from_secs(round as u64)));
+        }
+        assert!(!restarts.allow(start + Duration::from_secs(10)));
+        // Long after the window has passed it is still refused: only the session starts it again.
+        let later = start + RESTART_WINDOW * 3;
+        assert!(!restarts.allow(later));
+        assert!(!restarts.allow(later + RESTART_WINDOW));
+    }
+
+    #[test]
+    fn starts_spread_over_more_than_the_window_are_not_given_up_on() {
+        let start = Instant::now();
+        let mut restarts = Restarts::default();
+        for round in 0..10 {
+            let at = start + (RESTART_WINDOW + Duration::from_secs(1)) * round;
+            assert!(restarts.allow(at), "round {round}");
+        }
     }
 
     #[test]

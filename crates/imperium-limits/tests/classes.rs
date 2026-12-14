@@ -151,12 +151,41 @@ async fn an_mcp_server_past_its_cap_fails_its_call_and_is_restarted_at_most_thre
         .await
         .expect_err("a server stopped three times stays failed");
     assert!(error.contains("stays failed"), "{error}");
+    // And the next call is refused as well, not started again.
+    let again = servers
+        .call("mcp__bomb__bomb", "{}", None)
+        .await
+        .expect_err("a server given up on stays failed");
+    assert!(again.contains("stays failed"), "{again}");
     let stops: Vec<_> = notices(source)
         .into_iter()
         .filter(|n| n.class == "mcp" && n.action == "stopped")
         .collect();
     assert_eq!(stops.len(), 4, "{stops:?}");
     assert_eq!(stops[0].setting, "limits.mcp.memory_mb");
+}
+
+#[tokio::test]
+async fn an_mcp_server_a_cap_stops_while_starting_fails_with_the_limit_reason() {
+    let _serial = SERIAL.lock().await;
+    let Some(_source) = source() else { return };
+    let mut spec = bomb_spec();
+    if let Launch::Stdio { args, .. } = &mut spec.launch {
+        args.push("--on-initialize".into());
+    }
+    let (servers, failed) = McpServers::connect(vec![spec]).await;
+    assert_eq!(servers.tools().count(), 0);
+    let [failure] = failed.as_slice() else {
+        panic!("one server failed to start: {failed:?}");
+    };
+    assert!(
+        failure.reason.starts_with("failed: memory limit"),
+        "{failure:?}"
+    );
+    assert!(
+        failure.reason.contains("limits.mcp.memory_mb"),
+        "{failure:?}"
+    );
 }
 
 #[tokio::test]

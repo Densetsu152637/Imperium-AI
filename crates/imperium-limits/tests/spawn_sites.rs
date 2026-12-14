@@ -1,126 +1,131 @@
 //! Goal 1 of the resource caps plan: every place in the workspace that starts a process goes
-//! through `imperium-limits`, or is on this list with its reason. A new spawn site fails this
-//! test until it is moved into a unit or listed here, and an entry whose file no longer has a
-//! spawn site fails it too, so the list cannot rot.
+//! through `imperium-limits`, or is on this list with its reason.
+//!
+//! Each entry pins how many production lines of a file name a process API, so a second spawn in
+//! a file that already has one changes its count and fails the test just as a spawn in a new file
+//! does. Code in a trailing `#[cfg(test)] mod` is not production and is not counted. An entry
+//! whose file has fewer lines than listed fails too, so the list cannot rot. Spawning through an
+//! alias (`use std::process::Command as C`) is caught by the `Command as ` marker.
+//!
+//! What it cannot see: a process started through a path none of the markers name (a re-export, a
+//! macro, a function that takes the command). Those need a reviewer; the markers cover every way
+//! the workspace starts a process today.
 
 use std::path::{Path, PathBuf};
 
 /// Builds the command only: a unit (or a stage-owned launcher) starts it.
-const BUILDS: &str = "builds the command; a cap unit starts it";
+const BUILDS: &str = "builds the command or names the type; a cap unit starts it";
 const ONE_SHOT: &str = "one-shot daemon probe or opener with no tree to cap";
 const USER: &str = "the user's own CLI, client or desktop process, not an agent-driven path";
-const TEST_ONLY: &str = "spawns only inside tests";
+const PROBE: &str = "test-helper binary, run only by tests";
 const OWN_UNIT: &str = "starts its process in a unit of its own (job, cgroup or poll)";
-const GIT_PENDING: &str = "daemon git/gh helper still on std Command: moves to \
-     imperium_tools::internal::output_blocking (68/4 follow-up)";
 const MODELS: &str = "local runtimes: 68/5";
 const TERMINAL: &str = "terminal panes: 68/7";
+const BROWSER_PENDING: &str = "Linux and macOS start the browser in a unit; on Windows it has only a \
+     kill-on-close job and no caps: pending 68/4b (after 68/7, Limits::adopt)";
 
-const ALLOWED: &[(&str, &str)] = &[
-    ("apps/desktop/src-tauri/src/browser.rs", ONE_SHOT),
-    ("apps/desktop/src-tauri/src/daemon.rs", USER),
-    ("crates/imperium-cli/src/autostart.rs", USER),
-    ("crates/imperium-cli/src/pack.rs", USER),
-    ("crates/imperium-cli/src/remote.rs", USER),
-    ("crates/imperium-client/src/launch.rs", USER),
-    ("crates/imperium-config/src/environment.rs", TEST_ONLY),
-    ("crates/imperium-config/src/secrets_dir.rs", TEST_ONLY),
-    ("crates/imperium-core/src/app_identity/linux.rs", ONE_SHOT),
-    ("crates/imperium-core/src/app_identity/macos.rs", ONE_SHOT),
-    ("crates/imperium-core/src/app_identity/windows.rs", ONE_SHOT),
-    ("crates/imperium-core/src/autofix.rs", GIT_PENDING),
-    ("crates/imperium-core/src/autofix/review.rs", GIT_PENDING),
-    ("crates/imperium-core/src/checkpoints.rs", GIT_PENDING),
-    ("crates/imperium-core/src/cloud/mod.rs", ONE_SHOT),
-    ("crates/imperium-core/src/extension_install.rs", BUILDS),
-    ("crates/imperium-core/src/files/open.rs", ONE_SHOT),
-    ("crates/imperium-core/src/harnesses.rs", TEST_ONLY),
-    ("crates/imperium-core/src/lifetime.rs", TEST_ONLY),
-    ("crates/imperium-core/src/llama_runtime.rs", MODELS),
-    ("crates/imperium-core/src/marketplaces.rs", GIT_PENDING),
-    ("crates/imperium-core/src/merge.rs", GIT_PENDING),
-    ("crates/imperium-core/src/peer.rs", TEST_ONLY),
-    ("crates/imperium-core/src/plugin_install.rs", GIT_PENDING),
-    ("crates/imperium-core/src/plugin_records.rs", TEST_ONLY),
-    ("crates/imperium-core/src/pr_monitor.rs", GIT_PENDING),
-    ("crates/imperium-core/src/review.rs", GIT_PENDING),
-    ("crates/imperium-core/src/rpc.rs", TEST_ONLY),
-    ("crates/imperium-core/src/rpc/terminal.rs", TEST_ONLY),
-    ("crates/imperium-core/src/safe_git.rs", GIT_PENDING),
-    ("crates/imperium-core/src/state/merge.rs", GIT_PENDING),
-    ("crates/imperium-core/src/state/sessions.rs", TEST_ONLY),
-    ("crates/imperium-core/src/state/workspaces.rs", ONE_SHOT),
-    ("crates/imperium-core/src/terminal/shell.rs", TERMINAL),
-    ("crates/imperium-core/src/worktrees.rs", GIT_PENDING),
-    ("crates/imperium-core/src/writers.rs", GIT_PENDING),
-    ("crates/imperium-engine/src/scope_store.rs", TEST_ONLY),
-    ("crates/imperium-engine/src/spill.rs", TEST_ONLY),
-    ("crates/imperium-extensions/src/lib.rs", TEST_ONLY),
-    ("crates/imperium-extensions/src/skills.rs", TEST_ONLY),
-    ("crates/imperium-github/src/git.rs", BUILDS),
-    ("crates/imperium-github/src/lib.rs", BUILDS),
-    ("crates/imperium-github/src/secret.rs", BUILDS),
-    ("crates/imperium-ipc/src/inherited_fds.rs", BUILDS),
-    ("crates/imperium-ipc/src/landlock_exec.rs", BUILDS),
-    ("crates/imperium-ipc/src/windows/process.rs", OWN_UNIT),
-    ("crates/imperium-local/src/gpu.rs", ONE_SHOT),
-    ("crates/imperium-local/src/hardware.rs", ONE_SHOT),
-    ("crates/imperium-local/src/ledger.rs", TEST_ONLY),
-    ("crates/imperium-local/src/ncm_runtime.rs", MODELS),
-    ("crates/imperium-local/src/process.rs", MODELS),
-    ("crates/imperium-local/src/runtime_check.rs", MODELS),
-    ("crates/imperium-local/src/searxng_env.rs", MODELS),
-    ("crates/imperium-local/src/speech.rs", MODELS),
-    ("crates/imperium-local/src/vllm_env.rs", MODELS),
-    ("crates/imperium-local/src/wsl.rs", MODELS),
-    ("crates/imperium-mcp/src/servers.rs", BUILDS),
-    ("crates/imperium-media/src/attachments.rs", TEST_ONLY),
-    ("crates/imperium-policy/src/rules/bash.rs", TEST_ONLY),
-    ("crates/imperium-pty/src/lib.rs", TERMINAL),
-    ("crates/imperium-pty/src/supervisor.rs", TERMINAL),
-    ("crates/imperium-sandbox/src/backend.rs", BUILDS),
-    ("crates/imperium-sandbox/src/exec.rs", BUILDS),
-    ("crates/imperium-sandbox/src/linux.rs", BUILDS),
+const ALLOWED: &[(&str, usize, &str)] = &[
+    ("apps/desktop/src-tauri/src/browser.rs", 5, ONE_SHOT),
+    ("apps/desktop/src-tauri/src/daemon.rs", 2, USER),
+    ("crates/imperium-cli/src/autostart.rs", 2, USER),
+    ("crates/imperium-cli/src/pack.rs", 1, USER),
+    ("crates/imperium-cli/src/remote.rs", 3, USER),
+    ("crates/imperium-client/src/launch.rs", 3, USER),
+    ("crates/imperium-core/src/checkpoints.rs", 1, BUILDS),
+    ("crates/imperium-core/src/cloud/mod.rs", 4, ONE_SHOT),
+    ("crates/imperium-core/src/extension_install.rs", 1, BUILDS),
+    ("crates/imperium-core/src/files/open.rs", 1, ONE_SHOT),
+    ("crates/imperium-core/src/llama_runtime.rs", 1, MODELS),
+    ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
+    ("crates/imperium-core/src/review.rs", 3, BUILDS),
+    ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
+    ("crates/imperium-core/src/state/workspaces.rs", 4, ONE_SHOT),
+    ("crates/imperium-core/src/writers.rs", 1, BUILDS),
+    ("crates/imperium-github/src/git.rs", 2, BUILDS),
+    ("crates/imperium-github/src/lib.rs", 1, BUILDS),
+    ("crates/imperium-github/src/secret.rs", 1, BUILDS),
+    ("crates/imperium-ipc/src/inherited_fds.rs", 3, BUILDS),
+    ("crates/imperium-ipc/src/landlock_exec.rs", 2, BUILDS),
+    ("crates/imperium-local/src/gpu.rs", 2, ONE_SHOT),
+    ("crates/imperium-local/src/hardware.rs", 2, ONE_SHOT),
+    ("crates/imperium-local/src/ncm_runtime.rs", 1, MODELS),
+    ("crates/imperium-local/src/process.rs", 7, MODELS),
+    ("crates/imperium-local/src/runtime_check.rs", 1, MODELS),
+    ("crates/imperium-local/src/searxng_env.rs", 6, MODELS),
+    ("crates/imperium-local/src/speech.rs", 2, MODELS),
+    ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
+    ("crates/imperium-local/src/wsl.rs", 3, MODELS),
+    ("crates/imperium-mcp/src/servers.rs", 2, BUILDS),
+    ("crates/imperium-pty/src/lib.rs", 3, TERMINAL),
+    ("crates/imperium-pty/src/supervisor.rs", 3, TERMINAL),
+    ("crates/imperium-sandbox/src/backend.rs", 1, BUILDS),
+    ("crates/imperium-sandbox/src/exec.rs", 2, BUILDS),
+    ("crates/imperium-sandbox/src/linux.rs", 2, BUILDS),
     (
         "crates/imperium-script-worker/src/bin/confinement_probe.rs",
-        TEST_ONLY,
+        1,
+        PROBE,
     ),
     (
         "crates/imperium-script-worker/src/bin/windows_probe.rs",
-        TEST_ONLY,
+        3,
+        PROBE,
     ),
-    ("crates/imperium-script/src/process.rs", OWN_UNIT),
-    ("crates/imperium-script/src/windows/launch.rs", OWN_UNIT),
-    ("crates/imperium-tools/src/caps.rs", BUILDS),
-    ("crates/imperium-tools/src/confine/linux.rs", BUILDS),
-    ("crates/imperium-tools/src/confine/macos.rs", BUILDS),
-    ("crates/imperium-tools/src/confine/mod.rs", BUILDS),
-    ("crates/imperium-tools/src/exec.rs", BUILDS),
-    ("crates/imperium-tools/src/internal.rs", BUILDS),
-    ("crates/imperium-tools/src/mentions.rs", ONE_SHOT),
-    ("crates/imperium-tools/src/processes.rs", BUILDS),
-    (
-        "crates/imperium-tools/src/project_worktrees.rs",
-        GIT_PENDING,
-    ),
-    ("crates/imperium-tools/src/runtime.rs", BUILDS),
-    ("crates/imperium-tools/src/sandbox.rs", BUILDS),
-    ("crates/imperium-tools/src/sandbox_landlock.rs", BUILDS),
-    ("crates/imperium-tools/src/workspace.rs", GIT_PENDING),
-    ("crates/imperium-web/src/browser/testing.rs", TEST_ONLY),
-    ("crates/imperium-web/src/download.rs", ONE_SHOT),
-    ("crates/imperium-web/src/launch.rs", OWN_UNIT),
+    ("crates/imperium-script/src/process.rs", 2, OWN_UNIT),
+    ("crates/imperium-script/src/windows/launch.rs", 2, OWN_UNIT),
+    ("crates/imperium-tools/src/caps.rs", 4, BUILDS),
+    ("crates/imperium-tools/src/confine/linux.rs", 1, BUILDS),
+    ("crates/imperium-tools/src/confine/macos.rs", 1, BUILDS),
+    ("crates/imperium-tools/src/confine/mod.rs", 2, BUILDS),
+    ("crates/imperium-tools/src/exec.rs", 5, BUILDS),
+    ("crates/imperium-tools/src/internal.rs", 6, BUILDS),
+    ("crates/imperium-tools/src/processes.rs", 1, BUILDS),
+    ("crates/imperium-tools/src/runtime.rs", 2, BUILDS),
+    ("crates/imperium-tools/src/sandbox.rs", 4, BUILDS),
+    ("crates/imperium-tools/src/sandbox_landlock.rs", 5, BUILDS),
+    ("crates/imperium-web/src/download.rs", 1, ONE_SHOT),
+    ("crates/imperium-web/src/launch.rs", 4, BROWSER_PENDING),
 ];
 
 const MARKERS: &[&str] = &[
     "Command::new",
     "Command::from",
     "process::Command",
-    "use tokio::process",
+    "Command as ",
+    "tokio::process",
     "CreateProcess",
     "spawn_command",
     "openpty",
 ];
+
+/// The part of `text` that is not a trailing `#[cfg(test)] mod name { .. }`.
+fn production(text: &str) -> &str {
+    const CFG: &str = "#[cfg(test)]";
+    let mut from = 0;
+    while let Some(at) = text[from..].find(CFG) {
+        let start = from + at;
+        if let Some(rest) = text[start + CFG.len()..].trim_start().strip_prefix("mod ") {
+            let name = rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            // `mod name;` is a file of its own, which the walk visits; only `mod name {` ends it.
+            if !rest[name..].trim_start().starts_with(';') {
+                return &text[..start];
+            }
+        }
+        from = start + CFG.len();
+    }
+    text
+}
+
+/// How many production lines of `text` name a process API (comments do not count).
+fn hits(text: &str) -> usize {
+    production(text)
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| MARKERS.iter().any(|marker| line.contains(marker)))
+        .count()
+}
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -136,8 +141,8 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-#[test]
-fn every_spawn_site_is_in_a_unit_or_listed_with_its_reason() {
+/// The files of the workspace that start processes, with their counts.
+fn found() -> Vec<(String, usize)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     sources(&root.join("apps/desktop/src-tauri/src"), &mut files);
@@ -151,33 +156,74 @@ fn every_spawn_site_is_in_a_unit_or_listed_with_its_reason() {
     let mut found = Vec::new();
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        if MARKERS.iter().any(|marker| text.contains(marker)) {
+        let count = hits(&text);
+        if count > 0 {
             let relative = file
                 .strip_prefix(&root)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            found.push(relative);
+            found.push((relative, count));
         }
     }
     found.sort();
-    let unlisted: Vec<_> = found
+    found
+}
+
+#[test]
+fn every_spawn_site_is_in_a_unit_or_listed_with_its_reason() {
+    let found = found();
+    let changed: Vec<String> = found
         .iter()
-        .filter(|path| !ALLOWED.iter().any(|(listed, _)| listed == path))
+        .filter_map(
+            |(path, count)| match ALLOWED.iter().find(|(listed, _, _)| listed == path) {
+                Some((_, pinned, _)) if pinned == count => None,
+                Some((_, pinned, _)) => Some(format!("{path}: {count} lines, listed {pinned}")),
+                None => Some(format!("{path}: {count} lines, not listed")),
+            },
+        )
         .collect();
     assert!(
-        unlisted.is_empty(),
-        "a process is started outside imperium-limits in {unlisted:?}: start it in a unit \
-         (imperium_tools::run_capped, start_supervised or internal::output) or list it here \
-         with its reason"
+        changed.is_empty(),
+        "a process is started outside imperium-limits, or a listed file started another: \
+         {changed:?}. Start it in a unit (imperium_tools::run_capped, start_supervised or \
+         internal::output), or list it here with its reason and its new count"
     );
     let stale: Vec<_> = ALLOWED
         .iter()
-        .filter(|(listed, _)| !found.iter().any(|path| path == listed))
-        .map(|(listed, _)| listed)
+        .filter(|(listed, _, _)| !found.iter().any(|(path, _)| path == listed))
+        .map(|(listed, _, _)| listed)
         .collect();
     assert!(
         stale.is_empty(),
         "no longer a spawn site, drop from the list: {stale:?}"
+    );
+}
+
+#[test]
+fn a_new_spawn_in_a_listed_file_is_counted() {
+    let listed = "use std::process::Command;\nfn run() { Command::new(\"git\"); }\n";
+    let before = hits(listed);
+    let after = hits(&format!("{listed}fn more() {{ Command::new(\"gh\"); }}\n"));
+    assert_eq!(after, before + 1);
+}
+
+#[test]
+fn an_aliased_command_is_a_spawn_site() {
+    assert_eq!(
+        hits("use std::process::{Command as C};\nfn f() { C::new(\"git\"); }\n"),
+        1
+    );
+    assert_eq!(hits("use tokio::process::{self, Child};\n"), 1);
+}
+
+#[test]
+fn spawns_in_the_trailing_test_module_and_comments_are_not_production() {
+    let text = "fn real() {}\n// Command::new in a comment\n#[cfg(test)]\nmod tests {\n    fn t() { std::process::Command::new(\"git\"); }\n}\n";
+    assert_eq!(hits(text), 0);
+    // A file module declared for tests is not a cut: what follows is still production.
+    assert_eq!(
+        hits("#[cfg(test)]\nmod tests;\nfn f() { Command::new(\"x\"); }\n"),
+        1
     );
 }

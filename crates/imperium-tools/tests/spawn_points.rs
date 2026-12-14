@@ -105,7 +105,8 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "internal.rs",
         ".output()",
         1,
-        "the daemon's own helpers (git, gh, extension installs) when no cap unit is available:          no tool call reaches it, only the daemon's callers, which are not made for a workspace",
+        "the daemon's own helpers (git, gh, extension installs) when no cap unit is available: \
+            no tool call reaches it, only the daemon's callers, which are not made for a workspace",
     ),
     (
         "runtime.rs",

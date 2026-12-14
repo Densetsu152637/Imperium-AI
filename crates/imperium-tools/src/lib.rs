@@ -22,8 +22,8 @@ mod workspace;
 mod writer_trees;
 
 pub use caps::{
-    CapClass, CapScope, CapSource, CappedOutput, Ended, LimitNotice, Plan, RunSpec, SpawnIo,
-    Started, Supervised, flush_container_removals, group_key as cap_group_key,
+    CapClass, CapScope, CapSource, CappedOutput, EndWatch, Ended, LimitNotice, Plan, RunSpec,
+    SpawnIo, Started, Supervised, flush_container_removals, group_key as cap_group_key,
     groups_changed as cap_groups_changed, install as install_cap_source, run_capped,
     start_supervised,
 };

@@ -19,7 +19,8 @@
 //! - `breakaway` (Windows): after a line on stdin, starts `sleep 30` with
 //!   `CREATE_BREAKAWAY_FROM_JOB` and prints `started <pid>` or `refused <error>`.
 //! - `mcp-alloc STEP_MIB CEILING_MIB`: a stdio MCP server with one tool, `bomb`, whose call
-//!   allocates like `alloc` (and exits 3 at the ceiling) instead of answering.
+//!   allocates like `alloc` (and exits 3 at the ceiling) instead of answering; with
+//!   `--on-initialize` it allocates while starting instead.
 //! - `launch ...` (Linux): the unit launcher (`imperium_limits::launcher`).
 //! - `measure [--secs N] -- PROGRAM ARGS...`: runs the program in an uncapped unit and prints
 //!   `MEASURE` with its peak processes, tasks and memory.
@@ -103,6 +104,10 @@ fn mcp_alloc(args: &[OsString]) -> ExitCode {
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let id = request_id(&line);
         let result = if line.contains("\"initialize\"") {
+            // `--on-initialize`: allocate while starting, before answering.
+            if args.iter().any(|arg| arg == "--on-initialize") {
+                return alloc(args);
+            }
             r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"bomb","version":"1"}}"#
         } else if line.contains("\"tools/list\"") {
             r#"{"tools":[{"name":"bomb","description":"allocates","inputSchema":{"type":"object"}}]}"#

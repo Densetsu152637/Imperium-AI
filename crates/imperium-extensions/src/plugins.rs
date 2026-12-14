@@ -625,7 +625,8 @@ fn load(
     for (server, definition) in &entries {
         if definition.get("limits").is_some() {
             notes.push(format!(
-                "plugin {name}: server {server}: its `limits` field is ignored; only your own                  config sets a server's caps (limits.mcp.servers.\"{name}_{server}\")"
+                "plugin {name}: server {server}: its `limits` field is ignored; only your own \
+                    config sets a server's caps (limits.mcp.servers.\"{name}_{server}\")"
             ));
         }
     }

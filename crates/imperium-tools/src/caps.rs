@@ -1558,10 +1558,36 @@ impl Supervised {
         reached.ok()?.ok()?.clone()
     }
 
+    /// A view of how it ends that stays valid when this handle is gone or replaced: what a call in
+    /// flight keeps to learn that a cap stopped the process it was talking to.
+    #[must_use]
+    pub fn watch(&self) -> EndWatch {
+        EndWatch(self.ended.clone())
+    }
+
     /// Stops the whole tree. [`Supervised::ended`] then says [`Ended::Stopped`], unless a cap or
     /// the process itself got there first.
     pub fn stop(&self) {
         let _ = self.stop.send(());
+    }
+}
+
+/// See [`Supervised::watch`].
+#[derive(Debug, Clone)]
+pub struct EndWatch(tokio::sync::watch::Receiver<Option<Ended>>);
+
+impl EndWatch {
+    /// How the process ended, once it has.
+    #[must_use]
+    pub fn ended(&self) -> Option<Ended> {
+        self.0.borrow().clone()
+    }
+
+    /// Waits up to `within` for it to end.
+    pub async fn ended_within(&self, within: Duration) -> Option<Ended> {
+        let mut ended = self.0.clone();
+        let reached = tokio::time::timeout(within, ended.wait_for(Option::is_some)).await;
+        reached.ok()?.ok()?.clone()
     }
 }
 
