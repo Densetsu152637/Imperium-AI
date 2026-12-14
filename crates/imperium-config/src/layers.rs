@@ -1222,6 +1222,94 @@ max_wait_s = 9",
     }
 
     #[test]
+    fn gpu_profile_switching_is_off_by_default_and_needs_both_profiles() {
+        let load = |toml: &str| {
+            Config::from_layers([
+                Layer::defaults(),
+                layer(Source::User("c.toml".into()), toml),
+            ])
+            .settings()
+            .unwrap()
+            .gpu
+        };
+        let defaults = Config::from_layers([Layer::defaults()])
+            .settings()
+            .unwrap()
+            .gpu;
+        assert!(!defaults.enabled && !defaults.switching());
+        assert_eq!(defaults.backend, crate::GpuBackend::Afterburner);
+        assert!(
+            defaults
+                .afterburner_path
+                .to_string_lossy()
+                .ends_with("MSIAfterburner.exe")
+        );
+        assert_eq!(
+            (defaults.compute_profile, defaults.restore_profile),
+            (None, None)
+        );
+
+        // Enabling alone does not switch: Imperium will not guess a profile number.
+        assert!(
+            !load(
+                "[gpu]
+enabled = true
+"
+            )
+            .switching()
+        );
+        assert!(
+            !load(
+                "[gpu]
+enabled = true
+compute_profile = 1
+"
+            )
+            .switching()
+        );
+        // An out-of-range number is a clear config error, not a silent no-op.
+        for bad in ["6", "0", "300", "-1"] {
+            let error = Config::from_layers([
+                Layer::defaults(),
+                layer(
+                    Source::User("c.toml".into()),
+                    &format!(
+                        "[gpu]
+enabled = true
+compute_profile = 1
+restore_profile = {bad}
+"
+                    ),
+                ),
+            ])
+            .settings()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("from 1 to 5"), "{bad}: {error}");
+        }
+        let on = load(
+            "[gpu]
+enabled = true
+compute_profile = 1
+restore_profile = 2
+max_clock_mhz = 2800
+",
+        );
+        assert!(on.switching());
+        assert_eq!(on.max_clock_mhz, Some(2800));
+        // Both profiles set but not enabled: still off.
+        assert!(
+            !load(
+                "[gpu]
+compute_profile = 1
+restore_profile = 2
+"
+            )
+            .switching()
+        );
+    }
+
+    #[test]
     fn ncm_settings_have_defaults_and_refuse_moving_the_listener() {
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let ncm = &settings.runtime.ncm;
