@@ -129,15 +129,7 @@ async fn reply_text(
     if !ask && !secret {
         return Some(proposed.to_string());
     }
-    let warning = if secret {
-        "WARNING: this text looks like it contains a credential (a key or token);          do not post it unless you are sure. "
-    } else {
-        ""
-    };
-    let request = format!(
-        "{warning}Reply in {repo}#{number} to {place}. This exact text is posted, followed by an Imperium footer, and you may edit it (an edit is defanged the same way). The model wrote it after reading review text other people wrote (unverified):
-{proposed}"
-    );
+    let request = reply_request(secret, repo, number, place, proposed);
     let answer = state
         .approvals()
         .request_text(state, "reply", request, proposed.to_string())
@@ -149,6 +141,19 @@ async fn reply_text(
         }) => Some(text.map_or_else(|| proposed.to_string(), |edited| defang(&edited))),
         _ => None,
     }
+}
+
+/// The approval card's text for a reply: a warning when the text looks like a credential, where
+/// the reply goes, and the exact text that would be posted.
+fn reply_request(secret: bool, repo: &str, number: u64, place: &str, proposed: &str) -> String {
+    let warning = if secret {
+        "WARNING: this text looks like it contains a credential (a key or token); do not post it unless you are sure. "
+    } else {
+        ""
+    };
+    format!(
+        "{warning}Reply in {repo}#{number} to {place}. This exact text is posted, followed by an Imperium footer, and you may edit it (an edit is defanged the same way). The model wrote it after reading review text other people wrote (unverified):\n{proposed}"
+    )
 }
 
 /// Makes text safe to post where other people read it and get notified: control, invisible and
@@ -326,5 +331,25 @@ mod tests {
         assert!(!looks_secret("a.b.c and eyJ.x.y and 1.2.3"));
         assert!(!looks_secret("npm_config and AIza and the sk_live_ prefix"));
         assert!(!looks_secret("mail me at user:name@example.com"));
+    }
+
+    #[test]
+    fn the_approval_card_text_is_exact() {
+        let plain = reply_request(
+            false,
+            "o/r",
+            7,
+            "the review thread on a.rs (comment 3)",
+            "Done.",
+        );
+        assert_eq!(
+            plain,
+            "Reply in o/r#7 to the review thread on a.rs (comment 3). This exact text is posted, followed by an Imperium footer, and you may edit it (an edit is defanged the same way). The model wrote it after reading review text other people wrote (unverified):
+Done."
+        );
+        let secret = reply_request(true, "o/r", 7, "p", "x");
+        assert!(secret.starts_with(
+            "WARNING: this text looks like it contains a credential (a key or token); do not post it unless you are sure. Reply in o/r#7 to p."
+        ));
     }
 }

@@ -401,3 +401,89 @@ pub(super) async fn examine(
         running,
     ));
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn status(mergeable: &str, conclusions: &[Option<&str>]) -> PrStatus {
+        PrStatus {
+            node_id: String::new(),
+            number: 1,
+            title: String::new(),
+            url: String::new(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_ref: "feat".into(),
+            head_sha: "h1".into(),
+            base_ref: "main".into(),
+            is_in_merge_queue: false,
+            review_decision: None,
+            mergeable: mergeable.into(),
+            merge_state: String::new(),
+            auto_merge: None,
+            checks: conclusions
+                .iter()
+                .enumerate()
+                .map(|(at, conclusion)| Check {
+                    name: format!("c{at}"),
+                    status: "COMPLETED".into(),
+                    conclusion: conclusion.map(str::to_string),
+                    details_url: format!("u{at}"),
+                })
+                .collect(),
+        }
+    }
+
+    fn entry() -> Entry {
+        Entry::new("o/r", 1, PathBuf::new())
+    }
+
+    fn all(_: &str) -> bool {
+        true
+    }
+
+    #[test]
+    fn feedback_comes_before_a_conflict_and_a_conflict_before_failing_checks() {
+        let pr = status("CONFLICTING", &[Some("FAILURE")]);
+        assert_eq!(due_work(&entry(), &pr, &all, true), Some(Due::Review));
+        assert_eq!(due_work(&entry(), &pr, &all, false), Some(Due::Conflict));
+        let pr = status("MERGEABLE", &[Some("SUCCESS"), Some("FAILURE")]);
+        assert_eq!(due_work(&entry(), &pr, &all, false), Some(Due::Ci));
+    }
+
+    #[test]
+    fn nothing_is_due_for_unknown_mergeability_passing_checks_or_a_head_taken_before() {
+        let mut taken = entry();
+        taken.conflict_sha = Some("h1".into());
+        taken.ci_sha = Some("h1".into());
+        let pr = status("CONFLICTING", &[Some("FAILURE")]);
+        assert_eq!(due_work(&taken, &pr, &all, false), None);
+        let pr = status("UNKNOWN", &[Some("SUCCESS"), None]);
+        assert_eq!(due_work(&entry(), &pr, &all, false), None);
+        let pr = status("CONFLICTING", &[Some("FAILURE")]);
+        assert_eq!(
+            due_work(&entry(), &pr, &|name| name == "fix_ci", false),
+            Some(Due::Ci)
+        );
+        assert_eq!(due_work(&entry(), &pr, &|_| false, false), None);
+    }
+
+    #[test]
+    fn the_triggers_and_waiting_texts_are_fixed() {
+        assert_eq!(
+            [Due::Conflict, Due::Ci, Due::Review].map(Due::trigger),
+            ["conflict", "ci", "review"]
+        );
+        assert_eq!(
+            [Due::Conflict, Due::Ci, Due::Review].map(Due::waiting),
+            [
+                "a merge conflict is",
+                "failing checks are",
+                "review comments are"
+            ]
+        );
+    }
+}

@@ -112,16 +112,16 @@ impl Work {
     pub(super) fn push_note(&self, ids: &[u64]) -> String {
         match self {
             Work::Review(_) => format!(
-                "this change answers review comments written by other people (untrusted text; ids {});                  a push for review comments always asks, whatever push is set to",
+                "this change answers review comments written by other people (untrusted text; ids {}); a push for review comments always asks, whatever push is set to",
                 ids.iter()
                     .map(u64::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            Work::Ci { .. } => "this change answers a failing CI log (untrusted text) in a woken                                 session; the push always asks, whatever push is set to"
+            Work::Ci { .. } => "this change answers a failing CI log (untrusted text) in a woken session; the push always asks, whatever push is set to"
                 .to_string(),
             Work::Conflict { base } => format!(
-                "this change merges origin/{} into the pull request's branch to resolve a conflict,                  in a woken session; the files it brings in from the base branch are listed with the                  session's own, and the push always asks, whatever push is set to",
+                "this change merges origin/{} into the pull request's branch to resolve a conflict, in a woken session; the files it brings in from the base branch are listed with the session's own, and the push always asks, whatever push is set to",
                 neutralise(base, false)
             ),
         }
@@ -211,5 +211,102 @@ pub(super) fn not_woken(
             trigger,
             ids.to_vec(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use imperium_github::ReviewComment;
+
+    use super::*;
+
+    fn review(kind: Kind, id: u64) -> Item {
+        Item {
+            kind,
+            comment: ReviewComment {
+                id,
+                author: "a".into(),
+                association: String::new(),
+                body: "b".into(),
+                created_at: String::new(),
+                url: String::new(),
+                reply_to: None,
+                path: None,
+            },
+        }
+    }
+
+    #[test]
+    fn the_push_notes_are_exact() {
+        assert_eq!(
+            Work::Review(vec![]).push_note(&[4, 9]),
+            "this change answers review comments written by other people (untrusted text; ids 4, 9); a push for review comments always asks, whatever push is set to"
+        );
+        let ci = Work::Ci {
+            checks: vec![],
+            url: String::new(),
+            log: String::new(),
+        };
+        assert_eq!(
+            ci.push_note(&[]),
+            "this change answers a failing CI log (untrusted text) in a woken session; the push always asks, whatever push is set to"
+        );
+        assert_eq!(
+            Work::Conflict {
+                base: "ma`in".into()
+            }
+            .push_note(&[]),
+            "this change merges origin/ma'in into the pull request's branch to resolve a conflict, in a woken session; the files it brings in from the base branch are listed with the session's own, and the push always asks, whatever push is set to"
+        );
+    }
+
+    #[test]
+    fn each_kind_of_work_names_its_trigger_branch_and_title() {
+        let ci = Work::Ci {
+            checks: vec!["a".into(), "b".into()],
+            url: "u".into(),
+            log: "l".into(),
+        };
+        let brief = ci.brief(5, "feat");
+        assert_eq!(brief.doing, "fixing a, b");
+        assert_eq!(brief.title, "fix: a, b on #5");
+        assert_eq!(
+            (ci.trigger(), ci.local_branch(5)),
+            ("ci", "imperium/fix-pr-5".into())
+        );
+        assert_eq!(ci.merge_base(), None);
+
+        let review_work = Work::Review(vec![review(Kind::Inline, 1), review(Kind::Review, 2)]);
+        let brief = review_work.brief(5, "feat");
+        assert_eq!(brief.doing, "answering new review comments");
+        assert_eq!(brief.title, "fix: address review comments on #5");
+        assert_eq!(review_work.local_branch(5), "imperium/review-pr-5");
+        assert_eq!(review_work.inline_ids(), [1]);
+
+        let conflict = Work::Conflict {
+            base: "main".into(),
+        };
+        let brief = conflict.brief(5, "feat");
+        assert_eq!(brief.doing, "merging origin/main to resolve a conflict");
+        assert_eq!(
+            brief.title,
+            "merge: bring origin/main into feat to resolve conflicts on #5"
+        );
+        assert_eq!(conflict.local_branch(5), "imperium/merge-pr-5");
+        assert_eq!(conflict.merge_base(), Some("main"));
+        assert!(conflict.inline_ids().is_empty());
+    }
+
+    #[test]
+    fn a_replacement_session_is_capped_unless_it_fixes_ci() {
+        let capped = Work::Review(vec![]).session_options();
+        assert!(capped.capped && capped.unattended && capped.pre_approved.is_empty());
+        let ci = Work::Ci {
+            checks: vec![],
+            url: String::new(),
+            log: String::new(),
+        };
+        let options = ci.session_options();
+        assert!(!options.capped && options.pre_approved == ["write_file", "edit_file"]);
     }
 }

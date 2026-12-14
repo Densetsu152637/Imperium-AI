@@ -317,3 +317,71 @@ async fn push(
         .accepted_push(state, repo, number);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job<'a>(summary: &'a str, session: Option<&str>) -> Delivery<'a> {
+        Delivery {
+            repo: "o/r",
+            number: 3,
+            branch: "feat",
+            dir: Path::new("."),
+            session_id: session.map(str::to_string),
+            summary,
+            title: "fix: x on #3".into(),
+            trigger: "ci",
+            ids: &[],
+            note: None,
+            always_ask: false,
+            owner_checkout: false,
+            merge_base: None,
+        }
+    }
+
+    #[test]
+    fn the_commit_message_has_the_title_summary_and_trailer() {
+        assert_eq!(
+            commit_message(&job("did it", Some("s1"))),
+            "fix: x on #3
+
+did it
+
+Imperium-Auto-Fix: session s1"
+        );
+        assert!(commit_message(&job("x", None)).ends_with("session unknown"));
+        let long = "y".repeat(2000);
+        assert_eq!(commit_message(&job(&long, None)).matches('y').count(), 1500);
+    }
+
+    #[test]
+    fn a_failure_halts_as_failed_and_nothing_halts_as_nothing() {
+        let halt = Halt::failed("boom".into());
+        assert_eq!(
+            (halt.delivered, halt.status, halt.text.as_str()),
+            (Delivered::Failed, "failed", "boom")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_not_on_the_branch_is_refused_only_for_an_owner_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owned = job("s", None);
+        owned.dir = dir.path();
+        assert!(
+            ensure_on_branch(&owned).await.is_ok(),
+            "other folders are not checked"
+        );
+        owned.owner_checkout = true;
+        let halt = ensure_on_branch(&owned)
+            .await
+            .err()
+            .expect("not a git folder");
+        assert_eq!(halt.status, "failed");
+        assert_eq!(
+            halt.text,
+            "the folder is no longer on the pull request's branch, so nothing was committed"
+        );
+    }
+}

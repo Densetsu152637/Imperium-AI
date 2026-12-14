@@ -348,3 +348,16 @@ async fn run_replacement(
         summary,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_nothing_to_merge_notice_is_exact() {
+        assert_eq!(
+            already_merged("ma`in"),
+            "this branch already has everything origin/ma'in has, so there is nothing to merge (GitHub's answer about conflicts may be out of date)"
+        );
+    }
+}
