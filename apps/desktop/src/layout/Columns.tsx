@@ -23,6 +23,8 @@
 import { ChevronDown, ChevronsDownUp, ChevronsUpDown, ExternalLink, GripVertical, MoveRight, X } from "lucide-react";
 import { useState, useRef, type MouseEvent, type ReactNode, type PointerEvent as ReactPointerEvent } from "react";
 
+import { viewTransition } from "@imperium/ui";
+
 import { IconButton } from "../components/IconButton";
 import { Menu, type MenuItem } from "../components/Menu";
 import type { DropTarget } from "./arrangement";
@@ -240,7 +242,7 @@ function Panel({ panel, fold, edit }: { panel: PanelSpec; fold?: Fold; edit?: Ed
   const onDoubleClick = (event: MouseEvent<HTMLElement>) => {
     if (edit || !fold || (event.target as HTMLElement).closest("button, input, select, textarea, a, [role='combobox']")) return;
     window.getSelection()?.removeAllRanges();
-    fold.onToggle();
+    viewTransition(fold.onToggle);
   };
   const classes = ["panel", collapsed && "collapsed", edit?.dropBefore && "drop-before", edit?.dropInto && "drop-into", edit?.dragging && "drag-source"];
   const hosted = panel.hosted ?? [];
@@ -258,7 +260,7 @@ function Panel({ panel, fold, edit }: { panel: PanelSpec; fold?: Fold; edit?: Ed
             icon={ChevronDown}
             size="sm"
             className="panel-fold"
-            onClick={fold.onToggle}
+            onClick={() => viewTransition(fold.onToggle)}
             aria-expanded={!collapsed}
             aria-controls={bodyId}
             label={`${collapsed ? "Expand" : "Collapse"} ${panel.title}`}

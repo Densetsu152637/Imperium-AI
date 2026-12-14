@@ -13,6 +13,11 @@
   gap: calc(2 * var(--px));
 }
 
+/* A row that joins a list (a new session, an environment) fades in; the rows already there do not move. */
+.list > li {
+  animation: fade-in var(--dur-base) var(--ease-enter);
+}
+
 .list button {
   width: 100%;
   text-align: left;

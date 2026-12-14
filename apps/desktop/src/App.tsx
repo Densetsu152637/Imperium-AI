@@ -180,7 +180,7 @@ import { UpdateControl, useUpdates } from "./shared/UpdateControl";
 import { cachedSessions, type Cache } from "./shared/cache";
 import { ConnectionBanner, type Status } from "./shared/ConnectionBanner";
 import { useLaunchFocus, useWindows } from "./shared/useWindows";
-import { Badge, useConfirm, type Toast } from "@imperium/ui";
+import { Badge, useConfirm, viewTransition, type Toast } from "@imperium/ui";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
 import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
@@ -917,7 +917,7 @@ export function App() {
   };
 
   /** Opens the new-session composer in the middle panel. */
-  const newSessionView = () => setSelected(null);
+  const newSessionView = () => viewTransition(() => setSelected(null));
 
   /** Sends a message: it starts a turn, waits in the queue while one runs, or (steer) joins it. */
   const send = (text: string, mode: SendMode, attachments: Attachment[] = []) => {
@@ -1206,19 +1206,22 @@ export function App() {
 
   // The session search hit to scroll to, until another session is chosen.
   const [searchFocus, setSearchFocus] = useState<{ sessionId: string; index: number; nonce: number } | null>(null);
-  const selectSession = (sessionId: string) => {
-    setSearchFocus(null);
-    setCompareView(null);
-    setSelected(sessionId);
-    // New sessions start in the environment the user is working in.
-    const picked = sessions[sessionId];
-    const env = picked ? environmentOf(picked, environments) : null;
-    if (env) setEnvId(env.id);
+  /** Shows a session; `then` runs with the same update (a search hit to scroll to). The session column cross-fades (docs/22, Motion). */
+  const selectSession = (sessionId: string, then?: () => void) => {
+    viewTransition(() => {
+      setSearchFocus(null);
+      setCompareView(null);
+      setSelected(sessionId);
+      // New sessions start in the environment the user is working in.
+      const picked = sessions[sessionId];
+      const env = picked ? environmentOf(picked, environments) : null;
+      if (env) setEnvId(env.id);
+      then?.();
+    });
   };
 
   const openSearchHit = (sessionId: string, index: number) => {
-    selectSession(sessionId);
-    setSearchFocus({ sessionId, index, nonce: Date.now() });
+    selectSession(sessionId, () => setSearchFocus({ sessionId, index, nonce: Date.now() }));
   };
 
   const updateSettings = (next: AppSettings) => {

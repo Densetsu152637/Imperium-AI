@@ -12,6 +12,7 @@ import { X, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
+import { viewTransition } from "../motion.ts";
 import { IconButton } from "./IconButton.tsx";
 import { Tooltip } from "./Tooltip.tsx";
 
@@ -68,9 +69,12 @@ export function Dialog({
   children: ReactNode;
 }) {
   // Kept in refs so the window listener is added once and always calls the latest handlers.
-  const close = useRef(onClose);
+  // Esc, the close button and a click on the scrim leave through a view transition, so the dialog
+  // fades out without staying mounted (motion.ts).
+  const leave = () => viewTransition(onClose);
+  const close = useRef(leave);
   const keys = useRef(onKeyDown);
-  close.current = onClose;
+  close.current = leave;
   keys.current = onKeyDown;
   const panel = useRef<HTMLDivElement>(null);
   // Read while rendering, before anything in the dialog (an autofocused field) takes focus.
@@ -119,7 +123,7 @@ export function Dialog({
   };
 
   const sheet = (
-    <div className="settings-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <div className="settings-backdrop" onMouseDown={(event) => event.target === event.currentTarget && leave()}>
       <div
         ref={panel}
         className={`settings-window${nav && !bare ? "" : " no-nav"}${bare ? " bare" : ""}${className ? ` ${className}` : ""}`}
@@ -133,7 +137,7 @@ export function Dialog({
         {bare ? (
           <>
             {children}
-            <IconButton className="dialog-close-corner" icon={X} label={closeLabel ?? `Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={onClose} />
+            <IconButton className="dialog-close-corner" icon={X} label={closeLabel ?? `Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={leave} />
           </>
         ) : (
           <>
@@ -141,7 +145,7 @@ export function Dialog({
         <section className="settings-content">
           <header className="settings-content-header">
             <h2>{title}</h2>
-            <IconButton icon={X} label={closeLabel ?? `Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={onClose} />
+            <IconButton icon={X} label={closeLabel ?? `Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={leave} />
           </header>
           {notice}
           <div className="settings-rows dialog-body">{children}</div>
@@ -199,7 +203,7 @@ export function DialogNavItem({
     <button
       type="button"
       className={`settings-nav-item${active ? " active" : ""}${dimmed ? " dimmed" : ""}${badges ? " has-badges" : ""}`}
-      onClick={onClick}
+      onClick={() => viewTransition(onClick)}
       aria-current={active ? "page" : undefined}
     >
       <Icon aria-hidden="true" />

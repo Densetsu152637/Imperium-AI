@@ -341,6 +341,15 @@ Also:
 - Things enter and leave with a transition. Exit uses `@starting-style` and
   `transition-behavior: allow-discrete` as progressive enhancement: where unsupported the element
   simply disappears, and a component is never kept mounted just to animate out. `[P X8]`
+- **A change of view cross-fades.** Choosing another session, a dialog's page, a tab, folding a
+  panel, and closing a dialog or sheet go through `viewTransition` (`@imperium/ui`), which uses
+  the View Transitions API: the old picture fades into the new one over `--dur-base`. A feature
+  that swaps a whole view calls it; it never writes its own cross-fade, never names a
+  `view-transition-name` (a named part paints above a dialog that is fading out) and never calls
+  it from a timer or a stream, only from the user's own action. Under reduced motion it starts
+  no transition. `[new]` (owner feedback, 2026-12-15) `[C packages/ui/src/motion.ts]`
+- **Entering uses `--ease-enter`, a state change `--ease-standard`.** A row that joins a list
+  fades in; a transcript entry, a queued message and a toast rise in. `[new]`
 - Animate `opacity` and `transform` only. Never animate a blur radius, the size of a blurred
   surface, or a layout property on a list that can be long. `[new]` (from the blur budget)
 - Motion explains a change (where a sheet came from); it never delays input. No animation longer
@@ -634,7 +643,7 @@ stage; new work follows the rule above, not today's behaviour.
 | Area | Today | Rule here | Closes in |
 | --- | --- | --- | --- |
 | Shapes | the button variants, chips, icon buttons, the segmented control and the meter are pills; surfaces a later stage restyles keep their old shapes | pills; the radius table | UIX/3 to UIX/6 (each surface) |
-| Exit transitions | things leave without a transition: the shared components unmount when they close, and the Motion rule above does not keep them mounted to animate out ([07](07-desktop-ui.md#theming), Motion); until the owner decides, a component leaves at once | enter and exit | owner question (a presence mechanism, or dropping exit transitions) |
+| Exit transitions | a dialog or sheet closed with Esc, its close button or its scrim fades out through a view transition; a menu, tooltip, toast, or a dialog closed by its own footer button still leaves at once ([07](07-desktop-ui.md#theming), Motion) | enter and exit | owner question (route every close through `viewTransition`, or leave the small ones abrupt) |
 | Hover-revealed controls | a panel's ⋯ menu and a `.row-more` button rest at `--opacity-rest`; row ⋯ buttons in the rails and panels still use their own hover-only rules | rests at `--opacity-rest` | UIX/3 to UIX/5 (adopt `.row-more`) |
 | Touch | the shared rules and the panel menu are keyed on `(pointer: coarse)`; `sidebar.css`, `models.css` and `panels.css` still key always-visible tools on `(hover: none)` | `(pointer: coarse)` | UIX/3, UIX/5 |
 | Native dialogs and titles | no `window.alert` / `window.confirm` (`test/nativeUi.test.ts`); `title` attributes remain in the views listed in `apps/desktop/test/nativeTitles.known.json`, which may only shrink | none | UIX/3 to UIX/8, per that file |

@@ -956,6 +956,8 @@
 }
 
 .queue li {
+  /* A queued message arrives as the transcript's entries do. */
+  animation: rise-in var(--dur-base) var(--ease-enter);
   display: flex;
   align-items: center;
   gap: var(--sp-2);

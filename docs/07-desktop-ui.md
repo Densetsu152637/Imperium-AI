@@ -1075,10 +1075,21 @@ a render test in `packages/ui/test/components.test.ts`.
 when they open downward (one that opens above its trigger only fades); tooltips and scrims fade
 over `--dur-fast`; sheets slide in over `--dur-base` and dialogs rise in over `--dur-slow`; folding
 a panel and the chevron that turns with it use `--dur-base`; hover and press colour changes use
-`--dur-fast` with `--ease-standard`; dialogs, toasts and info tips enter with `--ease-enter`.
-Things appear with an animation and leave without one: the shared components unmount when they
-close, and docs/22 does not keep a component mounted just to animate out, so exit transitions
-await an owner decision (a presence mechanism, or dropping them). With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
+`--dur-fast` with `--ease-standard`; dialogs, sheets, toasts and info tips enter with `--ease-enter`.
+A row that joins a list (`.list > li`) fades in and a queued message rises in, as a transcript
+entry does.
+
+A change of view is a view transition: `viewTransition` (`@imperium/ui`, `motion.ts`) runs the
+state change inside `document.startViewTransition`, and the old picture of the page fades into the
+new one over `--dur-base` (`base.css`, `::view-transition-old(root)` and `-new(root)`). It is used
+for choosing a session or the new-session view, a dialog's navigation (Settings, the model and
+environment windows), `Tabs`, folding a panel, and a dialog or sheet closed with Esc, its close
+button or its scrim, which is how those leave without staying mounted. Only opacity moves; the
+state change waits one frame for the browser to take the old picture, the new view is live from
+its first frame, and the pictures never take the pointer. Where the web view has no View
+Transitions API, the page is hidden or motion is reduced, the change simply happens. Anything
+else that unmounts (a menu, a tooltip, a toast, a dialog closed by its own footer button) still
+leaves at once. With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
 motion, which sets `.reduce-motion` on the root; a mod frame gets the same class on its root,
 so the nursery stops roaming for either; the class is applied when the frame is built, like the tokens) `base.css` turns off every animation and
 transition and smooth scrolling, so nothing moves and elements settle in their final state at
