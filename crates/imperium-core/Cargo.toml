@@ -15,6 +15,7 @@ base64 = "0.23.1"
 # for the no-follow directory open the walk needs.
 cap-primitives = "4.0.3"
 cap-std = "4.0.3"
+ignore = "0.4.23"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 constant_time_eq = "0.6.1"
 futures-util = "0.3.34"
