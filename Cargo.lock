@@ -3275,6 +3275,7 @@ dependencies = [
  "imperium-config",
  "imperium-github",
  "imperium-github-fake",
+ "imperium-tools",
  "reqwest",
  "serde",
  "serde_json",
@@ -3313,7 +3314,9 @@ dependencies = [
 name = "imperium-limits"
 version = "0.2.0"
 dependencies = [
+ "imperium-extensions",
  "imperium-limits",
+ "imperium-mcp",
  "imperium-tools",
  "landlock",
  "libc",
@@ -3388,6 +3391,7 @@ dependencies = [
  "getrandom 0.4.3",
  "imperium-api",
  "imperium-ipc",
+ "imperium-tools",
  "reqwest",
  "serde",
  "serde_json",
