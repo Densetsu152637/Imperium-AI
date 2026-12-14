@@ -8,7 +8,7 @@ updates.
 
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
-| `ci.yml`            | Pull requests, pushes to `main` and `experimental`, merge queue | Required checks; single gate job `CI gate` |
+| `ci.yml`            | Pull requests, pushes to `main`, `experimental` and `train/**`, merge queue | Required checks; single gate job `CI gate` |
 | `build.yml`         | Called by release workflows only                     | Builds desktop bundles and CLI archives       |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
 | `experimental.yml`  | Pushes to `experimental`, manual run on it           | Experimental-channel GitHub pre-release       |
@@ -82,6 +82,7 @@ tests code must gate on `needs.detect.outputs.code == 'true'` and be added to th
 | ----------- | -------------------- | ------------------------------------------------------------- |
 | `docs`      | Always               | markdownlint, relative-link check                             |
 | `workflows` | Always               | actionlint                                                    |
+| `lint`      | Pull requests, Rust affected | fmt and clippy on the affected packages, before the matrices |
 | `rust`      | `Cargo.toml` exists  | fmt, clippy (`-D warnings`), tests on Linux, Windows, macOS   |
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
 | `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch: the probe runs in the worker's AppContainer and checks that it cannot read a user-only file, a labelled file, the CI runner's own test Credential Manager entry or a loopback port, cannot start a second process or break away from its job, and holds no handle it was not given; the labels cover new and renamed files, and a file moved in keeps its old descriptor, so a user-only file moved in stays closed and one moved from a folder open to containers is logged as the residual), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
@@ -134,6 +135,39 @@ in a delegated cgroup that `sudo` creates). The `limits-dbus` job runs the daemo
 setup against a real systemd user manager (`scripts/ci/limits-dbus.sh`): from a root-owned cgroup, from a
 `systemd-run --scope` and with `busctl` failing or slow. The check scripts run their tests in a
 cap unit (`scripts/limited.sh`; see [resource caps](05-tools-and-isolation.md#resource-caps-implemented-in-part)).
+
+### Faster pull request checks and the merge train
+
+Four things keep CI time down without lowering what a merge needs to pass.
+
+- **Affected packages only.** On a pull request, `scripts/ci/affected.py` (run by `detect`, from
+  `cargo metadata --no-deps` and `git diff`) lists the Rust packages the change touches plus
+  everything that depends on them, normal, dev or build edges, transitively. `rust` runs clippy and
+  the tests for those packages only (`IMPERIUM_RUST_PACKAGES` in `scripts/check-rust.sh`), and the
+  specialised jobs (`script-worker`, `limits`, `confine (ubuntu-24.04)`, `sandbox-noble`,
+  `limits-dbus`) run only when one of their crates is in the set. A skipped job reports as skipped,
+  which `CI gate` accepts exactly when `detect` says nothing affected it (`gate.sh`). Everything
+  runs when the change touches `Cargo.lock`, a root `Cargo.toml`, the toolchain files, `.github/`,
+  `scripts/`, the protocol crate, or any path outside a package that is not known to be Rust-free
+  (`docs/**/*.md`, the desktop's TypeScript, `packages/`). Pushes to `main`, `experimental` and
+  `train/**`, merge groups and any error in the script run everything.
+- **Lint first.** On a pull request the `lint` job (formatting and clippy on the affected packages,
+  one Linux runner) runs before the `rust`, `script-worker` and `limits` matrices, which `need` it.
+  `CI gate` accepts `lint` as success or skipped (it is skipped on pushes).
+- **Caches.** Hosted runners compile through sccache (`.github/actions/sccache`, the GitHub cache
+  backend) on top of `Swatinem/rust-cache`; the self-hosted runner skips sccache. The workspace
+  tests run under `cargo nextest` (installed with `taiki-e/install-action`) plus a separate
+  `cargo test --doc`, because nextest does not run doctests; without nextest `check-rust.sh`
+  falls back to `cargo test`. The jobs with `--test-threads` settings keep `cargo test`.
+- **Merge train.** `experimental` has no branch protection and GitHub's merge queue is not
+  available on this account, so ready pull requests land through a train: the `merge-train` script
+  of the Imperium Doctrine plugin merges their heads with `--no-ff` into a `train/<timestamp>`
+  branch, pushes it, waits for CI, then squash-merges the pull requests in order (bisecting a red
+  train) and deletes the branch. See that plugin's documentation for its use. This repository
+  provides the other half: `ci.yml` runs on every push to `train/**` with the **full** matrix (no
+  narrowing, all three operating systems and every specialised job), and a train push by
+  `Densetsu152637` sends the Windows legs to the `imperium-local` runner like the owner's same-repository
+  pull requests. Forks cannot push branches here, so no fork code reaches that runner through a train.
 
 ### Presence end-to-end (`presence-e2e.yml`)
 

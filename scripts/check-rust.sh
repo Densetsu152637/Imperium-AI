@@ -18,7 +18,20 @@ if [ -z "${IMPERIUM_LIMITED:-}" ]; then
   fi
 fi
 
+# IMPERIUM_RUST_PACKAGES (space-separated crate names, set by CI on a pull request) narrows clippy
+# and the tests to the changed packages and their dependents; empty means the whole workspace.
+# `lint` as the first argument runs only the formatting and clippy checks (CI's fast-fail job).
+scope=(--workspace)
+if [ -n "${IMPERIUM_RUST_PACKAGES:-}" ]; then
+  scope=()
+  for crate in $IMPERIUM_RUST_PACKAGES; do scope+=(-p "$crate"); done
+fi
+
 cargo fmt --all --check
+if [ "${1:-}" = lint ]; then
+  cargo clippy "${scope[@]}" --all-targets --locked -- -D warnings
+  exit 0
+fi
 
 # The test-only `test-host` feature of imperium-github (any API host) must not reach a shipped build.
 for package in imperium-core imperium-cli imperium-desktop; do
@@ -52,8 +65,14 @@ grep -qF 'imperium-web feature "test-support"' <<<"$tree" || {
   echo "cargo tree no longer lists imperium-web's test-support feature; fix the leak check." >&2
   exit 1
 }
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+cargo clippy "${scope[@]}" --all-targets --locked -- -D warnings
+# nextest does not run doctests, so they run on their own.
+if cargo nextest --version > /dev/null 2>&1; then
+  cargo nextest run "${scope[@]}" --locked --no-fail-fast
+  cargo test "${scope[@]}" --doc --locked
+else
+  cargo test "${scope[@]}" --locked
+fi
 
 # cargo test regenerates the protocol's TypeScript bindings; they must match what is checked in.
 generated=packages/protocol/src/generated

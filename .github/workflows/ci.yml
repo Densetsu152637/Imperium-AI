@@ -3,7 +3,8 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, experimental]
+    # train/** is the merge train's test branch (Doctrine's merge-train script): the full matrix.
+    branches: [main, experimental, 'train/**']
   merge_group:
 
 permissions:
@@ -34,6 +35,14 @@ jobs:
       base_green: ${{ steps.detect.outputs.base_green }}
       # false only for a docs-only change whose base passed CI; the build and test jobs gate on it.
       code: ${{ steps.detect.outputs.code }}
+      # What a pull request affects (scripts/ci/affected.py); everything else runs everything.
+      rust_affected: ${{ steps.affected.outputs.rust_affected }}
+      rust_packages: ${{ steps.affected.outputs.rust_packages }}
+      rust_script_worker: ${{ steps.affected.outputs.rust_script_worker }}
+      rust_limits: ${{ steps.affected.outputs.rust_limits }}
+      rust_confine: ${{ steps.affected.outputs.rust_confine }}
+      rust_sandbox: ${{ steps.affected.outputs.rust_sandbox }}
+      rust_dbus: ${{ steps.affected.outputs.rust_dbus }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,6 +55,7 @@ jobs:
           bash scripts/ci/test-detect-bootstrap.sh
           bash scripts/ci/test-gate.sh
           bash scripts/ci/test-check-nsis-hooks.sh
+          bash scripts/ci/test-affected.sh
       - id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -58,6 +68,13 @@ jobs:
         # presence answer, and the base commit's detect.sh and base-green.sh decide code, docs_only
         # and base_green, so a change cannot rewrite its own classification (detect-bootstrap.sh).
         run: bash scripts/ci/detect-bootstrap.sh
+      # Which Rust packages a pull request changes, with their dependents. Pushes (experimental,
+      # main, train/**), merge groups and any doubt run everything.
+      - id: affected
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DIFF_BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/affected.py
 
   docs:
     runs-on: ubuntu-latest
@@ -85,14 +102,36 @@ jobs:
         with:
           args: -color
 
-  rust:
+  # Fast-fail on pull requests: formatting and clippy on the affected packages, on one Linux
+  # runner, before the OS matrices start. Pushes skip it (the matrices run clippy anyway).
+  lint:
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: github.event_name == 'pull_request' && needs.detect.outputs.rust_affected == 'true' && needs.detect.outputs.code != 'false'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: bash scripts/ci/install-linux-deps.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/sccache
+      - run: bash scripts/check-rust.sh lint
+        env:
+          IMPERIUM_RUST_PACKAGES: ${{ needs.detect.outputs.rust_packages }}
+
+  rust:
+    needs: [detect, lint]
+    if: ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.rust_affected == 'true' && needs.detect.outputs.code == 'true' && (needs.lint.result == 'success' || needs.lint.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (matrix.os == 'windows-latest' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
+    runs-on: ${{ (matrix.os == 'windows-latest' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && github.actor == 'Densetsu152637'))) && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
     timeout-minutes: 70
     steps:
       # The hosted Linux runner's disk fills during the workspace build ("No space left on
@@ -112,6 +151,12 @@ jobs:
       - if: runner.os == 'Linux'
         run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/sccache
+      # cargo-nextest runs the workspace tests in parallel across test binaries; check-rust.sh
+      # falls back to `cargo test` without it and always runs the doctests with `cargo test --doc`.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest
       # The server image confines commands with Landlock inside a container: Docker's default
       # seccomp profile must let its calls through (see scripts/ci/landlock-docker-probe.sh).
       - if: runner.os == 'Linux'
@@ -128,6 +173,8 @@ jobs:
           # The real-browser tests (the proxy's, an `off` context's own proxy among them) use the
           # Chrome the hosted runners have installed, and fail rather than skip without it.
           IMPERIUM_REQUIRE_BROWSER: '1'
+          # Empty runs the whole workspace; on a pull request, the changed packages and their dependents.
+          IMPERIUM_RUST_PACKAGES: ${{ needs.detect.outputs.rust_packages }}
         run: bash scripts/check-rust.sh
 
   web:
@@ -200,7 +247,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ (matrix.os == 'windows-latest' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
+    runs-on: ${{ (matrix.os == 'windows-latest' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && github.actor == 'Densetsu152637'))) && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -257,13 +304,13 @@ jobs:
   # allowlist differs per architecture). The `rust` job runs the same tests with the workspace; this
   # job names them, adds the arm runner, and records the cold start and size measurements.
   script-worker:
-    needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    needs: [detect, lint]
+    if: ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.rust_script_worker == 'true' && needs.detect.outputs.code == 'true' && (needs.lint.result == 'success' || needs.lint.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ (matrix.os == 'windows-latest' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
+    runs-on: ${{ (matrix.os == 'windows-latest' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && github.actor == 'Densetsu152637'))) && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -274,6 +321,7 @@ jobs:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/sccache
       - name: Clippy
         run: cargo clippy --locked --all-targets -p imperium-script -p imperium-script-worker --features imperium-script-worker/test-support,imperium-script/test-support -- -D warnings
       - name: Tests
@@ -290,13 +338,13 @@ jobs:
   # measurements (a workspace build and a headless Chromium session) as MEASURE lines in the
   # step summary. The `rust` job runs the same tests without the subtree (the Linux fallback).
   limits:
-    needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    needs: [detect, lint]
+    if: ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.rust_limits == 'true' && needs.detect.outputs.code == 'true' && (needs.lint.result == 'success' || needs.lint.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (matrix.os == 'windows-latest' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
+    runs-on: ${{ (matrix.os == 'windows-latest' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && github.actor == 'Densetsu152637'))) && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -308,6 +356,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/sccache
       - name: Cap tests (delegated cgroup)
         if: runner.os == 'Linux'
         shell: bash
@@ -347,7 +396,7 @@ jobs:
   confine-24:
     name: confine (ubuntu-24.04)
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.rust_confine == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -358,6 +407,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/sccache
       - name: Install bubblewrap
         run: sudo timeout 300 apt-get -o Acquire::Retries=3 install -y --no-install-recommends bubblewrap
       - name: Confinement tests
@@ -369,7 +419,7 @@ jobs:
   # --unshare-user), where the `rust` job's 22.04 has 0.6. The suite must run here, not skip.
   sandbox-noble:
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.rust_sandbox == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -381,6 +431,7 @@ jobs:
           toolchain: stable
       - run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/sccache
       - name: Host facts
         shell: bash
         run: |
@@ -407,7 +458,7 @@ jobs:
   # bus at all (the fallback, which still starts once).
   limits-dbus:
     needs: detect
-    if: needs.detect.outputs.rust == 'true' && needs.detect.outputs.code == 'true'
+    if: needs.detect.outputs.rust_dbus == 'true' && needs.detect.outputs.code == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     steps:
@@ -419,6 +470,7 @@ jobs:
           toolchain: stable
       - run: bash scripts/ci/install-linux-deps.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/sccache
       - run: cargo build --locked -p imperium-core
       - run: bash scripts/ci/limits-dbus.sh
 
@@ -491,7 +543,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, source]
+    needs: [detect, docs, workflows, lint, rust, deny, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
