@@ -8,7 +8,8 @@
 //!
 //! A job holds a [`GpuJob`] for as long as it uses the GPU. The count is shared, so overlapping
 //! jobs switch once on the way in and restore once on the way out. A backend or clock-read
-//! failure is logged and never fails or delays a job.
+//! failure is logged and never fails a job. Starting the first job waits for the switch (up to
+//! 10 seconds when Afterburner is not running, the first time); stopping one never waits.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -128,16 +129,43 @@ struct State {
     jobs: usize,
     /// The compute profile is selected and the user's has not been restored yet.
     switched: bool,
+    /// Selecting the compute profile failed for the jobs running now; not retried until the
+    /// count has been back at zero, so a hung backend costs one timeout per busy period.
+    compute_failed: bool,
+    /// Restores queued on the blocking pool that have not finished.
+    pending: usize,
     /// The last clock reading above the ceiling, for status.
     last_warning: Option<u32>,
 }
 
+impl State {
+    /// Which profile the backend has to be asked for to match the job count, if any:
+    /// `Some(true)` for the compute profile, `Some(false)` for the user's.
+    fn wanted_switch(&self) -> Option<bool> {
+        let want_compute = self.jobs > 0;
+        if self.switched == want_compute || (want_compute && self.compute_failed) {
+            None
+        } else {
+            Some(want_compute)
+        }
+    }
+}
+
 /// Counts GPU jobs and switches profiles on the first start and the last stop.
+///
+/// The job count is updated synchronously under `state`, which is never held across a backend or
+/// `nvidia-smi` call. The slow calls run under `order` instead, by [`GpuProfiles::reconcile`],
+/// which always drives the backend to whatever the count says *now*. Every count change is
+/// followed by a reconcile, and reconciles are serialized, so the last one to run sees the final
+/// count: a quick acquire-release-acquire cannot leave the user's profile selected over a running
+/// job, whatever order the (possibly off-thread) switches happen in.
 pub struct GpuProfiles {
     settings: GpuSettings,
     backend: Box<dyn ProfileBackend>,
     clocks: Box<dyn ClockReader>,
     state: Mutex<State>,
+    /// Serializes backend calls.
+    order: Mutex<()>,
 }
 
 impl fmt::Debug for GpuProfiles {
@@ -176,6 +204,7 @@ impl GpuProfiles {
             backend,
             clocks,
             state: Mutex::new(State::default()),
+            order: Mutex::new(()),
         })
     }
 
@@ -198,45 +227,80 @@ impl GpuProfiles {
         self.state().switched
     }
 
+    /// Whether no restore queued by a stopping job is still waiting for the backend.
+    pub fn settled(&self) -> bool {
+        self.state().pending == 0
+    }
+
     /// The clock (MHz) that last read above `max_clock_mhz`, if the latest reading did.
     pub fn last_warning(&self) -> Option<u32> {
         self.state().last_warning
     }
 
-    /// Registers a GPU job. On the first one, selects the compute profile (blocking for at most
-    /// [`SWITCH_TIMEOUT`]; call from a blocking context). Hold the result while the job runs.
+    /// Registers a GPU job. While switching is on, this waits for the compute profile to be
+    /// selected and for one `nvidia-smi` reading, each for at most [`SWITCH_TIMEOUT`] (the first
+    /// switch can take that long when Afterburner is not running); call from a blocking context.
+    /// Hold the result while the job runs.
     pub fn acquire(self: &Arc<Self>) -> GpuJob {
-        let mut state = self.state();
-        state.jobs += 1;
-        if self.settings.switching() {
-            if state.jobs == 1 && !state.switched {
-                self.switch(&mut state);
-            }
-            self.read_clocks(&mut state);
+        let switching = self.settings.switching();
+        {
+            let mut state = self.state();
+            state.jobs += 1;
+        }
+        if switching {
+            self.reconcile();
+            self.read_clocks();
         }
         GpuJob {
             profiles: Arc::clone(self),
         }
     }
 
-    fn switch(&self, state: &mut State) {
-        let profile = self.settings.compute_profile.unwrap_or_default();
-        match self.backend.select(profile) {
-            Ok(()) => {
-                state.switched = true;
-                tracing::info!(profile, "selected the GPU compute profile");
-            }
-            Err(error) => {
-                tracing::warn!(profile, %error, "could not select the GPU compute profile");
+    /// Selects whichever profile the job count calls for, until the backend matches it or fails.
+    /// Blocks for at most [`SWITCH_TIMEOUT`] per backend call, and waits for any switch already
+    /// running.
+    fn reconcile(&self) {
+        let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let Some(compute) = self.state().wanted_switch() else {
+                return;
+            };
+            let (profile, what) = if compute {
+                (
+                    self.settings.compute_profile.unwrap_or_default(),
+                    "the GPU compute profile",
+                )
+            } else {
+                (
+                    self.settings.restore_profile.unwrap_or_default(),
+                    "the user's GPU profile",
+                )
+            };
+            // No lock on `state` here: the call can take the whole timeout.
+            match self.backend.select(profile) {
+                Ok(()) => {
+                    self.state().switched = compute;
+                    tracing::info!(profile, "selected {what}");
+                }
+                Err(error) => {
+                    if compute {
+                        // Not retried for these jobs. A failed restore stays `switched`, so the
+                        // next last stop retries it.
+                        self.state().compute_failed = true;
+                    }
+                    tracing::warn!(profile, %error, "could not select {what}");
+                    return;
+                }
             }
         }
     }
 
     /// Reads the clocks before a job and warns when they are above the ceiling.
-    fn read_clocks(&self, state: &mut State) {
+    fn read_clocks(&self) {
         let reading = self.clocks.max_graphics_mhz();
-        state.last_warning = above(reading, self.settings.max_clock_mhz);
-        if let Some(mhz) = state.last_warning {
+        let warning = above(reading, self.settings.max_clock_mhz);
+        self.state().last_warning = warning;
+        if let Some(mhz) = warning {
             tracing::warn!(
                 mhz,
                 ceiling = ?self.settings.max_clock_mhz,
@@ -245,26 +309,41 @@ impl GpuProfiles {
         }
     }
 
-    fn release(&self) {
-        let mut state = self.state();
-        state.jobs = state.jobs.saturating_sub(1);
-        if state.jobs == 0 && state.switched {
-            let profile = self.settings.restore_profile.unwrap_or_default();
-            match self.backend.select(profile) {
-                Ok(()) => {
-                    state.switched = false;
-                    tracing::info!(profile, "restored the user's GPU profile");
-                }
-                Err(error) => {
-                    // Keep `switched`, so the next job's start does not hide the failure.
-                    tracing::warn!(profile, %error, "could not restore the user's GPU profile");
-                }
+    /// Counts a job out and, when that was the last one, restores the user's profile: on the
+    /// runtime's blocking pool when there is one (the caller is usually an async task that a
+    /// hung backend must not stall), else right here.
+    fn release(self: &Arc<Self>) {
+        let queue = {
+            let mut state = self.state();
+            state.jobs = state.jobs.saturating_sub(1);
+            if state.jobs == 0 {
+                state.compute_failed = false;
             }
+            let queue = self.settings.switching() && state.wanted_switch().is_some();
+            if queue {
+                state.pending += 1;
+            }
+            queue
+        };
+        if !queue {
+            return;
+        }
+        let profiles = Arc::clone(self);
+        let restore = move || {
+            profiles.reconcile();
+            profiles.state().pending -= 1;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                drop(handle.spawn_blocking(restore));
+            }
+            Err(_) => restore(),
         }
     }
 }
 
-/// A GPU job's hold on the compute profile; dropping it is the job stopping.
+/// A GPU job's hold on the compute profile; dropping it is the job stopping. Dropping never waits
+/// for the backend inside a tokio runtime; the restore runs on the blocking pool.
 #[derive(Debug)]
 pub struct GpuJob {
     profiles: Arc<GpuProfiles>,
@@ -570,6 +649,137 @@ mod tests {
         }
     }
 
+    /// Waits for restores that stopping jobs queued on the blocking pool.
+    async fn settle(p: &GpuProfiles) {
+        for _ in 0..1000 {
+            if p.settled() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("queued profile switches did not finish");
+    }
+
+    /// A backend whose `select` waits until the gate is open, to stand in for a hung Afterburner.
+    #[derive(Debug)]
+    struct Gated {
+        calls: Mutex<Vec<u8>>,
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+        entered: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Gated {
+        fn new() -> Arc<Self> {
+            Arc::new(Gated {
+                calls: Mutex::new(Vec::new()),
+                open: Mutex::new(true),
+                opened: std::sync::Condvar::new(),
+                entered: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn set_open(&self, open: bool) {
+            *self.open.lock().unwrap() = open;
+            self.opened.notify_all();
+        }
+
+        fn entered(&self) -> usize {
+            self.entered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn calls(&self) -> Vec<u8> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl ProfileBackend for Arc<Gated> {
+        fn select(&self, profile: u8) -> Result<(), String> {
+            self.entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+            self.calls.lock().unwrap().push(profile);
+            Ok(())
+        }
+    }
+
+    fn gated_profiles() -> (Arc<GpuProfiles>, Arc<Gated>) {
+        let gate = Gated::new();
+        let p = GpuProfiles::new(
+            settings(true),
+            Box::new(Arc::clone(&gate)),
+            Box::new(Clock(None)),
+        );
+        (p, gate)
+    }
+
+    async fn entered(gate: &Gated, count: usize) {
+        for _ in 0..1000 {
+            if gate.entered() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the backend was not called {count} times");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_backend_does_not_block_a_job_drop_on_a_current_thread_runtime() {
+        let (p, gate) = gated_profiles();
+        let job = p.acquire();
+        gate.set_open(false);
+        let started = Instant::now();
+        drop(job);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "drop waited for the backend"
+        );
+        assert_eq!(p.jobs(), 0, "the count is decremented before the switch");
+        entered(&gate, 2).await;
+        assert!(!p.settled(), "the restore is still waiting on the backend");
+        gate.set_open(true);
+        settle(&p).await;
+        assert_eq!(gate.calls(), [1, 3]);
+        assert!(!p.compute_selected());
+    }
+
+    #[tokio::test]
+    async fn a_job_started_while_a_restore_is_pending_ends_on_the_compute_profile() {
+        let (p, gate) = gated_profiles();
+        let job = p.acquire();
+        gate.set_open(false);
+        drop(job);
+        entered(&gate, 2).await;
+        // The restore to profile 3 is stuck in the backend; a new job arrives meanwhile.
+        let again = {
+            let p = Arc::clone(&p);
+            tokio::task::spawn_blocking(move || p.acquire())
+        };
+        gate.set_open(true);
+        let job = again.await.unwrap();
+        settle(&p).await;
+        assert_eq!(gate.calls(), [1, 3, 1], "restored, then back to compute");
+        assert!(p.compute_selected());
+        assert_eq!(p.jobs(), 1);
+        drop(job);
+        settle(&p).await;
+        assert_eq!(gate.calls(), [1, 3, 1, 3]);
+    }
+
+    #[test]
+    fn acquire_release_acquire_ends_on_the_compute_profile() {
+        let (p, fake) = profiles(settings(true), None);
+        drop(p.acquire());
+        let job = p.acquire();
+        assert_eq!(calls(&fake), [1, 3, 1]);
+        assert!(p.compute_selected());
+        drop(job);
+        assert_eq!(calls(&fake), [1, 3, 1, 3]);
+    }
+
     #[tokio::test]
     async fn a_gpu_model_server_holds_the_compute_profile_while_it_lives() {
         let (p, fake) = profiles(settings(true), None);
@@ -579,8 +789,10 @@ mod tests {
         let b = launcher.launch(&launch_spec(false)).await.unwrap();
         assert_eq!((p.jobs(), calls(&fake)), (2, vec![1]));
         drop(a);
+        settle(&p).await;
         assert_eq!(calls(&fake), [1]);
         drop(b);
+        settle(&p).await;
         assert_eq!((p.jobs(), calls(&fake)), (0, vec![1, 3]));
     }
 
@@ -595,6 +807,7 @@ mod tests {
         let failing =
             GpuAccountingLauncher::new(Arc::new(FakeLauncher { fail: true }), Arc::clone(&p));
         assert!(failing.launch(&launch_spec(false)).await.is_err());
+        settle(&p).await;
         assert_eq!(
             (p.jobs(), calls(&fake)),
             (0, vec![1, 3]),

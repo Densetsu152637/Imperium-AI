@@ -3168,12 +3168,35 @@ pub struct GpuSettings {
     pub afterburner_path: PathBuf,
     /// The saved profile (1 to 5) to select while the GPU is in use: the user's stock or
     /// otherwise compute-stable one. Unset keeps switching off.
+    #[serde(deserialize_with = "deserialize_profile")]
     pub compute_profile: Option<u8>,
     /// The saved profile (1 to 5) to select when the last GPU job stops: the user's own. Unset
     /// keeps switching off, so Imperium never leaves the GPU on a profile it cannot undo.
+    #[serde(deserialize_with = "deserialize_profile")]
     pub restore_profile: Option<u8>,
     /// Highest graphics clock (MHz) `nvidia-smi` may report before a job's start is warned about.
     pub max_clock_mhz: Option<u32>,
+}
+
+/// Reads a saved-profile number, refusing anything outside [`GPU_PROFILE_SLOTS`] with a message
+/// that names the range (a bare `u8` would fail the whole config with "expected u8" for 300).
+fn deserialize_profile<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<i64>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(n) => u8::try_from(n)
+            .ok()
+            .filter(|p| GPU_PROFILE_SLOTS.contains(p))
+            .map(Some)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "gpu profile {n} is not a saved profile; use a number from 1 to 5"
+                ))
+            }),
+    }
 }
 
 impl Default for GpuSettings {

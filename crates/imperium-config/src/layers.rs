@@ -1258,16 +1258,26 @@ compute_profile = 1
             )
             .switching()
         );
-        assert!(
-            !load(
-                "[gpu]
+        // An out-of-range number is a clear config error, not a silent no-op.
+        for bad in ["6", "0", "300", "-1"] {
+            let error = Config::from_layers([
+                Layer::defaults(),
+                layer(
+                    Source::User("c.toml".into()),
+                    &format!(
+                        "[gpu]
 enabled = true
 compute_profile = 1
-restore_profile = 6
+restore_profile = {bad}
 "
-            )
-            .switching()
-        );
+                    ),
+                ),
+            ])
+            .settings()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("from 1 to 5"), "{bad}: {error}");
+        }
         let on = load(
             "[gpu]
 enabled = true

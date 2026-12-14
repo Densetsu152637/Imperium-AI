@@ -43,11 +43,21 @@ while any GPU job runs and the user's **own profile** when the last one stops.
 
 ## Failure handling
 
-- A failed select or clock read is logged and never fails or delays a job.
+- A failed select or clock read is logged and never fails a job.
+- Starting the first job waits for the compute profile to be selected, so a model never loads on
+  the old one. That wait is bounded by the 10 s select timeout: when Afterburner is not running
+  (or hangs), the first start can take up to 10 s before the job continues on the old profile,
+  and a clock read adds up to 10 s more. A failed compute switch is not retried until the job
+  count has been back at zero, so this costs at most once per busy period.
+- Stopping a job never waits: the count is decremented at once and the restore runs on the
+  runtime's blocking pool (inline outside a runtime).
 - A failed compute switch leaves `switched` false, so nothing is "restored".
 - A failed restore keeps `switched` true; the next last-stop retries it.
-- The select call blocks (bounded) under the state lock so switches stay ordered; the launcher
-  runs it with `spawn_blocking`.
+- Backend calls are serialized by a separate lock and never run under the state lock. Each
+  count change is followed by a reconcile that drives the backend to what the count says at that
+  moment, so a job started while a restore is pending ends on the compute profile. The launcher
+  runs the acquire with `spawn_blocking`.
+- `compute_profile` and `restore_profile` outside 1 to 5 are a config error naming the range.
 
 ## Not in this slice
 

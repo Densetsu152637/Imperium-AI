@@ -216,7 +216,7 @@ pub static SETTINGS: &[SettingDef] = &[
     live(def("limits.watchdog.reserve_mb", "Watchdog reserve (MiB)", STRING, "Free memory the watchdog keeps: auto (8% of RAM, at least 2 GiB) or a number of MiB.")),
     def("hardware.vram_mb", "VRAM override (MB)", Integer, "Overrides the probed GPU memory; empty uses the probe."),
     def("hardware.ram_mb", "RAM override (MB)", Integer, "Overrides the probed system memory; empty uses the probe."),
-    def("gpu.enabled", "GPU compute profile", Bool, "While a local model, training run or media job uses the GPU, select the saved compute profile; select your own again when the last stops. Imperium only selects saved profiles; it never changes clocks."),
+    def("gpu.enabled", "GPU compute profile", Bool, "While a local model, training run or media job uses the GPU, select the saved compute profile; select your own again when the last stops. Imperium only selects saved profiles; it never changes clocks. If Afterburner is not running, the first job can wait up to 10 seconds for the switch."),
     choice("gpu.backend", "GPU profile backend", &["afterburner"], "The program that selects the saved profile."),
     def("gpu.afterburner_path", "Afterburner executable", PathKind, "MSIAfterburner.exe, started with -ProfileN."),
     def("gpu.compute_profile", "Compute profile (1-5)", Integer, "The saved profile to use while the GPU computes, such as one at stock clocks. Unset keeps switching off."),
