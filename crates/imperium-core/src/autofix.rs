@@ -20,6 +20,8 @@ use crate::DaemonState;
 pub(crate) mod conflict;
 mod deliver;
 mod fix;
+#[cfg(test)]
+mod git_fixture;
 mod poll;
 mod prompt;
 pub(crate) mod review;
@@ -30,7 +32,7 @@ pub use prompt::{ci_config_paths, ci_prompt, push_approval};
 
 pub(crate) use deliver::{Delivered, Delivery, deliver};
 pub(crate) use fix::fix_ci_options;
-pub(crate) use poll::{ListFailures, poll_watched, start};
+pub(crate) use poll::start;
 pub(crate) use prompt::{DATA_MARK, is_invisible, neutralise, nonce, replace_marker};
 pub(crate) use targets::{
     check_fetch_target, check_push_target, prepare_worktree, repository_allows,

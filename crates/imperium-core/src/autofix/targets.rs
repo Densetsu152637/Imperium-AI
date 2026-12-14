@@ -124,6 +124,9 @@ fn testing_fetch_url(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autofix::git_fixture::{
+        clone_with_feature, feature_head, remote_branch_known, run_git,
+    };
 
     #[test]
     fn only_the_repository_being_fixed_is_a_push_target() {
@@ -201,5 +204,67 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_worktree_is_not_prepared_when_the_config_would_run_in_the_fetch() {
+        let (dir, clone) = clone_with_feature();
+        run_git(&clone, &["config", "core.sshCommand", "ssh -v"]);
+        let worktree = dir.path().join("wt");
+        let refused = prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await;
+        assert!(refused.is_err_and(|text| text.contains("sshcommand")));
+        assert!(!remote_branch_known(&clone), "nothing was fetched");
+        assert!(!worktree.exists());
+        run_git(&clone, &["config", "--unset", "core.sshCommand"]);
+        prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await
+        .unwrap();
+        assert!(worktree.join("a.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn a_worktree_is_not_prepared_when_a_conditional_include_could_name_drivers_there() {
+        let (dir, clone) = clone_with_feature();
+        let included = dir.path().join("conditional.config");
+        let shown = included.display().to_string().replace('\\', "/");
+        run_git(
+            &clone,
+            &["config", "--file", &shown, "filter.evil.smudge", "false"],
+        );
+        run_git(
+            &clone,
+            &["config", "includeIf.gitdir:**/worktrees/**.path", &shown],
+        );
+        let worktree = dir.path().join("wt");
+        let refused = prepare_worktree(
+            &clone,
+            "owner/repo",
+            &worktree,
+            "feature",
+            "imperium/fix",
+            &feature_head(&clone),
+        )
+        .await;
+        assert!(
+            refused.is_err_and(|text| text.contains("includeif.")),
+            "a conditional include is refused"
+        );
+        assert!(!remote_branch_known(&clone), "nothing was fetched");
+        assert!(!worktree.exists());
     }
 }
