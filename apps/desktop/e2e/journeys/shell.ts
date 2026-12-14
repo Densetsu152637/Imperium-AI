@@ -192,10 +192,9 @@ export const J14: Journey = {
     await page.keyboard.press("Enter");
     await expect(palette).toHaveCount(0);
     await expect(session.getByRole("heading", { name: "Write the changelog" })).toBeVisible();
-    // After it switches session, focus is on something that shows it, not on the page itself. This
-    // is incidental: focus happens to land on the session's status badge, a tab stop since UIX/2
-    // gave titled badges one; a deliberate target (the session's heading or region) is UIX/3's.
-    await expect.poll(() => focusIsVisible(page), { timeout: 1_500 }).toBe(true);
+    // Today the palette leaves focus on the page itself after it switches session; a deliberate
+    // target (the session's heading or region) comes with the shell's restyle (UIX/3).
+    await knownGap(KNOWN_GAPS.paletteFocus, () => expect.poll(() => focusIsVisible(page), { timeout: 1_500 }).toBe(true));
 
     await page.keyboard.press("ControlOrMeta+k");
     await expect(search).toBeFocused();

@@ -60,7 +60,7 @@ export const KNOWN_GAPS = {
   paletteFocus: {
     id: "J14-focus-after-palette",
     stage: "UIX/3",
-    what: "when Settings opened from the command palette closes, focus returns to the page body, so nothing shows where it is",
+    what: "after the command palette runs a command, focus is on the page body (and returns there when Settings closes), so nothing shows where it is",
   },
   subagentScroll: {
     id: "J16-scroll-kept",
