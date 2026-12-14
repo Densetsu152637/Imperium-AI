@@ -362,7 +362,11 @@ impl Context {
         let reply = match request {
             Request::Spawn => match self.spawn(&mut shared) {
                 Ok(line) => line,
-                Err(code) => format!("err spawn {code}\n"),
+                Err((code, message)) => {
+                    // One line: the reply protocol is line based.
+                    let message = message.replace(['\r', '\n'], " ");
+                    format!("err spawn {code} {message}\n")
+                }
             },
             Request::Arm(id) => match self.arm(&mut shared, *id) {
                 Ok(()) => "ok arm\n".to_owned(),
@@ -381,11 +385,11 @@ impl Context {
             .map_err(|_| "the front stopped reading its replies".to_string())
     }
 
-    fn spawn(&self, shared: &mut Shared) -> Result<String, i32> {
+    fn spawn(&self, shared: &mut Shared) -> Result<String, (i32, String)> {
         if shared.workers.len() >= MAX_LIVE {
-            return Err(-1);
+            return Err((-1, "too many live workers".to_owned()));
         }
-        let code = |error: io::Error| error.raw_os_error().unwrap_or(-1);
+        let code = |error: io::Error| (error.raw_os_error().unwrap_or(-1), error.to_string());
         let config = &self.config;
         let limits = &config.limits;
         let (stdin_read, stdin_write) = pipe_pair().map_err(code)?;
@@ -438,7 +442,7 @@ impl Context {
         });
         let Ok((stdin, stdout)) = handed else {
             worker.kill("killed");
-            return Err(-2);
+            return Err((-2, "cannot hand the pipes to the front".to_owned()));
         };
         let id = shared.next_id;
         shared.next_id += 1;
