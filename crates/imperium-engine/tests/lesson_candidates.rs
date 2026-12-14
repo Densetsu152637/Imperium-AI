@@ -101,6 +101,29 @@ fn start_with(
     pre_approved: Vec<String>,
     plan: bool,
 ) -> Session {
+    start_full(
+        url,
+        work,
+        data,
+        policy,
+        environment,
+        pre_approved,
+        plan,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_full(
+    url: &str,
+    work: &std::path::Path,
+    data: &std::path::Path,
+    policy: WritePolicy,
+    environment: Option<EnvironmentMemory>,
+    pre_approved: Vec<String>,
+    plan: bool,
+    resume: bool,
+) -> Session {
     let workspace = Workspace::new(work).unwrap();
     if plan {
         workspace
@@ -150,7 +173,7 @@ fn start_with(
         enforce: imperium_config::Enforce::Warn,
         pre_approved,
         launcher: None,
-        resume: false,
+        resume,
         resume_policy: imperium_engine::default_resume_policy(),
         instructions: None,
         personality: None,
@@ -455,4 +478,29 @@ async fn the_status_returns_to_idle_once_the_lesson_is_answered() {
         status = session.status().0;
     }
     assert_eq!(status, SessionStatus::Idle);
+}
+
+#[tokio::test]
+async fn an_answered_lesson_request_does_not_leave_the_session_asking_after_a_restart() {
+    let url = serve().await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = start(&url, work.path(), data.path(), WritePolicy::Ask);
+    let (asked, _) = drive(&session, PermissionDecision::Deny, true).await;
+    assert_eq!(asked.len(), 1);
+    assert_ne!(session.status().0, SessionStatus::NeedsAttention);
+    drop(session);
+
+    // The journal replays the request and its end; nothing is pending.
+    let resumed = start_full(
+        &url,
+        work.path(),
+        data.path(),
+        WritePolicy::Ask,
+        None,
+        Vec::new(),
+        false,
+        true,
+    );
+    assert_ne!(resumed.status().0, SessionStatus::NeedsAttention);
 }
