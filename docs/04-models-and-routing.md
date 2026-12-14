@@ -985,11 +985,17 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   other loaded models, on the current budget (free VRAM plus what the model already holds). If
   that puts every layer on the GPU, or at least a quarter more layers than it runs with, and
   the KV pool does not shrink, the model is upgraded: new calls wait (*making room*) while its
-  running calls drain, for at most 60 s (then the upgrade is put off for a minute); its saved
-  slots are written as for any restart, the server restarts with the new `--n-gpu-layers` and
-  the same other arguments, and the slots are restored, so callers see a short delay and never
-  an error. A start the server refuses (out of memory) goes back to the old layer count. At most
-  one upgrade per model per 5 minutes; nothing is planned while a load or unload is in flight or
+  running calls drain, for at most 60 s (calls that outlive it end the attempt: new calls are
+  served again and the next one waits the 5 minute cooldown, doubled for each failed drain in a
+  row, up to 30 minutes); its saved slots are written as for any restart, the server restarts
+  with the new `--n-gpu-layers` and the same other arguments, and the slots are restored.
+  Callers wait during the drain and the restart (bounded by `max_wait_s`) rather than being
+  refused. The fit is checked again just before the restart, with the free VRAM then: if the
+  extra layers no longer fit (another model loaded, other programs took the memory) or a call
+  waits to load a model, the upgrade is called off, the model keeps running as it is, and the
+  attempt counts toward the cooldown. A start the server refuses (out of memory) goes back to
+  the old layer count. The vision projector (`--mmproj`) counts in the model's memory need.
+  At most one upgrade per model per 5 minutes; nothing is planned while a load or unload is in flight or
   a call waits for a model to load; layers are never moved off the GPU by it (eviction, the
   budget and the pool governor own that). Each upgrade is logged with the old and new layer
   counts and the reason (`vram_freed`), reported as a `promote` move, and `LoadedStatus` shows

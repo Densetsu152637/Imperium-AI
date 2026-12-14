@@ -16,7 +16,8 @@ use imperium_local::hardware::{Gpu, Hardware};
 use imperium_local::residency::{Action, Reason};
 use imperium_local::scan::{Format, LocalModel};
 use imperium_local::supervisor::{
-    LaunchFuture, LaunchSpec, Launcher, Runtimes, Server, StopFuture, Supervisor,
+    LaunchFuture, LaunchSpec, Launcher, Runtimes, Server, SlotFuture, SlotTransfer, StopFuture,
+    Supervisor,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -33,6 +34,8 @@ struct Log {
     /// Launches asking for more than this many layers fail, as an out-of-memory start does.
     refuse_above: Mutex<Option<u32>>,
     refused_all: AtomicBool,
+    /// In order: `save <model> <file>` and `restore <model> <file>` of slots.
+    slot_ops: Mutex<Vec<String>>,
 }
 
 impl Log {
@@ -44,6 +47,8 @@ impl Log {
 #[derive(Debug)]
 struct FakeLauncher {
     log: Arc<Log>,
+    /// Where slots are saved; none: they are not.
+    slots: Option<tempfile::TempDir>,
 }
 
 struct Running {
@@ -58,6 +63,26 @@ impl Server for Running {
 
     fn stop(&self) -> StopFuture<'_> {
         Box::pin(async move { lock(&self.log.stopped).push(self.model.clone()) })
+    }
+
+    fn save_slot<'a>(&'a self, _slot: u32, file: &'a str) -> SlotFuture<'a> {
+        Box::pin(async move {
+            lock(&self.log.slot_ops).push(format!("save {} {file}", self.model));
+            Ok(SlotTransfer {
+                tokens: 10,
+                bytes: 1024,
+            })
+        })
+    }
+
+    fn restore_slot<'a>(&'a self, _slot: u32, file: &'a str) -> SlotFuture<'a> {
+        Box::pin(async move {
+            lock(&self.log.slot_ops).push(format!("restore {} {file}", self.model));
+            Ok(SlotTransfer {
+                tokens: 10,
+                bytes: 1024,
+            })
+        })
     }
 }
 
@@ -81,6 +106,10 @@ impl Launcher for FakeLauncher {
             }) as Box<dyn Server>)
         })
     }
+
+    fn slot_dir(&self) -> Option<PathBuf> {
+        self.slots.as_ref().map(|dir| dir.path().to_path_buf())
+    }
 }
 
 /// A 6 GiB model of 8 layers.
@@ -103,7 +132,7 @@ fn model(id: &str) -> LocalModel {
     }
 }
 
-fn settings(gpu_rebalance: bool) -> LlamaCppSettings {
+fn settings(gpu_rebalance: bool, swap_cache_mb: u64) -> LlamaCppSettings {
     LlamaCppSettings {
         backend: "auto".into(),
         custom_path: None,
@@ -122,7 +151,7 @@ fn settings(gpu_rebalance: bool) -> LlamaCppSettings {
         models: BTreeMap::new(),
         ram_headroom_mb: 0,
         cache_ram_mb: 0,
-        swap_cache_mb: 0,
+        swap_cache_mb,
         min_residency_s: 0,
         max_swaps_per_min: 100,
         swap_gain: 2.0,
@@ -134,6 +163,16 @@ fn settings(gpu_rebalance: bool) -> LlamaCppSettings {
 
 /// A supervisor with one model on a GPU of `vram_gib`, with plenty of RAM for the rest.
 fn start(vram_gib: u64, gpu_rebalance: bool) -> (Arc<Supervisor>, Arc<Log>) {
+    start_with(vec![model("a")], vram_gib, gpu_rebalance, false)
+}
+
+/// A supervisor serving `models`, with slots saved to a folder when `slots`.
+fn start_with(
+    models: Vec<LocalModel>,
+    vram_gib: u64,
+    gpu_rebalance: bool,
+    slots: bool,
+) -> (Arc<Supervisor>, Arc<Log>) {
     let log = Arc::new(Log::default());
     let hardware = Hardware {
         gpus: vec![Gpu {
@@ -152,10 +191,11 @@ fn start(vram_gib: u64, gpu_rebalance: bool) -> (Arc<Supervisor>, Arc<Log>) {
     };
     let launcher = Arc::new(FakeLauncher {
         log: Arc::clone(&log),
+        slots: slots.then(|| tempfile::tempdir().unwrap()),
     });
     let supervisor = Supervisor::start(
-        vec![model("a")],
-        settings(gpu_rebalance),
+        models,
+        settings(gpu_rebalance, if slots { 1024 } else { 0 }),
         Runtimes::default(),
         &hardware,
         launcher,
@@ -188,7 +228,12 @@ fn on_gpu(supervisor: &Supervisor) -> u32 {
 }
 
 async fn partly_loaded(vram_gib: u64) -> (Arc<Supervisor>, Arc<Log>, u32) {
-    let (supervisor, log) = start(vram_gib, true);
+    started_partly(start(vram_gib, true)).await
+}
+
+async fn started_partly(
+    (supervisor, log): (Arc<Supervisor>, Arc<Log>),
+) -> (Arc<Supervisor>, Arc<Log>, u32) {
     drop(supervisor.acquire("a", "s/root").await.unwrap());
     let layers = on_gpu(&supervisor);
     assert!(
@@ -314,4 +359,145 @@ async fn an_idle_model_that_already_has_every_layer_on_the_gpu_is_left_alone() {
     free_vram(&supervisor, 40).await;
     assert!(supervisor.rebalance_gpu().await.is_empty());
     assert_eq!(log.layers().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_that_do_not_drain_put_the_upgrade_off_for_the_cooldown_and_then_longer() {
+    let (supervisor, log, before) = partly_loaded(4).await;
+    let _one = supervisor.acquire("a", "s/one").await.unwrap();
+    free_vram(&supervisor, 32).await;
+    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+
+    // The call outlives the drain: the upgrade is given up and new calls are served again.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(supervisor.rebalance_gpu().await.is_empty());
+    let _two = tokio::time::timeout(Duration::from_secs(1), supervisor.acquire("a", "s/two"))
+        .await
+        .expect("admission is restored once the drain is given up")
+        .unwrap();
+    assert_eq!(log.layers(), vec![before]);
+
+    // Not tried again after a minute, nor before the whole cooldown has passed.
+    tokio::time::advance(Duration::from_secs(4 * 60)).await;
+    assert!(supervisor.rebalance_gpu().await.is_empty(), "inside the cooldown");
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(supervisor.rebalance_gpu().await.len(), 1, "after it");
+
+    // Failing again doubles the wait.
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(supervisor.rebalance_gpu().await.is_empty());
+    tokio::time::advance(Duration::from_secs(9 * 60)).await;
+    assert!(supervisor.rebalance_gpu().await.is_empty(), "inside the doubled cooldown");
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(supervisor.rebalance_gpu().await.len(), 1, "after it");
+    assert_eq!(log.layers(), vec![before], "the model never restarted");
+}
+
+#[tokio::test]
+async fn an_upgrade_is_called_off_when_the_memory_is_gone_by_the_time_the_calls_drain() {
+    let (supervisor, log, before) = partly_loaded(4).await;
+    let running = supervisor.acquire("a", "s/one").await.unwrap();
+    free_vram(&supervisor, 32).await;
+    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    let waiting = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move { supervisor.acquire("a", "s/two").await.map(drop) })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished());
+
+    // Something else takes the memory while the calls drain.
+    free_vram(&supervisor, 3).await;
+    drop(running);
+    supervisor.rebalance_gpu().await;
+
+    // No restart, not fewer layers: the model runs as it did, and the waiting call is served.
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the waiting call is released")
+        .unwrap()
+        .unwrap();
+    assert_eq!(log.layers(), vec![before]);
+    assert!(lock(&log.stopped).is_empty());
+    assert_eq!(on_gpu(&supervisor), before);
+
+    // It counts as an attempt: the memory coming back does not start another at once.
+    free_vram(&supervisor, 32).await;
+    assert!(supervisor.rebalance_gpu().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_settings_change_while_the_calls_drain_does_not_strand_the_waiting_calls() {
+    let (supervisor, log, before) = partly_loaded(4).await;
+    let running = supervisor.acquire("a", "s/one").await.unwrap();
+    free_vram(&supervisor, 32).await;
+    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    let waiting = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move { supervisor.acquire("a", "s/two").await.map(drop) })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    supervisor.set_model_settings(BTreeMap::new());
+    drop(running);
+    supervisor.rebalance_gpu().await;
+
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the waiting call is not left spinning")
+        .unwrap()
+        .unwrap();
+    assert_eq!(log.layers(), vec![before, 999]);
+    assert!(supervisor.loaded()[0].all_layers_on_gpu);
+}
+
+#[tokio::test]
+async fn saved_slots_come_back_after_an_upgrade() {
+    let (supervisor, log, _) = started_partly(start_with(vec![model("a")], 4, true, true)).await;
+    let _turn = supervisor.attach("a", "s/root");
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+
+    free_vram(&supervisor, 32).await;
+    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    assert!(supervisor.loaded()[0].all_layers_on_gpu);
+    assert_eq!(
+        lock(&log.slot_ops).len(),
+        1,
+        "the slot is saved before the restart: {:?}",
+        lock(&log.slot_ops)
+    );
+    assert!(lock(&log.slot_ops)[0].starts_with("save a "));
+
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    let ops = lock(&log.slot_ops).clone();
+    assert_eq!(ops.len(), 2, "{ops:?}");
+    assert!(ops[1].starts_with("restore a "), "{ops:?}");
+    assert_eq!(ops[0].split(' ').nth(2), ops[1].split(' ').nth(2), "the same file");
+}
+
+#[tokio::test]
+async fn the_vision_projector_counts_against_the_vram_an_upgrade_may_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let projector = dir.path().join("mmproj-a-BF16.gguf");
+    std::fs::File::create(&projector)
+        .unwrap()
+        .set_len(2 * GIB)
+        .unwrap();
+    let to_layers = |with: bool| {
+        let projector = projector.clone();
+        async move {
+            let mut a = model("a");
+            a.mmproj = with.then_some(projector);
+            let (supervisor, _, _) = started_partly(start_with(vec![a], 5, true, false)).await;
+            free_vram(&supervisor, 8).await;
+            let upgrades = supervisor.rebalance_gpu().await;
+            assert_eq!(upgrades.len(), 1, "with: {with}");
+            (upgrades[0].to_layers, supervisor.loaded()[0].vram_bytes)
+        }
+    };
+    let (plain, _) = to_layers(false).await;
+    let (seeing, vram) = to_layers(true).await;
+    assert_eq!(plain, 8, "without a projector everything fits in 8 GiB");
+    assert!(seeing < 8, "the projector takes room too: {seeing} layers");
+    assert!(vram <= 8 * GIB, "{vram} bytes planned, projector included");
 }

@@ -90,8 +90,9 @@ const REBALANCE_EVERY: Duration = Duration::from_secs(30);
 const REBALANCE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// How long a model's calls get to drain before an upgrade is put off.
 const REBALANCE_DRAIN: Duration = Duration::from_secs(60);
-/// When an upgrade put off for calls that did not drain is tried again.
-const REBALANCE_RETRY: Duration = Duration::from_secs(60);
+/// The longest an upgrade is put off after calls kept not draining: the cooldown doubles with
+/// each failed drain up to this.
+const REBALANCE_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 /// A crash this long after the previous one starts a new streak (see
 /// [`crate::residency::crash_backoff`]).
 const CRASH_STREAK: Duration = Duration::from_secs(10 * 60);
@@ -864,6 +865,8 @@ struct Rebalance {
     not_before: HashMap<String, tokio::time::Instant>,
     /// Where a server that refuses its upgraded start goes back to, per model.
     fallback: HashMap<String, Placement>,
+    /// How many upgrades in a row ended with calls that did not drain, per model.
+    drain_failures: HashMap<String, u32>,
     /// The loaded models and free VRAM the last look saw, and when it was.
     seen: Option<(Vec<String>, u64)>,
     looked: Option<tokio::time::Instant>,
@@ -1807,7 +1810,9 @@ impl Supervisor {
             for id in ids {
                 let now = self.launch(&id);
                 if let Some(entry) = state.loaded.get_mut(&id) {
-                    entry.stale = entry.launch.restarts_for(&now);
+                    // A model waiting to grow or to move to the GPU stays flagged: its
+                    // restart picks the new settings up too.
+                    entry.stale = entry.launch.restarts_for(&now) || entry.growing || entry.promoting;
                     entry.retune(&now);
                 }
             }
@@ -4159,6 +4164,7 @@ impl Supervisor {
                     tracing::info!(model = %id, from_layers = layers(&upgrade.from), to_layers = landed, wanted_layers = layers(&upgrade.to), reason = "vram_freed", "GPU offload rebalanced");
                     rebalance.draining.remove(&id);
                     rebalance.fallback.remove(&id);
+                    rebalance.drain_failures.remove(&id);
                 }
                 Some(entry) if !entry.promoting => {
                     rebalance.draining.remove(&id);
@@ -4172,7 +4178,14 @@ impl Supervisor {
                     entry.stale = entry.launch.restarts_for(&self.launch(&id));
                     rebalance.draining.remove(&id);
                     rebalance.fallback.remove(&id);
-                    rebalance.not_before.insert(id, now + REBALANCE_RETRY);
+                    // A failed drain is an attempt like any other: the next one waits the
+                    // whole cooldown, doubled for each failure in a row.
+                    let failures = rebalance.drain_failures.entry(id.clone()).or_insert(0);
+                    *failures = failures.saturating_add(1);
+                    let wait = REBALANCE_COOLDOWN
+                        .saturating_mul(1u32 << (*failures - 1).min(8))
+                        .min(REBALANCE_BACKOFF_MAX);
+                    rebalance.not_before.insert(id, now + wait);
                     released = true;
                 }
                 Some(_) => {}
@@ -4348,6 +4361,75 @@ impl Supervisor {
         .await;
     }
 
+    /// Calls off the GPU upgrades of drained models that no longer win clearly more layers on
+    /// the GPU: the memory they were planned for is gone (another model loaded, other programs
+    /// took it) or a call waits to load a model. The model keeps running as it is, with its
+    /// flags cleared and its waiting calls woken, and the upgrade counts as an attempt. Called
+    /// with loads held off, so the fit it finds is the one the restart gets.
+    fn cancel_unfit_upgrades(&self) {
+        let drained: Vec<(String, Instant, Placement, u32)> = {
+            let state = lock(&self.state);
+            let rebalance = lock(&self.rebalance);
+            rebalance
+                .draining
+                .iter()
+                .filter_map(|(id, upgrade)| {
+                    let entry = state.loaded.get(id)?;
+                    (entry.loaded_at == upgrade.loaded_at && entry.promoting && !entry.busy())
+                        .then(|| {
+                            (
+                                id.clone(),
+                                entry.loaded_at,
+                                entry.placement,
+                                entry.pool.pool_tokens,
+                            )
+                        })
+                })
+                .collect()
+        };
+        if drained.is_empty() {
+            return;
+        }
+        let loading = {
+            let state = lock(&self.state);
+            state
+                .calls
+                .iter()
+                .any(|call| !call.admitted && !state.loaded.contains_key(&call.model))
+        };
+        let mut cancelled = false;
+        for (id, loaded_at, placed, pool_tokens) in drained {
+            let wins = !loading
+                && self.model(&id).is_some_and(|model| {
+                    self.estimate_in(&model, false).is_some_and(|(best, pool)| {
+                        pool >= pool_tokens && clearly_more_on_gpu(&model, &placed, &best)
+                    })
+                });
+            if wins {
+                continue;
+            }
+            tracing::info!(model = %id, "the memory for the GPU upgrade is gone; the model keeps running as it is");
+            let mut state = lock(&self.state);
+            if let Some(entry) = state.loaded.get_mut(&id)
+                && entry.loaded_at == loaded_at
+            {
+                entry.promoting = false;
+                entry.stale = entry.launch.restarts_for(&self.launch(&id));
+            }
+            let mut rebalance = lock(&self.rebalance);
+            rebalance.draining.remove(&id);
+            rebalance.fallback.remove(&id);
+            rebalance.not_before.insert(
+                id,
+                tokio::time::Instant::now() + REBALANCE_COOLDOWN,
+            );
+            cancelled = true;
+        }
+        if cancelled {
+            self.changed.notify_waiters();
+        }
+    }
+
     /// Restarts the stale models `chosen` picks that nobody is using (see
     /// [`Supervisor::unload_stale_now`]), holding loads (`swapping`) while they stop.
     async fn restart_where(
@@ -4355,6 +4437,8 @@ impl Supervisor {
         swapping: OwnedMutexGuard<()>,
         chosen: impl Fn((&String, &Loaded)) -> bool,
     ) {
+        // Loads are held off (`swapping`): what the upgrades were planned for is checked again.
+        self.cancel_unfit_upgrades();
         let victims: Vec<_> = {
             let mut state = lock(&self.state);
             let users = lock(&self.presence.users);
