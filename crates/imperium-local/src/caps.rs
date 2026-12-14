@@ -1077,10 +1077,14 @@ mod tests {
             return;
         };
         let ceiling = ceiling.parse::<usize>().unwrap_or(0) * MIB as usize;
+        if ceiling == 0 {
+            // Nothing to hold: end at once, as a server that exits on its own does.
+            return;
+        }
         let step = 16 * MIB as usize;
         let mut kept: Vec<Vec<u8>> = Vec::new();
         let mut total = 0;
-        // Longer than the deadline of `until`, so the child is still there when it is checked.
+        // A holding child outlives the deadline of `until`, so it is still there when checked.
         let end = std::time::Instant::now() + Duration::from_secs(180);
         while std::time::Instant::now() < end {
             if total < ceiling {
