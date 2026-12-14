@@ -3,6 +3,7 @@
 
 #![warn(unreachable_pub)]
 
+pub mod admission;
 mod app_identity;
 mod approvals;
 mod attachments;

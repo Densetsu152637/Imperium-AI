@@ -4,6 +4,7 @@
 
 #![warn(unreachable_pub)]
 
+mod admission;
 mod chat;
 pub mod cloud_host;
 mod effort;
@@ -18,6 +19,10 @@ mod pricing;
 pub mod time;
 mod tools;
 
+pub use admission::{
+    Admission, AdmitError, AdmitFuture, Lane, LaneKind, Permit, PermitHold, Placement, QueueFull,
+    QueueScope, TicketId, TicketInfo, TicketState, TurnGate, TurnRequest,
+};
 pub use chat::{BillingCurrency, Charged, ChatMessage, FunctionCall, ToolCall, ToolSpec, Usage};
 pub use effort::{Effort, UnknownEffort, reasoning_by_name, reasoning_from_tags, template_reasons};
 pub use load::{Load, LoadView};
