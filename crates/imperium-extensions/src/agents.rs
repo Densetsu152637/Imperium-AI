@@ -175,8 +175,7 @@ pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
     let mut agents: BTreeMap<String, AgentDef> = BTreeMap::new();
     let mut notices = Vec::new();
     for folder in folders {
-        let mut files = Vec::new();
-        collect_files(&folder.dir, 0, &mut files);
+        let mut files = collect_files(&folder.dir, 0);
         files.sort();
         // Names seen in this folder, so two files of one source do not silently shadow.
         let mut here: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -206,28 +205,33 @@ pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
 
 /// How many Markdown files a folder holds (what an untrusted project would have offered).
 pub fn count_files(dir: &Path) -> usize {
-    let mut files = Vec::new();
-    collect_files(dir, 0, &mut files);
-    files.len()
+    collect_files(dir, 0).len()
 }
 
-fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+/// The Markdown files in `dir` and in its sub-folders down to [`MAX_DEPTH`], in directory order.
+fn collect_files(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            if depth < MAX_DEPTH {
-                collect_files(&path, depth + 1, out);
-            }
-        } else if path.extension().is_some_and(|extension| extension == "md") {
-            out.push(path);
-        }
-    }
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let kind = entry.file_type().ok()?;
+            Some(if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    collect_files(&path, depth + 1)
+                } else {
+                    Vec::new()
+                }
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                vec![path]
+            } else {
+                Vec::new()
+            })
+        })
+        .flatten()
+        .collect()
 }
 
 fn read_file(path: &Path, origin: &str) -> (Option<AgentDef>, Vec<String>) {
@@ -266,13 +270,15 @@ fn read_file(path: &Path, origin: &str) -> (Option<AgentDef>, Vec<String>) {
     }
     match parse(&text, origin, path) {
         Ok((agent, ignored)) => {
-            let mut notices = Vec::new();
-            if !ignored.is_empty() {
-                notices.push(format!(
-                    "{shown}: ignored the unsupported front matter key(s) {}",
-                    ignored.join(", ")
-                ));
-            }
+            let notices = (!ignored.is_empty())
+                .then(|| {
+                    format!(
+                        "{shown}: ignored the unsupported front matter key(s) {}",
+                        ignored.join(", ")
+                    )
+                })
+                .into_iter()
+                .collect();
             (Some(agent), notices)
         }
         Err(error) => (None, vec![format!("{shown}: {error}, so it was skipped")]),
@@ -313,36 +319,15 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
             "name" => name = Some(scalar(&key, value)?),
             "description" => description = Some(scalar(&key, value)?),
             "model" => model = Some(scalar(&key, value)?),
+            // A repeated `skills` key adds to the earlier items (the YAML reader already folds
+            // repeats, so this holds one value).
             "skills" => {
-                let items: Vec<String> = match value {
-                    Value::Text(text) => text.split(',').map(str::to_string).collect(),
-                    Value::List(items) => items,
-                    Value::Map(_) => return Err("skills must be text or a list".into()),
-                };
-                for item in items {
-                    let item = item.trim().to_string();
-                    if !item.is_empty() && !skills.contains(&item) {
-                        skills.push(item);
-                    }
-                }
+                let listed = list_field("skills", value)?;
+                skills.extend(listed.into_iter().filter(|item| !skills.contains(item)));
             }
             "harness" => harness = Some(harness_field(scalar(&key, value)?)?),
             "harness_settings" => harness_settings = settings_field(value)?,
-            "tools" => {
-                let items: Vec<String> = match value {
-                    Value::Text(text) => text.split(',').map(str::to_string).collect(),
-                    Value::List(items) => items,
-                    Value::Map(_) => return Err("tools must be text or a list".into()),
-                };
-                let mut listed: Vec<String> = Vec::new();
-                for item in items {
-                    let item = item.trim().to_string();
-                    if !item.is_empty() && !listed.contains(&item) {
-                        listed.push(item);
-                    }
-                }
-                tools = Some(listed);
-            }
+            "tools" => tools = Some(list_field("tools", value)?),
             _ => ignored.push(key.clone()),
         }
     }
@@ -382,6 +367,26 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
         path: path.to_path_buf(),
     };
     Ok((agent, ignored))
+}
+
+/// The items of a `skills` or `tools` value (comma-separated text or a list): trimmed, without
+/// blanks, each kept once in first-seen order.
+fn list_field(key: &str, value: Value) -> Result<Vec<String>, String> {
+    let items: Vec<String> = match value {
+        Value::Text(text) => text.split(',').map(str::to_string).collect(),
+        Value::List(items) => items,
+        Value::Map(_) => return Err(format!("{key} must be text or a list")),
+    };
+    Ok(items
+        .into_iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .fold(Vec::new(), |mut listed, item| {
+            if !listed.contains(&item) {
+                listed.push(item);
+            }
+            listed
+        }))
 }
 
 fn scalar(key: &str, value: Value) -> Result<String, String> {
@@ -505,24 +510,24 @@ pub fn resolve_tool<'a>(name: &str, offered: &'a [String]) -> Vec<&'a str> {
 
 /// The lines of the root's index: name, description (the first line, shortened) and source.
 pub(crate) fn index_lines(agents: &[AgentDef]) -> String {
-    let mut text = String::new();
-    for agent in agents.iter().take(INDEX_LIMIT) {
+    let listed = agents.iter().take(INDEX_LIMIT).map(|agent| {
         let first = agent
             .description
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or_default();
-        let mut shown: String = first.chars().take(INDEX_CHARS).collect();
-        if first.chars().count() > INDEX_CHARS {
-            shown.push_str("...");
-        }
-        text.push_str(&format!("- {}: {shown}\n", agent.full_name()));
-    }
-    if agents.len() > INDEX_LIMIT {
-        text.push_str(&format!("- ... and {} more\n", agents.len() - INDEX_LIMIT));
-    }
-    text
+        let shown: String = first.chars().take(INDEX_CHARS).collect();
+        let dots = if first.chars().count() > INDEX_CHARS {
+            "..."
+        } else {
+            ""
+        };
+        format!("- {}: {shown}{dots}\n", agent.full_name())
+    });
+    let more = (agents.len() > INDEX_LIMIT)
+        .then(|| format!("- ... and {} more\n", agents.len() - INDEX_LIMIT));
+    listed.chain(more).collect()
 }
 
 // ---- Front matter: the YAML subset agent files use ----
@@ -715,20 +720,20 @@ fn block_scalar(lines: &[&str], index: &mut usize, folded: bool) -> String {
         .map(|line| line.get(indent..).unwrap_or("").trim_end())
         .collect();
     let text = if folded {
-        let mut out = String::new();
-        let mut break_pending = false;
-        for line in &dedented {
-            if line.is_empty() {
-                break_pending = true;
-                continue;
-            }
-            if !out.is_empty() {
-                out.push(if break_pending { '\n' } else { ' ' });
-            }
-            break_pending = false;
-            out.push_str(line);
-        }
-        out
+        // Folded: lines join with a space, a blank line between them becomes a newline.
+        dedented
+            .iter()
+            .fold((String::new(), false), |(mut out, break_pending), line| {
+                if line.is_empty() {
+                    return (out, true);
+                }
+                if !out.is_empty() {
+                    out.push(if break_pending { '\n' } else { ' ' });
+                }
+                out.push_str(line);
+                (out, false)
+            })
+            .0
     } else {
         dedented.join("\n")
     };
