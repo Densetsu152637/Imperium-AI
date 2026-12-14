@@ -302,8 +302,10 @@ async fn run_replacement(
         None,
         format!("{why}; a new unattended session is {doing}"),
     );
-    let worktree = prepare_replacement(voice, work, site).await?;
+    // Read before the worktree is made: a settings change during that wait must not change
+    // which model this wake uses.
     let model = state.settings().github.autofix.model.clone();
+    let worktree = prepare_replacement(voice, work, site).await?;
     let timeout = wake_timeout(&format!("replacement:{}#{}", voice.repo, voice.number));
     let (ok, summary, session_id) = state
         .run_prompt(
