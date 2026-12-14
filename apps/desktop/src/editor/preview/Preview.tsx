@@ -255,7 +255,7 @@ export function Preview({ text, name, file, actions, scroller }: { text: string;
   // A click on a block moves the source's cursor to its first line; a link's own click does not.
   const onClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement;
-    if (target.closest("button, [tabindex='0']")) return;
+    if (target.closest("button, .md-link-blocked")) return;
     const block = target.closest<HTMLElement>("[data-line]");
     const line = Number(block?.dataset.line);
     if (Number.isInteger(line) && line > 0) actions.onLine(line);

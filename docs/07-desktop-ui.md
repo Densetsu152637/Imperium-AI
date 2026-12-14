@@ -396,6 +396,30 @@ is read again when the connection returns.
   screen changes nothing.
 - **Menu.** The panel's ⋯ menu holds *Find in file*, *Go to line*, *Refresh*, *Copy path* and *Copy
   relative path*; what a copy did is said beside the file name.
+- **Markdown preview** (plan 66 stage E5, `src/editor/preview/`). A `.md` or `.markdown` file
+  shows its rendered preview beside the source (under it in a narrow panel); the *Preview* toggle
+  hides and shows it, and above 1 MiB the source shows alone and says why. The file is parsed in a
+  worker (`remark-parse`, `remark-gfm`, `remark-rehype`, pinned exactly) and turned into React
+  elements with `hast-util-to-jsx-runtime`, never HTML strings. A parse over 2 s, a tree deeper
+  than 200 levels or one of more than 200,000 nodes ends the worker and says *This file is too
+  complex to preview*.
+  - Raw HTML in the file shows as text. Only an allowlist of elements is drawn (headings,
+    paragraphs, emphasis, lists, disabled task boxes, tables, quotes, code, rules, breaks, `del`,
+    images, and `section` and `sup` for footnotes); no element keeps a `style` or `on*`
+    attribute, and every id (heading anchors, footnotes) starts with the preview's own prefix.
+  - Links are buttons, never anchors. An address passes react-markdown's `defaultUrlTransform` and
+    the classifier in `src/shared/links.ts`: `#anchor` scrolls the preview, a relative path opens
+    that file in the panel (one outside the file's folder only when `files.locate` places it in
+    another folder of the session), and `http`, `https` and `mailto` open only after a
+    confirmation that shows the full address, the host in punycode and the link's text. Any other
+    address is text, with the reason in a tooltip.
+  - Images are local only: a relative path inside the file's root, read with `files.read` and
+    shown only when Imperium Core found image magic bytes. They load when within a screen of the
+    view, at most 50 per file and 40 MiB in all. A remote image is never fetched (a placeholder
+    with its host and *Open in browser* behind the confirmation); SVG is never shown.
+  - Code blocks are highlighted into spans with the viewer's languages. The preview is parsed again
+    150 ms after the text changes; the source and preview scroll together, and a click on a block
+    brings the source to its line.
 - The panel is built in: mods cannot wrap or replace it, and it takes no modules.
 
 ## Shell

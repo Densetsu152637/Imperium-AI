@@ -139,7 +139,7 @@ test("Markdown preview: a hostile file renders inert, images and links follow th
   await expect(shown.getByText("<script>window.__pwned = 1; alert('pwned')</script>")).toBeVisible();
   await expect(shown.getByText(/<iframe src="http:\/\/sentinel\.invalid\/frame">/)).toBeVisible();
   await expect(shown.getByRole("button", { name: "script link" })).toHaveCount(0);
-  await shown.getByText("script link").focus();
+  await shown.getByText("script link").hover();
   await expect(page.getByRole("tooltip")).toContainText("do not open");
   await expect(shown.getByRole("button", { name: "spelled" })).toHaveCount(0);
   await expect(shown.getByRole("button", { name: "data" })).toHaveCount(0);
@@ -229,10 +229,15 @@ test("Markdown preview: of 60 images at most 50 load, lazily, and the source scr
   // Scrolling the preview scrolls the source with it.
   const scroller = files.locator(".files-viewer .cm-scroller");
   expect(await scroller.evaluate((element) => element.scrollTop)).toBe(0);
-  for (let step = 0; step < 40; step++) {
-    await shown.evaluate((element) => element.scrollBy(0, element.clientHeight));
+  // A screen at a time, so every image passes through the view.
+  for (let step = 0; step < 400; step++) {
+    const atEnd = await shown.evaluate((element) => {
+      element.scrollBy(0, element.clientHeight);
+      return element.scrollTop + element.clientHeight >= element.scrollHeight - 1;
+    });
+    if (atEnd) break;
+    await page.waitForTimeout(20);
   }
-  await shown.evaluate((element) => element.scrollTo(0, element.scrollHeight));
   await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 
   // At most 50 images are read; the rest say why they are not shown.
