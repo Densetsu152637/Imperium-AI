@@ -966,7 +966,7 @@ count:
 - the same reply text in that many rounds in a row, none of which brought a result not seen before.
 
 The same call with a different result is progress, not a loop (polling a build, re-reading a
-file that changed). A call that changes things (anything but the reading and searching tools)
+file that changed). A call that changes things (anything but a tool whose metadata says it is read-only; a tool nothing is known about counts as changing things)
 and differs from the one before starts the count again, so edit, test, edit, test is never a
 loop; `await_tasks` and `command_output` are never counted. A result that carries a changing
 value (a timestamp, an elapsed time) is a new result each time, so such a loop is not seen. The first detection in a turn puts a `<loop-notice>` in the agent's context,

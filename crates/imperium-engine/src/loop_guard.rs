@@ -12,7 +12,7 @@
 //!
 //! A call whose result differs from the last one with the same arguments is progress, not a
 //! loop: polling a running build, or reading a file that changed. A call that changes things
-//! (anything but the observing tools in `OBSERVING`) that differs from the one before it
+//! (anything but a read-only tool) that differs from the one before it
 //! starts the count again, so edit, test, edit, test is never a loop however the test fails.
 //! `await_tasks` and `command_output` wait on something else and are never counted.
 //!
@@ -26,20 +26,13 @@ use serde_json::Value;
 
 /// Longest cycle looked for.
 const MAX_PERIOD: usize = 4;
-/// Tools that only look: a different call to one of them does not start the count again.
-const OBSERVING: &[&str] = &[
-    "read_file",
-    "grep",
-    "glob",
-    "list_dir",
-    "list_agents",
-    "list_knowledge_agents",
-    "list_models",
-    "search_sessions",
-    "tool_search",
-    "web_search",
-    "web_fetch",
-];
+/// Whether the tool only looks: a different call to one of them does not start the count
+/// again. From the tools' own metadata (a built-in file tool's access, a model-facing tool's
+/// `read_only`); a tool nothing is known about (a plugin's, an MCP server's) changes things.
+fn observing(name: &str) -> bool {
+    imperium_tools::Invocation::access_of(name) == Some(imperium_tools::Access::Read)
+        || imperium_protocol::tools::is_read_only(name)
+}
 /// Tools that wait on work running elsewhere (a command, subagents): repeating one with an
 /// unchanged result is waiting, not looping, so the guard ignores them.
 const WAITING: &[&str] = &["await_tasks", "command_output"];
@@ -140,7 +133,7 @@ impl LoopGuard {
             label: label(name, &canonical),
         };
         let repeats_last = self.calls.back() == Some(&call);
-        if !OBSERVING.contains(&name) && !repeats_last && !self.calls.contains(&call) {
+        if !observing(name) && !repeats_last && !self.calls.contains(&call) {
             // A call that changes things, and did not just happen with the same result, is
             // progress: what came before it no longer counts. One that did (a failing edit
             // or test tried again) keeps the history, so a cycle through it is seen.
@@ -547,6 +540,21 @@ mod tests {
             round(&mut guard, "read_file", r#"{"p":"a"}"#, "x"),
             Some(Detection::Stop(_))
         ));
+    }
+
+    #[test]
+    fn a_read_only_tool_outside_any_name_list_counts_as_observing() {
+        // `list_models` and `glob` say they only look; `deploy_site` says nothing.
+        assert!(observing("list_models"));
+        assert!(observing("command_output"));
+        assert!(!observing("deploy_site"));
+        let mut guard = guard();
+        let mut found = None;
+        for _ in 0..4 {
+            found = round(&mut guard, "list_models", "{}", "a").or(found);
+            found = round(&mut guard, "web_search", r#"{"q":"x"}"#, "b").or(found);
+        }
+        assert!(found.is_some(), "a cycle of read-only calls is seen");
     }
 
     #[test]
