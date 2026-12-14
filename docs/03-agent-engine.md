@@ -1667,6 +1667,58 @@ model's own call id.
   by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it
   (Aedile) cannot run yet.
 
+## Subagents on a Ratio harness (implemented in part)
+
+RatioHost stage 6. A subagent's task can be handed to a Ratio harness instead of the native
+loop, whatever the root agent runs.
+
+- **Naming one.** `spawn_agent` takes `harness`, a package name (`std:default`, `user:aedile`;
+  a `ratio:` prefix is accepted, `native` is the native loop). An agent file's `harness:
+  ratio:<package>` applies when the file is spawned with `agent`; giving `harness` as well for
+  such a file is refused. `harness` cannot be combined with `single_call` or `knowledge`.
+- **What may be named.** The daemon's registry decides before anything starts, and a refusal is
+  the `spawn_agent` call's error ([06](06-extensibility.md#named-agents-implemented)):
+  `ratio.enabled` must be on; a model names only a package `harness.offered` lists (`std:*` by
+  default), never a file; the user's own agent file and a built-in profile name any package; a
+  project's, a plugin's or a workflow pack's agent file names only an offered package, and its
+  `harness_settings` are ignored with a notice. `plugin:` and `project:` packages are refused
+  whoever names them until the plugin approval gate and `ratio.trusted_projects` arrive
+  (stage 9). A session started without the registry (none today) runs no subagent harness.
+- **The entry.** The package's `@task` entry runs with Ratio's `TaskInput`: `brief` (labelled
+  as the delegating conversation is), `title`, `follow_up` (false on the first turn) and
+  `profile.name` (the agent file it runs as). Ratio v0.7.0 gives a host no way to build an enum
+  value, so `access` is left out and reads as none; a subagent's write authority is its frame's
+  and its folders', never that field. A package with only a `@turn` entry runs it with the brief
+  as the message. The `Report` is the subagent's report: `ok` only when the harness says so,
+  and a `question` follows the text (the dispatcher reads it in the report; it is not raised to
+  the user yet). Follow-ups (`resume_agent`, queued messages) run the entry again with
+  `follow_up` true.
+- **Never wider than its parent.** The subagent's session scope is the meet, in every dimension
+  Ratio attenuates, of its own authority (the permission mode, its tools after its agent file,
+  whether anyone attends, the run's caps) and its parent's: the scope of the harness frame
+  whose `spawn_agent` call started it, from Imperium's own record of that frame, or, for a
+  native parent, the delegating agent's mode, tools and attendance with the caps of the
+  session's harness. Its frame is one deeper than the parent's, it never writes memory, and a
+  parent at its depth limit starts none. A frame narrower than the session cannot call
+  `spawn_agent` at all ([tool calls](#ratio-harness-tool-calls-implemented-in-part)). Its calls
+  go through its own agent's path like any harness call, so the session's rules, mode, floor,
+  hooks and approvals apply too.
+- **Running it.** The subagent's model is routed as any subagent's; a harness needs a model at
+  an endpoint of its own (a local-runtime model fails the task, as for the root). It is not
+  retried on a stronger model: its harness decides how to retry. Its store and keys are fresh
+  and kept in memory, so its state is not resumed after a restart, and a harness subagent is
+  then not resumable (it is never resumed on the native loop instead). `AgentSummary.harness`
+  names the package it runs.
+- **Cancelling.** `session.agent_cancel` (`Session::cancel_agent`) cancels a harness subagent
+  while its turn runs: its evaluation's cancel token fires, a tool call in flight finishes first
+  (as in the native loop), it takes no further turn, and it reports `Cancelled while the
+  harness <name> ran.` to its parent. Dropping its turn (the session closing) cancels it too.
+- **Not yet.** `spawn_agent`'s `prompt` and `workflow` fields, per-task budgets carved from a
+  frame beyond the meet above, a worker's `Question` reaching the dispatcher, and the headless
+  twins of writer subagents. Aedile, Apparitor and Quaestor are built on `model.loop`, which
+  Ratio v0.7.0 answers `Unsupported`; they run unchanged as subagents once the pin moves to the
+  Ratio release that has it.
+
 ## Running evals through the harness (implemented)
 
 `imperium run` runs one task through the real agent loop, against any OpenAI-compatible
