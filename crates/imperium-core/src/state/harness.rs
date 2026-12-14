@@ -19,6 +19,16 @@ use crate::harnesses::{Choice, Selection};
 /// The meta key a session's selection is recorded under.
 const META_KEY: &str = "harness";
 
+/// The notice for a session whose Ratio state is kept in memory because the secret store is
+/// unavailable.
+pub(crate) const MEMORY_ONLY_NOTICE: &str = "This session's Ratio state is kept in memory only \
+    (no secret store is available), so it cannot be resumed after Imperium restarts.";
+
+/// The notice for a session whose tapes use a key of their own because the secret store is
+/// unavailable.
+pub(crate) const TAPE_KEY_NOTICE: &str = "This session's Ratio tapes use a key kept in memory only \
+    (no secret store is available), so they can be replayed only in this session.";
+
 /// The meta key of the profile a session started with, kept apart from [`META_KEY`] so a later
 /// `set_harness` cannot remove its narrowing.
 pub(crate) const ROOT_PROFILE_KEY: &str = "root_profile";
@@ -140,12 +150,20 @@ impl DaemonState {
     /// Keys for Ratio state that is kept in memory: fresh, with tapes under the user's tape key
     /// when the secret store holds it, else under a key of their own (the tape then replays
     /// only in this session), so an unavailable store never fails a start.
-    fn ephemeral_ratio_keys(&self) -> Result<imperium_engine::ratio::Keys, String> {
+    /// Without the store a notice says so, unless `noted` (the caller already said it).
+    fn ephemeral_ratio_keys(
+        &self,
+        notices: &mut Vec<String>,
+        noted: bool,
+    ) -> Result<imperium_engine::ratio::Keys, String> {
         let keys = imperium_engine::ratio::Keys::fresh()?.1;
         match crate::ratio_state::user_tape_key(self.secrets().as_ref()) {
             Ok(user) => Ok(keys.with_user_tape(&user)),
             Err(error) if error.is_store_unavailable() => {
                 tracing::warn!(%error, "the session's tape uses a key of its own");
+                if !noted {
+                    notices.push(TAPE_KEY_NOTICE.to_owned());
+                }
                 Ok(keys)
             }
             Err(error) => Err(error.into()),
@@ -159,14 +177,18 @@ impl DaemonState {
     /// # Errors
     ///
     /// When the session's Ratio key cannot be read or made.
+    ///
+    /// With no secret store the state is kept in memory and one notice is added to `notices`.
     pub(crate) fn session_harness(
         &self,
+        notices: &mut Vec<String>,
         id: &str,
         journal: Option<&Path>,
         selection: &Selection,
         settings: &imperium_config::Settings,
         local: bool,
     ) -> Result<Harness, String> {
+        let mut noted = false;
         let remembered = match journal {
             Some(journal) => match crate::ratio_state::session_keys(self.secrets().as_ref(), id) {
                 Ok(keys) => Some((
@@ -182,6 +204,8 @@ impl DaemonState {
                 // cannot resume it after a restart. Any other failure still refuses the start.
                 Err(error) if error.is_store_unavailable() => {
                     tracing::warn!(%error, session = id, "the session's Ratio state is kept in memory");
+                    notices.push(MEMORY_ONLY_NOTICE.to_owned());
+                    noted = true;
                     None
                 }
                 Err(error) => return Err(error.into()),
@@ -192,7 +216,7 @@ impl DaemonState {
         let (keys, store_journal): (_, Arc<dyn StoreJournal>) = match remembered {
             Some(pair) => pair,
             None => (
-                self.ephemeral_ratio_keys()?,
+                self.ephemeral_ratio_keys(notices, noted)?,
                 Arc::new(MemoryJournal::default()),
             ),
         };
@@ -362,14 +386,18 @@ impl DaemonState {
                 Vec::new(),
             ),
             Choice::Ratio(selection) => {
+                let mut notices = selection.notices.clone();
                 let built = self
-                    .session_harness(&id, journal.as_deref(), &selection, &settings, local)
+                    .session_harness(
+                        &mut notices,
+                        &id,
+                        journal.as_deref(),
+                        &selection,
+                        &settings,
+                        local,
+                    )
                     .map_err(|e| (codes::INTERNAL_ERROR, e))?;
-                (
-                    Some(Arc::new(built)),
-                    info(&selection),
-                    selection.notices.clone(),
-                )
+                (Some(Arc::new(built)), info(&selection), notices)
             }
         };
         session
