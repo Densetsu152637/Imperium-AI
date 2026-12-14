@@ -9,8 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::seam::{
-    Applied, Enforced, RequestSeam, SamplingFields, SeamCompletion, SeamSupport, TokenLogprob,
-    takes_temperature,
+    Applied, Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob, takes_temperature,
 };
 use crate::sse::DataLines;
 
@@ -1004,6 +1003,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::seam::SamplingFields;
     use axum::Router;
     use axum::routing::post;
 
