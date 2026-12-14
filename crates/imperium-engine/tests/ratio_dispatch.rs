@@ -1021,3 +1021,60 @@ async fn a_call_waiting_for_approval_is_withdrawn_at_its_deadline() {
     let reply = seen.reply.unwrap_or_default();
     assert!(reply.starts_with("err:"), "{reply}");
 }
+
+/// A frame narrowed only in its tool set (in the session's own mode) still refuses a tool that
+/// runs other tools: `run_script`'s program would call `write_file`, which the frame left out,
+/// past the frame's set. Without the frame the same program writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_narrowed_in_its_tools_refuses_run_script() {
+    let mut c = case(
+        "run_script in a tool-narrowed frame",
+        "run_script",
+        json!({"code": "write"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.script = Some(writing_script);
+    c.frame = Some("tools: [run_script]");
+    framed_refuses(&c, &BOTH, "attenuation").await;
+}
+
+/// The same for `spawn_agent`: a subagent's calls would not be checked against the frame's set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_narrowed_in_its_tools_refuses_spawn_agent() {
+    let mut c = case(
+        "spawn_agent in a tool-narrowed frame",
+        "spawn_agent",
+        json!({"brief": "write a.txt"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.frame = Some("tools: [spawn_agent, read_file]");
+    framed_refuses(&c, &BOTH, "attenuation").await;
+}
+
+/// A narrowed plan-mode frame still lets the model plan (`update_plan` reads or plans and runs
+/// no other tool), and still refuses `run_script`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plan_mode_frame_can_plan_but_not_run_a_script() {
+    let mut c = case(
+        "update_plan in a plan-mode frame",
+        "update_plan",
+        json!({"goal": "g", "steps": []}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.frame = Some("permissions: { mode: plan }");
+    let seen = run(&c, Runner::Loop).await;
+    assert_eq!(seen.reply.as_deref(), Some("done: ok"), "{seen:?}");
+    let mut c = case(
+        "run_script in a plan-mode frame",
+        "run_script",
+        json!({"code": "write"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.script = Some(writing_script);
+    c.frame = Some("permissions: { mode: plan }");
+    framed_refuses(&c, &BOTH, "attenuation").await;
+}

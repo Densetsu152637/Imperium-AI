@@ -281,6 +281,9 @@ pub struct DispatchCall {
     pub gate: Arc<CallGate>,
     /// The session's approval desk (a dispatcher without a broker of its own asks here).
     pub desk: Arc<ApprovalDesk>,
+    /// The frame's tool set is narrower than the session's: a tool that runs other tools
+    /// (`run_script`, a subagent) would run them past the frame's set, so it is refused.
+    pub tools_narrowed: bool,
 }
 
 /// The future a dispatcher returns.
@@ -563,6 +566,7 @@ impl super::RatioHost {
             scope,
             gate: Arc::new(CallGate::default()),
             desk: Arc::clone(&self.desk),
+            tools_narrowed: scope.tools != self.scope.tools,
         }))
     }
 
@@ -665,6 +669,7 @@ impl super::RatioHost {
                     scope: Arc::clone(scope),
                     gate: Arc::new(CallGate::default()),
                     desk: Arc::clone(&self.desk),
+                    tools_narrowed: scope.tools != self.scope.tools,
                 };
                 Step::Run(c, dispatch)
             })

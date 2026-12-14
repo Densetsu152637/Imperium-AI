@@ -908,6 +908,11 @@ impl Agent {
     /// what it does in turn (a script's or a subagent's calls, an MCP server's) never passes
     /// through the frame.
     fn scope_verdict(&self, call: &crate::ratio::DispatchCall) -> ScopeVerdict {
+        // A frame whose tool set is narrower than the session's cannot hold a tool that runs
+        // other tools to it: their calls would never be checked against its set.
+        if call.tools_narrowed && FAN_OUT.contains(&call.name.as_str()) {
+            return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
+        }
         let mut scope = crate::ratio::call_scope(&call.scope);
         // A frame in the session's own mode adds nothing to it: the session's judge decides
         // that mode's calls, with its own wording.
@@ -1724,17 +1729,36 @@ pub(super) fn manifest_event(manifest: &LoadManifest) -> SessionEvent {
 }
 
 /// What a call that auto mode did not get to decide reports when the session was stopped.
-/// The tools outside the file and command tools that only read or plan, for a frame's mode.
+/// The tools outside the file and command tools that only read or plan and run no other
+/// tool: a frame's mode lets them run, and a narrowed frame does not refuse them as unchecked.
+/// `context_load` is not one: it reads project files, which a frame's folders could not
+/// confine. None of them may be in [`FAN_OUT`].
 const HARNESS_READS: &[&str] = &[
     "update_plan",
     "list_agents",
     "await_tasks",
     "load_skill",
     "tool_search",
-    "context_load",
     "memory_search",
     "memory_read",
     crate::turn_changes::TOOL,
+];
+
+/// The tools that run other tools (a program's calls, a subagent's, the wrapped call), or
+/// start agents that do: a frame narrower than the session in its tool set refuses them, as
+/// their calls would not be checked against it.
+const FAN_OUT: &[&str] = &[
+    script::RUN_SCRIPT,
+    crate::agent::catalog::CALL_TOOL,
+    "spawn_agent",
+    "steer_agent",
+    "queue_agent",
+    "resume_agent",
+    "delegate_chunks",
+    "ask_agent",
+    "keep_as_knowledge",
+    "start_session",
+    ACTIVATE_PLUGIN,
 ];
 
 /// What a harness call is told when it was withdrawn before it ran.
@@ -1880,6 +1904,19 @@ fn stop_payload(
             .or_insert_with(|| id.to_string().into());
     }
     payload
+}
+
+#[cfg(test)]
+mod scope_lists_tests {
+    use super::{FAN_OUT, HARNESS_READS};
+
+    /// A tool a narrowed frame lets through as read-only never runs other tools.
+    #[test]
+    fn no_harness_read_fans_out() {
+        for tool in HARNESS_READS {
+            assert!(!FAN_OUT.contains(tool), "{tool}");
+        }
+    }
 }
 
 #[cfg(test)]

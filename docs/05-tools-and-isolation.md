@@ -1575,15 +1575,21 @@ scope** of the harness frame that makes the call.
    command (no folder confines a command). Its allow rules and a wider mode count for nothing; a
    frame in the session's own mode adds nothing to the session's decision. These checks read
    only a file tool's path and a command line. Any other tool (`run_script`, `spawn_agent` and
-   the other agent tools, MCP, browser and web tools, the plan and memory tools) has no target
-   a frame can check, and what it does in turn (a script's calls, a subagent's, an MCP
-   server's) never passes through the frame. So a frame narrower than the session in any way
-   (a mode other than the session's own, a deny or ask rule, or folders) **refuses every such
-   tool** (`attenuation`) unless its own deny rule names it first; only a frame that adds
-   nothing to the session lets one through to the session's checks. Inheriting the frame's
-   scope into the calls a script or a subagent makes is the planned way to relax this: once a
-   nested call is checked against the frame, `run_script` and subagents can run inside a
-   narrowed frame.
+   the other agent tools, MCP, browser and web tools) has no target a frame can check, and what
+   it does in turn (a script's calls, a subagent's, an MCP server's) never passes through the
+   frame. So a frame narrower than the session in its mode, rules or folders (a mode other than
+   the session's own, a deny or ask rule, or folders) **refuses every such tool**
+   (`attenuation`) unless its own deny rule names it first. The exceptions are the tools that
+   only read or plan and run no other tool (`update_plan`, `tool_search`, `load_skill`,
+   `list_agents`, `await_tasks`, `memory_search`, `memory_read`, `turn.changes`), which the
+   frame's mode decides; `context_load` is not among them, as it reads project files. A frame
+   narrower only in its tool set refuses the tools that run other tools or start agents that
+   do (`run_script`, `call_tool`, `spawn_agent`, `steer_agent`, `queue_agent`, `resume_agent`,
+   `delegate_chunks`, `ask_agent`, `keep_as_knowledge`, `start_session`, `activate_plugin`),
+   since their calls would never be checked against its set; any other tool in its set goes on
+   to the session's checks. Inheriting the frame's scope into the calls a script or a subagent
+   makes is the planned way to relax this: once a nested call is checked against the frame,
+   `run_script` and subagents can run inside a narrowed frame.
 4. **The native path:** the agent's tool limits and profile, the tool's validation, the
    session's deny rules, plan mode, the safety floor (asked every time, `user_only` where the
    floor says so), capped turns, ask rules, allows and the mode, `tool.before` hooks, approval

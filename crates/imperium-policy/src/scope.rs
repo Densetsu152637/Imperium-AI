@@ -112,7 +112,8 @@ fn narrows(scope: &CallScope) -> bool {
 /// The caller passes `scope.mode` as [`PermissionMode::Full`] when the frame's mode is the
 /// session's own (it adds nothing). In a frame that narrows the session, a call on
 /// [`Target::Other`] is refused ([`ScopeRefusal::Unchecked`]) unless a frame's deny rule
-/// refuses it first.
+/// refuses it first, or the caller calls it read-only (`CallKind::Other { asks: false }`,
+/// for a tool that reads or plans and runs no other tool).
 #[must_use]
 pub fn decide_scope(
     scope: &CallScope,
@@ -134,7 +135,13 @@ pub fn decide_scope(
     }
     // Only the frame's deny and ask rules count: an allow rule never widens the session.
     let rule = evaluate(&[], &scope.rules, tool, target).filter(|a| *a != RuleAction::Allow);
-    if rule != Some(RuleAction::Deny) && *target == Target::Other && narrows(scope) {
+    // A tool the caller calls read-only (`CallKind::Other { asks: false }`: it reads or plans
+    // and runs no other tool) reaches nothing a frame confines, so it is left to the mode.
+    if rule != Some(RuleAction::Deny)
+        && *target == Target::Other
+        && kind != (CallKind::Other { asks: false })
+        && narrows(scope)
+    {
         return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
     }
     match decide_call(scope.mode, kind, rule, false) {
@@ -261,15 +268,25 @@ mod tests {
             ),
             ScopeVerdict::Refused(ScopeRefusal::Paths)
         );
-        // Folders cannot confine a tool whose reach is not a path: it is refused.
+        // Folders cannot confine a tool whose reach is not a path: it is refused, unless the
+        // caller calls it read-only (it reads or plans and runs no other tool).
         assert_eq!(
             decide_scope(
                 &s,
                 "web_search",
-                CallKind::Other { asks: false },
+                CallKind::Other { asks: true },
                 &Target::Other
             ),
             ScopeVerdict::Refused(ScopeRefusal::Unchecked)
+        );
+        assert_eq!(
+            decide_scope(
+                &s,
+                "update_plan",
+                CallKind::Other { asks: false },
+                &Target::Other
+            ),
+            ScopeVerdict::Within
         );
     }
 
