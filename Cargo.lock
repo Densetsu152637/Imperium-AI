@@ -3612,12 +3612,14 @@ dependencies = [
  "imperium-tools",
  "landlock",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "win32job",
+ "winx",
 ]
 
 [[package]]
