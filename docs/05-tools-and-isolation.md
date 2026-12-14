@@ -1573,7 +1573,17 @@ scope** of the harness frame that makes the call.
    deny rules refuse, its ask rules ask every time, a frame in plan mode refuses what is not a
    read, and a frame confined to folders refuses a file tool's path outside them and every
    command (no folder confines a command). Its allow rules and a wider mode count for nothing; a
-   frame in the session's own mode adds nothing to the session's decision.
+   frame in the session's own mode adds nothing to the session's decision. These checks read
+   only a file tool's path and a command line. Any other tool (`run_script`, `spawn_agent` and
+   the other agent tools, MCP, browser and web tools, the plan and memory tools) has no target
+   a frame can check, and what it does in turn (a script's calls, a subagent's, an MCP
+   server's) never passes through the frame. So a frame narrower than the session in any way
+   (a mode other than the session's own, a deny or ask rule, or folders) **refuses every such
+   tool** (`attenuation`) unless its own deny rule names it first; only a frame that adds
+   nothing to the session lets one through to the session's checks. Inheriting the frame's
+   scope into the calls a script or a subagent makes is the planned way to relax this: once a
+   nested call is checked against the frame, `run_script` and subagents can run inside a
+   narrowed frame.
 4. **The native path:** the agent's tool limits and profile, the tool's validation, the
    session's deny rules, plan mode, the safety floor (asked every time, `user_only` where the
    floor says so), capped turns, ask rules, allows and the mode, `tool.before` hooks, approval
@@ -1587,8 +1597,15 @@ model sees the same refusal either way; a narrower frame refuses it (`attenuatio
 
 Tests run each permission path in the same session as a model's call in the native loop, as
 the harness's own call and as a model's call the harness dispatches, and require the same
-result, events and permission requests (also for capped turns, a tool the profile removed and
-the session's isolation tier).
+result, events and permission requests (also for a capped session, a tool the profile removed
+and the session's isolation tier, whose probe writes outside the workspace). The frame's own
+checks are tested from a child frame narrower than a session in full mode, which would run
+every call: a write outside the frame's folders, a command its deny rule names, an edit in a
+plan-mode frame, an ask rule the user denies, a model's call to a tool outside the frame's set,
+and `run_script` and an MCP tool in a narrowed frame are each refused with their kind, and
+nothing runs. Still without twins: the safety floor in plan, default and acceptEdits modes, the
+ask and auto modes, agent installs (only an unknown tool's refusal is covered) and bridged
+calls.
 
 ### Git rules (implemented)
 

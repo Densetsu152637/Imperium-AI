@@ -1637,7 +1637,10 @@ model's own call id.
   refused before the agent sees it (`attenuation`), and one with labelled arguments too
   (`secrecy`); in a frame whose tool set is the session's own, a tool outside it goes to the
   agent, which refuses it as the native loop refuses a model's call to it (a tool the profile
-  removed, an unknown name), while a narrower frame refuses it (`attenuation`).
+  removed, an unknown name), while a narrower frame refuses it (`attenuation`). A frame
+  narrower than the session also refuses every tool that is neither a file tool nor a command
+  (`run_script`, subagents, MCP and browser tools), whose own calls it could not check
+  ([05](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)).
   `tools.refuse` answers a pending call without running it: the model is shown
   `Not run: <reason>`, the program gets `refused { reason }`.
 - **Outcomes of a program's own call.** One that ran and succeeded returns
@@ -1646,11 +1649,14 @@ model's own call id.
   `user`, `profile`, `hook` for a `tool.before` hook's block, `attenuation`, `secrecy`).
 - **Cancellation** follows Imperium's class table (reads `abort`, web reads remote `abort`,
   browser tools drained within 120 s, every other tool drained within an hour). A call cancelled
-  while it waits for an approval is withdrawn: its request is taken back from the session's
-  broker, a later answer is refused as expired, and the call never runs. A started `abort` call
+  while it waits for an approval, or whose deadline or bound passes before it starts, is
+  withdrawn: its request is taken back from the session's broker (the client is sent
+  `permission_withdrawn`), a later answer is refused as expired, and the call never runs; a
+  call the host gave up on before the agent picked it up never starts. A started `abort` call
   is dropped; a started `drain` call runs to its end, deadline or bound, and its result is
-  discarded. After `session.control stop` every call drains. A cancelled or timed-out dispatch
-  keeps the results already appended.
+  discarded. The host can make every call in flight drain whatever its class
+  (`RatioHost::stop_session`), but nothing calls it yet: `session.control stop` does not reach
+  a harness's calls. A cancelled or timed-out dispatch keeps the results already appended.
 - **Session facts.** `session.info` answers the session id, its folders, the model, the turn's
   index and `agents.max_steps`, and `session.plan` the agent's latest plan. Ratio gives a host
   no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
