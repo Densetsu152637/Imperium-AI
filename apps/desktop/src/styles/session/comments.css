@@ -1,0 +1,88 @@
+/* Comments on the assistant's replies: the button and input by the selection, the highlighted
+   excerpt, and the pending list above the composer (panels/CommentLayer.tsx) */
+::highlight(review-comment) {
+  background-color: var(--accent-soft);
+  color: inherit;
+}
+
+.comment-button,
+.comment-popup {
+  position: fixed;
+  z-index: var(--z-popover);
+  box-shadow: var(--elev-2);
+}
+
+.comment-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-3);
+  font-size: var(--fs-sm);
+  background: var(--surface-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  color: var(--text);
+}
+
+.comment-button svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.comment-popup {
+  width: min(20rem, calc(100vw - 16px));
+  padding: var(--sp-2);
+  background: var(--surface-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+
+.comment-popup input {
+  width: 100%;
+}
+
+.comment-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comment-item {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-2);
+  font-size: var(--fs-sm);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.comment-number {
+  flex: none;
+  min-width: 1.25em;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.comment-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.comment-excerpt {
+  overflow: hidden;
+  color: var(--text-muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comment-text {
+  overflow-wrap: anywhere;
+}
