@@ -797,6 +797,37 @@ async fn a_link_to_outside_is_marked_and_never_followed() {
     unlink_dir(&project.join("inside"));
 }
 
+/// An absolute link to a nested folder under the root is not marked, while one to a sibling
+/// folder whose name merely starts with the root's name is.
+#[tokio::test]
+async fn an_absolute_link_is_inside_only_when_it_resolves_under_the_root() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    fs::create_dir_all(project.join("real/deeper")).unwrap();
+    let sibling = PathBuf::from(format!("{}-sibling", project.display()));
+    fs::create_dir_all(&sibling).unwrap();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    let made = link_dir(&project.join("real/deeper"), &project.join("nested"))
+        && link_dir(&sibling, &project.join("near"));
+    if !made {
+        eprintln!("skipped: no link could be made on this runner");
+        let _ = fs::remove_dir_all(&sibling);
+        return;
+    }
+    let listed = daemon
+        .files_list(list_params(&session, None))
+        .await
+        .unwrap();
+    let nested = listed.entries.iter().find(|e| e.name == "nested").unwrap();
+    assert!(!nested.link_outside);
+    let near = listed.entries.iter().find(|e| e.name == "near").unwrap();
+    assert!(near.link_outside);
+    unlink_dir(&project.join("nested"));
+    unlink_dir(&project.join("near"));
+    let _ = fs::remove_dir_all(&sibling);
+}
+
 /// A FIFO lists as `other`.
 #[cfg(unix)]
 #[tokio::test]

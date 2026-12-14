@@ -564,7 +564,12 @@ impl DaemonState {
             move || {
                 let names = names::components(&path)?;
                 service.with_root(&files, params.root, |dir| {
-                    list::list(dir, &names, show_ignored)
+                    let root = files
+                        .canonicals()
+                        .into_iter()
+                        .nth(params.root as usize)
+                        .flatten();
+                    list::list(dir, root.as_deref(), &names, show_ignored)
                 })
             }
         };

@@ -98,13 +98,28 @@ fn read_ignore(dir: &Dir, relative: &Path) -> Option<String> {
 }
 
 /// Whether the link `name` in `target` leaves the root, or cannot be shown to stay inside it.
-fn leaves_root(target: &Dir, name: &str) -> bool {
+///
+/// A held directory refuses an absolute link target (a Windows junction is one) however
+/// harmless, so such a target is resolved here: it stays inside only when it canonicalises to a
+/// place under the root's own canonical path `root`. One that resolves elsewhere, or not at all,
+/// leaves it.
+fn leaves_root(target: &Dir, name: &str, root: Option<&Path>) -> bool {
     match target.metadata(name) {
         Ok(_) => false,
         // A link to nothing leads nowhere, so nowhere outside.
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        // Refused as outside, or anything unexpected: closed.
-        Err(_) => true,
+        // Refused as outside, or anything unexpected: closed unless an absolute target is
+        // shown to lie under the root.
+        Err(_) => {
+            let Some(root) = root else { return true };
+            let Ok(destination) = target.read_link(name) else {
+                return true;
+            };
+            if !destination.is_absolute() {
+                return true;
+            }
+            !std::fs::canonicalize(&destination).is_ok_and(|found| found.starts_with(root))
+        }
     }
 }
 
@@ -114,6 +129,7 @@ fn leaves_root(target: &Dir, name: &str) -> bool {
 /// `show_ignored`, and then marked.
 pub(super) fn list(
     dir: &Dir,
+    root: Option<&Path>,
     names: &[&str],
     show_ignored: bool,
 ) -> Result<FilesListResult, FilesError> {
@@ -173,7 +189,7 @@ pub(super) fn list(
             .map_or(0, |since| {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             });
-        let link_outside = kind == FileEntryKind::Link && leaves_root(target, &name);
+        let link_outside = kind == FileEntryKind::Link && leaves_root(target, &name, root);
         entries.push(FileEntry {
             name,
             kind,
