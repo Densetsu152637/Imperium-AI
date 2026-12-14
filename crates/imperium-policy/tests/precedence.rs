@@ -357,8 +357,12 @@ fn flags_off_a_commands_list_keep_it_out_of_the_set() {
         format!("findstr /d:{} key *", slashes(&machine.home.join(".ssh"))),
         "findstr /f:list.txt key".into(),
     ];
-    // `cmd`'s reading: an unknown slash flag keeps Windows' own programs out.
-    lines.extend(["where /r . x".into(), "sort /o out.txt README.md".into()]);
+    // `cmd`'s reading: an unknown slash flag keeps Windows' own programs out. `where` takes the
+    // same reading on every platform; `sort /o` is only a flag under `cmd` (elsewhere `/o` and
+    // `out.txt` are files to read).
+    lines.push("where /r . x".into());
+    #[cfg(windows)]
+    lines.push("sort /o out.txt README.md".into());
     for line in &lines {
         assert_eq!(decision(&on, line), ASK, "{line}");
     }
