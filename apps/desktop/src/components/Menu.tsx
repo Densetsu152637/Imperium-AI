@@ -23,6 +23,8 @@ export type MenuItem = {
   disabled?: boolean;
   /** A longer explanation, shown as the item's tooltip. */
   title?: string;
+  /** Why a disabled item is disabled, drawn beside its label (a disabled control shows its reason as visible text). */
+  reason?: string;
   /** The item's key chord, shown at the right edge (a reminder: the menu does not bind it). */
   shortcut?: string;
   /** Draw a separator above this item, to start a new group. */
@@ -185,6 +187,7 @@ export function Menu({
                   >
                     {Icon ? <Icon aria-hidden="true" /> : <span className="row-menu-spacer" />}
                     <span className="row-menu-label">{item.label}</span>
+                    {item.disabled && item.reason && <span className="row-menu-reason">{item.reason}</span>}
                     {item.shortcut && <Kbd className="row-menu-shortcut">{item.shortcut}</Kbd>}
                   </li>
                 </Fragment>
