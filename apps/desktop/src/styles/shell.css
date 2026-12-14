@@ -1,8 +1,11 @@
-/* The window's shell, in parts: this file is only their list, in cascade order. Rules of equal
-   weight are decided by this order, so keep it; a new rule goes in the part it belongs to. */
+/* The window: title bar, columns, dividers, panels and their headers, the panel editor, the
+   connection banner and a detached panel's window. This file is only the list of its parts, in
+   cascade order. Rules of equal weight are decided by this order, so keep it; a new rule goes in
+   the part it belongs to. */
 
 @import "./shell/titlebar.css";
 @import "./shell/columns.css";
 @import "./shell/connection.css";
+@import "./shell/panel-window.css";
 @import "./shell/editor.css";
 @import "./shell/sheets.css";

@@ -1,13 +1,19 @@
-/* The session column, in parts: this file is only their list, in cascade order. Rules of equal
-   weight are decided by this order, so keep it; a new rule goes in the part it belongs to. */
+/* The session column: header, transcript, tool calls, composer, queue, attachments, context
+   breakdown, new session and compare. This file is only the list of its parts, in cascade order.
+   Rules of equal weight are decided by this order, so keep it; a new rule goes in the part it
+   belongs to. */
 
 @import "./session/frame.css";
 @import "./session/transcript.css";
 @import "./session/tools.css";
+@import "./session/waiting.css";
 @import "./session/composer.css";
 @import "./session/drawer.css";
 @import "./session/agents.css";
 @import "./session/header.css";
+@import "./session/prose.css";
+@import "./session/push-to-talk.css";
+@import "./session/attachments.css";
 @import "./session/mentions.css";
 @import "./session/branches.css";
 @import "./session/comments.css";

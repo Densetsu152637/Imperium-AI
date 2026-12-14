@@ -1,5 +1,3 @@
-/* The session column: header, transcript, tool calls, composer, queue, attachments, context breakdown, new session and compare. */
-
 /* Disclosure rows: a chevron that turns as the section opens. */
 .plan > summary {
   list-style: none;
