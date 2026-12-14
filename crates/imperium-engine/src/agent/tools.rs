@@ -975,7 +975,9 @@ impl Agent {
                     ScopeRefusal::Paths => (DeniedBy::Attenuation, "the harness frame's folders"),
                     ScopeRefusal::Unchecked => (
                         DeniedBy::Attenuation,
-                        "the harness's frame: the frame narrows the session (its mode, rules or                          folders), and only a file tool's path or a command can be checked                          against it, so no other tool runs inside it",
+                        "the harness's frame, which narrows the session (its mode, rules or \
+                         folders) and can check only a file tool's path or a command, so no \
+                         other tool runs inside it",
                     ),
                 };
                 let text = format!("{name} was refused by {what}; it did not run.");
