@@ -3769,6 +3769,9 @@ Options:
       --yes
           Approve the download without asking
 
+      --rollback
+          Roll the machine-wide llama.cpp back to this (older) release for every user of the computer, after an administrator prompt. Without it, a release older than the machine-wide build in use is installed for you only
+
   -h, --help
           Print help
 
