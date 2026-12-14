@@ -26,6 +26,7 @@ mod permissions;
 mod registry;
 mod secret_owners;
 mod secrets;
+mod secrets_bounded;
 mod secrets_dir;
 mod secrets_file;
 mod settings;
@@ -81,6 +82,7 @@ pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
     SecretStore, UnavailableSecrets, Unguarded, delete_secret, load_secret, store_secret,
 };
+pub use secrets_bounded::{BoundedSecrets, KEYCHAIN_CALL_TIMEOUT, KEYCHAIN_RETRY_AFTER};
 pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{
     AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,
