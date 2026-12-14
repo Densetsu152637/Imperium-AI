@@ -4,10 +4,11 @@
 // `pnpm test` in apps/desktop.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-const read = (file: string) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+import { readSplit } from "./splitSource.ts";
+
+const read = readSplit;
 
 const FILES = [
   "environments/EnvironmentWindow.tsx",

@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { readSplit } from "./splitSource.ts";
+
 import { agentDraftDirty, draftOfPermissions, suggestionsLabel } from "../src/sessions/agents.ts";
 import {
   closeAction,
@@ -23,7 +25,7 @@ import {
 } from "../src/environments/environmentSections.ts";
 
 const ids = (kind: { creating: boolean; builtin: boolean }) => sectionsFor(kind).map((section) => section.id);
-const read = (file: string) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+const read = readSplit;
 
 test("an existing environment shows every section, in order", () => {
   assert.deepEqual(ids({ creating: false, builtin: false }), [

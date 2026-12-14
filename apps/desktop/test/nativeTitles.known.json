@@ -95,10 +95,6 @@
     "count": 3,
     "stage": "UIX/4"
   },
-  "apps/desktop/src/panels/EnvironmentAgents.tsx": {
-    "count": 4,
-    "stage": "UIX/6"
-  },
   "apps/desktop/src/panels/EnvironmentConfigSection.tsx": {
     "count": 1,
     "stage": "UIX/6"
@@ -194,5 +190,13 @@
   "apps/desktop/src/panels/review/ReviewFiles.tsx": {
     "count": 3,
     "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/EnvironmentAgents.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/panels/agents/AgentList.tsx": {
+    "count": 3,
+    "stage": "UIX/6"
   }
 }
