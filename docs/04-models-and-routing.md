@@ -2309,11 +2309,12 @@ in the form its endpoint takes (`imperium-models`, `RequestSeam`):
 | Log probabilities | `logprobs` and `top_logprobs` where the endpoint gives them (OpenAI, OpenRouter, llama.cpp); the tokens come back with the reply |
 | Tool choice | `tool_choice` (auto, none, required or a named tool), only when the request offers tools |
 | Temperature | `temperature`, except to a reasoning model (OpenAI's o-series and `gpt-5`), which takes no temperature other than its default |
+| Sampling (`top_p`, `top_k`, `seed`, `min_p`, `frequency_penalty`) | Set per call by a Ratio program in `opts.sampling` (else the frame's `sampling` setting), validated first (`top_p` and `min_p` 0 to 1, `top_k` a count, `frequency_penalty` -2 to 2; out of range fails the call before anything is sent). `top_p`, `seed` and `frequency_penalty` go to every OpenAI-compatible endpoint and llama.cpp; `top_k` and `min_p` only to OpenRouter and llama.cpp (OpenAI refuses fields it does not know). A reasoning model takes none of them. Also written on the raw completions route |
 | Thinking cap | Reserved for a later Ratio slice: carried, never sent |
 | Raw completion | The `/completions` route of a llama.cpp server, with no chat template |
 
 A client reports what it applied (`SeamSupport`, and the way the schema was enforced with each
 reply, claimed only when the schema was written), so a caller never takes a dropped option for an
-applied one: a Ratio program that asked for a temperature or log probabilities a model's client
-does not apply is told so by a notice, once per session. A request that sets none of this is sent
+applied one: a Ratio program that asked for a temperature, another sampling field or log probabilities a
+model's client does not apply is told so by a notice, once per session. A request that sets none of this is sent
 exactly as before.
