@@ -935,7 +935,7 @@ fn profile_may_use(
     // `harness.offered` would match it.
     if package.trim().ends_with(".ratio") {
         return Err(format!(
-            "a {} profile cannot name a file; name a package of its own source or one in              harness.offered",
+            "a {} profile cannot name a file; name a package of its own source or one in harness.offered",
             profile.origin
         ));
     }
