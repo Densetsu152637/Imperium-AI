@@ -585,6 +585,19 @@ saved to a file (the output is already capped), and the folders the file calls o
 in load their instruction files after the program, as for direct calls. With the setting off the
 tool list, the prompts and the dispatch are byte for byte what they were.
 
+**Subagents, named agents, forks and reviews.** A subagent is offered `run_script` by the same
+rule for its own model, and its program's callable set is its own tools (its permission profile
+applies). A named agent whose file lists `tools` is offered `run_script` only if the list names
+it, and its program may call only the listed tools. A question's fork (knowledge agents) answers
+with its source's frozen tool list, so it has `run_script` only if the source was offered it, and
+its program's calls meet the fork's limits: it can read, search and use the web, nothing else,
+and a call that would ask for approval is refused. An initiative review's launcher does not list
+`run_script`, so it is refused during a review. A command a program starts with
+`run_command(..., background=True)` outlives the program like any background command:
+`command_output` and `command_stop` reach it, and its completion notice arrives at the next
+steering point. A compaction transcript shows the program's call as
+`[called run_script with {...}]` followed by its result.
+
 ## Planning
 
 **Implemented (phase 3):** the `update_plan` tool (a goal and steps with `pending`,

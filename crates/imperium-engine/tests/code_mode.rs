@@ -40,6 +40,8 @@ async fn serve(app: Router) -> String {
 /// What one model request carried.
 #[derive(Debug, Clone)]
 struct Seen {
+    /// The request came from a subagent.
+    subagent: bool,
     names: Vec<String>,
     /// The `tools` array as sent.
     tools_json: String,
@@ -51,16 +53,22 @@ struct Seen {
 
 /// A model that answers the root agent's requests with the next of `root` (a tool call, or
 /// `None` for a final answer), recording what each carried.
-async fn model(root: Vec<Step>, seen: Arc<Mutex<Vec<Seen>>>) -> String {
+async fn model(root: Vec<Step>, sub: Vec<Step>, seen: Arc<Mutex<Vec<Seen>>>) -> String {
     let step = Arc::new(AtomicUsize::new(0));
+    let sub_step = Arc::new(AtomicUsize::new(0));
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| {
             let step = Arc::clone(&step);
+            let sub_step = Arc::clone(&sub_step);
             let seen = Arc::clone(&seen);
-            let root = root.clone();
+            let (root, sub) = (root.clone(), sub.clone());
             async move {
+                let subagent = body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|system| system.contains("Imperium subagent"));
                 seen.lock().unwrap().push(Seen {
+                    subagent,
                     names: body["tools"]
                         .as_array()
                         .into_iter()
@@ -80,8 +88,13 @@ async fn model(root: Vec<Step>, seen: Arc<Mutex<Vec<Seen>>>) -> String {
                         .find(|message| message["role"] == "tool")
                         .and_then(|message| message["content"].as_str().map(str::to_string)),
                 });
-                let index = step.fetch_add(1, Ordering::SeqCst);
-                let chunk = match root.get(index).cloned().flatten() {
+                let (script, counter) = if subagent {
+                    (&sub, &sub_step)
+                } else {
+                    (&root, &step)
+                };
+                let index = counter.fetch_add(1, Ordering::SeqCst);
+                let chunk = match script.get(index).cloned().flatten() {
                     Some((name, arguments)) => json!({"choices":[{"delta":{"tool_calls":[{
                         "index": 0, "id": format!("call{index}"),
                         "function": {"name": name, "arguments": arguments.to_string()}}]}}]}),
@@ -100,6 +113,10 @@ async fn model(root: Vec<Step>, seen: Arc<Mutex<Vec<Seen>>>) -> String {
 /// How a session is set up.
 struct Options {
     root: Vec<Step>,
+    /// What a subagent's requests are answered with.
+    sub: Vec<Step>,
+    /// Agent files (file name, text) in the user's config.
+    agents: Vec<(&'static str, String)>,
     mode: PermissionMode,
     code_mode: HarnessMode,
     /// The model runs on this machine (so `auto` means on).
@@ -119,6 +136,8 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             root: Vec::new(),
+            sub: Vec::new(),
+            agents: Vec::new(),
             mode: PermissionMode::Full,
             code_mode: HarnessMode::On,
             local: false,
@@ -145,6 +164,11 @@ struct Setup {
 async fn start(options: Options) -> Setup {
     let project = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
+    for (name, text) in &options.agents {
+        let path = config.path().join("agents").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
     let extensions = imperium_extensions::load(&Sources {
         config_dir: config.path().to_path_buf(),
         project_dir: project.path().to_path_buf(),
@@ -160,7 +184,7 @@ async fn start(options: Options) -> Setup {
         skill_gate: imperium_extensions::SkillGate::default(),
     });
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let url = model(options.root, Arc::clone(&seen)).await;
+    let url = model(options.root, options.sub, Arc::clone(&seen)).await;
     let permissions = Permissions::new(SharedRules::default(), SharedRules::default());
     let mut workspace = Workspace::new(project.path())
         .unwrap()
@@ -298,6 +322,7 @@ fn call(function: &str, kwargs: Vec<(&str, Value)>) -> FakeStep {
                 let value = match value {
                     Value::String(text) => MontyObject::string(text),
                     Value::Number(number) => MontyObject::int(number.as_i64().unwrap()),
+                    Value::Bool(flag) => MontyObject::bool(flag),
                     other => panic!("not a test argument: {other}"),
                 };
                 (MontyObject::string(key), value)
@@ -1087,4 +1112,131 @@ impl LocalModels for FakeRuntime {
     fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
         Box::pin(async move { Ok(LocalLease::new(self.url.clone(), Some(0), None, ())) })
     }
+}
+
+fn spawn(agent: Option<&str>) -> Step {
+    let mut arguments = json!({"brief": "look at the project"});
+    if let Some(agent) = agent {
+        arguments["agent"] = json!(agent);
+    }
+    Some(("spawn_agent", arguments))
+}
+
+fn subagent_requests(setup: &Setup) -> Vec<Seen> {
+    setup
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.subagent)
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_subagent_with_a_local_model_gets_run_script_and_keeps_its_own_profile() {
+    let setup = start(Options {
+        root: vec![spawn(None), Some(("await_tasks", json!({}))), None],
+        sub: vec![script_step(), None],
+        // `auto` is on for a model that runs on this machine; the subagent has the same model.
+        code_mode: HarnessMode::Auto,
+        local: true,
+        profile: ProfileRules {
+            mcp: Allowlist::All,
+            plugins: Allowlist::All,
+            local_files_only: true,
+        },
+        runner: Some(FakeRunner::new().script(vec![
+            call("list_dir", vec![("path", json!("."))]),
+            call("run_command", vec![("command", json!("echo hi"))]),
+        ])),
+        ..Options::default()
+    })
+    .await;
+    run_turn(&setup.session, "go", no_answers).await;
+    let sub = subagent_requests(&setup);
+    assert!(!sub.is_empty());
+    assert!(sub[0].names.iter().any(|name| name == "run_script"));
+    assert!(sub[0].system.contains(SENTENCE));
+    let answers = setup.runner.answers();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert!(matches!(&answers[0], FakeAnswer::Value(_)), "{answers:?}");
+    assert!(
+        error_text(&answers[1]).contains("run_command is not a function this program may call"),
+        "{answers:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_named_agent_has_run_script_only_if_its_file_lists_it_and_calls_only_listed_tools() {
+    let file = |tools: &str| {
+        format!("---\nname: scout\ndescription: Reads.\ntools: {tools}\n---\nRead only.\n")
+    };
+    // Without `run_script` in its list the agent is not offered it, and a call is refused.
+    let without = start(Options {
+        root: vec![spawn(Some("scout")), Some(("await_tasks", json!({}))), None],
+        sub: vec![script_step(), None],
+        agents: vec![("scout.md", file("read_file"))],
+        runner: Some(FakeRunner::new()),
+        ..Options::default()
+    })
+    .await;
+    run_turn(&without.session, "go", no_answers).await;
+    let sub = subagent_requests(&without);
+    assert!(!sub.is_empty());
+    assert!(sub[0].names.iter().all(|name| name != "run_script"));
+    assert!(without.runner.started().is_empty());
+    // With it, an unlisted tool is out of the program's reach.
+    let with = start(Options {
+        root: vec![spawn(Some("scout")), Some(("await_tasks", json!({}))), None],
+        sub: vec![script_step(), None],
+        agents: vec![("scout.md", file("read_file, run_script"))],
+        runner: Some(FakeRunner::new().script(vec![
+            call("list_dir", vec![("path", json!("."))]),
+            call("read_file", vec![("path", json!("note.txt"))]),
+        ])),
+        ..Options::default()
+    })
+    .await;
+    std::fs::write(with.project.path().join("note.txt"), "a note").unwrap();
+    run_turn(&with.session, "go", no_answers).await;
+    let sub = subagent_requests(&with);
+    assert!(sub[0].names.iter().any(|name| name == "run_script"));
+    let answers = with.runner.answers();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert!(
+        error_text(&answers[0]).contains("is not a function this program may call")
+            || error_text(&answers[0]).contains("not one of the tools of the agent scout"),
+        "{answers:?}"
+    );
+    assert!(matches!(&answers[1], FakeAnswer::Value(_)), "{answers:?}");
+}
+
+#[tokio::test]
+async fn a_background_command_a_program_started_outlives_it_and_can_be_read() {
+    let setup = start(Options {
+        root: vec![
+            script_step(),
+            Some(("command_output", json!({"id": "p1"}))),
+            None,
+        ],
+        runner: Some(FakeRunner::new().script(vec![call(
+            "run_command",
+            vec![
+                ("command", json!("echo from-program")),
+                ("background", json!(true)),
+            ],
+        )])),
+        ..Options::default()
+    })
+    .await;
+    let events = run_turn(&setup.session, "go", no_answers).await;
+    let answers = setup.runner.answers();
+    assert!(matches!(&answers[0], FakeAnswer::Value(_)), "{answers:?}");
+    let outputs = finished(&events);
+    let read = outputs
+        .iter()
+        .find(|(id, _, _)| id == "call1")
+        .expect("command_output finished");
+    assert!(read.1, "{read:?}");
 }
