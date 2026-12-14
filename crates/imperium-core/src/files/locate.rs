@@ -103,12 +103,16 @@ pub(super) fn locate(
     let canonicals = files.canonicals();
     // By spelling first: nothing outside every root reaches the file system.
     let spelled = lexical(&absolute).ok_or(FilesError::Outside)?;
-    let under_a_root = files.roots.iter().zip(&canonicals).any(|(root, canonical)| {
-        lexically_under(&spelled, Path::new(&root.folder))
-            || canonical
-                .as_ref()
-                .is_some_and(|canonical| lexically_under(&spelled, canonical))
-    });
+    let under_a_root = files
+        .roots
+        .iter()
+        .zip(&canonicals)
+        .any(|(root, canonical)| {
+            lexically_under(&spelled, Path::new(&root.folder))
+                || canonical
+                    .as_ref()
+                    .is_some_and(|canonical| lexically_under(&spelled, canonical))
+        });
     if !under_a_root {
         return Err(FilesError::BadPath(format!(
             "{given:?} is not inside any folder of this session (another session's worktree \

@@ -1067,7 +1067,11 @@ async fn locate_refuses_a_path_outside_the_roots_before_touching_the_file_system
     let (_keep, first) = folder();
     let daemon = daemon(home.path());
     let (session, _) = daemon
-        .create_session_with(&first.display().to_string(), None, SessionOptions::default())
+        .create_session_with(
+            &first.display().to_string(),
+            None,
+            SessionOptions::default(),
+        )
         .unwrap();
     let session = session.id().to_string();
     let climb = format!("{}/../../../../x.md", first.display());
@@ -1088,6 +1092,9 @@ async fn locate_refuses_a_path_outside_the_roots_before_touching_the_file_system
             "{crafted}: {message}"
         );
         // A network attempt would take far longer than a spelling check.
-        assert!(started.elapsed() < std::time::Duration::from_millis(500), "{crafted}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{crafted}"
+        );
     }
 }
