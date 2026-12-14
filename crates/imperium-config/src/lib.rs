@@ -45,7 +45,8 @@ pub use environment::{
     RepositoryPermissions, RepositoryRule, SuggestedMarketplace, SuggestedPlugin,
 };
 pub use layers::{
-    Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
+    Config, ConfigError, Explained, Layer, Source, key_parts, load, load_layers, local_model_key,
+    replace_app_layer,
 };
 pub use limits::{
     Cap, ClassCaps, ClassLimits, Effective, EnvironmentLimits, GroupCaps, GroupLimits, LimitMode,
@@ -89,6 +90,7 @@ pub use secrets_file::{
     directory_backend_recorded, forget_directory_backend, record_directory_backend,
 };
 pub use settings::CONTAINER_TIER_ON_SERVER;
+pub use settings::{AFTERBURNER_DEFAULT_PATH, GPU_PROFILE_SLOTS, GpuBackend, GpuSettings};
 pub use settings::{
     ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
     CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EffectiveWorktreeLocation,

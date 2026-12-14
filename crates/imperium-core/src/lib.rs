@@ -95,6 +95,9 @@ pub use github_token::{EnvToken, GhThenEnv, SecretToken, daemon_github};
 pub use initiative::{InitiativeBook, Outcome as InitiativeOutcome};
 pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
+pub use model_config::{
+    reload_app_file as reload_models_file, watch_app_file as watch_models_file,
+};
 pub use openai::OpenAiApi;
 pub use pets::PetEngine;
 pub use phone::{Devices, MAX_PAIR_FAILURES};

@@ -234,11 +234,11 @@
   transform: rotate(-90deg);
 }
 
-/* The header's ⋯ menu (collapse all, detach, close, and the panel's secondary actions): quiet
-   until the header is hovered or holds focus, so a resting header shows its title and primary
-   action only. */
+/* The header's ⋯ menu (collapse all, detach, close, and the panel's secondary actions): it rests
+   at --opacity-rest, so it can be found without hovering, and is full when the header is hovered
+   or holds focus. Under a coarse pointer it is always full (docs/22, Layout and density). */
 .panel-header .panel-menu-button {
-  opacity: 0;
+  opacity: var(--opacity-rest);
   transition: opacity var(--dur-fast) var(--ease-standard);
 }
 
@@ -248,7 +248,7 @@
   opacity: 1;
 }
 
-@media (hover: none) {
+@media (pointer: coarse) {
   .panel-header .panel-menu-button {
     opacity: 1;
   }
@@ -908,33 +908,3 @@ button.icon-only.panel-tool .lucide {
   }
 }
 
-/* Failure toasts, and the model downloads card under them, stacked in the bottom-right corner above the workspace. */
-.failure-toasts {
-  position: fixed;
-  right: var(--sp-4);
-  bottom: var(--sp-4);
-  z-index: var(--z-popover);
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  width: min(calc(380 * var(--px)), calc(100vw - 2 * var(--sp-4)));
-  pointer-events: none;
-}
-
-.failure-toasts-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-}
-
-/* No toasts: take no room, so the downloads card sits at the corner without a gap above it. */
-.failure-toasts-list:empty {
-  display: none;
-}
-
-.failure-toasts-list > *,
-.failure-toasts > .download-tray {
-  pointer-events: auto;
-  background: var(--surface);
-  overflow-wrap: anywhere;
-}

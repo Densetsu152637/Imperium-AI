@@ -143,6 +143,10 @@ max_swaps_per_min = 6
 # Idle models are swapped out for a model that fits beside them only when it gets this many
 # times the GPU memory alone; 1.0 swaps whenever it gets more, so subagents run fully on the GPU.
 swap_gain = 2.0
+# Re-plan each running llama.cpp model's GPU offload as VRAM frees up: a model started with some
+# layers on the CPU restarts with more (or all) on the GPU once the room is there and its calls
+# have drained. Never moves layers off the GPU; at most one upgrade per model per 5 minutes.
+gpu_rebalance = true
 # Longest a call waits for room or a slot on a local model before it fails.
 max_wait_s = 600
 
@@ -169,6 +173,9 @@ pub struct Settings {
     pub runtime: RuntimeSettings,
     #[serde(default)]
     pub hardware: HardwareSettings,
+    /// `[gpu]`: compute clock profiles while a GPU job runs (see docs/plans/gpu-clock-profiles.md).
+    #[serde(default)]
+    pub gpu: GpuSettings,
     #[serde(default)]
     pub mcp: McpSettings,
     #[serde(default)]
@@ -3187,6 +3194,10 @@ pub struct LlamaCppSettings {
     /// How many times the GPU memory a model must get alone, over beside idle models, for them
     /// to be swapped out for it.
     pub swap_gain: f64,
+    /// Re-plans a running model's GPU offload when VRAM frees up: it restarts, once its calls
+    /// have drained, with more of its layers on the GPU.
+    #[serde(default = "default_true")]
+    pub gpu_rebalance: bool,
     /// Longest a call waits for room or a slot on a local model.
     pub max_wait_s: u64,
     /// Extra arguments passed to every `llama-server`.
@@ -3214,6 +3225,84 @@ pub struct HardwareSettings {
     pub vram_mb: Option<u64>,
     #[serde(default)]
     pub ram_mb: Option<u64>,
+}
+
+/// Where MSI Afterburner usually installs its executable.
+pub const AFTERBURNER_DEFAULT_PATH: &str =
+    r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe";
+/// Afterburner saves five profiles, selected with `-Profile1` to `-Profile5`.
+pub const GPU_PROFILE_SLOTS: std::ops::RangeInclusive<u8> = 1..=5;
+
+/// The program that switches the GPU's clock profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuBackend {
+    /// MSI Afterburner: `MSIAfterburner.exe -ProfileN`.
+    Afterburner,
+}
+
+/// `[gpu]`: switch the GPU to a saved compute profile while a local model, training run or media
+/// job uses it, and back to the user's own profile when the last one stops. Imperium only
+/// selects profiles the user saved in the backend; it never sets clocks itself. Off by default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GpuSettings {
+    pub enabled: bool,
+    pub backend: GpuBackend,
+    /// The Afterburner executable.
+    pub afterburner_path: PathBuf,
+    /// The saved profile (1 to 5) to select while the GPU is in use: the user's stock or
+    /// otherwise compute-stable one. Unset keeps switching off.
+    #[serde(deserialize_with = "deserialize_profile")]
+    pub compute_profile: Option<u8>,
+    /// The saved profile (1 to 5) to select when the last GPU job stops: the user's own. Unset
+    /// keeps switching off, so Imperium never leaves the GPU on a profile it cannot undo.
+    #[serde(deserialize_with = "deserialize_profile")]
+    pub restore_profile: Option<u8>,
+    /// Highest graphics clock (MHz) `nvidia-smi` may report before a job's start is warned about.
+    pub max_clock_mhz: Option<u32>,
+}
+
+/// Reads a saved-profile number, refusing anything outside [`GPU_PROFILE_SLOTS`] with a message
+/// that names the range (a bare `u8` would fail the whole config with "expected u8" for 300).
+fn deserialize_profile<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<i64>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(n) => u8::try_from(n)
+            .ok()
+            .filter(|p| GPU_PROFILE_SLOTS.contains(p))
+            .map(Some)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "gpu profile {n} is not a saved profile; use a number from 1 to 5"
+                ))
+            }),
+    }
+}
+
+impl Default for GpuSettings {
+    fn default() -> Self {
+        GpuSettings {
+            enabled: false,
+            backend: GpuBackend::Afterburner,
+            afterburner_path: PathBuf::from(AFTERBURNER_DEFAULT_PATH),
+            compute_profile: None,
+            restore_profile: None,
+            max_clock_mhz: None,
+        }
+    }
+}
+
+impl GpuSettings {
+    /// Whether profile switching is on and both profiles are valid saved-profile numbers.
+    pub fn switching(&self) -> bool {
+        let valid = |p: Option<u8>| p.is_some_and(|p| GPU_PROFILE_SLOTS.contains(&p));
+        self.enabled && valid(self.compute_profile) && valid(self.restore_profile)
+    }
 }
 
 /// One row of the model table, written as `[[models.catalog]]`.
