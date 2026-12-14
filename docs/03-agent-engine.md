@@ -1294,7 +1294,11 @@ outside the session's folders or one a permission rule guards is reported and no
 
 - **Stop:** `session.control` with `action: "stop"` emits `work_stopped` from the root. The
   root and every subagent (including `delegate_chunks` agents) halt at their next safe point,
-  before their next model call. A tool call in flight finishes first (reads running together in a
+  before their next model call. A permission request waiting for an answer (a code-mode program's too, which
+  otherwise gives up only at its approval budget) is taken back
+  (`permission_withdrawn`, not denied: the model is not told the user refused) and the call
+  waits for the resume, where it is asked again; the session shows as stopped, not asking. A
+  tool call in flight finishes first (reads running together in a
   [parallel run](#parallel-reads-implemented) are dropped and read again in order, with the
   same results). A model request in
   flight is cancelled (a notice says so) and sent again on resume. While halted, an agent

@@ -268,7 +268,7 @@ fn a_doctrine_layout_pack_resolves_a_skill_for_a_leaf() {
         "{printed}"
     );
     assert!(
-        printed.contains("- skill:doctrine:debugging (required: matches: Incorrect behavior"),
+        printed.contains("- skill:doctrine:debugging (suggested: matches: Incorrect behavior"),
         "{printed}"
     );
     assert!(

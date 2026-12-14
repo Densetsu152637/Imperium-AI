@@ -197,16 +197,19 @@ impl Config {
         config
     }
 
-    /// Looks up a dotted key such as `daemon.port`.
+    /// Looks up a dotted key such as `daemon.port`, written as TOML writes one: a part may be
+    /// quoted, so a local model whose id holds a dot is
+    /// `runtime.llamacpp.models."Qwen3.5-9B-Q8_0".context`.
     pub fn explain(&self, key: &str) -> Option<Explained<'_>> {
-        let mut parts = key.split('.');
-        let mut value = self.merged.get(parts.next()?)?;
-        for part in parts {
+        let parts = key_parts(key)?;
+        let (first, rest) = parts.split_first()?;
+        let mut value = self.merged.get(first)?;
+        for part in rest {
             value = value.as_table()?.get(part)?;
         }
         Some(Explained {
             value,
-            source: self.origins.get(key),
+            source: self.origins.get(&parts.join(".")),
         })
     }
 
@@ -328,6 +331,27 @@ fn merge_into(
                 target.insert(key, incoming);
             }
         }
+    }
+}
+
+/// The parts of a dotted TOML key (`a.b`, `a."b.c"`), unquoted; `None` when it does not read as
+/// one.
+pub fn key_parts(key: &str) -> Option<Vec<String>> {
+    let parsed = toml_edit::Key::parse(key).ok()?;
+    Some(parsed.iter().map(|part| part.get().to_owned()).collect())
+}
+
+/// A local model's own setting, `runtime.llamacpp.models."<id>".<setting>` (the id quoted or
+/// not), as the id and the setting. Such keys are not in the settings table: they are saved in
+/// the app file, as the model dialog saves them.
+pub fn local_model_key(key: &str) -> Option<(String, String)> {
+    match key_parts(key)?.as_slice() {
+        [runtime, llamacpp, models, id, setting]
+            if runtime == "runtime" && llamacpp == "llamacpp" && models == "models" =>
+        {
+            Some((id.clone(), setting.clone()))
+        }
+        _ => None,
     }
 }
 
@@ -722,6 +746,38 @@ mod tests {
         assert!(section.value.is_table());
         assert_eq!(section.source, None);
         assert!(config.explain("daemon.missing").is_none());
+    }
+
+    /// A local model's own setting is explained by its key, the id quoted or not; the pilot's
+    /// `config explain runtime.llamacpp.models."<id>".context` was refused.
+    #[test]
+    fn a_per_model_key_is_explained_with_its_id_quoted_or_not() {
+        let app = Source::App("models.toml".into());
+        let config = Config::from_layers([layer(
+            app.clone(),
+            "[runtime.llamacpp.models.\"Qwen3.5-9B\"]
+context = 4096
+             [runtime.llamacpp.models.Coder]
+slots = 2",
+        )]);
+        let dotted = config
+            .explain(r#"runtime.llamacpp.models."Qwen3.5-9B".context"#)
+            .unwrap();
+        assert_eq!(dotted.value, &Value::Integer(4096));
+        assert_eq!(dotted.source, Some(&app));
+        for key in [
+            "runtime.llamacpp.models.Coder.slots",
+            r#"runtime.llamacpp.models."Coder".slots"#,
+        ] {
+            let plain = config.explain(key).unwrap();
+            assert_eq!(plain.value, &Value::Integer(2), "{key}");
+            assert_eq!(plain.source, Some(&app), "{key}");
+        }
+        assert!(
+            config
+                .explain("runtime.llamacpp.models.\"unclosed")
+                .is_none()
+        );
     }
 
     /// A process an agent's command started (it carries the spawn mark) takes no `IMPERIUM_*`

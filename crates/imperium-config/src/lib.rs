@@ -45,7 +45,8 @@ pub use environment::{
     RepositoryPermissions, RepositoryRule, SuggestedMarketplace, SuggestedPlugin,
 };
 pub use layers::{
-    Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
+    Config, ConfigError, Explained, Layer, Source, key_parts, load, load_layers, local_model_key,
+    replace_app_layer,
 };
 pub use limits::{
     Cap, ClassCaps, ClassLimits, Effective, EnvironmentLimits, GroupCaps, GroupLimits, LimitMode,
