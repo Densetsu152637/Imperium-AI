@@ -28,6 +28,7 @@ use imperium_protocol::methods::{
 use serde::{Deserialize, Serialize};
 
 use crate::safe_git::{self, command, run, run_with_input, text};
+use imperium_tools::file_locks;
 use crate::state::DaemonState;
 
 /// Where checkpoint refs live in a repository.
@@ -52,6 +53,16 @@ pub(crate) type Files = BTreeMap<String, Entry>;
 /// are not read again.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct HashCache(HashMap<String, (u64, u128, String)>);
+
+/// Whether the recorded repository root `recorded` is the folder `top`.
+pub(crate) fn same_folder(recorded: &str, top: &Path) -> bool {
+    let (recorded, top) = (Path::new(recorded), top);
+    if cfg!(any(windows, target_os = "macos")) {
+        recorded.to_string_lossy().to_lowercase() == top.to_string_lossy().to_lowercase()
+    } else {
+        recorded == top
+    }
+}
 
 /// Whether a path from git is a plain relative path inside the working tree.
 pub(crate) fn safe_relative(path: &str) -> bool {
@@ -469,6 +480,19 @@ pub(crate) fn restore(
     cache: &mut HashCache,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let current = working_files(top, cache)?;
+    // Every file about to be written or removed is locked first, in sorted key order, and only
+    // once none is held by a tool (a tool holding one makes this let everything go and wait).
+    let keys: Vec<_> = current
+        .iter()
+        .filter(|(path, entry)| entry.mode != "160000" && !target.contains_key(*path))
+        .map(|(path, _)| path)
+        .chain(target.iter().filter_map(|(path, entry)| {
+            (entry.mode != "160000" && current.get(path) != Some(entry)).then_some(path)
+        }))
+        .filter(|path| safe_relative(path))
+        .filter_map(|path| file_locks::key_for(&top.join(path)).ok())
+        .collect();
+    let _locks = file_locks::lock_many_blocking(&keys);
     let mut restored = Vec::new();
     let mut removed = Vec::new();
     let mut errors = Vec::new();
@@ -878,6 +902,34 @@ impl SessionCheckpoints {
             }
         }
         touched
+    }
+
+    /// The file `path` (relative, `/`-separated) of the repository at `top` as the session's last
+    /// checkpoint that covers the repository held it: `None` when no checkpoint covers it,
+    /// `Some(None)` when the checkpoint has no such file (it is new since).
+    pub(crate) fn baseline_of(&self, top: &Path, path: &str) -> Option<Option<Vec<u8>>> {
+        let record = self
+            .records()
+            .into_iter()
+            .rev()
+            .find(|record| record.checkpoint.repos.iter().any(|repo| same_folder(&repo.root, top)))?;
+        let repo = record
+            .checkpoint
+            .repos
+            .iter()
+            .find(|repo| same_folder(&repo.root, top))?;
+        let files = commit_files(top, &repo.commit).ok()?;
+        match files.get(path) {
+            Some(entry) => Some(blob(top, &entry.sha).ok()),
+            None => Some(None),
+        }
+    }
+
+    /// Whether a turn of the session that has ended changed `path` of the repository at `top`.
+    pub(crate) fn touched_in(&self, top: &Path, path: &str) -> bool {
+        self.touched_since(0).iter().any(|(root, paths)| {
+            same_folder(root, top) && paths.contains(path)
+        })
     }
 
     /// Puts the files back to checkpoint `record`, first keeping them as they are as a `rewind`

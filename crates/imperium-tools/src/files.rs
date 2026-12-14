@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::file_locks::{self, FileGuard, hooks};
 use crate::{ToolError, Workspace, remote_files};
 
 /// Largest text returned to the model from one read, in characters (the line numbers and
@@ -197,6 +198,35 @@ fn readable_text(bytes: Vec<u8>, shown: &str) -> Result<(String, Option<&'static
     })
 }
 
+/// How often a tool starts again when the file it holds the lock of turned out to be another.
+const LOCK_ATTEMPTS: usize = 3;
+
+/// Resolves `path` for writing and takes the lock of the file it names.
+///
+/// The key comes from a first open; the lock is taken after the permission check, any approval
+/// and the hooks (the engine's dispatch runs those first, so a waiting approval holds no lock);
+/// and the path is resolved again under the lock. When that names another file (a link was
+/// swapped, a folder renamed) the lock is let go and the tool starts again with the right key.
+async fn lock_target(
+    workspace: &Workspace,
+    path: &str,
+) -> Result<(PathBuf, FileGuard), ToolError> {
+    let io_error = |error: std::io::Error| ToolError::Io(format!("{path}: {error}"));
+    for _ in 0..LOCK_ATTEMPTS {
+        let full = workspace.resolve_writable(path)?;
+        let key = file_locks::key_for(&full).map_err(io_error)?;
+        hooks::park("before_lock", &full).await;
+        let guard = file_locks::lock(&key).await;
+        let again = workspace.resolve_writable(path)?;
+        if file_locks::key_for(&again).map_err(io_error)? == key {
+            return Ok((again, guard));
+        }
+    }
+    Err(ToolError::Io(format!(
+        "{path}: the file keeps changing its place; try again"
+    )))
+}
+
 pub(crate) async fn write_file(
     workspace: &Workspace,
     path: &str,
@@ -206,7 +236,7 @@ pub(crate) async fn write_file(
         let shown = remote_files::write(workspace, path, content.as_bytes()).await?;
         return Ok(format!("wrote {} bytes to {shown}", content.len()));
     }
-    let full = workspace.resolve_writable(path)?;
+    let (full, _lock) = lock_target(workspace, path).await?;
     if let Some(parent) = full.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -238,7 +268,7 @@ pub(crate) async fn edit_file(
         let shown = remote_files::write(workspace, path, replaced.as_bytes()).await?;
         return Ok(edited(&shown, count, replace_all));
     }
-    let full = workspace.resolve_writable(path)?;
+    let (full, _lock) = lock_target(workspace, path).await?;
     let text = read_text(&full, path).await?;
     let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
     tokio::fs::write(&full, replaced)
