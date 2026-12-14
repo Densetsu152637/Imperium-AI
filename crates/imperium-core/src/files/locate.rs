@@ -143,8 +143,10 @@ pub(super) fn locate(
             }
         }
     }
-    // `..` below a name that does not exist cannot be resolved by the file system; refuse it.
-    let resolved = resolve(&absolute)?;
+    // What is opened is exactly what was checked: the path with `.` and `..` worked out as
+    // written, so a `.. ` cancelled by a later `..` never reaches the file system, where Windows
+    // could read it as `..` and climb above the root.
+    let resolved = resolve(&spelled.iter().collect::<PathBuf>())?;
     // The deepest root that holds the path.
     let found = canonicals
         .iter()

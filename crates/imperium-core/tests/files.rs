@@ -1196,3 +1196,34 @@ async fn locate_judges_only_the_names_below_the_root() {
             .is_err()
     );
 }
+
+/// `files.locate` opens the path it checked: `<root>/.. /../x` is worked out by its spelling to
+/// `<root>/x` (the `.. ` name is cancelled by the `..` after it) and is resolved strictly as that,
+/// so nothing above the root is touched; Windows never sees the `.. ` it could read as `..`.
+#[tokio::test]
+async fn locate_opens_the_path_it_checked() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, outer) = folder();
+    let root = outer.join("proj");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("x"), "").unwrap();
+    // A file of the same name above the root, which a climb would find instead.
+    fs::write(outer.join("x"), "").unwrap();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(&root.display().to_string(), None, SessionOptions::default())
+        .unwrap();
+    let session = session.id().to_string();
+    let crafted = root.join(".. ").join("..").join("x").display().to_string();
+    for path in [crafted.as_str(), ".. /../x"] {
+        let located = daemon.files_locate(locate(&session, path)).await.unwrap();
+        assert_eq!((located.root, located.path.as_str()), (0, "x"), "{path}");
+    }
+    // A `.. ` that is not cancelled is a name below the root, and refused.
+    assert!(
+        daemon
+            .files_locate(locate(&session, ".. /x"))
+            .await
+            .is_err()
+    );
+}
