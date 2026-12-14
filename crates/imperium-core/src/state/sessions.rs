@@ -955,6 +955,8 @@ impl DaemonState {
                 fields.remove("deferred_brief");
                 // The pull request belongs to the session it was bound to.
                 fields.remove("pull_request");
+                // So does the right to answer its requests: the creator's caller key.
+                fields.remove(super::caller_keys::META_FIELD);
             }
             write_meta(&self.meta_path(&new_id), &meta.to_string())
                 .map_err(|error| error.to_string())?;

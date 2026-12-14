@@ -141,6 +141,8 @@ use imperium_protocol::workspaces::{
 
 mod access;
 mod agent_files;
+#[cfg(test)]
+mod caller_key_tests;
 mod cloud;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;

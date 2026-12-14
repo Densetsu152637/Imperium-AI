@@ -484,6 +484,86 @@ async fn a_permission_request_waits_for_an_explicit_answer() {
     assert_eq!(stopped["stopped"], true);
 }
 
+/// Starts a session that asks to write `report.txt` in `project` and waits for the request;
+/// returns the session id, the request id and the cursor to wait from after answering.
+async fn asking_to_write(
+    harness: &mut Harness,
+    project: &std::path::Path,
+) -> (String, Value, Value) {
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.to_string_lossy(), "prompt": "please write the report"}),
+        )
+        .await;
+    // The caller key stays inside the harness.
+    assert!(started.get("caller_key").is_none(), "{started}");
+    let session_id = started["session_id"].as_str().unwrap().to_string();
+    let waited = harness
+        .ok(
+            "wait_for_turn",
+            json!({"session_id": session_id, "since": started["cursor"], "timeout_s": 30}),
+        )
+        .await;
+    assert_eq!(waited["outcome"], "permission_required", "{waited}");
+    let request = waited["pending_permissions"][0]["request_id"].clone();
+    (session_id, request, waited["cursor"].clone())
+}
+
+/// The harness answers the requests of the sessions it started, as a subagent's caller does:
+/// another MCP client (another `mcp-serve` on the same daemon) cannot allow them.
+#[tokio::test]
+async fn only_the_harness_that_started_a_session_allows_its_requests() {
+    let url = scripted_model(vec![(
+        "write the report",
+        "write_file",
+        json!({"path": "report.txt", "content": "written by the agent"}),
+    )])
+    .await;
+    let data = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
+    let mut caller = initialized(Harness::start(&endpoint).await).await;
+    let mut other = initialized(Harness::start(&endpoint).await).await;
+    let project = tempfile::tempdir().unwrap();
+    let (session_id, request_id, cursor) = asking_to_write(&mut caller, project.path()).await;
+
+    for decision in ["allow", "allow_for_session"] {
+        let (failed, reply) = other
+            .tool(
+                "respond_permission",
+                json!({"session_id": session_id, "request_id": request_id, "decision": decision}),
+            )
+            .await;
+        assert!(failed, "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("not started by this server"),
+            "{reply}"
+        );
+    }
+    assert!(!project.path().join("report.txt").exists());
+
+    caller
+        .ok(
+            "respond_permission",
+            json!({"session_id": session_id, "request_id": request_id, "decision": "allow"}),
+        )
+        .await;
+    let waited = caller
+        .ok(
+            "wait_for_turn",
+            json!({"session_id": session_id, "since": cursor, "timeout_s": 30}),
+        )
+        .await;
+    assert_eq!(waited["outcome"], "completed", "{waited}");
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("report.txt")).unwrap(),
+        "written by the agent"
+    );
+}
+
 #[tokio::test]
 async fn an_unfinished_turn_times_out_without_failing() {
     let project = tempfile::tempdir().unwrap();
@@ -1466,7 +1546,16 @@ async fn reconnecting_harness_with(
     policy: ReconnectPolicy,
     opener: Opener,
 ) -> (Harness, Relay, tempfile::TempDir) {
-    let url = scripted_model(Vec::new()).await;
+    reconnecting_harness_scripted(policy, opener, Vec::new()).await
+}
+
+/// [`reconnecting_harness_with`], with a model that follows `scripts` (see [`scripted_model`]).
+async fn reconnecting_harness_scripted(
+    policy: ReconnectPolicy,
+    opener: Opener,
+    scripts: Vec<(&'static str, &'static str, Value)>,
+) -> (Harness, Relay, tempfile::TempDir) {
+    let url = scripted_model(scripts).await;
     let data = tempfile::tempdir().unwrap();
     let daemon = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
     let relay = relay(&daemon).await;
@@ -1577,6 +1666,40 @@ async fn a_call_after_the_connection_dropped_works_again_on_a_new_one() {
     // The dropped connection was opened again before this call (the notification stream
     // noticed the cut), and a report counts only reconnections during its own wait.
     assert!(started["turn"].get("reconnections").is_none(), "{started}");
+}
+
+/// The right to answer a session's requests is the harness's, not its connection's: after the
+/// daemon connection drops and is opened again, the harness still allows its session's request.
+#[tokio::test]
+async fn the_harness_answers_its_session_after_connecting_again() {
+    let project = tempfile::tempdir().unwrap();
+    let (mut harness, relay, _data) = reconnecting_harness_scripted(
+        quick(),
+        Box::new(through_relay),
+        vec![(
+            "write the report",
+            "write_file",
+            json!({"path": "report.txt", "content": "written by the agent"}),
+        )],
+    )
+    .await;
+    let (session_id, request_id, cursor) = asking_to_write(&mut harness, project.path()).await;
+    relay.cut.send(1).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    harness
+        .ok(
+            "respond_permission",
+            json!({"session_id": session_id, "request_id": request_id, "decision": "allow"}),
+        )
+        .await;
+    let waited = harness
+        .ok(
+            "wait_for_turn",
+            json!({"session_id": session_id, "since": cursor, "timeout_s": 30}),
+        )
+        .await;
+    assert_eq!(waited["outcome"], "completed", "{waited}");
+    assert!(project.path().join("report.txt").exists());
 }
 
 #[tokio::test]

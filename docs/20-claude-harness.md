@@ -33,8 +33,18 @@ What it does not do:
   the user in the desktop app or the CLI. The same holds for a request to `install_extension` or
   `uninstall_extension`: an agent never installs an extension without the user's explicit
   approval, so a harness driven by another agent cannot give it. The refusal is the harness's
-  (it reads the asked tool's name); the daemon's own `session.respond` does not tell its clients
-  apart, so a client other than the harness can still answer.
+  (it reads the asked tool's name), and the daemon refuses these requests to a caller key too.
+- **It answers only the sessions it started.** The caller vets each request of the sessions it
+  started against its own rules, as it would a subagent's, and allows or denies it; allowing a
+  request in any other session is refused by the harness (another MCP client's sessions, or the
+  user's, stay with the user). `start_session` asks the daemon for the session's
+  [caller key](05-tools-and-isolation.md#caller-keys), which the daemon gives only when the
+  harness is a process of the user's own on its local socket (not one an Imperium agent ran, not
+  on a server); the harness keeps it in memory, never in a tool result, and presents it with
+  every allowing answer, so the right survives the harness connecting to the daemon again, even
+  over loopback TCP, and a daemon restart. It ends with the harness process. When the daemon gives
+  no key, `start_session` returns its reason in `warnings`, and only the user can allow that
+  session's requests (except on a server, which answers every token holder as before).
 - **It never shows the token.** The token stays in the harness process; no tool result or error
   includes it (the integration test checks every reply for it). The harness is as trusted as
   the user who can read the endpoint file: anything that can run it can drive the daemon, so
@@ -50,13 +60,13 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | ---- | ------------ |
 | `list_environments` | The environments (id, name, folders, runtime). |
 | `list_sessions` | Sessions with status, model and environment; filter by `environment`, `include_archived`. |
-| `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `harness`) and, with `prompt`, sends the first message. `harness` is the loop the root agent runs: `native`, a harness profile (`consul`) or a Ratio package that `harness.offered` lists ([selecting a harness](03-agent-engine.md#ratio-harness-selection-implemented)); a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and a Ratio harness needs `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders and a `cursor`. With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
+| `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `harness`) and, with `prompt`, sends the first message. `harness` is the loop the root agent runs: `native`, a harness profile (`consul`) or a Ratio package that `harness.offered` lists ([selecting a harness](03-agent-engine.md#ratio-harness-selection-implemented)); a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and a Ratio harness needs `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders and a `cursor`, and `warnings` when the daemon changed something (no caller key, say). With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
 | `send_message` | Sends `text` to a session: it starts a turn when idle and queues otherwise (`steer` joins the running turn). Returns a `cursor`; `wait_timeout_s` waits as above. |
 | `wait_for_turn` | Waits (`timeout_s`, default 60, at most 600) for the turn that began at `since`, or the latest turn. Returns an `outcome`: `completed`, `failed`, `stopped`, `permission_required`, `questions_asked`, or `timeout` (still running: call again). It also returns `assistant_text`, the `tool_log` of the window, `pending_permissions`, `pending_questions`, token `usage` and a `cursor` (see below). |
 | `get_session` | Status, pending permission requests and questions, and the latest turn's outcome. |
 | `get_tool_log` | Tool calls with arguments, results (clipped) and permission requests, oldest first (`since`, `limit`). |
 | `get_transcript` | The daemon's export of the whole session (`markdown` or `json`), including subagents. Verbatim: it may hold secrets the agents read. A long one loses its start (`max_chars`). |
-| `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. |
+| `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. Allowing is refused for a session this harness did not start. |
 | `answer_questions` | Answers an `ask_user` batch, one string per question. |
 | `stop_session` | Stops a session's work (`session.control` `stop`); it can be messaged again. |
 | `create_environment` | Creates an environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |

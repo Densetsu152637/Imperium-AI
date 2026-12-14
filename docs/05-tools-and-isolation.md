@@ -870,7 +870,8 @@ approve, escalate or widen what agents may do is answered only to a process of t
 the local socket (`peer::may_grant`; `-32005` for an agent's command, a hook or an MCP server,
 which carry the spawn mark, for a loopback TCP client such as a mod's page or a script holding the
 token, for `imperium --remote`/SSH, and for the app's own Terminal pane): allowing a permission
-request (`session.respond` with `allow` or `allow_for_session`), answering an agent's questions
+request (`session.respond` with `allow` or `allow_for_session`, except by the session's creator
+with its [caller key](#caller-keys)), answering an agent's questions
 (`session.answer`), approving a request (`approvals.respond` with `approve`, which a paired phone
 with the `approve` scope still may), a session's permission mode (`session.control`
 `set_permission_mode`, in either direction: narrowing to `plan` or `ask` is the user's call too),
@@ -918,6 +919,26 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 `browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
+
+<a id="caller-keys"></a>**The creator of a session answers its requests (implemented, protocol
+0.109).** A client that starts a session for an outside agent (the [Claude harness](20-claude-harness.md))
+answers that session's permission requests itself, as a subagent's caller does: it asks for the
+session's caller key with `session.create` `caller_key: true`, and presents it as
+`session.respond` `caller_key` with `allow` or `allow_for_session`. The daemon mints the key (a
+random 256-bit secret, of which it keeps only the SHA-256, also in the session's `.meta.json` so a
+daemon restart keeps it) only for a creating connection that passes the person check above: never
+on a server, to a paired device, over loopback TCP, or to a process an agent ran, so an Imperium
+agent that starts a session or a harness of its own gets no key and cannot approve its own work;
+otherwise the session is created without one and a warning says why. A key answers only the
+session it was given for (a fork does not inherit it), and from any connection, loopback TCP
+included, so the right survives the harness connecting again. Where the daemon can see the
+presenting process (the local socket) it refuses one an agent ran even with the key. The key does
+not reach the requests that stay the user's alone (an extension write marked `user_only`, an MCP
+server's sampling request, a bridged call's request), nor a request the session never raised; it
+changes nothing else (rules, modes, widening settings, profiles, other sessions), and each request
+is still answered explicitly. On a server a call with a key is judged as one without. Over
+loopback TCP the key alone stands for the creator: a process that reads it from the harness's
+memory could use it, as one that reads the endpoint file's token could drive the daemon.
 
 **Who may change a connector, and which secrets it may name (implemented).** A connector is a
 command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,

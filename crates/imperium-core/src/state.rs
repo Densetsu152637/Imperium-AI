@@ -118,6 +118,7 @@ pub(crate) fn sweep_stale_meta_temps(dir: &Path) {
 mod agent_config;
 mod archive;
 mod branch;
+mod caller_keys;
 mod create;
 mod environments;
 mod eval;
@@ -426,6 +427,8 @@ pub struct DaemonState {
     /// What each session's root agent runs, as clients see it (`SessionSummary.harness`);
     /// absent: the native loop.
     harness_infos: Mutex<HashMap<String, imperium_protocol::methods::HarnessInfo>>,
+    /// The digests of the sessions' caller keys ([`caller_keys`]).
+    caller_keys: caller_keys::CallerKeys,
     /// What the evaluation sessions recorded, by session id.
     evals: Mutex<HashMap<String, Arc<crate::eval::EvalRun>>>,
     /// Evaluation sessions may be made over loopback TCP, not only on the local socket.
@@ -608,6 +611,7 @@ impl DaemonState {
             sessions: Mutex::new(HashMap::new()),
             placements: Mutex::new(HashMap::new()),
             harness_infos: Mutex::new(HashMap::new()),
+            caller_keys: caller_keys::CallerKeys::default(),
             evals: Mutex::new(HashMap::new()),
             eval_tcp: std::sync::atomic::AtomicBool::new(false),
             environments,
