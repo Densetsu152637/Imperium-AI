@@ -46,7 +46,11 @@ fn report_of(count: usize) -> String {
     let lessons: Vec<Value> = (0..count)
         .map(|n| {
             json!({
-                "trigger": format!("Running the whole suite before a narrow check {n}"),
+                "trigger": if count == 1 {
+                    "Running the whole suite before a narrow check".to_string()
+                } else {
+                    format!("Running the whole suite before a narrow check {n}")
+                },
                 "lesson": "Run the narrow check first.",
                 "evidence": "the full run took an hour"
             })
@@ -520,7 +524,9 @@ async fn an_answered_lesson_request_does_not_leave_the_session_asking_after_a_re
         }
         if turn_done {
             for request_id in waiting.drain(..) {
-                session.respond(request_id, PermissionDecision::Deny).unwrap();
+                session
+                    .respond(request_id, PermissionDecision::Deny)
+                    .unwrap();
                 answered += 1;
             }
         }
