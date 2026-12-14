@@ -19,6 +19,9 @@
 //!   while nothing is loaded, the available RAM) and moves the budget when it changed by more
 //!   than [`BUDGET_STEP`] ([`refreshed_budget`]), so memory another program took or gave back
 //!   is planned around.
+//! - **The GPU offload follows the free VRAM.** A model that started with layers on the CPU
+//!   restarts with more (or all) on the GPU once memory frees up and its calls have drained
+//!   ([`ResidencyController::rebalance`]); it never moves layers off the GPU.
 //! - **Every move says why.** The runtime reports each move with its reason; the daemon sends
 //!   them to clients as `model.residency`.
 
@@ -233,10 +236,23 @@ impl ResidencyController {
                     measured = tokio::time::Instant::now();
                     controller.refresh_budget().await;
                 }
+                controller.rebalance().await;
                 drop(controller);
                 let _ = tokio::time::timeout(TICK, changed).await;
             }
         });
+    }
+
+    /// Plans the loaded models' GPU offload again: where memory has freed up since a model
+    /// started, it restarts with more layers on the GPU once its running calls are done
+    /// ([`Supervisor::rebalance_gpu`], `runtime.llamacpp.gpu_rebalance`). Cheap when nothing
+    /// changed: the supervisor plans anew every 30 s and whenever the loaded models or the free
+    /// VRAM change.
+    pub async fn rebalance(&self) -> Vec<imperium_local::supervisor::GpuUpgrade> {
+        match self.supervisor.upgrade() {
+            Some(supervisor) => supervisor.rebalance_gpu().await,
+            None => Vec::new(),
+        }
     }
 
     /// Plans from the loaded models and carries the plan out; returns what was done.
@@ -661,6 +677,7 @@ mod tests {
             min_residency_s: 30,
             max_swaps_per_min: 6,
             swap_gain: 2.0,
+            gpu_rebalance: true,
             max_wait_s: 600,
             extra_args: Vec::new(),
         }
