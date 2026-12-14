@@ -1,6 +1,6 @@
 //! `imperium chat`: an interactive session in the terminal.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
@@ -223,6 +223,21 @@ enum Flow {
     Switch(String),
 }
 
+/// The line for a started tool call; a call a program made indents under the program's own.
+fn started_line(tag: &str, summary: &str, nested: bool) -> String {
+    let indent = " ".repeat(if nested { 4 } else { 0 });
+    format!("{indent}{tag}· {summary}")
+}
+
+/// The line for a failed tool call: the first line of its reason, indented as its start was.
+fn failed_line(tag: &str, output: &str, nested: bool) -> String {
+    let indent = " ".repeat(if nested { 6 } else { 2 });
+    format!(
+        "{indent}{tag}✗ {}",
+        output.lines().next().unwrap_or_default()
+    )
+}
+
 /// The terminal side of a chat: whether a turn runs, the permission questions waiting for an
 /// answer, and the root agent's latest context breakdown.
 #[derive(Default)]
@@ -232,6 +247,8 @@ struct Chat {
     show_thinking: bool,
     /// A `thinking…` line is open: its text (`--show-thinking`) or its summary is still to come.
     thinking_open: bool,
+    /// Ids of the calls a `run_script` program made, so their results indent under it.
+    program_calls: HashSet<String>,
     /// Standard output is a terminal, so a line can be finished in place.
     tty: bool,
     busy: bool,
@@ -971,9 +988,15 @@ impl Chat {
                     self.prompt();
                 }
             }
-            SessionEvent::ToolFinished { ok, output, .. } => {
+            SessionEvent::ToolFinished {
+                call_id,
+                ok,
+                output,
+                ..
+            } => {
+                let nested = self.program_calls.remove(&call_id);
                 if !ok {
-                    println!("  {tag}✗ {}", output.lines().next().unwrap_or_default());
+                    println!("{}", failed_line(&tag, &output, nested));
                 }
             }
             SessionEvent::PlanUpdated { plan } => {
@@ -2079,6 +2102,23 @@ fn choose_answer(question: &Question, input: &str) -> String {
 mod tests {
     use super::*;
     use imperium_protocol::methods::{ReviewFile, ReviewHunk};
+
+    #[test]
+    fn a_programs_calls_indent_under_its_own() {
+        assert_eq!(started_line("", "run_script", false), "· run_script");
+        assert_eq!(
+            started_line("[t1] ", "read a.txt", true),
+            "    [t1] · read a.txt"
+        );
+        assert_eq!(
+            failed_line("", "no such file\nmore", false),
+            "  ✗ no such file"
+        );
+        assert_eq!(
+            failed_line("", "no such file\nmore", true),
+            format!("{}✗ no such file", " ".repeat(6))
+        );
+    }
 
     #[test]
     fn residency_moves_print_what_moved_and_why() {

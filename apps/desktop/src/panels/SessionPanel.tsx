@@ -30,6 +30,7 @@ import { ProjectIcon, projectName, type ProjectIcons } from "../environments/pro
 import { entryForEvent } from "../sessions/sessionSearch";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 import { describeRule } from "../components/PermissionsEditor";
+import { ProgramCard } from "./ProgramCard";
 import { Badge, Markdown, Notice, ThinkingBlock, ToolCall, ToolGroup } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 import { Menu } from "../components/Menu";
@@ -349,6 +350,8 @@ export function SessionPanel({
         {items.map((item) =>
           item.kind === "tools" ? (
             <ToolGroup key={item.index} calls={item.calls} />
+          ) : item.kind === "program" ? (
+            <ProgramCard key={item.index} program={item.program} calls={item.calls} />
           ) : item.entry.kind === "suggestion" ? (
             <ModelSuggestionCard
               key={item.index}
@@ -836,7 +839,9 @@ export function EntryView({
             Allow{" "}
             <strong>{entry.summary}</strong>?
           </span>
-          {entry.answered ? (
+          {entry.withdrawn !== undefined ? (
+            <span className="muted">Withdrawn: {entry.withdrawn}</span>
+          ) : entry.answered ? (
             <span className="muted">Answered</span>
           ) : (
             <span className="buttons">

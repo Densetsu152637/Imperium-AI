@@ -38,6 +38,7 @@ import { useFollowScroll } from "../sessions/useFollowScroll";
 import { modelName, useModelNames } from "../models/modelNames";
 import { useNow } from "./AgentsPanel";
 import { Composer } from "./Composer";
+import { ProgramCard } from "./ProgramCard";
 import { KnowledgeSection } from "./KnowledgeSection";
 import { EntryView, PlanView, QueueView } from "./SessionPanel";
 
@@ -211,6 +212,8 @@ export function AgentView({
         {items.map((item) =>
           item.kind === "tools" ? (
             <ToolGroup key={item.index} calls={item.calls} />
+          ) : item.kind === "program" ? (
+            <ProgramCard key={item.index} program={item.program} calls={item.calls} />
           ) : (
             <EntryView
               key={item.index}

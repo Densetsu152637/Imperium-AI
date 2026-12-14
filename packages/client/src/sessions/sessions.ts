@@ -50,6 +50,8 @@ type EntryBody =
       /** The rule "Always allow" adds, when the daemon suggests one. */
       suggestedRule?: PermissionRule;
       answered: boolean;
+      /** Why the daemon took the request back unanswered (`permission_withdrawn`); set once it did. */
+      withdrawn?: string;
     }
   | { kind: "questions"; requestId: number; questions: Question[]; answered: boolean }
   | { kind: "task"; taskId: string; title: string; brief: string; model: string }
@@ -72,6 +74,8 @@ export type ToolEntry = {
   output: string;
   /** Run time; `null` while it runs or when it never started (denied, invalid, blocked). */
   durationMs: number | null;
+  /** For a call a `run_script` program made: the id of that program's own call (see toolCalls.ts). */
+  parentCallId?: string;
 };
 
 /** A model download suggestion and what became of it (see docs/07-desktop-ui.md). */
@@ -288,6 +292,7 @@ function applyToEntries(
         ok: null,
         output: "",
         durationMs: null,
+        ...(event.parent_call_id ? { parentCallId: event.parent_call_id } : {}),
       });
       break;
     case "tool_finished": {
@@ -466,6 +471,14 @@ export function applyEvent(
         answered: false,
       },
     ];
+  }
+
+  // The daemon took a request back unanswered (a program waited too long): it is over, with its reason.
+  if (event.type === "permission_withdrawn") {
+    const requestId = event.request_id;
+    entries = entries.map((entry) =>
+      entry.kind === "permission" && entry.requestId === requestId ? { ...entry, answered: true, withdrawn: event.reason } : entry,
+    );
   }
 
   if (event.type === "questions_asked") {

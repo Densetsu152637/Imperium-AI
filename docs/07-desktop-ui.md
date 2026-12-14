@@ -184,6 +184,12 @@ shows a cross when any failed, otherwise a check. Opening it lists the calls as 
 each still opening on its own. A lone call stays its own row. A subagent's log folds its calls the same way, and a session search hit on a folded call lands on its group's
 line (`packages/client/src/sessions/toolCalls.ts`, `packages/ui/src/components/ToolGroup.tsx`).
 
+### Program card (implemented)
+
+A `run_script` call ([code mode](03-agent-engine.md#programs-code-mode)) is its own card, never folded into a group of calls. Its row shows the state, the tool's name and how far the program has got (*3 tool calls so far*), then, once it ends, how it went (*1 of 5 tool calls failed, 2.4 s*, or *no tool calls*). The card is open while the program runs and closed after it; a click on the row decides from then on. Open, it shows under one hairline: the **Program** (its code, as far as the 8,000 characters sent for display carry it, folding behind **Show more** like any long text), the **Calls** it made as the ordinary tool rows above, appearing as each starts and ending as each ends, then its **Output** (what it printed, or how it failed) and the closing summary line of its calls (*(12 tool calls: read_file ×10, grep ×2)*). The calls are the events with a `parent_call_id`; they nest under the program that made them and no longer appear as rows of their own, wherever an approval or other entry falls between them. A call whose program is not in the history (a journal cut short) stays an ordinary row. A resumed or replayed session rebuilds the same cards, because the journal replays through the same reducer as live events. A session search hit on a nested call lands on its program's card. A subagent's log draws its programs the same way (`packages/client/src/sessions/toolCalls.ts`, `apps/desktop/src/sessions/programCard.ts`, `apps/desktop/src/panels/ProgramCard.tsx`).
+
+A permission request a program waited on too long is taken back by the daemon (`permission_withdrawn`, [02](02-architecture.md)): its card in the transcript loses *Allow* and *Deny* and reads *Withdrawn: <reason>*, and a late answer is refused as expired. `imperium chat` prints the same line (*Permission request withdrawn: <reason>*), drops the prompt, and indents a program's calls under its own line.
+
 ### Free scroll while streaming (implemented)
 
 The session transcript and a subagent's log follow the newest output as the agent writes, while
