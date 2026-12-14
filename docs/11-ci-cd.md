@@ -192,20 +192,24 @@ is `(owner's own pull request) && local runner || hosted label`.
 | `detect` | none | its scripts need `jq`, which the Windows runner does not have |
 | `lint` | none | installs Linux packages with apt (`install-linux-deps.sh`) |
 | `rust` | Windows leg: `imperium-local` | the Linux leg needs Landlock, Docker, bubblewrap, Chrome and the apt packages; the macOS leg |
-| `script-worker` | Windows leg: `imperium-local`; ubuntu-22.04 leg: `imperium-local-linux` | the arm and macOS legs |
+| `script-worker` | Windows leg: `imperium-local` | the Linux, arm and macOS legs (see below) |
 | `limits` | Windows leg: `imperium-local` | the Linux leg needs a delegated cgroup subtree (sudo, systemd) and Docker; the macOS leg |
-| `python-cas` | Windows leg: `imperium-local`; Linux leg: `imperium-local-linux` | the macOS leg |
+| `python-cas` | Windows leg: `imperium-local` | the Linux and macOS legs (see below) |
 | `workflows`, `deny`, `harnesses` | none | Docker-based actions (actionlint, cargo-deny), Linux containers only |
 | `confine (ubuntu-24.04)`, `sandbox-noble`, `limits-dbus` | none | a specific Ubuntu image, AppArmor, systemd and D-Bus |
 | `presence-e2e`, `CI gate` | none | the OS presence check on all three systems; the required gate stays hosted |
-| `lookup-packs` (real packs), `searxng-live` (lock) | `imperium-local-linux` | `skill-corpus`, `github-live` (apt packages), the `searxng-live` OS matrices, `advisories`, `build`, `presence-live` |
+| `lookup-packs`, `skill-corpus`, `github-live`, `searxng-live`, `advisories`, `build`, `presence-live` | none | Linux jobs stay hosted (see below) |
 
 `imperium-local` (the Windows runners) has Git Bash first on its PATH with `python3`, `gh`, `pnpm`,
 `node`, `uv`, `cargo` and `docker`, but no `jq`; jobs that need `jq` stay hosted until it is
-installed. `imperium-local-linux` (WSL2 Ubuntu 22.04) has gcc, curl, git, python3 and tar, and no
-make, pkg-config, unzip, libssl-dev, Docker, Chrome or bubblewrap: only jobs whose steps need
-nothing more are routed to it, and the Linux legs that install system packages or need those
-tools run hosted until the packages are installed.
+installed.
+
+`imperium-local-linux` is available, unused until Landlock enforcement is confirmed. It is an
+ephemeral Docker container (Ubuntu 22.04, a non-root user, no host mounts, no Docker socket) with
+gcc, curl, git, python3 and tar, and no make, pkg-config, unzip, libssl-dev, Docker, Chrome or
+bubblewrap. The Linux legs whose tests skip, or report "not enforced" as success, without Landlock
+(`script-worker`, `python-cas`) would silently lose coverage there, and the rest install system
+packages or need those tools, so every Linux job runs hosted today.
 
 ### Presence end-to-end (`presence-e2e.yml`)
 

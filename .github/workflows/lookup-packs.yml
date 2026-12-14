@@ -29,7 +29,7 @@ jobs:
   real:
     name: real packs
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || 'ubuntu-22.04' }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 45
     # Informational: an upstream host being down or a changed artifact is a prompt to look, not a
     # broken merge (docs/11-ci-cd.md).

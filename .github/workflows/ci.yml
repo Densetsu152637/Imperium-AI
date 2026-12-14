@@ -17,8 +17,9 @@ concurrency:
 # Runner routing. Every `runs-on` below has the same shape, `(OWNER_PR) && LOCAL || HOSTED`:
 # OWNER_PR is a pull request from this repository by its owner (never a fork, a bot, a push, a
 # train or a merge group, which always run on GitHub-hosted runners), LOCAL the self-hosted
-# runner for that job's OS (`[self-hosted, Windows, imperium-local]`, or
-# `[self-hosted, Linux, imperium-local-linux]`), HOSTED the usual hosted label. Matrix jobs pick
+# runner for that job's OS (`[self-hosted, Windows, imperium-local]`; the Linux label
+# `imperium-local-linux` is unused until Landlock enforcement is confirmed there), HOSTED the usual
+# hosted label. Matrix jobs pick
 # the local runner per leg and leave the other legs hosted. docs/11-ci-cd.md has the job table.
 
 jobs:
@@ -228,11 +229,15 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: browsers
         with:
-          path: ~/.cache/ms-playwright
+          path: |
+            ~/.cache/ms-playwright
+            ~/AppData/Local/ms-playwright
+            ~/Library/Caches/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.image }}-${{ steps.playwright.outputs.version }}-chromium-webkit
+      # --with-deps and install-deps install Linux packages (apt); other systems need neither.
       - if: steps.browsers.outputs.cache-hit != 'true'
-        run: pnpm --filter @imperium/desktop exec playwright install --with-deps chromium webkit
-      - if: steps.browsers.outputs.cache-hit == 'true'
+        run: pnpm --filter @imperium/desktop exec playwright install ${{ runner.os == 'Linux' && '--with-deps' || '' }} chromium webkit
+      - if: steps.browsers.outputs.cache-hit == 'true' && runner.os == 'Linux'
         run: pnpm --filter @imperium/desktop exec playwright install-deps chromium webkit
       - run: bash scripts/check-web.sh
       # The journeys' end states in every theme and window size (apps/desktop/e2e/matrix.ts), for a
@@ -277,7 +282,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || matrix.os) || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -340,7 +345,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os == 'ubuntu-22.04' && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || matrix.os) || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
