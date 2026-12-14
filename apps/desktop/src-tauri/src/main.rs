@@ -12,6 +12,7 @@ mod browser_takeover;
 mod daemon;
 mod mod_frames;
 mod plugin_approval;
+mod reveal;
 mod runtime_call;
 mod session_erase;
 mod store;
@@ -153,6 +154,7 @@ fn main() {
             terminal::terminal_close,
             terminal::terminal_list,
             mod_frames::mod_load_trusted,
+            reveal::reveal_file,
         ])
         .build(context())
         .expect("the Imperium window could not start")
