@@ -102,6 +102,12 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
          built; the daemon's own runtime checks also call it, and those belong to no workspace",
     ),
     (
+        "internal.rs",
+        ".output()",
+        1,
+        "the daemon's own helpers (git, gh, extension installs) when no cap unit is available:          no tool call reaches it, only the daemon's callers, which are not made for a workspace",
+    ),
+    (
         "runtime.rs",
         ".spawn()",
         1,
@@ -146,7 +152,7 @@ const SESSION_SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "the browser launch, and a probe in its nested Windows test module; an evaluation \
          session's web tools have no browser (`browser: None` in imperium-core's eval.rs)",
     ),
-    ("imperium-web/src/launch.rs", ".spawn()", 2, "as above"),
+    ("imperium-web/src/launch.rs", ".spawn()", 1, "as above"),
     (
         "imperium-web/src/launch.rs",
         "CreateProcess",

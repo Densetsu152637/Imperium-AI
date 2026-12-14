@@ -1,15 +1,16 @@
 //! A session's MCP servers: starting them, listing their tools, and calling them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use imperium_api::{PromptInfo, Sampler, SamplingFuture, SamplingRequest, ToolSpec};
+use imperium_tools::{CapClass, CapScope, Ended, RunSpec, SpawnIo, Supervised};
 use serde_json::{Value, json};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use crate::client::{Client, McpError, PROTOCOL_VERSION, Sampling, TokenSource};
 use crate::extras::{self, ToolKind};
@@ -136,14 +137,103 @@ impl Sampler for Limited<'_> {
     }
 }
 
+/// How often a server a cap stopped is started again, and over what time: the next call after a
+/// stop starts it, at most this many times in this window, and then it stays failed until the
+/// session starts it again.
+const RESTARTS: usize = 3;
+const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// The part of a server that a restart replaces.
+struct Live {
+    client: Arc<Client>,
+    /// The server process for stdio servers; dropping it stops the server and what it started.
+    process: Option<Supervised>,
+}
+
 struct Server {
     name: String,
-    client: Client,
+    spec: ServerSpec,
+    auth: Option<Arc<dyn TokenSource>>,
     tools: Vec<McpTool>,
     /// The prompts it listed when it started, for slash commands.
     prompts: Vec<PromptInfo>,
-    /// The server process for stdio servers; dropping it stops the server.
-    _child: Option<Child>,
+    live: tokio::sync::Mutex<Live>,
+    /// When a cap-stopped server was started again, newest last.
+    restarts: Mutex<VecDeque<Instant>>,
+}
+
+impl Server {
+    /// The client to ask. A stdio server that a cap stopped is started again first, unless it
+    /// has been started [`RESTARTS`] times in the last [`RESTART_WINDOW`]: then the call fails
+    /// with the reason, and the server stays failed until the session starts it again.
+    async fn client(&self) -> Result<Arc<Client>, String> {
+        let mut live = self.live.lock().await;
+        let stopped = match live.process.as_ref().and_then(Supervised::ended) {
+            Some(Ended::Limited(text)) => text,
+            _ => return Ok(Arc::clone(&live.client)),
+        };
+        {
+            let mut restarts = self.restarts.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = Instant::now();
+            while restarts
+                .front()
+                .is_some_and(|at| now.duration_since(*at) > RESTART_WINDOW)
+            {
+                restarts.pop_front();
+            }
+            if restarts.len() >= RESTARTS {
+                return Err(format!(
+                    "MCP server {} stays failed: {stopped} It was stopped {RESTARTS} times in                      {} minutes and is not started again until the session starts it.",
+                    self.name,
+                    RESTART_WINDOW.as_secs() / 60
+                ));
+            }
+            restarts.push_back(now);
+        }
+        let (client, process) = launch(&self.spec, self.auth.clone()).await?;
+        if let Err(error) = initialize(&client, &self.spec).await {
+            let reason = failed_start(process.as_ref(), error.to_string()).await;
+            return Err(format!(
+                "MCP server {} did not restart: {reason}",
+                self.name
+            ));
+        }
+        live.client = Arc::clone(&client);
+        live.process = process;
+        Ok(client)
+    }
+
+    /// The text for a call that failed on the transport when a cap stopped the server (the
+    /// process's ending can trail its pipe closing a little).
+    async fn stopped_by_cap(&self) -> Option<String> {
+        let live = self.live.lock().await;
+        let process = live.process.as_ref()?;
+        if let Some(Ended::Limited(text)) = process.ended() {
+            return Some(text);
+        }
+        // Not yet known: the pipe closed first. A short wait settles it; a server that just
+        // died of something else costs this much.
+        match process.ended_within(SETTLE).await {
+            Some(Ended::Limited(text)) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+/// How long a server's ending is waited for after its pipe closed: the process's ending can
+/// trail it a little.
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// Why a start failed: the cap's own text when a cap stopped the process meanwhile
+/// (`failed: memory limit ...`), else `error`.
+async fn failed_start(process: Option<&Supervised>, error: String) -> String {
+    match process {
+        Some(process) => match process.ended_within(SETTLE).await {
+            Some(Ended::Limited(text)) => format!("failed: {text}"),
+            _ => error,
+        },
+        None => error,
+    }
 }
 
 /// The MCP servers connected for one session.
@@ -253,14 +343,22 @@ impl McpServers {
             .into_iter()
             .map(|(name, value)| (name, Value::String(value)))
             .collect();
-        let got = server
-            .client
+        let client = server.client().await?;
+        let got = match client
             .request(
                 "prompts/get",
                 json!({"name": prompt.name, "arguments": given}),
             )
             .await
-            .map_err(|error| error.to_string())?;
+        {
+            Ok(got) => got,
+            Err(error) => {
+                return Err(server
+                    .stopped_by_cap()
+                    .await
+                    .unwrap_or_else(|| error.to_string()));
+            }
+        };
         Ok(extras::frame_invoked(
             &server.name,
             &prompt.name,
@@ -306,100 +404,117 @@ impl McpServers {
             sampler,
             server: &server.name,
         });
-        let ask = |method: &'static str, params: Value| {
-            server.client.request_with(method, params, sampling)
+        // A stdio server a cap stopped is started again here, within the restart rule.
+        let client = server.client().await?;
+        let ask =
+            |method: &'static str, params: Value| client.request_with(method, params, sampling);
+        // Set when a request failed on the transport rather than the server answering: the
+        // case in which a cap may have stopped the server.
+        let transport = AtomicBool::new(false);
+        let fail = |error: McpError| {
+            transport.store(true, Ordering::SeqCst);
+            error.to_string()
         };
-        let fail = |error: McpError| error.to_string();
         let page = |arguments: &Value| match arguments.get("cursor").and_then(Value::as_str) {
             Some(cursor) => json!({"cursor": cursor}),
             None => json!({}),
         };
-        match tool.kind {
-            ToolKind::Remote => {
-                let result = ask(
-                    "tools/call",
-                    json!({"name": tool.name, "arguments": arguments}),
-                )
-                .await
-                .map_err(fail)?;
-                let text = content_text(&result);
-                if result.get("isError").and_then(Value::as_bool) == Some(true) {
-                    Err(text)
-                } else {
-                    Ok(text)
+        let result: Result<String, String> = async {
+            match tool.kind {
+                ToolKind::Remote => {
+                    let result = ask(
+                        "tools/call",
+                        json!({"name": tool.name, "arguments": arguments}),
+                    )
+                    .await
+                    .map_err(fail)?;
+                    let text = content_text(&result);
+                    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                        Err(text)
+                    } else {
+                        Ok(text)
+                    }
+                }
+                ToolKind::ResourcesList => {
+                    let params = page(&arguments);
+                    let first = params.get("cursor").is_none();
+                    let listed = ask("resources/list", params).await.map_err(fail)?;
+                    // Templates come with the first page; a server without them is not an error.
+                    let templates = if first {
+                        ask("resources/templates/list", json!({})).await.ok()
+                    } else {
+                        None
+                    };
+                    Ok(extras::frame(
+                        "listing",
+                        &server.name,
+                        ("of", "resources"),
+                        &extras::resources_listing(&listed, templates.as_ref()),
+                    ))
+                }
+                ToolKind::ResourcesRead => {
+                    let uri = arguments
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .filter(|uri| !uri.is_empty())
+                        .ok_or("uri is required")?;
+                    let read = ask("resources/read", json!({"uri": uri}))
+                        .await
+                        .map_err(fail)?;
+                    Ok(extras::frame(
+                        "resource",
+                        &server.name,
+                        ("uri", uri),
+                        &extras::resource_text(&read),
+                    ))
+                }
+                ToolKind::PromptsList => {
+                    let listed = ask("prompts/list", page(&arguments)).await.map_err(fail)?;
+                    Ok(extras::frame(
+                        "listing",
+                        &server.name,
+                        ("of", "prompts"),
+                        &extras::prompts_listing(&listed),
+                    ))
+                }
+                ToolKind::PromptsGet => {
+                    let name = arguments
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.is_empty())
+                        .ok_or("name is required")?;
+                    // Prompt arguments are text; other JSON values are sent as their JSON.
+                    let given: serde_json::Map<String, Value> = arguments
+                        .get("arguments")
+                        .and_then(Value::as_object)
+                        .into_iter()
+                        .flatten()
+                        .map(|(key, value)| {
+                            let text = value
+                                .as_str()
+                                .map_or_else(|| value.to_string(), str::to_string);
+                            (key.clone(), Value::String(text))
+                        })
+                        .collect();
+                    let got = ask("prompts/get", json!({"name": name, "arguments": given}))
+                        .await
+                        .map_err(fail)?;
+                    Ok(extras::frame(
+                        "prompt",
+                        &server.name,
+                        ("name", name),
+                        &extras::prompt_text(&got),
+                    ))
                 }
             }
-            ToolKind::ResourcesList => {
-                let params = page(&arguments);
-                let first = params.get("cursor").is_none();
-                let listed = ask("resources/list", params).await.map_err(fail)?;
-                // Templates come with the first page; a server without them is not an error.
-                let templates = if first {
-                    ask("resources/templates/list", json!({})).await.ok()
-                } else {
-                    None
-                };
-                Ok(extras::frame(
-                    "listing",
-                    &server.name,
-                    ("of", "resources"),
-                    &extras::resources_listing(&listed, templates.as_ref()),
-                ))
+        }
+        .await;
+        match result {
+            // A call in flight when a cap stopped the server fails with the cap's own text.
+            Err(message) if transport.load(Ordering::SeqCst) => {
+                Err(server.stopped_by_cap().await.unwrap_or(message))
             }
-            ToolKind::ResourcesRead => {
-                let uri = arguments
-                    .get("uri")
-                    .and_then(Value::as_str)
-                    .filter(|uri| !uri.is_empty())
-                    .ok_or("uri is required")?;
-                let read = ask("resources/read", json!({"uri": uri}))
-                    .await
-                    .map_err(fail)?;
-                Ok(extras::frame(
-                    "resource",
-                    &server.name,
-                    ("uri", uri),
-                    &extras::resource_text(&read),
-                ))
-            }
-            ToolKind::PromptsList => {
-                let listed = ask("prompts/list", page(&arguments)).await.map_err(fail)?;
-                Ok(extras::frame(
-                    "listing",
-                    &server.name,
-                    ("of", "prompts"),
-                    &extras::prompts_listing(&listed),
-                ))
-            }
-            ToolKind::PromptsGet => {
-                let name = arguments
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                    .ok_or("name is required")?;
-                // Prompt arguments are text; other JSON values are sent as their JSON.
-                let given: serde_json::Map<String, Value> = arguments
-                    .get("arguments")
-                    .and_then(Value::as_object)
-                    .into_iter()
-                    .flatten()
-                    .map(|(key, value)| {
-                        let text = value
-                            .as_str()
-                            .map_or_else(|| value.to_string(), str::to_string);
-                        (key.clone(), Value::String(text))
-                    })
-                    .collect();
-                let got = ask("prompts/get", json!({"name": name, "arguments": given}))
-                    .await
-                    .map_err(fail)?;
-                Ok(extras::frame(
-                    "prompt",
-                    &server.name,
-                    ("name", name),
-                    &extras::prompt_text(&got),
-                ))
-            }
+            other => other,
         }
     }
 }
@@ -467,28 +582,65 @@ pub fn is_own_bridge(command: &str, args: &[String]) -> bool {
 pub const NEEDS_SIGN_IN: &str = "needs sign-in";
 
 async fn start(spec: ServerSpec, auth: Option<Arc<dyn TokenSource>>) -> Result<Server, String> {
-    let (client, child) = match &spec.launch {
+    // Imperium's own server bridge is for outside agents. A session that connected to it would
+    // call back into the daemon it runs in.
+    if let Launch::Stdio { command, args, .. } = &spec.launch
+        && is_own_bridge(command, args)
+    {
+        return Err(format!(
+            "{} is Imperium's own MCP server (`imperium mcp-serve`), which is for other              agents to use Imperium: it is not started from inside Imperium, so tool              calls cannot loop back into this daemon",
+            spec.name
+        ));
+    }
+    let (client, process) = launch(&spec, auth.clone()).await?;
+    let (tools, prompts) = match initialize(&client, &spec).await {
+        Ok(listed) => listed,
+        Err(error) => {
+            let reason = match error {
+                McpError::AuthRequired(_) if auth.is_some() => format!(
+                    "{NEEDS_SIGN_IN}: run `imperium mcp login {}` or use Sign in on the server in Connectors",
+                    spec.name
+                ),
+                McpError::AuthRequired(_) => {
+                    "the server answered 401: its credentials were refused".to_string()
+                }
+                other => other.to_string(),
+            };
+            // A cap that stopped the server meanwhile is the reason, not the closed pipe.
+            return Err(failed_start(process.as_ref(), reason).await);
+        }
+    };
+    Ok(Server {
+        name: spec.name.clone(),
+        spec,
+        auth,
+        tools,
+        prompts,
+        live: tokio::sync::Mutex::new(Live { client, process }),
+        restarts: Mutex::new(VecDeque::new()),
+    })
+}
+
+/// Connects to the server `spec` names: a stdio one starts as a process in its unit (the `mcp`
+/// class, with the caps the user set for it by name or for the class), an HTTP one needs no
+/// process. The server has not been spoken to yet.
+async fn launch(
+    spec: &ServerSpec,
+    auth: Option<Arc<dyn TokenSource>>,
+) -> Result<(Arc<Client>, Option<Supervised>), String> {
+    let (client, process) = match &spec.launch {
         Launch::Stdio {
             command,
             args,
             env,
             cwd,
         } => {
-            // Imperium's own server bridge is for outside agents. A session that connected to
-            // it would call back into the daemon it runs in.
-            if is_own_bridge(command, args) {
-                return Err(format!(
-                    "{} is Imperium's own MCP server (`imperium mcp-serve`), which is for other \
-                     agents to use Imperium: it is not started from inside Imperium, so tool \
-                     calls cannot loop back into this daemon",
-                    spec.name
-                ));
-            }
             let mut process = Command::new(command);
             // A server inherits nothing beyond stdio (not a terminal pane's pseudo terminal
             // that another thread has not yet marked close-on-exec).
             imperium_ipc::close_inherited_on_exec(process.as_std_mut());
-            if env.iter().any(|(key, _)| key == CLEAN_ENV) {
+            let clean = env.iter().any(|(key, _)| key == CLEAN_ENV);
+            if clean {
                 process.env_clear().envs(plugin_child_env());
             }
             // The GitHub CLI's login is not inherited; a server that needs a token gets it from its
@@ -505,52 +657,37 @@ async fn start(spec: ServerSpec, auth: Option<Arc<dyn TokenSource>>) -> Result<S
                 )
                 // Set after the configured variables, so they cannot clear it: a started
                 // `imperium mcp-serve` sees it and refuses to serve its own daemon.
-                .env(CHILD_MARK, "1")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
+                .env(CHILD_MARK, "1");
             if let Some(cwd) = cwd {
                 process.current_dir(cwd);
             }
-            let mut child = process
-                .spawn()
+            let scope = CapScope {
+                server: Some(spec.name.clone()),
+                ..CapScope::default()
+            };
+            let label = format!("MCP server {}: {command}", spec.name);
+            let run = RunSpec::new(CapClass::Mcp, &label, &scope, None).with_clean_env(clean);
+            // Nothing the server prints on stderr is read, so it goes nowhere.
+            let io = SpawnIo::new(Stdio::piped(), Stdio::piped(), Stdio::null());
+            let started = imperium_tools::start_supervised(process, run, io)
                 .map_err(|error| format!("could not start {command}: {error}"))?;
-            let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let (Some(stdin), Some(stdout)) = (started.stdin, started.stdout) else {
                 return Err("the server's standard streams are unavailable".into());
             };
             (
                 Client::over_stream(stdout, stdin, spec.timeout),
-                Some(child),
+                Some(started.process),
             )
         }
         Launch::Http { url, headers } => (
-            Client::over_http_with(url.clone(), headers.clone(), spec.timeout, auth.clone()),
+            Client::over_http_with(url.clone(), headers.clone(), spec.timeout, auth),
             None,
         ),
     };
     if spec.sampling {
         client.allow_sampling();
     }
-    let (tools, prompts) = initialize(&client, &spec)
-        .await
-        .map_err(|error| match error {
-            McpError::AuthRequired(_) if auth.is_some() => format!(
-                "{NEEDS_SIGN_IN}: run `imperium mcp login {}` or use Sign in on the server in Connectors",
-                spec.name
-            ),
-            McpError::AuthRequired(_) => {
-                "the server answered 401: its credentials were refused".to_string()
-            }
-            other => other.to_string(),
-        })?;
-    Ok(Server {
-        name: spec.name,
-        client,
-        tools,
-        prompts,
-        _child: child,
-    })
+    Ok((Arc::new(client), process))
 }
 
 async fn initialize(

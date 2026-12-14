@@ -620,6 +620,15 @@ fn load(
             }
         }
     }
+    // A plugin cannot set its own servers' caps: only the user's settings do, by the server's
+    // name (which carries the plugin's here).
+    for (server, definition) in &entries {
+        if definition.get("limits").is_some() {
+            notes.push(format!(
+                "plugin {name}: server {server}: its `limits` field is ignored; only your own                  config sets a server's caps (limits.mcp.servers.\"{name}_{server}\")"
+            ));
+        }
+    }
     let mut servers = Vec::new();
     let mut declared_servers = Vec::new();
     let mut required_secrets = BTreeSet::new();

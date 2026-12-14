@@ -53,6 +53,9 @@ const MIB: u64 = 1 << 20;
 pub struct CapScope {
     pub session: Option<String>,
     pub environment: Option<String>,
+    /// The MCP server a unit of the `mcp` class runs, by name: a server's own caps are the
+    /// user's setting for that name.
+    pub server: Option<String>,
 }
 
 tokio::task_local! {
@@ -130,9 +133,16 @@ pub trait CapSource: Send + Sync {
 
 static SOURCE: OnceLock<Arc<dyn CapSource>> = OnceLock::new();
 
-/// Installs the daemon's source. Only the first call counts.
+/// Installs the daemon's source. Only the first call counts. Called on the daemon's runtime,
+/// which then supervises the units of the helper processes that wait on threads of their own.
 pub fn install(source: Arc<dyn CapSource>) {
+    crate::internal::remember_runtime();
     let _ = SOURCE.set(source);
+}
+
+/// Whether the daemon has installed its source.
+pub(crate) fn has_source() -> bool {
+    SOURCE.get().is_some()
 }
 
 fn source() -> Option<&'static Arc<dyn CapSource>> {
@@ -807,12 +817,24 @@ fn what(limit: Limit, value: u64, peak: u64) -> String {
     }
 }
 
-/// The text the agent reads when a cap stopped its command.
-fn stopped_text(limit: Limit, value: u64, peak: u64, setting: &str) -> String {
+/// What a unit of `class` runs, for the text a stop gives: the command, the server, the hook.
+fn subject(class: &str) -> &'static str {
+    match class {
+        "mcp" => "server",
+        "hook" => "hook",
+        "browser" => "browser",
+        "internal" => "helper process",
+        _ => "command",
+    }
+}
+
+/// The text the agent reads when a cap stopped its command (or server, or hook) of `class`.
+fn stopped_text_for(class: &str, limit: Limit, value: u64, peak: u64, setting: &str) -> String {
     format!(
-        "{}; the command and everything it started were stopped. The cap is the user's setting \
+        "{}; the {} and everything it started were stopped. The cap is the user's setting \
          {setting}; it cannot be raised from here, so do not retry the same thing in a loop.",
-        what(limit, value, peak)
+        what(limit, value, peak),
+        subject(class)
     )
 }
 
@@ -857,6 +879,10 @@ pub struct RunSpec<'a> {
     /// Linux unit's launcher cannot carry: the launcher applies it instead, after joining the
     /// unit, so the command is both capped and confined.
     pub(crate) confinement: Option<&'a Confinement>,
+    /// The command runs with a cleared environment (`env_clear` and the variables set on it):
+    /// kept when it starts behind the Linux launcher, which would otherwise pass the daemon's
+    /// own environment on.
+    clean_env: bool,
 }
 
 impl<'a> RunSpec<'a> {
@@ -874,7 +900,15 @@ impl<'a> RunSpec<'a> {
             scope,
             owner,
             confinement: None,
+            clean_env: false,
         }
+    }
+
+    /// The command was given a cleared environment (`env_clear`); a unit keeps it so.
+    #[must_use]
+    pub fn with_clean_env(mut self, clean: bool) -> Self {
+        self.clean_env = clean;
+        self
     }
 }
 
@@ -915,6 +949,50 @@ pub(crate) enum Outcome {
     Limited(String),
     /// It was stopped (by the caller).
     Stopped,
+}
+
+/// How a command's standard streams are set, and a last touch on the command that really
+/// starts.
+pub struct SpawnIo {
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
+    after: Option<AfterWrap>,
+}
+
+/// A hook run on the command that really starts.
+type AfterWrap = Box<dyn FnOnce(&mut Command) + Send>;
+
+impl SpawnIo {
+    /// All three streams piped (stdin only when `stdin`, else null): what a command gets.
+    pub(crate) fn piped(stdin: bool) -> Self {
+        Self::new(
+            if stdin { Stdio::piped() } else { Stdio::null() },
+            Stdio::piped(),
+            Stdio::piped(),
+        )
+    }
+
+    /// These streams.
+    #[must_use]
+    pub fn new(stdin: Stdio, stdout: Stdio, stderr: Stdio) -> Self {
+        Self {
+            stdin,
+            stdout,
+            stderr,
+            after: None,
+        }
+    }
+
+    /// Runs `hook` on the command that really starts: the command itself when it runs on its
+    /// own, the unit's command once it is built (on Linux, behind the launcher, which drops what
+    /// was set on the original). For what must run between `fork` and `exec` after the
+    /// descriptors beyond stdio were marked close-on-exec.
+    #[must_use]
+    pub fn after_wrap(mut self, hook: impl FnOnce(&mut Command) + Send + 'static) -> Self {
+        self.after = Some(Box::new(hook));
+        self
+    }
 }
 
 /// A command started as a unit, or on its own when no unit is wanted.
@@ -969,22 +1047,42 @@ impl Capped {
     /// When it cannot start (the program's own error, or the Landlock tier's fail-closed one),
     /// or its unit could not be made (`refused_start`, reported; nothing of it ran).
     pub(crate) fn spawn(
-        mut command: Command,
+        command: Command,
         spec: RunSpec<'_>,
         stdin: bool,
         container: Option<ContainerGuard>,
     ) -> Result<Self, ToolError> {
+        Self::spawn_io(command, spec, SpawnIo::piped(stdin), container)
+    }
+
+    /// [`Capped::spawn`] with the standard streams (and a hook on the command that really starts)
+    /// given by `io`.
+    pub(crate) fn spawn_io(
+        mut command: Command,
+        spec: RunSpec<'_>,
+        io: SpawnIo,
+        container: Option<ContainerGuard>,
+    ) -> Result<Self, ToolError> {
+        let SpawnIo {
+            stdin,
+            stdout,
+            stderr,
+            after,
+        } = io;
         let plan =
             source().and_then(|source| source.plan(spec.class, spec.scope).map(|p| (source, p)));
         let Some((source, plan)) = plan else {
             command
-                .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stdin(stdin)
+                .stdout(stdout)
+                .stderr(stderr)
                 .kill_on_drop(true);
             // Its own process group, so a stop reaches what it started.
             #[cfg(unix)]
             command.process_group(0);
+            if let Some(after) = after {
+                after(&mut command);
+            }
             // The Landlock tier's hook is still on the command here.
             let mut child = command
                 .spawn()
@@ -1034,17 +1132,35 @@ impl Capped {
             report.notice(Limit::Unmeasured, 0, 0, "refused_start", message.clone());
             ToolError::Io(message)
         };
+        // What a cleared environment held, to set again behind the launcher (Linux), which is
+        // built from the variables set on the command and never sees `env_clear`.
+        #[cfg(target_os = "linux")]
+        let clean_env: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> =
+            spec.clean_env.then(|| {
+                command
+                    .as_std()
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+                    .collect()
+            });
         let mut wrapped = plan
             .limits
             .wrap(unit_spec, command, spec.confinement)
             .map_err(|error| refused(&error))?;
+        #[cfg(target_os = "linux")]
+        if let Some(variables) = clean_env {
+            wrapped.env_clear();
+            for (key, value) in variables {
+                wrapped.env(key, value);
+            }
+        }
         // Rebuilt behind the launcher on Linux, which drops this hook: set it again.
         #[cfg(target_os = "linux")]
         imperium_ipc::close_inherited_on_exec(wrapped.as_std_mut());
-        wrapped
-            .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        wrapped.stdin(stdin).stdout(stdout).stderr(stderr);
+        if let Some(after) = after {
+            after(&mut wrapped);
+        }
         let mut unit = wrapped.spawn().map_err(|error| refused(&error))?;
         // The watcher ends with the unit.
         if plan.caps.memory_bytes.is_some() || (plan.warn && plan.session.is_some()) {
@@ -1120,7 +1236,8 @@ impl Capped {
                         (Limit::SessionMemory, Some((configured, held))) => (configured, held),
                         _ => (value, 0),
                     };
-                    let mut text = stopped_text(limit, value, peak, &key);
+                    let class = self.report.as_ref().map_or("command", |r| r.class);
+                    let mut text = stopped_text_for(class, limit, value, peak, &key);
                     if held > 0 {
                         text = held_text(&text, held, value);
                     }
@@ -1365,6 +1482,149 @@ pub(crate) async fn run_with(
     })
 }
 
+/// How a supervised process ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    /// It exited (`None`: ended by a signal).
+    Exited(Option<i32>),
+    /// A cap stopped it; the text says which and where the setting is. The same text went to the
+    /// interface as a `resource.limited` notice.
+    Limited(String),
+    /// It was stopped by [`Supervised::stop`], or by dropping the handle.
+    Stopped,
+}
+
+impl From<Outcome> for Ended {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Exited(code) => Ended::Exited(code),
+            Outcome::Limited(text) => Ended::Limited(text),
+            Outcome::Stopped => Ended::Stopped,
+        }
+    }
+}
+
+/// A long-lived process (an MCP server, the browser) running in its unit, or on its own when the
+/// daemon has no caps for its class. Dropping it stops everything it started.
+#[derive(Debug)]
+pub struct Supervised {
+    id: Option<u32>,
+    in_unit: bool,
+    ended: tokio::sync::watch::Receiver<Option<Ended>>,
+    stop: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+/// A started [`Supervised`] process and its standard streams (those piped by [`SpawnIo`]).
+#[derive(Debug)]
+pub struct Started {
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+    pub process: Supervised,
+}
+
+impl Supervised {
+    /// The main process's id.
+    #[must_use]
+    pub fn id(&self) -> Option<u32> {
+        self.id
+    }
+
+    /// Whether it runs in a cap unit (which stops everything it started), or on its own.
+    #[must_use]
+    pub fn in_unit(&self) -> bool {
+        self.in_unit
+    }
+
+    /// How it ended, once it has.
+    #[must_use]
+    pub fn ended(&self) -> Option<Ended> {
+        self.ended.borrow().clone()
+    }
+
+    /// Waits for it to end.
+    pub async fn wait(&mut self) -> Ended {
+        match self.ended.wait_for(Option::is_some).await {
+            Ok(ended) => ended.clone().unwrap_or(Ended::Stopped),
+            // The watcher is gone only with the runtime.
+            Err(_) => Ended::Stopped,
+        }
+    }
+
+    /// Waits up to `within` for it to end.
+    pub async fn ended_within(&self, within: Duration) -> Option<Ended> {
+        let mut ended = self.ended.clone();
+        let reached = tokio::time::timeout(within, ended.wait_for(Option::is_some)).await;
+        reached.ok()?.ok()?.clone()
+    }
+
+    /// Stops the whole tree. [`Supervised::ended`] then says [`Ended::Stopped`], unless a cap or
+    /// the process itself got there first.
+    pub fn stop(&self) {
+        let _ = self.stop.send(());
+    }
+}
+
+impl Drop for Supervised {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Starts `command` for `spec`'s class, in a unit when the daemon has caps for it, with the
+/// streams `io` sets. A cap that stops it is reported to the interface as it happens, and shows
+/// in [`Supervised::ended`] with the text for whoever was waiting on it.
+///
+/// Needs a Tokio runtime.
+///
+/// # Errors
+/// When it cannot start, or its unit could not be made (`refused_start`, reported; nothing of it
+/// ran).
+pub fn start_supervised(
+    command: Command,
+    spec: RunSpec<'_>,
+    io: SpawnIo,
+) -> Result<Started, ToolError> {
+    let mut capped = Capped::spawn_io(command, spec, io, None)?;
+    let stdin = capped.stdin.take();
+    let stdout = capped.stdout.take();
+    let stderr = capped.stderr.take();
+    let id = capped.id();
+    let in_unit = capped.handle().is_some();
+    let (ended_tx, ended_rx) = tokio::sync::watch::channel(None);
+    let (stop_tx, mut stop_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    tokio::spawn(async move {
+        let ended = tokio::select! {
+            outcome = capped.wait() => Ended::from(outcome),
+            // A stop, or the handle dropped.
+            _ = stop_rx.recv() => {
+                capped.kill().await;
+                match capped.wait().await {
+                    Outcome::Limited(text) => Ended::Limited(text),
+                    _ => Ended::Stopped,
+                }
+            }
+        };
+        let _ = ended_tx.send(Some(ended));
+        // What the process left behind stays capped until it is gone, or until a stop.
+        tokio::select! {
+            () = capped.finished() => {}
+            _ = stop_rx.recv() => capped.kill().await,
+        }
+    });
+    Ok(Started {
+        stdin,
+        stdout,
+        stderr,
+        process: Supervised {
+            id,
+            in_unit,
+            ended: ended_rx,
+            stop: stop_tx,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1517,7 +1777,8 @@ mod tests {
 
     #[test]
     fn a_session_stop_says_what_its_containers_hold() {
-        let text = stopped_text(
+        let text = stopped_text_for(
+            "command",
             Limit::SessionMemory,
             4 << 30,
             3 << 30,
@@ -1557,7 +1818,8 @@ mod tests {
 
     #[test]
     fn the_stopped_text_names_the_limit_the_setting_and_forbids_a_retry_loop() {
-        let text = stopped_text(
+        let text = stopped_text_for(
+            "command",
             Limit::Memory,
             16 << 30,
             17 << 30,

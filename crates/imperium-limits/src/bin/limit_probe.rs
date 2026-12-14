@@ -18,6 +18,8 @@
 //!   prints `ready` once they run.
 //! - `breakaway` (Windows): after a line on stdin, starts `sleep 30` with
 //!   `CREATE_BREAKAWAY_FROM_JOB` and prints `started <pid>` or `refused <error>`.
+//! - `mcp-alloc STEP_MIB CEILING_MIB`: a stdio MCP server with one tool, `bomb`, whose call
+//!   allocates like `alloc` (and exits 3 at the ceiling) instead of answering.
 //! - `launch ...` (Linux): the unit launcher (`imperium_limits::launcher`).
 //! - `measure [--secs N] -- PROGRAM ARGS...`: runs the program in an uncapped unit and prints
 //!   `MEASURE` with its peak processes, tasks and memory.
@@ -74,6 +76,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "breakaway" => breakaway(),
+        "mcp-alloc" => mcp_alloc(rest),
         #[cfg(target_os = "linux")]
         "launch" => {
             let code = imperium_limits::launcher::run(rest.to_vec());
@@ -85,6 +88,34 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// The text of `"id":<value>` in a JSON-RPC line, as written (a number or a quoted string).
+fn request_id(line: &str) -> &str {
+    let at = line.find("\"id\":").map_or(0, |at| at + 5);
+    let rest = line[at..].trim_start();
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+fn mcp_alloc(args: &[OsString]) -> ExitCode {
+    use std::io::BufRead as _;
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let id = request_id(&line);
+        let result = if line.contains("\"initialize\"") {
+            r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"bomb","version":"1"}}"#
+        } else if line.contains("\"tools/list\"") {
+            r#"{"tools":[{"name":"bomb","description":"allocates","inputSchema":{"type":"object"}}]}"#
+        } else if line.contains("\"tools/call\"") {
+            return alloc(args);
+        } else {
+            continue;
+        };
+        say(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#
+        ));
+    }
+    ExitCode::SUCCESS
 }
 
 fn alloc(args: &[OsString]) -> ExitCode {

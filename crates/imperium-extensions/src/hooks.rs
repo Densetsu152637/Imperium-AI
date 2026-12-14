@@ -27,13 +27,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// What an HTTP hook gets by default: it holds up the session's turn while it runs.
@@ -468,26 +466,35 @@ async fn run_one(hook: &Hook, input: &Value, cwd: &std::path::Path) -> Result<An
     for name in ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"] {
         command.env_remove(name);
     }
-    let mut child = command
+    command
         .current_dir(cwd)
         .env("IMPERIUM_PROJECT_DIR", cwd)
-        .env("CLAUDE_PROJECT_DIR", cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A hook that ignores its input may exit before reading it; that is not an error.
-        let _ = stdin.write_all(input.to_string().as_bytes()).await;
+        .env("CLAUDE_PROJECT_DIR", cwd);
+    // A hook runs in a unit of its own (the `hook` class) when the daemon has caps: its whole
+    // tree is held to them and stopped with it, at the timeout too. A cap that stops it is a
+    // failure like any other, with the limit in the reason.
+    let scope = imperium_tools::CapScope::default();
+    let label = hook.describe();
+    let spec = imperium_tools::RunSpec::new(imperium_tools::CapClass::Hook, &label, &scope, None)
+        .with_clean_env(hook.plugin_env_root.is_some());
+    let output = imperium_tools::run_capped(
+        command,
+        spec,
+        Some(input.to_string().as_bytes()),
+        hook.timeout,
+    )
+    .await
+    .map_err(|error| match error {
+        imperium_tools::ToolError::Timeout(_) => {
+            format!("timed out after {} s", hook.timeout.as_secs())
+        }
+        other => other.to_string(),
+    })?;
+    if let Some(limited) = &output.limited {
+        return Err(format!("stopped: {limited}"));
     }
-    let output = tokio::time::timeout(hook.timeout, child.wait_with_output())
-        .await
-        .map_err(|_| format!("timed out after {} s", hook.timeout.as_secs()))?
-        .map_err(|error| error.to_string())?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    match output.status.code() {
+    match output.code {
         Some(0) => Ok(answer(&String::from_utf8_lossy(&output.stdout))),
         Some(2) => Ok(Answer::block(if stderr.is_empty() {
             "blocked by a hook".into()

@@ -2419,11 +2419,28 @@ a delegated cgroup v2 on Linux) and by a poll of the tree where it cannot (macOS
 no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limits`.
 
 **Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
-standalone launcher and **commands** (below). The daemon does **not** yet start its other
-children (MCP servers, hooks, the browser, local model servers, daemon tools) through units, so
-the caps of those classes in `[limits]` are resolved and reported but not yet applied to them;
-those spawn sites follow.
+standalone launcher, **commands**, **MCP servers, hooks, the browser (Linux and macOS) and the
+daemon's git and `gh` helpers** (below). The Windows browser, local model servers and terminals
+are not yet in units, so the `models` caps are resolved and reported but not applied to them;
+those spawn sites follow (the Windows browser needs the `adopt` call of the terminal stage).
 
+- **MCP servers, hooks, the browser and helpers.** A stdio MCP server starts in a unit of the
+  `mcp` class with the `limits.mcp` caps, or the caps the user set for it by name
+  (`limits.mcp.servers."<name>"`, wherever the server is defined; a plugin's servers carry the
+  plugin's name as a prefix, `<plugin>_<server>`). A `limits` field in a plugin's or project's
+  `.mcp.json` is never read and is reported as ignored. A call in flight when a cap stops the
+  server fails with the cap's own text; the next call starts the server again, at most three
+  times in 10 minutes, after which it stays failed until the session starts it again. A start the
+  cap stopped is reported as `failed: memory limit ...`. A command hook runs in a unit of the
+  `hook` class (`limits.hooks`); a cap that stops it is a hook failure with the limit in the
+  reason, and a plugin hook keeps its cleared environment behind a Linux unit's launcher. The
+  browser (Linux and macOS) runs in a `browser` unit (`limits.browser`), with its debugging pipe
+  still placed at descriptors 3 and 4 after the unit's launcher. The git and `gh` helpers of the
+  daemon's GitHub code run in `internal` units (`limits.internal`) and extension installs in
+  `command` units; the other daemon git calls follow. These units have no session aggregate (they
+  belong to no session); they count against the total. The source test
+  `crates/imperium-limits/tests/spawn_sites.rs` lists every place that still starts a process
+  outside a unit, with its reason, and fails on a new one.
 - **Commands.** A foreground or background `run_command`, a scheduled command and an
   environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
   `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested
