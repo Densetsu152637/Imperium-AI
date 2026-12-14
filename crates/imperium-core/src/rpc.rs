@@ -51,8 +51,7 @@ use imperium_protocol::methods::{
     PluginsSuggestions, PluginsSuggestionsParams, PluginsUninstall, PluginsUpdate,
 };
 use imperium_protocol::methods::{
-    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionEvalResultParams,
-    SessionPromptPreview,
+    SessionEvalCreate, SessionEvalCreateParams, SessionEvalResult, SessionPromptPreview,
 };
 use imperium_protocol::methods::{
     SystemLease, SystemLeaseParams, SystemLeaseResult, SystemLifetime, SystemLifetimeParams,

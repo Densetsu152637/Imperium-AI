@@ -727,6 +727,19 @@ impl EvalRun {
         let _ = tokio::task::spawn_blocking(move || run.end_sandbox(&session)).await;
     }
 
+    /// Ends the run's sandbox now when the root's turn is already over in the session's history
+    /// but the event pump has not got to its end event yet: a client that saw the end on its own
+    /// subscription may ask for the result first, and must still see the changes.
+    pub(crate) async fn end_sandbox_if_over(self: &Arc<Self>, session: &Arc<Session>) {
+        if !self.throwaway_state().pending() {
+            return;
+        }
+        let (history, _) = session.subscribe_with_history();
+        if history.iter().any(ends_the_run) {
+            self.end_sandbox_async(session).await;
+        }
+    }
+
     /// Deletes the run's folder, unread (the session is going).
     pub(crate) fn discard_sandbox(&self) {
         self.throwaway_state().discard();
