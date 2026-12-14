@@ -78,6 +78,45 @@ tests code must gate on `needs.detect.outputs.code == 'true'` and be added to th
 `gate.sh` with the `detect` output that says its code exists: `test-gate.sh` reads each one-line
 `if:` of `ci.yml` that asks for `code == 'true'` and fails, naming the job, when the two differ.
 
+**One OS leg suffices on a pull request into `experimental`** (owner decision 2026-12-15; the
+experimental line iterates faster). Merging `experimental` into `main`, pushes (to `main` and
+`experimental`) and the merge queue need every leg of every OS green, as before. The OS-specific job
+families are `rust`, `script-worker`, `limits`, `python-cas` and `presence-e2e`; every other job
+(`docs`, `web`, `python`, `deny`, `workflows`, `harnesses`, `server`, ...) is OS-independent and must
+pass on every event.
+
+`needs:` waits for every leg of a matrix job, so a stuck macOS runner would hold a gate that needs
+`rust`. Two jobs therefore carry the check name `CI gate`, exclusive by their `if:`:
+
+| Event | `gate` | `gate-any-os` |
+| ----- | ------ | ------------- |
+| Pull request into `experimental` | skipped | runs |
+| Everything else | runs: needs every job, every leg (`scripts/ci/gate.sh`) | skipped |
+
+`gate-any-os` needs only the OS-independent jobs (checked by `gate.sh` with `OS_FAMILIES` naming the
+families to leave out) and then runs `scripts/ci/gate-any-os.sh`, which polls this run's job list
+through the API (`actions: read`, the workflow's own read-only `GITHUB_TOKEN`) every 30 seconds. A
+family passes the moment one of its legs succeeds, and the slower or stuck legs are not waited for:
+they keep running and report as information. A family fails when all its legs have finished and none
+succeeded; the job's 130-minute timeout bounds a family that never gets a green leg. The skipped
+twin `CI gate` check counts as passing for branch protection, and `base-green.sh` ignores a skipped
+gate as it ignores a cancelled one. `scripts/ci/test-gate-any-os.sh` (no network, no `jq`) and the
+`OS_FAMILIES` cases of `test-gate.sh` check both halves.
+
+### Stability markers (`stable-markers` job)
+
+After a push to `experimental` (never a pull request, never a fork, always a GitHub-hosted runner), the
+`stable-markers` job of `ci.yml` runs `scripts/ci/stable-markers.sh`. For each OS (`windows`, `linux`,
+`macos`) whose legs all passed for that commit it moves the lightweight tag
+`experimental-stable-<os>` to the commit (a forced `PATCH` of `git/refs/tags/...`, a `POST` when the
+tag is missing). An OS that failed or did not run keeps its tag on the last commit that passed, and
+nothing moves while an OS-independent job failed. The run summary has a table per platform: passed,
+failed, not run or not finished, with the commit each tag points at. Only this job holds
+`contents: write`; it is `continue-on-error`, so a tag ruleset that refuses the move shows as an error
+annotation and does not redden the run (this repository has no ruleset). **A client that tracks
+`experimental` should follow the tag of its own OS**, not the branch tip: the tip may be red on
+another platform. The updater does not read the markers yet (a later node).
+
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |
 | `docs`      | Always               | markdownlint, relative-link check                             |

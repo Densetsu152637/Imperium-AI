@@ -36,7 +36,7 @@ needs() {
 expect() {
   local what="$1" want="$2" got
   shift 2
-  if NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
+  if OS_FAMILIES="${OS_FAMILIES:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: got $got, expected $want" >&2
     exit 1
@@ -73,6 +73,19 @@ expect "an unknown job skipped off the fast path" fail true false false success 
 expect "an unknown job skipped on the fast path" pass false true true skipped extra=skipped
 expect "an unknown job failed on the fast path" fail false true true skipped extra=failure
 expect "an unknown job passed" pass true false false success extra=success
+
+# A pull request into experimental: the OS-specific families are judged by gate-any-os.sh (tested in
+# test-gate-any-os.sh) and are not in the gate's needs, so gate.sh must neither check nor miss them;
+# every OS-independent job still has to pass.
+fam='rust script-worker limits python-cas presence-e2e'
+OS_FAMILIES="$fam" expect "experimental PR, every job passed" pass true false false success
+OS_FAMILIES="$fam" expect "experimental PR, an OS family job failed (judged elsewhere)" pass true false false success rust=failure
+OS_FAMILIES="$fam" expect "experimental PR, an OS-independent job failed" fail true false false success web=failure
+OS_FAMILIES="$fam" expect "experimental PR, deny failed" fail true false false success deny=failure
+OS_FAMILIES="$fam" expect "experimental PR, an OS-independent job skipped" fail true false false success server=skipped
+OS_FAMILIES="$fam" expect "experimental PR, docs failed" fail true false false success docs=failure
+OS_FAMILIES="$fam" expect "experimental PR, fast path" pass false true true skipped
+expect "main PR, an OS family job failed" fail true false false success limits=failure
 
 # gate.sh's list of build and test jobs matches ci.yml: every job whose `if:` asks for
 # needs.detect.outputs.code == 'true' is listed, with the other detect output its `if:` asks for.

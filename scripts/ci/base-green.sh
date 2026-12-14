@@ -30,13 +30,14 @@ gates() {
 }
 
 # What a commit's gate runs say: `none` (pending) when any has not completed, else `failed` when
-# any completed with another conclusion than success or cancelled (it wins over a passed one
-# beside it: a push and a pull request may both have run it), else `passed` when one completed
-# with success, else `none` (no run, or only cancelled ones).
+# any completed with another conclusion than success, cancelled or skipped (a pull request into
+# experimental skips the `CI gate` job that does not apply to it, see ci.yml's gate-any-os) it wins
+# over a passed one beside it: a push and a pull request may both have run it), else `passed` when one completed
+# with success, else `none` (no run, or only cancelled or skipped ones).
 verdict() {
   if grep -v '^$' <<< "$1" | grep -qv '^completed '; then
     echo none
-  elif grep -E '^completed ' <<< "$1" | grep -vqxE 'completed (success|cancelled)'; then
+  elif grep -E '^completed ' <<< "$1" | grep -vqxE 'completed (success|cancelled|skipped)'; then
     echo failed
   elif grep -qx 'completed success' <<< "$1"; then
     echo passed
