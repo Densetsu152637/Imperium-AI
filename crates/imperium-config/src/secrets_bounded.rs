@@ -310,8 +310,12 @@ mod tests {
     fn back_to_back_calls_on_a_healthy_store_never_see_a_stale_in_flight_flag() {
         let bounded = BoundedSecrets::new(Arc::new(MemorySecrets::default()));
         for round in 0..10_000 {
-            bounded.store(&name(), "value").unwrap_or_else(|e| panic!("store {round}: {e}"));
-            let loaded = bounded.load(&name()).unwrap_or_else(|e| panic!("load {round}: {e}"));
+            bounded
+                .store(&name(), "value")
+                .unwrap_or_else(|e| panic!("store {round}: {e}"));
+            let loaded = bounded
+                .load(&name())
+                .unwrap_or_else(|e| panic!("load {round}: {e}"));
             assert_eq!(loaded.as_deref(), Some("value"));
         }
     }
