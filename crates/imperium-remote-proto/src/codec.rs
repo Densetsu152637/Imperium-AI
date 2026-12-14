@@ -43,15 +43,6 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(self.array()?))
     }
 
-    /// A field with a one-byte length prefix, at most `max` bytes.
-    pub(crate) fn short_bytes(&mut self, what: &'static str, max: usize) -> Result<&'a [u8], DecodeError> {
-        let len = usize::from(self.u8()?);
-        if len > max {
-            return Err(DecodeError::TooLong { what, len, max });
-        }
-        self.bytes(len)
-    }
-
     /// A field with a two-byte length prefix, at most `max` bytes.
     pub(crate) fn long_bytes(&mut self, what: &'static str, max: usize) -> Result<&'a [u8], DecodeError> {
         let len = usize::from(self.u16()?);

@@ -76,7 +76,7 @@ pub struct LinkClosed;
 
 enum Phase {
     Challenged([u8; 32]),
-    Daemon { addr: Addr, key: RelayPublicKey },
+    Daemon { key: RelayPublicKey },
     Phone { peer_id: u32 },
 }
 
@@ -357,7 +357,7 @@ impl State {
         }
         self.daemons.insert(addr, DaemonEntry { account, link });
         if let Some(state) = self.links.get_mut(&link) {
-            state.phase = Phase::Daemon { addr, key: register.daemon };
+            state.phase = Phase::Daemon { key: register.daemon };
         }
         self.deliver(link, Control::Accepted.encode());
     }

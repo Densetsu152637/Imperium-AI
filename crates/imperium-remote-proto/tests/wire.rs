@@ -296,7 +296,9 @@ fn mutated(valid: Vec<Vec<u8>>) -> impl Strategy<Value = Vec<u8>> {
             match op {
                 0 if at < bytes.len() => bytes[at] ^= byte | 1,
                 1 => bytes.truncate(at),
-                2 => bytes.splice(at..at, extra),
+                2 => {
+                    bytes.splice(at..at, extra);
+                }
                 _ => bytes.extend(extra),
             };
             bytes
