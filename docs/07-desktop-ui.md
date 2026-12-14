@@ -967,16 +967,17 @@ surface it does not name stays on its opaque token.
 | 2 | `--glass-2` | raised: cards, the plan, the queue, permission and question cards, the session drawer, the docked composer | a pane; it scrolls with its content and nothing scrolls under it | none |
 | 3 | `--glass-3` | floating: menus, select lists, tooltips, dialogs, sheets, toasts, pickers, tips, *Jump to latest* | anything | `--glass-blur-3` (36 px) |
 
-The backdrop is five lights over a near-black (dark) or near-white (light) ground, placed so that
-every pane has both a light and ground behind it: the top-left and bottom-left of the left rail,
-the upper middle of the session column, and the top-right and bottom-right of the right rail. The
-pane tints are thin (dark: 50 % for tier 0, 46 % for tier 1, 58 % for tier 2; light: 52, 50 and
-60 %), so the lights are seen through every pane, the session column included. A raised surface
+The backdrop is five lights and three soft shapes (two rings and a beam, in the lights' colours)
+over a near-black (dark) or near-white (light) ground, placed so that every pane has both a light
+and ground behind it: the top-left and bottom-left of the left rail, the upper middle of the
+session column, and the top-right and bottom-right of the right rail. The pane tints are thin (by
+default, dark: 52 % for tier 0, 49 % for tier 1, 60 % for tier 2; light: 56, 54 and 63 %; the
+glass slider moves them), so the lights are seen through every pane, the session column included. A raised surface
 is lighter than the pane under it wherever the backdrop is (the test asserts it at both ends). How
 thin a tint may be is set by the contrast table: in light the status colours and the coloured
 accents' text were darkened by about 8 % to make room for the deeper lights.
 Tiers 0 to 2 are plain tints, because only a pane or the fixed backdrop is ever behind them; tier
-3 may have anything behind it, so it is near-opaque (95 % dark, 94 % light) and the only tier with
+3 may have anything behind it, so it is near-opaque (92 % by default, never under 90 %) and the only tier with
 a `backdrop-filter`. The composer is docked (the transcript ends at its top edge), so nothing is
 blurred at rest and there is no floating tier 2. `--glass-edge` and `--glass-shine` are the edge
 and the top highlight of a glass sheet, and `--pane-gap` the gutter between panes (the shell
@@ -993,6 +994,34 @@ so it holds before any script runs). Reduced gives every glass token its opaque 
 `--surface-overlay`), makes the backdrop flat (`--bg`) and turns `backdrop-filter` off everywhere,
 so no component branches on the mode and the layout does not move.
 
+**Native glass and the two sliders (implemented):** Settings → Appearance has *Window
+transparency* and *Glass transparency*, each 0 to 100 %, saved as the fractions
+`windowTransparency` and `glassTransparency` (defaults 0.5 and 0.8; `settings/glass.ts` is the
+pure part). `settings.ts` writes the fractions in effect on the root as `--window-t` and
+`--glass-t`, and `tokens.css` computes from them the ground's opacity (`--backing-alpha`) and each
+tier's alpha with one `calc()` a theme, whose factors are the clamps: at 100 % the ground still
+keeps 84 % (dark) or 85 % (light), and tiers 0 to 3 keep 40, 36, 50 and 90 % (dark) or 45, 43, 54
+and 90 % (light). The sliders are independent. A small picture of the window under the glass
+slider (`GlassPreview`) is painted with the same tokens and follows both.
+
+- *Window transparency* above 0 asks the shell for the native effect: the command `window_glass`
+  (`src-tauri/src/window_glass.rs`) applies Acrylic, else Mica, on Windows 11 (build 22000 or
+  later) and vibrancy (`UnderWindowBackground`) on macOS, clears the window's and the webview's
+  background, and answers whether the effect is on. Only then does `settings.ts` set
+  `data-native="on"`, which makes the page's own base transparent (`glass.css`) and lets
+  `--backing-alpha` thin the backdrop's ground, so the blurred desktop shows through the ground,
+  then the lights, then the panes. On Linux, an older Windows, in a browser, in a detached panel's
+  window, or after any failure, the answer is no and the window stays solid; at 0 the effect is
+  turned off and the window is painted solid again. macOS needs Tauri's `macos-private-api` for a
+  transparent window (`tauri.conf.json`, `Cargo.toml`).
+- Reduced transparency (the setting, or the operating system's under *System*, or forced colours)
+  makes both sliders 0, turns the native effect off and follows changes while the app is open.
+- For the next start `settings.ts` remembers what was in effect (`imperium.glass`,
+  `imperium.window`, `imperium.native`); `boot.js` sets the two properties and `data-native`
+  before the first paint, accepting only plain fractions.
+- Not verified here: how Acrylic looks over a real desktop (the machine's screen could not be
+  captured), and macOS at all.
+
 **Contrast (implemented):** `test/tokenContrast.test.ts` computes, for both themes, all thirteen
 accents and both transparency modes, every opaque surface and the worst case of every glass tier
 where it may sit: tiers 0 and 1 over the brightest (dark) or darkest (light) stop it parses from
@@ -1005,10 +1034,12 @@ a backdrop stop is outside the two bounds, if a glass token is not its opaque pa
 mode, and if a token a mod frame is built with is translucent or reads a glass token. In dark the
 context breakdown's data colours stand 3:1 off every surface. `--danger`, `--ok` and `--warn` also
 reach 4.5:1 as text on their own soft fills (`--danger-soft`, `--ok-soft`, `--warn-soft`) over every
-row. With the white accent the lowest ratio of a text colour (subtle text on a selected, pressed row) is
-5.07 in Navy and 5.10 in Lilac, and 4.87 over all palettes (Peach); the lowest of all is
-accent-coloured text on a selected layer, which the coloured accents just clear: 4.68 in Navy
-(cyan), 4.63 in Lilac (lime) and 4.58 over all palettes (cyan, Deep teal).
+row. The same checks run at the corners and midpoints of both sliders with a pure white and a pure
+black desktop behind the ground, in every palette. Over all of that, with the white accent the
+lowest ratio of a text colour (subtle text on a selected, pressed row) is 4.64 (Mint, both sliders
+at 100 %, a black desktop); the lowest of all is accent-coloured text on a selected layer, which
+the coloured accents just clear: 4.51 (blue, Navy with solid panes) and 4.54 in light (teal,
+Peach).
 
 **Defined, not yet applied:** this stage sets the tokens and the glass tiers; the shapes follow
 with the components and panels. No stylesheet reads `--selected-hover`, `--selected-press`,
@@ -1141,12 +1172,17 @@ takes a moment) nothing shows white:
   `localStorage` (`imperium.theme`); the linked `public/boot.js` sets `data-theme` from it
   before first paint. When the webview has nothing remembered (first launch after an upgrade,
   cleared data), `main.rs` seeds that key from the saved `settings.json` with an initialization
-  script. With "System", `prefers-color-scheme` decides. The loading screen uses the theme's
-  accent (`#ffffff` dark, `#12245a` light).
+  script, with both palettes (only names this version knows) and, where nothing is remembered, the
+  two transparency sliders (`seed_script`). With "System", `prefers-color-scheme` decides. The
+  loading screen uses the palette's accent (`#ffffff` dark; light `#2a1a66` Lilac, `#4a2410` Peach,
+  `#0c3b2e` Mint).
 - **Native window:** the configuration gives the main window the dark `--bg` as its
-  `backgroundColor`. `main.rs` creates it hidden, reads the saved theme from `settings.json`
-  (the window's system theme under "System"), sets the matching native and webview background,
-  then shows it, so the operating system's white never appears. Detached panel windows pass the
+  `backgroundColor` and makes it `transparent`, so it can become glass later. `main.rs` creates it
+  hidden, reads the saved theme and palette from `settings.json` (the window's system theme under
+  "System"), sets the matching native and webview background (`paint_background`), then shows it,
+  so neither the operating system's white nor the bare desktop ever appears: every start is solid.
+  Once the page has applied its settings it asks the shell for native glass (`window_glass`,
+  below), and the window becomes Acrylic, Mica or vibrancy only then. Detached panel windows pass the
   current theme's background when created and show the same loading screen, since they load the
   same page. Settings, Connectors, and environments are dialogs inside the main window; mod
   panels are frames that inherit the theme tokens.

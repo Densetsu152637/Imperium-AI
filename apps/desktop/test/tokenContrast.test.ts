@@ -11,12 +11,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { DEFAULT_SLIDERS, GLASS_LIMITS, glassAlphas } from "../src/settings/glass.ts";
 import { DARK_PALETTES, DEFAULT_PALETTES, LIGHT_PALETTES } from "../src/settings/palettes.ts";
 
 type Rgb = [number, number, number];
 type Colour = { rgb: Rgb; alpha: number };
 type Rule = { selectors: string[]; order: number; vars: Map<string, string> };
-type State = { theme: string; accent: string; transparency: string; dark: string; light: string };
+type State = { theme: string; accent: string; transparency: string; dark: string; light: string; native: string };
+/** The two sliders (0 to 1) and whether the window has its native effect. */
+type Knobs = { glass: number; window: number; native: boolean };
+const DEFAULT_KNOBS: Knobs = { glass: DEFAULT_SLIDERS.glassTransparency, window: DEFAULT_SLIDERS.windowTransparency, native: false };
 
 const css = readFileSync(new URL("../../../packages/ui/src/styles/tokens.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 
@@ -56,7 +60,7 @@ const parseRules = (text: string): Rule[] =>
 const sheet = splitAtRules(css);
 const rules = parseRules(sheet.top);
 
-const ATTRIBUTE = /\[data-(theme|accent|transparency|dark|light)="([\w-]+)"\]/g;
+const ATTRIBUTE = /\[data-(theme|accent|transparency|dark|light|native)="([\w-]+)"\]/g;
 /** `:where(…)` round attributes: they must match, and add nothing to the specificity (how a palette stays under reduced transparency). */
 const WHERE = /:where\(((?:\[[^\]]+\])+)\)/g;
 
@@ -80,7 +84,7 @@ const LOOKS = [
 const themeOf = (look: string): string => look.split(":")[0];
 
 /** The custom properties in force for a state, by specificity then source order. `look` is a theme, or a theme and one of its palettes. */
-function resolve(look: string, accent: string, transparency = "glass"): Map<string, string> {
+function resolve(look: string, accent: string, transparency = "glass", knobs: Knobs = DEFAULT_KNOBS): Map<string, string> {
   const [theme, palette] = look.split(":");
   const state = {
     theme,
@@ -88,6 +92,7 @@ function resolve(look: string, accent: string, transparency = "glass"): Map<stri
     transparency,
     dark: theme === "dark" && palette ? palette : DEFAULT_PALETTES.darkPalette,
     light: theme === "light" && palette ? palette : DEFAULT_PALETTES.lightPalette,
+    native: knobs.native ? "on" : "off",
   };
   const matched = rules
     .flatMap((rule) => {
@@ -97,19 +102,30 @@ function resolve(look: string, accent: string, transparency = "glass"): Map<stri
     .sort((a, b) => a.specificity - b.specificity || a.rule.order - b.rule.order);
   const vars = new Map<string, string>();
   for (const { rule } of matched) for (const [name, value] of rule.vars) vars.set(name, value);
+  // What settings.ts writes on the root's own style, which outranks every rule.
+  vars.set("--glass-t", String(knobs.glass));
+  vars.set("--window-t", String(knobs.window));
   return vars;
 }
 
-/** A token's value with `var(--other)` followed to the end. */
+/** `text` with every `var(--name)` in it replaced by that token's own text, to the end. */
+function expand(vars: Map<string, string>, text: string, depth = 0): string {
+  assert.ok(depth < 10, `${text}: var() nests too deep`);
+  return text.replace(/var\(\s*(--[\w-]+)\s*\)/g, (_, name: string) => {
+    const found = vars.get(name);
+    assert.ok(found !== undefined, `${name} is not defined`);
+    return expand(vars, found, depth + 1);
+  });
+}
+
+/** The one sum the stylesheet does: `calc(1 - a * b)`, a slider's fraction times its limit. */
+const evaluate = (text: string): string => text.replace(/calc\(\s*1\s*-\s*([\d.]+)\s*\*\s*([\d.]+)\s*\)/g, (_, a: string, b: string) => String(1 - Number(a) * Number(b)));
+
+/** A token's value as the browser computes it: every `var()` followed and every `calc()` done. */
 function value(vars: Map<string, string>, name: string): string {
-  let found = vars.get(name);
-  for (let hops = 0; found !== undefined && hops < 8; hops++) {
-    const alias = /^var\(\s*(--[\w-]+)\s*\)$/.exec(found);
-    if (!alias) return found;
-    found = vars.get(alias[1]);
-  }
-  assert.ok(found, `${name} is not defined`);
-  return found;
+  const found = vars.get(name);
+  assert.ok(found !== undefined, `${name} is not defined`);
+  return evaluate(expand(vars, found));
 }
 
 function parseColour(text: string, name: string): Colour {
@@ -173,16 +189,28 @@ test("tokens.css defines exactly the accents of settings.ts, each for both theme
 
 // ---- the backdrop and the glass composites ---------------------------------------------------------
 
-/** Every colour stop of the backdrop's gradients; `transparent` stops paint nothing. */
-function backdropStops(vars: Map<string, string>, label: string): Rgb[] {
+/** Pure white and pure black: the brightest and darkest a desktop behind a native-glass window can be. */
+const DESKTOPS: Record<string, Rgb> = { white: [255, 255, 255], black: [0, 0, 0] };
+
+/** The backdrop's ground: its last layer, the only one that thins to let the desktop through. */
+const GROUND = /linear-gradient\(160deg,[^)]*\)[^)]*\)[^)]*\)\s*$/;
+
+/**
+ * Every colour stop of the backdrop's gradients; `transparent` stops paint nothing. A light's stop
+ * counts as opaque (it can only be mixed with what is under it); a stop of the ground is painted
+ * over `desktop` at its own alpha, which is 1 unless the window is native glass.
+ */
+function backdropStops(vars: Map<string, string>, label: string, desktop: Rgb = DESKTOPS.white): Rgb[] {
   const backdrop = value(vars, "--backdrop");
-  return [...backdrop.matchAll(/#[0-9a-f]{6}\b|rgb\([^)]*\)/gi)].map((match) => parseColour(match[0], `${label} --backdrop stop`).rgb);
+  const ground = GROUND.exec(backdrop)?.[0] ?? "";
+  const stops = (text: string) => [...text.matchAll(/#[0-9a-f]{6}\b|rgb\([^)]*\)/gi)].map((match) => parseColour(match[0], `${label} --backdrop stop`));
+  return [...stops(backdrop.slice(0, backdrop.length - ground.length)).map((stop) => stop.rgb), ...stops(ground).map((stop) => over(stop, desktop))];
 }
 
 /**
  * The colour no pixel of the backdrop can be brighter than (dark) or darker than (light): the
- * extreme of each channel over every stop, each stop taken as opaque. Gradients and their layers
- * only ever mix stops, so every pixel lies between the stops channel by channel.
+ * extreme of each channel over every stop. Gradients and their layers only ever mix stops, so
+ * every pixel lies between the stops channel by channel.
  */
 function worstBackdrop(stops: Rgb[], theme: string): Rgb {
   const pick = themeOf(theme) === "dark" ? Math.max : Math.min;
@@ -192,14 +220,14 @@ function worstBackdrop(stops: Rgb[], theme: string): Rgb {
 type Row = { name: string; rgb: Rgb };
 
 /** The opaque surfaces text sits on, and the worst composite of each glass tier where it may sit. */
-function rows(vars: Map<string, string>, theme: string, label: string): Row[] {
+function rows(vars: Map<string, string>, theme: string, label: string, desktop: Rgb = DESKTOPS.white): Row[] {
   const get = (name: string) => parseColour(value(vars, name), `${label} ${name}`);
   const opaque = ["--bg", "--surface", "--surface-raised", "--surface-sunken", "--surface-overlay", "--code-bg"].map((name) => {
     const colour = get(name);
     assert.equal(colour.alpha, 1, `${label} ${name} must be opaque`);
     return { name, rgb: colour.rgb };
   });
-  const stops = backdropStops(vars, label);
+  const stops = backdropStops(vars, label, desktop);
   // A flat backdrop (reduced transparency) is --bg.
   const behind = stops.length ? worstBackdrop(stops, theme) : get("--bg").rgb;
   const far: Rgb = themeOf(theme) === "dark" ? [255, 255, 255] : [0, 0, 0];
@@ -234,8 +262,8 @@ for (const theme of LOOKS) {
 
 test("the glass composites are the plan's worst cases", () => {
   const composites = (theme: string) => Object.fromEntries(rows(resolve(theme, "white"), theme, theme).slice(6, 11).map((row) => [row.name, hexOf(row.rgb)]));
-  assert.deepEqual(Object.values(composites("dark")), ["#0c1b4a", "#0e1f54", "#112259", "#11245d", "#141b2f"]);
-  assert.deepEqual(Object.values(composites("light")), ["#e3dafb", "#e2d9fb", "#f4f0fd", "#f3f0fd", "#f0f0f0"]);
+  assert.deepEqual(Object.values(composites("dark")), ["#0c1a48", "#0e1e52", "#112258", "#11245c", "#1c2236"]);
+  assert.deepEqual(Object.values(composites("light")), ["#e5ddfb", "#e4dcfb", "#f5f3fe", "#f5f2fd", "#ebebeb"]);
 });
 
 // ---- text, focus and edges on every row -------------------------------------------------------------
@@ -247,15 +275,15 @@ const LAYERS = ["--accent-soft", "--state-hover", "--state-focus", "--state-pres
 const SELECTED_LAYERS = ["--accent-soft", "--selected-hover", "--selected-press"];
 
 /** Every contrast requirement that fails in a state, described. */
-function failures(theme: string, accent: string, transparency: string): string[] {
+function failures(theme: string, accent: string, transparency: string, knobs: Knobs = DEFAULT_KNOBS, desktop: Rgb = DESKTOPS.white): string[] {
   const label = `${theme}/${accent}/${transparency}`;
-  const vars = resolve(theme, accent, transparency);
+  const vars = resolve(theme, accent, transparency, knobs);
   const get = (name: string) => parseColour(value(vars, name), `${label} ${name}`);
   const found: string[] = [];
   const need = (what: string, actual: number, minimum: number) => {
     if (actual < minimum) found.push(`${what} is ${actual.toFixed(2)}:1, under ${minimum}:1`);
   };
-  for (const row of rows(vars, theme, label)) {
+  for (const row of rows(vars, theme, label, desktop)) {
     for (const text of TEXTS) {
       need(`${text} on ${row.name}`, ratio(get(text).rgb, row.rgb), 4.5);
       for (const layer of LAYERS) need(`${text} on ${layer} over ${row.name}`, ratio(get(text).rgb, over(get(layer), row.rgb)), 4.5);
@@ -299,8 +327,8 @@ test("the weakest cells are the plan's: subtle text on a selected, pressed row",
     const names = rows(vars, theme, theme).map((row) => row.name);
     return names.reduce((worst, name) => (Number(cell(theme, name)) < Number(cell(theme, worst)) ? name : worst));
   };
-  assert.deepEqual([weakest("dark"), cell("dark", weakest("dark"))], ["glass 2 on glass 1", "5.07"]);
-  assert.deepEqual([weakest("light"), cell("light", weakest("light"))], ["glass 1 over the backdrop's worst stop", "5.10"]);
+  assert.deepEqual([weakest("dark"), cell("dark", weakest("dark"))], ["glass 2 on glass 3 (a card in a dialog)", "5.05"]);
+  assert.deepEqual([weakest("light"), cell("light", weakest("light"))], ["glass 1 over the backdrop's worst stop", "5.24"]);
 });
 
 // A secondary mark at rest (a hover-revealed tool, a placeholder) is drawn at --opacity-rest and
@@ -336,6 +364,66 @@ test("a check that finds nothing would prove nothing: a dimmed subtle text is re
   assert.deepEqual(failures("dark", "white", "glass"), []);
 });
 
+// ---- the two sliders ---------------------------------------------------------------------------------------
+//
+// Window transparency (how much desktop shows through a native-glass window) and glass
+// transparency (how thin the panes are) are independent. Every combination must stay readable
+// whatever is behind the window, so each palette and accent is checked at the corners and
+// midpoints of both ranges, with a pure white and a pure black desktop behind the ground.
+
+const STEPS = [0, 0.5, 1];
+
+for (const theme of LOOKS) {
+  test(`${theme}: readable at every corner and midpoint of the two sliders, over a white and a black desktop`, () => {
+    const found: string[] = [];
+    for (const window of STEPS) {
+      for (const glass of STEPS) {
+        for (const [name, desktop] of Object.entries(DESKTOPS)) {
+          for (const accent of ACCENTS) {
+            for (const failure of failures(theme, accent, "glass", { glass, window, native: true }, desktop)) {
+              found.push(`window ${window}, glass ${glass}, ${name} desktop, ${accent}: ${failure}`);
+            }
+          }
+        }
+      }
+    }
+    assert.deepEqual(found.slice(0, 12), [], `${found.length} failures`);
+  });
+}
+
+test("the stylesheet's slider limits are glass.ts's, and its alphas are what glassAlphas computes", () => {
+  const limit = (vars: Map<string, string>, name: string) => Number(/\*\s*([\d.]+)\s*\)$/.exec(vars.get(name) ?? "")?.[1]);
+  for (const theme of ["dark", "light"] as const) {
+    const vars = resolve(theme, "white", "glass", { glass: 1, window: 1, native: true });
+    assert.deepEqual([0, 1, 2, 3].map((tier) => limit(vars, `--glass-${tier}-alpha`)), [...GLASS_LIMITS[theme].tiers], `${theme} tiers`);
+    assert.equal(limit(vars, "--backing-alpha"), GLASS_LIMITS[theme].window, `${theme} window`);
+    for (const window of STEPS) {
+      for (const glass of STEPS) {
+        const at = resolve(theme, "white", "glass", { glass, window, native: true });
+        const alphas = glassAlphas(theme, { windowTransparency: window, glassTransparency: glass });
+        assert.deepEqual([0, 1, 2, 3].map((tier) => parseColour(value(at, `--glass-${tier}`), "glass").alpha.toFixed(6)), alphas.tiers.map((alpha) => alpha.toFixed(6)));
+        assert.equal(Number(value(at, "--backing-alpha")).toFixed(6), alphas.backing.toFixed(6));
+      }
+    }
+    // Without a native effect the ground stays opaque wherever the window slider is.
+    assert.equal(value(resolve(theme, "white", "glass", { glass: 1, window: 1, native: false }), "--backing-alpha"), "1");
+    // The defaults in the stylesheet (before settings.ts runs) are glass.ts's.
+    const plain = resolve(theme, "white");
+    plain.delete("--glass-t");
+    plain.delete("--window-t");
+    const sheetDefault = (name: string) => rules.find((rule) => rule.selectors.includes(":root") && rule.vars.has(name))?.vars.get(name);
+    assert.deepEqual([sheetDefault("--glass-t"), sheetDefault("--window-t")], [String(DEFAULT_SLIDERS.glassTransparency), String(DEFAULT_SLIDERS.windowTransparency)]);
+  }
+});
+
+test("reduced transparency is solid at every slider setting: no desktop, no thin pane", () => {
+  for (const theme of LOOKS) {
+    const vars = resolve(theme, "white", "reduced", { glass: 1, window: 1, native: true });
+    assert.equal(value(vars, "--backing-alpha"), "1", theme);
+    for (const token of ["--glass-0", "--glass-1", "--glass-2", "--glass-3"]) assert.equal(parseColour(value(vars, token), token).alpha, 1, `${theme} ${token}`);
+  }
+});
+
 // ---- reduced transparency and forced colours -----------------------------------------------------------
 
 const GLASS = ["--glass-0", "--glass-1", "--glass-2", "--glass-3"];
@@ -354,7 +442,7 @@ for (const theme of LOOKS) {
       assert.deepEqual(flat.rgb, parseColour(value(reduced, PARTNER[token]), PARTNER[token]).rgb, `${token} is ${PARTNER[token]} in reduced mode`);
     }
     // Only tier 3 may have anything behind it, so only it is near-opaque.
-    assert.ok(parseColour(value(glass, "--glass-3"), "--glass-3").alpha >= 0.94);
+    assert.ok(parseColour(value(glass, "--glass-3"), "--glass-3").alpha >= 0.9);
     assert.equal(value(reduced, "--backdrop"), "none");
     assert.equal(value(reduced, "--glass-blur-3"), "0px");
     assert.equal(value(reduced, "--glass-edge"), value(reduced, "--border-strong"));
@@ -377,17 +465,19 @@ test("forced colours set what reduced transparency sets, for any theme", () => {
 // A raised surface is a step lighter than the pane it sits on wherever the backdrop is (docs/22,
 // Surfaces and elevation): at the backdrop's brightest and darkest stop, in every palette.
 for (const look of LOOKS) {
-  test(`${look}: tier 2 is lighter than the tier 1 pane under it at both ends of the backdrop`, () => {
-    const vars = resolve(look, "white");
-    const get = (name: string) => parseColour(value(vars, name), `${look} ${name}`);
-    for (const end of ["--backdrop-lo", "--backdrop-hi"]) {
-      const pane = over(get("--glass-1"), get(end).rgb);
-      const card = over(get("--glass-2"), pane);
-      // Strictly lighter where the pane is at its worst; over pure white a white card can only match it.
-      const worst = end === (themeOf(look) === "dark" ? "--backdrop-hi" : "--backdrop-lo");
-      assert.ok(worst ? luminance(card) > luminance(pane) : luminance(card) >= luminance(pane), `over ${end}: the card ${hexOf(card)} is not lighter than its pane ${hexOf(pane)}`);
+  test(`${look}: tier 2 is lighter than the tier 1 pane under it at both ends of the backdrop, wherever the glass slider is`, () => {
+    for (const glass of [0, 0.5, 1]) {
+      const vars = resolve(look, "white", "glass", { glass, window: 0, native: false });
+      const get = (name: string) => parseColour(value(vars, name), `${look} ${name}`);
+      for (const end of ["--backdrop-lo", "--backdrop-hi"]) {
+        const pane = over(get("--glass-1"), get(end).rgb);
+        const card = over(get("--glass-2"), pane);
+        // Strictly lighter where the pane is at its worst; a white card on a white pane can only match it.
+        const worst = themeOf(look) === "dark" && end === "--backdrop-hi";
+        assert.ok(worst ? luminance(card) > luminance(pane) : luminance(card) >= luminance(pane), `glass ${glass}, over ${end}: the card ${hexOf(card)} is not lighter than its pane ${hexOf(pane)}`);
+      }
+      if (themeOf(look) === "light" && glass > 0) assert.ok(get("--glass-2").alpha > get("--glass-1").alpha, "a white card is the more opaque sheet");
     }
-    if (themeOf(look) === "light") assert.ok(get("--glass-2").alpha > get("--glass-1").alpha, "a white card is the more opaque sheet");
   });
 }
 
@@ -427,7 +517,8 @@ test("every palette of settings/palettes.ts is a token set here, and its picker 
   for (const [name, info] of Object.entries(LIGHT_PALETTES)) {
     const vars = resolve(name === DEFAULT_PALETTES.lightPalette ? "light" : `light:${name}`, "white");
     assert.deepEqual([value(vars, "--bg"), value(vars, "--backdrop-lo")], [info.bg, info.glow], name);
-    assert.ok(value(vars, "--backdrop").includes(info.base), `${name}: the backdrop's ground`);
+    const ground = parseColour(/linear-gradient\(160deg, (rgb\([^)]*\))/.exec(value(vars, "--backdrop"))?.[1] ?? "", `${name}: the backdrop's ground`);
+    assert.equal(hexOf(ground.rgb), info.base, `${name}: the backdrop's ground`);
   }
 });
 

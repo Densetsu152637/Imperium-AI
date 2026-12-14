@@ -6,6 +6,7 @@ import { Row } from "../components/SettingsRow";
 import { Switch as Toggle } from "../components/Switch";
 import { DEFAULT_SETTINGS, type AppSettings } from "./settings";
 import type { Field } from "./fields";
+import { GlassPreview } from "./GlassPreview";
 
 export function FieldRow({
   field,
@@ -67,6 +68,7 @@ export function FieldRow({
           <output>{control.format(Number(value))}</output>
         </label>
       )}
+      {control.type === "slider" && control.preview && <GlassPreview />}
     </Row>
   );
 }

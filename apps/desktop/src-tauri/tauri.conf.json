@@ -11,6 +11,7 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "main",
@@ -20,7 +21,8 @@
         "height": 900,
         "minWidth": 900,
         "minHeight": 560,
-        "backgroundColor": "#040813"
+        "backgroundColor": "#040813",
+        "transparent": true
       }
     ],
     "security": {

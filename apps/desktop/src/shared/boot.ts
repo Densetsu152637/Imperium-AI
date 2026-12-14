@@ -28,6 +28,23 @@ export function rememberTheme(theme: string): void {
   }
 }
 
+/**
+ * localStorage keys holding the transparency in effect, read by public/boot.js: the two sliders
+ * as fractions (0 when reduced transparency made them so), and whether the window was native glass.
+ */
+export const GLASS_KEYS = { glass: "imperium.glass", window: "imperium.window", native: "imperium.native" } as const;
+
+/** Remembers the transparency in effect for the next launch's first paint. */
+export function rememberGlass(inEffect: { glass: string; window: string; native: boolean }): void {
+  try {
+    localStorage.setItem(GLASS_KEYS.glass, inEffect.glass);
+    localStorage.setItem(GLASS_KEYS.window, inEffect.window);
+    localStorage.setItem(GLASS_KEYS.native, inEffect.native ? "on" : "off");
+  } catch {
+    // Unavailable storage only means the first paint uses the default transparency.
+  }
+}
+
 /** Remembers both palettes for the next launch's first paint. */
 export function rememberPalettes(palettes: Palettes): void {
   try {

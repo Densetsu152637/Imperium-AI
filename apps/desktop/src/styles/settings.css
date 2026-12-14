@@ -156,6 +156,51 @@
   color: var(--text-muted);
 }
 
+/* The small picture of the window under the transparency sliders: a rail, the reading column and
+   a card over the backdrop. Its surfaces get their tiers in glass.css; this is only its layout. */
+.glass-preview {
+  display: grid;
+  grid-template-columns: 30% minmax(0, 1fr);
+  width: var(--settings-control-w);
+  height: calc(120 * var(--px));
+  margin-top: var(--sp-2);
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+
+.glass-preview-pane,
+.glass-preview-reading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+}
+
+.glass-preview-pane {
+  border-right: 1px solid var(--border);
+}
+
+.glass-preview-card {
+  align-self: flex-end;
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.glass-preview-line {
+  height: calc(6 * var(--px));
+  border-radius: var(--radius-full);
+  background: var(--text-subtle);
+  opacity: var(--opacity-faint);
+}
+
+.glass-preview-line.short {
+  width: 60%;
+}
+
 /* Accent colours and palettes as a row of swatches; the chosen one is ringed. */
 .swatches {
   display: flex;

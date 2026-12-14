@@ -12,7 +12,9 @@ import {
   bootTheme,
   FADE_MS,
   FALLBACK_MS,
+  GLASS_KEYS,
   PALETTE_KEYS,
+  rememberGlass,
   rememberPalettes,
   rememberTheme,
   startSplash,
@@ -168,15 +170,19 @@ test("the boot theme is the remembered one, else the system's", () => {
 
 const bootScript = readFileSync(new URL("../public/boot.js", import.meta.url), "utf8");
 
-/** Runs boot.js as the page would, with a storage holding `stored`; returns the root attributes it set. */
-function attributesWith(stored: Record<string, string>): Record<string, string> {
+/** Runs boot.js as the page would, with a storage holding `stored`; returns the root attributes and the custom properties it set. */
+function rootWith(stored: Record<string, string>): { dataset: Record<string, string>; style: Record<string, string> } {
   const dataset: Record<string, string> = {};
+  const style: Record<string, string> = {};
   runInNewContext(bootScript, {
     localStorage: { getItem: (key: string) => stored[key] ?? null },
-    document: { documentElement: { dataset } },
+    document: { documentElement: { dataset, style: { setProperty: (name: string, value: string) => void (style[name] = value) } } },
   });
-  return dataset;
+  return { dataset, style };
 }
+
+/** The root attributes boot.js set. */
+const attributesWith = (stored: Record<string, string>): Record<string, string> => rootWith(stored).dataset;
 
 /** The theme boot.js set. */
 const paintWith = (stored: Record<string, string>): string | undefined => attributesWith(stored).theme;
@@ -198,7 +204,7 @@ function withStorage(stored: Record<string, string>, run: () => void): void {
 
 test("boot.js reads the keys that boot.ts writes, and knows exactly the palettes of palettes.ts", () => {
   const keys = [...bootScript.matchAll(/getItem\(\s*"([^"]+)"\s*\)/g)].map((match) => match[1]);
-  assert.deepEqual(keys, [THEME_KEY, PALETTE_KEYS.darkPalette, PALETTE_KEYS.lightPalette]);
+  assert.deepEqual(keys, [THEME_KEY, PALETTE_KEYS.darkPalette, PALETTE_KEYS.lightPalette, GLASS_KEYS.glass, GLASS_KEYS.window, GLASS_KEYS.native]);
   assert.equal(THEME_KEY, "imperium.theme");
   const lists = [...bootScript.matchAll(/\[((?:"[\w-]+",?\s*)+)\]\.indexOf/g)].map((match) => [...match[1].matchAll(/"([\w-]+)"/g)].map((name) => name[1]));
   assert.deepEqual(lists, [Object.keys(DARK_PALETTES), Object.keys(LIGHT_PALETTES)]);
@@ -270,4 +276,41 @@ test("a storage that throws leaves the first paint alone", () => {
     document: { documentElement: { dataset } },
   });
   assert.equal(dataset.theme, undefined);
+});
+
+// The two transparency sliders and the native-glass flag ride the same path: settings.ts remembers
+// what is in effect, boot.js paints it, and main.rs seeds a webview that remembers nothing.
+
+test("the first paint has the transparency rememberGlass stored, and only plain fractions get through", () => {
+  const stored: Record<string, string> = {};
+  withStorage(stored, () => rememberGlass({ glass: "0.8", window: "0.35", native: true }));
+  assert.deepEqual(rootWith(stored), { dataset: { native: "on" }, style: { "--glass-t": "0.8", "--window-t": "0.35" } });
+  // Solid (reduced transparency, or both sliders at 0) is remembered as such.
+  withStorage(stored, () => rememberGlass({ glass: "0", window: "0", native: false }));
+  assert.deepEqual(rootWith(stored), { dataset: {}, style: { "--glass-t": "0", "--window-t": "0" } });
+  // What main.rs seeds (three decimals) is read too.
+  assert.deepEqual(rootWith({ [GLASS_KEYS.glass]: "1.000", [GLASS_KEYS.window]: "0.500" }).style, { "--glass-t": "1.000", "--window-t": "0.500" });
+  // Out of range, not a number, or markup: nothing is set and the stylesheet's defaults stand.
+  for (const odd of ["1.5", "-0.2", "2", "0.5;color:red", "calc(1)", "", "NaN", "</style>"]) {
+    assert.deepEqual(rootWith({ [GLASS_KEYS.glass]: odd, [GLASS_KEYS.window]: odd, [GLASS_KEYS.native]: odd }), { dataset: {}, style: {} }, odd);
+  }
+});
+
+test("main.rs seeds every first-paint key boot.js reads from the saved settings, except the native flag", () => {
+  const mainRs = readFileSync(new URL("../src-tauri/src/main.rs", import.meta.url), "utf8");
+  const seed = /fn seed_script\(saved: &FirstPaint\) -> String \{([\s\S]*?)\n\}/.exec(mainRs)?.[1] ?? "";
+  for (const key of [THEME_KEY, PALETTE_KEYS.darkPalette, PALETTE_KEYS.lightPalette, GLASS_KEYS.glass, GLASS_KEYS.window]) {
+    assert.ok(seed.includes(`"${key}"`), `seed_script does not write ${key}`);
+  }
+  // The window opens solid and becomes glass only when the page asks, so "on" is never seeded.
+  assert.ok(!seed.includes(GLASS_KEYS.native));
+  // The palettes main.rs will write are palettes.ts's, in order; anything else in settings.json is dropped.
+  const list = (name: string) => [...(new RegExp(`const ${name}: \\[&str; \\d+\\] = \\[([^\\]]*)\\]`).exec(mainRs)?.[1] ?? "").matchAll(/"([\w-]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(list("DARK_PALETTES"), Object.keys(DARK_PALETTES));
+  assert.deepEqual(list("LIGHT_PALETTES"), Object.keys(LIGHT_PALETTES));
+  assert.ok(mainRs.includes("known_palette(\n                            &DARK_PALETTES,") && mainRs.includes("known_palette(\n                            &LIGHT_PALETTES,"));
+  // The window is created transparent so the effect can show, and painted solid before it is shown.
+  const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  assert.equal(config.app.windows[0].transparent, true);
+  assert.equal(config.app.macOSPrivateApi, true);
 });

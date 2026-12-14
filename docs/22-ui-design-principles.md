@@ -13,11 +13,15 @@ and behaves is [07, Desktop interface](07-desktop-ui.md), the phone is
 
 ## Status and sources
 
-The chosen direction is **in-app glass**: the app paints its own navy backdrop, panes are
-translucent tints over it, and only floating surfaces blur what is behind them. It was decided in
-the UI touch-up plan (Imperium-Research, `docs/imperium-ai/plans/ui-touchup.md`, revision 3, signed
-off by the owner on 2026-12-13) and drawn in its mock-ups (`ui-touchup/` beside the plan). The
-plan lands in stages UIX/0 to UIX/8.
+The chosen direction is **glass in two layers**. In the app, it paints its own backdrop in the
+theme's palette, panes are translucent tints over it, and only floating surfaces blur what is
+behind them: this was decided in the UI touch-up plan (Imperium-Research,
+`docs/imperium-ai/plans/ui-touchup.md`, revision 3, signed off by the owner on 2026-12-13) and
+drawn in its mock-ups (`ui-touchup/` beside the plan). Under it, where the operating system has
+one, the window itself is a native translucent material (Acrylic, else Mica, on Windows 11;
+vibrancy on macOS), so the blurred desktop shows through the backdrop's ground: the owner approved
+this native layer on 2026-12-15, after seeing in-app glass alone. Everywhere else, and whenever
+transparency is reduced, the window is solid. The plan lands in stages UIX/0 to UIX/8.
 
 This document is written for the tree after UIX/1 (the navy tokens and `glass.css`) and PH/2 (the
 phone shell, `apps/phone`) have merged. **The token source of truth is
@@ -123,9 +127,11 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
 
 - **Text never sits directly on the backdrop.** `[P D3]`
 - **Glass reads as glass.** The backdrop's lights are seen through tiers 0 to 2: a pane tint
-  that composites to its opaque partner everywhere is not glass. The tints are thin (dark: 50,
-  46 and 58 %; light: 52, 50 and 60 %) over a ground with strong lights, and the backdrop puts a
-  light and bare ground behind every pane, the session column included. This holds in every
+  that composites to its opaque partner everywhere is not glass. The tints are thin (by default
+  dark: 52, 49 and 60 %; light: 56, 54 and 63 %; at the glass slider's end 40, 36 and 50 %, and
+  45, 43 and 54 %) over a ground with strong lights and soft shapes (two rings and a beam, in the
+  lights' own colours), and the backdrop puts a light and bare ground behind every pane, the
+  session column included. This holds in every
   palette of both themes. The floor on how thin is the contrast table, never taste. Glass and
   reduced transparency must be told apart at a glance in a screenshot: measured, each pane's grey
   level (5th to 95th percentile) spreads by at least 8 levels in glass and by none in reduced.
@@ -136,7 +142,19 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
   docked: the transcript's scroll area ends at the composer's top edge with a 24 px fade mask,
   and its bottom padding is at least the mask height. `[P D3, Q13]` `[M chat-composer.html]`
 - **Only tier 3 blurs**, and only tier 3 may have arbitrary content behind it, so it is
-  near-opaque (95 % dark, 94 % light). `[P D3]`
+  near-opaque (92 % by default, never under 90 %). `[P D3]`
+- **The desktop is arbitrary content too.** Under native glass the backdrop's ground lets some
+  of the desktop through, so every tier is then proved readable over a pure white and a pure
+  black desktop, in every palette, at the corners and midpoints of both sliders
+  (`tokenContrast.test.ts`). The ground always keeps a backing tint (at least 84 % dark, 85 %
+  light): the sliders are clamped there, never left to make text fail. `[new]` (owner decision,
+  2026-12-15) `[C apps/desktop/src/settings/glass.ts]`
+- **Two sliders, independent.** *Window transparency* is how much of the desktop shows through
+  the window; at 0 the native effect is off and the window is solid. *Glass transparency* is how
+  thin the panes are over the backdrop; at 0 they are opaque. Each runs to the most that stays
+  readable, and reduced transparency makes both solid. They reach the stylesheet as two
+  fractions, `--window-t` and `--glass-t`, which `tokens.css` turns into `--backing-alpha` and
+  the tiers' alphas: a component never reads a slider. `[new]` (owner decision, 2026-12-15)
 - **Scrolling code blocks, diffs and tables** use opaque `--code-bg` or tier 0, never their own
   blur or their own translucent tint. `[P D3]`
 - **Feature CSS never writes `backdrop-filter` or a `--glass-*` token.** A feature gets its tier
@@ -145,8 +163,9 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
   list in `glass.css`, with its tier named in the pull request; it is never given glass from its
   own stylesheet. `[P D2, goal 3]` `[C packages/ui/src/styles/glass.css]`
 - **Opaque tokens stay opaque.** `--bg`, `--surface`, `--surface-raised`, `--surface-sunken` and
-  `--surface-overlay` are opaque colours and stay the contract for mods, the loading screen, the
-  native window and `color-mix`. Never make one translucent. `[P D2]`
+  `--surface-overlay` are opaque colours and stay the contract for mods, the loading screen, a
+  solid window and `color-mix`. Never make one translucent. Native glass does not change them:
+  it thins the backdrop's ground (`--backing-alpha`), which is not one of them. `[P D2]`
 - **Shadows** only on tiers 2 and 3, from `--elev-1` to `--elev-3` in the surface's own
   stylesheet (`glass.css` sets none). A pane has an edge (`--glass-edge`), not a drop shadow.
   `[P D5]`
@@ -174,9 +193,9 @@ with text that the transcript scrolls under.
   surface and on the worst-case composite of every glass tier, including a row that is selected,
   hovered or pressed. `tokenContrast.test.ts` computes them; a new token or a new surface pairing
   is added to that test in the same pull request. The margins are thin by design, so do not spend
-  them: with the white accent the lowest text ratio is 4.87 (subtle text on a selected, pressed
-  row, the Peach palette), and accent-coloured text on a selected layer is as low as 4.58 (cyan,
-  the Deep teal palette) and 4.63 (lime, Lilac). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
+  them: over every palette, both sliders and both desktops, with the white accent the lowest
+  text ratio is 4.64 (subtle text on a selected, pressed row, Mint), and accent-coloured text on
+  a selected layer is as low as 4.51 (blue, Navy with solid panes) and 4.54 (teal, Peach). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
   `-soft` fills, and the weakest text colour at `--opacity-rest` to 3:1, which is what a resting
   mark needs; `--opacity-disabled` and `--opacity-faint` are for things that need not be read.
   `[P goal 2]`
@@ -375,7 +394,8 @@ Also:
   colours always reduce): every element computes `backdrop-filter: none`; the tints `--glass-0`
   to `--glass-3` become opaque surfaces (`--surface`, `--surface-raised`, `--surface-overlay`),
   `--backdrop` is flat `--bg`, `--glass-edge` becomes `--border-strong`, the blur is `0px` and
-  the shine draws nothing. Layout does not move: gutters and radii stay. Components never branch
+  the shine draws nothing. Both transparency sliders are then 0 whatever was chosen, the
+  window's native effect is turned off and the window is solid. Layout does not move: gutters and radii stay. Components never branch
   on the mode; they use the tokens. `[P goal 3, Reduced transparency]`
   `[C packages/ui/src/styles/tokens.css]`
 
@@ -500,9 +520,12 @@ tagged; the 2.2 floor itself is `[new]` (the plan says WCAG AA, and its checks r
 - **A new token** is added in the token file with a dark value, a light value and, if it is
   translucent, a reduced-transparency value; with a comment naming its role; and with its
   contrast pairings in `tokenContrast.test.ts`. `[P D2, UIX/1]`
-- **No white flash.** The theme and its palette are applied before first paint; the loading
-  screen (`boot.css`, `boot.js`), `palettes.ts`, `main.rs` and `tauri.conf.json` repeat each
-  palette's `--bg` and are held together by `boot.test.ts`. A change to a `--bg` changes all of them. `[07 Loading screen and no white flash]`
+- **No white flash, and no bare glass.** The theme, its palette and both sliders are applied
+  before first paint; the loading screen (`boot.css`, `boot.js`), `palettes.ts`, `main.rs` and
+  `tauri.conf.json` repeat each palette's `--bg` and are held together by `boot.test.ts`. A
+  change to a `--bg` changes all of them. The window always opens solid, in that `--bg`, and
+  becomes native glass only when the page has painted and asks for it, so the desktop is never
+  seen through an unpainted window. `[07 Loading screen and no white flash]`
 - **Mod frames** are built with opaque token values and the resolved `color-scheme`. `[P D2]`
   `[07 Theming]`
 

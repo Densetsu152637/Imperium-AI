@@ -8,7 +8,8 @@ type Control =
   | { type: "select"; options: { value: string; label: string }[] }
   // `color` rings the swatch; `fill`, when given, is the picture painted in it (a palette's glow) in place of the flat colour.
   | { type: "swatches"; options: { value: string; label: string; color: string; fill?: string }[] }
-  | { type: "slider"; min: number; max: number; step: number; format: (value: number) => string };
+  // `preview`: the row also shows the small picture of the window (GlassPreview).
+  | { type: "slider"; min: number; max: number; step: number; format: (value: number) => string; preview?: boolean };
 
 export type Field = { key: keyof AppSettings; section: string; label: string; description: string; control: Control };
 
@@ -66,8 +67,23 @@ export const FIELDS: Field[] = [
     section: "appearance",
     label: "Transparency",
     description:
-      "Glass draws panes as translucent sheets over the backdrop; Reduced makes every surface opaque and turns blur off. System follows the operating system's reduced-transparency and contrast settings. High-contrast (forced) colours are always reduced.",
+      "Glass draws panes as translucent sheets over the backdrop; Reduced makes every surface opaque, the window solid and turns blur off, whatever the two sliders below say. System follows the operating system's reduced-transparency and contrast settings. High-contrast (forced) colours are always reduced.",
     control: { type: "select", options: choices([["system", "System"], ["glass", "Glass"], ["reduced", "Reduced"]]) },
+  },
+  {
+    key: "windowTransparency",
+    section: "appearance",
+    label: "Window transparency",
+    description:
+      "How much of the desktop shows, blurred, through the window. At 0% the window is solid. Needs Windows 11 or macOS; elsewhere the window stays solid. 100% is the most that keeps text readable over any desktop.",
+    control: { type: "slider", min: 0, max: 1, step: 0.05, format: percent },
+  },
+  {
+    key: "glassTransparency",
+    section: "appearance",
+    label: "Glass transparency",
+    description: "How see-through the panes are over the backdrop. At 0% they are solid; 100% is the most that keeps text readable.",
+    control: { type: "slider", min: 0, max: 1, step: 0.05, format: percent, preview: true },
   },
   {
     key: "uiScale",
