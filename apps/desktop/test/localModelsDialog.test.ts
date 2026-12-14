@@ -99,8 +99,7 @@ test("the dialog opened on its local tab with no model shows the Local models pa
   const dialog = dialogSource();
   assert.match(dialog, /useState<string \| null>\(target\.id \?\? null\)/);
   assert.match(dialog, /const overview = tab === "local" && selected === null;/);
-  assert.match(dialog, /\{overview && <OverviewPage/);
-  assert.match(dialog, /<LocalOverview\s/);
+  assert.match(dialog, /\{overview && \(\s*<LocalOverview/);
   assert.match(dialog, /if \(!config \|\| overview\) return;/, "the selection effect leaves the page alone");
 });
 

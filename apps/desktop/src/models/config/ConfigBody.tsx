@@ -29,42 +29,37 @@ export interface ConfigBodyProps {
   onOpenBrowser?: () => void;
 }
 
-/** The Local models page. */
-function OverviewPage({ client, s, listing, localChanged, onListing, onOpenBrowser }: ConfigBodyProps) {
-  const { setTab, setSelected, setLocalSwitches, loadConfig } = s;
-  return (
-    <LocalOverview
-      listing={listing}
-      client={client}
-      onRefresh={localChanged}
-      onListing={
-        onListing &&
-        ((next) => {
-          onListing(next);
-          loadConfig();
-        })
-      }
-      onConfigure={(id) => {
-        setTab("local");
-        setSelected(id);
-      }}
-      onOpenBrowser={onOpenBrowser}
-      onModelSwitched={(spec) =>
-        // Saved from the page: an unsaved switch of the same model in this dialog is out of date.
-        setLocalSwitches(({ [spec]: _saved, ...rest }) => rest)
-      }
-    />
-  );
-}
-
 /** The page of the dialog: the overview, a loading state, or the selected model's form. */
 export function ConfigBody(props: ConfigBodyProps) {
   const { s, sel, avail, edits, updating, defaultChoice } = props;
-  const { config, error, localDrafts, tableDrafts, preview, previewError, setLocalDrafts, setTableDrafts } = s;
+  const { client, listing, localChanged, onListing, onOpenBrowser } = props;
+  const { config, error, localDrafts, tableDrafts, preview, previewError, setLocalDrafts, setTableDrafts, setTab, setSelected, setLocalSwitches, loadConfig } = s;
   const { overview, selectedLocal, selectedTable } = sel;
   return (
     <>
-      {overview && <OverviewPage {...props} />}
+      {overview && (
+        <LocalOverview
+          listing={listing}
+          client={client}
+          onRefresh={localChanged}
+          onListing={
+            onListing &&
+            ((next) => {
+              onListing(next);
+              loadConfig();
+            })
+          }
+          onConfigure={(id) => {
+            setTab("local");
+            setSelected(id);
+          }}
+          onOpenBrowser={onOpenBrowser}
+          onModelSwitched={(spec) =>
+            // Saved from the page: an unsaved switch of the same model in this dialog is out of date.
+            setLocalSwitches(({ [spec]: _saved, ...rest }) => rest)
+          }
+        />
+      )}
       {!overview && !config && !error && <LoadingState />}
       {!overview && config && !selectedLocal && !selectedTable && <EmptyState title="No models to configure" />}
       {selectedLocal && config && (

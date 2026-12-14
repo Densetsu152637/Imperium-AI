@@ -19,9 +19,9 @@ const SECTION_ICONS: Record<EnvironmentSectionId, LucideIcon> = {
 
 /** The sections of the window, the open one marked. */
 export function WindowNav({ w, sections, current }: { w: WindowState; sections: ReturnType<typeof sectionsFor>; current: { id: EnvironmentSectionId } }) {
-  const { creating, environment, setSection } = w;
+  const { environment, setSection } = w;
   return (
-    <DialogNavGroup label={creating ? "New environment" : environment!.name}>
+    <DialogNavGroup label={environment ? environment.name : "New environment"}>
       {sections.map((entry) => (
         <DialogNavItem
           key={entry.id}

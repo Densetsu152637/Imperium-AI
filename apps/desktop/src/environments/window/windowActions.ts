@@ -47,18 +47,18 @@ type Attempt = ReturnType<typeof makeAttempt>;
 
 /** The folders of the environment (typed in for a remote runtime), and Memory.md and the working folder. */
 function folderActions(w: WindowState, props: WindowProps, attempt: Attempt) {
-  const { environment, creating, setNewFolders, setWorking } = w;
+  const { environment, setNewFolders, setWorking } = w;
   const addFolder = async (typed?: string) => {
     const folder =
-      typed ?? (await pickFolder(creating ? "Add folder to the new environment" : `Add folder to ${environment!.name}`));
+      typed ?? (await pickFolder(environment ? `Add folder to ${environment.name}` : "Add folder to the new environment"));
     if (!folder) return;
-    if (creating) {
+    if (!environment) {
       setNewFolders((all) => (all.some((known) => sameFolder(known, folder)) ? all : [...all, folder]));
       return;
     }
     const env = await attempt((c) =>
       c.call<EnvironmentInfo>("environments.add_folder", {
-        id: environment!.id,
+        id: environment.id,
         folder,
       }),
     );
@@ -66,13 +66,13 @@ function folderActions(w: WindowState, props: WindowProps, attempt: Attempt) {
   };
 
   const removeFolder = async (folder: string) => {
-    if (creating) {
+    if (!environment) {
       setNewFolders((all) => all.filter((known) => known !== folder));
       return;
     }
     const env = await attempt((c) =>
       c.call<EnvironmentInfo>("environments.remove_folder", {
-        id: environment!.id,
+        id: environment.id,
         folder,
       }),
     );
@@ -81,8 +81,8 @@ function folderActions(w: WindowState, props: WindowProps, attempt: Attempt) {
 
   /** Opens the working folder or Memory.md with the computer's own programs. */
   const openWorking = async (target: "folder" | "memory") => {
-    if (creating) return;
-    const done = await attempt((c) => c.call("workspaces.open", { environment_id: environment!.id, target }));
+    if (!environment) return;
+    const done = await attempt((c) => c.call("workspaces.open", { environment_id: environment.id, target }));
     if (done !== null && target === "memory") setWorking((current) => current && { ...current, memory_exists: true });
   };
   return { addFolder, removeFolder, openWorking };
@@ -96,8 +96,8 @@ const cleaned = (set: PermissionSet): PermissionSet => ({
 
 /** The request that creates or updates the environment: only what changed is sent on an update. */
 function saveRequest(w: WindowState, chosen: ReturnType<typeof runtimeOf>, trimmed: string) {
-  const { environment, creating, choice, newFolders, projectWorktrees, worktreeDir, runtime, pet, permissions, runtimeChanged, permissionsChanged } = w;
-  return creating
+  const { environment, choice, newFolders, projectWorktrees, worktreeDir, runtime, pet, permissions, runtimeChanged, permissionsChanged } = w;
+  return !environment
     ? userCaller.call<EnvironmentInfo>("environments.create", {
         name: trimmed,
         icon: choice.icon,
@@ -110,25 +110,25 @@ function saveRequest(w: WindowState, chosen: ReturnType<typeof runtimeOf>, trimm
         permissions: cleaned(permissions),
       })
     : userCaller.call<EnvironmentInfo>("environments.update", {
-        id: environment!.id,
+        id: environment.id,
         name: trimmed,
         icon: choice.icon,
         color: choice.color,
         ...(runtimeChanged ? { runtime: chosen } : {}),
-        ...(projectWorktrees !== (environment!.project_worktrees ?? true)
+        ...(projectWorktrees !== (environment.project_worktrees ?? true)
           ? { project_worktrees: projectWorktrees }
           : {}),
-        ...(worktreeDirDraft(environment!.worktree_dir, worktreeDir, isRemote(runtime)).changed
+        ...(worktreeDirDraft(environment.worktree_dir, worktreeDir, isRemote(runtime)).changed
           ? { worktree_dir: worktreeDir.trim() }
           : {}),
-        ...(pet !== (environment!.pet ?? "") ? { pet } : {}),
+        ...(pet !== (environment.pet ?? "") ? { pet } : {}),
         ...(permissionsChanged ? { permissions: cleaned(permissions) } : {}),
       });
 }
 
 /** Saving and deleting the environment, and Ctrl+S. */
 function saveActions(w: WindowState, props: WindowProps, attempt: Attempt) {
-  const { environment, creating, name, busy, client, agentForm, agentsRef, setSection, setError, nameInput } = w;
+  const { environment, name, busy, client, agentForm, agentsRef, setSection, setError, nameInput } = w;
   const save = async () => {
     const trimmed = name.trim();
     if (!trimmed) {
@@ -151,10 +151,10 @@ function saveActions(w: WindowState, props: WindowProps, attempt: Attempt) {
   };
 
   const remove = async () => {
-    if (creating) return;
-    const done = await attempt((c) => c.call("environments.delete", { id: environment!.id }));
+    if (!environment) return;
+    const done = await attempt((c) => c.call("environments.delete", { id: environment.id }));
     if (done !== null) {
-      props.onDeleted(environment!.id);
+      props.onDeleted(environment.id);
       props.onClose();
     }
   };

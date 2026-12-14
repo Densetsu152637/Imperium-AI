@@ -14,7 +14,7 @@ import type { WindowProps, WindowState } from "./windowState";
 
 /** The pane of the section that is open (`current`). */
 export function WindowSections({ w, a, props, current }: { w: WindowState; a: WindowActions; props: WindowProps; current: { id: EnvironmentSectionId } }) {
-  const { environment, client, creating, builtin, busy, agentsRef, setAgentForm } = w;
+  const { environment, client, builtin, busy, agentsRef, setAgentForm } = w;
   return (
     <>
       {current.id === "general" && <GeneralSection w={w} a={a} />}
@@ -36,17 +36,17 @@ export function WindowSections({ w, a, props, current }: { w: WindowState; a: Wi
         />
       </div>
 
-      {current.id === "memory" && !creating && <MemorySection w={w} a={a} />}
+      {current.id === "memory" && environment && <MemorySection w={w} a={a} />}
 
-      {current.id === "config" && !creating && (
+      {current.id === "config" && environment && (
         <div className="environment-section">
-          <EnvironmentConfigSection environment={environment!} client={client} />
+          <EnvironmentConfigSection environment={environment} client={client} />
         </div>
       )}
 
       {current.id === "permissions" && <PermissionsSection w={w} />}
 
-      {current.id === "danger" && !creating && !builtin && <DangerSection w={w} a={a} />}
+      {current.id === "danger" && environment && !builtin && <DangerSection w={w} a={a} environment={environment} />}
     </>
   );
 }

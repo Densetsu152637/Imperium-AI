@@ -26,7 +26,7 @@ export function EnvironmentWindow(props: WindowProps) {
   useWindowLoads(w);
   const a = windowActions(w, props);
 
-  const title = w.creating ? "New environment" : `Edit ${environment!.name}`;
+  const title = environment ? `Edit ${environment.name}` : "New environment";
   const sections = sectionsFor({ creating: w.creating, builtin: w.builtin });
   const current = sections.find((entry) => entry.id === w.section) ?? sections[0];
 

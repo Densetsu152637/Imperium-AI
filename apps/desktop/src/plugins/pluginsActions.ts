@@ -7,8 +7,11 @@ import type { InstalledPlugin, MarketplaceInfo } from "@imperium/protocol";
 import { withAttachedDaemon } from "../daemon/userCall";
 import type { Scope } from "./InstalledView";
 import { EMPTY_DRAFT, addSequence, message, mutedOffers, plain, refreshSequence, reload, removeSequence, uninstallSequence, withoutOffer } from "./model";
-import type { PluginsRunner, PluginsState } from "./pluginsState";
-import { approvePlugin, cannotApprove, describeOutcome, loadFolderTrust, loadTrust, type ApproveAction } from "./trust";
+import type { PluginsRunner, PluginsState, TrustState } from "./pluginsState";
+import { approvePlugin, cannotApprove, describeOutcome, loadFolderTrust, loadTrust, type ApproveAction, type TrustData } from "./trust";
+
+/** What a trust view previews. */
+type TrustPreview = TrustData["preview"];
 
 /** Adding, refreshing, removing and turning on marketplaces; dismissing and muting offers. */
 export function marketplaceActions(s: PluginsState, { act, applyReloaded }: PluginsRunner) {
@@ -79,7 +82,7 @@ export function marketplaceActions(s: PluginsState, { act, applyReloaded }: Plug
 
 /** Opening the trust view, and approving, or installing or updating without approval. */
 export function trustActions(s: PluginsState, { act, reloadAfter }: PluginsRunner) {
-  const { api, generation, trust, setTold, setError, setTrust, setBlocked, setTab } = s;
+  const { api, generation, setTold, setError, setTrust, setBlocked, setTab } = s;
   /** Opens the trust view: `id` is `name@marketplace`, or, for `folder`, the name of an installed folder that did not come from a marketplace. */
   const openTrust = async (action: ApproveAction, id: string, name: string, commit: string | null, folder = false, kind?: "skill") => {
     const token = generation.current;
@@ -97,10 +100,10 @@ export function trustActions(s: PluginsState, { act, reloadAfter }: PluginsRunne
   };
 
   /** Approve through the app's own command; the native dialog and the system check follow. */
-  const approve = () =>
+  const approve = (trust: TrustState) =>
     act(
       "trust",
-      () => approvePlugin(withAttachedDaemon(invoke), trust!.id, trust!.action, undefined, trust!.kind),
+      () => approvePlugin(withAttachedDaemon(invoke), trust.id, trust.action, undefined, trust.kind),
       (outcome) => {
         setTold(describeOutcome(outcome));
         if (cannotApprove(outcome.reason)) setBlocked(plain(outcome.reason));
@@ -112,9 +115,7 @@ export function trustActions(s: PluginsState, { act, reloadAfter }: PluginsRunne
     );
 
   /** Install or update and leave the plugin withheld. */
-  const withoutApproval = () => {
-    const current = trust!;
-    const preview = current.data!.preview;
+  const withoutApproval = (current: TrustState, preview: TrustPreview) => {
     return act(
       "trust",
       async () => {

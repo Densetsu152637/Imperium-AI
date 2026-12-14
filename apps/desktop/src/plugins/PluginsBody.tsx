@@ -12,7 +12,7 @@ import { SuggestionsView } from "./SuggestionsView";
 import { TrustView } from "./TrustView";
 import { installedById, listingState, plain } from "./model";
 import type { installedActions, marketplaceActions, trustActions } from "./pluginsActions";
-import type { PluginsState } from "./pluginsState";
+import type { PluginsState, TrustState } from "./pluginsState";
 import { approvalSource, folderName, platformReason } from "./trust";
 
 /** The actions the body's views call. */
@@ -29,19 +29,20 @@ export interface BodyActions {
 }
 
 /** The trust view of the plugin being approved, installed or updated, while it is read. */
-function TrustBody({ s, a }: { s: PluginsState; a: BodyActions }) {
-  const { trust, installed, blocked, busy, setTrust } = s;
-  if (!trust!.data) return <LoadingState label="Reading what this plugin runs…" />;
+function TrustBody({ s, a, trust }: { s: PluginsState; a: BodyActions; trust: TrustState }) {
+  const { installed, blocked, busy, setTrust } = s;
+  const { data } = trust;
+  if (!data) return <LoadingState label="Reading what this plugin runs…" />;
   return (
     <TrustView
-      preview={trust!.data.preview}
-      action={trust!.action}
-      diff={trust!.data.diff}
+      preview={data.preview}
+      action={trust.action}
+      diff={data.diff}
       blocked={blocked ?? platformReason(navigator.userAgent)}
       busy={busy !== null}
-      onApprove={() => void a.trust.approve()}
-      onWithoutApproval={() => void a.trust.withoutApproval()}
-      onUpdate={() => void a.trust.openTrust("update", trust!.id, trust!.name, installed?.plugins.find((p) => p.id === trust!.id)?.commit ?? null)}
+      onApprove={() => void a.trust.approve(trust)}
+      onWithoutApproval={() => void a.trust.withoutApproval(trust, data.preview)}
+      onUpdate={() => void a.trust.openTrust("update", trust.id, trust.name, installed?.plugins.find((p) => p.id === trust.id)?.commit ?? null)}
       onBack={() => setTrust(null)}
     />
   );
@@ -117,7 +118,7 @@ function InstalledBody({ s, a, environmentName }: { s: PluginsState; a: BodyActi
 export function PluginsBody({ s, a, connected, environmentName }: { s: PluginsState; a: BodyActions; connected: boolean; environmentName: string | null }) {
   const { trust, tab, busy, marketplaces, draft } = s;
   if (!connected) return <EmptyState icon={Puzzle} title="Not connected" body="Connect to imperium-core to manage plugins." />;
-  if (trust) return <TrustBody s={s} a={a} />;
+  if (trust) return <TrustBody s={s} a={a} trust={trust} />;
   if (tab === "browse") return <BrowseBody s={s} a={a} />;
   if (tab === "marketplaces") {
     return (

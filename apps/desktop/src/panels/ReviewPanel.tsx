@@ -64,6 +64,17 @@ function ReviewBar({
   );
 }
 
+/** Why the session cannot be reviewed. */
+function NoReview({ reason }: { reason: string | null | undefined }) {
+  return (
+    <EmptyState
+      className="compact"
+      title="No review"
+      body={reason ? `${reason.replace(/\.$/, "")}.` : "This session has no checkpoints."}
+    />
+  );
+}
+
 /** The review pane of the open session. */
 export function ReviewPanel({
   session,
@@ -94,15 +105,7 @@ export function ReviewPanel({
   if (!session || !client) {
     return <EmptyState className="compact" title="No session open" body="Open a session to review what it changed." />;
   }
-  if (review && !review.available) {
-    return (
-      <EmptyState
-        className="compact"
-        title="No review"
-        body={review.reason ? `${review.reason.replace(/\.$/, "")}.` : "This session has no checkpoints."}
-      />
-    );
-  }
+  if (review && !review.available) return <NoReview reason={review.reason} />;
 
   return (
     <div className="review">
