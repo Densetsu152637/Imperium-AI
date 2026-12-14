@@ -63,6 +63,12 @@
   text-overflow: ellipsis;
 }
 
+.row-menu-reason {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}
+
 .row-menu-item .lucide,
 .row-menu-spacer {
   width: var(--icon);

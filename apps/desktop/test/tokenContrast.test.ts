@@ -399,3 +399,33 @@ test("a mod frame's tokens are opaque in every theme, accent and transparency, a
     }
   }
 });
+
+// The Files viewer (panels.css, `.files-viewer`): syntax colours sit on the sunken surface, on the
+// active-surface wash that marks the requested line, and under a search match; every text colour
+// also holds under the selection's accent wash.
+for (const theme of ["dark", "light"]) {
+  for (const accent of ACCENTS) {
+    test(`${theme} theme, ${accent} accent: the file viewer's syntax colours and markers are readable`, () => {
+      const vars = resolve(theme, accent);
+      const get = (name: string) => colour(vars.get(name), `${theme}/${accent} ${name}`);
+      const sunken = get("--surface-sunken").rgb;
+      const lineWash = over(get("--surface-active"), sunken);
+      const matchWash = over(get("--warn-soft"), sunken);
+      const selectionWash = over(get("--accent-soft"), sunken);
+      const failures: string[] = [];
+      const need = (label: string, actual: number, minimum: number) => {
+        if (actual < minimum) failures.push(`${label} is ${actual.toFixed(2)}:1, under ${minimum}:1`);
+      };
+      for (const text of ["--text", "--text-muted", "--accent-text", "--warn"]) {
+        need(`${text} on --surface-sunken`, ratio(get(text).rgb, sunken), 4.5);
+        need(`${text} on the requested line's wash`, ratio(get(text).rgb, lineWash), 4.5);
+        need(`${text} on a search match`, ratio(get(text).rgb, matchWash), 4.5);
+      }
+      for (const text of ["--text", "--text-muted", "--accent-text"]) {
+        need(`${text} on the selection's wash`, ratio(get(text).rgb, selectionWash), 4.5);
+      }
+      need("--warn marker edge on --surface-sunken", ratio(get("--warn").rgb, sunken), 3);
+      assert.deepEqual(failures, []);
+    });
+  }
+}
