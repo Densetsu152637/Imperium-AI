@@ -790,10 +790,7 @@ pub fn report(input: &ReportInput) -> Report {
 }
 
 /// One scope's section of the report and how many of its rules need attention.
-fn scope_section(
-    scope: &ScopeInput,
-    global: &[PermissionRule],
-) -> ((String, Vec<String>), usize) {
+fn scope_section(scope: &ScopeInput, global: &[PermissionRule]) -> ((String, Vec<String>), usize) {
     let conversion = convert_rules(&scope.legacy, scope.scope);
     let converted = [
         ("allow", &conversion.allow),
@@ -802,9 +799,10 @@ fn scope_section(
     ]
     .into_iter()
     .flat_map(|(name, list)| list.iter().map(move |rule| format!("{name} {rule}")));
-    let kept = scope.needs_review.iter().map(|rule| {
-        format!("needs review, not applied: {rule} (kept in your file for review)")
-    });
+    let kept = scope
+        .needs_review
+        .iter()
+        .map(|rule| format!("needs review, not applied: {rule} (kept in your file for review)"));
     let (own, own_attention) = own_lists(scope);
     let held = conversion.review.iter().map(|review| {
         format!(
@@ -860,7 +858,10 @@ fn repository_section(repository: &RepositoryInput) -> Option<((String, Vec<Stri
         .collect();
     (!lines.is_empty()).then(|| {
         let attention = repository.held_allow.len() + repository.malformed.len();
-        ((format!("repository {}", repository.label), lines), attention)
+        (
+            (format!("repository {}", repository.label), lines),
+            attention,
+        )
     })
 }
 
@@ -906,7 +907,10 @@ fn own_lists(scope: &ScopeInput) -> (Vec<String>, usize) {
             let warning = rule
                 .warning()
                 .map(|warning| format!("warning: {name} {}: {warning}", rule.as_str()));
-            (std::iter::once(listed).chain(warning).collect::<Vec<_>>(), 0)
+            (
+                std::iter::once(listed).chain(warning).collect::<Vec<_>>(),
+                0,
+            )
         }
         Err(error) => (
             vec![format!(

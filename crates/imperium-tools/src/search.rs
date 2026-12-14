@@ -69,9 +69,8 @@ fn notes_text(withheld: usize, stopped: bool, ignore_not_applied: bool) -> Strin
                  reading them; use read_file to have the user approve one]"
             )
         }),
-        stopped.then(|| {
-            format!("\n[stopped after {MAX_VISITED} entries: search a smaller folder]")
-        }),
+        stopped
+            .then(|| format!("\n[stopped after {MAX_VISITED} entries: search a smaller folder]")),
         ignore_not_applied.then(|| {
             "\n[ignore files were not applied: git is not available here, or this folder is not \
              in a git work tree; set include_ignored to search everything]"
@@ -380,7 +379,13 @@ fn page_hits(lines: &[&str], regex: &regex::Regex, scope: &Scope, page: &mut Pag
 /// Appends the lines around each of `hits` to `out` as `path:line:text` (and `path-line-text`
 /// context lines, with `--` between separate groups). Returns whether `out` grew past
 /// [`MAX_OUTPUT_CHARS`], which ends the output where it is.
-fn print_hits(out: &mut String, shown_path: &str, lines: &[&str], hits: &[usize], context: usize) -> bool {
+fn print_hits(
+    out: &mut String,
+    shown_path: &str,
+    lines: &[&str],
+    hits: &[usize],
+    context: usize,
+) -> bool {
     let mut last_printed: Option<usize> = None;
     for &hit in hits {
         let from = hit.saturating_sub(context);

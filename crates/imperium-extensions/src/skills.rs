@@ -393,8 +393,7 @@ fn read_skill(
         return;
     }
     // Reported only for a skill that is loaded, after the name check below.
-    let (disabled, disabled_problem) =
-        read_flag(&fields, "disable-model-invocation", false, &file);
+    let (disabled, disabled_problem) = read_flag(&fields, "disable-model-invocation", false, &file);
     let (user_invocable, invocable_problem) = read_flag(&fields, "user-invocable", true, &file);
     let model_invocable = !disabled;
     let flag_problems: Vec<String> = [disabled_problem, invocable_problem]
@@ -1187,8 +1186,14 @@ description: Second",
             std::collections::BTreeMap::from([("flag".to_string(), value.to_string())])
         };
         let file = Path::new("SKILL.md");
-        assert_eq!(read_flag(&fields("TRUE"), "flag", false, file), (true, None));
-        assert_eq!(read_flag(&fields(" false "), "flag", true, file), (false, None));
+        assert_eq!(
+            read_flag(&fields("TRUE"), "flag", false, file),
+            (true, None)
+        );
+        assert_eq!(
+            read_flag(&fields(" false "), "flag", true, file),
+            (false, None)
+        );
         assert_eq!(read_flag(&fields(""), "flag", true, file), (true, None));
         assert_eq!(read_flag(&fields("x"), "other", true, file), (true, None));
         let (value, problem) = read_flag(&fields("maybe"), "flag", true, file);

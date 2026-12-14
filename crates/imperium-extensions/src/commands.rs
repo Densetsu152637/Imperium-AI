@@ -27,8 +27,11 @@ pub fn discover(folders: &[(PathBuf, String, Option<String>)]) -> Vec<SlashComma
                 .ok()
                 .and_then(|text| front_matter(&text).0.get("description").cloned())
                 .unwrap_or_default();
-            let names = std::iter::once(name.clone())
-                .chain(namespace.as_ref().map(|namespace| format!("{namespace}:{name}")));
+            let names = std::iter::once(name.clone()).chain(
+                namespace
+                    .as_ref()
+                    .map(|namespace| format!("{namespace}:{name}")),
+            );
             for name in names {
                 if !commands.iter().any(|command| command.name == name) {
                     commands.push(SlashCommand {

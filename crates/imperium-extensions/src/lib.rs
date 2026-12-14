@@ -132,7 +132,10 @@ impl Extensions {
             )
         });
         let plugins_part = (!plugins.is_empty()).then(|| {
-            let lines: String = plugins.iter().map(|plugin| plugin_index_line(plugin)).collect();
+            let lines: String = plugins
+                .iter()
+                .map(|plugin| plugin_index_line(plugin))
+                .collect();
             format!(
                 "Plugins with tools that are not loaded yet. When a task needs one, call \
                  activate_plugin with its name; its tools are offered from then on.\n{lines}"
@@ -353,7 +356,8 @@ pub fn load_with_secrets(
     }
     notices.append(&mut skill_problems);
     agent_folders.push(AgentFolder::new(sources.config_dir.join("agents"), "user"));
-    let (project_agent_folders, agent_folder_notices) = project_agent_folders(project, project_trusted);
+    let (project_agent_folders, agent_folder_notices) =
+        project_agent_folders(project, project_trusted);
     agent_folders.extend(project_agent_folders);
     notices.extend(agent_folder_notices);
     let (agents, mut agent_notices) = agents::discover(&agent_folders);
@@ -373,9 +377,9 @@ pub fn load_with_secrets(
 /// anywhere on the machine, and a write by a file tool is judged by where the link leads, not by
 /// the name it was written under.
 fn project_folders(project: &Path, shown: [&str; 2]) -> (Vec<PathBuf>, Vec<String>) {
-    shown
-        .into_iter()
-        .fold((Vec::new(), Vec::new()), |(mut dirs, mut notices), shown| {
+    shown.into_iter().fold(
+        (Vec::new(), Vec::new()),
+        |(mut dirs, mut notices), shown| {
             let dir = project.join(shown);
             if !agents::is_linked_below(&dir, project) {
                 dirs.push(dir);
@@ -385,7 +389,8 @@ fn project_folders(project: &Path, shown: [&str; 2]) -> (Vec<PathBuf>, Vec<Strin
                 ));
             }
             (dirs, notices)
-        })
+        },
+    )
 }
 
 /// The project's agent folders to read, and what to tell the user about the rest: a folder

@@ -974,9 +974,11 @@ pub fn parse_hooks_json(
             }
         }
     }
-    skipped.extend(ignored_keys.into_iter().map(|key| {
-        format!("{origin}: the hook field {key} is not supported and is ignored")
-    }));
+    skipped.extend(
+        ignored_keys
+            .into_iter()
+            .map(|key| format!("{origin}: the hook field {key} is not supported and is ignored")),
+    );
     Ok((hooks, skipped))
 }
 

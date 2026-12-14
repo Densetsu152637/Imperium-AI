@@ -528,14 +528,19 @@ pub(crate) fn restore(
 
 /// Splits the outcomes of file operations into the paths that were done (as shown) and the
 /// errors of those that failed, each in order.
-fn shown_paths(results: impl Iterator<Item = Result<PathBuf, String>>) -> (Vec<String>, Vec<String>) {
-    results.fold((Vec::new(), Vec::new()), |(mut done, mut errors), result| {
-        match result {
-            Ok(full) => done.push(full.display().to_string()),
-            Err(error) => errors.push(error),
-        }
-        (done, errors)
-    })
+fn shown_paths(
+    results: impl Iterator<Item = Result<PathBuf, String>>,
+) -> (Vec<String>, Vec<String>) {
+    results.fold(
+        (Vec::new(), Vec::new()),
+        |(mut done, mut errors), result| {
+            match result {
+                Ok(full) => done.push(full.display().to_string()),
+                Err(error) => errors.push(error),
+            }
+            (done, errors)
+        },
+    )
 }
 
 /// A checkpoint's record, beside the session's journal.

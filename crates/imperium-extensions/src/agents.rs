@@ -323,7 +323,13 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
             // repeats, so this holds one value).
             "skills" => {
                 let listed = list_field("skills", value)?;
-                skills.extend(listed.into_iter().filter(|item| !skills.contains(item)));
+                // Fold so duplicates within `listed` are dropped too, as the old loop did.
+                skills = listed.into_iter().fold(skills, |mut acc, item| {
+                    if !acc.contains(&item) {
+                        acc.push(item);
+                    }
+                    acc
+                });
             }
             "harness" => harness = Some(harness_field(scalar(&key, value)?)?),
             "harness_settings" => harness_settings = settings_field(value)?,

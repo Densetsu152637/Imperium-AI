@@ -87,7 +87,10 @@ pub fn metadata_card(model: &LocalModel) -> String {
         (model.format == Format::NcmSafetensors)
             .then(|| "An NCM weight file (Princeps), served by ncm-server.".to_string()),
         list_line("Tags", &unique(about.tags.iter().chain(&readme.tags))),
-        list_line("Languages", &languages.iter().map(String::as_str).collect::<Vec<_>>()),
+        list_line(
+            "Languages",
+            &languages.iter().map(String::as_str).collect::<Vec<_>>(),
+        ),
         readme
             .base_model
             .as_ref()
@@ -116,12 +119,14 @@ fn list_line(label: &str, items: &[&str]) -> Option<String> {
 
 /// The texts without repeats, in the order first seen.
 fn unique<'a>(texts: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
-    texts.map(String::as_str).fold(Vec::new(), |mut seen, text| {
-        if !seen.contains(&text) {
-            seen.push(text);
-        }
-        seen
-    })
+    texts
+        .map(String::as_str)
+        .fold(Vec::new(), |mut seen, text| {
+            if !seen.contains(&text) {
+                seen.push(text);
+            }
+            seen
+        })
 }
 
 /// Who the model is: its name, size, fine-tune and repository.
@@ -435,7 +440,10 @@ mod tests {
     fn repeated_tags_are_listed_once_in_the_order_first_seen() {
         let tags = ["b".to_string(), "a".to_string(), "b".to_string()];
         assert_eq!(unique(tags.iter()), ["b", "a"]);
-        assert_eq!(list_line("Tags", &["b", "a"]).as_deref(), Some("Tags: b, a."));
+        assert_eq!(
+            list_line("Tags", &["b", "a"]).as_deref(),
+            Some("Tags: b, a.")
+        );
         assert_eq!(list_line("Tags", &[]), None);
     }
 
