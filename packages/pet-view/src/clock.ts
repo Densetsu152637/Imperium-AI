@@ -6,24 +6,24 @@ import type { PetStateInfo } from "@imperium/protocol";
 
 /** `pet.state` as a client receives it. `now_unix_ms` is the daemon's clock; older daemons omit it. */
 export type PetClockState = Pick<PetStateInfo, "durations" | "looping" | "since_unix_ms"> & {
-  now_unix_ms?: number;
+  now_unix_ms?: number | null;
 };
 
 export interface FramePosition {
   /** The frame to draw. */
   index: number;
-  /** True once a one-shot has shown its last frame for its full duration. A loop never finishes. */
+  /** True once a one-shot has shown its last frame for its full duration. A loop with timings never finishes; an animation with no duration is always finished (as in Rust). */
   finished: boolean;
 }
 
 /**
  * The frame showing at `nowMs` for an animation that started at `sinceMs`. A loop wraps; a
  * one-shot holds its last frame and reports `finished`. A `nowMs` before `sinceMs` (clock jitter)
- * shows the first frame. Zero-length durations are skipped; an empty or all-zero list is frame 0.
+ * shows the first frame. Zero-length durations are skipped; an empty or all-zero list is frame 0 and finished.
  */
 export function frameAt(durations: readonly number[], looping: boolean, sinceMs: number, nowMs: number): FramePosition {
   const total = durations.reduce((sum, d) => sum + Math.max(0, d), 0);
-  if (durations.length === 0 || total <= 0) return { index: 0, finished: !looping };
+  if (durations.length === 0 || total <= 0) return { index: 0, finished: true };
   const elapsed = Math.max(0, Math.floor(nowMs - sinceMs));
   if (!looping && elapsed >= total) return { index: durations.length - 1, finished: true };
   const t = looping ? elapsed % total : elapsed;
@@ -40,7 +40,7 @@ export function frameAt(durations: readonly number[], looping: boolean, sinceMs:
  * the daemon did not send `now_unix_ms` (an older daemon).
  */
 export function clockOffset(state: Pick<PetClockState, "now_unix_ms">, receivedAtMs: number): number | undefined {
-  return state.now_unix_ms === undefined ? undefined : state.now_unix_ms - receivedAtMs;
+  return state.now_unix_ms == null ? undefined : state.now_unix_ms - receivedAtMs;
 }
 
 /**

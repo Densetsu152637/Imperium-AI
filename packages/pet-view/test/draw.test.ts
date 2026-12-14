@@ -26,6 +26,9 @@ function recorder(): { ctx: DrawTarget<string>; log: unknown[] } {
       smoothing = v;
       log.push(["smoothing", v]);
     },
+    clearRect(...args) {
+      log.push(["clear", ...args]);
+    },
     drawImage(...args) {
       log.push(["draw", smoothing, ...args]);
     },
@@ -40,9 +43,25 @@ test("draw turns smoothing off before every draw and scales by nearest neighbour
   draw(ctx, strip, 2, 2);
   assert.deepEqual(log, [
     ["smoothing", false],
+    ["clear", 0, 0, 96, 96],
     ["draw", false, "strip", 32, 0, 32, 32, 0, 0, 96, 96],
     ["smoothing", true],
     ["smoothing", false],
+    ["clear", 0, 0, 64, 64],
     ["draw", false, "strip", 64, 0, 32, 32, 0, 0, 64, 64],
   ]);
+});
+
+test("cropRect gives whole pixels when the strip does not divide evenly, and survives NaN", () => {
+  assert.deepEqual(cropRect({ width: 100, height: 32, frames: 3 }, 2), { sx: 66, sy: 0, sw: 33, sh: 32 });
+  assert.deepEqual(cropRect({ width: 96, height: 32, frames: Number.NaN }, 0), { sx: 0, sy: 0, sw: 96, sh: 32 });
+  assert.deepEqual(cropRect(strip, Number.NaN), { sx: 0, sy: 0, sw: 32, sh: 32 });
+});
+
+test("draw rejects a scale that is not a finite number above zero", () => {
+  for (const scale of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const { ctx, log } = recorder();
+    assert.throws(() => draw(ctx, strip, 0, scale), RangeError);
+    assert.deepEqual(log, []);
+  }
 });

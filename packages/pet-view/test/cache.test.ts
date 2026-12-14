@@ -52,3 +52,13 @@ test("deletePet drops only that pet's strips", () => {
   assert.equal(cache.size, 1);
   assert.equal(cache.get("b", "idle"), 3);
 });
+
+test("overwriting an entry makes it the most recently used", () => {
+  const cache = new StripCache<number>(2);
+  cache.set("p", "one", 1);
+  cache.set("p", "two", 2);
+  cache.set("p", "one", 11);
+  cache.set("p", "three", 3);
+  assert.equal(cache.has("p", "two"), false);
+  assert.equal(cache.get("p", "one"), 11);
+});
