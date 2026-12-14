@@ -1,8 +1,14 @@
 name: Experimental
 
+# Each OS (Linux, Windows, macOS) builds and publishes on its own: its bundles go into the
+# version's pre-release as soon as they are built and CI's jobs for that OS passed on the same
+# commit, without waiting for the other OSes (docs/11-ci-cd.md, "Release channels").
 on:
   push:
     branches: [experimental]
+    # CI's documentation fast path (scripts/ci/detect.sh): Markdown under docs/ is in no bundle.
+    paths-ignore:
+      - "docs/**/*.md"
   workflow_dispatch:
 
 permissions:
@@ -23,22 +29,73 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The publish scripts' matrix, CI verdict, feed merge and pruning, on fixtures.
+      - name: Test the publish scripts
+        run: bash scripts/ci/test-experimental-publish.sh
       - id: prepare
         run: bash scripts/ci/experimental-prepare.sh
 
-  build:
+  # Waits for CI on the same commit while the bundles build, and says which OSes passed.
+  ci:
+    name: CI result
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      linux: ${{ steps.ci.outputs.linux }}
+      windows: ${{ steps.ci.outputs.windows }}
+      macos: ${{ steps.ci.outputs.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/ci-os-status.sh "$SHA"
+
+  build-linux:
     needs: prepare
     uses: ./.github/workflows/build.yml
     with:
       channel: experimental
       version: ${{ needs.prepare.outputs.version }}
       commit: ${{ needs.prepare.outputs.sha }}
+      os: linux
     secrets: inherit
 
-  publish:
-    needs: [prepare, build]
+  build-windows:
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+    with:
+      channel: experimental
+      version: ${{ needs.prepare.outputs.version }}
+      commit: ${{ needs.prepare.outputs.sha }}
+      os: windows
+    secrets: inherit
+
+  # Apple silicon only: a universal build compiles everything twice and was the slowest bundle.
+  # Intel Macs on the experimental channel stay on their last experimental build.
+  build-macos:
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+    with:
+      channel: experimental
+      version: ${{ needs.prepare.outputs.version }}
+      commit: ${{ needs.prepare.outputs.sha }}
+      os: macos
+      macos_target: arm64
+    secrets: inherit
+
+  publish-linux:
+    needs: [prepare, ci, build-linux]
+    if: needs.ci.outputs.linux == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
@@ -47,11 +104,55 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: imperium-*
+          pattern: imperium-experimental-linux-*
           path: dist
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
           SHA: ${{ needs.prepare.outputs.sha }}
-        run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA"
+        run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA" linux
+
+  publish-windows:
+    needs: [prepare, ci, build-windows]
+    if: needs.ci.outputs.windows == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: imperium-experimental-windows-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA" windows
+
+  publish-macos:
+    needs: [prepare, ci, build-macos]
+    if: needs.ci.outputs.macos == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: imperium-experimental-macos-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA" macos
