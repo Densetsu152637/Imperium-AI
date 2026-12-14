@@ -188,22 +188,24 @@ is `(owner's own pull request) && local runner || hosted label`.
 
 | Job | Local runner for an owner pull request | Stays hosted because |
 | --- | --- | --- |
-| `detect`, `docs`, `web`, `python`, `source` | `imperium-local` (Windows; the jobs set `shell: bash`) | |
-| `lint` | `imperium-local-linux` | |
-| `rust`: Windows leg | `imperium-local` | |
-| `rust`: Linux leg (ubuntu-22.04) | `imperium-local-linux` | the macOS leg: no macOS runner |
-| `script-worker`: Windows and ubuntu-22.04 legs | `imperium-local`, `imperium-local-linux` | the arm and macOS legs |
-| `limits`: Windows leg | `imperium-local` | the Linux leg needs a delegated cgroup subtree (sudo, systemd) and Docker; the macOS leg |
-| `python-cas`: Windows and Linux legs | `imperium-local`, `imperium-local-linux` | the macOS leg |
-| `workflows`, `deny`, `harnesses` | none | they run Docker-based actions (actionlint, cargo-deny) |
+| `docs`, `web`, `python`, `source` | `imperium-local` (Windows; the jobs set `shell: bash`) | |
+| `detect` | none | its scripts need `jq`, which the Windows runner does not have |
+| `lint` | none | installs Linux packages with apt (`install-linux-deps.sh`) |
+| `rust` | Windows leg: `imperium-local` | the Linux leg needs Landlock, Docker, bubblewrap, Chrome and the apt packages; the macOS leg |
+| `script-worker` | Windows leg: `imperium-local`; ubuntu-22.04 leg: `imperium-local-linux` | the arm and macOS legs |
+| `limits` | Windows leg: `imperium-local` | the Linux leg needs a delegated cgroup subtree (sudo, systemd) and Docker; the macOS leg |
+| `python-cas` | Windows leg: `imperium-local`; Linux leg: `imperium-local-linux` | the macOS leg |
+| `workflows`, `deny`, `harnesses` | none | Docker-based actions (actionlint, cargo-deny), Linux containers only |
 | `confine (ubuntu-24.04)`, `sandbox-noble`, `limits-dbus` | none | a specific Ubuntu image, AppArmor, systemd and D-Bus |
 | `presence-e2e`, `CI gate` | none | the OS presence check on all three systems; the required gate stays hosted |
-| `lookup-packs`, `skill-corpus`, `github-live`, `searxng-live` (lock) | `imperium-local-linux` | the OS matrices of `searxng-live` and the other workflows (`advisories`, `build`, `presence-live`) |
+| `lookup-packs` (real packs), `searxng-live` (lock) | `imperium-local-linux` | `skill-corpus`, `github-live` (apt packages), the `searxng-live` OS matrices, `advisories`, `build`, `presence-live` |
 
-The local runners need what the hosted images have: Git Bash first on the Windows PATH with
-`python3` (or `python`), `jq`, `gh` and `pnpm`; on the Linux runner passwordless `sudo` (the
-Linux dependency script uses apt), Docker, bubblewrap, Chrome and Landlock for the `rust` Linux leg,
-which requires them rather than skipping.
+`imperium-local` (the Windows runners) has Git Bash first on its PATH with `python3`, `gh`, `pnpm`,
+`node`, `uv`, `cargo` and `docker`, but no `jq`; jobs that need `jq` stay hosted until it is
+installed. `imperium-local-linux` (WSL2 Ubuntu 22.04) has gcc, curl, git, python3 and tar, and no
+make, pkg-config, unzip, libssl-dev, Docker, Chrome or bubblewrap: only jobs whose steps need
+nothing more are routed to it, and the Linux legs that install system packages or need those
+tools run hosted until the packages are installed.
 
 ### Presence end-to-end (`presence-e2e.yml`)
 

@@ -23,11 +23,8 @@ concurrency:
 
 jobs:
   detect:
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
-    defaults:
-      run:
-        shell: bash
     # checks and pull-requests: base-green.sh reads the CI gate of the commit a docs-only change
     # branched from, or of the pull request that produced it (read only).
     permissions:
@@ -134,7 +131,7 @@ jobs:
   lint:
     needs: detect
     if: github.event_name == 'pull_request' && needs.detect.outputs.rust_affected == 'true' && needs.detect.outputs.code != 'false'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || 'ubuntu-22.04' }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -158,7 +155,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os == 'ubuntu-22.04' && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || matrix.os) || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
     timeout-minutes: 70
     steps:
       # The hosted Linux runner's disk fills during the workspace build ("No space left on
