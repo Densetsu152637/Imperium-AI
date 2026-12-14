@@ -37,6 +37,12 @@ pub(super) fn stat_one(
             stat.exists = true;
             return Ok(stat);
         }
+        // Refused as a file (a mount point, a reparse point, one that cannot be opened): it is
+        // there, and nothing about it is reported. The other files of the call still answer.
+        Err(FilesError::Open(_)) => {
+            stat.exists = true;
+            return Ok(stat);
+        }
         Err(error) => return Err(error),
     };
     let (Some(file), Some(meta)) = (opened.file.as_mut(), opened.meta.as_ref()) else {

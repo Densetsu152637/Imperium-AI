@@ -164,10 +164,16 @@ pub(super) fn open(root: &Dir, canonical: &Path, names: &[&str]) -> Result<Opene
             final_path
         };
         #[cfg(windows)]
-        if let Ok(std_file) = file.try_clone().map(File::into_std)
-            && let Ok(found) = std_file.metadata()
         {
             use std::os::windows::fs::MetadataExt;
+            // Fails closed: a file whose attributes cannot be read is not shown.
+            let found = file
+                .try_clone()
+                .map(File::into_std)
+                .and_then(|std_file| std_file.metadata())
+                .map_err(|error| {
+                    FilesError::Open(format!("the file's attributes could not be read: {error}"))
+                })?;
             if is_reparse_point(found.file_attributes()) {
                 return Err(FilesError::Open(
                     "the file is a reparse point (a link, a cloud placeholder); it is not shown"

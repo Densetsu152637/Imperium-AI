@@ -1805,3 +1805,56 @@ async fn a_file_bind_mount_on_the_same_file_system_is_refused() {
     }
     assert!(refused.is_err(), "a mount point was read");
 }
+
+/// A file the open refuses (here one that cannot be opened) is answered as there with nothing
+/// reported, and the other files of the call still answer.
+#[tokio::test]
+async fn a_refused_file_does_not_fail_the_rest_of_a_stat_batch() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    fs::write(
+        project.join("fine.txt"),
+        "ok
+",
+    )
+    .unwrap();
+    fs::write(
+        project.join("locked.txt"),
+        "x
+",
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(project.join("locked.txt"))
+            .unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(project.join("locked.txt"), fs::Permissions::from_mode(0)).unwrap();
+        if fs::File::open(project.join("locked.txt")).is_ok() {
+            eprintln!("skipped: permissions do not apply here (running as root)");
+            return;
+        }
+    }
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    let found = daemon
+        .files_stat(stat_params(
+            &session,
+            &["fine.txt", "locked.txt", "gone.txt"],
+            false,
+        ))
+        .await
+        .unwrap();
+    assert!(found.files[0].exists && found.files[0].size == Some(3));
+    assert!(
+        found.files[1].exists && found.files[1].size.is_none() && found.files[1].file_id.is_none()
+    );
+    assert!(!found.files[2].exists);
+}
