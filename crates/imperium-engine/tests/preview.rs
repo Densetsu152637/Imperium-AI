@@ -444,10 +444,12 @@ async fn a_small_window_is_not_made_to_load_required_context_that_cannot_fit() {
     )
     .await;
     let turn = run(&session, PermissionDecision::Allow).await;
+    // The preview ran (one result, a success) and was not held back for context.
+    assert_eq!(turn.results.len(), 1, "{turn:?}");
+    let (ok, output) = &turn.results[0];
+    assert!(*ok, "{turn:?}");
     assert!(
-        turn.results
-            .iter()
-            .all(|(_, output)| !output.contains("load the required context first")),
+        !output.contains("load the required context first"),
         "{turn:?}"
     );
 }

@@ -304,6 +304,16 @@ workflow, so it does not depend on the agent's own model.
   the compacted conversation (the summary's message holds them after the summary), once per
   path; the compactor also keeps them out of the text it asks a model to summarise, and they
   do not count as user turns when a manual compaction keeps the last turns.
+- **When a summary cannot be had:** a failed compaction does not leave the conversation to
+  overflow. Old tool results of any tool, oldest first, are replaced by stubs naming the call
+  (the calls, the system prompt, the first brief, pinned workflow context and the recent turns
+  stay) until the conversation is estimated at 80% of the compaction trigger, with a notice. The
+  reported prompt size is lowered by what was freed rather than discarded, so the next estimate
+  is not inflated.
+- **Oversize refusal:** past 90% of a model's known window the same trimming runs down to 80%
+  before each request. A request still estimated over the window is never sent: the turn fails
+  with the reason (start a new session or use a larger window) and the model receives no
+  request.
 
 ### Instruction files met while exploring
 

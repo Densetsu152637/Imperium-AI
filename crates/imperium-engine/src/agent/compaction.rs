@@ -140,7 +140,9 @@ impl Agent {
                 *content = result.stub.clone();
             }
         }
-        self.last_reported = None;
+        // The reported size still stands, less what was freed: the next estimate is not left to
+        // the heuristic, which would count the whole conversation again.
+        self.last_reported = reported_after_trim(self.last_reported, freed);
         self.last_call = None;
         self.checkpoint();
         self.emit(SessionEvent::Notice {
@@ -681,5 +683,23 @@ impl Agent {
         };
         let estimate = request.estimate();
         (estimate > 0).then(|| (prompt_tokens as f64 / estimate as f64).clamp(0.5, 3.0))
+    }
+}
+
+/// The last reported prompt size after `freed` tokens of results became stubs: the messages it
+/// covers keep their positions, so it stays valid, less what was freed. None stays None.
+fn reported_after_trim(reported: Option<(usize, u64)>, freed: u64) -> Option<(usize, u64)> {
+    reported.map(|(covered, prompt)| (covered, prompt.saturating_sub(freed)))
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::reported_after_trim;
+
+    #[test]
+    fn a_trim_lowers_the_reported_size_by_what_it_freed_instead_of_dropping_it() {
+        assert_eq!(reported_after_trim(Some((12, 9_000)), 2_500), Some((12, 6_500)));
+        assert_eq!(reported_after_trim(Some((12, 1_000)), 2_500), Some((12, 0)));
+        assert_eq!(reported_after_trim(None, 2_500), None);
     }
 }
