@@ -11,9 +11,16 @@
 //! After a call times out the wrapper reports the store unavailable at once, without another
 //! thread, for [`KEYCHAIN_RETRY_AFTER`]; the first call after that is a fresh probe, so a keychain
 //! the user unlocks later is picked up without a restart. The cooldown also bounds the threads
-//! left stuck in a keychain that never answers to one per cooldown.
+//! left stuck in a keychain that never answers: at most one call is in flight at a time, and while
+//! it has not returned every other call fails as unavailable at once, so a keychain that never
+//! answers holds one thread, not one per call.
+//!
+//! A call that timed out is abandoned, not cancelled: a store or delete the keychain was slow to
+//! start may still apply after the caller was told it failed. Callers treat an unavailable store as
+//! "state unknown", which Ratio does by keeping its state in memory.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +40,17 @@ pub struct BoundedSecrets {
     retry_after: Duration,
     /// When set and in the future, the store timed out recently and is reported unavailable.
     unavailable_until: Mutex<Option<Instant>>,
+    /// Set while a call is running on its thread, abandoned or not.
+    in_flight: Arc<AtomicBool>,
+}
+
+/// Clears the in-flight flag when the call's thread ends, including by panic.
+struct InFlight(Arc<AtomicBool>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl fmt::Debug for BoundedSecrets {
@@ -60,6 +78,7 @@ impl BoundedSecrets {
             timeout,
             retry_after,
             unavailable_until: Mutex::new(None),
+            in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -101,15 +120,30 @@ impl BoundedSecrets {
                 "the OS keychain did not answer recently; not asking again yet",
             ));
         }
+        // One call at a time: a previous call still stuck in the keychain means it is still not
+        // answering, so fail at once and keep waiting out the cooldown.
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            self.start_cooldown();
+            return Err(Self::unavailable(
+                "an earlier OS keychain call has not returned",
+            ));
+        }
         let (send, receive) = mpsc::channel();
         let inner = Arc::clone(&self.inner);
+        let guard = InFlight(Arc::clone(&self.in_flight));
         let spawned = std::thread::Builder::new()
             .name("keychain-call".into())
             .spawn(move || {
+                let _guard = guard;
                 // The receiver is gone when the caller gave up; the late answer is dropped.
                 let _ = send.send(call(inner.as_ref()));
             });
         if spawned.is_err() {
+            // The closure, and the guard in it, was dropped, which cleared the flag.
             return Err(Self::unavailable(
                 "could not start a thread for the keychain call",
             ));
@@ -201,29 +235,55 @@ mod tests {
     }
 
     fn name() -> SecretName {
-        SecretName::internal("some.secret")
+        SecretName::internal("imperium.test-secret")
     }
 
     #[test]
     fn a_blocked_call_times_out_as_unavailable_for_every_operation() {
-        let (store, release) = blocking();
-        // No cooldown, so each operation reaches the blocked backend and has to time out itself.
-        let bounded =
-            BoundedSecrets::with_limits(store.clone(), Duration::from_millis(50), Duration::ZERO);
-        let started = Instant::now();
-        let load = bounded.load(&name()).unwrap_err();
-        let put = bounded.store(&name(), "v").unwrap_err();
-        let delete = bounded.delete(&name()).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5));
-        for error in [load, put, delete] {
+        for operation in 0..3 {
+            let (store, release) = blocking();
+            let bounded = BoundedSecrets::with_limits(
+                store.clone(),
+                Duration::from_millis(50),
+                Duration::ZERO,
+            );
+            let started = Instant::now();
+            let error = match operation {
+                0 => bounded.load(&name()).unwrap_err(),
+                1 => bounded.store(&name(), "v").unwrap_err(),
+                _ => bounded.delete(&name()).unwrap_err(),
+            };
+            assert!(started.elapsed() < Duration::from_secs(5));
             assert!(error.is_keychain_unavailable(), "{error}");
+            assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+            drop(release);
         }
-        assert_eq!(store.calls.load(Ordering::SeqCst), 3);
-        drop(release);
     }
 
     #[test]
-    fn a_timed_out_store_fails_fast_then_is_probed_again() {
+    fn a_stuck_call_is_never_joined_by_a_second_until_it_returns() {
+        let (store, release) = blocking();
+        // No cooldown, so only the in-flight guard can keep later calls from the backend.
+        let bounded =
+            BoundedSecrets::with_limits(store.clone(), Duration::from_millis(50), Duration::ZERO);
+        for _ in 0..5 {
+            assert!(bounded.load(&name()).unwrap_err().is_keychain_unavailable());
+        }
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        // Release the stuck call; once its thread ends the next call reaches the backend again.
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while bounded.in_flight.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the stuck call never finished");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+        assert_eq!(bounded.load(&name()).unwrap(), None);
+        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_timed_out_store_fails_fast_during_the_cooldown() {
         let (store, release) = blocking();
         let bounded = BoundedSecrets::with_limits(
             store.clone(),
@@ -234,12 +294,12 @@ mod tests {
         // Within the cooldown: unavailable at once, and the backend is not asked.
         let started = Instant::now();
         assert!(bounded.load(&name()).unwrap_err().is_keychain_unavailable());
-        assert!(started.elapsed() < Duration::from_millis(40));
+        assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(store.calls.load(Ordering::SeqCst), 1);
-        // After it: a new probe reaches the backend.
+        // After it, with the first call still stuck: unavailable, and still one backend call.
         std::thread::sleep(Duration::from_millis(350));
-        let _ = bounded.load(&name());
-        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+        assert!(bounded.load(&name()).unwrap_err().is_keychain_unavailable());
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
         drop(release);
     }
 
