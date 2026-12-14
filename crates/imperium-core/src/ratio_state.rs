@@ -45,22 +45,64 @@ fn head_name(session: &str, agent: &str) -> Result<SecretName, String> {
     ))
 }
 
+/// Why the secret store gave no Ratio key.
+#[derive(Debug)]
+pub struct KeyError {
+    message: String,
+    unavailable: bool,
+}
+
+impl KeyError {
+    fn other(message: impl Into<String>) -> KeyError {
+        KeyError {
+            message: message.into(),
+            unavailable: false,
+        }
+    }
+
+    /// Whether the store itself is unusable here (no Secret Service on headless Linux, a
+    /// locked keychain), as opposed to holding a malformed key.
+    pub fn is_store_unavailable(&self) -> bool {
+        self.unavailable
+    }
+}
+
+impl From<imperium_config::SecretError> for KeyError {
+    fn from(error: imperium_config::SecretError) -> KeyError {
+        KeyError {
+            unavailable: error.is_keychain_unavailable(),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<KeyError> for String {
+    fn from(error: KeyError) -> String {
+        error.message
+    }
+}
+
 /// The session's keys: its secret key from the secret store, made (from the operating system's
 /// generator) and stored there on first use.
 ///
 /// # Errors
 ///
 /// When the secret store cannot be read or written, or holds a malformed key.
-pub fn session_keys(secrets: &dyn SecretStore, session: &str) -> Result<Keys, String> {
-    let name = key_name(session)?;
-    if let Some(stored) = secrets.load(&name).map_err(|e| e.to_string())? {
-        let bytes = decode_hex(&stored).ok_or("the session's Ratio key is malformed")?;
+pub fn session_keys(secrets: &dyn SecretStore, session: &str) -> Result<Keys, KeyError> {
+    let name = key_name(session).map_err(KeyError::other)?;
+    if let Some(stored) = secrets.load(&name)? {
+        let bytes = decode_hex(&stored)
+            .ok_or_else(|| KeyError::other("the session's Ratio key is malformed"))?;
         return Ok(Keys::derive(&bytes).with_user_tape(&user_tape_key(secrets)?));
     }
-    let (key, keys) = Keys::fresh()?;
-    secrets
-        .store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))
-        .map_err(|e| e.to_string())?;
+    let (key, keys) = Keys::fresh().map_err(KeyError::other)?;
+    secrets.store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))?;
     Ok(keys.with_user_tape(&user_tape_key(secrets)?))
 }
 
@@ -75,17 +117,17 @@ const TAPE_KEY: &str = "imperium.ratio.tape-key";
 /// # Errors
 ///
 /// When the secret store cannot be read or written, or holds a malformed key.
-pub fn user_tape_key(secrets: &dyn SecretStore) -> Result<[u8; 32], String> {
+pub fn user_tape_key(secrets: &dyn SecretStore) -> Result<[u8; 32], KeyError> {
     // The first use creates the key: one creator at a time in this process, and the key read
     // back after it is stored, so a creator in another process that stored first wins and every
     // tape digests under the one key that stayed.
     static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let name = secret(TAPE_KEY.to_owned())?;
-    let read = || -> Result<Option<[u8; 32]>, String> {
-        match secrets.load(&name).map_err(|e| e.to_string())? {
+    let name = secret(TAPE_KEY.to_owned()).map_err(KeyError::other)?;
+    let read = || -> Result<Option<[u8; 32]>, KeyError> {
+        match secrets.load(&name)? {
             Some(stored) => decode_hex(&stored)
                 .map(Some)
-                .ok_or_else(|| "the Ratio tape key is malformed".to_owned()),
+                .ok_or_else(|| KeyError::other("the Ratio tape key is malformed")),
             None => Ok(None),
         }
     };
@@ -98,10 +140,8 @@ pub fn user_tape_key(secrets: &dyn SecretStore) -> Result<[u8; 32], String> {
     if let Some(key) = read()? {
         return Ok(key);
     }
-    let (key, _) = Keys::fresh()?;
-    secrets
-        .store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))
-        .map_err(|e| e.to_string())?;
+    let (key, _) = Keys::fresh().map_err(KeyError::other)?;
+    secrets.store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))?;
     Ok(read()?.unwrap_or(key))
 }
 
@@ -205,6 +245,28 @@ mod tests {
         assert_ne!(part("A"), part("a"));
         assert_ne!(part("_61"), part("a"));
         assert!(part("a-b").starts_with('_'));
+    }
+
+    /// A host with no Secret Service (headless Linux) is reported as an unavailable store, so a
+    /// session start falls back to in-memory Ratio state; a malformed key is not.
+    #[test]
+    fn an_unavailable_store_is_told_from_a_bad_key() {
+        let none = imperium_config::UnavailableSecrets;
+        assert!(
+            session_keys(&none, "s1")
+                .unwrap_err()
+                .is_store_unavailable()
+        );
+        assert!(user_tape_key(&none).unwrap_err().is_store_unavailable());
+        let secrets = MemorySecrets::new();
+        secrets
+            .store(&key_name("s1").unwrap(), "not a key")
+            .unwrap();
+        assert!(
+            !session_keys(&secrets, "s1")
+                .unwrap_err()
+                .is_store_unavailable()
+        );
     }
 
     #[test]
