@@ -59,7 +59,7 @@ requests are read from the session's event history (`session.subscribe`), and a 
 
 | Tool | What it does |
 | ---- | ------------ |
-| `list_environments` | The environments (id, name, folders, runtime). |
+| `list_environments` | The environments (id, name, folders, runtime, `temporary`). |
 | `list_sessions` | Sessions with status, model and environment; filter by `environment`, `include_archived`. |
 | `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `harness`) and, with `prompt`, sends the first message. `harness` is the loop the root agent runs: `native`, a harness profile (`consul`) or a Ratio package that `harness.offered` lists ([selecting a harness](03-agent-engine.md#ratio-harness-selection-implemented)); a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and a Ratio harness needs `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders and a `cursor`, and `warnings` when the daemon changed something (no caller key, say). With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
 | `send_message` | Sends `text` to a session: it starts a turn when idle and queues otherwise (`steer` joins the running turn). Returns a `cursor`; `wait_timeout_s` waits as above. |
@@ -70,7 +70,8 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. Allowing is refused for a session this harness did not start. |
 | `answer_questions` | Answers an `ask_user` batch, one string per question. |
 | `stop_session` | Stops a session's work (`session.control` `stop`); it can be messaged again. |
-| `create_environment` | Creates an environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
+| `end_session` | Finishes a task: archives a session this connection started (`session.control` `archive`). When it was the last live session in a [temporary environment](14-projects-and-automation.md#temporary-environments) the daemon deletes the environment's record (never its folders); the result says `environment_removed`. |
+| `create_environment` | Creates a temporary environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
 | `list_session_files` | Lists a folder of a session this connection started (`session_id`, `root?`, `path?`). |
 | `read_session_file` | Reads a text file of a session this connection started (`session_id`, `path`, `root?`, `max_bytes?`), framed as untrusted. |
 | `hardware_info` | GPUs, RAM, the memory local models may use, free space for downloads, the llama.cpp runtime. |
@@ -195,8 +196,14 @@ apply. Reading tools are always offered. The two that spend bandwidth or disk:
 
 ### Environments and session files
 
-`create_environment` makes an environment over `environments.create` (`name`, `folders` that
-exist). Environments keep no model of their own: a `model` given here is remembered by this
+`create_environment` makes a temporary environment over `environments.create` (`name`, `folders`
+that exist, `temporary: true`). `start_session` with `project_dir` likewise makes a temporary
+environment unless one already has the folder. A task's environment is not a permanent entry in
+the user's list: call `end_session` when the agent is done, and the daemon deletes the
+environment with its last session (and at its next start, when the harness never got to; see
+[temporary environments](14-projects-and-automation.md#temporary-environments)). Only the record
+goes: folders and files stay. An environment the user made, found by name, id or folder, is used
+as it is and never deleted. Environments keep no model of their own: a `model` given here is remembered by this
 connection and used by `start_session` in that environment when no model is given.
 
 `list_session_files` and `read_session_file` read through the daemon's read-only `files.list`
@@ -251,6 +258,7 @@ Both flows are driven by Claude Code calling the tools; the results are JSON.
    (in the environment's folders) before trusting the result. `send_message` continues the same
    session with feedback.
 6. `stop_session` ends work that has gone wrong.
+7. `end_session` when the task is finished, so a temporary environment made for it is deleted.
 
 ### Smoke-test an agent capability
 

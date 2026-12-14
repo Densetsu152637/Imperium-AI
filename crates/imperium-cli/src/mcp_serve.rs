@@ -821,7 +821,10 @@ fn initialize(params: &Value, bridge: Option<&Bridge>) -> Value {
         "capabilities": {"tools": {}},
         "serverInfo": {"name": "imperium", "version": env!("CARGO_PKG_VERSION")},
         "instructions": "Drives the running Imperium daemon. Start a session in an environment \
-            with start_session, follow it with wait_for_turn (a timeout is not a failure: call \
+            with start_session (an environment it makes for a project_dir, or that \
+            create_environment makes, is temporary: call end_session when the task is \
+            finished and the daemon deletes it, only its record and never the folders, with the \
+            last session in it; the user's own environments stay), follow it with wait_for_turn (a timeout is not a failure: call \
             again with the returned cursor), read what it did with get_tool_log and \
             get_transcript, and answer its permission requests yourself with respond_permission, \
             vetting each one against your own rules as you would a subagent's: nothing is \
@@ -872,6 +875,7 @@ async fn run_tool(
         "respond_permission" => respond_permission(hub, args).await,
         "answer_questions" => answer_questions(hub, args).await,
         "stop_session" => stop_session(hub, args).await,
+        "end_session" => end_session(hub, args).await,
         other => {
             if let Some(result) = models::run(hub, other, args).await {
                 return result;
@@ -1037,7 +1041,12 @@ async fn list_environments(hub: &Hub) -> Result<Value, String> {
         .as_array()
         .map(|all| {
             all.iter()
-                .map(|env| pick(env, &["id", "name", "folders", "builtin", "runtime"]))
+                .map(|env| {
+                    pick(
+                        env,
+                        &["id", "name", "folders", "builtin", "runtime", "temporary"],
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1112,6 +1121,9 @@ async fn start_session(
         }
         (None, Some(dir)) => {
             params.insert("project_dir".into(), json!(dir));
+            // An environment made for the folder lasts only as long as the agent's task; one
+            // that already has the folder is the user's and stays.
+            params.insert("temporary_environment".into(), json!(true));
         }
         (None, None) => {}
     }
@@ -1719,6 +1731,48 @@ async fn answer_questions(hub: &Hub, args: &Value) -> Result<Value, String> {
     Ok(json!({"session_id": session_id, "request_id": request_id, "answered": answers.len()}))
 }
 
+/// Ends a task: archives a session this connection started, and the daemon deletes the
+/// temporary environment it was in when no other session is left in it.
+async fn end_session(hub: &Hub, args: &Value) -> Result<Value, String> {
+    let session_id = required(args, "session_id")?;
+    let started = hub
+        .started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(session_id);
+    if !started {
+        return Err(format!(
+            "session {session_id} was not started by this MCP connection; only the connection \
+             that started a session ends it"
+        ));
+    }
+    let listed = hub.call("session.list", json!({})).await?;
+    let environment = listed["sessions"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|session| session["session_id"].as_str() == Some(session_id))
+        })
+        .and_then(|session| session["environment_id"].as_str())
+        .map(str::to_string);
+    hub.call(
+        "session.control",
+        json!({"session_id": session_id, "action": "archive"}),
+    )
+    .await?;
+    let mut result = json!({"session_id": session_id, "ended": true});
+    if let Some(environment) = environment {
+        let after = hub.call("environments.list", json!({})).await?;
+        let kept = after["environments"].as_array().is_some_and(|all| {
+            all.iter()
+                .any(|env| env["id"].as_str() == Some(environment.as_str()))
+        });
+        result["environment_id"] = json!(environment);
+        result["environment_removed"] = json!(!kept);
+    }
+    Ok(result)
+}
+
 async fn stop_session(hub: &Hub, args: &Value) -> Result<Value, String> {
     let session_id = required(args, "session_id")?;
     hub.call(
@@ -2016,7 +2070,7 @@ fn tools() -> Vec<Value> {
             "Start an Imperium agent session in an environment (or a project folder) and optionally give it a first prompt. The agent runs under the daemon's own permission rules: anything it needs approval for waits for respond_permission.",
             json!({
                 "environment": {"type": "string", "description": "Environment name or id; where the agent works. Give this or project_dir; with neither, the Home environment."},
-                "project_dir": {"type": "string", "description": "Absolute folder to work in (its environment is made if needed)."},
+                "project_dir": {"type": "string", "description": "Absolute folder to work in. When no environment has it, a temporary one is made, deleted by end_session; an existing environment is used as it is and kept."},
                 "prompt": {"type": "string", "description": "The first message; the agent starts on it at once."},
                 "model": {"type": "string", "description": "A model table id or <endpoint>:<model>; the daemon's default when left out. The runtime is the environment's."},
                 "subfolder": {"type": "string", "description": "Narrow the session to this folder inside the environment."},
@@ -2097,6 +2151,12 @@ fn tools() -> Vec<Value> {
         tool(
             "stop_session",
             "Stop a session's work now (the session stays and can be messaged again).",
+            json!({"session_id": session}),
+            &["session_id"],
+        ),
+        tool(
+            "end_session",
+            "Finish a task: archive a session you started (its history stays, listed as archived). When it was the last session in a temporary environment (one start_session made for a project_dir, or create_environment made), the daemon deletes that environment's record; your folders and files are never touched. Call this when the agent has done its task.",
             json!({"session_id": session}),
             &["session_id"],
         ),

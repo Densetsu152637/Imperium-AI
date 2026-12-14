@@ -288,6 +288,10 @@ impl DaemonState {
         // hold up every other change to the working folders.
         if let Some(idle) = idle {
             self.clean_worktrees_after_archive(id, idle);
+            // Its last session archived, a temporary environment has served its task.
+            if let Some(environment) = &summary.environment_id {
+                self.sweep_temporary_environment(environment);
+            }
         }
         Ok(summary)
     }

@@ -26,7 +26,7 @@ RPC:
 | `environments.remove_folder` | `{ id, folder }` | `EnvironmentInfo` |
 
 `EnvironmentInfo` is `{ id, name, icon, color, folders, pinned, runtime, agents, persistent_agent
-(deprecated), agent_session_id (deprecated), pet, project_worktrees, worktree_dir, builtin, plugins }`, where `plugins` is `{ enabled, disabled, dismissed_suggestions, muted_suggestion_sources }`, lists of plugin names the environment turns on or off for its sessions (set by `plugins.set_enabled` with `environment`; the last two are the offers the user dismissed and the canonical project folders whose offers are muted, set by `plugins.dismiss_suggestion`; see [06](06-extensibility.md#plugin-marketplaces)), `builtin` marks [Home](#home-implemented), `project_worktrees` (on unless turned off) and `worktree_dir` (the environment's own worktrees folder, or null for the global one)
+(deprecated), agent_session_id (deprecated), pet, project_worktrees, worktree_dir, builtin, plugins, temporary }`, where `plugins` is `{ enabled, disabled, dismissed_suggestions, muted_suggestion_sources }`, lists of plugin names the environment turns on or off for its sessions (set by `plugins.set_enabled` with `environment`; the last two are the offers the user dismissed and the canonical project folders whose offers are muted, set by `plugins.dismiss_suggestion`; see [06](06-extensibility.md#plugin-marketplaces)), `builtin` marks [Home](#home-implemented), `project_worktrees` (on unless turned off) and `worktree_dir` (the environment's own worktrees folder, or null for the global one)
 opens the folders' [git worktrees](#worktrees) to its sessions, and `pet` is the environment's default pet (an installed pet's id) for the
 [nursery](16-pets.md#imperium-nursery), or none to let the nursery decide; folders first-to-last with the working directory first; pinned environments are listed first by clients. Every change is announced to all clients as `environments.changed`
 (the full list). `session.create` takes `environment_id`; `project_dir` still works and maps to
@@ -41,6 +41,29 @@ From the command line: `imperium env list`, `imperium env create <name> [folder.
 [--host H]`, `imperium env test <env>`, `imperium env agent list|add|set|rm`
 ([persistent agents](#persistent-agents-implemented)), and
 `imperium chat --env <name|id> [--worktree [BRANCH]]`.
+
+### Temporary environments (implemented)
+
+An agent started through the [MCP harness](20-claude-harness.md) does not leave an environment
+in the user's list. An environment the harness makes (`start_session` with `project_dir` when no
+environment has that folder first, which sends `session.create` `temporary_environment`, or
+`create_environment`, which sends `environments.create` `temporary`) is marked `temporary: true`
+in `environments.json`, and `environments.list` shows the flag so a client can hide or badge it
+(protocol 0.110).
+
+The daemon deletes a temporary environment when no session in it is left that is neither archived
+nor deleted: when its last session is archived (`session.control` `archive`, the harness's
+`end_session`, the idle auto-archive) or deleted, and, for a daemon that ended first, once at
+start after sessions resume (`DaemonState::sweep_temporary_environments`). A saved session that
+was not resumed still counts as live. A session that fails to start in an environment made for
+it takes the environment with it.
+
+Deleting one removes only the record (`environments.json`): the folders, their files, and any git
+worktree are never touched, as with `environments.delete`. The built-in Home environment, an
+environment the user made, and one with a persistent agent are never deleted automatically.
+Using an existing environment, by id, name or its folder, does not make it temporary, and
+`environments.update` cannot make an environment temporary after the fact; `temporary: false`
+keeps one for good. An archived session's record stays, naming an environment that is gone.
 
 ### Runtimes (implemented)
 

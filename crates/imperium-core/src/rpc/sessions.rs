@@ -756,9 +756,17 @@ impl Connection {
         let created = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.create_in_environment(env, model, options()),
             // A bare folder: the environment it is the working directory of, made if needed.
-            (None, Some(dir)) => match self.state.environments().for_folder(dir) {
-                Ok(env) => {
+            (None, Some(dir)) => match self
+                .state
+                .environments()
+                .for_folder_marked(dir, params.temporary_environment == Some(true))
+            {
+                Ok((env, made)) => {
                     let created = self.state.create_in_environment(&env.id, model, options());
+                    // A temporary environment made for a session that did not start is not left.
+                    if made && created.is_err() {
+                        self.state.sweep_temporary_environment(&env.id);
+                    }
                     self.state.announce_environments();
                     created
                 }

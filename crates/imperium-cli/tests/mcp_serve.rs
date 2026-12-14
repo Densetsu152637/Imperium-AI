@@ -2496,3 +2496,195 @@ async fn on_a_server_the_harness_allows_without_a_caller_key() {
     assert_eq!(waited["outcome"], "completed", "{waited}");
     assert!(project.path().join("report.txt").exists());
 }
+
+// Temporary environments (protocol 0.110) ----------------------------------------------------
+
+/// A folder with one file in it, to show a task's end leaves the user's files alone.
+fn folder_with_a_file() -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("notes.txt"), "mine\n").unwrap();
+    folder
+}
+
+fn folder_untouched(folder: &tempfile::TempDir) {
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+}
+
+async fn idle_daemon() -> (DaemonEndpoint, tempfile::TempDir) {
+    let data = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with(
+        &CONFIG.replace("{URL}", "http://127.0.0.1:9/v1"),
+        data.path(),
+    ))
+    .await;
+    (endpoint, data)
+}
+
+async fn environment_ids(harness: &mut Harness) -> Vec<String> {
+    harness.ok("list_environments", json!({})).await["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|env| env["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn ending_a_project_dir_task_deletes_the_temporary_environment_it_made() {
+    let project = folder_with_a_file();
+    let (endpoint, _data) = idle_daemon().await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let listed = harness.request("tools/list", json!({})).await;
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "end_session")
+    );
+
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy()}),
+        )
+        .await;
+    let environment = started["environment_id"].as_str().unwrap().to_string();
+    let listed = harness.ok("list_environments", json!({})).await;
+    let made = listed["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|env| env["id"] == environment.as_str())
+        .expect("listed while the task runs");
+    assert_eq!(made["temporary"], true, "{made}");
+
+    let ended = harness
+        .ok("end_session", json!({"session_id": started["session_id"]}))
+        .await;
+    assert_eq!(ended["ended"], true, "{ended}");
+    assert_eq!(ended["environment_removed"], true, "{ended}");
+    assert!(
+        !environment_ids(&mut harness).await.contains(&environment),
+        "the temporary environment is gone"
+    );
+    // The session is archived, not forgotten.
+    let sessions = harness
+        .ok("list_sessions", json!({"include_archived": true}))
+        .await;
+    assert!(
+        sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_id"] == started["session_id"])
+    );
+    folder_untouched(&project);
+}
+
+#[tokio::test]
+async fn an_environment_with_another_live_session_outlives_the_first_to_end() {
+    let project = folder_with_a_file();
+    let (endpoint, _data) = idle_daemon().await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let created = harness
+        .ok(
+            "create_environment",
+            json!({"name": "Task", "folders": [project.path().to_string_lossy()]}),
+        )
+        .await;
+    assert_eq!(created["temporary"], true, "{created}");
+    let first = harness
+        .ok("start_session", json!({"environment": "Task"}))
+        .await;
+    let second = harness
+        .ok("start_session", json!({"environment": "Task"}))
+        .await;
+    let ended = harness
+        .ok("end_session", json!({"session_id": first["session_id"]}))
+        .await;
+    assert_eq!(ended["environment_removed"], false, "{ended}");
+    assert!(
+        environment_ids(&mut harness)
+            .await
+            .contains(&created["id"].as_str().unwrap().to_string())
+    );
+    let ended = harness
+        .ok("end_session", json!({"session_id": second["session_id"]}))
+        .await;
+    assert_eq!(ended["environment_removed"], true, "{ended}");
+    assert!(
+        !environment_ids(&mut harness)
+            .await
+            .contains(&created["id"].as_str().unwrap().to_string())
+    );
+    folder_untouched(&project);
+}
+
+#[tokio::test]
+async fn an_environment_the_user_made_is_never_removed_by_ending_a_task() {
+    use imperium_protocol::methods::{EnvironmentCreate, EnvironmentCreateParams};
+    let project = folder_with_a_file();
+    let (endpoint, _data) = idle_daemon().await;
+    let mut user = user_client(&endpoint).await;
+    let mine = user
+        .call::<EnvironmentCreate>(EnvironmentCreateParams {
+            name: "Mine".into(),
+            folders: vec![project.path().to_string_lossy().into_owned()],
+            ..EnvironmentCreateParams::default()
+        })
+        .await
+        .unwrap();
+    assert!(!mine.temporary);
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+
+    // By name, and by its folder: neither makes it temporary.
+    let by_name = harness
+        .ok("start_session", json!({"environment": "Mine"}))
+        .await;
+    let by_dir = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(by_dir["environment_id"], mine.id.as_str(), "{by_dir}");
+    for started in [by_name, by_dir] {
+        let ended = harness
+            .ok("end_session", json!({"session_id": started["session_id"]}))
+            .await;
+        assert_eq!(ended["environment_removed"], false, "{ended}");
+    }
+    assert!(environment_ids(&mut harness).await.contains(&mine.id));
+    folder_untouched(&project);
+}
+
+#[tokio::test]
+async fn only_the_connection_that_started_a_session_ends_it() {
+    let (endpoint, _data) = idle_daemon().await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut other = initialized(Harness::start(&endpoint).await).await;
+    let started = harness.ok("start_session", json!({})).await;
+    let (failed, refusal) = other
+        .tool("end_session", json!({"session_id": started["session_id"]}))
+        .await;
+    assert!(failed, "{refusal}");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("was not started by this MCP connection"),
+        "{refusal}"
+    );
+    // The session is still running for its own connection.
+    let ended = harness
+        .ok("end_session", json!({"session_id": started["session_id"]}))
+        .await;
+    assert_eq!(ended["ended"], true);
+    // Home is the user's and stays.
+    assert_eq!(ended["environment_removed"], false, "{ended}");
+}

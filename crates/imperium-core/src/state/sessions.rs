@@ -438,6 +438,10 @@ impl DaemonState {
                 remove_worktrees,
             },
         );
+        // A temporary environment goes with its last session.
+        if let Some(environment) = &placement.environment_id {
+            self.sweep_temporary_environment(environment);
+        }
         Ok(result)
     }
 

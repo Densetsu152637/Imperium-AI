@@ -1,0 +1,275 @@
+//! Temporary environments (protocol 0.110): an environment the MCP harness makes for an agent's
+//! task is deleted, its record only, when the last session in it is archived or deleted, and at
+//! the daemon's start when none is left. The user's own environments are never deleted, and no
+//! file or folder is ever touched.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use imperium_config::{Config, Layer, MemorySecrets, Paths};
+use imperium_core::{Connection, DaemonState};
+use imperium_protocol::jsonrpc::{Outcome, Response};
+use serde_json::{Value, json};
+
+fn daemon(home: &Path) -> Arc<DaemonState> {
+    let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+    DaemonState::with_secrets(
+        Paths::under(home),
+        settings,
+        None,
+        Arc::new(MemorySecrets::new()),
+    )
+}
+
+fn connect(state: &Arc<DaemonState>) -> Connection {
+    // These tests drive the daemon as the user would.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let mut connection = Connection::new(Arc::clone(state));
+    call(
+        &mut connection,
+        "system.handshake",
+        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 110}}),
+    );
+    connection
+}
+
+fn call(connection: &mut Connection, method: &str, params: Value) -> Value {
+    try_call(connection, method, params).unwrap_or_else(|error| panic!("{method}: {error}"))
+}
+
+fn try_call(connection: &mut Connection, method: &str, params: Value) -> Result<Value, String> {
+    let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let handled = connection.handle_text(&frame.to_string());
+    let Some(Response { outcome, .. }) = handled.response else {
+        panic!("no immediate reply to {method}");
+    };
+    match outcome {
+        Outcome::Result(value) => Ok(value),
+        Outcome::Error(error) => Err(format!("{error:?}")),
+    }
+}
+
+fn environment(connection: &mut Connection, id: &str) -> Option<Value> {
+    call(connection, "environments.list", json!({}))["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|env| env["id"] == id)
+        .cloned()
+}
+
+/// A folder with a file in it, to show nothing is touched.
+fn project() -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("keep.txt"), "mine\n").unwrap();
+    folder
+}
+
+fn untouched(folder: &tempfile::TempDir) {
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("keep.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+}
+
+fn start_in_dir(connection: &mut Connection, folder: &tempfile::TempDir) -> (String, String) {
+    let created = call(
+        connection,
+        "session.create",
+        json!({"project_dir": folder.path(), "temporary_environment": true}),
+    );
+    (
+        created["session_id"].as_str().unwrap().to_string(),
+        created["environment_id"].as_str().unwrap().to_string(),
+    )
+}
+
+fn start_in(connection: &mut Connection, environment: &str) -> String {
+    call(
+        connection,
+        "session.create",
+        json!({"environment_id": environment}),
+    )["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn archive(connection: &mut Connection, session: &str) {
+    call(
+        connection,
+        "session.control",
+        json!({"session_id": session, "action": "archive"}),
+    );
+}
+
+#[tokio::test]
+async fn a_project_dir_start_makes_a_temporary_environment_that_ends_with_its_session() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let (session, env) = start_in_dir(&mut connection, &folder);
+    let listed = environment(&mut connection, &env).expect("listed while the task runs");
+    assert_eq!(listed["temporary"], true);
+
+    archive(&mut connection, &session);
+    assert!(environment(&mut connection, &env).is_none(), "deleted");
+    untouched(&folder);
+}
+
+#[tokio::test]
+async fn deleting_the_last_session_removes_the_temporary_environment_too() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let (session, env) = start_in_dir(&mut connection, &folder);
+    call(
+        &mut connection,
+        "session.delete",
+        json!({"session_id": session, "remove_worktrees": false}),
+    );
+    assert!(environment(&mut connection, &env).is_none());
+    untouched(&folder);
+}
+
+#[tokio::test]
+async fn an_environment_another_live_session_uses_survives_until_the_last_ends() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let (first, env) = start_in_dir(&mut connection, &folder);
+    let second = start_in(&mut connection, &env);
+    archive(&mut connection, &first);
+    assert!(
+        environment(&mut connection, &env).is_some(),
+        "another session still uses it"
+    );
+    archive(&mut connection, &second);
+    assert!(environment(&mut connection, &env).is_none());
+    untouched(&folder);
+}
+
+#[tokio::test]
+async fn a_users_environment_is_never_removed() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let mine = call(
+        &mut connection,
+        "environments.create",
+        json!({"name": "mine", "folders": [folder.path()]}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        environment(&mut connection, &mine).unwrap()["temporary"],
+        false
+    );
+
+    // Starting by its folder uses it as it is, even when the start asks for a temporary one.
+    let (by_dir, env) = start_in_dir(&mut connection, &folder);
+    assert_eq!(env, mine);
+    let by_id = start_in(&mut connection, &mine);
+    archive(&mut connection, &by_dir);
+    archive(&mut connection, &by_id);
+    assert_eq!(
+        environment(&mut connection, &mine).unwrap()["temporary"],
+        false
+    );
+
+    // It cannot be made deletable afterwards either, and Home stays.
+    let refused = try_call(
+        &mut connection,
+        "environments.update",
+        json!({"id": mine, "temporary": true}),
+    );
+    assert!(refused.is_err());
+    assert!(environment(&mut connection, "home").is_some());
+    untouched(&folder);
+}
+
+#[tokio::test]
+async fn a_temporary_environment_the_user_keeps_stays() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let (session, env) = start_in_dir(&mut connection, &folder);
+    let kept = call(
+        &mut connection,
+        "environments.update",
+        json!({"id": env, "temporary": false}),
+    );
+    assert_eq!(kept["temporary"], false);
+    archive(&mut connection, &session);
+    assert!(environment(&mut connection, &env).is_some());
+}
+
+#[tokio::test]
+async fn the_start_sweep_removes_orphaned_temporary_environments_only() {
+    let home = tempfile::tempdir().unwrap();
+    let (orphan_folder, busy_folder, mine_folder) = (project(), project(), project());
+    let made = |connection: &mut Connection, name: &str, folder: &tempfile::TempDir, temp| {
+        call(
+            connection,
+            "environments.create",
+            json!({"name": name, "folders": [folder.path()], "temporary": temp}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (orphan, busy, mine) = {
+        let state = daemon(home.path());
+        let mut connection = connect(&state);
+        // A task whose daemon died with no session left in its environment.
+        let orphan = made(&mut connection, "orphan", &orphan_folder, true);
+        let mine = made(&mut connection, "mine", &mine_folder, false);
+        // One with a session that is still live.
+        let (_session, busy) = start_in_dir(&mut connection, &busy_folder);
+        (orphan, busy, mine)
+    };
+    // The next daemon resumes the live session, then sweeps.
+    let state = daemon(home.path());
+    state.resume_sessions();
+    assert_eq!(state.sweep_temporary_environments(), 1);
+    let mut connection = connect(&state);
+    assert!(environment(&mut connection, &orphan).is_none(), "swept");
+    assert!(
+        environment(&mut connection, &busy).is_some(),
+        "has a session"
+    );
+    assert!(environment(&mut connection, &mine).is_some(), "the user's");
+    for folder in [&orphan_folder, &busy_folder, &mine_folder] {
+        untouched(folder);
+    }
+    // The removal was saved: it stays gone at the next start.
+    let state = daemon(home.path());
+    state.resume_sessions();
+    assert_eq!(state.sweep_temporary_environments(), 0);
+    let mut connection = connect(&state);
+    assert!(environment(&mut connection, &orphan).is_none());
+    assert!(environment(&mut connection, &busy).is_some());
+}
+
+#[tokio::test]
+async fn a_session_that_failed_to_start_leaves_no_temporary_environment() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let missing = home.path().join("no-such-folder");
+    let refused = try_call(
+        &mut connection,
+        "session.create",
+        json!({"project_dir": missing, "temporary_environment": true}),
+    );
+    assert!(refused.is_err());
+    let listed = call(&mut connection, "environments.list", json!({}));
+    assert_eq!(listed["environments"].as_array().unwrap().len(), 1, "Home");
+}

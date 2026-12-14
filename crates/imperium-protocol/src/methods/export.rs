@@ -187,6 +187,12 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub caller_key: Option<bool>,
+    /// With `project_dir`: an environment made for the folder (none had it as its working
+    /// directory) is temporary (`EnvironmentInfo.temporary`). An environment that already
+    /// had the folder is used as it is and stays the user's. Added in 0.110.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub temporary_environment: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -275,6 +281,13 @@ pub struct EnvironmentInfo {
     /// Which plugins this environment turns on or off, and its plugin suggestions' state.
     #[serde(default)]
     pub plugins: EnvironmentPlugins,
+    /// Made for one agent task by the MCP harness (`session.create` `temporary_environment`, or
+    /// `environments.create` `temporary`): the daemon deletes the record, and only the record,
+    /// when its last session is archived or deleted, and at start when no session is left
+    /// in it. The user's own environments are never temporary. Clients may hide or badge it.
+    /// Added in 0.110.
+    #[serde(default)]
+    pub temporary: bool,
 }
 
 /// An environment's plugin lists, by plugin name. `enabled` turns on a plugin the user turned
