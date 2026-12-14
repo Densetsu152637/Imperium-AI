@@ -462,7 +462,14 @@ panel headers, sheets, the panel editor, the connect screen), `sidebar.css`, `pa
 buttons, fields, the select trigger, switches, checkboxes, tabs, badges, chips, notices, empty and
 loading states, status dots) and `forced-colors.css`. The order matters: rules of equal specificity
 are decided by it, so `primitives.css` and `forced-colors.css` stay last, and a rule that must
-beat or lose to one in another file is placed to keep that order. Only `tokens.css` sets custom
+beat or lose to one in another file is placed to keep that order. Three of these are only ordered lists of their parts, so that no stylesheet is long and a rule has
+one obvious home: `tokens.css` (`packages/ui/src/styles/tokens/`: `base`, `palettes-dark`,
+`palettes-light`, `transparency`, `accents-dark`, `accents-light`), `shell.css` (`styles/shell/`:
+`titlebar`, `columns`, `connection`, `panel-window`, `editor`, `sheets`) and `session.css`
+(`styles/session/`: `frame`, `transcript`, `tools`, `waiting`, `composer`, `drawer`, `agents`,
+`header`, `prose`, `push-to-talk`, `attachments`, `mentions`, `branches`, `comments`). The order
+inside each list is the cascade order and is kept; a new rule goes in the part it belongs to.
+Only `tokens.css` (with its parts) sets custom
 properties on the root; a rule may still set its own local ones (`--tile` on a project icon,
 `--ctx-color` on a context segment, `--switch-pad` on a switch). `models/modelConfig.css` belongs to
 the model configuration dialog, which imports it before `styles/index.css` loads.

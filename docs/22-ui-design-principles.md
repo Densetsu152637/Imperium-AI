@@ -25,7 +25,8 @@ transparency is reduced, the window is solid. The plan lands in stages UIX/0 to 
 
 This document is written for the tree after UIX/1 (the navy tokens and `glass.css`) and PH/2 (the
 phone shell, `apps/phone`) have merged. **The token source of truth is
-`packages/ui/src/styles/tokens.css`, and the list of glass surfaces is
+`packages/ui/src/styles/tokens.css` (the ordered list of its parts in `styles/tokens/`: `base`,
+`palettes-dark`, `palettes-light`, `transparency`, `accents-dark` and `accents-light`), and the list of glass surfaces is
 `packages/ui/src/styles/glass.css`.** Values are quoted here so a rule can be read on its own;
 when a file and this document disagree, the file wins and this document is corrected in the same
 pull request.
@@ -529,8 +530,10 @@ tagged; the 2.2 floor itself is `[new]` (the plan says WCAG AA, and its checks r
   its own contrast table. A colour that only works in dark is a defect. `[P Design tokens]`
 - **A palette is one token set.** It replaces the surfaces, the backdrop and its glows, the glass
   tints, the link and (in light) the inks, and nothing else; it is never a second stylesheet or a
-  branch in a component. A new palette is added to `tokens.css` under `:where([data-dark="…"])`
-  or `:where([data-light="…"])`, to `settings/palettes.ts`, `boot.css`, `boot.js` and `main.rs`;
+  branch in a component. A new palette is added to its theme's part of the token stylesheet
+  (`tokens/palettes-dark.css` under `:where([data-dark="…"])`, or `tokens/palettes-light.css`
+  under `:where([data-light="…"])`, with the ink its white accent inverts to in
+  `tokens/accents-light.css`), to `settings/palettes.ts`, `boot.css`, `boot.js` and `main.rs`;
   the contrast test then runs on it without another edit, and `boot.test.ts` fails until the
   copies agree. `[new]` (owner request, 2026-12-15) `[C apps/desktop/src/settings/palettes.ts]`
 - **A new token** is added in the token file with a dark value, a light value and, if it is
