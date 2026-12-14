@@ -9,15 +9,16 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
+use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessTimes,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+    GetProcessTimes, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
     UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
@@ -83,8 +84,11 @@ pub struct SpawnSpec<'a> {
     /// The whole environment: nothing is inherited.
     pub env: &'a [(OsString, OsString)],
     pub cwd: &'a Path,
-    /// The jobs the process is put in at creation, outermost first: it runs no instruction
-    /// outside them. A job after the first becomes a child of the one before it.
+    /// The jobs the process is put in before it runs an instruction, outermost first. The first
+    /// is the job it is created in; it is then assigned to the others in order while it is still
+    /// suspended, so each job becomes a child of the one before it. (A job list with several
+    /// unrelated jobs is refused by `CreateProcessW` with `ERROR_NOT_SUPPORTED`, and so is
+    /// assigning a process to a job that is not nested in its current one.)
     pub jobs: &'a [&'a Job],
     /// The standard input, output and error, or `None` for the null device.
     pub stdio: [Option<&'a Inheritable>; 3],
@@ -156,7 +160,8 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
     listed.sort_by_key(|handle| *handle as usize);
     listed.dedup();
 
-    let jobs: Vec<HANDLE> = spec.jobs.iter().map(|job| job.raw()).collect();
+    let (outermost, inner) = spec.jobs.split_first().expect("checked above");
+    let jobs: Vec<HANDLE> = vec![outermost.raw()];
     let mut capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: spec.container.sid_ptr(),
         Capabilities: std::ptr::null_mut(),
@@ -245,7 +250,10 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
             std::ptr::null(),
             std::ptr::null(),
             1,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT
+                | DETACHED_PROCESS
+                | CREATE_SUSPENDED,
             env.as_ptr().cast(),
             cwd.as_ptr(),
             std::ptr::from_ref(&startup.StartupInfo),
@@ -264,11 +272,35 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
             OwnedHandle::from_raw_handle(info.hThread),
         )
     };
-    drop(thread);
-    Ok(ConfinedChild {
+    let child = ConfinedChild {
         process,
         pid: info.dwProcessId,
-    })
+    };
+    // Nest the inner jobs in the outermost one before it runs; on any failure it dies unrun.
+    let started = inner
+        .iter()
+        .try_for_each(|job| {
+            // SAFETY: both handles are valid; the process is suspended and in the job before this one.
+            if unsafe { AssignProcessToJobObject(job.raw(), raw(&child.process)) } == 0 {
+                Err(os_error("AssignProcessToJobObject"))
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| {
+            // SAFETY: the thread handle is the new process's primary thread, owned here.
+            if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
+                Err(os_error("ResumeThread"))
+            } else {
+                Ok(())
+            }
+        });
+    if let Err(error) = started {
+        let _ = child.terminate(1);
+        return Err(error);
+    }
+    drop(thread);
+    Ok(child)
 }
 
 /// The attribute list, deleted on drop.

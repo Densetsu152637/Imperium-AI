@@ -588,7 +588,16 @@ fn broker_the_workers_handle_list_does_not_include_the_broker_pipe() {
     for value in [request_read, reply_write] {
         let mut live = start(&mut harness);
         live.send(&format!("write {value}"));
-        assert_eq!(live.line(), "write denied", "handle {value}");
+        // A write to a handle the worker does not hold fails with an error, or, where the
+        // system raises on invalid handle references in AppContainer processes (Windows 11),
+        // ends the worker with STATUS_INVALID_HANDLE. Either way nothing was written.
+        let got = live.line();
+        if got.is_empty() {
+            let event = exit_of(&mut harness, &live, Duration::from_secs(10));
+            assert_eq!(event.code, 0xC000_0008, "handle {value}: {event:?}");
+        } else {
+            assert_eq!(got, "write denied", "handle {value}");
+        }
     }
     // Nothing reached the broker's request pipe or its reply pipe: it still answers.
     let reply = harness.client.send_raw(b"kill w999\n").unwrap();

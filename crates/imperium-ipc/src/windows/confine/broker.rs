@@ -404,6 +404,7 @@ impl Context {
             process_memory: Some(memory_limit),
             job_memory: None,
             user_time_ticks: Some(user_limit),
+            nested: config.server_job.is_some(),
         })
         .map_err(code)?;
         let mut jobs: Vec<&Job> = Vec::new();
@@ -480,6 +481,7 @@ impl Context {
                 process_memory: Some(memory_limit),
                 job_memory: None,
                 user_time_ticks: Some(user_limit),
+                nested: false,
             })
             .map_err(|_| "cannot set the limits")?;
         worker.user_limit_ticks = user_limit;

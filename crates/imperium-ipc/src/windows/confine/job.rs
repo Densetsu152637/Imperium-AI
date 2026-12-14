@@ -32,6 +32,10 @@ pub struct JobLimits {
     /// The most user-mode CPU time of one process, in 100 ns ticks. Windows checks it only now
     /// and then and counts no kernel time, so it is a backstop behind a poll.
     pub user_time_ticks: Option<i64>,
+    /// The job is created to be nested in another one (the server's). The UI restrictions are
+    /// then left to the outer job, which the nested one inherits: `AssignProcessToJobObject`
+    /// refuses with `ERROR_NOT_SUPPORTED` to nest a job that has UI restrictions of its own.
+    pub nested: bool,
 }
 
 /// A Job Object. Closing the last handle kills every process in it.
@@ -51,7 +55,11 @@ impl Job {
         let job = Job(unsafe { OwnedHandle::from_raw_handle(handle) });
         job.set_limits(limits)?;
         let restrictions = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-            UIRestrictionsClass: JOB_OBJECT_UILIMIT_ALL,
+            UIRestrictionsClass: if limits.nested {
+                0
+            } else {
+                JOB_OBJECT_UILIMIT_ALL
+            },
         };
         // SAFETY: the pointer and size describe one live `JOBOBJECT_BASIC_UI_RESTRICTIONS`, and
         // the information class names that structure.

@@ -124,6 +124,7 @@ pub fn run_front(launch: &FrontLaunch) -> io::Result<i32> {
                 * 1024,
         ),
         user_time_ticks: None,
+        nested: false,
     })?);
 
     let (request_read, request_write) = pipe_pair()?;
