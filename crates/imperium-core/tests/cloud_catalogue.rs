@@ -7,8 +7,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use imperium_cloud_api::currency::{Currency, has_bare_dollar};
-use imperium_cloud_api::routes;
+use imperium_cloud_client::currency::{Currency, has_bare_dollar};
+use imperium_cloud_client::routes;
 use imperium_cloud_fake::{FakeCloud, FakeConfig};
 use imperium_config::{
     CloudSecret, CloudSecrets, Location, MemorySecrets, Paths, SecretStore, Tier,
@@ -359,8 +359,8 @@ async fn a_new_key_is_not_held_back_by_the_old_keys_failure() {
     assert_eq!(fetches(), 1);
 
     // Another key (the user signed in again): fetched at once, whatever key A's attempt was.
-    let key_b = imperium_cloud_api::key::ApiKey::from_body(
-        imperium_cloud_api::key::KeyKind::Test,
+    let key_b = imperium_cloud_client::key::ApiKey::from_body(
+        imperium_cloud_client::key::KeyKind::Test,
         "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
     )
     .unwrap();

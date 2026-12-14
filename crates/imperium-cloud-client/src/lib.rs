@@ -1,7 +1,11 @@
-//! Wire types of the Imperium Cloud gateway, shared by the app and the cloud service.
+//! Wire types of the Imperium Cloud gateway that the public app and its fake gateway use.
 //!
-//! This crate depends on no other Imperium crate, so the private cloud repository can take it by
-//! git revision. It holds:
+//! This crate depends on no other Imperium crate. It is the public half of the cloud API: the
+//! full contract crate (`imperium-cloud-api`, with the async contract-test suite the real service
+//! is held to) lives in the private Imperium-Cloud repository (C1-MOVE), and the two keep the
+//! same wire format. The app's HTTP clients are in `imperium-models` (chat) and
+//! `imperium-core::cloud` (account, catalogue, sign-in); this crate holds no server logic. It
+//! holds:
 //!
 //! - [`key`]: the `imk_live_` / `imk_test_` key format with its checksum, and a key type that
 //!   never prints the secret;
@@ -13,10 +17,7 @@
 //! - [`error`]: the error body and codes;
 //! - [`catalogue`] and [`account`]: `/v1/models` and the account routes;
 //! - [`oauth`]: the authorization-code (PKCE) and device flows;
-//! - [`scenario`]: the `Imperium-Test-Scenario` convention test keys use;
-//! - `contract` (feature `contract`): an async test suite, `run_contract`, that exercises every
-//!   route and error case against any base URL, so the fake gateway and the real service pass
-//!   the same tests.
+//! - [`scenario`]: the `Imperium-Test-Scenario` convention test keys use.
 
 pub mod account;
 pub mod catalogue;
@@ -28,9 +29,6 @@ pub mod oauth;
 pub mod policy;
 pub mod scenario;
 pub mod sse;
-
-#[cfg(feature = "contract")]
-pub mod contract;
 
 /// The service origin for a base URL: a trailing `/` and a trailing `/v1` are dropped, because
 /// the OAuth routes sit outside `/v1`.

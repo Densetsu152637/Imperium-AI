@@ -77,9 +77,9 @@ async fn pass_through(
                     fake.script_request_id(
                         fake.test_key(),
                         &id,
-                        imperium_cloud_fake::IdState::Charged(imperium_cloud_api::error::Charge {
+                        imperium_cloud_fake::IdState::Charged(imperium_cloud_client::error::Charge {
                             cost_micro: micro,
-                            currency: imperium_cloud_api::currency::Currency::Usd,
+                            currency: imperium_cloud_client::currency::Currency::Usd,
                         }),
                     );
                 }

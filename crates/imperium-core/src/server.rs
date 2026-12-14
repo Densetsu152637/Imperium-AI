@@ -260,7 +260,7 @@ pub(crate) async fn run_connection(
         };
         let text = outgoing.expect("protocol messages serialise to JSON");
         // No Imperium key leaves the daemon in a frame, whatever put it in.
-        let text = match imperium_cloud_api::key::redact(&text) {
+        let text = match imperium_cloud_client::key::redact(&text) {
             std::borrow::Cow::Borrowed(_) => text,
             std::borrow::Cow::Owned(masked) => masked,
         };

@@ -9,7 +9,7 @@ description = "Shared types and traits for Imperium crates: chat messages, tool 
 
 [dependencies]
 # The Imperium key format, so text cut short never carries part of a key unmasked.
-imperium-cloud-api = { path = "../imperium-cloud-api" }
+imperium-cloud-client = { path = "../imperium-cloud-client" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 

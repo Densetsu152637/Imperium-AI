@@ -882,7 +882,7 @@ impl Agent {
         }
         // An Imperium key in a tool's output is masked before the model, the transcript or
         // any client sees it: only the prefix and last four characters stay.
-        let output = match imperium_cloud_api::key::redact(&output) {
+        let output = match imperium_cloud_client::key::redact(&output) {
             std::borrow::Cow::Borrowed(_) => output,
             std::borrow::Cow::Owned(masked) => masked,
         };

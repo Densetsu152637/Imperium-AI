@@ -2787,7 +2787,7 @@ dependencies = [
 name = "imperium-api"
 version = "0.2.0"
 dependencies = [
- "imperium-cloud-api",
+ "imperium-cloud-client",
  "serde",
  "serde_json",
  "tempfile",
@@ -2849,17 +2849,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "imperium-cloud-api"
+name = "imperium-cloud-client"
 version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
- "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -2868,7 +2866,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
- "imperium-cloud-api",
+ "imperium-cloud-client",
  "reqwest",
  "serde",
  "serde_json",
@@ -2919,7 +2917,7 @@ dependencies = [
  "imperium-api",
  "imperium-automation",
  "imperium-client",
- "imperium-cloud-api",
+ "imperium-cloud-client",
  "imperium-cloud-fake",
  "imperium-config",
  "imperium-core",
@@ -3002,7 +3000,7 @@ dependencies = [
  "chrono",
  "getrandom 0.4.3",
  "imperium-api",
- "imperium-cloud-api",
+ "imperium-cloud-client",
  "imperium-cloud-fake",
  "imperium-config",
  "imperium-engine",
@@ -3214,7 +3212,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "imperium-api",
- "imperium-cloud-api",
+ "imperium-cloud-client",
  "imperium-cloud-fake",
  "reqwest",
  "serde",

@@ -25,7 +25,7 @@ getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 imperium-automation = { version = "0.2.0", path = "../imperium-automation" }
 # The Imperium Cloud wire types: sign-in, the account routes and the key format.
-imperium-cloud-api = { path = "../imperium-cloud-api" }
+imperium-cloud-client = { path = "../imperium-cloud-client" }
 imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-engine = { version = "0.2.0", path = "../imperium-engine" }
 imperium-extensions = { version = "0.2.0", path = "../imperium-extensions" }

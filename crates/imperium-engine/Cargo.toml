@@ -12,7 +12,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 # The Imperium key format, to mask a key wherever it would enter a transcript.
-imperium-cloud-api = { path = "../imperium-cloud-api" }
+imperium-cloud-client = { path = "../imperium-cloud-client" }
 imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-extensions = { version = "0.2.0", path = "../imperium-extensions" }
 imperium-media = { version = "0.2.0", path = "../imperium-media" }
