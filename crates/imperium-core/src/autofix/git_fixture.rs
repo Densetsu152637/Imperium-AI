@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+/// Runs `git -C dir args`, failing the test when it fails.
 pub(super) fn run_git(dir: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .arg("-C")
@@ -51,6 +52,7 @@ pub(super) fn feature_head(clone: &Path) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// Whether the clone knows `origin/feature` (a fetch is what makes it known).
 pub(super) fn remote_branch_known(clone: &Path) -> bool {
     std::process::Command::new("git")
         .arg("-C")

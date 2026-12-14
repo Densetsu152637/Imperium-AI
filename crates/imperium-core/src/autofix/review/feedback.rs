@@ -14,6 +14,7 @@ use crate::DaemonState;
 /// The most items of each kind one wake takes; the cursor stops after them.
 const PER_KIND: usize = 10;
 
+/// The three kinds of comment, each with ids of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     Review,
@@ -22,6 +23,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    /// How the prompt names the kind.
     pub(super) fn label(self) -> &'static str {
         match self {
             Kind::Review => "review",
@@ -31,6 +33,7 @@ impl Kind {
     }
 }
 
+/// A comment from someone with write access, to answer.
 #[derive(Debug, Clone)]
 pub(super) struct Item {
     pub(super) kind: Kind,
@@ -48,6 +51,7 @@ pub(super) struct Arrival {
 }
 
 impl Kind {
+    /// How the `github.pr.review` event names the kind.
     pub(super) fn hook_name(self) -> &'static str {
         match self {
             Kind::Review => "review",
@@ -101,6 +105,7 @@ pub(super) fn raise_review_hook(state: &DaemonState, entry: &Entry, arrived: &[A
     }));
 }
 
+/// The newest id in `list`, or 0.
 pub(super) fn last_id(list: &[ReviewComment]) -> u64 {
     list.iter().map(|c| c.id).max().unwrap_or(0)
 }
@@ -126,6 +131,42 @@ pub(super) async fn can_write(
     Ok(allowed)
 }
 
+/// The reviews, review comments and conversation comments newer than the cursors (all there are
+/// before the first baseline). `None` when they could not be read; the next pass reads them
+/// again.
+async fn fetch_new(
+    github: &Arc<dyn GitHub>,
+    entry: &Entry,
+) -> Option<(Vec<ReviewComment>, Vec<ReviewComment>, Vec<ReviewComment>)> {
+    let (repo, number) = (entry.repo.as_str(), entry.number);
+    let since = |last: u64| entry.baselined.then_some(last);
+    let fetched = tokio::try_join!(
+        github.new_reviews(repo, number, since(entry.cursor.reviews)),
+        github.new_comments(repo, number, since(entry.cursor.review_comments)),
+        github.new_issue_comments(repo, number, since(entry.cursor.issue_comments)),
+    );
+    match fetched {
+        Ok(found) => Some(found),
+        Err(error) => {
+            tracing::warn!(%repo, pr = number, %error, "could not read the pull request's comments");
+            None
+        }
+    }
+}
+
+/// The daemon's own login, which its replies are written by: `Some(None)` when the host cannot
+/// say (then only the recorded reply ids tell), `None` when it failed.
+async fn own_login(github: &Arc<dyn GitHub>, repo: &str, number: u64) -> Option<Option<String>> {
+    match github.login().await {
+        Ok(login) => Some(Some(login)),
+        Err(error) if imperium_github::is_unsupported(&error) => Some(None),
+        Err(error) => {
+            tracing::warn!(%repo, pr = number, %error, "could not tell which comments are the daemon's own");
+            None
+        }
+    }
+}
+
 /// The new review feedback from people with write access, with the cursor past everything read
 /// and the count of comments from others; `None` when nothing could be read (the next pass reads
 /// it again) or the cursors were only just set.
@@ -136,19 +177,7 @@ pub(super) async fn read_feedback(
 ) -> Option<(Vec<Item>, Cursor, u32, Vec<Arrival>)> {
     let ledger = state.pr_monitor().ledger();
     let (repo, number) = (entry.repo.as_str(), entry.number);
-    let since = |last: u64| entry.baselined.then_some(last);
-    let fetched = tokio::try_join!(
-        github.new_reviews(repo, number, since(entry.cursor.reviews)),
-        github.new_comments(repo, number, since(entry.cursor.review_comments)),
-        github.new_issue_comments(repo, number, since(entry.cursor.issue_comments)),
-    );
-    let (reviews, inline, conversation) = match fetched {
-        Ok(found) => found,
-        Err(error) => {
-            tracing::warn!(%repo, pr = number, %error, "could not read the pull request's comments");
-            return None;
-        }
-    };
+    let (reviews, inline, conversation) = fetch_new(github, entry).await?;
     if !entry.baselined {
         let cursor = Cursor {
             reviews: last_id(&reviews),
@@ -161,17 +190,7 @@ pub(super) async fn read_feedback(
         });
         return None;
     }
-    // The daemon's own replies end with a footer marker and are written by its own login, or
-    // have an id it recorded when it posted them: the marker alone, in anyone else's comment,
-    // wakes nothing special.
-    let own = match github.login().await {
-        Ok(login) => Some(login),
-        Err(error) if imperium_github::is_unsupported(&error) => None,
-        Err(error) => {
-            tracing::warn!(%repo, pr = number, %error, "could not tell which comments are the daemon's own");
-            return None;
-        }
-    };
+    let own = own_login(github, repo, number).await?;
     let mut cursor = entry.cursor.clone();
     let mut items = Vec::new();
     let mut arrived = Vec::new();

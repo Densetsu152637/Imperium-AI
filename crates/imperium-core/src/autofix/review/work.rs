@@ -33,6 +33,7 @@ pub(super) struct Brief {
 }
 
 impl Work {
+    /// The trigger the events name.
     pub(super) fn trigger(&self) -> &'static str {
         match self {
             Work::Review(_) => "review",
@@ -172,6 +173,7 @@ pub(super) enum Place {
     Replacement(String),
 }
 
+/// One wake to run.
 pub(super) struct Wake {
     pub(super) entry: Entry,
     /// The entry as it was before the work was taken, for [`Ledger::give_back`].

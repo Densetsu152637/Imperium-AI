@@ -34,6 +34,7 @@ pub(crate) enum CiTake {
     Spent,
 }
 
+/// The ledger's state behind its lock.
 #[derive(Debug, Default)]
 pub(super) struct Inner {
     loaded: bool,
@@ -75,6 +76,7 @@ impl Drop for Running {
 }
 
 impl Ledger {
+    /// The state, still usable if a holder panicked.
     pub(super) fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -93,6 +95,7 @@ impl Ledger {
         inner.entries = saved;
     }
 
+    /// Writes the entries that still hold something to the data folder.
     pub(super) fn save(state: &DaemonState, inner: &mut Inner) {
         // A ledger that was never read must not overwrite the file with what little it holds.
         if !inner.loaded {
@@ -304,6 +307,7 @@ impl Ledger {
         Self::save(state, &mut inner);
     }
 
+    /// A copy of the entry of `repo#number`.
     pub(super) fn entry(&self, repo: &str, number: u64) -> Option<Entry> {
         self.lock()
             .entries
@@ -312,6 +316,7 @@ impl Ledger {
             .cloned()
     }
 
+    /// Changes the entry of `repo#number`, if there is one, and saves.
     pub(super) fn update(
         &self,
         state: &DaemonState,
@@ -360,6 +365,7 @@ impl Ledger {
         due
     }
 
+    /// The cached answer of the permission endpoint, while it is fresh.
     pub(super) fn cached_permission(&self, key: &(String, String)) -> Option<bool> {
         self.lock()
             .permissions
@@ -368,6 +374,7 @@ impl Ledger {
             .map(|(_, allowed)| *allowed)
     }
 
+    /// Keeps an answer of the permission endpoint for [`PERMISSION_TTL`].
     pub(super) fn remember_permission(&self, key: (String, String), allowed: bool) {
         let mut inner = self.lock();
         // Expired answers go, so the cache does not grow with every login ever seen.
@@ -429,6 +436,7 @@ impl Ledger {
         fresh
     }
 
+    /// A wake started its turn (or ended otherwise): the count in a row starts again.
     pub(super) fn clear_raced(&self, repo: &str, number: u64) {
         self.lock().raced.remove(&key_of(repo, number));
     }

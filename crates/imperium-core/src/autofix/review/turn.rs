@@ -118,6 +118,7 @@ pub(super) fn deny_waiting(state: &DaemonState, session: &Session) {
     state.approvals().deny_session(session.id(), "tool");
 }
 
+/// How long a wake turn of `session` may take.
 pub(super) fn wake_timeout(_session: &str) -> Duration {
     #[cfg(feature = "testing")]
     if let Some(timeout) = testing::timeout_for(_session) {
@@ -140,6 +141,7 @@ pub(super) struct Hold {
 }
 
 impl Hold {
+    /// Takes the cap and tags the session's model calls as auto-fix's.
     pub(super) fn new(
         state: &Arc<DaemonState>,
         session: &Session,
@@ -250,16 +252,7 @@ pub(super) async fn owner_turn(
             // The root's turn ended; its subagents may still work under the same permissions.
             let settled = settle_agents(session, Some(timeout)).await;
             if !settled {
-                session.stop();
-                deny_waiting(state, session);
-                keep_until_done(
-                    Arc::clone(state),
-                    Arc::clone(session),
-                    hold,
-                    events,
-                    (id, prompt.to_string()),
-                    started,
-                );
+                stop_and_keep(state, session, hold, events, (&id, prompt), started);
                 return Owned::Failed(
                     "subagents were still working when the wake ended; the session was stopped and stays capped until they end"
                         .to_string(),
@@ -274,22 +267,35 @@ pub(super) async fn owner_turn(
         }
         Err(_) => {
             // Stopping pauses the turn; it would go on uncapped if the cap were lifted now.
-            session.stop();
-            deny_waiting(state, session);
-            keep_until_done(
-                Arc::clone(state),
-                Arc::clone(session),
-                hold,
-                events,
-                (id, prompt.to_string()),
-                started,
-            );
+            stop_and_keep(state, session, hold, events, (&id, prompt), started);
             Owned::Failed(format!(
                 "timed out after {} s; the session was stopped and stays capped until its turn ends",
                 timeout.as_secs()
             ))
         }
     }
+}
+
+/// Stops the session and denies what it waits for, then keeps `hold` (the cap) until the woken
+/// turn has really ended, so resuming it later does not run it uncapped.
+fn stop_and_keep(
+    state: &Arc<DaemonState>,
+    session: &Arc<Session>,
+    hold: Hold,
+    events: broadcast::Receiver<AgentEvent>,
+    turn: (&str, &str),
+    started: bool,
+) {
+    session.stop();
+    deny_waiting(state, session);
+    keep_until_done(
+        Arc::clone(state),
+        Arc::clone(session),
+        hold,
+        events,
+        (turn.0.to_string(), turn.1.to_string()),
+        started,
+    );
 }
 
 /// Keeps `hold` until the woken turn has really ended (it may be paused, and runs capped when

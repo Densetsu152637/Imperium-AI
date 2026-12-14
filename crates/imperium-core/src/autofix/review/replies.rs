@@ -92,38 +92,12 @@ pub(super) async fn reply_to_threads(
             );
             continue;
         }
-        // A reply that looks like it holds a credential (a reviewer can steer the session into
-        // reading one) is never posted unasked, and the approval says so.
-        let secret = looks_secret(&proposed);
-        let text = if ask || secret {
-            let warning = if secret {
-                "WARNING: this text looks like it contains a credential (a key or token); \
-                 do not post it unless you are sure. "
-            } else {
-                ""
-            };
-            let request = format!(
-                "{warning}Reply in {repo}#{number} to {place}. This exact text is posted, followed by an Imperium footer, and you may edit it (an edit is defanged the same way). The model wrote it after reading review text other people wrote (unverified):\n{proposed}"
+        let Some(text) = reply_text(state, ask, &place, &proposed, (repo, number)).await else {
+            say(
+                "reply_declined",
+                format!("the reply in {place} was declined; nothing was posted"),
             );
-            let answer = state
-                .approvals()
-                .request_text(state, "reply", request, proposed.clone())
-                .await;
-            match answer {
-                Ok(crate::approvals::Answer {
-                    approve: true,
-                    text,
-                }) => text.map_or_else(|| proposed.clone(), |edited| defang(&edited)),
-                _ => {
-                    say(
-                        "reply_declined",
-                        format!("the reply in {place} was declined; nothing was posted"),
-                    );
-                    continue;
-                }
-            }
-        } else {
-            proposed.clone()
+            continue;
         };
         // Defanged and capped already: cutting it now could split a quoted mention.
         let body = format!("{text}{REPLY_FOOTER}");
@@ -137,6 +111,43 @@ pub(super) async fn reply_to_threads(
                 format!("the reply in {place} could not be posted: {error}"),
             ),
         }
+    }
+}
+
+/// The text to post in `place`: the proposal as it is with `comment = "auto"`, or as the user
+/// approved it (edited, then defanged the same way). A reply that looks like it holds a
+/// credential (a reviewer can steer the session into reading one) is never posted unasked, and
+/// the approval says so. `None` when the user declined.
+async fn reply_text(
+    state: &Arc<DaemonState>,
+    ask: bool,
+    place: &str,
+    proposed: &str,
+    (repo, number): (&str, u64),
+) -> Option<String> {
+    let secret = looks_secret(proposed);
+    if !ask && !secret {
+        return Some(proposed.to_string());
+    }
+    let warning = if secret {
+        "WARNING: this text looks like it contains a credential (a key or token);          do not post it unless you are sure. "
+    } else {
+        ""
+    };
+    let request = format!(
+        "{warning}Reply in {repo}#{number} to {place}. This exact text is posted, followed by an Imperium footer, and you may edit it (an edit is defanged the same way). The model wrote it after reading review text other people wrote (unverified):
+{proposed}"
+    );
+    let answer = state
+        .approvals()
+        .request_text(state, "reply", request, proposed.to_string())
+        .await;
+    match answer {
+        Ok(crate::approvals::Answer {
+            approve: true,
+            text,
+        }) => Some(text.map_or_else(|| proposed.to_string(), |edited| defang(&edited))),
+        _ => None,
     }
 }
 

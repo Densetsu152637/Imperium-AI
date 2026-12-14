@@ -49,6 +49,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    /// Whether this is the entry of `repo#number` (repository names compare without case).
     pub(super) fn is(&self, repo: &str, number: u64) -> bool {
         self.number == number && self.repo.eq_ignore_ascii_case(repo)
     }
@@ -67,6 +68,7 @@ impl Entry {
                 .any(|at| now_secs().saturating_sub(*at) < 3600)
     }
 
+    /// A new, inactive entry.
     pub(super) fn new(repo: &str, number: u64, project: PathBuf) -> Self {
         Entry {
             repo: repo.to_string(),
@@ -87,14 +89,17 @@ impl Entry {
     }
 }
 
+/// Seconds since the Unix epoch.
 pub(super) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
 }
 
+/// A pull request: its repository in lower case, and its number.
 pub(super) type Key = (String, u64);
 
+/// The key of `repo#number`.
 pub(super) fn key_of(repo: &str, number: u64) -> Key {
     (repo.to_ascii_lowercase(), number)
 }

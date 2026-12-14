@@ -93,48 +93,78 @@ pub(super) async fn wake(
             run_replacement(&voice, &work, &site, brief.prompt, &brief.doing, &why).await
         }
     };
-    let Some(Ran {
+    let Some(ran) = ran else {
+        return;
+    };
+    let finish = Finish {
+        voice: &voice,
+        work: &work,
+        branch: &branch,
+        title: brief.title,
+        owner_checkout,
+    };
+    conclude(&state, github.as_ref(), &finish, ran).await;
+}
+
+/// How a wake's work is delivered.
+struct Finish<'a> {
+    voice: &'a Voice<'a>,
+    work: &'a Work,
+    branch: &'a str,
+    /// The commit's first line.
+    title: String,
+    /// The folder is the owning session's own.
+    owner_checkout: bool,
+}
+
+/// Commits and pushes what the session changed, then replies in the review threads the comments
+/// were in, saying what was done (or why not).
+async fn conclude(state: &Arc<DaemonState>, github: &dyn GitHub, finish: &Finish<'_>, ran: Ran) {
+    let Finish {
+        voice,
+        work,
+        branch,
+        owner_checkout,
+        ..
+    } = finish;
+    let Ran {
         dir,
         session_id,
         summary,
-    }) = ran
-    else {
-        return;
-    };
+    } = ran;
     let delivered = deliver(
-        &state,
-        github.as_ref(),
+        state,
+        github,
         Delivery {
-            repo: &repo,
-            number,
-            branch: &branch,
+            repo: voice.repo,
+            number: voice.number,
+            branch,
             dir: &dir,
             session_id: session_id.clone(),
             summary: &summary,
-            title: brief.title,
+            title: finish.title.clone(),
             trigger: voice.trigger,
-            ids: &ids,
-            note: Some(work.push_note(&ids)),
+            ids: voice.ids,
+            note: Some(work.push_note(voice.ids)),
             always_ask: true,
-            owner_checkout,
+            owner_checkout: *owner_checkout,
             merge_base: work.merge_base(),
         },
     )
     .await;
-    // The threads the comments were in get a reply saying what was done (or why not).
     if matches!(work, Work::Review(_))
         && matches!(delivered, Delivered::Pushed | Delivered::Nothing)
     {
         reply_to_threads(
-            &state,
-            github.as_ref(),
+            state,
+            github,
             Replies {
-                repo: &repo,
-                number,
+                repo: voice.repo,
+                number: voice.number,
                 inline: &work.inline_ids(),
                 summary: &summary,
                 session_id,
-                ids: &ids,
+                ids: voice.ids,
             },
         )
         .await;

@@ -1,7 +1,7 @@
 //! The Fix CI responder: one session in the failing pull request's own worktree, then the
 //! shared commit and push.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use imperium_config::GithubWatch;
@@ -63,6 +63,31 @@ pub async fn fix_ci(
             return;
         }
     };
+    let ran = Ran {
+        worktree,
+        session_id,
+        summary,
+    };
+    deliver_fix(state, github, watch, pr, ran).await;
+}
+
+/// What the fix session produced, and where.
+struct Ran {
+    worktree: PathBuf,
+    session_id: Option<String>,
+    summary: String,
+}
+
+/// Commits and pushes the fix; once pushed, the fix session watches the pull request until it
+/// merges.
+async fn deliver_fix(
+    state: &Arc<DaemonState>,
+    github: &dyn GitHub,
+    watch: &GithubWatch,
+    pr: &FailingPr,
+    ran: Ran,
+) {
+    let repo = &watch.repo;
     let delivered = deliver(
         state,
         github,
@@ -70,10 +95,10 @@ pub async fn fix_ci(
             repo,
             number: pr.number,
             branch: &pr.branch,
-            dir: &worktree,
-            session_id: session_id.clone(),
-            summary: &summary,
-            title: format!("fix: {checks} on #{}", pr.number),
+            dir: &ran.worktree,
+            session_id: ran.session_id.clone(),
+            summary: &ran.summary,
+            title: format!("fix: {} on #{}", pr.checks.join(", "), pr.number),
             trigger: "ci",
             ids: &[],
             note: None,
@@ -83,9 +108,8 @@ pub async fn fix_ci(
         },
     )
     .await;
-    // The fix session now watches the pull request until it merges.
     if delivered == Delivered::Pushed
-        && let Some(session) = session_id.as_deref().and_then(|id| state.session(id))
+        && let Some(session) = ran.session_id.as_deref().and_then(|id| state.session(id))
     {
         state.watch(&session, Some((repo.clone(), pr.number)));
     }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use imperium_github::{Check, GitHub, PrStatus};
 
 use super::entry::{Cursor, Entry};
-use super::feedback::{Item, raise_review_hook, read_feedback};
+use super::feedback::{Arrival, Item, raise_review_hook, read_feedback};
 use super::ledger::{Running, budget_spent};
 use super::owner::{checkout_problem, owns, ready};
 use super::wake::wake;
@@ -274,6 +274,51 @@ fn take_work(
         });
 }
 
+/// The pull request's status, when it is still open: one that is not is finished in the ledger,
+/// and one that cannot be read is looked at again next pass.
+async fn open_pull_request(
+    state: &Arc<DaemonState>,
+    github: &Arc<dyn GitHub>,
+    entry: &Entry,
+) -> Option<PrStatus> {
+    let (repo, number) = (entry.repo.as_str(), entry.number);
+    let pr = match github.pr_status(repo, number).await {
+        Ok(pr) => pr,
+        Err(error) => {
+            tracing::warn!(%repo, pr = number, %error, "could not read the pull request for its comments");
+            return None;
+        }
+    };
+    if pr.state != "OPEN" {
+        state.pr_monitor().ledger().finish(state, repo, number);
+        return None;
+    }
+    Some(pr)
+}
+
+/// A pass that read comments but has nothing due: the cursor still moves past them (when it
+/// did), the card's counts follow and the hook is told.
+fn record_quiet_pass(
+    state: &Arc<DaemonState>,
+    entry: &Entry,
+    (cursor, ignored): (Cursor, u32),
+    arrived: &[Arrival],
+) {
+    if cursor == entry.cursor {
+        return;
+    }
+    let (repo, number) = (entry.repo.as_str(), entry.number);
+    state
+        .pr_monitor()
+        .ledger()
+        .update(state, repo, number, |e| {
+            e.cursor = cursor;
+            e.ignored = e.ignored.saturating_add(ignored);
+        });
+    state.pr_monitor().announce_flags(state, repo, number);
+    raise_review_hook(state, entry, arrived);
+}
+
 /// Examines one claimed pull request and, when work is due and allowed, takes it and starts its
 /// wake in the background.
 pub(super) async fn examine(
@@ -284,17 +329,9 @@ pub(super) async fn examine(
 ) {
     let ledger = state.pr_monitor().ledger();
     let (repo, number) = (entry.repo.clone(), entry.number);
-    let pr = match github.pr_status(&repo, number).await {
-        Ok(pr) => pr,
-        Err(error) => {
-            tracing::warn!(%repo, pr = number, %error, "could not read the pull request for its comments");
-            return;
-        }
-    };
-    if pr.state != "OPEN" {
-        ledger.finish(state, &repo, number);
+    let Some(pr) = open_pull_request(state, github, &entry).await else {
         return;
-    }
+    };
     let settings = state.settings();
     let on = |name: &str| {
         settings
@@ -313,14 +350,7 @@ pub(super) async fn examine(
         (Vec::new(), entry.cursor.clone(), 0, Vec::new())
     };
     let Some(due) = due_work(&entry, &pr, &on, !items.is_empty()) else {
-        if cursor != entry.cursor {
-            ledger.update(state, &repo, number, |e| {
-                e.cursor = cursor;
-                e.ignored = e.ignored.saturating_add(ignored);
-            });
-            state.pr_monitor().announce_flags(state, &repo, number);
-            raise_review_hook(state, &entry, &arrived);
-        }
+        record_quiet_pass(state, &entry, (cursor, ignored), &arrived);
         return;
     };
     let ids: Vec<u64> = items.iter().map(|item| item.comment.id).collect();

@@ -81,6 +81,7 @@ pub fn review_prompt(
     super::prompt::review_prompt(number, branch, &items)
 }
 
+/// The wake timeout set for `session`, if any.
 pub(super) fn timeout_for(session: &str) -> Option<Duration> {
     timeouts()
         .lock()
@@ -89,6 +90,7 @@ pub(super) fn timeout_for(session: &str) -> Option<Duration> {
         .copied()
 }
 
+/// Holds the wake of `session` here when a test asked for it.
 pub(super) async fn paused(session: &str) {
     let pair = pauses()
         .lock()

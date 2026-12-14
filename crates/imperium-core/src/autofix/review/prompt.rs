@@ -4,8 +4,10 @@ use super::feedback::Item;
 use crate::autofix::{DATA_MARK, neutralise, nonce};
 
 const BODY_CHARS: usize = 2000;
+/// The longest login or name quoted in a prompt or an event.
 pub(super) const NAME_CHARS: usize = 64;
 
+/// `text` cut to `max` characters and made safe to quote inside the untrusted block.
 pub(super) fn capped(text: &str, max: usize, multiline: bool) -> String {
     neutralise(&text.chars().take(max).collect::<String>(), multiline)
 }
