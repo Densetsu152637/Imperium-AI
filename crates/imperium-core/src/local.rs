@@ -388,7 +388,7 @@ impl LocalRuntime {
                     self.supervisor.estimate(model)
                 };
                 // A pool cut to fit beside the loaded models is all one agent could use.
-                let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool);
+                let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool).max(1);
                 let planned_context = if planned_pool < launch.pool_tokens {
                     launch.context.min(planned_pool)
                 } else {
