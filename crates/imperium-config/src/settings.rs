@@ -128,6 +128,10 @@ max_swaps_per_min = 6
 # Idle models are swapped out for a model that fits beside them only when it gets this many
 # times the GPU memory alone; 1.0 swaps whenever it gets more, so subagents run fully on the GPU.
 swap_gain = 2.0
+# Re-plan each running llama.cpp model's GPU offload as VRAM frees up: a model started with some
+# layers on the CPU restarts with more (or all) on the GPU once the room is there and its calls
+# have drained. Never moves layers off the GPU; at most one upgrade per model per 5 minutes.
+gpu_rebalance = true
 # Longest a call waits for room or a slot on a local model before it fails.
 max_wait_s = 600
 
@@ -3110,6 +3114,10 @@ pub struct LlamaCppSettings {
     /// How many times the GPU memory a model must get alone, over beside idle models, for them
     /// to be swapped out for it.
     pub swap_gain: f64,
+    /// Re-plans a running model's GPU offload when VRAM frees up: it restarts, once its calls
+    /// have drained, with more of its layers on the GPU.
+    #[serde(default = "default_true")]
+    pub gpu_rebalance: bool,
     /// Longest a call waits for room or a slot on a local model.
     pub max_wait_s: u64,
     /// Extra arguments passed to every `llama-server`.

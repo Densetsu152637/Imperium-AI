@@ -977,6 +977,23 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   budget. Context ceilings stay sized against the memory measured at start (a pool that does
   not fit the live budget is cut, as beside other models), so a budget change never makes a
   loaded model stale.
+- **Rebalancing the GPU offload.** A server's `--n-gpu-layers` is fixed when it starts, so a
+  model that started while other programs held the VRAM would keep layers on the CPU for good.
+  Every 30 s, and whenever the loaded models or the free VRAM change, the controller asks the
+  supervisor to plan again (`Supervisor::rebalance_gpu`, `runtime.llamacpp.gpu_rebalance`, on by
+  default): for each running llama.cpp model it runs the same planner a load uses, beside the
+  other loaded models, on the current budget (free VRAM plus what the model already holds). If
+  that puts every layer on the GPU, or at least a quarter more layers than it runs with, and
+  the KV pool does not shrink, the model is upgraded: new calls wait (*making room*) while its
+  running calls drain, for at most 60 s (then the upgrade is put off for a minute); its saved
+  slots are written as for any restart, the server restarts with the new `--n-gpu-layers` and
+  the same other arguments, and the slots are restored, so callers see a short delay and never
+  an error. A start the server refuses (out of memory) goes back to the old layer count. At most
+  one upgrade per model per 5 minutes; nothing is planned while a load or unload is in flight or
+  a call waits for a model to load; layers are never moved off the GPU by it (eviction, the
+  budget and the pool governor own that). Each upgrade is logged with the old and new layer
+  counts and the reason (`vram_freed`), reported as a `promote` move, and `LoadedStatus` shows
+  the new `gpu_layers`.
 - **Every move says why.** The supervisor reports each move (`Supervisor::moves`) and the daemon
   sends it to every client as `model.residency` (`ModelResidency`: `action`, `model_id`,
   `holder`, `reason`, `ok`, `detail`, `seconds`, `bytes`). Reasons: `call`, `resume`, `room`,
