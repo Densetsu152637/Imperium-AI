@@ -87,6 +87,7 @@ pub use secrets_file::{
     directory_backend_recorded, forget_directory_backend, record_directory_backend,
 };
 pub use settings::CONTAINER_TIER_ON_SERVER;
+pub use settings::{AFTERBURNER_DEFAULT_PATH, GPU_PROFILE_SLOTS, GpuBackend, GpuSettings};
 pub use settings::{
     ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
     CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EffectiveWorktreeLocation,

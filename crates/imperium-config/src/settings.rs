@@ -154,6 +154,9 @@ pub struct Settings {
     pub runtime: RuntimeSettings,
     #[serde(default)]
     pub hardware: HardwareSettings,
+    /// `[gpu]`: compute clock profiles while a GPU job runs (see docs/plans/gpu-clock-profiles.md).
+    #[serde(default)]
+    pub gpu: GpuSettings,
     #[serde(default)]
     pub mcp: McpSettings,
     #[serde(default)]
@@ -3137,6 +3140,61 @@ pub struct HardwareSettings {
     pub vram_mb: Option<u64>,
     #[serde(default)]
     pub ram_mb: Option<u64>,
+}
+
+/// Where MSI Afterburner usually installs its executable.
+pub const AFTERBURNER_DEFAULT_PATH: &str =
+    r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe";
+/// Afterburner saves five profiles, selected with `-Profile1` to `-Profile5`.
+pub const GPU_PROFILE_SLOTS: std::ops::RangeInclusive<u8> = 1..=5;
+
+/// The program that switches the GPU's clock profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuBackend {
+    /// MSI Afterburner: `MSIAfterburner.exe -ProfileN`.
+    Afterburner,
+}
+
+/// `[gpu]`: switch the GPU to a saved compute profile while a local model, training run or media
+/// job uses it, and back to the user's own profile when the last one stops. Imperium only
+/// selects profiles the user saved in the backend; it never sets clocks itself. Off by default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GpuSettings {
+    pub enabled: bool,
+    pub backend: GpuBackend,
+    /// The Afterburner executable.
+    pub afterburner_path: PathBuf,
+    /// The saved profile (1 to 5) to select while the GPU is in use: the user's stock or
+    /// otherwise compute-stable one. Unset keeps switching off.
+    pub compute_profile: Option<u8>,
+    /// The saved profile (1 to 5) to select when the last GPU job stops: the user's own. Unset
+    /// keeps switching off, so Imperium never leaves the GPU on a profile it cannot undo.
+    pub restore_profile: Option<u8>,
+    /// Highest graphics clock (MHz) `nvidia-smi` may report before a job's start is warned about.
+    pub max_clock_mhz: Option<u32>,
+}
+
+impl Default for GpuSettings {
+    fn default() -> Self {
+        GpuSettings {
+            enabled: false,
+            backend: GpuBackend::Afterburner,
+            afterburner_path: PathBuf::from(AFTERBURNER_DEFAULT_PATH),
+            compute_profile: None,
+            restore_profile: None,
+            max_clock_mhz: None,
+        }
+    }
+}
+
+impl GpuSettings {
+    /// Whether profile switching is on and both profiles are valid saved-profile numbers.
+    pub fn switching(&self) -> bool {
+        let valid = |p: Option<u8>| p.is_some_and(|p| GPU_PROFILE_SLOTS.contains(&p));
+        self.enabled && valid(self.compute_profile) && valid(self.restore_profile)
+    }
 }
 
 /// One row of the model table, written as `[[models.catalog]]`.
