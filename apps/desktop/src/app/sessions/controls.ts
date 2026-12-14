@@ -30,6 +30,7 @@ export const control = (ctx: SessionCtx) => (sessionId: string, params: Partial<
       : client.call<SessionControlResult>("session.control", full);
 };
 
+/** Pins or unpins a session in the list; the row follows once the daemon has taken it. */
 export const setSessionPinned = (ctx: SessionCtx) => (sessionId: string, pinned: boolean) => {
   control(ctx)(sessionId, { action: "set_pinned", pinned }).then(() => patchSummary(ctx, sessionId, { pinned }), ctx.fail("Could not pin the session"));
 };
@@ -46,6 +47,7 @@ export const setSessionArchived = (ctx: SessionCtx) => (sessionId: string, archi
   control(ctx)(sessionId, { action: archived ? "archive" : "unarchive" }).catch(ctx.fail("Could not change the session's archive state"));
 };
 
+/** Sets when the selected session resumes after a pause; a refusal is reported. */
 export const setResumePolicy = (ctx: SessionCtx) => async (policy: ResumePolicy) => {
   if (!ctx.selected) return;
   const id = ctx.selected;
@@ -57,6 +59,7 @@ export const setResumePolicy = (ctx: SessionCtx) => async (policy: ResumePolicy)
   }
 };
 
+/** Resumes the selected session at once, whatever its resume policy says. */
 export const resumeNow = (ctx: SessionCtx) => () => {
   if (ctx.selected) control(ctx)(ctx.selected, { action: "resume_now" }).catch(ctx.fail("Could not resume the session"));
 };
