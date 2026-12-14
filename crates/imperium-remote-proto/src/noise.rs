@@ -5,9 +5,19 @@
 //!   message 1 made without it before it keeps any state or sends message 2.
 //! - Bound (every later connection): `Noise_IK_25519_ChaChaPoly_BLAKE2s`.
 //!
-//! Both sides set the prologue to `"imperium-remote/v1" || protocol_version (u16) || addr (16)
-//! || peer_kind (1)`, so a session cannot be moved between daemons, kinds or versions.
+//! Through the relay, both sides set the prologue to `"imperium-remote/v1" || protocol_version
+//! (u16) || addr (16) || peer_kind (1)`, so a session cannot be moved between daemons, kinds or
+//! versions. On a direct path (LAN or overlay, where there may be no relay address at all: a QR
+//! with no relay fields), the prologue is `"imperium-remote/v1/direct" || protocol_version (u16)
+//! || peer_kind (1)`; a relay session and a direct session never share a prologue. Each end knows
+//! which path it is on, so passing `None` for the address on a direct path and `Some` through the
+//! relay keeps both ends in step, and rotating the relay key never breaks direct sessions.
 //! Handshake payloads must be empty: nothing is acted on before the handshake completes.
+//!
+//! The responder learns the initiator's static key from message 1, but message 1 can be
+//! replayed: a responder (and its channel) built from a replayed message 1 looks the same as a
+//! fresh one until the peer's first transport message decrypts. [`Channel::is_confirmed`] says
+//! whether that has happened; record a device or consume a pairing only once it is `true`.
 //!
 //! After the handshake, each application message is split into chunks. A chunk's plaintext is a
 //! continuation flag (`0x01` more follows, `0x00` last) and up to [`MAX_CHUNK_PAYLOAD`] bytes;
@@ -31,6 +41,7 @@ pub const PAIRING_PATTERN: &str = "Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s";
 pub const BOUND_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 
 const PROLOGUE_LABEL: &[u8] = b"imperium-remote/v1";
+const DIRECT_PROLOGUE_LABEL: &[u8] = b"imperium-remote/v1/direct";
 
 const FLAG_LAST: u8 = 0x00;
 const FLAG_MORE: u8 = 0x01;
@@ -84,13 +95,22 @@ impl Mode<'_> {
     }
 }
 
-/// The Noise prologue for a session with the daemon at `addr`.
+/// The Noise prologue for a session with the daemon at relay address `addr`, or, for `None`, a
+/// session on a direct path (LAN or overlay) with no relay address.
 #[must_use]
-pub fn prologue(addr: &Addr, kind: PeerKind) -> Vec<u8> {
-    let mut out = Vec::with_capacity(PROLOGUE_LABEL.len() + 2 + ADDR_LEN + 1);
-    out.extend_from_slice(PROLOGUE_LABEL);
-    out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-    out.extend_from_slice(&addr.0);
+pub fn prologue(addr: Option<&Addr>, kind: PeerKind) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DIRECT_PROLOGUE_LABEL.len() + 2 + ADDR_LEN + 1);
+    match addr {
+        Some(addr) => {
+            out.extend_from_slice(PROLOGUE_LABEL);
+            out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+            out.extend_from_slice(&addr.0);
+        }
+        None => {
+            out.extend_from_slice(DIRECT_PROLOGUE_LABEL);
+            out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        }
+    }
     out.push(kind as u8);
     out
 }
@@ -149,13 +169,13 @@ impl std::fmt::Debug for Initiator {
 }
 
 impl Initiator {
-    /// Starts a handshake with the daemon whose Noise static key is `daemon` and whose relay
-    /// address is `addr`. Returns the initiator and message 1.
+    /// Starts a handshake with the daemon whose Noise static key is `daemon`, through the relay
+    /// at address `Some(addr)` or on a direct path (`None`). Returns the initiator and message 1.
     pub fn start(
         mode: Mode<'_>,
         local: &NoiseKeypair,
         daemon: &NoisePublicKey,
-        addr: &Addr,
+        addr: Option<&Addr>,
     ) -> Result<(Self, Vec<u8>), NoiseError> {
         let prologue = prologue(addr, mode.kind());
         let mut state = builder(mode, local, &prologue)?
@@ -166,10 +186,11 @@ impl Initiator {
         Ok((Self { state }, message))
     }
 
-    /// Reads message 2 and returns the established channel.
+    /// Reads message 2 and returns the established channel. Message 2 proves the daemon holds
+    /// its static key and answered this message 1, so the channel is confirmed at once.
     pub fn finish(mut self, message: &[u8]) -> Result<Channel, NoiseError> {
         read_empty(&mut self.state, message)?;
-        Channel::from_handshake(self.state)
+        Channel::from_handshake(self.state, true)
     }
 }
 
@@ -190,12 +211,13 @@ impl std::fmt::Debug for Responder {
 }
 
 impl Responder {
-    /// Reads message 1. For pairing, a message 1 made without the right PSK, for another
-    /// daemon static key, or with another prologue fails here, before any state is kept.
+    /// Reads message 1 on the path `addr` names (`Some` through the relay, `None` direct). For
+    /// pairing, a message 1 made without the right PSK, for another daemon static key, or with
+    /// another prologue fails here, before any state is kept.
     pub fn read(
         mode: Mode<'_>,
         local: &NoiseKeypair,
-        addr: &Addr,
+        addr: Option<&Addr>,
         message: &[u8],
     ) -> Result<Self, NoiseError> {
         let prologue = prologue(addr, mode.kind());
@@ -207,16 +229,20 @@ impl Responder {
         Ok(Self { state, remote })
     }
 
-    /// The initiator's Noise static key, authenticated by message 1.
+    /// The initiator's Noise static key as message 1 states it. Message 1 can be replayed, so
+    /// this proves only that the key's holder made some message 1 for this daemon, not that it
+    /// is on the line now: decide whether to answer from it (a known device for a bound peer),
+    /// but record a device or consume a pairing only after [`Channel::is_confirmed`].
     #[must_use]
     pub fn remote_static(&self) -> NoisePublicKey {
         self.remote
     }
 
-    /// Writes message 2 and returns the established channel with it.
+    /// Writes message 2 and returns the established channel with it. The channel is not yet
+    /// confirmed: see [`Channel::is_confirmed`].
     pub fn accept(mut self) -> Result<(Channel, Vec<u8>), NoiseError> {
         let message = write_empty(&mut self.state)?;
-        Ok((Channel::from_handshake(self.state)?, message))
+        Ok((Channel::from_handshake(self.state, false)?, message))
     }
 }
 
@@ -236,6 +262,7 @@ pub struct Channel {
     handshake_hash: [u8; 32],
     pending: Zeroizing<Vec<u8>>,
     poisoned: bool,
+    confirmed: bool,
 }
 
 impl std::fmt::Debug for Channel {
@@ -243,12 +270,13 @@ impl std::fmt::Debug for Channel {
         f.debug_struct("Channel")
             .field("remote", &self.remote)
             .field("poisoned", &self.poisoned)
+            .field("confirmed", &self.confirmed)
             .finish_non_exhaustive()
     }
 }
 
 impl Channel {
-    fn from_handshake(state: snow::HandshakeState) -> Result<Self, NoiseError> {
+    fn from_handshake(state: snow::HandshakeState, confirmed: bool) -> Result<Self, NoiseError> {
         let remote = remote_static(&state)?;
         let handshake_hash: [u8; 32] = state
             .get_handshake_hash()
@@ -263,6 +291,7 @@ impl Channel {
             handshake_hash,
             pending: Zeroizing::new(Vec::new()),
             poisoned: false,
+            confirmed,
         })
     }
 
@@ -276,6 +305,16 @@ impl Channel {
     #[must_use]
     pub fn handshake_hash(&self) -> [u8; 32] {
         self.handshake_hash
+    }
+
+    /// Whether the peer has proven it holds the session keys: always on the initiator (message 2
+    /// did that), and on the responder once a transport message from the peer has decrypted. A
+    /// responder built from a replayed message 1 never gets there, because the replayer lacks
+    /// the initiator's ephemeral key. The daemon records a device or consumes a pairing only
+    /// when this is `true`.
+    #[must_use]
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed
     }
 
     /// Whether an earlier failure closed the channel.
@@ -338,6 +377,9 @@ impl Channel {
         let Ok(len) = self.transport.read_message(message, &mut plaintext) else {
             return self.fail(NoiseError::Integrity);
         };
+        // The peer encrypted under this session's keys: the handshake is confirmed even if the
+        // plaintext then proves malformed.
+        self.confirmed = true;
         let Some((&flag, chunk)) = plaintext[..len].split_first() else {
             return self.fail(NoiseError::BadFlag);
         };
@@ -364,8 +406,9 @@ mod tests {
         let daemon = NoiseKeypair::generate();
         let phone = NoiseKeypair::generate();
         let addr = Addr::of_daemon(&RelaySigningKey::generate().public());
-        let (init, m1) = Initiator::start(Mode::Bound, &phone, &daemon.public(), &addr).unwrap();
-        let (resp, m2) = Responder::read(Mode::Bound, &daemon, &addr, &m1)
+        let (init, m1) =
+            Initiator::start(Mode::Bound, &phone, &daemon.public(), Some(&addr)).unwrap();
+        let (resp, m2) = Responder::read(Mode::Bound, &daemon, Some(&addr), &m1)
             .unwrap()
             .accept()
             .unwrap();
@@ -405,7 +448,7 @@ mod tests {
         let addr = Addr([3; ADDR_LEN]);
         let secret = PairingSecret::generate();
         let (psk, _) = secret.derive(&addr);
-        let prologue = prologue(&addr, PeerKind::Pairing);
+        let prologue = prologue(Some(&addr), PeerKind::Pairing);
         let mut state = builder(Mode::Pairing(&psk), &phone, &prologue)
             .unwrap()
             .remote_public_key(&daemon.public().0)
@@ -415,7 +458,7 @@ mod tests {
         let mut m1 = vec![0u8; MAX_NOISE_MESSAGE];
         let len = state.write_message(b"0-rtt", &mut m1).unwrap();
         m1.truncate(len);
-        let err = Responder::read(Mode::Pairing(&psk), &daemon, &addr, &m1).unwrap_err();
+        let err = Responder::read(Mode::Pairing(&psk), &daemon, Some(&addr), &m1).unwrap_err();
         assert_eq!(err, NoiseError::UnexpectedPayload);
     }
 }

@@ -132,11 +132,21 @@ fn handshake(
     phone_noise: &NoiseKeypair,
     mode: Mode<'_>,
 ) -> (Channel, Channel) {
-    let (init, m1) =
-        Initiator::start(mode, phone_noise, &daemon.noise.public(), &daemon.addr).unwrap();
+    let (init, m1) = Initiator::start(
+        mode,
+        phone_noise,
+        &daemon.noise.public(),
+        Some(&daemon.addr),
+    )
+    .unwrap();
     send_data(phone_link, 0, m1);
-    let responder =
-        Responder::read(mode, &daemon.noise, &daemon.addr, &recv_data(&daemon.link)).unwrap();
+    let responder = Responder::read(
+        mode,
+        &daemon.noise,
+        Some(&daemon.addr),
+        &recv_data(&daemon.link),
+    )
+    .unwrap();
     let (daemon_channel, m2) = responder.accept().unwrap();
     send_data(&daemon.link, peer_id, m2);
     (init.finish(&recv_data(phone_link)).unwrap(), daemon_channel)
@@ -171,7 +181,6 @@ fn pair(relay: &FakeRelay, daemon: &Daemon) -> Paired {
         &daemon.relay_key,
         &proof,
         relay.now() + PAIRING_TICKET_LIFETIME_SECS,
-        [1; 16],
     );
 
     // The phone derives the same values from the QR code's secret.
@@ -199,12 +208,7 @@ fn pair(relay: &FakeRelay, daemon: &Daemon) -> Paired {
         .try_into()
         .unwrap();
     let phone_key = imperium_remote_proto::keys::RelayPublicKey::from_bytes(&key_bytes).unwrap();
-    let bound = Ticket::bound(
-        &daemon.relay_key,
-        phone_key,
-        relay.now() + 30 * 24 * 3600,
-        [2; 16],
-    );
+    let bound = Ticket::bound(&daemon.relay_key, phone_key, relay.now() + 30 * 24 * 3600);
     send_message(&mut daemon_side, &daemon.link, peer_id, &bound.encode());
     let received = Ticket::decode(&recv_message(&mut phone, &phone_link).unwrap()).unwrap();
     assert_eq!(received, bound);
@@ -275,7 +279,7 @@ fn a_pairing_ticket_admits_one_connection() {
     let relay = relay();
     let daemon = register(&relay, "alice");
     let (_, proof) = PairingSecret::generate().derive(&daemon.addr);
-    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60, [9; 16]);
+    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60);
     let first = connect_pairing(
         &relay,
         "alice",
@@ -293,7 +297,7 @@ fn a_pairing_ticket_needs_its_proof() {
     let daemon = register(&relay, "alice");
     let (_, proof) = PairingSecret::generate().derive(&daemon.addr);
     let (_, wrong) = PairingSecret::generate().derive(&daemon.addr);
-    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60, [9; 16]);
+    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60);
     assert!(connect_pairing(&relay, "alice", daemon.addr, ticket.clone(), wrong).is_none());
     // A refused attempt does not consume the ticket.
     assert!(connect_pairing(&relay, "alice", daemon.addr, ticket, proof).is_some());
@@ -305,7 +309,7 @@ fn another_account_cannot_reach_the_daemon_even_with_a_ticket() {
     let relay = relay();
     let daemon = register(&relay, "alice");
     let (_, proof) = PairingSecret::generate().derive(&daemon.addr);
-    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60, [9; 16]);
+    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60);
     assert!(connect_pairing(&relay, "mallory", daemon.addr, ticket, proof).is_none());
     assert!(daemon.link.recv().is_none(), "nothing reached the daemon");
 }
@@ -315,7 +319,7 @@ fn expired_and_forged_tickets_are_refused() {
     let relay = relay();
     let daemon = register(&relay, "alice");
     let (_, proof) = PairingSecret::generate().derive(&daemon.addr);
-    let expired = Ticket::pairing(&daemon.relay_key, &proof, relay.now() - 1, [1; 16]);
+    let expired = Ticket::pairing(&daemon.relay_key, &proof, relay.now() - 1);
     assert!(
         connect_pairing(
             &relay,
@@ -329,8 +333,7 @@ fn expired_and_forged_tickets_are_refused() {
 
     let attacker = RelaySigningKey::generate();
     let phone = RelaySigningKey::generate();
-    let mut forged_bytes =
-        Ticket::bound(&attacker, phone.public(), relay.now() + 60, [2; 16]).encode();
+    let mut forged_bytes = Ticket::bound(&attacker, phone.public(), relay.now() + 60).encode();
     forged_bytes[1..17].copy_from_slice(&daemon.addr.0);
     let forged = Ticket::decode(&forged_bytes).unwrap();
     assert!(connect_bound(&relay, "alice", &phone, daemon.addr, forged).is_none());

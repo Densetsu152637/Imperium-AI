@@ -42,26 +42,79 @@ const TAG_REVOKE: u8 = 0x15;
 const AUTH_PAIRING: u8 = 1;
 const AUTH_BOUND: u8 = 2;
 
-/// The relay's host name as both ends sign it: 1 to 253 bytes of printable ASCII, so it can
-/// carry a port (`relay.example.com:443`).
+/// The default `wss` port, left out of the canonical host.
+const DEFAULT_PORT: u16 = 443;
+
+/// The relay's host as both ends sign it, in one canonical spelling so the relay and its clients
+/// always sign the same bytes: lowercase, no trailing dot, and a port only when it is not 443
+/// (`relay.example.com`, `relay.example.com:8443`, `[2001:db8::1]:8443`). The name is letters,
+/// digits, `-` and `.` (no empty label), or a bracketed IPv6 literal; the port is 1 to 65535
+/// with no leading zero. At most 253 bytes after canonicalisation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayHost(String);
 
 impl RelayHost {
-    /// A host, or an error when it is empty, too long or not printable ASCII.
+    /// The canonical form of `host`, or an error when it is not a valid host. Any spelling of
+    /// the same host (`Relay.Example.COM.:443`) gives the same value.
     pub fn new(host: impl Into<String>) -> Result<Self, DecodeError> {
-        let host = host.into();
-        if host.is_empty() || !host.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(DecodeError::Invalid("relay host"));
-        }
-        if host.len() > MAX_RELAY_HOST {
+        const INVALID: DecodeError = DecodeError::Invalid("relay host");
+        let host = host.into().to_ascii_lowercase();
+        let (name, port) = if let Some(rest) = host.strip_prefix('[') {
+            let (literal, after) = rest.split_once(']').ok_or(INVALID)?;
+            let port = match after {
+                "" => None,
+                _ => Some(after.strip_prefix(':').ok_or(INVALID)?),
+            };
+            if literal.is_empty()
+                || !literal.contains(':')
+                || !literal
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            {
+                return Err(INVALID);
+            }
+            (format!("[{literal}]"), port)
+        } else {
+            let (name, port) = match host.split_once(':') {
+                Some((name, port)) => (name, Some(port)),
+                None => (host.as_str(), None),
+            };
+            let name = name.strip_suffix('.').unwrap_or(name);
+            if name.is_empty()
+                || name.split('.').any(str::is_empty)
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            {
+                return Err(INVALID);
+            }
+            (name.to_owned(), port)
+        };
+        let port = match port {
+            None => None,
+            Some(digits) => {
+                if digits.is_empty()
+                    || digits.starts_with('0')
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err(INVALID);
+                }
+                let port: u16 = digits.parse().map_err(|_| INVALID)?;
+                (port != DEFAULT_PORT).then_some(port)
+            }
+        };
+        let canonical = match port {
+            Some(port) => format!("{name}:{port}"),
+            None => name,
+        };
+        if canonical.len() > MAX_RELAY_HOST {
             return Err(DecodeError::TooLong {
                 what: "relay host",
-                len: host.len(),
+                len: canonical.len(),
                 max: MAX_RELAY_HOST,
             });
         }
-        Ok(Self(host))
+        Ok(Self(canonical))
     }
 
     /// The host as text.
@@ -96,17 +149,34 @@ pub struct Register {
 }
 
 impl Register {
-    /// Answers `challenge` from the relay at `host`.
+    /// Answers `challenge` from the relay at `host`, with a fresh random nonce.
     #[must_use]
     pub fn sign(key: &RelaySigningKey, challenge: &[u8; NONCE_LEN], host: &RelayHost) -> Self {
+        Self::sign_with_nonce(key, challenge, host, random_bytes())
+    }
+
+    /// [`Register::sign`] with a caller-chosen nonce, for test vectors. The nonce must be fresh
+    /// for every registration, so production code uses [`Register::sign`].
+    #[must_use]
+    pub fn sign_with_nonce(
+        key: &RelaySigningKey,
+        challenge: &[u8; NONCE_LEN],
+        host: &RelayHost,
+        nonce: [u8; NONCE_LEN],
+    ) -> Self {
         let daemon = key.public();
-        let nonce = random_bytes();
         let fields = challenge_fields(challenge, &nonce, host, &Addr::of_daemon(&daemon));
         Self {
             daemon,
             nonce,
             signature: sign::sign(key, SignatureType::Register, &fields),
         }
+    }
+
+    /// The signature bytes.
+    #[must_use]
+    pub fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.signature
     }
 
     /// The daemon's address when the signature verifies against the challenge the relay sent
@@ -184,7 +254,7 @@ impl Connect {
         }
     }
 
-    /// A bound connect, signed by the phone's relay key.
+    /// A bound connect, signed by the phone's relay key, with a fresh random nonce.
     #[must_use]
     pub fn bound(
         phone: &RelaySigningKey,
@@ -193,7 +263,20 @@ impl Connect {
         challenge: &[u8; NONCE_LEN],
         host: &RelayHost,
     ) -> Self {
-        let nonce = random_bytes();
+        Self::bound_with_nonce(phone, addr, ticket, challenge, host, random_bytes())
+    }
+
+    /// [`Connect::bound`] with a caller-chosen nonce, for test vectors. The nonce must be fresh
+    /// for every connect, so production code uses [`Connect::bound`].
+    #[must_use]
+    pub fn bound_with_nonce(
+        phone: &RelaySigningKey,
+        addr: Addr,
+        ticket: Ticket,
+        challenge: &[u8; NONCE_LEN],
+        host: &RelayHost,
+        nonce: [u8; NONCE_LEN],
+    ) -> Self {
         let signature = sign::sign(
             phone,
             SignatureType::Connect,
@@ -274,6 +357,12 @@ impl Revoke {
         out
     }
 
+    /// The signature bytes.
+    #[must_use]
+    pub fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.signature
+    }
+
     /// Whether `daemon` signed this revocation for its own address.
     #[must_use]
     pub fn verify(&self, daemon: &RelayPublicKey) -> bool {
@@ -310,8 +399,9 @@ pub struct PushRequest {
     pub kind: PushKind,
     /// An id the phone uses to fetch details over the channel.
     pub opaque_id: [u8; PUSH_ID_LEN],
-    /// The sealed title, at most [`MAX_PUSH_SEALED`] bytes; empty for none.
-    pub sealed: Vec<u8>,
+    /// The sealed title, at most [`MAX_PUSH_SEALED`] bytes; empty for none. Private, so it
+    /// cannot grow past the limit after signing or decoding.
+    sealed: Vec<u8>,
     signature: [u8; SIGNATURE_LEN],
 }
 
@@ -352,6 +442,18 @@ impl PushRequest {
         out.extend_from_slice(&self.opaque_id);
         put_long_bytes(&mut out, &self.sealed);
         out
+    }
+
+    /// The sealed title, at most [`MAX_PUSH_SEALED`] bytes; empty for none.
+    #[must_use]
+    pub fn sealed(&self) -> &[u8] {
+        &self.sealed
+    }
+
+    /// The signature bytes.
+    #[must_use]
+    pub fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+        &self.signature
     }
 
     /// Whether `daemon` signed this request for its own address.

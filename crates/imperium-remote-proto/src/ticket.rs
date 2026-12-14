@@ -10,13 +10,13 @@
 
 use thiserror::Error;
 
-use crate::DecodeError;
 use crate::codec::Reader;
 use crate::keys::{
     ADDR_LEN, Addr, KEY_LEN, PairingProof, RelayPublicKey, RelaySigningKey, SIGNATURE_LEN,
 };
 use crate::limits::{BOUND_TICKET_LIFETIME_SECS, CLOCK_SKEW_SECS, PAIRING_TICKET_LIFETIME_SECS};
 use crate::sign::{self, SignatureType};
+use crate::{DecodeError, random_bytes};
 
 /// Length of a ticket id.
 pub const TICKET_ID_LEN: usize = 16;
@@ -70,15 +70,28 @@ pub enum TicketError {
     /// `not_after` has passed.
     #[error("ticket expired")]
     Expired,
-    /// `not_after` is further away than the kind's lifetime plus clock skew.
+    /// `not_after` is further away than the kind allows (see [`Ticket::verify`]).
     #[error("ticket lifetime too long")]
     LifetimeTooLong,
 }
 
 impl Ticket {
-    /// Signs a pairing ticket.
+    /// Signs a pairing ticket with a fresh random `ticket_id`.
     #[must_use]
-    pub fn pairing(
+    pub fn pairing(daemon: &RelaySigningKey, proof: &PairingProof, not_after: u64) -> Self {
+        Self::pairing_with_id(daemon, proof, not_after, random_bytes())
+    }
+
+    /// Signs a bound ticket for the phone holding `phone`, with a fresh random `ticket_id`.
+    #[must_use]
+    pub fn bound(daemon: &RelaySigningKey, phone: RelayPublicKey, not_after: u64) -> Self {
+        Self::bound_with_id(daemon, phone, not_after, random_bytes())
+    }
+
+    /// [`Ticket::pairing`] with a caller-chosen `ticket_id`, for test vectors. The relay counts
+    /// single use by id, so production code uses [`Ticket::pairing`].
+    #[must_use]
+    pub fn pairing_with_id(
         daemon: &RelaySigningKey,
         proof: &PairingProof,
         not_after: u64,
@@ -94,9 +107,9 @@ impl Ticket {
         )
     }
 
-    /// Signs a bound ticket for the phone holding `phone`.
+    /// [`Ticket::bound`] with a caller-chosen `ticket_id`, for test vectors.
     #[must_use]
-    pub fn bound(
+    pub fn bound_with_id(
         daemon: &RelaySigningKey,
         phone: RelayPublicKey,
         not_after: u64,
@@ -130,10 +143,13 @@ impl Ticket {
         }
     }
 
-    fn lifetime(&self) -> u64 {
+    /// How far past `now` the kind's `not_after` may lie: a pairing ticket its 5-minute lifetime
+    /// and nothing more (remote-relay plan 3.2 grants clock skew only to bound tickets), a bound
+    /// ticket 30 days plus [`CLOCK_SKEW_SECS`].
+    fn max_ahead(&self) -> u64 {
         match self.body {
             TicketBody::Pairing { .. } => PAIRING_TICKET_LIFETIME_SECS,
-            TicketBody::Bound { .. } => BOUND_TICKET_LIFETIME_SECS,
+            TicketBody::Bound { .. } => BOUND_TICKET_LIFETIME_SECS + CLOCK_SKEW_SECS,
         }
     }
 
@@ -159,7 +175,8 @@ impl Ticket {
 
     /// Checks, in this order, that the ticket names `addr`, that its signature verifies under
     /// `daemon` and its own type, that it has not expired at `now`, and that its `not_after` is
-    /// no further from `now` than its kind's lifetime plus clock skew.
+    /// no further from `now` than its kind allows: 5 minutes for a pairing ticket, 30 days plus
+    /// 5 minutes of clock skew for a bound ticket.
     pub fn verify(
         &self,
         daemon: &RelayPublicKey,
@@ -180,9 +197,7 @@ impl Ticket {
         if now > self.not_after {
             return Err(TicketError::Expired);
         }
-        let ceiling = now
-            .saturating_add(self.lifetime())
-            .saturating_add(CLOCK_SKEW_SECS);
+        let ceiling = now.saturating_add(self.max_ahead());
         if self.not_after > ceiling {
             return Err(TicketError::LifetimeTooLong);
         }

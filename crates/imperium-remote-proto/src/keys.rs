@@ -241,6 +241,7 @@ fn x25519_public(private: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
 pub struct PairingSecret(Zeroizing<[u8; KEY_LEN]>);
 
 const PAIRING_SALT: &[u8] = b"imperium-remote/v1/pairing";
+const DIRECT_PAIRING_SALT: &[u8] = b"imperium-remote/v1/pairing-direct";
 const PSK_INFO: &[u8] = b"noise-psk1";
 const PROOF_INFO: &[u8] = b"relay-pairing-proof";
 
@@ -279,6 +280,19 @@ impl PairingSecret {
         hk.expand(PROOF_INFO, proof.as_mut_slice())
             .expect("32 bytes is a valid HKDF-SHA-256 length");
         (Psk(psk), PairingProof(proof))
+    }
+
+    /// The Noise PSK for a pairing with no relay (a QR with no relay fields, used on the LAN and
+    /// overlay paths): HKDF-SHA-256 with `salt = "imperium-remote/v1/pairing-direct"` and
+    /// `info = "noise-psk1"`. There is no relay pairing proof, since no relay ticket exists. The
+    /// salt differs from the relay derivation's, so the two PSKs of one secret are unrelated.
+    #[must_use]
+    pub fn derive_direct(&self) -> Psk {
+        let hk = Hkdf::<Sha256>::new(Some(DIRECT_PAIRING_SALT), self.0.as_slice());
+        let mut psk = Zeroizing::new([0u8; KEY_LEN]);
+        hk.expand(PSK_INFO, psk.as_mut_slice())
+            .expect("32 bytes is a valid HKDF-SHA-256 length");
+        Psk(psk)
     }
 }
 

@@ -74,8 +74,8 @@ fn every_control_message() -> Vec<Control> {
     let phone = RelaySigningKey::generate();
     let addr = Addr::of_daemon(&daemon.public());
     let (_, proof) = PairingSecret::generate().derive(&addr);
-    let pairing = Ticket::pairing(&daemon, &proof, NOW + 60, [5; 16]);
-    let bound = Ticket::bound(&daemon, phone.public(), NOW + 60, [6; 16]);
+    let pairing = Ticket::pairing(&daemon, &proof, NOW + 60);
+    let bound = Ticket::bound(&daemon, phone.public(), NOW + 60);
     vec![
         Control::Challenge([4; 32]),
         Control::Register(Register::sign(&daemon, &[4; 32], &host())),
@@ -240,8 +240,13 @@ fn signed_messages_verify_and_refuse_tampering() {
     let mut tampered = push.clone();
     tampered.kind = PushKind::Wake;
     assert!(!tampered.verify(&daemon.public()));
-    let mut tampered = push;
-    tampered.sealed[0] ^= 1;
+    // The sealed title can change only through the wire (the field is private, so a signed
+    // request cannot grow past the limit); a changed byte fails the signature.
+    assert_eq!(push.sealed(), &[3; 10]);
+    let mut bytes = push.encode();
+    let last_sealed = bytes.len() - push.signature().len() - 1;
+    bytes[last_sealed] ^= 1;
+    let tampered = PushRequest::decode(&bytes).unwrap();
     assert!(!tampered.verify(&daemon.public()));
 }
 
@@ -268,7 +273,7 @@ fn a_pairing_ticket_signature_is_not_a_bound_ticket() {
     let phone = RelaySigningKey::generate();
     // Bound ticket fields have the same shape as pairing fields; swap the kind byte so the
     // pairing signature is presented as a bound ticket for the same 32 bytes.
-    let bound = Ticket::bound(&daemon, phone.public(), NOW + 60, [1; 16]);
+    let bound = Ticket::bound(&daemon, phone.public(), NOW + 60);
     let mut bytes = bound.encode();
     bytes[0] = 1;
     let as_pairing = Ticket::decode(&bytes).unwrap();
@@ -286,7 +291,7 @@ fn ticket_checks() {
     let phone = RelaySigningKey::generate();
     let (_, proof) = PairingSecret::generate().derive(&addr);
 
-    let pairing = Ticket::pairing(&daemon, &proof, NOW + PAIRING_TICKET_LIFETIME_SECS, [1; 16]);
+    let pairing = Ticket::pairing(&daemon, &proof, NOW + PAIRING_TICKET_LIFETIME_SECS);
     assert_eq!(pairing.verify(&daemon.public(), &addr, NOW), Ok(()));
     assert_eq!(Ticket::decode(&pairing.encode()).unwrap(), pairing);
     assert_eq!(
@@ -309,7 +314,7 @@ fn ticket_checks() {
 
     // A ticket signed by another key but claiming this daemon's address.
     let forged = Ticket::decode(&{
-        let mut bytes = Ticket::pairing(&other, &proof, NOW + 60, [1; 16]).encode();
+        let mut bytes = Ticket::pairing(&other, &proof, NOW + 60).encode();
         bytes[1..17].copy_from_slice(&addr.0);
         bytes
     })
@@ -319,29 +324,46 @@ fn ticket_checks() {
         Err(TicketError::BadSignature)
     );
 
-    let bound = Ticket::bound(
-        &daemon,
-        phone.public(),
-        NOW + BOUND_TICKET_LIFETIME_SECS,
-        [2; 16],
-    );
+    let bound = Ticket::bound(&daemon, phone.public(), NOW + BOUND_TICKET_LIFETIME_SECS);
     assert_eq!(bound.verify(&daemon.public(), &addr, NOW), Ok(()));
     let too_long = Ticket::bound(
         &daemon,
         phone.public(),
         NOW + BOUND_TICKET_LIFETIME_SECS + CLOCK_SKEW_SECS + 1,
-        [3; 16],
     );
     assert_eq!(
         too_long.verify(&daemon.public(), &addr, NOW),
         Err(TicketError::LifetimeTooLong)
     );
-    let thirty_one_days = Ticket::bound(&daemon, phone.public(), NOW + 31 * 24 * 3600, [4; 16]);
+    let thirty_one_days = Ticket::bound(&daemon, phone.public(), NOW + 31 * 24 * 3600);
     assert_eq!(
         thirty_one_days.verify(&daemon.public(), &addr, NOW),
         Err(TicketError::LifetimeTooLong)
     );
-    let long_pairing = Ticket::pairing(&daemon, &proof, NOW + 3600, [5; 16]);
+    // A pairing ticket gets its 5 minutes and no clock skew (plan 3.2): the boundary is exact.
+    let pairing_at_cap = Ticket::pairing(&daemon, &proof, NOW + PAIRING_TICKET_LIFETIME_SECS);
+    assert_eq!(pairing_at_cap.verify(&daemon.public(), &addr, NOW), Ok(()));
+    let pairing_past_cap = Ticket::pairing(&daemon, &proof, NOW + PAIRING_TICKET_LIFETIME_SECS + 1);
+    assert_eq!(
+        pairing_past_cap.verify(&daemon.public(), &addr, NOW),
+        Err(TicketError::LifetimeTooLong)
+    );
+    let pairing_with_skew = Ticket::pairing(
+        &daemon,
+        &proof,
+        NOW + PAIRING_TICKET_LIFETIME_SECS + CLOCK_SKEW_SECS,
+    );
+    assert_eq!(
+        pairing_with_skew.verify(&daemon.public(), &addr, NOW),
+        Err(TicketError::LifetimeTooLong)
+    );
+    let bound_at_cap = Ticket::bound(
+        &daemon,
+        phone.public(),
+        NOW + BOUND_TICKET_LIFETIME_SECS + CLOCK_SKEW_SECS,
+    );
+    assert_eq!(bound_at_cap.verify(&daemon.public(), &addr, NOW), Ok(()));
+    let long_pairing = Ticket::pairing(&daemon, &proof, NOW + 3600);
     assert_eq!(
         long_pairing.verify(&daemon.public(), &addr, NOW),
         Err(TicketError::LifetimeTooLong)
@@ -366,8 +388,8 @@ fn connect_checks_proof_and_phone_signature() {
     let challenge = [8; 32];
     let (_, proof) = PairingSecret::generate().derive(&addr);
     let (_, wrong_proof) = PairingSecret::generate().derive(&addr);
-    let pairing = Ticket::pairing(&daemon, &proof, NOW + 60, [1; 16]);
-    let bound = Ticket::bound(&daemon, phone.public(), NOW + 60, [2; 16]);
+    let pairing = Ticket::pairing(&daemon, &proof, NOW + 60);
+    let bound = Ticket::bound(&daemon, phone.public(), NOW + 60);
 
     let ok = Connect::pairing(addr, pairing.clone(), proof);
     assert_eq!(
@@ -411,6 +433,84 @@ fn relay_host_is_bounded() {
     assert!(RelayHost::new("has space").is_err());
     assert!(RelayHost::new("a".repeat(254)).is_err());
     assert!(RelayHost::new("a".repeat(253)).is_ok());
+    // The length limit applies to the canonical form.
+    assert!(RelayHost::new(format!("{}:443", "a".repeat(253))).is_ok());
+}
+
+#[test]
+fn relay_host_has_one_spelling() {
+    for spelling in [
+        "relay.example.test",
+        "RELAY.Example.Test",
+        "relay.example.test.",
+        "relay.example.test:443",
+        "Relay.Example.Test.:443",
+    ] {
+        assert_eq!(
+            RelayHost::new(spelling).unwrap().as_str(),
+            "relay.example.test",
+            "{spelling}"
+        );
+    }
+    assert_eq!(
+        RelayHost::new("Relay.Example.Test:8443").unwrap().as_str(),
+        "relay.example.test:8443"
+    );
+    assert_eq!(
+        RelayHost::new("[2001:DB8::1]:443").unwrap().as_str(),
+        "[2001:db8::1]"
+    );
+    assert_eq!(
+        RelayHost::new("[2001:db8::1]:8443").unwrap().as_str(),
+        "[2001:db8::1]:8443"
+    );
+    for bad in [
+        "relay.example.test:",
+        "relay.example.test:0",
+        "relay.example.test:0443",
+        "relay.example.test:65536",
+        "relay.example.test:+443",
+        "relay.example.test:44a",
+        "relay..example.test",
+        ".relay.example.test",
+        "relay_example.test",
+        "relay.example.test:443:443",
+        "2001:db8::1",
+        "[2001:db8::1",
+        "[2001:db8::1]x",
+        "[]",
+        "[relay]",
+        "user@relay.example.test",
+        "relay.example.test/path",
+    ] {
+        assert!(RelayHost::new(bad).is_err(), "{bad}");
+    }
+    // Two spellings sign the same bytes, so the relay accepts a registration made with either.
+    let daemon = RelaySigningKey::generate();
+    let register = Register::sign(
+        &daemon,
+        &[1; 32],
+        &RelayHost::new("RELAY.example.test:443").unwrap(),
+    );
+    assert!(
+        register
+            .verify(&[1; 32], &RelayHost::new("relay.example.test").unwrap())
+            .is_some()
+    );
+}
+
+#[test]
+fn ticket_ids_are_random() {
+    let daemon = RelaySigningKey::generate();
+    let phone = RelaySigningKey::generate();
+    let (_, proof) = PairingSecret::generate().derive(&Addr::of_daemon(&daemon.public()));
+    let a = Ticket::pairing(&daemon, &proof, NOW + 60);
+    let b = Ticket::pairing(&daemon, &proof, NOW + 60);
+    assert_ne!(a.ticket_id, b.ticket_id);
+    let c = Ticket::bound(&daemon, phone.public(), NOW + 60);
+    let d = Ticket::bound(&daemon, phone.public(), NOW + 60);
+    assert_ne!(c.ticket_id, d.ticket_id);
+    assert_ne!(a.ticket_id, [0; 16]);
 }
 
 #[test]

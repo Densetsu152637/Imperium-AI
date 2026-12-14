@@ -24,7 +24,10 @@ as `<redacted>`; public keys print a six-byte fingerprint. Errors carry no key o
 - **Address.** `addr = BLAKE2s-256(daemon relay public key)[..16]`.
 - **Key derivation.** HKDF-SHA-256, `ikm = pairing secret`,
   `salt = "imperium-remote/v1/pairing" || addr`; `psk = HKDF(info = "noise-psk1")` and
-  `proof = HKDF(info = "relay-pairing-proof")`, 32 bytes each.
+  `proof = HKDF(info = "relay-pairing-proof")`, 32 bytes each. A pairing with no relay (a QR
+  with no relay fields, on the LAN or overlay paths) has no `addr`: `PairingSecret::derive_direct`
+  gives `psk = HKDF(salt = "imperium-remote/v1/pairing-direct", info = "noise-psk1")` and no
+  proof, since there is no relay ticket.
 
 ## Signatures
 
@@ -40,8 +43,13 @@ strict rules (`verify_strict`, weak public keys refused). `<type>` and its field
 | `revoke` | `addr (16) \|\| phone relay public key (32) \|\| issued_at (u64)` |
 | `push` | `addr (16) \|\| push_handle (16) \|\| kind (1) \|\| opaque_id (16) \|\| sealed_len (u16) \|\| sealed` |
 
-All integers are big-endian; times are Unix seconds. The host is 1 to 253 bytes of printable
-ASCII (it may carry a port).
+All integers are big-endian; times are Unix seconds. The host is signed in one canonical
+spelling (`RelayHost::new` produces it from any other): lowercase, no trailing dot, letters,
+digits, `-` and `.` or a bracketed IPv6 literal, and a `:port` only when the port is not 443;
+at most 253 bytes. The relay and its clients therefore sign the same bytes for the same host.
+Registration and connect nonces and ticket ids are drawn from the operating system's random
+source inside the crate; the `*_with_nonce` and `*_with_id` constructors exist for test vectors
+only.
 
 ## Link messages
 
@@ -81,8 +89,9 @@ A ticket is `kind (1: pairing, 2: bound) || fields || signature (64)`. `auth` is
 
 **Ticket checks** (`Ticket::verify`, `Connect::verify`): the ticket names the address the
 relay looked up, its signature verifies under the registered daemon key and its own type, it
-has not expired, and its `not_after` is no more than its kind's lifetime (5 minutes pairing,
-30 days bound) plus 5 minutes of clock skew away. The pairing proof is compared with the
+has not expired, and its `not_after` is no further away than its kind allows: 5 minutes for a
+pairing ticket (no clock skew, plan 3.2; a daemon issues them a little short of the cap) and
+30 days plus 5 minutes of clock skew for a bound ticket. The pairing proof is compared with the
 ticket's hash in constant time. Single use of pairing tickets, revocation and the account rule
 are relay state, not part of the crate.
 
@@ -91,10 +100,19 @@ are relay state, not part of the crate.
 - Pairing: `Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s` with the derived PSK. The PSK is mixed in at
   the end of message 1, so the daemon rejects a message 1 made without it before it keeps state
   or answers. Bound: `Noise_IK_25519_ChaChaPoly_BLAKE2s`.
-- Prologue: `"imperium-remote/v1" || protocol_version (u16, now 1) || addr (16) || peer kind (1)`.
+- Prologue through the relay: `"imperium-remote/v1" || protocol_version (u16, now 1) || addr (16)
+  || peer kind (1)`. On a direct path (LAN or overlay; pass `None` for the address):
+  `"imperium-remote/v1/direct" || protocol_version (u16) || peer kind (1)`. Each end knows which
+  path it is on, so a LAN-only daemon needs no relay key, and rotating the relay key does not
+  break direct sessions; a relay session and a direct session never accept each other's
+  handshake.
 - Handshake payloads must be empty; nothing is acted on before the handshake completes.
   `Responder::read` returns the initiator's static key for the daemon to check before
   `Responder::accept` sends message 2.
+- Key confirmation: message 1 can be replayed, and a replayed message 1 still yields a
+  responder and a channel. `Channel::is_confirmed` is true on the phone at once (message 2
+  proves the daemon) and on the daemon only after the phone's first transport message
+  decrypts. The daemon records a device or consumes a pairing only once it is true.
 - Transport: each application message (at most 4 MiB) is split into chunks whose plaintext is
   `flag (1: 0x01 more, 0x00 last) || up to 65 518 bytes`, one Noise transport message each, one
   `data` frame each. Noise's implicit nonces make a flipped, dropped, reordered or replayed
@@ -113,7 +131,13 @@ timeout 120 s.
   lifetime caps; both handshakes; wrong PSK, wrong key, mismatched prologue, tampered handshake
   and transport messages; property tests that no decoder panics on random or mutated input; and
   pairing, bound, refusal and tampering scenarios through the fake relay.
-- `tests/vectors/v1.txt` publishes vectors for the address, both HKDF outputs, both prologues,
-  one signature of every type and both ticket encodings, from fixed inputs. Another
+- `tests/vectors/v1.txt` publishes vectors for the address, the HKDF outputs (relay and
+  direct), the four prologues, and every signed message as really encoded (registration, bound
+  connect, both tickets, revocation, push): for each, the exact signed bytes, the signature and
+  the full encoding, plus the pairing connect's encoding, from fixed inputs. The test rebuilds
+  the signed fields by hand from the layouts above. The file was also produced independently
+  from the layouts with Node's OpenSSL (Ed25519, BLAKE2s, HKDF, SHA-256). Another
   implementation must reproduce every line.
 - `fuzz/` holds a `cargo fuzz` target over every decoder (`cargo +nightly fuzz run decode`).
+  CI runs it for 10 minutes (`scripts/ci/fuzz-remote-proto.sh`, job `remote-proto-fuzz`) on
+  every change that touches this crate, the lockfile, the CI workflow or the script.

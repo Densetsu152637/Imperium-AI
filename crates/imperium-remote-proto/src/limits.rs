@@ -36,14 +36,16 @@ pub const MAX_PUSH_SEALED: usize = 256;
 /// Largest credit grant in one `credit` frame (the proposed window is 64 KiB).
 pub const MAX_CREDIT_GRANT: u32 = 1024 * 1024;
 
-/// How long a pairing ticket may live.
+/// How long a pairing ticket may live. No clock skew is added: a relay refuses a pairing ticket
+/// whose `not_after` is more than this past its own clock, so a daemon should issue pairing
+/// tickets a little short of it.
 pub const PAIRING_TICKET_LIFETIME_SECS: u64 = 5 * 60;
 
 /// How long a bound ticket may live.
 pub const BOUND_TICKET_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
 
-/// Clock skew allowed on top of a ticket's lifetime: a ticket whose `not_after` is further away
-/// than its lifetime plus this is refused, so a buggy or forged long-lived ticket cannot outlast
+/// Clock skew allowed on top of a bound ticket's lifetime: a bound ticket whose `not_after` is
+/// further away than its lifetime plus this is refused, so a buggy or forged long-lived ticket cannot outlast
 /// a revocation.
 pub const CLOCK_SKEW_SECS: u64 = 5 * 60;
 
