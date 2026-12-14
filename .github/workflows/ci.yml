@@ -209,7 +209,8 @@ jobs:
             echo "cargo-nextest 0.9.152 is already installed"
           else
             archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
-            curl --fail --silent --show-error --location --retry 3 --output "$archive"               https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz
+            curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+              https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz
             echo "0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941  $archive" | sha256sum --check -
             mkdir -p "$tools/bin"
             tar -xzf "$archive" -C "$tools/bin"
