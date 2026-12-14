@@ -16,8 +16,8 @@ use imperium_local::hardware::{Gpu, Hardware};
 use imperium_local::residency::{Action, Reason};
 use imperium_local::scan::{Format, LocalModel};
 use imperium_local::supervisor::{
-    LaunchFuture, LaunchSpec, Launcher, Runtimes, Server, SlotFuture, SlotTransfer, StopFuture,
-    Supervisor,
+    GpuUpgrade, LaunchFuture, LaunchSpec, Launcher, Runtimes, Server, SlotFuture, SlotTransfer,
+    StopFuture, Supervisor,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -34,6 +34,9 @@ struct Log {
     /// Launches asking for more than this many layers fail, as an out-of-memory start does.
     refuse_above: Mutex<Option<u32>>,
     refused_all: AtomicBool,
+    /// A launch of every layer waits for [`Log::release`] while this is set.
+    hold_full: AtomicBool,
+    release: tokio::sync::Notify,
     /// In order: `save <model> <file>` and `restore <model> <file>` of slots.
     slot_ops: Mutex<Vec<String>>,
 }
@@ -96,6 +99,9 @@ impl Launcher for FakeLauncher {
         Box::pin(async move {
             let layers = layers_in(&spec.args());
             lock(&self.log.launched).push((spec.model_id.clone(), layers));
+            if layers == 999 && self.log.hold_full.load(Ordering::SeqCst) {
+                self.log.release.notified().await;
+            }
             if lock(&self.log.refuse_above).is_some_and(|most| layers > most) {
                 self.log.refused_all.store(true, Ordering::SeqCst);
                 return Err("out of memory".into());
@@ -163,7 +169,7 @@ fn settings(gpu_rebalance: bool, swap_cache_mb: u64) -> LlamaCppSettings {
 
 /// A supervisor with one model on a GPU of `vram_gib`, with plenty of RAM for the rest.
 fn start(vram_gib: u64, gpu_rebalance: bool) -> (Arc<Supervisor>, Arc<Log>) {
-    start_with(vec![model("a")], vram_gib, gpu_rebalance, false)
+    start_with(vec![model("a")], vram_gib, gpu_rebalance, false, 0)
 }
 
 /// A supervisor serving `models`, with slots saved to a folder when `slots`.
@@ -172,6 +178,7 @@ fn start_with(
     vram_gib: u64,
     gpu_rebalance: bool,
     slots: bool,
+    min_residency_s: u64,
 ) -> (Arc<Supervisor>, Arc<Log>) {
     let log = Arc::new(Log::default());
     let hardware = Hardware {
@@ -195,7 +202,10 @@ fn start_with(
     });
     let supervisor = Supervisor::start(
         models,
-        settings(gpu_rebalance, if slots { 1024 } else { 0 }),
+        LlamaCppSettings {
+            min_residency_s,
+            ..settings(gpu_rebalance, if slots { 1024 } else { 0 })
+        },
         Runtimes::default(),
         &hardware,
         launcher,
@@ -216,6 +226,19 @@ async fn free_vram(supervisor: &Supervisor, gib: u64) {
         )
         .await
         .unwrap();
+}
+
+/// [`Supervisor::rebalance_gpu`], then until a model it restarted is loaded again: the reload
+/// runs in the background, so the controller's tick is not held up behind it.
+async fn rebalance(supervisor: &Supervisor) -> Vec<GpuUpgrade> {
+    let upgrades = supervisor.rebalance_gpu().await;
+    for _ in 0..1000 {
+        if !supervisor.loaded().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    upgrades
 }
 
 fn on_gpu(supervisor: &Supervisor) -> u32 {
@@ -249,7 +272,7 @@ async fn a_model_gets_all_its_layers_once_the_vram_frees_up() {
     assert_eq!(log.layers(), vec![before]);
 
     free_vram(&supervisor, 32).await;
-    let upgrades = supervisor.rebalance_gpu().await;
+    let upgrades = rebalance(&supervisor).await;
 
     assert_eq!(upgrades.len(), 1);
     assert_eq!(
@@ -268,7 +291,7 @@ async fn running_calls_finish_before_the_restart_and_new_ones_wait_without_faili
     let running = supervisor.acquire("a", "s/one").await.unwrap();
     free_vram(&supervisor, 32).await;
 
-    let upgrades = supervisor.rebalance_gpu().await;
+    let upgrades = rebalance(&supervisor).await;
     assert_eq!(upgrades.len(), 1);
     // Its call is still running: the server is untouched and a new call waits.
     assert_eq!(log.layers(), vec![before]);
@@ -282,7 +305,7 @@ async fn running_calls_finish_before_the_restart_and_new_ones_wait_without_faili
     assert_eq!(log.layers(), vec![before]);
 
     drop(running);
-    supervisor.rebalance_gpu().await;
+    rebalance(&supervisor).await;
     waiting.await.unwrap().expect("the waiting call is served");
     assert_eq!(log.layers(), vec![before, 999]);
     assert!(supervisor.loaded()[0].all_layers_on_gpu);
@@ -293,17 +316,17 @@ async fn a_model_is_upgraded_at_most_once_every_five_minutes() {
     let (supervisor, log, before) = partly_loaded(3).await;
 
     free_vram(&supervisor, 5).await;
-    let first = supervisor.rebalance_gpu().await;
+    let first = rebalance(&supervisor).await;
     assert_eq!(first.len(), 1, "from {before} layers");
     let middle = on_gpu(&supervisor);
     assert!(middle > before && middle < 999, "{before} -> {middle}");
 
     free_vram(&supervisor, 32).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
     assert_eq!(log.layers().len(), 2);
 
     tokio::time::advance(Duration::from_secs(5 * 60 + 1)).await;
-    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    assert_eq!(rebalance(&supervisor).await.len(), 1);
     assert_eq!(log.layers().last(), Some(&999));
 }
 
@@ -311,15 +334,15 @@ async fn a_model_is_upgraded_at_most_once_every_five_minutes() {
 async fn layers_are_never_moved_off_the_gpu_here() {
     let (supervisor, log, before) = partly_loaded(5).await;
     free_vram(&supervisor, 3).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
     assert_eq!(on_gpu(&supervisor), before);
     assert_eq!(log.layers(), vec![before]);
 
     // Nor when it already runs entirely on the GPU and the memory shrinks.
     free_vram(&supervisor, 32).await;
-    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    assert_eq!(rebalance(&supervisor).await.len(), 1);
     free_vram(&supervisor, 2).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
     assert!(supervisor.loaded()[0].all_layers_on_gpu);
 }
 
@@ -328,7 +351,7 @@ async fn nothing_moves_when_the_setting_is_off() {
     let (supervisor, log) = start(4, false);
     drop(supervisor.acquire("a", "s/root").await.unwrap());
     free_vram(&supervisor, 32).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
     assert_eq!(log.layers().len(), 1);
     assert!(!supervisor.loaded()[0].all_layers_on_gpu);
 }
@@ -339,7 +362,7 @@ async fn a_refused_restart_falls_back_to_the_old_layer_count_and_waits_before_re
     *lock(&log.refuse_above) = Some(before);
     free_vram(&supervisor, 32).await;
 
-    let upgrades = supervisor.rebalance_gpu().await;
+    let upgrades = rebalance(&supervisor).await;
     assert_eq!(upgrades.len(), 1);
     assert!(log.refused_all.load(Ordering::SeqCst));
     // The refused start, then the one that works: the model runs as it did before.
@@ -349,7 +372,7 @@ async fn a_refused_restart_falls_back_to_the_old_layer_count_and_waits_before_re
 
     // And it is not tried again at once.
     free_vram(&supervisor, 33).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
 }
 
 #[tokio::test]
@@ -357,7 +380,7 @@ async fn an_idle_model_that_already_has_every_layer_on_the_gpu_is_left_alone() {
     let (supervisor, log) = start(32, true);
     drop(supervisor.acquire("a", "s/root").await.unwrap());
     free_vram(&supervisor, 40).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
     assert_eq!(log.layers().len(), 1);
 }
 
@@ -366,11 +389,11 @@ async fn calls_that_do_not_drain_put_the_upgrade_off_for_the_cooldown_and_then_l
     let (supervisor, log, before) = partly_loaded(4).await;
     let _one = supervisor.acquire("a", "s/one").await.unwrap();
     free_vram(&supervisor, 32).await;
-    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    assert_eq!(rebalance(&supervisor).await.len(), 1);
 
     // The call outlives the drain: the upgrade is given up and new calls are served again.
     tokio::time::advance(Duration::from_secs(61)).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
     let _two = tokio::time::timeout(Duration::from_secs(1), supervisor.acquire("a", "s/two"))
         .await
         .expect("admission is restored once the drain is given up")
@@ -380,22 +403,22 @@ async fn calls_that_do_not_drain_put_the_upgrade_off_for_the_cooldown_and_then_l
     // Not tried again after a minute, nor before the whole cooldown has passed.
     tokio::time::advance(Duration::from_secs(4 * 60)).await;
     assert!(
-        supervisor.rebalance_gpu().await.is_empty(),
+        rebalance(&supervisor).await.is_empty(),
         "inside the cooldown"
     );
     tokio::time::advance(Duration::from_secs(61)).await;
-    assert_eq!(supervisor.rebalance_gpu().await.len(), 1, "after it");
+    assert_eq!(rebalance(&supervisor).await.len(), 1, "after it");
 
     // Failing again doubles the wait.
     tokio::time::advance(Duration::from_secs(61)).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
     tokio::time::advance(Duration::from_secs(9 * 60)).await;
     assert!(
-        supervisor.rebalance_gpu().await.is_empty(),
+        rebalance(&supervisor).await.is_empty(),
         "inside the doubled cooldown"
     );
     tokio::time::advance(Duration::from_secs(61)).await;
-    assert_eq!(supervisor.rebalance_gpu().await.len(), 1, "after it");
+    assert_eq!(rebalance(&supervisor).await.len(), 1, "after it");
     assert_eq!(log.layers(), vec![before], "the model never restarted");
 }
 
@@ -404,7 +427,7 @@ async fn an_upgrade_is_called_off_when_the_memory_is_gone_by_the_time_the_calls_
     let (supervisor, log, before) = partly_loaded(4).await;
     let running = supervisor.acquire("a", "s/one").await.unwrap();
     free_vram(&supervisor, 32).await;
-    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    assert_eq!(rebalance(&supervisor).await.len(), 1);
     let waiting = {
         let supervisor = Arc::clone(&supervisor);
         tokio::spawn(async move { supervisor.acquire("a", "s/two").await.map(drop) })
@@ -415,7 +438,7 @@ async fn an_upgrade_is_called_off_when_the_memory_is_gone_by_the_time_the_calls_
     // Something else takes the memory while the calls drain.
     free_vram(&supervisor, 3).await;
     drop(running);
-    supervisor.rebalance_gpu().await;
+    rebalance(&supervisor).await;
 
     // No restart, not fewer layers: the model runs as it did, and the waiting call is served.
     tokio::time::timeout(Duration::from_secs(5), waiting)
@@ -429,7 +452,7 @@ async fn an_upgrade_is_called_off_when_the_memory_is_gone_by_the_time_the_calls_
 
     // It counts as an attempt: the memory coming back does not start another at once.
     free_vram(&supervisor, 32).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty());
+    assert!(rebalance(&supervisor).await.is_empty());
 }
 
 #[tokio::test]
@@ -437,7 +460,7 @@ async fn a_settings_change_while_the_calls_drain_does_not_strand_the_waiting_cal
     let (supervisor, log, before) = partly_loaded(4).await;
     let running = supervisor.acquire("a", "s/one").await.unwrap();
     free_vram(&supervisor, 32).await;
-    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    assert_eq!(rebalance(&supervisor).await.len(), 1);
     let waiting = {
         let supervisor = Arc::clone(&supervisor);
         tokio::spawn(async move { supervisor.acquire("a", "s/two").await.map(drop) })
@@ -446,7 +469,7 @@ async fn a_settings_change_while_the_calls_drain_does_not_strand_the_waiting_cal
 
     supervisor.set_model_settings(BTreeMap::new());
     drop(running);
-    supervisor.rebalance_gpu().await;
+    rebalance(&supervisor).await;
 
     tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
@@ -459,12 +482,12 @@ async fn a_settings_change_while_the_calls_drain_does_not_strand_the_waiting_cal
 
 #[tokio::test]
 async fn saved_slots_come_back_after_an_upgrade() {
-    let (supervisor, log, _) = started_partly(start_with(vec![model("a")], 4, true, true)).await;
+    let (supervisor, log, _) = started_partly(start_with(vec![model("a")], 4, true, true, 0)).await;
     let _turn = supervisor.attach("a", "s/root");
     drop(supervisor.acquire("a", "s/root").await.unwrap());
 
     free_vram(&supervisor, 32).await;
-    assert_eq!(supervisor.rebalance_gpu().await.len(), 1);
+    assert_eq!(rebalance(&supervisor).await.len(), 1);
     assert!(supervisor.loaded()[0].all_layers_on_gpu);
     assert_eq!(
         lock(&log.slot_ops).len(),
@@ -498,9 +521,9 @@ async fn the_vision_projector_counts_against_the_vram_an_upgrade_may_take() {
         async move {
             let mut a = model("a");
             a.mmproj = with.then_some(projector);
-            let (supervisor, _, _) = started_partly(start_with(vec![a], 5, true, false)).await;
+            let (supervisor, _, _) = started_partly(start_with(vec![a], 5, true, false, 0)).await;
             free_vram(&supervisor, 8).await;
-            let upgrades = supervisor.rebalance_gpu().await;
+            let upgrades = rebalance(&supervisor).await;
             assert_eq!(upgrades.len(), 1, "with: {with}");
             (upgrades[0].to_layers, supervisor.loaded()[0].vram_bytes)
         }
@@ -510,4 +533,80 @@ async fn the_vision_projector_counts_against_the_vram_an_upgrade_may_take() {
     assert_eq!(plain, 8, "without a projector everything fits in 8 GiB");
     assert!(seeing < 8, "the projector takes room too: {seeing} layers");
     assert!(vram <= 8 * GIB, "{vram} bytes planned, projector included");
+}
+
+#[tokio::test]
+async fn an_upgrade_is_called_off_when_a_call_waits_to_load_another_model() {
+    // b is so large that it fits only once a has gone: it waits while a is busy.
+    let big = LocalModel {
+        size_bytes: 63 * GIB,
+        ..model("b")
+    };
+    let (supervisor, log, before) =
+        started_partly(start_with(vec![model("a"), big], 4, true, false, 600)).await;
+    let running = supervisor.acquire("a", "s/one").await.unwrap();
+    free_vram(&supervisor, 8).await;
+    assert_eq!(rebalance(&supervisor).await.len(), 1);
+
+    // A call for a model that is not loaded arrives while a's calls drain, and waits.
+    let other = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move { supervisor.acquire("b", "s/two").await.map(drop) })
+    };
+    let again = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move { supervisor.acquire("a", "s/three").await.map(drop) })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!other.is_finished(), "the call for b waits");
+    assert!(!again.is_finished(), "the call for a waits for the drain");
+
+    drop(running);
+    rebalance(&supervisor).await;
+
+    // a is not restarted for the memory b may take, and the call waiting for it is served.
+    tokio::time::timeout(Duration::from_secs(5), again)
+        .await
+        .expect("the waiting call is released")
+        .unwrap()
+        .unwrap();
+    let launched = lock(&log.launched).clone();
+    assert_eq!(
+        launched
+            .iter()
+            .map(|(m, _)| m.as_str())
+            .take(2)
+            .collect::<Vec<_>>(),
+        vec!["a", "b"],
+        "the call waiting for b gets the memory, not a's upgrade: {launched:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), other)
+        .await
+        .expect("the call for b is served")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_controller_is_not_held_up_while_an_upgraded_model_loads_again() {
+    let (supervisor, log, _) = partly_loaded(4).await;
+    log.hold_full.store(true, Ordering::SeqCst);
+    free_vram(&supervisor, 32).await;
+
+    // The reload waits (a slow start, a slot taken): the controller's look still returns, so
+    // its tick can unload crashed and idle models meanwhile.
+    let upgrades = tokio::time::timeout(Duration::from_secs(2), supervisor.rebalance_gpu())
+        .await
+        .expect("the look does not wait for the reload");
+    assert_eq!(upgrades.len(), 1);
+    assert!(supervisor.loaded().is_empty(), "still starting");
+
+    log.release.notify_one();
+    for _ in 0..1000 {
+        if !supervisor.loaded().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(supervisor.loaded()[0].all_layers_on_gpu);
 }

@@ -1991,13 +1991,14 @@ impl Supervisor {
     /// that split when there is a measurement of it.
     fn memory_factor(&self, id: &str, cpu: bool) -> u32 {
         let experts_in_ram = !cpu && lock(&self.experts_split).contains(id);
+        let projector = self.model(id).is_some_and(|model| model.mmproj.is_some());
         lock(&self.calibration)
             .as_ref()
             .map_or(calibration::NEUTRAL_PERMILLE, |calibration| {
                 experts_in_ram
-                    .then(|| calibration.factor_in(id, Lane::GpuExperts))
+                    .then(|| calibration.factor_in_for(id, Lane::GpuExperts, projector))
                     .flatten()
-                    .unwrap_or_else(|| calibration.factor_permille(id, cpu))
+                    .unwrap_or_else(|| calibration.factor_permille_for(id, cpu, projector))
             })
     }
 
@@ -4339,18 +4340,33 @@ impl Supervisor {
             if lock(&self.state).loaded.contains_key(&id) {
                 continue;
             }
-            match self.bring_back(&id, "residency", Reason::Promote).await {
-                Ok(()) => {
-                    if let Some(idle_since) = idle_since {
-                        self.keep_idle_since(&id, idle_since);
-                    }
+            // Waiting for a slot can take up to `max_wait_s`: in the background, so the
+            // controller's tick (crash and idle unloads) is not held up meanwhile. The
+            // loads guard is not held for it; `bring_back` takes it as any load does.
+            match self.me.upgrade() {
+                Some(supervisor) => {
+                    tokio::spawn(async move {
+                        supervisor.reload_after_upgrade(&id, idle_since).await;
+                    });
                 }
-                Err(error) => {
-                    tracing::warn!(model = %id, %error, "could not load the model again after moving it to the GPU; the next call loads it");
-                }
+                None => self.reload_after_upgrade(&id, idle_since).await,
             }
         }
         self.settle_upgrades();
+    }
+
+    /// Loads `id` again after its GPU upgrade stopped it, keeping its idle clock as it was.
+    async fn reload_after_upgrade(&self, id: &str, idle_since: Option<(Instant, Option<Instant>)>) {
+        match self.bring_back(id, "residency", Reason::Promote).await {
+            Ok(()) => {
+                if let Some(idle_since) = idle_since {
+                    self.keep_idle_since(id, idle_since);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(model = %id, %error, "could not load the model again after moving it to the GPU; the next call loads it");
+            }
+        }
     }
 
     /// Restarts `id` if it waits to grow its pool or to move to the GPU and no call runs on it:
