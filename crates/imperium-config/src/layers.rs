@@ -1833,6 +1833,31 @@ download_dir = \"models\"";
     }
 
     #[test]
+    fn a_project_file_cannot_set_or_raise_the_task_scope_sizes() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let project_dir = project.path().join(".imperium");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("config.toml"),
+            "[harness]
+task_scope = \"on\"
+task_scope_summary_tokens = 9000
+             task_scope_min_tokens = 1
+task_scope_store_mib = 99999
+task_scope_max_mib = 99999",
+        )
+        .unwrap();
+        let config = load(&paths, Some(project.path()), []).unwrap();
+        let harness = config.settings().unwrap().harness;
+        assert_eq!(harness, crate::HarnessSettings::default());
+        assert_eq!(harness.task_scope_store_mib, 512);
+        assert!(!config.warnings().is_empty());
+    }
+
+    #[test]
     fn invalid_toml_names_the_file() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::under(home.path());

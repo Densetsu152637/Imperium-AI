@@ -88,7 +88,7 @@ import { getLayout, resetLayout, updateLayout, type DetachedPanel } from "./layo
 import { applyMove, panelMoves } from "./layout/moves";
 import { activeModules, canHost, dropPanel, sameModules, type Modules } from "./layout/placement";
 import { makePreset, missingMods, parsePreset, presetFileName, presetText, type LayoutPreset } from "./layout/presets";
-import { activeShape, clearOverride, DEFAULT_SHAPE, editShape, hasOverride, saveOverride, usingRepoLayout, type Shapes } from "./layout/shapes";
+import { activeShape, clearOverride, DEFAULT_CLOSED, DEFAULT_SHAPE, editShape, hasOverride, saveOverride, usingRepoLayout, type Shapes } from "./layout/shapes";
 import { RepoLayoutBadge } from "./layout/RepoLayoutBadge";
 import { useRepoLayout } from "./layout/useRepoLayout";
 import { downloadNotice, initiativeNotice, sessionNotice, updateNotice } from "./shared/attention";
@@ -124,6 +124,10 @@ import { MainContextPanel, useMainContextMods } from "./mods/MainContextHost";
 import { modCommandEntries } from "./mods/modCommands";
 import { ApprovalsPanel } from "./panels/ApprovalsPanel";
 import { BrowserPanel } from "./panels/BrowserPanel";
+import { FilesPanel } from "./panels/FilesPanel";
+import { filesMenu } from "./files/menu.ts";
+import { onOpenRequest, setOpenAtSession } from "./files/openAt.ts";
+import { useFiles } from "./files/useFiles.ts";
 import { PreviewPanel } from "./panels/PreviewPanel";
 import { localEnabled } from "./models/localModels";
 import { CloudModelPicker } from "./panels/CloudModelPicker";
@@ -1426,6 +1430,7 @@ export function App() {
         onMerge={client ? () => openMerge(session.summary.session_id) : undefined}
         prefill={prefill && prefill.sessionId === session.summary.session_id ? prefill : null}
         titleOf={(id) => (sessionsRef.current[id] ? sessionTitle(sessionsRef.current[id]) : null)}
+        offline={status.kind !== "connected"}
       />
     ) : (
       <NewSessionPanel
@@ -1445,6 +1450,8 @@ export function App() {
       />
     ),
   };
+  // The Files panel's state lives here so its header menu and the palette reach the open file.
+  const files = useFiles({ session, client, active: !hidden.includes("files") || !!detached.files });
   const rightPanels: PanelSpec[] = [
     {
       id: "agents",
@@ -1472,6 +1479,7 @@ export function App() {
     { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={envView ? envId : null} onOpen={openWorktree} /> },
     { id: "preview", title: "Preview", body: <PreviewPanel session={session} /> },
     { id: "browser", title: "Browser", body: <BrowserPanel session={session} client={client} /> },
+    { id: "files", title: "Files", body: <FilesPanel model={files} onNewSession={newSessionView} />, menu: filesMenu(files) },
     ...modPanels("right"),
   ];
   // Approvals appear in the main window only while something waits, but a detached one stays.
@@ -1557,6 +1565,14 @@ export function App() {
     if (detached[id] && spec) void openPanelWindow(id, spec.title, detached[id], () => forget(id));
     else togglePanel(id, true);
   };
+  // `openAt` (files/openAt.ts) shows the Files panel, which then takes the request.
+  const openFilesPanel = useRef(openPanel);
+  openFilesPanel.current = openPanel;
+  useEffect(() => (isDetached ? undefined : onOpenRequest(() => openFilesPanel.current("files"))), [isDetached]);
+  // A request made with no session open is dropped, not kept for the next one.
+  useEffect(() => {
+    if (!isDetached) setOpenAtSession(Boolean(selected));
+  }, [isDetached, selected]);
   /** Opens the session a step from the open one, in the order the Sessions panel lists them. */
   const cycleSession = (delta: 1 | -1) => {
     const scope = envView ? environment : null;
@@ -1926,7 +1942,7 @@ export function App() {
           onModsChanged={() => client?.call<ModListResult>("mods.list").then(setMods, report)}
           onResetLayout={() => {
             // The layout that applies here goes back to the default: the global one, or this environment's own.
-            const next = editShape(shapes, envId, DEFAULT_SHAPE);
+            const next = editShape(shapes, envId, { ...DEFAULT_SHAPE, hidden: [...DEFAULT_CLOSED] });
             resetLayout({ arrangement: next.global.arrangement, hidden: next.global.hidden, modules: next.global.modules, overrides: next.overrides });
             window.location.reload();
           }}
@@ -2107,4 +2123,5 @@ const PANELS: { id: string; title: string }[] = [
   { id: "worktrees", title: "Worktrees" },
   { id: "preview", title: "Preview" },
   { id: "browser", title: "Browser" },
+  { id: "files", title: "Files" },
 ];
