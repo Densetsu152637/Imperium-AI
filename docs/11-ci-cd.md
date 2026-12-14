@@ -186,6 +186,14 @@ each job to a self-hosted runner where it can run; every other event (forks and 
 `main`, `experimental` and `train/**`, merge groups) runs the whole workflow hosted. Each `runs-on`
 is `(owner's own pull request) && local runner || hosted label`.
 
+**Kill switch and guard.** Every self-hosted `runs-on` also requires the repository variable
+`IMPERIUM_LOCAL_RUNNERS` not to be `off`. To send every job back to the hosted runners at once,
+with no commit: `gh variable set IMPERIUM_LOCAL_RUNNERS --body off` (and `gh variable delete
+IMPERIUM_LOCAL_RUNNERS`, or set it to any other value, to turn the local runners back on). The
+`workflows` job runs `scripts/ci/check-runner-routing.py`, which fails when a `runs-on` that can
+resolve to a self-hosted runner lacks the exact owner-pull-request condition and the kill switch;
+`scripts/ci/test-check-runner-routing.sh` shows it catching weakened copies.
+
 | Job | Local runner for an owner pull request | Stays hosted because |
 | --- | --- | --- |
 | `docs`, `web`, `python`, `source` | `imperium-local` (Windows; the jobs set `shell: bash`) | |

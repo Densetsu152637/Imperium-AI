@@ -99,7 +99,7 @@ jobs:
           fi
 
   docs:
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     defaults:
       run:
@@ -126,6 +126,11 @@ jobs:
         uses: docker://rhysd/actionlint:1.7.12
         with:
           args: -color
+      # A runs-on that can reach a self-hosted runner must carry the owner-PR guard and kill switch.
+      - name: Self-hosted routing guard
+        run: |
+          bash scripts/ci/test-check-runner-routing.sh
+          python3 scripts/ci/check-runner-routing.py
 
   # Fast-fail on pull requests: formatting and clippy on the affected packages, on one Linux
   # runner, before the OS matrices start. Pushes skip it (the matrices run clippy anyway).
@@ -156,7 +161,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
     timeout-minutes: 70
     steps:
       # The hosted Linux runner's disk fills during the workspace build ("No space left on
@@ -205,7 +210,7 @@ jobs:
   web:
     needs: detect
     if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -262,7 +267,7 @@ jobs:
   python:
     needs: detect
     if: needs.detect.outputs.python == 'true' && needs.detect.outputs.code == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -282,7 +287,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -345,7 +350,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -379,7 +384,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -512,7 +517,7 @@ jobs:
   # Work lands on experimental; main only takes experimental, once it has been released there.
   source:
     name: source branch
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 2
     defaults:
       run:
