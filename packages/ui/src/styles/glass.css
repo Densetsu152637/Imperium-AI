@@ -46,6 +46,7 @@
 .queue li,
 .permission,
 .questions,
+.approval-card,
 .session-drawer,
 .composer {
   background-color: var(--glass-2);
@@ -62,8 +63,9 @@
 .jump-latest,
 .layout-drag-ghost,
 .split-cell.away.sheet-cell,
-.failure-toasts-list > *,
-.failure-toasts > .download-tray,
+.info-tip,
+.toast-list > .toast,
+.toast-host > .download-tray,
 .first-use-tip,
 .tour-card {
   background-color: var(--glass-3);
