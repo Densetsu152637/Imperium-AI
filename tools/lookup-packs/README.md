@@ -93,7 +93,12 @@ lookups.
 
 ## MDN pack (held)
 
-Node 69/L3, measured 2026-12-14. Source: the GitHub archive of `mdn/content` at commit
+Node 69/L3, measured 2026-12-14. Builder commit: `8c90dfc332423e4170fcb2f91a6df3c921378655`, the full 40-character string. The pack
+hash depends on the builder commit string (the manifest records it exactly as given), so the pack
+must be rebuilt and re-pinned at the publishing builder commit, and a short form of the SHA gives
+a different hash.
+
+Source: the GitHub archive of `mdn/content` at commit
 `7e96a92b2cc0e21df7df4e8b76d2fcffed9f98bf` (59,977,240 bytes). The builder ran twice with the
 same bytes.
 
@@ -109,6 +114,14 @@ that every word of the pack text is in the upstream page and that the words appe
 order, allowing for the dropped sections and the macros reduced to text. Result: 100 of 100 pass;
 the most words not found in one entry was 2 of 181. Headwords are the pages' own front-matter
 titles (some CSS titles keep their backticks, as upstream writes them).
+
+Disk budget (Q2, 1.5 GB for all installed packs): 41.1 MiB is about 2.7% of 1,536 MiB, so MDN
+fits with room for the other packs.
+
+**L3 acceptance is partial while the hold stands.** Done: the reproducible build, the size, the
+Q2 comparison, the spot check and the NOTICE. Not runnable until clearance uncomments the lock
+entry: `scripts/ci/lookup-packs-verify.sh --pack mdn` (the lock lists no such pack), the attribution
+test on the real pack, and the `wiktionary-en` half of the node.
 
 The pack stays out of the lock until LIC-69 closes: `licence_cleared` is `false` and the release
 state is `pending`, so nothing installs or ships it.

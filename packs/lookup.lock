@@ -90,7 +90,8 @@ state = "pending"
 # pin and measured values are real, and listing it is two edits once LIC-69 closes (remove the
 # leading "# ", set `licence_cleared = true`).
 #
-# mdn, measured 2026-12-14 from the archive below with the builder at commit 8c90dfc33, built
+# mdn, measured 2026-12-14 from the archive below with the builder at commit 8c90dfc332423e4170fcb2f91a6df3c921378655 (the full 40-character string: the
+# manifest records the string as given, so a short form builds a different pack), built
 # twice with identical bytes: pack.db 43,106,304 bytes (41.1 MiB), 11,365 entries, SHA-256
 # 3c2ab01f3d0d579622350f2120eb91a60abbc49fe290026d7c17b9104d6a3a99; LICENSE 23,775 bytes, SHA-256
 # 97a45d9a5c27c90ad7f058b20a870f11a24717f0eb4585f141948d25b74c4d89. The pack hash changes with

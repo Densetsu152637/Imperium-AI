@@ -5,8 +5,9 @@ Usage: python -I spot_check_mdn.py <unpacked mdn/content archive dir> <pack.db> 
 Draws `count` (default 100) entries with a fixed seed, finds each page's `index.md` in the
 archive and checks that the words of the pack text appear in the upstream page, in the same
 order (words of dropped sections and macro arguments are skipped upstream, so the check is
-one-way). An entry passes when at most 2% of its words are absent from the page and at most 10%
-are out of order. Exit status is 1 when any entry fails.
+one-way). An entry passes when its body has at least one word that is not a stopword, its
+headword equals the page's front-matter title (a method's trailing "()" ignored), at most 2% of
+its words are absent from the page and at most 10% are out of order. Exit status is 1 when any entry fails.
 """
 import os
 import random
@@ -15,6 +16,9 @@ import sqlite3
 import sys
 import urllib.parse
 
+STOPWORDS = frozenset(
+    "a an and are as at be by for from has have in is it its of on or that the this to was with".split()
+)
 PREFIX = "https://developer.mozilla.org/en-US/docs/"
 
 
@@ -55,7 +59,19 @@ def main(argv):
             except ValueError:
                 misordered += 1
         total = max(1, len(body_words))
-        if absent / total > 0.02 or misordered / total > 0.10:
+        match = re.search(r'^title:\s*(.+?)\s*$', open(path, encoding="utf-8").read(), re.M)
+        title = match.group(1) if match else None
+        if title and len(title) > 1 and title[0] == title[-1] and title[0] in "\"'":
+            title = title[1:-1]
+        if title and title.endswith("()"):
+            title = title[:-2]
+        if not any(w not in STOPWORDS for w in body_words):
+            print("EMPTY", headword, url)
+            failed += 1
+        elif title != headword:
+            print("TITLE", headword, url, title)
+            failed += 1
+        elif absent / total > 0.02 or misordered / total > 0.10:
             print("FAIL", headword, url, len(body_words), absent, misordered)
             failed += 1
     print("checked %d, passed %d, failed %d" % (count, count - failed, failed))
