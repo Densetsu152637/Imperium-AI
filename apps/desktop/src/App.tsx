@@ -71,7 +71,6 @@ import {
   sessionTitle,
   snapshotSessions,
   updateSent,
-  type SessionOptions,
   type SessionState,
   applyResidency,
   type Residency,
@@ -136,10 +135,9 @@ import { TelemetryPanel } from "./panels/TelemetryPanel";
 import { ResourcesPanel } from "./panels/ResourcesPanel";
 import { UsagePanel } from "./panels/UsagePanel";
 import { WorktreesPanel } from "./panels/WorktreesPanel";
-import { cleanName } from "./sessions/agents";
 import { environmentById } from "./environments/byId";
 import { useEnvironments } from "./environments/useEnvironments";
-import { projectName, sameFolder, useProjectIcons, type ProjectIcons } from "./environments/projectIcons";
+import { sameFolder, useProjectIcons } from "./environments/projectIcons";
 import {
   applySettings,
   ChangeSettingsContext,
@@ -174,7 +172,7 @@ import { useDaemon } from "./shared/DaemonControl";
 import { ModelConfigDialog } from "./models/ModelConfigDialog";
 import { ModelBrowser } from "./models/browser/ModelBrowser";
 import { DownloadTray } from "./models/downloads/DownloadTray";
-import { modelAliases, modelName, setModelAliases } from "./models/modelNames";
+import { setModelAliases } from "./models/modelNames";
 import { hiddenSpecs } from "./models/modelPrefs";
 import { UpdateControl, useUpdates } from "./shared/UpdateControl";
 import { cachedSessions, type Cache } from "./shared/cache";
@@ -185,46 +183,8 @@ import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
 import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
 
-/** What the shared session logic takes from the app: models are named by their aliases (modelNames.ts). */
-const sessionOptions: SessionOptions = { modelName: (model) => modelName(modelAliases(), model) };
-
-let migrating: Promise<EnvironmentInfo[]> | null = null;
-
-/** Lists the environments. The first time, each project folder known from before environments
- * (opened here, or used by a session) becomes an environment of its own, keeping its icon. */
-function migrateProjects(client: DaemonClient, sessionFolders: string[], icons: ProjectIcons): Promise<EnvironmentInfo[]> {
-  const list = async () => (await client.call<EnvironmentListResult>("environments.list")).environments;
-  if (getLayout().environmentsMigrated) return list();
-  // React's development double-mount connects twice; migrate once.
-  migrating ??= (async () => {
-    const envs = await list();
-    const layout = getLayout();
-    const folders = [...layout.folders, ...(layout.project ? [layout.project] : []), ...sessionFolders];
-    for (const folder of folders) {
-      if (envs.some((env) => env.folders[0] && sameFolder(env.folders[0], folder))) continue;
-      const choice = icons.iconFor(folder);
-      try {
-        envs.push(
-          await client.call<EnvironmentInfo>("environments.create", {
-            // A folder name with a character the daemon refuses is cleaned, not left behind.
-            name: cleanName(projectName(folder), "Project"),
-            icon: choice.icon,
-            color: choice.color,
-            folders: [folder],
-          }),
-        );
-      } catch (error) {
-        // A folder that no longer exists is left behind.
-        console.warn(`could not make ${folder} an environment`, error);
-      }
-    }
-    updateLayout({ environmentsMigrated: true });
-    return envs;
-  })().finally(() => {
-    migrating = null;
-  });
-  return migrating;
-}
+import { migrateProjects, sessionOptions } from "./app/migrateProjects";
+import { PANELS } from "./app/panelCatalog";
 
 export function App() {
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
@@ -2121,19 +2081,3 @@ export function App() {
   );
 }
 
-/** Panels the user can close and reopen from Settings → Panels. */
-const PANELS: { id: string; title: string }[] = [
-  { id: "projects", title: "Environments" },
-  { id: "sessions", title: "Sessions" },
-  { id: "approvals", title: "Approvals" },
-  { id: "agents", title: "Agents" },
-  { id: "review", title: "Review" },
-  { id: "models", title: "Models" },
-  { id: "telemetry", title: "Telemetry" },
-  { id: "resources", title: "Resources" },
-  { id: "usage", title: "Usage" },
-  { id: "worktrees", title: "Worktrees" },
-  { id: "preview", title: "Preview" },
-  { id: "browser", title: "Browser" },
-  { id: "files", title: "Files" },
-];
