@@ -105,10 +105,9 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "internal.rs",
         "Command::new(",
         1,
-        "output_blocking, which rebuilds a blocking helper's command with its program once the \
-         unit has taken it over (the program is the caller's own, and nothing new is started by \
-         it): no tool call reaches it, only the daemon's callers, which are not made for a \
-         workspace",
+        "output_in_unit (called by output_blocking), whose placeholder command is left behind \
+         when mem::replace moves the real one into run_capped: the placeholder is never started, \
+         no tool call reaches it, only the daemon's callers, which are not made for a workspace",
     ),
     (
         "internal.rs",
