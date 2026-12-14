@@ -319,6 +319,12 @@ enabled = false"
         .filter(|name| name.starts_with("files."))
         .collect();
     assert!(calls.len() >= 2, "{calls:?}");
+    for name in ["files.stat", "files.baseline"] {
+        assert!(
+            calls.contains(&name),
+            "{name} is not in the protocol: {calls:?}"
+        );
+    }
     calls.push("files.write");
     for (id, method) in (2..).zip(calls) {
         send(
