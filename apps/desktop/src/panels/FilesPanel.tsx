@@ -9,7 +9,7 @@
 import { File, FileImage, FileText, FolderOpen, Search } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type { DaemonClient } from "@imperium/client";
-import type { FileContent, FilesLocateResult, SessionFile } from "@imperium/protocol";
+import type { FileContent, SessionFile } from "@imperium/protocol";
 
 import { EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
@@ -58,7 +58,7 @@ export function FilesPanel({ model, client, onNewSession }: { model: FilesModel;
   );
 }
 
-/** What a Markdown preview asks of the session: reads, locating a path, opening a file, moving to a line. */
+/** What a Markdown preview asks of the session: reads, opening a file, moving to a line. */
 function usePreviewActions(model: FilesModel, client: DaemonClient | null): PreviewActions {
   const { sessionId, open, file } = model;
   const root = file?.root.index;
@@ -67,8 +67,6 @@ function usePreviewActions(model: FilesModel, client: DaemonClient | null): Prev
     () => ({
       read: (fileRoot, filePath) =>
         client && sessionId ? client.call<FileContent>("files.read", { session_id: sessionId, root: fileRoot, path: filePath }) : Promise.reject(new Error("Imperium Core is not connected.")),
-      locate: (absolute) =>
-        client && sessionId ? client.call<FilesLocateResult>("files.locate", { session_id: sessionId, path: absolute }) : Promise.reject(new Error("Imperium Core is not connected.")),
       openFile: (fileRoot, filePath) => open(fileRoot, filePath),
       onLine: (line) => root !== undefined && path !== undefined && open(root, path, line),
     }),
@@ -151,7 +149,7 @@ function Content({ view, model, name, preview }: { view: FileView; model: FilesM
             size={view.size}
             text={view.text}
             name={name}
-            file={{ root: file.root.index, rootPath: file.root.path, path: file.path }}
+            file={{ root: file.root.index, path: file.path }}
             actions={preview}
             shown={previewShown}
             onToggle={() => setPreviewShown((on) => !on)}

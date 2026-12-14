@@ -409,8 +409,10 @@ is read again when the connection returns.
     attribute, and every id (heading anchors, footnotes) starts with the preview's own prefix.
   - Links are buttons, never anchors. An address passes react-markdown's `defaultUrlTransform` and
     the classifier in `src/shared/links.ts`: `#anchor` scrolls the preview, a relative path opens
-    that file in the panel (one outside the file's folder only when `files.locate` places it in
-    another folder of the session), and `http` and `https` open only after a confirmation that
+    that file in the panel when it stays inside the file's root (a path that climbs out of the
+    root, names a drive or a share, or is escaped is text and is never sent to Imperium Core, so
+    a crafted link cannot make it reach a network share; `files.locate` itself refuses, by
+    spelling and before any file system call, a path under none of the session's folders), and `http` and `https` open only after a confirmation that
     shows the full address, the host in punycode and the link's text. Any other address, `mailto`
     included, is text, with the reason in a tooltip: the native opener hands only http and https
     addresses to the system, the narrow choice kept on purpose.
@@ -418,7 +420,7 @@ is read again when the connection returns.
     shown only when Imperium Core found image magic bytes. They load when within a screen of the
     view, at most 50 per file and 40 MiB in all. A remote image is never fetched (a placeholder
     with its host and *Open in browser* behind the confirmation); SVG is never shown.
-  - Code blocks are highlighted into spans with the viewer's languages. The preview is parsed again
+  - Code blocks are highlighted into spans with the viewer's languages, up to 200,000 characters of code a file (the rest show plain). The preview is parsed again
     150 ms after the text changes; the source and preview scroll together, and a click on a block
     brings the source to its line.
   - Not yet: the preview following typing, which waits for the editable buffer (plan 66 stage

@@ -39,6 +39,10 @@ const GUIDE = [
   "",
   "Local: ![pixel](./pixel.png) Fake: ![fake](./fake.png) Vector: ![vector](./logo.svg)",
   "",
+  String.raw`Shares: ![unc](\\\\sentinel.invalid\share\a.png) ![fileimg](file://sentinel.invalid/share/a.png) ![netimg](//sentinel.invalid/share/a.png)`,
+  "",
+  "Out: [vb](vbscript:msgbox(1)) [climb](../../../../sentinel.invalid/share/x.md) [drive](x/../C:/Windows/win.ini) [share](file://sentinel.invalid/share/x.md)",
+  "",
   "A claim with a note.[^1]",
   "",
   ...Array.from({ length: 40 }, (_, index) => `Filler paragraph ${index + 1} so the preview scrolls.\n`),
@@ -114,7 +118,10 @@ async function scanPreview(page: Page): Promise<string[]> {
 
 test("Markdown preview: a hostile file renders inert, images and links follow the rules", async ({ page, daemon, native }) => {
   const fake = seed(daemon);
-  daemon.on("files.locate", () => {
+  // Nothing in a preview asks Imperium Core where an outside path lies.
+  const located: unknown[] = [];
+  daemon.on("files.locate", (params) => {
+    located.push(params);
     throw new Error("not in the session's folders");
   });
   native.on("open_external", () => null);
@@ -150,6 +157,14 @@ test("Markdown preview: a hostile file renders inert, images and links follow th
   await expect(shown.getByText(/Image not shown: fake\./)).toBeVisible();
   await expect(shown.getByText(/Image not shown: vector\. SVG images are not shown/)).toBeVisible();
   expect(fake.reads.some((read) => read.path === "docs/logo.svg")).toBe(false);
+  // UNC, file and network-path images are refused before any read.
+  for (const name of ["unc", "fileimg", "netimg"]) await expect(shown.getByText(new RegExp(`Image not shown: ${name}\\.`))).toBeVisible();
+  // Script, outside-the-root, drive and file links are text, not buttons; none reaches Imperium Core.
+  for (const name of ["vb", "climb", "drive", "share"]) {
+    await expect(shown.getByRole("button", { name, exact: true })).toHaveCount(0);
+    await expect(shown.getByText(name, { exact: true })).toBeVisible();
+  }
+  expect(fake.reads.every((read) => read.path.startsWith("docs/"))).toBe(true);
 
   // The DOM scan.
   expect(await scanPreview(page)).toEqual([]);
@@ -175,6 +190,7 @@ test("Markdown preview: a hostile file renders inert, images and links follow th
   await expect.poll(() => native.calls.filter((call) => call.command === "open_external").map((call) => call.args.url)).toEqual(["https://example.com/docs?x=1"]);
 
   expect(dialogs).toEqual([]);
+  expect(located).toEqual([]);
   expect(requests.filter((url) => url.includes("sentinel.invalid"))).toEqual([]);
 
   // The end state is accessible in reduced transparency.

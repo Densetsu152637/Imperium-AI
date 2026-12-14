@@ -13,8 +13,8 @@ import type { FileContent } from "@imperium/protocol";
 import { createParseHost, type WorkerLike } from "../src/editor/preview/host.ts";
 import { ImageBudget, imageFromRead, MAX_IMAGE_BYTES, MAX_IMAGES, planImage } from "../src/editor/preview/images.ts";
 import { MAX_DEPTH, measure, parseMarkdown, prefixDepth, type ParseResult } from "../src/editor/preview/parse.ts";
-import { absoluteOutside, isMarkdownName, resolveInRoot } from "../src/editor/preview/paths.ts";
-import { ALLOWED, blockLines, sanitizeTree, slug } from "../src/editor/preview/sanitize.ts";
+import { isMarkdownName, previewLink, resolveInRoot } from "../src/editor/preview/paths.ts";
+import { ALLOWED, blockLines, HIGHLIGHT_TOTAL_CHARS, sanitizeTree, slug } from "../src/editor/preview/sanitize.ts";
 
 const PREFIX = "md-1-";
 
@@ -67,7 +67,6 @@ test("image and link paths resolve inside the file's root and nowhere else", () 
   // Climbing out of the root is refused before any call.
   const out = resolveInRoot("docs/guide.md", "../../x.png");
   assert.equal(out.ok, false);
-  assert.equal(!out.ok && out.outside, true);
   // Absolute paths, in every spelling.
   for (const absolute of ["/etc/passwd", "\\\\server\\share\\a.png", "C:/Windows/a.png", "c:\\a.png", "file:///etc/passwd"]) {
     assert.equal(resolveInRoot("docs/guide.md", absolute).ok, false, absolute);
@@ -81,13 +80,24 @@ test("image and link paths resolve inside the file's root and nowhere else", () 
   assert.equal(resolveInRoot("docs/guide.md", "..").ok, false);
 });
 
-test("a link that climbs out of its root names an absolute path for files.locate", () => {
-  assert.equal(absoluteOutside("/work/demo", "docs/guide.md", "../../other/notes.md"), "/work/other/notes.md");
-  assert.equal(absoluteOutside("C:\\work\\demo", "guide.md", "../other/notes.md"), "C:\\work\\other\\notes.md");
-  // Never above the file system's root, and never an escaped spelling.
-  assert.equal(absoluteOutside("/work", "a.md", "../../../etc/passwd"), null);
-  assert.equal(absoluteOutside("/work/demo", "a.md", "%2e%2e/x.md"), null);
-  assert.equal(absoluteOutside("/work/demo", "a.md", "/etc/passwd"), null);
+test("a link outside the file's root is text and never reaches Imperium Core", () => {
+  // In a root that is itself a UNC share, climbing out would name another host: refused here.
+  assert.equal(previewLink("a.md", "../../../evil/s/x.md").kind, "blocked");
+  assert.equal(previewLink("docs/a.md", "../../../../attacker.example/share/x.md").kind, "blocked");
+  assert.equal(previewLink("a.md", "../attacker@SSL@443/DavWWWRoot/x.md").kind, "blocked");
+  // UNC, file and network-path spellings.
+  for (const href of ["\\\\evil\\share\\x.md","//evil/share/x.md", "file://evil/share/x.md", "file:///C:/Windows/win.ini"]) {
+    assert.equal(previewLink("docs/a.md", href).kind, "blocked", href);
+  }
+  // A drive in the middle of a path.
+  const drive = previewLink("docs/a.md", "x/../C:/Windows/win.ini");
+  assert.equal(drive.kind, "blocked");
+  assert.match(drive.kind === "blocked" ? drive.reason : "", /drive/);
+  assert.equal(resolveInRoot("docs/a.md", "notes.md:stream").ok, false);
+  // Inside the root it opens the file; anchors and web addresses keep their kinds.
+  assert.deepEqual(previewLink("docs/a.md", "../README.md#top"), { kind: "file", path: "README.md" });
+  assert.deepEqual(previewLink("docs/a.md", "#setup"), { kind: "anchor", fragment: "setup" });
+  assert.equal(previewLink("docs/a.md", "https://example.com/").kind, "external");
 });
 
 test("only .md and .markdown files are previewed", () => {
@@ -110,6 +120,9 @@ test("an image is local inside the root, never remote, never SVG", () => {
   assert.equal(planImage("docs/a.md", "javascript:alert(1)").kind, "refused");
   assert.equal(planImage("docs/a.md", "file:///etc/x.png").kind, "refused");
   assert.equal(planImage("docs/a.md", "mailto:a@example.com").kind, "refused");
+  for (const unc of ["\\\\host\\share\\a.png", "file://host/share/a.png", "//host/share/a.png", "x/../C:/a.png"]) {
+    assert.equal(planImage("docs/a.md", unc).kind, "refused", unc);
+  }
 });
 
 test("an image shows only when Imperium Core found an image, within the caps", () => {
@@ -261,6 +274,18 @@ test("elements outside the allowlist become their text; GFM keeps its parts", ()
   assert.equal(cleaned.children[0].type, "text");
   const paragraph = cleaned.children[1] as Element;
   assert.deepEqual(Object.keys(paragraph.properties), []);
+});
+
+test("highlighting stops after HIGHLIGHT_TOTAL_CHARS of code, in document order", () => {
+  const fence = "```";
+  const block = "x".repeat(90_000);
+  const source = `${fence}js\n${block}\n${fence}\n\n- ${fence}js\n  ${block}\n  ${fence}\n\n${fence}js\n${block}\n${fence}\n`;
+  const safe = sanitizeTree(tree(source), PREFIX);
+  const plain = elements(safe)
+    .filter((element) => element.tagName === "pre")
+    .map((element) => element.properties.dataPlain === true);
+  assert.deepEqual(plain.sort(), [false, false, true]);
+  assert.equal(HIGHLIGHT_TOTAL_CHARS, 200_000);
 });
 
 test("each top-level block carries its source line", () => {

@@ -1,7 +1,8 @@
 // The Markdown preview (plan 66, D11): the file parsed in a bounded worker (host.ts, parse.ts), the
 // tree sanitised (sanitize.ts) and turned into React elements with `hast-util-to-jsx-runtime`, never
 // HTML strings. Links are buttons (`PreviewLink`): an anchor scrolls the preview, a relative path
-// opens that file in the Files panel, a web address opens after the confirmation
+// inside the file's root opens that file in the Files panel (one outside it is text, never sent to
+// Imperium Core), a web address opens after the confirmation
 // (LinkDialog.tsx), anything else is text with the reason in a tooltip. Images are local only,
 // lazy and capped (`PreviewImage`, images.ts). Code blocks are highlighted into spans
 // (highlight.tsx). The text is parsed again 150 ms after it stops changing.
@@ -15,27 +16,25 @@ import type { FileContent } from "@imperium/protocol";
 import { Notice } from "@imperium/ui";
 import { LoadingState } from "../../components/LoadingState";
 import { Tooltip } from "../../components/Tooltip";
-import { classifyLink, type ExternalLink } from "../../shared/links.ts";
+import type { ExternalLink } from "../../shared/links.ts";
 import { openExternal } from "../../shared/openExternal.ts";
 import { CodeBlock } from "./highlight.tsx";
 import { browserWorker, createParseHost, type ParseHost } from "./host.ts";
 import { ImageBudget, imageFromRead, planImage, MAX_IMAGES, type ImageResult } from "./images.ts";
 import { LinkDialog } from "./LinkDialog.tsx";
 import { TOO_COMPLEX, type ParseResult } from "./parse.ts";
-import { absoluteOutside, resolveInRoot } from "./paths.ts";
+import { previewLink } from "./paths.ts";
 import { sanitizeTree } from "./sanitize.ts";
 
 /** How long the text rests before it is parsed again. */
 export const REPARSE_MS = 150;
 
 /** The Markdown file being previewed. */
-export type PreviewFile = { root: number; rootPath: string; path: string };
+export type PreviewFile = { root: number; path: string };
 
 export type PreviewActions = {
   /** Reads a file of the session (`files.read`). */
   read(root: number, path: string): Promise<FileContent>;
-  /** Where an absolute path lies among the session's folders (`files.locate`). */
-  locate(path: string): Promise<{ root: number; path: string }>;
   /** Opens a file of the session in the Files panel. */
   openFile(root: number, path: string): void;
   /** Moves the source's cursor to a line (a click on a block). */
@@ -86,7 +85,7 @@ function jumpTo(context: Context, fragment: string): boolean {
 
 function PreviewLink({ href, id, children, "aria-label": ariaLabel, "data-footnote-ref": footnoteRef }: { href?: string; id?: string; children?: ReactNode; "aria-label"?: string; "data-footnote-ref"?: boolean }) {
   const context = usePreview();
-  const target = classifyLink(href ?? "");
+  const target = previewLink(context.file.path, href ?? "");
   if (target.kind === "blocked") {
     return (
       <Tooltip text={target.reason}>
@@ -106,20 +105,7 @@ function PreviewLink({ href, id, children, "aria-label": ariaLabel, "data-footno
       context.confirm(target.link, textOf(children));
       return;
     }
-    const resolved = resolveInRoot(context.file.path, target.path);
-    if (resolved.ok) {
-      context.openFile(context.file.root, resolved.path);
-      return;
-    }
-    const outside = resolved.outside ? absoluteOutside(context.file.rootPath, context.file.path, target.path) : null;
-    if (outside === null) {
-      context.say(`This link does not open: ${resolved.reason}`);
-      return;
-    }
-    context
-      .locate(outside)
-      .then((found) => (found.path === "" ? context.say("This link names a folder, not a file.") : context.openFile(found.root, found.path)))
-      .catch(() => context.say("This link leads outside the session's folders, so it does not open."));
+    context.openFile(context.file.root, target.path);
   };
   return (
     <button type="button" className="md-link" id={id} aria-label={label} onClick={follow}>
@@ -195,11 +181,11 @@ function PreviewImage({ src, alt }: { src?: string; alt?: string }) {
   );
 }
 
-function PreviewPre({ children, "data-line": line }: { children?: ReactNode; "data-line"?: number }) {
+function PreviewPre({ children, "data-line": line, "data-plain": plain }: { children?: ReactNode; "data-line"?: number; "data-plain"?: boolean }) {
   const code = Array.isArray(children) ? children[0] : children;
   const props = (code && typeof code === "object" && "props" in code ? code.props : {}) as { className?: string; children?: ReactNode };
   const language = /(?:^|\s)language-([\w+#.-]+)/.exec(props.className ?? "")?.[1] ?? null;
-  return <CodeBlock code={textOf(props.children).replace(/\n$/, "")} language={language} line={line} />;
+  return <CodeBlock code={textOf(props.children).replace(/\n$/, "")} language={plain ? null : language} line={line} />;
 }
 
 const COMPONENTS: Partial<Components> = { a: PreviewLink as never, img: PreviewImage as never, pre: PreviewPre as never };

@@ -1,22 +1,16 @@
+import { createRequire } from "node:module";
+
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig } from "vite";
 
 /**
- * The Markdown preview's parse worker (src/editor/preview/worker.ts) has no `document`: the HTML
- * entity decoder's browser build needs one, so the worker takes its DOM-free build (the package's
- * own `worker` export).
+ * The HTML entity decoder that the Markdown parsers use resolves, in a browser, to a build that
+ * needs `document`, which the preview's parse worker (src/editor/preview/worker.ts) does not have.
+ * Every import of it takes the DOM-free build (a table of named references) instead, in the dev
+ * server's pre-bundled dependencies and in the build alike, so the worker and the window decode
+ * entities the same way. The cost is the table in the main bundle too.
  */
-function workerEntities(): Plugin {
-  return {
-    name: "worker-entities",
-    enforce: "pre",
-    async resolveId(source, importer, options) {
-      if (source !== "decode-named-character-reference") return null;
-      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      return resolved ? { ...resolved, id: resolved.id.replace(/index\.dom\.js$/, "index.js") } : null;
-    },
-  };
-}
+const entities = createRequire(import.meta.url).resolve("decode-named-character-reference");
 
 // Tauri serves the dev build from this fixed port (see src-tauri/tauri.conf.json).
 export default defineConfig({
@@ -24,5 +18,6 @@ export default defineConfig({
   clearScreen: false,
   server: { port: 1420, strictPort: true },
   build: { target: "es2022", outDir: "dist" },
-  worker: { format: "es", plugins: () => [workerEntities()] },
+  resolve: { alias: [{ find: /^decode-named-character-reference$/, replacement: entities }] },
+  worker: { format: "es" },
 });

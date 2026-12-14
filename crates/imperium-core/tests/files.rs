@@ -1058,3 +1058,36 @@ async fn locate_maps_paths_inside_and_refuses_the_rest() {
             .is_err()
     );
 }
+
+/// A path outside every root is refused by its spelling, before any file system call: a UNC name
+/// (an attacker's share) is answered at once and never opens a network connection.
+#[tokio::test]
+async fn locate_refuses_a_path_outside_the_roots_before_touching_the_file_system() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, first) = folder();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(&first.display().to_string(), None, SessionOptions::default())
+        .unwrap();
+    let session = session.id().to_string();
+    let climb = format!("{}/../../../../x.md", first.display());
+    for crafted in [
+        r"\attacker.invalid\share\x.md",
+        "//attacker.invalid/share/x.md",
+        r"\?\UNC\attacker.invalid\share\x.md",
+        climb.as_str(),
+    ] {
+        let started = std::time::Instant::now();
+        let message = daemon
+            .files_locate(locate(&session, crafted))
+            .await
+            .expect_err(crafted)
+            .to_string();
+        assert!(
+            message.contains("not inside any folder") || message.contains("outside"),
+            "{crafted}: {message}"
+        );
+        // A network attempt would take far longer than a spelling check.
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "{crafted}");
+    }
+}

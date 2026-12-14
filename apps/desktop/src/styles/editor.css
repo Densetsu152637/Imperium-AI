@@ -283,3 +283,15 @@
 .md-link-address {
   user-select: all;
 }
+
+/* Focusable surfaces that are not controls take the app's focus ring, as buttons do (base.css). */
+.md-preview:focus-visible,
+.md-body pre.md-code:focus-visible,
+.md-link-blocked:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: calc(-2 * var(--px));
+}
+
+.md-link-blocked:focus-visible {
+  outline-offset: calc(2 * var(--px));
+}

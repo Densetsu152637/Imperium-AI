@@ -1,10 +1,14 @@
 // Paths in a Markdown file, resolved against the file's own folder inside its root, before any call
 // to Imperium Core. A path is refused when it is absolute (a leading slash or backslash, a drive, a
 // scheme), spells a dot or separator with a percent escape (`%2e%2e`, `%2f`, `%5c`), uses a
-// backslash, holds a control character, or climbs out of the root. Pure: tested by
+// backslash, holds a control character, has a colon in any part (a drive such as `x/../C:/w`), or
+// climbs out of the root. A refused link is shown as text: nothing outside the file's root is ever
+// sent to Imperium Core, so a crafted link cannot make it reach a network share. Pure: tested by
 // test/markdownPreview.test.ts.
 
-export type Resolved = { ok: true; path: string } | { ok: false; reason: string; outside?: boolean };
+import { classifyLink, type ExternalLink } from "../../shared/links.ts";
+
+export type Resolved = { ok: true; path: string } | { ok: false; reason: string };
 
 /** The folder part of a root-relative path (`docs/a.md` → `docs`; `a.md` → ``). */
 export function folderOf(path: string): string {
@@ -34,8 +38,9 @@ export function resolveInRoot(file: string, target: string): Resolved {
   const parts = folderOf(file).split("/").filter((part) => part !== "");
   for (const part of decoded.split("/")) {
     if (part === "" || part === ".") continue;
+    if (part.includes(":")) return { ok: false, reason: "A drive or stream name in a path is not followed." };
     if (part === "..") {
-      if (parts.length === 0) return { ok: false, reason: "The path leads outside this folder.", outside: true };
+      if (parts.length === 0) return { ok: false, reason: "The path leads outside this session folder, so it does not open." };
       parts.pop();
       continue;
     }
@@ -45,36 +50,19 @@ export function resolveInRoot(file: string, target: string): Resolved {
   return { ok: true, path: parts.join("/") };
 }
 
-/**
- * For a path that climbs out of the root: the absolute path it names, from the root's own path, so
- * Imperium Core can say (`files.locate`) whether it is inside another folder of the session.
- * Null when the target is refused for any other reason.
- */
-export function absoluteOutside(rootPath: string, file: string, target: string): string | null {
-  if (/^[\\/]/.test(target) || /^[a-z]:/i.test(target) || /%(2e|2f|5c|00)/i.test(target) || target.includes("\\")) return null;
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(target);
-  } catch {
-    return null;
-  }
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(decoded)) return null;
-  const separator = rootPath.includes("\\") && !rootPath.includes("/") ? "\\" : "/";
-  const base = rootPath.replace(/[\\/]+$/, "").split(/[\\/]/);
-  const parts = [...base, ...folderOf(file).split("/").filter((part) => part !== "")];
-  // Never above the file system's own root: `/` (an empty first part) or a drive.
-  const floor = base[0] === "" ? 2 : 1;
-  for (const part of decoded.split("/")) {
-    if (part === "" || part === ".") continue;
-    if (part === "..") {
-      if (parts.length <= floor) return null;
-      parts.pop();
-      continue;
-    }
-    parts.push(part);
-  }
-  return parts.join(separator);
+/** What a link in a preview does: scroll to an anchor, open a file of the same root, confirm a web address, or nothing. */
+export type PreviewLinkAction =
+  | { kind: "anchor"; fragment: string }
+  | { kind: "file"; path: string }
+  | { kind: "external"; link: ExternalLink }
+  | { kind: "blocked"; reason: string };
+
+/** Decides a link's action from its address and the Markdown file's root-relative path, before rendering. */
+export function previewLink(file: string, href: string): PreviewLinkAction {
+  const target = classifyLink(href);
+  if (target.kind !== "relative") return target;
+  const resolved = resolveInRoot(file, target.path);
+  return resolved.ok ? { kind: "file", path: resolved.path } : { kind: "blocked", reason: resolved.reason };
 }
 
 /** Whether a file name is Markdown the preview shows. */

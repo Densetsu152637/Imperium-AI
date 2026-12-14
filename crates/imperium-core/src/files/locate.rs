@@ -5,6 +5,11 @@
 //! recorded with; the root found is opened through the usual identity check. A path that is
 //! inside no root of this session, another session's worktree of the same repository included,
 //! is refused with the reason. Nothing is read or listed by this call.
+//!
+//! Before any file system call, the path is checked by its spelling alone: once `.` and `..` are
+//! worked out as written, it must lie under a root's folder (as recorded, or in its canonical
+//! form). A path that does not is refused without touching the file system, so a crafted path
+//! (a UNC name such as `\\host\share\x`) never makes the daemon open a network connection.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -36,6 +41,42 @@ fn resolve(path: &Path) -> Result<PathBuf, FilesError> {
     }
 }
 
+/// `path` with `.` and `..` worked out as written; `None` when `..` climbs above its start.
+fn lexical(path: &Path) -> Option<Vec<Component<'_>>> {
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                _ => return None,
+            },
+            other => parts.push(other),
+        }
+    }
+    Some(parts)
+}
+
+/// Whether two components name the same thing; case is ignored where the file system usually does.
+fn same(a: &Component<'_>, b: &Component<'_>) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+/// Whether `path` lies at or under `base` by spelling alone (no file system call).
+fn lexically_under(path: &[Component<'_>], base: &Path) -> bool {
+    let Some(base) = lexical(base) else {
+        return false;
+    };
+    path.len() >= base.len() && path.iter().zip(base.iter()).all(|(a, b)| same(a, b))
+}
+
 pub(super) fn locate(
     service: &FileService,
     files: &SessionFiles,
@@ -59,9 +100,23 @@ pub(super) fn locate(
             .ok_or(FilesError::NoRoot(0))?;
         Path::new(&base.folder).join(given_path)
     };
+    let canonicals = files.canonicals();
+    // By spelling first: nothing outside every root reaches the file system.
+    let spelled = lexical(&absolute).ok_or(FilesError::Outside)?;
+    let under_a_root = files.roots.iter().zip(&canonicals).any(|(root, canonical)| {
+        lexically_under(&spelled, Path::new(&root.folder))
+            || canonical
+                .as_ref()
+                .is_some_and(|canonical| lexically_under(&spelled, canonical))
+    });
+    if !under_a_root {
+        return Err(FilesError::BadPath(format!(
+            "{given:?} is not inside any folder of this session (another session's worktree \
+             or a place outside its folders is not shown)"
+        )));
+    }
     // `..` below a name that does not exist cannot be resolved by the file system; refuse it.
     let resolved = resolve(&absolute)?;
-    let canonicals = files.canonicals();
     // The deepest root that holds the path.
     let found = canonicals
         .iter()
@@ -97,4 +152,34 @@ pub(super) fn locate(
     // Opening the root checks it is still the folder that was recorded.
     let ((), rerecorded) = service.with_root(files, root, |_| Ok(()))?;
     Ok((FilesLocateResult { root, path }, rerecorded))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn under(path: &str, base: &str) -> bool {
+        lexical(Path::new(path)).is_some_and(|spelled| lexically_under(&spelled, Path::new(base)))
+    }
+
+    #[test]
+    fn spelling_alone_decides_what_is_under_a_root() {
+        assert!(under("/work/demo/src/a.rs", "/work/demo"));
+        assert!(under("/work/demo/src/../b.rs", "/work/demo"));
+        assert!(under("/work/demo", "/work/demo"));
+        assert!(!under("/work/demo/../other/x.md", "/work/demo"));
+        assert!(!under("/work/demolition/x.md", "/work/demo"));
+        assert!(!under("/../work/demo/x", "/work/demo"));
+        assert!(!under("//evil.example/share/x.md", "/work/demo"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_unc_climb_is_not_under_a_unc_root() {
+        assert!(under(r"\srv\share\proj\a.md", r"\srv\share\proj"));
+        assert!(under(r"C:\Work\Demo\a.md", r"c:\work\demo"));
+        assert!(!under(r"\evil\share\x.md", r"\srv\share\proj"));
+        assert!(!under(r"\srv\share\proj\..\..\x.md", r"\srv\share\proj"));
+        assert!(!under(r"C:\Windows\win.ini", r"C:\work\demo"));
+    }
 }

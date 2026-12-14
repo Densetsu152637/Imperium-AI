@@ -14,6 +14,12 @@ export const ALLOWED = new Set([
   "tr", "th", "td", "blockquote", "pre", "code", "hr", "br", "img", "section", "sup", "a",
 ]);
 
+/**
+ * The most code, in characters, a preview highlights; blocks past it show plain, so a file of many
+ * large fenced blocks cannot hold the window's thread while it is coloured.
+ */
+export const HIGHLIGHT_TOTAL_CHARS = 200_000;
+
 /** Classes the pipeline sets that the stylesheet uses; any other is dropped. */
 const CLASSES = new Set(["md-raw", "contains-task-list", "task-list-item", "footnotes", "sr-only", "data-footnote-backref"]);
 
@@ -109,7 +115,25 @@ export function sanitizeTree(tree: Root, prefix: string): Root {
       children.push(converted);
     }
   }
+  limitHighlighting(children);
   return { type: "root", children };
+}
+
+/** Marks code blocks past `HIGHLIGHT_TOTAL_CHARS` (in document order) `dataPlain`, so they are not highlighted. */
+function limitHighlighting(children: RootContent[]): void {
+  let left = HIGHLIGHT_TOTAL_CHARS;
+  const stack = [...children].reverse();
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type !== "element") continue;
+    if (node.tagName === "pre") {
+      const size = textOf(node).length;
+      if (size > left) node.properties.dataPlain = true;
+      else left -= size;
+      continue;
+    }
+    for (let index = node.children.length - 1; index >= 0; index--) stack.push(node.children[index] as RootContent);
+  }
 }
 
 /** The source line of each top-level block, in order: what the scroll sync maps between. */
