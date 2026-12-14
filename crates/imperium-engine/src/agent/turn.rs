@@ -474,7 +474,15 @@ impl Agent {
         if !self.single_call
             && let Some(index) = &self.shared.context
         {
-            let manifest = index.resolve(&self.role, &text);
+            let mut manifest = index.resolve(&self.role, &text);
+            // What is required must fit a share of this model's window; the rest is offered.
+            let window = self.tool_window().unwrap_or(DEFAULT_WINDOW_TOKENS);
+            manifest.fit(context_budget(window));
+            if !manifest.skipped.is_empty() || !manifest.demoted.is_empty() {
+                self.emit(SessionEvent::Notice {
+                    message: manifest_notice(&manifest, window),
+                });
+            }
             if !manifest.is_empty() {
                 *lock(&self.unloaded) = manifest.required().map(str::to_string).collect();
                 self.emit(manifest_event(&manifest));
@@ -532,6 +540,12 @@ impl Agent {
             // Finished work leaves first: it is lossless, and cheaper than a compaction.
             self.eject_closed_scopes().await;
             self.compact_near_limit(&tool_texts).await;
+            if let Some(message) = self.refuse_oversized(&tool_texts) {
+                self.emit(SessionEvent::TurnFailed {
+                    message: message.clone(),
+                });
+                return self.outcome(message, false, total);
+            }
             let mut waits = 0;
             let mut waited = std::time::Duration::ZERO;
             // A charged conflict is retried once per call.
@@ -1331,42 +1345,55 @@ impl Agent {
                 .client_for(&model, &holder, prompt_tokens, false)
                 .await?;
             let mut ignore = |_: &str| {};
-            let result = client
-                .stream(
-                    ChatRequest {
-                        model: &model.model,
-                        messages: &request,
-                        tools: &[],
-                        slot: None,
-                        max_tokens: Some(
-                            lease
-                                .as_ref()
-                                .and_then(|lease| lease.max_tokens)
-                                .map_or(budget, |reserved| reserved.min(budget)),
-                        ),
-                        // A rewrite needs no deliberation: no reasoning control is sent.
-                        effort: None,
-                    },
-                    &mut ignore,
-                )
-                .await
-                .map_err(|error| error.to_string());
+            let streamed = client.stream(
+                ChatRequest {
+                    model: &model.model,
+                    messages: &request,
+                    tools: &[],
+                    slot: None,
+                    max_tokens: Some(
+                        lease
+                            .as_ref()
+                            .and_then(|lease| lease.max_tokens)
+                            .map_or(budget, |reserved| reserved.min(budget)),
+                    ),
+                    // A rewrite needs no deliberation: no reasoning control is sent.
+                    effort: None,
+                },
+                &mut ignore,
+            );
+            // A local model's clock starts when its slot is held: waiting for a slot or for
+            // the model to load is no sign of a slow rewrite, and the turn needs both anyway.
+            let result = if model.local {
+                match tokio::time::timeout(limit, streamed).await {
+                    Ok(done) => done.map_err(|error| error.to_string()),
+                    Err(_) => Err(REWRITE_TIMED_OUT.to_string()),
+                }
+            } else {
+                streamed.await.map_err(|error| error.to_string())
+            };
             drop(lease);
             result
         };
         let mut stop = self.shared.controls.stop_signal();
+        // A hosted call is bounded as a whole; a local one inside `call`, once it holds a slot.
+        let whole = if model.local {
+            std::time::Duration::from_secs(24 * 3600)
+        } else {
+            limit
+        };
         let outcome = tokio::select! {
-            result = tokio::time::timeout(limit, call) => Some(result),
+            result = tokio::time::timeout(whole, call) => Some(result),
             Ok(_) = stop.wait_for(|stopped| *stopped) => None,
         };
         let completion = match outcome {
             None => return harness::Dereferenced::default(),
             Some(Ok(Ok(completion))) => completion,
-            Some(Ok(Err(error))) => {
+            Some(Ok(Err(error))) if error != REWRITE_TIMED_OUT => {
                 tracing::debug!(%error, "the de-reference step failed; using the original message");
                 return harness::Dereferenced::default();
             }
-            Some(Err(_)) => {
+            Some(Ok(Err(_)) | Err(_)) => {
                 self.emit(SessionEvent::Notice {
                     message: format!(
                         "the message was not rewritten: the rewrite took longer than {} s",
@@ -1394,6 +1421,9 @@ impl Agent {
     }
 }
 
+/// The error a local rewrite reports when its call ran past the limit.
+const REWRITE_TIMED_OUT: &str = "the rewrite timed out";
+
 /// The slots in use a wait for a slot reports: only that wait has a count.
 pub(super) fn slot_wait_in_use(
     reason: Option<imperium_api::LocalWait>,
@@ -1418,6 +1448,30 @@ pub(super) fn wait_reason(
         Wait::SavingContext => Reason::SavingContext,
         Wait::RestoringContext => Reason::RestoringContext,
     }
+}
+
+/// The tokens of required workflow context a session may be made to load: a share of its
+/// window ([`CONTEXT_SHARE_PERCENT`]), so a small model keeps room to work.
+pub(crate) fn context_budget(window: u64) -> u32 {
+    u32::try_from(window * CONTEXT_SHARE_PERCENT / 100).unwrap_or(u32::MAX)
+}
+
+/// The notice for a manifest that was cut to fit, or had stale entries left out.
+fn manifest_notice(manifest: &imperium_workflow::LoadManifest, window: u64) -> String {
+    let mut parts = Vec::new();
+    if !manifest.demoted.is_empty() {
+        parts.push(format!(
+            "required context over {CONTEXT_SHARE_PERCENT}% of the {window}-token window is only \n             suggested: {}",
+            manifest.demoted.join(", ")
+        ));
+    }
+    if !manifest.skipped.is_empty() {
+        parts.push(format!(
+            "not found in the workflow pack, so skipped: {}",
+            manifest.skipped.join(", ")
+        ));
+    }
+    format!("Workflow context: {}", parts.join("; "))
 }
 
 /// The window to plan with: a hosted model's table value; a local model's planned value; the

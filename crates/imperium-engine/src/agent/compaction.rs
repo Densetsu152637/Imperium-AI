@@ -104,8 +104,73 @@ impl Agent {
                 self.emit(SessionEvent::Notice {
                     message: format!("the conversation could not be compacted: {error}"),
                 });
+                // Without a summary the conversation still has to fit: old tool results give
+                // way, oldest first.
+                self.trim_to(tokens, trigger * compact::BELOW_TRIGGER_PERCENT / 100);
             }
         }
+    }
+
+    /// The deterministic fallback when a summary cannot be had: replaces old tool results of any
+    /// tool with stubs, oldest first, until the conversation of `tokens` is estimated at or
+    /// under `target` (or none is left to trim). The system prompt, the brief, the calls and the
+    /// recent turns stay. Returns the tokens freed.
+    pub(super) fn trim_to(&mut self, tokens: u64, target: u64) -> u64 {
+        let need = tokens.saturating_sub(target);
+        if need == 0 {
+            return 0;
+        }
+        let keep = self.shared.harness.clear_after_turns.max(1) as usize;
+        let mut trimmed = compact::trim_results(&self.messages, keep, need, &|content| {
+            self.already_ejected(content)
+        });
+        let mut freed: u64 = trimmed.iter().map(|result| result.freed_tokens).sum();
+        if freed < need && keep > 1 {
+            // Not enough outside the usual recent turns: only the newest turn is kept whole.
+            trimmed = compact::trim_results(&self.messages, 1, need, &|content| {
+                self.already_ejected(content)
+            });
+            freed = trimmed.iter().map(|result| result.freed_tokens).sum();
+        }
+        if trimmed.is_empty() {
+            return 0;
+        }
+        for result in &trimmed {
+            if let ChatMessage::Tool { content, .. } = &mut self.messages[result.index] {
+                *content = result.stub.clone();
+            }
+        }
+        self.last_reported = None;
+        self.last_call = None;
+        self.checkpoint();
+        self.emit(SessionEvent::Notice {
+            message: format!(
+                "trimmed {} old tool results (about {freed} tokens) so the conversation fits the context window; the calls stay",
+                trimmed.len()
+            ),
+        });
+        freed
+    }
+
+    /// Never sends a request known to exceed the window: past 90% of the model's known window
+    /// the oldest tool results are trimmed down to 80%; when the conversation still would not
+    /// fit, the reason, for a turn that fails with it instead of a rejected request.
+    pub(super) fn refuse_oversized(&mut self, tools: &[(Category, String)]) -> Option<String> {
+        let window = self.known_window(&self.model)?;
+        let mut tokens = self.context_tokens(tools);
+        if tokens <= window * 90 / 100 {
+            return None;
+        }
+        if self.trim_to(tokens, window * 80 / 100) > 0 {
+            tokens = self.context_tokens(tools);
+        }
+        (tokens > window).then(|| {
+            format!(
+                "the conversation (about {tokens} tokens) does not fit this model's {window}-token \
+                 context window, and nothing more can be trimmed; start a new session or use a \
+                 model with a larger window"
+            )
+        })
     }
 
     /// Replaces the results of repeatable tools from older turns with stubs

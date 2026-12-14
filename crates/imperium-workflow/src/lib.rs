@@ -56,11 +56,36 @@ pub struct LoadManifest {
     pub role: String,
     pub items: Vec<Item>,
     pub documentation: Vec<Pointer>,
+    /// References the pack's index or role files name that do not exist (a stale index): left
+    /// out, so nothing required points at a file that cannot be loaded.
+    pub skipped: Vec<String>,
+    /// References that were required but do not fit the session's context budget
+    /// ([`LoadManifest::fit`]): offered as suggestions, to load on demand.
+    pub demoted: Vec<String>,
 }
 
 impl LoadManifest {
+    /// Keeps the required items within `budget` tokens, in the order they are listed (project
+    /// instructions, entry index, role files, then matches for the task). The first item that
+    /// would pass the budget, and every one after it, becomes a suggestion, so a session on a
+    /// small model is never made to load more than fits and a tool call is never refused for
+    /// context that cannot fit.
+    pub fn fit(&mut self, budget: u32) {
+        let mut used = 0u32;
+        let mut over = false;
+        for item in self.items.iter_mut().filter(|item| item.required) {
+            if !over && used.saturating_add(item.tokens) <= budget {
+                used += item.tokens;
+                continue;
+            }
+            over = true;
+            item.required = false;
+            self.demoted.push(item.reference.clone());
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.documentation.is_empty()
+        self.items.is_empty() && self.documentation.is_empty() && self.skipped.is_empty()
     }
 
     pub fn required(&self) -> impl Iterator<Item = &str> {
@@ -99,6 +124,19 @@ impl LoadManifest {
                     pointer.reference, pointer.reason, pointer.summary
                 ));
             }
+        }
+        if !self.demoted.is_empty() {
+            text.push_str(&format!(
+                "Not required, because they would not fit this model's context window: {}. \
+                 Load one only when the task needs it.\n",
+                self.demoted.join(", ")
+            ));
+        }
+        if !self.skipped.is_empty() {
+            text.push_str(&format!(
+                "Skipped, not found in the workflow pack (its index is out of date): {}.\n",
+                self.skipped.join(", ")
+            ));
         }
         text.push_str("</context-manifest>");
         text
@@ -288,9 +326,14 @@ impl ContextIndex {
             {
                 return;
             }
-            let tokens = self
-                .estimate(&reference)
-                .map_or(0, |text| text::tokens(&text));
+            // A reference that does not load (a stale index entry) is never required.
+            let Some(text) = self.estimate(&reference) else {
+                if !manifest.skipped.contains(&reference) {
+                    manifest.skipped.push(reference);
+                }
+                return;
+            };
+            let tokens = text::tokens(&text);
             manifest.items.push(Item {
                 reference,
                 reason,
@@ -804,6 +847,61 @@ mod tests {
         assert!(root.required().any(|r| r.ends_with("git-publication.md")));
         assert!(!root.required().any(|r| r.ends_with("AGENTS.leaf.md")));
         assert!(root.render().contains("context_load"));
+    }
+
+    #[test]
+    fn a_file_the_index_names_but_the_pack_lost_is_skipped_with_a_notice() {
+        let pack = pack_dir();
+        let project = project();
+        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+        let name = index.packs()[0].name.clone();
+        // The pack changed under the loaded index: the guide is gone.
+        std::fs::remove_file(pack.path().join("guides/git-publication.md")).unwrap();
+        let manifest = index.resolve("root", "push the branch");
+        assert!(
+            !manifest
+                .required()
+                .any(|r| r.ends_with("git-publication.md"))
+        );
+        assert_eq!(
+            manifest.skipped,
+            [format!("{name}:guides/git-publication.md")]
+        );
+        assert!(manifest.render().contains("Skipped"));
+        assert!(manifest.render().contains("git-publication.md"));
+        // What is left still loads.
+        assert!(manifest.required().all(|r| index.load(r).is_ok()));
+    }
+
+    #[test]
+    fn required_context_is_cut_to_the_budget_and_the_rest_is_suggested() {
+        let pack = pack_dir();
+        let project = project();
+        let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+        let full = index.resolve("root", "push the branch");
+        let total: u32 = full.items.iter().map(|item| item.tokens).sum();
+        assert!(full.items.len() > 2 && full.items.iter().all(|item| item.required));
+
+        // A budget that holds everything changes nothing.
+        let mut roomy = full.clone();
+        roomy.fit(total);
+        assert_eq!(roomy, full);
+
+        // A budget for the first two items keeps them required, in listed order, and offers the
+        // rest as suggestions that are still listed with their sizes.
+        let two = full.items[0].tokens + full.items[1].tokens;
+        let mut small = full.clone();
+        small.fit(two);
+        assert_eq!(small.required().count(), 2);
+        assert_eq!(small.items.len(), full.items.len());
+        assert!(small.items[2..].iter().all(|item| !item.required));
+        assert_eq!(small.demoted.len(), full.items.len() - 2);
+        assert!(small.render().contains("would not fit"));
+
+        // Nothing fits: nothing is required, so no call waits on context.
+        let mut none = full.clone();
+        none.fit(0);
+        assert_eq!(none.required().count(), 0);
     }
 
     #[test]
