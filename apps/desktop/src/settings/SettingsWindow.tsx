@@ -246,7 +246,7 @@ export function SettingsWindow(props: Props) {
               </Row>
             ))}
             <LayoutRows controls={props.layoutControls} />
-            <Row label="Reset layout" description="Reopen every panel and restore the default sizes.">
+            <Row label="Reset layout" description="Restore the default panels (Files starts closed) and sizes.">
               <button onClick={props.onResetLayout}>Reset</button>
             </Row>
           </>

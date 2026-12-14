@@ -46,6 +46,7 @@ jobs:
           bash scripts/ci/test-detect.sh
           bash scripts/ci/test-detect-bootstrap.sh
           bash scripts/ci/test-gate.sh
+          bash scripts/ci/test-check-nsis-hooks.sh
       - id: detect
         env:
           EVENT_NAME: ${{ github.event_name }}
