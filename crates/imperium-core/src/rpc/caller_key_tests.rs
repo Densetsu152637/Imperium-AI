@@ -269,3 +269,98 @@ async fn a_server_gives_no_key() {
     let _ = person.kill();
     let _ = person.wait();
 }
+
+/// A daemon over the same data folder as `daemon`, as after a restart.
+fn restarted(daemon: &Daemon) -> Arc<DaemonState> {
+    DaemonState::with_secrets(
+        Paths::under(daemon.home.path()),
+        Config::from_layers([Layer::defaults()]).settings().unwrap(),
+        None,
+        Arc::new(MemorySecrets::new()),
+    )
+}
+
+/// The digest in session `id`'s record (`caller_key_sha256`), if any.
+fn recorded_digest(daemon: &Daemon, id: &str) -> Option<String> {
+    let path = Paths::under(daemon.home.path())
+        .data_dir()
+        .join("sessions")
+        .join(format!("{id}.meta.json"));
+    let text = std::fs::read_to_string(path).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["caller_key_sha256"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A daemon started again resumes the session, which rewrites its record from scratch; the
+/// key's digest is carried into the new record, so the creator's key still allows the resumed
+/// session's request, and still does after one more restart.
+#[tokio::test]
+async fn the_creators_key_answers_the_session_after_a_daemon_restart() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut creator, folder.path());
+    let id = created["session_id"].as_str().unwrap().to_string();
+    let key = created["caller_key"].as_str().unwrap().to_string();
+    let digest = recorded_digest(&daemon, &id).expect("the digest is recorded");
+
+    let again = restarted(&daemon);
+    assert!(again.resume_sessions() >= 1);
+    assert!(again.session(&id).is_some(), "the session is resumed");
+    assert_eq!(recorded_digest(&daemon, &id), Some(digest.clone()));
+    let mut harness = handshaken(Connection::new(Arc::clone(&again)));
+    ask(&harness, &id, 4, "edit_file", false);
+    refused(&respond(&mut harness, &id, 4, None));
+    assert_eq!(
+        outcome(&respond(&mut harness, &id, 4, Some(&key))),
+        Ok(json!({}))
+    );
+
+    let third = restarted(&daemon);
+    assert!(third.resume_sessions() >= 1);
+    assert_eq!(recorded_digest(&daemon, &id), Some(digest));
+    assert!(third.caller_key_matches(&id, &key));
+}
+
+/// A branch of the session is a session of its own: its record carries no digest, so the
+/// parent's key does not allow the branch's requests, before or after a restart.
+#[tokio::test]
+async fn a_branch_does_not_accept_the_parents_key() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut creator, folder.path());
+    let id = created["session_id"].as_str().unwrap().to_string();
+    let key = created["caller_key"].as_str().unwrap().to_string();
+    let branch = daemon
+        .state
+        .branch(&SessionBranchParams {
+            session_id: id.clone(),
+            at: None,
+            title: None,
+            worktree: false,
+        })
+        .expect("the session is branched")
+        .session_id;
+    assert_ne!(branch, id);
+    assert_eq!(recorded_digest(&daemon, &branch), None);
+
+    let mut harness = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    ask(&harness, &branch, 1, "edit_file", false);
+    let message = refused(&respond(&mut harness, &branch, 1, Some(&key)));
+    assert!(message.contains("not session"), "{message}");
+    // The parent keeps its own.
+    ask(&harness, &id, 2, "edit_file", false);
+    assert_eq!(
+        outcome(&respond(&mut harness, &id, 2, Some(&key))),
+        Ok(json!({}))
+    );
+
+    let again = restarted(&daemon);
+    again.resume_sessions();
+    assert!(again.caller_key_matches(&id, &key));
+    assert!(!again.caller_key_matches(&branch, &key));
+}

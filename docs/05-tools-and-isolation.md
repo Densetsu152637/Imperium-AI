@@ -925,13 +925,14 @@ sent.
 answers that session's permission requests itself, as a subagent's caller does: it asks for the
 session's caller key with `session.create` `caller_key: true`, and presents it as
 `session.respond` `caller_key` with `allow` or `allow_for_session`. The daemon mints the key (a
-random 256-bit secret, of which it keeps only the SHA-256, also in the session's `.meta.json` so a
-daemon restart keeps it) only for a creating connection that passes the person check above: never
-on a server, to a paired device, over loopback TCP, or to a process an agent ran, so an Imperium
-agent that starts a session or a harness of its own gets no key and cannot approve its own work;
-otherwise the session is created without one and a warning says why. A key answers only the
-session it was given for (a fork does not inherit it), and from any connection, loopback TCP
-included, so the right survives the harness connecting again. Where the daemon can see the
+random 256-bit secret, of which it keeps only the SHA-256, also in the session's `.meta.json`,
+which resuming the session after a daemon restart carries over, so a restart keeps it) only for a
+creating connection that passes the person check above: never on a server, to a paired device,
+over loopback TCP, or to a process an agent ran, so an Imperium agent that starts a session or a
+harness of its own gets no key and cannot approve its own work; otherwise the session is created
+without one and a warning says why. A key answers only the session it was given for (a branch or
+a rewound fork does not inherit it; archiving and unarchiving keep it), and from any connection,
+loopback TCP included, so the right survives the harness connecting again. Where the daemon can see the
 presenting process (the local socket) it refuses one an agent ran even with the key. The key does
 not reach the requests that stay the user's alone (an extension write marked `user_only`, an MCP
 server's sampling request, a bridged call's request), nor a request the session never raised; it

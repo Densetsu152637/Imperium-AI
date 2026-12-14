@@ -9,7 +9,8 @@
 //! restarted daemon and could not be checked over TCP at all. So the right is a secret: the
 //! daemon mints a random key when the session is created, gives it to the creating connection
 //! only, and keeps the key's SHA-256 (in memory and in the session's `.meta.json`, so it
-//! survives a daemon restart). Whoever presents the key with `session.respond` may allow that
+//! survives a daemon restart: resuming the session carries the digest into its rewritten
+//! record, [`DaemonState::restore_caller_key`]). Whoever presents the key with `session.respond` may allow that
 //! session's requests; the harness keeps the key in its own process memory, never in a tool
 //! result, so it lives exactly as long as the MCP client that started the session.
 //!
@@ -19,7 +20,8 @@
 //! `imperium mcp-serve` or calls `session.create` itself therefore gets no key and cannot approve
 //! its own work. The presenting connection is checked again where the daemon can tell (see
 //! `Connection::caller_key_gate`). The key is per session, so it never answers another
-//! session; a fork of the session does not inherit it.
+//! session; a branch or a rewound fork of the session does not inherit it (both strip
+//! [`META_FIELD`] from the copied record), while archiving and unarchiving keep it.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
@@ -81,6 +83,24 @@ impl DaemonState {
             meta.insert(META_FIELD.into(), hex(&digest).into());
         });
         key
+    }
+
+    /// Carries session `id`'s caller-key digest over a resume: `meta` is its record as read
+    /// before the resume rewrote it from scratch, so the digest goes back into the new record
+    /// (and memory), as the bound pull request and a deferred brief do. A record without one
+    /// (never minted, or a branch or fork that stripped it) restores nothing.
+    pub(super) fn restore_caller_key(&self, id: &str, meta: &serde_json::Value) {
+        let Some(digest) = meta[META_FIELD].as_str().and_then(unhex) else {
+            return;
+        };
+        self.caller_keys
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_string(), digest);
+        self.update_meta(id, |meta| {
+            meta.insert(META_FIELD.into(), hex(&digest).into());
+        });
     }
 
     /// Whether `key` is session `id`'s caller key. A session that never had one (or whose

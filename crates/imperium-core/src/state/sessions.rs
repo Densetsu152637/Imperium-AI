@@ -173,6 +173,9 @@ impl DaemonState {
                 },
             };
             let (session, events) = created?;
+            // The right of its creator to answer its requests (the caller key's digest), which
+            // the rewritten record would otherwise lose.
+            self.restore_caller_key(session.id(), meta);
             // The pull request it was bound to, with its switches and last status. An older
             // record has none.
             if let Some(record) = meta.get("pull_request") {
