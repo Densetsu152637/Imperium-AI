@@ -127,14 +127,15 @@
   --z-tip: 999;
 
   /* Surfaces ("Imperium Navy"): opaque, because mod frames, the native window, the loading screen
-     and every color-mix read them. The translucent tints are the glass tokens below. */
-  --bg: #070d1c;
-  --surface: #0c1630;
-  --surface-raised: #13204a;
-  --surface-sunken: #081023;
-  --surface-overlay: #15234f; /* floating surfaces: one step lighter, so a shadow is not the only cue */
+     and every color-mix read them. The translucent tints are the glass tokens below. The navy is
+     kept deep (near-black with a blue cast) so the backdrop's lights are what reads as blue. */
+  --bg: #040813;
+  --surface: #081024;
+  --surface-raised: #0e1936;
+  --surface-sunken: #050a18;
+  --surface-overlay: #111d40; /* floating surfaces: one step lighter, so a shadow is not the only cue */
   --surface-raised-hover: color-mix(in srgb, var(--surface-raised), var(--text) 7%); /* a raised control under the pointer */
-  --code-bg: #060b18; /* code blocks, diffs and terminals: opaque on every tier */
+  --code-bg: #03060f; /* code blocks, diffs and terminals: opaque on every tier */
 
   /* State layers: painted over a surface under the pointer, focus or press. The rule they are
      defined for: a selected row paints --accent-soft (the wash), and --selected-hover or
@@ -158,7 +159,7 @@
   --text: #f1f4fa;
   --text-muted: #c0c8dc;
   --text-subtle: #b3bcd3;
-  --link: #9dbcff; /* a link: the white accent cannot say "link" by hue */
+  --link: #8db0fb; /* a link: the white accent cannot say "link" by hue */
 
   /* Status */
   --danger: #ff8f85;
@@ -178,18 +179,20 @@
      No stop of the backdrop is brighter than --backdrop-hi or darker than --backdrop-lo, so every
      tier has a worst case that test/tokenContrast.test.ts computes. Tiers 0 to 2 are plain tints;
      only tier 3, which anything may scroll under, is near-opaque and blurred. Reduced
-     transparency (below) makes every one of these opaque. */
-  --backdrop-lo: #050a17;
-  --backdrop-hi: #17307a;
+     transparency (below) makes every one of these opaque. The lights are strong and the pane
+     tints thin enough that the backdrop is seen through the panes: a tint that composites to
+     its opaque partner everywhere is not glass. */
+  --backdrop-lo: #02040c;
+  --backdrop-hi: #132c7c;
   --backdrop:
-    radial-gradient(60% 55% at 12% 0%, rgb(23 48 122 / 0.85) 0%, transparent 70%),
-    radial-gradient(45% 50% at 100% 100%, rgb(18 40 104 / 0.7) 0%, transparent 72%),
-    radial-gradient(30% 30% at 62% 38%, rgb(23 48 122 / 0.3) 0%, transparent 70%),
-    linear-gradient(160deg, #081128 0%, #050a17 100%);
-  --glass-0: rgb(9 17 38 / 0.8); /* the reading surface: the session column, tables, diffs */
-  --glass-1: rgb(14 26 58 / 0.64); /* panes: the title bar, the rails, a panel's own window */
-  --glass-2: rgb(24 40 88 / 0.7); /* raised: cards, the queue, permission cards, the composer; sits on a pane, nothing scrolls under it */
-  --glass-3: rgb(12 22 50 / 0.95); /* floating: menus, popovers, dialogs, sheets, toasts, tooltips */
+    radial-gradient(70% 65% at 10% 0%, rgb(19 44 124 / 0.95) 0%, transparent 70%),
+    radial-gradient(60% 65% at 100% 100%, rgb(17 38 112 / 0.9) 0%, transparent 72%),
+    radial-gradient(40% 40% at 60% 40%, rgb(19 44 124 / 0.6) 0%, transparent 70%),
+    linear-gradient(160deg, #040817 0%, #02040c 100%);
+  --glass-0: rgb(5 10 24 / 0.62); /* the reading surface: the session column, tables, diffs */
+  --glass-1: rgb(8 16 38 / 0.46); /* panes: the title bar, the rails, a panel's own window */
+  --glass-2: rgb(18 31 70 / 0.58); /* raised: cards, the queue, permission cards, the composer; sits on a pane, nothing scrolls under it */
+  --glass-3: rgb(8 15 36 / 0.95); /* floating: menus, popovers, dialogs, sheets, toasts, tooltips */
   --glass-blur-3: 36px;
   --glass-edge: rgb(255 255 255 / 0.12);
   --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.1);
@@ -258,15 +261,16 @@
   --elev-3: 0 24px 64px rgb(18 36 90 / 0.2), 0 2px 8px rgb(18 36 90 / 0.08);
   --scrim: rgb(10 20 48 / 0.45);
 
-  --backdrop-lo: #c9d6f0;
+  --backdrop-lo: #b0c3ee;
   --backdrop-hi: #ffffff;
   --backdrop:
-    radial-gradient(60% 55% at 12% 0%, rgb(201 214 240 / 0.95) 0%, transparent 70%),
-    radial-gradient(45% 50% at 100% 100%, rgb(208 220 244 / 0.9) 0%, transparent 72%),
-    linear-gradient(160deg, #f6f8fd 0%, #e6ecf8 100%);
-  --glass-0: rgb(255 255 255 / 0.86);
-  --glass-1: rgb(255 255 255 / 0.66);
-  --glass-2: rgb(255 255 255 / 0.74);
+    radial-gradient(70% 65% at 10% 0%, rgb(176 195 238 / 0.95) 0%, transparent 70%),
+    radial-gradient(60% 65% at 100% 100%, rgb(180 198 240 / 0.9) 0%, transparent 72%),
+    radial-gradient(40% 40% at 60% 40%, rgb(184 201 240 / 0.5) 0%, transparent 70%),
+    linear-gradient(160deg, #f3f6fc 0%, #dfe7f7 100%);
+  --glass-0: rgb(255 255 255 / 0.78);
+  --glass-1: rgb(255 255 255 / 0.67);
+  --glass-2: rgb(255 255 255 / 0.66);
   --glass-3: rgb(255 255 255 / 0.94);
   --glass-edge: rgb(255 255 255 / 0.9);
   --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.9);

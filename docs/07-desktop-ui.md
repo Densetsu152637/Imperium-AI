@@ -903,7 +903,7 @@ Appearance → UI scale zooms everything. Spacing, row and control heights also 
 
 `--panel`, `--fg`, `--muted`, `--space` and `--radius` are the names UI mods read
 ([06](06-extensibility.md#ui-mods)); they keep their meaning for good. No other alias remains.
-The title-bar wordmark is the one gradient on a component (`--wordmark`). `--bg` is `#070d1c`
+The title-bar wordmark is the one gradient on a component (`--wordmark`). `--bg` is `#040813`
 (dark) and `#edf1f8` (light); the loading screen, `shared/boot.ts`, `main.rs` and
 `tauri.conf.json` repeat it (`test/boot.test.ts`). The surface tokens (`--bg`, `--surface`,
 `--surface-raised`, `--surface-sunken`, `--surface-overlay`, `--code-bg`) are opaque, because mod
@@ -947,6 +947,9 @@ surface it does not name stays on its opaque token.
 | 2 | `--glass-2` | raised: cards, the plan, the queue, permission and question cards, the session drawer, the docked composer | a pane; it scrolls with its content and nothing scrolls under it | none |
 | 3 | `--glass-3` | floating: menus, select lists, tooltips, dialogs, sheets, toasts, pickers, tips, *Jump to latest* | anything | `--glass-blur-3` (36 px) |
 
+The backdrop's lights are strong against a near-black navy base and the pane tints are thin (dark:
+62 % for tier 0, 46 % for tier 1, 58 % for tier 2; light: 78, 67 and 66 %), so the lights are seen
+through the panes; light has less room, because its status and accent colours need a pale surface.
 Tiers 0 to 2 are plain tints, because only a pane or the fixed backdrop is ever behind them; tier
 3 may have anything behind it, so it is near-opaque (95 % dark, 94 % light) and the only tier with
 a `backdrop-filter`. The composer is docked (the transcript ends at its top edge), so nothing is
@@ -977,9 +980,9 @@ a backdrop stop is outside the two bounds, if a glass token is not its opaque pa
 mode, and if a token a mod frame is built with is translucent or reads a glass token. In dark the
 context breakdown's data colours stand 3:1 off every surface. `--danger`, `--ok` and `--warn` also
 reach 4.5:1 as text on their own soft fills (`--danger-soft`, `--ok-soft`, `--warn-soft`) over every
-row. With the white accent the lowest ratio of a text colour is 4.97 in both themes (subtle text on
-a selected, pressed row); the lowest of all is accent-coloured text on a selected layer, which the
-coloured accents were tuned to just clear: 4.58 in dark (orange) and 4.60 in light (lime).
+row. With the white accent the lowest ratio of a text colour is 5.41 in dark and 4.97 in light (subtle
+text on a selected, pressed row); the lowest of all is accent-coloured text on a selected layer:
+4.97 in dark (cyan) and 4.60 in light (lime), which the coloured accents were tuned to just clear.
 
 **Defined, not yet applied:** this stage sets the tokens and the glass tiers; the shapes follow
 with the components and panels. No stylesheet reads `--selected-hover`, `--selected-press`,

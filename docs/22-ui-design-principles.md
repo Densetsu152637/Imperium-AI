@@ -122,6 +122,11 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
 `apps/desktop/e2e/transparency.ts`), so a selector added there is checked without another edit.
 
 - **Text never sits directly on the backdrop.** `[P D3]`
+- **Glass reads as glass.** The backdrop's lights are seen through tiers 0 to 2: a pane tint
+  that composites to its opaque partner everywhere is not glass. The tints are thin (dark: 62,
+  46 and 58 %; light: 78, 67 and 66 %) over a near-black navy base with strong lights, and the
+  floor on how thin is the contrast table, never taste. Glass and reduced transparency must be
+  told apart at a glance in a screenshot. `[new]` (owner feedback, 2026-12-15)
 - **Nothing scrolls under tiers 0 to 2.** A raised surface scrolls with its pane. The composer is
   docked: the transcript's scroll area ends at the composer's top edge with a 24 px fade mask,
   and its bottom padding is at least the mask height. `[P D3, Q13]` `[M chat-composer.html]`
@@ -165,8 +170,8 @@ with text that the transcript scrolls under.
   hovered or pressed. `tokenContrast.test.ts` computes them; a new token or a new surface pairing
   is added to that test in the same pull request. The margins are thin by design, so do not spend
   them: with the white accent the lowest text ratio is 4.97 (subtle text on a selected, pressed
-  row), and accent-coloured text on a selected layer is as low as 4.58 (orange, dark) and 4.60
-  (lime, light). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
+  row, light; 5.41 in dark), and accent-coloured text on a selected layer is as low as 4.97 (cyan,
+  dark) and 4.60 (lime, light). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
   `-soft` fills, and the weakest text colour at `--opacity-rest` to 3:1, which is what a resting
   mark needs; `--opacity-disabled` and `--opacity-faint` are for things that need not be read.
   `[P goal 2]`

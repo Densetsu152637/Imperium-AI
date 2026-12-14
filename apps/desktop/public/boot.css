@@ -3,12 +3,12 @@
    inline style. The colours repeat --bg and --accent of packages/ui styles/tokens.css; test/boot.test.ts checks
    they agree with it, shared/boot.ts, main.rs, and tauri.conf.json. The operating system's theme
    applies until boot.js sets the remembered one. */
-:root { --boot-bg: #070d1c; --boot-accent: #ffffff; color-scheme: dark; }
+:root { --boot-bg: #040813; --boot-accent: #ffffff; color-scheme: dark; }
 @media (prefers-color-scheme: light) {
   :root:not([data-theme]) { --boot-bg: #edf1f8; --boot-accent: #12245a; color-scheme: light; }
 }
 :root[data-theme="light"] { --boot-bg: #edf1f8; --boot-accent: #12245a; color-scheme: light; }
-:root[data-theme="dark"] { --boot-bg: #070d1c; --boot-accent: #ffffff; color-scheme: dark; }
+:root[data-theme="dark"] { --boot-bg: #040813; --boot-accent: #ffffff; color-scheme: dark; }
 html { background: var(--boot-bg); }
 body { margin: 0; }
 #boot { position: fixed; inset: 0; z-index: 2147483647; display: grid; place-items: center; background: var(--boot-bg); transition: opacity 180ms ease-out; }

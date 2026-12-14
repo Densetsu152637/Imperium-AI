@@ -212,8 +212,8 @@ for (const theme of ["dark", "light"]) {
 
 test("the glass composites are the plan's worst cases", () => {
   const composites = (theme: string) => Object.fromEntries(rows(resolve(theme, "white"), theme, theme).slice(6, 11).map((row) => [row.name, hexOf(row.rgb)]));
-  assert.deepEqual(Object.values(composites("dark")), ["#0c1737", "#112251", "#14234e", "#162656", "#18223c"]);
-  assert.deepEqual(Object.values(composites("light")), ["#f7f9fd", "#edf1fa", "#fdfefe", "#fafbfe", "#f0f0f0"]);
+  assert.deepEqual(Object.values(composites("dark")), ["#0a173e", "#0e1f54", "#0f1c43", "#101f4c", "#141b2f"]);
+  assert.deepEqual(Object.values(composites("light")), ["#eef2fb", "#e5ebf9", "#f9fbfe", "#f6f8fd", "#f0f0f0"]);
 });
 
 // ---- text, focus and edges on every row -------------------------------------------------------------
@@ -271,7 +271,7 @@ test("the weakest cells are the plan's: subtle text on a selected, pressed row",
     const subtle = parseColour(value(vars, "--text-subtle"), "--text-subtle").rgb;
     return ratio(subtle, over(parseColour(value(vars, "--selected-press"), "--selected-press"), row.rgb)).toFixed(2);
   };
-  assert.equal(cell("dark", "glass 2 on glass 1"), "4.97");
+  assert.equal(cell("dark", "glass 1 over the backdrop's worst stop"), "5.41");
   assert.equal(cell("light", "--surface-sunken"), "4.97");
 });
 
