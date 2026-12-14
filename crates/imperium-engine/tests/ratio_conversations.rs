@@ -993,7 +993,7 @@ fn per_call_sampling_goes_only_where_it_is_applied() {
     let sampling = |fields: Vec<(&str, Value)>| {
         vec![(
             Arc::from("opts"),
-            Value::record(vec![("sampling", Value::record(fields))]),
+            Value::record(vec![("sampling", Value::record(fields).unwrap())]).unwrap(),
         )]
     };
     let all = || {
