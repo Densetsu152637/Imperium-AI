@@ -1,5 +1,3 @@
-/* The window: title bar, columns, dividers, panels and their headers, the panel editor and the connection banner. */
-
 .app {
   height: 100vh;
   display: flex;
