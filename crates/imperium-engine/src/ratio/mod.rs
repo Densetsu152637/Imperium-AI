@@ -64,7 +64,7 @@ use crate::{BudgetGate, BudgetVerdict};
 pub use ::ratio as lang;
 
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
-pub use conv::{ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
+pub use conv::{ConvCall, ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
 pub(crate) use gate::{AgentDispatch, DispatchJob};
 pub use gate::{
     BROWSER_BOUND, CallGate, CallOutcome, ClassTable, DispatchCall, DispatchFuture, Dispatched,
@@ -134,6 +134,26 @@ pub struct HostConfig {
     /// event's argument) is `[secret: <digest>]` under it. `None`: a key of the host's own,
     /// drawn when it is made.
     pub redact_key: Option<[u8; 32]>,
+    /// The specs of the tools the agent has (its universe after its profile and the variant's
+    /// edits): what a `model.chat` offers, met with the frame's tool set and the request's.
+    pub tool_specs: Vec<imperium_api::ToolSpec>,
+    /// What `session.info` answers.
+    pub info: SessionFacts,
+    /// The agent's latest plan (`session.plan`).
+    pub plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
+}
+
+/// What `session.info` answers about the session the harness runs in.
+#[derive(Debug, Clone, Default)]
+pub struct SessionFacts {
+    pub id: String,
+    pub title: String,
+    pub environment: String,
+    pub folders: Vec<String>,
+    pub model: String,
+    pub turn_index: i64,
+    /// `agents.max_steps`: the model calls a turn may make.
+    pub max_steps: u32,
 }
 
 impl HostConfig {
@@ -160,6 +180,9 @@ impl HostConfig {
             dispatcher: None,
             classes: ClassTable::default(),
             redact_key: None,
+            tool_specs: Vec::new(),
+            info: SessionFacts::default(),
+            plan: None,
         }
     }
 }
@@ -203,6 +226,9 @@ pub struct RatioHost {
     /// Numbers a program's own calls (`ratio-<n>`).
     calls: AtomicU64,
     redact_key: [u8; 32],
+    tool_specs: Vec<imperium_api::ToolSpec>,
+    info: SessionFacts,
+    plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -331,6 +357,9 @@ impl RatioHost {
             stopped: Arc::new(AtomicBool::new(false)),
             calls: AtomicU64::new(0),
             redact_key: config.redact_key.unwrap_or_else(fresh_seed),
+            tool_specs: config.tool_specs,
+            info: config.info,
+            plan: config.plan,
         })
     }
 
@@ -613,6 +642,7 @@ impl RatioHost {
             StreamRequest {
                 entry,
                 messages,
+                tools: Vec::new(),
                 max_tokens: req.max_tokens,
                 input_estimate,
                 labels,
@@ -959,6 +989,7 @@ impl Host for RatioHost {
         match self.begin_call(&frame, &call) {
             Ok(gate::Begun::Changes) => self.turn_changes(),
             Ok(gate::Begun::Dispatch(dispatch)) => self.dispatch_call(dispatch, cx, call.in_defer),
+            Ok(gate::Begun::Model(calls)) => self.dispatch_model_calls(calls, cx, call.in_defer),
             Err(e) => ready(Err(e)),
         }
     }
@@ -1012,10 +1043,22 @@ impl Host for RatioHost {
                 // a call dropped or cancelled before then adds nothing.
                 Box::pin(async move {
                     let got = collected.await?;
-                    // Labelled as the conversation is: the model read it.
-                    let labels = host
-                        .convs
-                        .append_reply(&owner, id, got.text.clone(), labels)?;
+                    // A reply Ratio would refuse joins nothing: checked before it is appended.
+                    check_tool_calls(&got.tool_calls)?;
+                    let calls = got
+                        .tool_calls
+                        .iter()
+                        .map(|c| ConvCall {
+                            id: c.id.clone(),
+                            name: c.function.name.clone(),
+                            arguments: c.function.arguments.clone(),
+                        })
+                        .collect();
+                    // Labelled as the conversation is: the model read it. Its calls join it
+                    // with it, pending until each is dispatched or refused.
+                    let labels =
+                        host.convs
+                            .append_reply(&owner, id, got.text.clone(), calls, labels)?;
                     host.note_labelled(id);
                     Ok(got.into_response(labels, false))
                 })
@@ -1181,12 +1224,75 @@ impl Host for RatioHost {
     }
 }
 
+/// A conversation's message as the chat request sends it: an assistant message with its calls,
+/// a tool result paired with its call by id.
+fn chat_message(m: &ConvMessage) -> ChatMessage {
+    match m.role {
+        "assistant" => ChatMessage::Assistant {
+            content: (!m.text.is_empty() || m.calls.is_empty()).then(|| m.text.clone()),
+            tool_calls: m
+                .calls
+                .iter()
+                .map(|c| imperium_api::ToolCall {
+                    id: c.id.clone(),
+                    kind: "function".to_owned(),
+                    function: imperium_api::FunctionCall {
+                        name: c.name.clone(),
+                        arguments: c.arguments.clone(),
+                    },
+                })
+                .collect(),
+        },
+        "tool" => ChatMessage::Tool {
+            tool_call_id: m.answers.clone().unwrap_or_default(),
+            content: m.text.clone(),
+        },
+        "system" => ChatMessage::System {
+            content: m.text.clone(),
+        },
+        _ => ChatMessage::user(m.text.clone()),
+    }
+}
+
 /// What a collected reply holds.
 struct Collected {
     text: String,
     end: ::ratio::host::StreamEnd,
     tokens: Option<Vec<TokenLogprob>>,
     enforced: Option<Enforced>,
+    tool_calls: Vec<imperium_api::ToolCall>,
+}
+
+/// The checks Ratio makes of a reply's tool calls (`HOST_API_VERSION` 5), made before the reply
+/// joins its conversation: at most [`MAX_TOOL_CALLS`](::ratio::host::MAX_TOOL_CALLS), ids
+/// non-empty and distinct, arguments JSON text.
+fn check_tool_calls(calls: &[imperium_api::ToolCall]) -> Result<(), HostError> {
+    let failed = |message: String| HostError::ModelFailed {
+        message: Labelled::plain(message),
+    };
+    if calls.len() > ::ratio::host::MAX_TOOL_CALLS {
+        return Err(failed(format!(
+            "the model made {} tool calls in one reply, more than {}",
+            calls.len(),
+            ::ratio::host::MAX_TOOL_CALLS
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for c in calls {
+        if c.id.is_empty() || !seen.insert(c.id.as_str()) {
+            return Err(failed(format!(
+                "the model's call to `{}` has an empty or repeated id",
+                c.function.name
+            )));
+        }
+        if serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err() {
+            return Err(failed(format!(
+                "the model's call `{}` to `{}` has arguments that are not JSON",
+                c.id, c.function.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Collected {
@@ -1205,8 +1311,18 @@ impl Collected {
                     .collect()
             }),
             finish: self.end.finish,
-            // Imperium offers a model no Ratio tools yet, so a reply carries no calls.
-            tool_calls: Vec::new(),
+            // Each call is labelled as the reply is: the model wrote it.
+            tool_calls: self
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    ::ratio::host::ToolCall::new(
+                        &c.id,
+                        &c.function.name,
+                        Labelled::new(c.function.arguments.clone(), labels),
+                    )
+                })
+                .collect(),
             // Claimed only for a request with a schema, and only as the client reported it.
             constrained: self.enforced.filter(|_| schema_asked).map(|e| match e {
                 Enforced::Native => ::ratio::host::Mechanism::Native,
@@ -1239,6 +1355,18 @@ async fn collect(
                     end,
                     tokens: extras.tokens.clone(),
                     enforced: extras.enforced,
+                    // A call with no arguments is sent as `{}`, as the native loop reads it.
+                    tool_calls: extras
+                        .tool_calls
+                        .iter()
+                        .cloned()
+                        .map(|mut c| {
+                            if c.function.arguments.trim().is_empty() {
+                                c.function.arguments = "{}".to_owned();
+                            }
+                            c
+                        })
+                        .collect(),
                 });
             }
             StreamItem::Failed(e, _) => return Err(e),
@@ -1328,6 +1456,17 @@ impl RatioHost {
             })?;
         let entry = self.model(&name)?.clone();
         let view = self.convs.view(&owner, id)?;
+        let pending = self.convs.pending_calls(id)?;
+        if let Some(call) = pending.first() {
+            return Err(HostError::Invalid {
+                message: format!(
+                    "conversation {id} has unanswered tool calls (`{}` to `{}` first): dispatch \
+                     or refuse each before the next model call",
+                    call.id, call.name
+                ),
+            });
+        }
+        let tools = self.offered_specs(frame, req.tools.as_ref());
         let labels = view.labels
             | req
                 .options
@@ -1358,22 +1497,15 @@ impl RatioHost {
                 content: view.system.clone(),
             });
         }
-        for m in &view.messages {
-            messages.push(match m.role {
-                "assistant" => ChatMessage::Assistant {
-                    content: Some(m.text.clone()),
-                    tool_calls: Vec::new(),
-                },
-                "system" => ChatMessage::System {
-                    content: m.text.clone(),
-                },
-                _ => ChatMessage::user(m.text.clone()),
-            });
-        }
+        messages.extend(view.messages.iter().map(chat_message));
         let input_estimate = messages
             .iter()
             .map(|m| estimate_tokens(&m.to_wire().to_string()))
-            .sum();
+            .sum::<u64>()
+            + tools
+                .iter()
+                .map(|t| estimate_tokens(&t.to_wire().to_string()))
+                .sum::<u64>();
         let remote = entry.location != Location::Local;
         let stream = self.start_stream(
             frame,
@@ -1381,6 +1513,7 @@ impl RatioHost {
             StreamRequest {
                 entry,
                 messages,
+                tools,
                 max_tokens: req.max_tokens,
                 input_estimate,
                 labels,
@@ -1401,6 +1534,29 @@ impl RatioHost {
             main,
             remote,
         })
+    }
+
+    /// The specs a `model.chat` offers: the agent's tools that the frame's set (from Imperium's
+    /// record of the frame) allows, and the request's set too when it names one (`None`: the
+    /// frame's offered set). Never a tool outside the frame's scope.
+    fn offered_specs(
+        &self,
+        frame: &FrameCtx,
+        asked: Option<&::ratio::frame::ToolSet>,
+    ) -> Vec<imperium_api::ToolSpec> {
+        let Some(scope) = self.frames.scope_of(&frame.path) else {
+            return Vec::new();
+        };
+        if self.dispatcher.is_none() {
+            // Nothing could run a call the model made.
+            return Vec::new();
+        }
+        self.tool_specs
+            .iter()
+            .filter(|t| scope.tools.allows(&t.name))
+            .filter(|t| asked.is_none_or(|set| set.allows(&t.name)))
+            .cloned()
+            .collect()
     }
 
     /// The safe point before a model call on the main conversation: what waited is taken in,

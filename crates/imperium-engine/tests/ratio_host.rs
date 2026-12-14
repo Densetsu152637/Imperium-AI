@@ -1803,27 +1803,55 @@ fn dispatch_refuses_a_forged_frame_and_a_labelled_argument_without_the_guard() {
 }
 
 /// A model's calls on a conversation (`tools.dispatch`, `tools.dispatch_all`, `tools.refuse`)
-/// need a seam the pinned Ratio does not have: they are refused, never run.
+/// answer only calls pending on it: one the conversation does not hold is `Invalid`, and
+/// nothing runs.
 #[test]
-fn dispatch_on_a_conversation_waits_for_ratios_seam() {
+fn dispatch_answers_only_calls_pending_on_the_conversation() {
     let rt = runtime();
     let scope = session_scope();
     let mut config = HostConfig::new(rt.handle().clone(), scope.clone());
     config.dispatcher = Some(Arc::new(FixtureTools));
     let host = RatioHost::new(config);
     let cancel = CancelToken::new();
-    for builtin in ["tools.dispatch", "tools.dispatch_all"] {
+    let tool_call = || {
+        Value::record(vec![
+            ("id", Value::text("c1")),
+            ("name", Value::text("read_file")),
+            ("arguments", Value::none()),
+        ])
+        .unwrap()
+    };
+    for (builtin, name, value) in [
+        ("tools.dispatch", "call", tool_call()),
+        (
+            "tools.dispatch_all",
+            "calls",
+            Value::list(vec![tool_call()]).unwrap(),
+        ),
+    ] {
+        let mut invocation = call("dispatch", builtin);
+        invocation.args = vec![(Arc::from("conv"), Value::int(1)), (Arc::from(name), value)];
         let r = ratio::block_on(Arc::clone(&host).call_tool(
             root_frame(&scope),
             effect(&cancel),
-            call("dispatch", builtin),
+            invocation,
         ));
-        assert!(matches!(r, Err(HostError::Unsupported { .. })), "{r:?}");
+        assert!(
+            matches!(r, Err(HostError::Invalid { .. })),
+            "{builtin}: {r:?}"
+        );
     }
     let r = ratio::block_on(Arc::clone(&host).operate(
         root_frame(&scope),
         effect(&cancel),
-        op("tools.refuse", Vec::new()),
+        op(
+            "tools.refuse",
+            vec![
+                ("conv", Value::int(1)),
+                ("call", tool_call()),
+                ("reason", Value::text("no")),
+            ],
+        ),
     ));
-    assert!(matches!(r, Err(HostError::Unsupported { .. })), "{r:?}");
+    assert!(matches!(r, Err(HostError::Invalid { .. })), "{r:?}");
 }

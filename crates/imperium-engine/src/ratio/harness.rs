@@ -112,8 +112,12 @@ pub(crate) struct AgentSide {
     pub(crate) text: Option<Arc<dyn TextSink>>,
     pub(crate) observer: Option<Arc<dyn Observer>>,
     /// The tools the agent may call now (its universe after its profile and the variant's
-    /// edits): the session frame's tool set.
-    pub(crate) tools: Vec<String>,
+    /// edits): the session frame's tool set, and what a `model.chat` offers.
+    pub(crate) tools: Vec<imperium_api::ToolSpec>,
+    /// What `session.info` answers.
+    pub(crate) info: super::SessionFacts,
+    /// The agent's latest plan (`session.plan`).
+    pub(crate) plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
     /// Runs the program's tool calls through the agent's own path.
     pub(crate) dispatcher: Option<Arc<dyn super::Dispatcher>>,
 }
@@ -160,7 +164,7 @@ fn scope(harness: &Harness, side: &AgentSide) -> Scope {
     // An unknown mode name falls to the strictest.
     scope.mode = Mode::named(side.mode.as_str()).unwrap_or(Mode::Plan);
     let mut tools: Vec<&str> = match &side.dispatcher {
-        Some(_) => side.tools.iter().map(String::as_str).collect(),
+        Some(_) => side.tools.iter().map(|t| t.name.as_str()).collect(),
         None => Vec::new(),
     };
     if side.changes.is_some() {
@@ -266,6 +270,9 @@ pub(crate) async fn run(
     config.observer = side.observer.clone();
     config.dispatcher = side.dispatcher.clone();
     config.redact_key = Some(harness.keys.redact());
+    config.tool_specs = side.tools.clone();
+    config.info = side.info.clone();
+    config.plan = side.plan.clone();
     let host = RatioHost::new(config);
     let input = TurnInput {
         message: text.to_owned(),

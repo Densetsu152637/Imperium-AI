@@ -260,7 +260,7 @@ pub(crate) struct Agent {
     state: SessionState,
     /// The latest plan the agent set with `update_plan`, carried across a compaction (see
     /// [`crate::plan`]); read back from the conversation when it is restored.
-    plan: Mutex<Option<Plan>>,
+    plan: Arc<Mutex<Option<Plan>>>,
     /// The ids of the plan's steps and the scopes of the work that loaded the conversation's
     /// material (`harness.task_scope`; bookkeeping only, off by default).
     plan_ids: crate::plan::PlanIds,
@@ -569,7 +569,7 @@ impl Agent {
             ran_rewritten: Mutex::new(None),
             prefetched: Mutex::new(HashMap::new()),
             state: SessionState::default(),
-            plan: Mutex::new(None),
+            plan: Arc::new(Mutex::new(None)),
             plan_ids: crate::plan::PlanIds::default(),
             scopes,
             finished_tasks: Vec::new(),

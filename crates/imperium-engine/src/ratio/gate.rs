@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ::ratio::frame::{Mode, Paths, Scope};
-use ::ratio::host::{CancelOutcome, DeniedBy, HostError, ToolClass};
+use ::ratio::host::{CancelOutcome, DeniedBy, HostError, ToolCall, ToolClass, ToolResult};
 use ::ratio::{CancelToken, Value};
 use imperium_api::{PermissionMode, RuleAction};
 use imperium_policy::scope::{CallScope, rule_of};
@@ -457,18 +457,52 @@ pub(super) async fn run_gated(
     }
 }
 
-/// Why a model's calls are not dispatched on a conversation yet.
-pub(super) const NO_DISPATCH_SEAM: &str = "the pinned Ratio (host API 4) gives a host no way to \
-     hand a program the tool calls a model made (`chat` returns its text only) or to build a \
-     `ToolResult`'s outcome, so a model's calls on a conversation are not dispatched yet; a \
-     program's own calls (`tools.call_tool`, `tools.mcp_call`) are";
-
 /// What a tool call turned into once its checks passed.
 pub(super) enum Begun {
     /// `turn.changes`, which the host answers itself.
     Changes,
     /// A call for the dispatcher.
     Dispatch(DispatchCall),
+    /// A model's calls on a conversation (`tools.dispatch`, `tools.dispatch_all`).
+    Model(ModelCalls),
+}
+
+/// The calls a `tools.dispatch` or `tools.dispatch_all` was given, checked, in the calls' order,
+/// with the conversation their results join.
+pub(super) struct ModelCalls {
+    /// The frame that writes to the conversation.
+    owner: String,
+    conv: i64,
+    /// `dispatch_all`: answered with every result; `dispatch`: with the one.
+    all: bool,
+    steps: Vec<Step>,
+}
+
+/// One model call of a dispatch, after the host's own checks.
+enum Step {
+    /// Refused here, before the agent saw it: its result.
+    Refused(ToolResult),
+    /// `turn.changes`, which the host answers itself.
+    Changes(ToolCall),
+    /// For the agent, through the native loop's path.
+    Run(ToolCall, DispatchCall),
+}
+
+/// A typed result's text, unlabelled.
+fn plain(text: String) -> ::ratio::host::Labelled<String> {
+    ::ratio::host::Labelled::plain(text)
+}
+
+/// How a call the agent ran ended, as the program's `ToolResult`.
+fn result_of(call: &ToolCall, done: Dispatched) -> ToolResult {
+    let text = plain(done.text);
+    match done.outcome {
+        CallOutcome::Ok => ToolResult::ok(call, text),
+        CallOutcome::Failed => ToolResult::failed(call, text),
+        CallOutcome::Denied(by) => ToolResult::denied(call, by, text),
+        // The hook is named by the event it ran on; its message is the text.
+        CallOutcome::Blocked(_) => ToolResult::blocked(call, "tool.before", text),
+    }
 }
 
 impl super::RatioHost {
@@ -491,9 +525,9 @@ impl super::RatioHost {
         let builtin = &*call.builtin;
         if matches!(builtin, "tools.dispatch" | "tools.dispatch_all") {
             check_secrecy(builtin, &call.tool, &call.args, call.secret)?;
-            return Err(HostError::unsupported(format!(
-                "`{builtin}`: {NO_DISPATCH_SEAM}"
-            )));
+            return self
+                .begin_model_calls(frame, call, &scope)
+                .map(Begun::Model);
         }
         let tool = &*call.tool;
         check_tools(&scope, tool)?;
@@ -536,6 +570,175 @@ impl super::RatioHost {
                 message: "the call's arguments cannot be read: no program is loaded".to_owned(),
             }),
         }
+    }
+
+    /// The checks of a model's calls on a conversation: each must be pending on it (once), and
+    /// then each is checked on its own. A tool the frame narrowed away (in the session's set,
+    /// not the frame's) is refused here as `Denied { attenuation }`, and a call with labelled
+    /// arguments as `Denied { secrecy }`; a tool outside the session's own set goes to the
+    /// agent, which refuses it as the native loop refuses a model's call to it (a tool the
+    /// profile removed, an unknown name), so the twins are decided alike.
+    fn begin_model_calls(
+        &self,
+        frame: &::ratio::frame::FrameCtx,
+        call: &::ratio::host::ToolInvocation,
+        scope: &Arc<Scope>,
+    ) -> Result<ModelCalls, HostError> {
+        let builtin = &*call.builtin;
+        let conv = call
+            .arg("conv")
+            .and_then(Value::as_int)
+            .ok_or_else(|| HostError::Invalid {
+                message: format!("`{builtin}`: `conv` is missing"),
+            })?;
+        let calls = call.tool_calls()?;
+        if calls.is_empty() {
+            return Err(HostError::Invalid {
+                message: format!("`{builtin}`: no tool call was given"),
+            });
+        }
+        let pending = self.convs.pending_calls(conv)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for c in &calls {
+            if !seen.insert(c.id.clone()) {
+                return Err(HostError::Invalid {
+                    message: format!("`{builtin}`: the call `{}` is given twice", c.id),
+                });
+            }
+            if !pending.iter().any(|p| *p.id == *c.id && *p.name == *c.name) {
+                return Err(HostError::Invalid {
+                    message: format!(
+                        "`{builtin}`: the call `{}` to `{}` is not pending on conversation {conv}",
+                        c.id, c.name
+                    ),
+                });
+            }
+        }
+        if self.dispatcher.is_none() {
+            return Err(super::no_tools(&calls[0].name));
+        }
+        let steps = calls
+            .into_iter()
+            .map(|c| {
+                let name = c.name.to_string();
+                if !scope.tools.allows(&name) && self.scope.tools.allows(&name) {
+                    let text = format!(
+                        "error: {name} is not among this harness frame's tools; it was not run."
+                    );
+                    return Step::Refused(ToolResult::denied(
+                        &c,
+                        DeniedBy::Attenuation,
+                        plain(text),
+                    ));
+                }
+                if call.secret || !c.arguments.labels.is_empty() {
+                    let text = format!(
+                        "error: {name} was refused: an argument is labelled secret and {name} \
+                         could send it out of this machine; it was not run."
+                    );
+                    if is_sink(builtin, &name) {
+                        return Step::Refused(ToolResult::denied(
+                            &c,
+                            DeniedBy::Secrecy,
+                            plain(text),
+                        ));
+                    }
+                }
+                if name == crate::turn_changes::TOOL && scope.tools.allows(&name) {
+                    return Step::Changes(c);
+                }
+                let dispatch = DispatchCall {
+                    id: c.id.to_string(),
+                    name,
+                    arguments: c.arguments.value.clone(),
+                    scope: Arc::clone(scope),
+                    gate: Arc::new(CallGate::default()),
+                    desk: Arc::clone(&self.desk),
+                };
+                Step::Run(c, dispatch)
+            })
+            .collect();
+        Ok(ModelCalls {
+            owner: self.owner_of(frame, conv),
+            conv,
+            all: builtin == "tools.dispatch_all",
+            steps,
+        })
+    }
+
+    /// Runs a model's checked calls in order, each through the dispatcher under its own class,
+    /// the effect's deadline and token, and appends each result to the conversation as it
+    /// ends, paired with its call. The answer is the typed results Ratio pairs with the calls
+    /// by id. A cancellation or a deadline ends the dispatch with that error; the results
+    /// already appended stay.
+    pub(super) fn dispatch_model_calls(
+        self: &Arc<Self>,
+        calls: ModelCalls,
+        cx: ::ratio::host::EffectCtx,
+        in_defer: bool,
+    ) -> ::ratio::host::HostFuture<Result<::ratio::host::ToolOutcome, HostError>> {
+        let host = Arc::clone(self);
+        self.spawn(async move {
+            let ModelCalls {
+                owner,
+                conv,
+                all,
+                steps,
+            } = calls;
+            let mut results = Vec::with_capacity(steps.len());
+            for step in steps {
+                let result = match step {
+                    Step::Refused(result) => result,
+                    Step::Changes(call) => match host.turn_changes().await {
+                        Ok(outcome) => ToolResult::ok(
+                            &call,
+                            plain(
+                                outcome
+                                    .value
+                                    .field("text")
+                                    .and_then(|t| t.as_text().map(str::to_owned))
+                                    .unwrap_or_default(),
+                            ),
+                        ),
+                        Err(HostError::NotFound { message } | HostError::Invalid { message }) => {
+                            ToolResult::failed(&call, plain(format!("error: {message}")))
+                        }
+                        Err(e) => ToolResult::failed(&call, plain(format!("error: {e:?}"))),
+                    },
+                    Step::Run(call, dispatch) => {
+                        let Some(dispatcher) = host.dispatcher.clone() else {
+                            return Err(super::no_tools(&dispatch.name));
+                        };
+                        let class = host.classes.class(&dispatch.name);
+                        let gate = Arc::clone(&dispatch.gate);
+                        let done = run_gated(
+                            dispatcher.dispatch(dispatch),
+                            gate,
+                            class,
+                            cx.cancel.clone(),
+                            cx.deadline,
+                            Arc::clone(&host.stopped),
+                            in_defer,
+                        )
+                        .await?;
+                        result_of(&call, done)
+                    }
+                };
+                host.convs.answer_call(
+                    &owner,
+                    conv,
+                    &result.call_id,
+                    result.text.value.clone(),
+                    result.text.labels,
+                )?;
+                results.push(result);
+            }
+            Ok(if all {
+                ::ratio::host::ToolOutcome::results(&results)
+            } else {
+                ::ratio::host::ToolOutcome::result(&results[0])
+            })
+        })
     }
 
     /// Runs a checked call through the dispatcher under its class, deadline and token, and

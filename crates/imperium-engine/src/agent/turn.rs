@@ -249,14 +249,25 @@ impl Agent {
         // The program's tool calls come back here and run through this agent's own path,
         // between the harness's steps.
         let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let tools = self
-            .tool_universe()
-            .0
-            .into_iter()
-            .map(|spec| spec.name)
-            .collect();
+        let tools = self.tool_universe().0;
+        let info = crate::ratio::SessionFacts {
+            id: self.shared.session_id.clone(),
+            title: String::new(),
+            environment: String::new(),
+            folders: self
+                .workspace
+                .roots()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            model: model.spec.clone(),
+            turn_index: i64::try_from(index).unwrap_or(0),
+            max_steps: self.shared.max_steps,
+        };
         let side = crate::ratio::AgentSide {
             tools,
+            info,
+            plan: Some(Arc::clone(&self.plan)),
             dispatcher: Some(Arc::new(crate::ratio::AgentDispatch(calls))),
             system,
             history,
