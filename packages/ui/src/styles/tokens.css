@@ -185,13 +185,15 @@
   --backdrop-lo: #02040c;
   --backdrop-hi: #132c7c;
   --backdrop:
-    radial-gradient(70% 65% at 10% 0%, rgb(19 44 124 / 0.95) 0%, transparent 70%),
-    radial-gradient(60% 65% at 100% 100%, rgb(17 38 112 / 0.9) 0%, transparent 72%),
-    radial-gradient(40% 40% at 60% 40%, rgb(19 44 124 / 0.6) 0%, transparent 70%),
+    radial-gradient(55% 60% at 8% 0%, rgb(19 44 124 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(17 38 112 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(19 44 124 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(17 38 112 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(19 44 124 / 0.6) 0%, transparent 70%),
     linear-gradient(160deg, #040817 0%, #02040c 100%);
-  --glass-0: rgb(5 10 24 / 0.62); /* the reading surface: the session column, tables, diffs */
+  --glass-0: rgb(5 10 24 / 0.5); /* the reading surface: the session column, tables, diffs */
   --glass-1: rgb(8 16 38 / 0.46); /* panes: the title bar, the rails, a panel's own window */
-  --glass-2: rgb(18 31 70 / 0.58); /* raised: cards, the queue, permission cards, the composer; sits on a pane, nothing scrolls under it */
+  --glass-2: rgb(20 39 99 / 0.58); /* raised: cards, the queue, permission cards, the composer; sits on a pane, nothing scrolls under it */
   --glass-3: rgb(8 15 36 / 0.95); /* floating: menus, popovers, dialogs, sheets, toasts, tooltips */
   --glass-blur-3: 36px;
   --glass-edge: rgb(255 255 255 / 0.12);
@@ -225,57 +227,159 @@
   color-scheme: dark;
 }
 
+/* Dark, the other palettes: data-dark on the root ("navy", above, is the default; settings.ts sets
+   it from Settings → Appearance → Dark palette) replaces the surfaces, the backdrop and its
+   glows, the glass tints, the link and the wordmark, and nothing else. :where keeps these at
+   :root's own specificity, so the light theme and reduced transparency (below) win over them. */
+:root:where([data-dark="aubergine"]) {
+  --bg: #0a0514;
+  --surface: #120a26;
+  --surface-raised: #1c103a;
+  --surface-sunken: #0c0619;
+  --surface-overlay: #221444;
+  --code-bg: #07030f;
+
+  --elev-1: 0 1px 2px rgb(5 2 12 / 0.3);
+  --elev-2: 0 8px 24px rgb(5 2 12 / 0.45), 0 1px 3px rgb(5 2 12 / 0.3);
+  --elev-3: 0 24px 64px rgb(5 2 12 / 0.6), 0 2px 8px rgb(5 2 12 / 0.3);
+  --scrim: rgb(5 2 12 / 0.6);
+
+  --backdrop-lo: #05020c;
+  --backdrop-hi: #3a1878;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(58 24 120 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(52 22 108 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(58 22 112 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(52 22 108 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(58 24 120 / 0.6) 0%, transparent 70%),
+    linear-gradient(160deg, #090417 0%, #05020c 100%);
+  --glass-0: rgb(12 6 25 / 0.5);
+  --glass-1: rgb(18 10 40 / 0.46);
+  --glass-2: rgb(48 24 97 / 0.58);
+  --glass-3: rgb(17 9 37 / 0.95);
+
+  --link: #b3a4ff;
+  --wordmark: linear-gradient(180deg, #ffffff 0%, #cdbde9 100%);
+}
+
+:root:where([data-dark="teal"]) {
+  --bg: #030c0d;
+  --surface: #061618;
+  --surface-raised: #0a2225;
+  --surface-sunken: #040e10;
+  --surface-overlay: #0c292d;
+  --code-bg: #02090a;
+
+  --elev-1: 0 1px 2px rgb(1 6 7 / 0.3);
+  --elev-2: 0 8px 24px rgb(1 6 7 / 0.45), 0 1px 3px rgb(1 6 7 / 0.3);
+  --elev-3: 0 24px 64px rgb(1 6 7 / 0.6), 0 2px 8px rgb(1 6 7 / 0.3);
+  --scrim: rgb(1 6 7 / 0.6);
+
+  --backdrop-lo: #010607;
+  --backdrop-hi: #06383c;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(6 56 60 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(5 48 56 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(6 56 50 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(5 48 56 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(6 56 60 / 0.6) 0%, transparent 70%),
+    linear-gradient(160deg, #030d0f 0%, #010607 100%);
+  --glass-0: rgb(4 14 16 / 0.5);
+  --glass-1: rgb(6 22 25 / 0.46);
+  --glass-2: rgb(11 49 53 / 0.58);
+  --glass-3: rgb(6 21 23 / 0.95);
+
+  --link: #7fc4f5;
+  --wordmark: linear-gradient(180deg, #ffffff 0%, #b4dcd8 100%);
+}
+
+:root:where([data-dark="ember"]) {
+  --bg: #0e0806;
+  --surface: #1a0f0b;
+  --surface-raised: #281812;
+  --surface-sunken: #110a07;
+  --surface-overlay: #2f1d16;
+  --code-bg: #0a0604;
+
+  --elev-1: 0 1px 2px rgb(8 4 3 / 0.3);
+  --elev-2: 0 8px 24px rgb(8 4 3 / 0.45), 0 1px 3px rgb(8 4 3 / 0.3);
+  --elev-3: 0 24px 64px rgb(8 4 3 / 0.6), 0 2px 8px rgb(8 4 3 / 0.3);
+  --scrim: rgb(8 4 3 / 0.6);
+
+  --backdrop-lo: #080403;
+  --backdrop-hi: #5c1e0c;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(92 30 12 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(84 28 12 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(88 30 6 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(84 28 12 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(92 30 12 / 0.6) 0%, transparent 70%),
+    linear-gradient(160deg, #100906 0%, #080403 100%);
+  --glass-0: rgb(17 10 7 / 0.5);
+  --glass-1: rgb(26 15 11 / 0.46);
+  --glass-2: rgb(66 27 15 / 0.58);
+  --glass-3: rgb(24 14 10 / 0.95);
+
+  --link: #9cc0ff;
+  --wordmark: linear-gradient(180deg, #ffffff 0%, #e9cdb9 100%);
+}
+
 /* Light surfaces: data-theme is set from Settings → Appearance → Theme (settings.ts), which
-   follows the operating system until a theme is chosen. */
+   follows the operating system until a theme is chosen. Light is not dark's blue turned pale: its
+   backdrop has its own colour family, lilac, with glows as strong as dark's, and its text, links,
+   borders and default accent are inks of that family. Every surface, and the worst composite of
+   every pane tint, stays pale enough for the status and accent colours (test/tokenContrast.test.ts). */
 :root[data-theme="light"] {
-  --bg: #edf1f8;
+  --bg: #f1edfa;
   --surface: #ffffff;
   --surface-raised: #ffffff;
-  --surface-sunken: #e4eaf5;
+  --surface-sunken: #ede9f8;
   --surface-overlay: #ffffff;
-  --code-bg: #f3f6fc;
+  --code-bg: #f7f5fc;
 
-  --state-hover: rgb(18 36 90 / 0.06);
-  --state-focus: rgb(18 36 90 / 0.08);
-  --state-press: rgb(18 36 90 / 0.1);
+  --state-hover: rgb(48 30 110 / 0.06);
+  --state-focus: rgb(48 30 110 / 0.08);
+  --state-press: rgb(48 30 110 / 0.1);
 
-  --border: rgb(10 20 48 / 0.1);
-  --border-strong: rgb(10 20 48 / 0.18);
-  --border-control: #6f7a96;
-  --scrollbar: rgb(10 20 48 / 0.22);
+  --border: rgb(48 30 110 / 0.1);
+  --border-strong: rgb(48 30 110 / 0.18);
+  --border-control: #7a7299;
+  --scrollbar: rgb(48 30 110 / 0.22);
 
-  --text: #0a1430;
-  --text-muted: #404b66;
-  --text-subtle: #48536e;
-  --link: #1d3fae;
+  --text: #1c1433;
+  --text-muted: #463d63;
+  --text-subtle: #4e456b;
+  --link: #5a2fc2;
 
-  --danger: #b3261e;
-  --danger-soft: rgb(179 38 30 / 0.1);
-  --ok: #146c43;
-  --ok-soft: rgb(20 108 67 / 0.1);
-  --warn: #7a5200;
-  --warn-soft: rgb(122 82 0 / 0.1);
+  --danger: #a5231c;
+  --danger-soft: rgb(165 35 28 / 0.1);
+  --ok: #12643d;
+  --ok-soft: rgb(18 100 61 / 0.1);
+  --warn: #754f00;
+  --warn-soft: rgb(117 79 0 / 0.1);
 
-  --elev-1: 0 1px 2px rgb(18 36 90 / 0.08);
-  --elev-2: 0 8px 24px rgb(18 36 90 / 0.12), 0 1px 3px rgb(18 36 90 / 0.08);
-  --elev-3: 0 24px 64px rgb(18 36 90 / 0.2), 0 2px 8px rgb(18 36 90 / 0.08);
-  --scrim: rgb(10 20 48 / 0.45);
+  --elev-1: 0 1px 2px rgb(48 30 110 / 0.08);
+  --elev-2: 0 8px 24px rgb(48 30 110 / 0.12), 0 1px 3px rgb(48 30 110 / 0.08);
+  --elev-3: 0 24px 64px rgb(48 30 110 / 0.2), 0 2px 8px rgb(48 30 110 / 0.08);
+  --scrim: rgb(48 30 110 / 0.45);
 
-  --backdrop-lo: #b0c3ee;
+  --backdrop-lo: #c4b2f6;
   --backdrop-hi: #ffffff;
   --backdrop:
-    radial-gradient(70% 65% at 10% 0%, rgb(176 195 238 / 0.95) 0%, transparent 70%),
-    radial-gradient(60% 65% at 100% 100%, rgb(180 198 240 / 0.9) 0%, transparent 72%),
-    radial-gradient(40% 40% at 60% 40%, rgb(184 201 240 / 0.5) 0%, transparent 70%),
-    linear-gradient(160deg, #f3f6fc 0%, #dfe7f7 100%);
-  --glass-0: rgb(255 255 255 / 0.78);
-  --glass-1: rgb(255 255 255 / 0.67);
-  --glass-2: rgb(255 255 255 / 0.66);
+    radial-gradient(55% 60% at 8% 0%, rgb(196 178 255 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(226 180 246 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(204 190 255 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(226 180 246 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(196 178 255 / 0.6) 0%, transparent 70%),
+    linear-gradient(160deg, #fbf9ff 0%, #f1ecfd 100%);
+  --glass-0: rgb(255 255 255 / 0.52);
+  --glass-1: rgb(255 255 255 / 0.5);
+  --glass-2: rgb(255 255 255 / 0.6);
   --glass-3: rgb(255 255 255 / 0.94);
   --glass-edge: rgb(255 255 255 / 0.9);
   --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.9);
 
-  --wordmark: linear-gradient(180deg, #1b3278 0%, #0a1430 100%);
+  --wordmark: linear-gradient(180deg, #38248a 0%, #1c1433 100%);
 
   --ctx-system: #2f6db3;
   --ctx-system-2: #5a8fcf;
@@ -291,6 +395,102 @@
   --ctx-overhead: #8a909a;
 
   color-scheme: light;
+}
+
+/* Light, the other palettes: data-light="peach" or "mint" on the root (settings.ts sets it from
+   Settings → Appearance → Light palette; "lilac", above, is the default) replaces lilac's token
+   set, and nothing else changes. :where keeps these at the light theme's own specificity,
+   so reduced transparency (below) and the coloured accents still win over them. */
+:root[data-theme="light"]:where([data-light="peach"]) {
+  --bg: #f8ede4;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-sunken: #f5e8dd;
+  --surface-overlay: #ffffff;
+  --code-bg: #fcf5ef;
+
+  --state-hover: rgb(90 45 18 / 0.06);
+  --state-focus: rgb(90 45 18 / 0.08);
+  --state-press: rgb(90 45 18 / 0.1);
+
+  --border: rgb(90 45 18 / 0.1);
+  --border-strong: rgb(90 45 18 / 0.18);
+  --border-control: #8a7262;
+  --scrollbar: rgb(90 45 18 / 0.22);
+
+  --text: #2b170c;
+  --text-muted: #574032;
+  --text-subtle: #624b3c;
+  --link: #0b5c73;
+
+  --elev-1: 0 1px 2px rgb(90 45 18 / 0.08);
+  --elev-2: 0 8px 24px rgb(90 45 18 / 0.12), 0 1px 3px rgb(90 45 18 / 0.08);
+  --elev-3: 0 24px 64px rgb(90 45 18 / 0.2), 0 2px 8px rgb(90 45 18 / 0.08);
+  --scrim: rgb(90 45 18 / 0.45);
+
+  --backdrop-lo: #ffb282;
+  --backdrop-hi: #ffffff;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(255 184 134 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(255 178 176 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(255 208 130 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(255 178 176 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(255 184 134 / 0.6) 0%, transparent 70%),
+    linear-gradient(160deg, #fffaf5 0%, #fff0e4 100%);
+  --glass-0: rgb(255 255 255 / 0.52);
+  --glass-1: rgb(255 255 255 / 0.5);
+  --glass-2: rgb(255 255 255 / 0.6);
+  --glass-3: rgb(255 255 255 / 0.94);
+  --glass-edge: rgb(255 255 255 / 0.9);
+  --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.9);
+
+  --wordmark: linear-gradient(180deg, #5e2f16 0%, #2b170c 100%);
+}
+
+:root[data-theme="light"]:where([data-light="mint"]) {
+  --bg: #e9f6f0;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-sunken: #dff0e8;
+  --surface-overlay: #ffffff;
+  --code-bg: #f2faf6;
+
+  --state-hover: rgb(12 70 50 / 0.06);
+  --state-focus: rgb(12 70 50 / 0.08);
+  --state-press: rgb(12 70 50 / 0.1);
+
+  --border: rgb(12 70 50 / 0.1);
+  --border-strong: rgb(12 70 50 / 0.18);
+  --border-control: #5f8072;
+  --scrollbar: rgb(12 70 50 / 0.22);
+
+  --text: #0b241c;
+  --text-muted: #33504a;
+  --text-subtle: #3a554d;
+  --link: #0b5a7a;
+
+  --elev-1: 0 1px 2px rgb(12 70 50 / 0.08);
+  --elev-2: 0 8px 24px rgb(12 70 50 / 0.12), 0 1px 3px rgb(12 70 50 / 0.08);
+  --elev-3: 0 24px 64px rgb(12 70 50 / 0.2), 0 2px 8px rgb(12 70 50 / 0.08);
+  --scrim: rgb(12 70 50 / 0.45);
+
+  --backdrop-lo: #78d896;
+  --backdrop-hi: #ffffff;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(120 220 176 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(126 216 214 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(164 226 150 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(126 216 214 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(120 220 176 / 0.6) 0%, transparent 70%),
+    linear-gradient(160deg, #f6fcf9 0%, #e8f7ef 100%);
+  --glass-0: rgb(255 255 255 / 0.52);
+  --glass-1: rgb(255 255 255 / 0.5);
+  --glass-2: rgb(255 255 255 / 0.6);
+  --glass-3: rgb(255 255 255 / 0.94);
+  --glass-edge: rgb(255 255 255 / 0.9);
+  --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.9);
+
+  --wordmark: linear-gradient(180deg, #114c3b 0%, #0b241c 100%);
 }
 
 /* Reduced transparency: data-transparency="reduced" on the root (settings.ts sets it from
@@ -482,18 +682,43 @@
   --focus: #b9b3a7;
 }
 
-/* Accents, light: white inverts to navy with white ink. The twelve colours' fills are dark enough
-   for white ink at 4.5:1, and their text values for 4.5:1 on the wash over every surface. */
+/* Accents, light: white inverts to the family's deepest ink with white ink on it. The twelve
+   colours' fills are dark enough for white ink at 4.5:1, and their text values for 4.5:1 on the
+   wash over every surface. */
 :root[data-theme="light"],
 :root[data-theme="light"][data-accent="white"] {
-  --accent: #12245a;
-  --accent-hover: #1b3278;
-  --accent-soft: rgb(18 36 90 / 0.09);
-  --selected-hover: rgb(18 36 90 / 0.11);
-  --selected-press: rgb(18 36 90 / 0.13);
+  --accent: #2a1a66;
+  --accent-hover: #38248a;
+  --accent-soft: rgb(42 26 102 / 0.09);
+  --selected-hover: rgb(42 26 102 / 0.11);
+  --selected-press: rgb(42 26 102 / 0.13);
   --accent-ink: #ffffff;
-  --accent-text: #12245a;
-  --focus: #1d3fae;
+  --accent-text: #2a1a66;
+  --focus: #5a2fc2;
+}
+
+:root[data-theme="light"]:where([data-light="peach"]),
+:root[data-theme="light"][data-light="peach"][data-accent="white"] {
+  --accent: #4a2410;
+  --accent-hover: #5e2f16;
+  --accent-soft: rgb(74 36 16 / 0.09);
+  --selected-hover: rgb(74 36 16 / 0.11);
+  --selected-press: rgb(74 36 16 / 0.13);
+  --accent-ink: #ffffff;
+  --accent-text: #4a2410;
+  --focus: #9a4a12;
+}
+
+:root[data-theme="light"]:where([data-light="mint"]),
+:root[data-theme="light"][data-light="mint"][data-accent="white"] {
+  --accent: #0c3b2e;
+  --accent-hover: #114c3b;
+  --accent-soft: rgb(12 59 46 / 0.09);
+  --selected-hover: rgb(12 59 46 / 0.11);
+  --selected-press: rgb(12 59 46 / 0.13);
+  --accent-ink: #ffffff;
+  --accent-text: #0c3b2e;
+  --focus: #0f6b52;
 }
 
 :root[data-theme="light"][data-accent="cyan"] {
@@ -503,8 +728,8 @@
   --selected-hover: rgb(10 113 134 / 0.12);
   --selected-press: rgb(10 113 134 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #0a6375;
-  --focus: #0a6375;
+  --accent-text: #0a5b6c;
+  --focus: #0a5b6c;
 }
 
 :root[data-theme="light"][data-accent="teal"] {
@@ -514,8 +739,8 @@
   --selected-hover: rgb(23 122 105 / 0.12);
   --selected-press: rgb(23 122 105 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #176857;
-  --focus: #176857;
+  --accent-text: #156051;
+  --focus: #156051;
 }
 
 :root[data-theme="light"][data-accent="green"] {
@@ -525,8 +750,8 @@
   --selected-hover: rgb(40 122 81 / 0.12);
   --selected-press: rgb(40 122 81 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #1f6845;
-  --focus: #1f6845;
+  --accent-text: #1d603f;
+  --focus: #1d603f;
 }
 
 :root[data-theme="light"][data-accent="lime"] {
@@ -536,8 +761,8 @@
   --selected-hover: rgb(93 117 35 / 0.12);
   --selected-press: rgb(93 117 35 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #4d651b;
-  --focus: #4d651b;
+  --accent-text: #475d19;
+  --focus: #475d19;
 }
 
 :root[data-theme="light"][data-accent="amber"] {
@@ -547,8 +772,8 @@
   --selected-hover: rgb(144 99 23 / 0.12);
   --selected-press: rgb(144 99 23 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #7b5517;
-  --focus: #7b5517;
+  --accent-text: #714f15;
+  --focus: #714f15;
 }
 
 :root[data-theme="light"][data-accent="orange"] {
@@ -558,8 +783,8 @@
   --selected-hover: rgb(177 80 24 / 0.12);
   --selected-press: rgb(177 80 24 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #954418;
-  --focus: #954418;
+  --accent-text: #893e16;
+  --focus: #893e16;
 }
 
 :root[data-theme="light"][data-accent="rose"] {
@@ -569,8 +794,8 @@
   --selected-hover: rgb(205 40 79 / 0.12);
   --selected-press: rgb(205 40 79 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #ad2045;
-  --focus: #ad2045;
+  --accent-text: #9f1e3f;
+  --focus: #9f1e3f;
 }
 
 :root[data-theme="light"][data-accent="magenta"] {
@@ -580,8 +805,8 @@
   --selected-hover: rgb(179 55 166 / 0.12);
   --selected-press: rgb(179 55 166 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #972e8b;
-  --focus: #972e8b;
+  --accent-text: #8b2a80;
+  --focus: #8b2a80;
 }
 
 :root[data-theme="light"][data-accent="violet"] {
@@ -591,8 +816,8 @@
   --selected-hover: rgb(118 76 234 / 0.12);
   --selected-press: rgb(118 76 234 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #6442c4;
-  --focus: #6442c4;
+  --accent-text: #5c3cb4;
+  --focus: #5c3cb4;
 }
 
 :root[data-theme="light"][data-accent="indigo"] {
@@ -602,8 +827,8 @@
   --selected-hover: rgb(79 93 229 / 0.12);
   --selected-press: rgb(79 93 229 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #454dc4;
-  --focus: #454dc4;
+  --accent-text: #3f47b4;
+  --focus: #3f47b4;
 }
 
 :root[data-theme="light"][data-accent="blue"] {
@@ -613,8 +838,8 @@
   --selected-hover: rgb(30 110 190 / 0.12);
   --selected-press: rgb(30 110 190 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #195ea2;
-  --focus: #195ea2;
+  --accent-text: #175696;
+  --focus: #175696;
 }
 
 :root[data-theme="light"][data-accent="silver"] {
@@ -624,8 +849,8 @@
   --selected-hover: rgb(115 108 92 / 0.12);
   --selected-press: rgb(115 108 92 / 0.14);
   --accent-ink: #ffffff;
-  --accent-text: #635c4c;
-  --focus: #635c4c;
+  --accent-text: #5b5446;
+  --focus: #5b5446;
 }
 
 /* A dialog is a full-screen sheet below 600 px (dialog.css), and its gutter tightens with it. */

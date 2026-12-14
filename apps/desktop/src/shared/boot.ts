@@ -2,11 +2,16 @@
 // rendered, and the theme it (and each window's native background) uses before the saved
 // settings are read.
 
-/** `--bg` of each theme (packages/ui styles/tokens.css); also the native window backgrounds (main.rs). */
-export const BOOT_BACKGROUND = { dark: "#040813", light: "#edf1f8" } as const;
+import { DARK_PALETTES, DEFAULT_PALETTES, LIGHT_PALETTES, palettesOf, type Palettes } from "../settings/palettes.ts";
+
+/** `--bg` of each theme's default palette (packages/ui styles/tokens.css); every palette's is in settings/palettes.ts, and main.rs repeats them for the native window. */
+export const BOOT_BACKGROUND = { dark: DARK_PALETTES[DEFAULT_PALETTES.darkPalette].bg, light: LIGHT_PALETTES[DEFAULT_PALETTES.lightPalette].bg } as const;
 
 /** localStorage key holding the last theme, read by public/boot.js (linked from index.html). */
 export const THEME_KEY = "imperium.theme";
+
+/** localStorage keys holding each theme's last palette, read by public/boot.js beside the theme. */
+export const PALETTE_KEYS = { darkPalette: "imperium.palette.dark", lightPalette: "imperium.palette.light" } as const;
 
 /** How long the loading screen fades out. */
 export const FADE_MS = 180;
@@ -22,6 +27,20 @@ export function rememberTheme(theme: string): void {
     // Unavailable storage only means the first paint follows the operating system.
   }
 }
+
+/** Remembers both palettes for the next launch's first paint. */
+export function rememberPalettes(palettes: Palettes): void {
+  try {
+    localStorage.setItem(PALETTE_KEYS.darkPalette, palettes.darkPalette);
+    localStorage.setItem(PALETTE_KEYS.lightPalette, palettes.lightPalette);
+  } catch {
+    // Unavailable storage only means the first paint uses the default palettes.
+  }
+}
+
+/** The palettes to paint before the settings load: what `read` remembers under each key, each known or its default. */
+export const bootPalettes = (read: (key: string) => string | null): Palettes =>
+  palettesOf({ darkPalette: read(PALETTE_KEYS.darkPalette), lightPalette: read(PALETTE_KEYS.lightPalette) });
 
 /** The theme to paint before the settings load: the remembered one, else the system's. */
 export function bootTheme(remembered: string | null, systemLight: boolean): "light" | "dark" {

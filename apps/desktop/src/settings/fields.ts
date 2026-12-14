@@ -1,11 +1,13 @@
 // The settings the window shows as plain fields, by section.
 
+import { DARK_PALETTES, LIGHT_PALETTES, paletteOptions } from "./palettes";
 import { ACCENTS, type AppSettings } from "./settings";
 
 type Control =
   | { type: "toggle" }
   | { type: "select"; options: { value: string; label: string }[] }
-  | { type: "swatches"; options: { value: string; label: string; color: string }[] }
+  // `color` rings the swatch; `fill`, when given, is the picture painted in it (a palette's glow) in place of the flat colour.
+  | { type: "swatches"; options: { value: string; label: string; color: string; fill?: string }[] }
   | { type: "slider"; min: number; max: number; step: number; format: (value: number) => string };
 
 export type Field = { key: keyof AppSettings; section: string; label: string; description: string; control: Control };
@@ -35,8 +37,22 @@ export const FIELDS: Field[] = [
     key: "theme",
     section: "appearance",
     label: "Theme",
-    description: "Dark is Imperium Navy and Light is Imperium Ice; System follows the operating system.",
+    description: "System follows the operating system. Each theme has its own palette, chosen below.",
     control: { type: "select", options: choices([["system", "System"], ["light", "Light"], ["dark", "Dark"]]) },
+  },
+  {
+    key: "darkPalette",
+    section: "appearance",
+    label: "Dark palette",
+    description: "The backdrop's glow and the surfaces of the dark theme. Navy is the default.",
+    control: { type: "swatches", options: paletteOptions(DARK_PALETTES) },
+  },
+  {
+    key: "lightPalette",
+    section: "appearance",
+    label: "Light palette",
+    description: "The backdrop's glow and the surfaces of the light theme. Lilac is the default.",
+    control: { type: "swatches", options: paletteOptions(LIGHT_PALETTES) },
   },
   {
     key: "accent",

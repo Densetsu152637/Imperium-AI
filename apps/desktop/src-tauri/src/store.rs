@@ -67,6 +67,20 @@ fn theme_in(dir: &std::path::Path) -> Option<&'static str> {
     }
 }
 
+/// The palette saved for a theme (`"darkPalette"` or `"lightPalette"` in the settings), if there
+/// is one. Read with the theme, before the window is shown; `main.rs` maps the names it knows to
+/// colours and takes any other as the default.
+pub fn saved_palette(key: &str) -> Option<String> {
+    palette_in(&folder().ok()?, key)
+}
+
+/// The string under `key` in `settings.json` under `dir`.
+fn palette_in(dir: &std::path::Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(settings.get(key)?.as_str()?.to_owned())
+}
+
 /// The largest transcript the shell will save.
 const EXPORT_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -196,6 +210,26 @@ mod tests {
             std::fs::write(dir.join("settings.json"), text).unwrap();
             assert_eq!(theme_in(&dir), want, "{text}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_saved_palette_is_the_string_under_its_key() {
+        let dir =
+            std::env::temp_dir().join(format!("imperium-palette-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(palette_in(&dir, "darkPalette"), None, "no file");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"dark","darkPalette":"ember","lightPalette":3}"#,
+        )
+        .unwrap();
+        assert_eq!(palette_in(&dir, "darkPalette").as_deref(), Some("ember"));
+        assert_eq!(palette_in(&dir, "lightPalette"), None, "not a string");
+        std::fs::write(dir.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(palette_in(&dir, "darkPalette"), None, "an older document");
+        std::fs::write(dir.join("settings.json"), "not json").unwrap();
+        assert_eq!(palette_in(&dir, "darkPalette"), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

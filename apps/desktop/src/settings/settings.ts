@@ -6,7 +6,8 @@
 import { createContext, useContext } from "react";
 
 import { toggleMark, type ModelMark, type ModelMarks } from "../models/modelPrefs";
-import { rememberTheme } from "../shared/boot";
+import { rememberPalettes, rememberTheme } from "../shared/boot";
+import { DEFAULT_PALETTES, palettesOf, type DarkPalette, type LightPalette } from "./palettes";
 import { migrateAccent, REDUCED_QUERIES, resolvedTransparency, SETTINGS_VERSION, type Transparency } from "./appearance";
 import { getDoc, setDoc, takeLegacy } from "../shared/store";
 import { sanitizeOverrides, type ShortcutOverrides } from "./shortcuts";
@@ -39,6 +40,9 @@ export type { Transparency } from "./appearance";
 export type AppSettings = {
   // Appearance
   theme: Theme;
+  /** The palette each theme wears (palettes.ts); both are kept, since "system" may show either. */
+  darkPalette: DarkPalette;
+  lightPalette: LightPalette;
   transparency: Transparency;
   uiScale: number;
   proseScale: number;
@@ -93,6 +97,7 @@ export type DisplaySettings = AppSettings;
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
+  ...DEFAULT_PALETTES,
   transparency: "system",
   uiScale: 1,
   proseScale: 1,
@@ -159,7 +164,9 @@ export function loadSettings(): AppSettings {
   const merged = { ...DEFAULT_SETTINGS, ...saved };
   // A document from before shortcuts could be rebound has none; one with stale or clashing
   // bindings (an action removed, a default another action now holds) is cleaned.
-  return { ...merged, shortcuts: sanitizeOverrides(saved.shortcuts, reservedChords(merged)) };
+  // A document from before the palettes has none and gets the defaults; one naming a palette
+  // this version does not have (a downgrade) falls back to the default too.
+  return { ...merged, ...palettesOf(merged), shortcuts: sanitizeOverrides(saved.shortcuts, reservedChords(merged)) };
 }
 
 /** The chords no action may take besides the fixed ones: the push-to-talk key. */
@@ -277,6 +284,11 @@ export function applySettings(settings: AppSettings): void {
   applyTheme(settings.theme);
   applyTransparency(settings.transparency);
   rememberTheme(settings.theme);
+  // Each theme's palette is a token set in tokens.css, keyed on these two attributes.
+  const palettes = palettesOf(settings);
+  root.dataset.dark = palettes.darkPalette;
+  root.dataset.light = palettes.lightPalette;
+  rememberPalettes(palettes);
   style.setProperty("--ui-scale", String(settings.uiScale));
   style.setProperty("--prose-scale", String(settings.proseScale));
   style.setProperty("--code-scale", String(settings.codeScale));

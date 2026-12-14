@@ -8,15 +8,19 @@ import { runInNewContext } from "node:vm";
 import {
   afterPaint,
   BOOT_BACKGROUND,
+  bootPalettes,
   bootTheme,
   FADE_MS,
   FALLBACK_MS,
+  PALETTE_KEYS,
+  rememberPalettes,
   rememberTheme,
   startSplash,
   THEME_KEY,
   type SplashParts,
   type SplashTimers,
 } from "../src/shared/boot.ts";
+import { DARK_PALETTES, DEFAULT_PALETTES, LIGHT_PALETTES } from "../src/settings/palettes.ts";
 
 function fixture() {
   const timers: { id: number; ms: number; run: () => void; live: boolean }[] = [];
@@ -108,30 +112,47 @@ test("dismissing after the fallback has already fired is a no-op", () => {
   assert.equal(timers.filter((t) => t.ms === FADE_MS).length, 1);
 });
 
-test("the background and accent colours agree across the CSS, TypeScript, and Rust copies", () => {
+test("every palette's background agrees across the CSS, TypeScript, and Rust copies, and the loading screen's accent is the palette's", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").toLowerCase();
   const styles = read("../../../packages/ui/src/styles/tokens.css");
   const bootCss = read("../public/boot.css");
   const mainRs = read("../src-tauri/src/main.rs");
   const config = read("../src-tauri/tauri.conf.json");
-  const dark = BOOT_BACKGROUND.dark;
-  const light = BOOT_BACKGROUND.light;
-  // packages/ui styles/tokens.css: dark tokens in :root, light tokens under data-theme="light".
-  assert.match(styles, new RegExp(`:root \\{[^}]*--bg: ${dark}`));
-  assert.match(styles, new RegExp(`:root\\[data-theme="light"\\] \\{[^}]*--bg: ${light}`));
-  // The white accent definitions (the default); settings.ts selects the others with data-accent.
-  const accentDark = /:root\[data-accent="white"\] \{[^}]*--accent: (#[0-9a-f]{6})/.exec(styles)?.[1];
-  const accentLight = /:root\[data-theme="light"\]\[data-accent="white"\] \{[^}]*--accent: (#[0-9a-f]{6})/.exec(styles)?.[1];
-  assert.ok(accentDark && accentLight);
-  // boot.css: each pair appears in both of its theme rules.
-  for (const value of [`--boot-bg: ${dark}`, `--boot-bg: ${light}`, `--boot-accent: ${accentDark}`, `--boot-accent: ${accentLight}`]) {
-    assert.equal(bootCss.split(value).length - 1, 2, value);
-  }
-  // Native window backgrounds.
-  assert.ok(config.includes(`"backgroundcolor": "${dark}"`));
+  const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  /** A token's value in the first rule whose selector list ends with `selector`. */
+  const token = (selector: string, name: string): string | undefined => new RegExp(`${escaped(selector)} \\{[^}]*${name}: (#[0-9a-f]{6})`).exec(styles)?.[1];
+  /** The declarations of the boot.css rule with exactly this selector. */
+  const bootRule = (selector: string): string => new RegExp(`(?:^|\\n)\\s*${escaped(selector)} \\{([^}]*)\\}`).exec(bootCss)?.[1] ?? "";
   const bytes = (hex: string) => [1, 3, 5].map((i) => `0x${hex.slice(i, i + 2)}`).join(", ");
-  assert.ok(mainRs.includes(`color(${bytes(dark)}, 0xff)`));
-  assert.ok(mainRs.includes(`color(${bytes(light)}, 0xff)`));
+
+  // The defaults: the theme's own block in tokens.css, and what boot.ts exports.
+  assert.deepEqual(BOOT_BACKGROUND, { dark: DARK_PALETTES[DEFAULT_PALETTES.darkPalette].bg, light: LIGHT_PALETTES[DEFAULT_PALETTES.lightPalette].bg });
+  assert.equal(token(":root", "--bg"), BOOT_BACKGROUND.dark);
+  assert.equal(token(`:root[data-theme="light"]`, "--bg"), BOOT_BACKGROUND.light);
+  // The window's first colour, before main.rs has read the settings, is the default dark one.
+  assert.ok(config.includes(`"backgroundcolor": "${BOOT_BACKGROUND.dark}"`));
+
+  for (const [name, { bg }] of Object.entries(DARK_PALETTES)) {
+    const fallback = name === DEFAULT_PALETTES.darkPalette;
+    assert.equal(token(fallback ? ":root" : `:root:where([data-dark="${name}"])`, "--bg"), bg, `tokens.css, dark ${name}`);
+    assert.ok(bootRule(fallback ? ":root" : `:root[data-dark="${name}"]`).includes(`--boot-bg: ${bg}`), `boot.css, dark ${name}`);
+    assert.ok(mainRs.includes(fallback ? `(false, _) => color(${bytes(bg)}, 0xff)` : `(false, some("${name}")) => color(${bytes(bg)}, 0xff)`), `main.rs, dark ${name}`);
+  }
+  for (const [name, { bg }] of Object.entries(LIGHT_PALETTES)) {
+    const fallback = name === DEFAULT_PALETTES.lightPalette;
+    const scope = fallback ? "" : `[data-light="${name}"]`;
+    assert.equal(token(fallback ? `:root[data-theme="light"]` : `:root[data-theme="light"]:where([data-light="${name}"])`, "--bg"), bg, `tokens.css, light ${name}`);
+    // The white accent inverts to the palette's ink; the loading screen's mark is drawn in it.
+    const accent = token(fallback ? `:root[data-theme="light"][data-accent="white"]` : `:root[data-theme="light"][data-light="${name}"][data-accent="white"]`, "--accent");
+    assert.ok(accent, `tokens.css, light ${name} accent`);
+    // Both ways the page can be light: the remembered theme, and the system's before any is remembered.
+    for (const selector of [`:root[data-theme="light"]${scope}`, `:root:not([data-theme])${scope}`]) {
+      const rule = bootRule(selector);
+      assert.ok(rule.includes(`--boot-bg: ${bg}`) && rule.includes(`--boot-accent: ${accent}`), `boot.css, ${selector}`);
+    }
+    assert.ok(mainRs.includes(fallback ? `(true, _) => color(${bytes(bg)}, 0xff)` : `(true, some("${name}")) => color(${bytes(bg)}, 0xff)`), `main.rs, light ${name}`);
+  }
+  assert.equal(token(":root[data-accent=\"white\"]", "--accent"), /:root \{ --boot-bg: #[0-9a-f]{6}; --boot-accent: (#[0-9a-f]{6})/.exec(bootCss)?.[1]);
 });
 
 test("the boot theme is the remembered one, else the system's", () => {
@@ -147,20 +168,74 @@ test("the boot theme is the remembered one, else the system's", () => {
 
 const bootScript = readFileSync(new URL("../public/boot.js", import.meta.url), "utf8");
 
-/** Runs boot.js as the page would, with a storage holding `stored`; returns the theme it set. */
-function paintWith(stored: Record<string, string>): string | undefined {
+/** Runs boot.js as the page would, with a storage holding `stored`; returns the root attributes it set. */
+function attributesWith(stored: Record<string, string>): Record<string, string> {
   const dataset: Record<string, string> = {};
   runInNewContext(bootScript, {
     localStorage: { getItem: (key: string) => stored[key] ?? null },
     document: { documentElement: { dataset } },
   });
-  return dataset.theme;
+  return dataset;
 }
 
-test("boot.js reads the key that boot.ts writes", () => {
+/** The theme boot.js set. */
+const paintWith = (stored: Record<string, string>): string | undefined => attributesWith(stored).theme;
+
+/** Runs `run` with a `localStorage` that writes into `stored`. */
+function withStorage(stored: Record<string, string>, run: () => void): void {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { setItem: (key: string, value: string) => void (stored[key] = value), getItem: (key: string) => stored[key] ?? null },
+  });
+  try {
+    run();
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
+}
+
+test("boot.js reads the keys that boot.ts writes, and knows exactly the palettes of palettes.ts", () => {
   const keys = [...bootScript.matchAll(/getItem\(\s*"([^"]+)"\s*\)/g)].map((match) => match[1]);
-  assert.deepEqual(keys, [THEME_KEY]);
+  assert.deepEqual(keys, [THEME_KEY, PALETTE_KEYS.darkPalette, PALETTE_KEYS.lightPalette]);
   assert.equal(THEME_KEY, "imperium.theme");
+  const lists = [...bootScript.matchAll(/\[((?:"[\w-]+",?\s*)+)\]\.indexOf/g)].map((match) => [...match[1].matchAll(/"([\w-]+)"/g)].map((name) => name[1]));
+  assert.deepEqual(lists, [Object.keys(DARK_PALETTES), Object.keys(LIGHT_PALETTES)]);
+});
+
+test("the first paint wears the palettes rememberPalettes stored, and a name it does not know is left to the default", () => {
+  const stored: Record<string, string> = {};
+  withStorage(stored, () => {
+    rememberTheme("light");
+    rememberPalettes({ darkPalette: "ember", lightPalette: "peach" });
+    assert.deepEqual(attributesWith(stored), { theme: "light", dark: "ember", light: "peach" });
+    // What main.tsx then sets from the same keys, before the settings load.
+    assert.deepEqual(bootPalettes((key) => localStorage.getItem(key)), { darkPalette: "ember", lightPalette: "peach" });
+  });
+  // A palette a later version saved, markup, or nothing: boot.js sets no attribute and tokens.css shows the default.
+  const odd = { [PALETTE_KEYS.darkPalette]: "</script>", [PALETTE_KEYS.lightPalette]: "sunset" };
+  assert.deepEqual(attributesWith(odd), {});
+  assert.deepEqual(bootPalettes((key) => odd[key] ?? null), DEFAULT_PALETTES);
+  assert.deepEqual(bootPalettes(() => null), DEFAULT_PALETTES);
+});
+
+test("a storage that refuses writes does not stop the palettes being applied", () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: {
+      setItem: () => {
+        throw new Error("blocked");
+      },
+    },
+  });
+  try {
+    assert.doesNotThrow(() => rememberPalettes(DEFAULT_PALETTES));
+  } finally {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete (globalThis as { localStorage?: unknown }).localStorage;
+  }
 });
 
 test("the first paint follows what rememberTheme stored", () => {

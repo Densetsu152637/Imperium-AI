@@ -46,8 +46,8 @@ reviews, are in [22, UI design principles](22-ui-design-principles.md).
 - Display settings: UI scale, prose and code text scale, density, and line length. They are
   stored per viewer in local storage for now and move into the daemon's configuration with
   the settings UI.
-- Light and dark themes follow the system: navy glass panes over the app's own backdrop (dark,
-  Imperium Navy) and white panes over an ice one (light, Imperium Ice), quiet hairline borders and
+- Light and dark themes follow the system: glass panes over the app's own backdrop, in a
+  palette chosen per theme (dark: Navy by default; light: Lilac by default), quiet hairline borders and
   one accent (white by default), with the chrome finish kept to the wordmark.
   Side columns are plain panels; the conversation is a centred column with the user's turns
   as pills on the right.
@@ -904,12 +904,32 @@ Appearance → UI scale zooms everything. Spacing, row and control heights also 
 `--panel`, `--fg`, `--muted`, `--space` and `--radius` are the names UI mods read
 ([06](06-extensibility.md#ui-mods)); they keep their meaning for good. No other alias remains.
 The title-bar wordmark is the one gradient on a component (`--wordmark`). `--bg` is `#040813`
-(dark) and `#edf1f8` (light); the loading screen, `shared/boot.ts`, `main.rs` and
-`tauri.conf.json` repeat it (`test/boot.test.ts`). The surface tokens (`--bg`, `--surface`,
+(dark, Navy) and `#f1edfa` (light, Lilac), and each other palette has its own (`settings/palettes.ts`);
+the loading screen (`boot.css`), `main.rs` and, for the default dark one, `tauri.conf.json` repeat
+them (`test/boot.test.ts`). The surface tokens (`--bg`, `--surface`,
 `--surface-raised`, `--surface-sunken`, `--surface-overlay`, `--code-bg`) are opaque, because mod
 frames, the native window and every `color-mix` read them.
 
-**Colours and state (implemented):** dark is *Imperium Navy* and light is *Imperium Ice*. A row
+**Palettes (implemented):** each theme has several palettes, chosen in Settings → Appearance
+(*Dark palette*, *Light palette*; one picker a theme, because *System* may show either). Dark:
+Navy (the default), Aubergine, Deep teal and Ember. Light: Lilac (the default), Peach and Mint; no
+light palette is blue, so light is not dark turned pale. A palette is one token set in `tokens.css`:
+the opaque surfaces, the backdrop with its glows, the glass tints, the link, the wordmark and, in
+light, the text, borders, state layers and the ink the white accent inverts to. The default of each
+theme is the theme's own block; the others are `:root:where([data-dark="…"])` and
+`:root[data-theme="light"]:where([data-light="…"])`, so they weigh what the theme does and reduced
+transparency and the coloured accents still win. `settings.ts` sets `data-dark` and `data-light`
+on the root (both, always) from the settings `darkPalette` and `lightPalette`; a document without
+them, or naming a palette this version does not have, gets the defaults (`palettesOf`). The choice
+applies at once. For the next start it is remembered beside the theme (`imperium.palette.dark` and
+`imperium.palette.light` in local storage): `boot.js` sets the two attributes before the first
+paint, `boot.css` has each palette's `--bg`, and `main.rs` reads the saved palette for the native
+window's background, so no other colour shows first. The picker's swatches are pictures of each
+palette's glow over its ground (`palettePreview`). The names, labels and `--bg` values are in
+`settings/palettes.ts`; `test/tokenContrast.test.ts` runs every contrast check on every palette, and
+`test/boot.test.ts` holds the copies together.
+
+**Colours and state (implemented):** A row
 under the pointer, with keyboard focus, or pressed paints a state layer, `--state-hover`,
 `--state-focus` or `--state-press` (8, 10 and 12 % of white in dark; 6, 8 and 10 % of navy in
 light); `--surface-hover` and `--surface-active` are the hover and press layers under their old
@@ -947,9 +967,14 @@ surface it does not name stays on its opaque token.
 | 2 | `--glass-2` | raised: cards, the plan, the queue, permission and question cards, the session drawer, the docked composer | a pane; it scrolls with its content and nothing scrolls under it | none |
 | 3 | `--glass-3` | floating: menus, select lists, tooltips, dialogs, sheets, toasts, pickers, tips, *Jump to latest* | anything | `--glass-blur-3` (36 px) |
 
-The backdrop's lights are strong against a near-black navy base and the pane tints are thin (dark:
-62 % for tier 0, 46 % for tier 1, 58 % for tier 2; light: 78, 67 and 66 %), so the lights are seen
-through the panes; light has less room, because its status and accent colours need a pale surface.
+The backdrop is five lights over a near-black (dark) or near-white (light) ground, placed so that
+every pane has both a light and ground behind it: the top-left and bottom-left of the left rail,
+the upper middle of the session column, and the top-right and bottom-right of the right rail. The
+pane tints are thin (dark: 50 % for tier 0, 46 % for tier 1, 58 % for tier 2; light: 52, 50 and
+60 %), so the lights are seen through every pane, the session column included. A raised surface
+is lighter than the pane under it wherever the backdrop is (the test asserts it at both ends). How
+thin a tint may be is set by the contrast table: in light the status colours and the coloured
+accents' text were darkened by about 8 % to make room for the deeper lights.
 Tiers 0 to 2 are plain tints, because only a pane or the fixed backdrop is ever behind them; tier
 3 may have anything behind it, so it is near-opaque (95 % dark, 94 % light) and the only tier with
 a `backdrop-filter`. The composer is docked (the transcript ends at its top edge), so nothing is
@@ -980,9 +1005,10 @@ a backdrop stop is outside the two bounds, if a glass token is not its opaque pa
 mode, and if a token a mod frame is built with is translucent or reads a glass token. In dark the
 context breakdown's data colours stand 3:1 off every surface. `--danger`, `--ok` and `--warn` also
 reach 4.5:1 as text on their own soft fills (`--danger-soft`, `--ok-soft`, `--warn-soft`) over every
-row. With the white accent the lowest ratio of a text colour is 5.41 in dark and 4.97 in light (subtle
-text on a selected, pressed row); the lowest of all is accent-coloured text on a selected layer:
-4.97 in dark (cyan) and 4.60 in light (lime), which the coloured accents were tuned to just clear.
+row. With the white accent the lowest ratio of a text colour (subtle text on a selected, pressed row) is
+5.07 in Navy and 5.10 in Lilac, and 4.87 over all palettes (Peach); the lowest of all is
+accent-coloured text on a selected layer, which the coloured accents just clear: 4.68 in Navy
+(cyan), 4.63 in Lilac (lime) and 4.58 over all palettes (cyan, Deep teal).
 
 **Defined, not yet applied:** this stage sets the tokens and the glass tiers; the shapes follow
 with the components and panels. No stylesheet reads `--selected-hover`, `--selected-press`,

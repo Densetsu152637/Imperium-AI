@@ -123,10 +123,15 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
 
 - **Text never sits directly on the backdrop.** `[P D3]`
 - **Glass reads as glass.** The backdrop's lights are seen through tiers 0 to 2: a pane tint
-  that composites to its opaque partner everywhere is not glass. The tints are thin (dark: 62,
-  46 and 58 %; light: 78, 67 and 66 %) over a near-black navy base with strong lights, and the
-  floor on how thin is the contrast table, never taste. Glass and reduced transparency must be
-  told apart at a glance in a screenshot. `[new]` (owner feedback, 2026-12-15)
+  that composites to its opaque partner everywhere is not glass. The tints are thin (dark: 50,
+  46 and 58 %; light: 52, 50 and 60 %) over a ground with strong lights, and the backdrop puts a
+  light and bare ground behind every pane, the session column included. This holds in every
+  palette of both themes. The floor on how thin is the contrast table, never taste. Glass and
+  reduced transparency must be told apart at a glance in a screenshot: measured, each pane's grey
+  level (5th to 95th percentile) spreads by at least 8 levels in glass and by none in reduced.
+  `[new]` (proposed after owner feedback, 2026-12-15; awaits owner sign-off)
+- **A raised surface is lighter than its pane at every point of the backdrop.** Tier 2 over
+  tier 1 is asserted at both ends of the backdrop in `tokenContrast.test.ts`. `[P D3]`
 - **Nothing scrolls under tiers 0 to 2.** A raised surface scrolls with its pane. The composer is
   docked: the transcript's scroll area ends at the composer's top edge with a 24 px fade mask,
   and its bottom padding is at least the mask height. `[P D3, Q13]` `[M chat-composer.html]`
@@ -165,18 +170,18 @@ with text that the transcript scrolls under.
   `--opacity-faint`, `--opacity-disabled` and `--opacity-rest` for the three allowed opacities.
   `[07 Theming]` `[P D4, X12]`
 - **Contrast floors.** Text and secondary text 4.5:1; focus rings, control edges and meaningful
-  icons 3:1. They hold in dark, light and reduced transparency, for every accent, on every opaque
+  icons 3:1. They hold in dark, light and reduced transparency, in every palette, for every accent, on every opaque
   surface and on the worst-case composite of every glass tier, including a row that is selected,
   hovered or pressed. `tokenContrast.test.ts` computes them; a new token or a new surface pairing
   is added to that test in the same pull request. The margins are thin by design, so do not spend
-  them: with the white accent the lowest text ratio is 4.97 (subtle text on a selected, pressed
-  row, light; 5.41 in dark), and accent-coloured text on a selected layer is as low as 4.97 (cyan,
-  dark) and 4.60 (lime, light). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
+  them: with the white accent the lowest text ratio is 4.87 (subtle text on a selected, pressed
+  row, the Peach palette), and accent-coloured text on a selected layer is as low as 4.58 (cyan,
+  the Deep teal palette) and 4.63 (lime, Lilac). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
   `-soft` fills, and the weakest text colour at `--opacity-rest` to 3:1, which is what a resting
   mark needs; `--opacity-disabled` and `--opacity-faint` are for things that need not be read.
   `[P goal 2]`
   `[C apps/desktop/test/tokenContrast.test.ts]`
-- **The accent is white by default** (navy in light), with twelve other accents selectable, so
+- **The accent is white by default** (in light, the palette's deepest ink), with twelve other accents selectable, so
   the accent cannot carry meaning by hue. `[P D4]`
   - A link is `--link`, never the accent.
   - A selected row is the accent wash (`--accent-soft`) **and** a 2 px accent bar **and** medium
@@ -471,7 +476,8 @@ tagged; the 2.2 floor itself is `[new]` (the plan says WCAG AA, and its checks r
 ## Theming
 
 - **Themes are token sets** keyed on root attributes: `data-theme` (`dark`, `light`; *System*
-  follows the OS), `data-accent` (thirteen accents), `data-transparency`,
+  follows the OS), `data-dark` and `data-light` (each theme's palette; both are always set),
+  `data-accent` (thirteen accents), `data-transparency`,
   plus UI scale, density and the prose and code scales. A component never reads the theme in
   script to choose a colour and never branches on a mode. `[07 Theming]` `[P D2]`
 - **Every UI change is checked in dark, light and reduced transparency**, at 1440 × 900,
@@ -481,10 +487,16 @@ tagged; the 2.2 floor itself is `[new]` (the plan says WCAG AA, and its checks r
 - **A new token** is added in the token file with a dark value, a light value and, if it is
   translucent, a reduced-transparency value; with a comment naming its role; and with its
   contrast pairings in `tokenContrast.test.ts`. `[P D2, UIX/1]`
-- **No white flash.** The theme is applied before first paint; the loading screen, `boot.ts`,
-  `main.rs` and `tauri.conf.json` repeat `--bg` and are held together by `boot.test.ts`. A change
-  to `--bg` changes all of them. `[07 Loading screen and no white flash]`
+- **No white flash.** The theme and its palette are applied before first paint; the loading
+  screen (`boot.css`, `boot.js`), `palettes.ts`, `main.rs` and `tauri.conf.json` repeat each
+  palette's `--bg` and are held together by `boot.test.ts`. A change to a `--bg` changes all of them. `[07 Loading screen and no white flash]`
 - **Mod frames** are built with opaque token values and the resolved `color-scheme`. `[P D2]`
+- **A palette is one token set.** It replaces the surfaces, the backdrop and its glows, the glass
+  tints, the link and (in light) the inks, and nothing else; it is never a second stylesheet or a
+  branch in a component. A new palette is added to `tokens.css` under `:where([data-dark="…"])`
+  or `:where([data-light="…"])`, to `settings/palettes.ts`, `boot.css`, `boot.js` and `main.rs`;
+  the contrast test then runs on it without another edit, and `boot.test.ts` fails until the
+  copies agree. `[new]` (owner request, 2026-12-15) `[C apps/desktop/src/settings/palettes.ts]`
   `[07 Theming]`
 
 ## Performance budget for blur
@@ -604,7 +616,7 @@ From the diff:
     (600 px, the column minimums).
 14. New interface strings: sentence case, British spelling, the agreed names, verb buttons, no
     internal identifiers.
-15. `tokens.css` changes to `--bg` also change `boot.css`, `boot.ts`, `main.rs` and
+15. `tokens.css` changes to `--bg` also change `boot.css`, `settings/palettes.ts`, `main.rs` and
     `tauri.conf.json`; the mod token names are untouched.
 16. The owning document (07, 15 or 06) is updated in the same pull request.
 

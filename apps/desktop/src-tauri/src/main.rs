@@ -21,8 +21,25 @@ mod update;
 
 use tauri::Manager;
 
-/// Colours the window's native background to the saved theme (the system's under "system"),
-/// matching `--bg` in packages/ui styles/tokens.css. The configuration's dark colour covers the gap before this runs.
+/// `--bg` of a theme's palette (packages/ui styles/tokens.css; the names are those of
+/// apps/desktop/src/settings/palettes.ts, and test/boot.test.ts holds the two together). A
+/// palette this version does not know, or none, is the theme's default.
+fn background(light: bool, palette: Option<&str>) -> tauri::window::Color {
+    use tauri::window::Color;
+    match (light, palette) {
+        (true, Some("peach")) => Color(0xf8, 0xed, 0xe4, 0xff),
+        (true, Some("mint")) => Color(0xe9, 0xf6, 0xf0, 0xff),
+        (true, _) => Color(0xf1, 0xed, 0xfa, 0xff),
+        (false, Some("aubergine")) => Color(0x0a, 0x05, 0x14, 0xff),
+        (false, Some("teal")) => Color(0x03, 0x0c, 0x0d, 0xff),
+        (false, Some("ember")) => Color(0x0e, 0x08, 0x06, 0xff),
+        (false, _) => Color(0x04, 0x08, 0x13, 0xff),
+    }
+}
+
+/// Colours the window's native background to the saved theme (the system's under "system") and
+/// that theme's saved palette, matching `--bg` in packages/ui styles/tokens.css. The
+/// configuration's dark colour covers the gap before this runs.
 fn paint_background(window: &tauri::WebviewWindow) {
     let light = match store::saved_theme() {
         Some("light") => true,
@@ -31,12 +48,8 @@ fn paint_background(window: &tauri::WebviewWindow) {
             .theme()
             .is_ok_and(|theme| theme == tauri::Theme::Light),
     };
-    let color = if light {
-        tauri::window::Color(0xed, 0xf1, 0xf8, 0xff)
-    } else {
-        tauri::window::Color(0x04, 0x08, 0x13, 0xff)
-    };
-    let _ = window.set_background_color(Some(color));
+    let palette = store::saved_palette(if light { "lightPalette" } else { "darkPalette" });
+    let _ = window.set_background_color(Some(background(light, palette.as_deref())));
 }
 
 /// The app's configuration, capabilities and assets. The one place `generate_context!` is

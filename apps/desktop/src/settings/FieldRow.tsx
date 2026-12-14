@@ -47,7 +47,7 @@ export function FieldRow({
               aria-label={option.label}
               title={option.label}
               className={`swatch${value === option.value ? " selected" : ""}`}
-              style={{ "--swatch": option.color } as CSSProperties}
+              style={{ "--swatch": option.color, ...(option.fill ? { "--swatch-fill": option.fill } : {}) } as CSSProperties}
               onClick={() => onChange(field.key, option.value as never)}
             />
           ))}

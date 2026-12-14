@@ -156,7 +156,7 @@
   color: var(--text-muted);
 }
 
-/* Accent colours as a row of swatches; the chosen one is ringed. */
+/* Accent colours and palettes as a row of swatches; the chosen one is ringed. */
 .swatches {
   display: flex;
   flex-wrap: wrap;
@@ -171,11 +171,12 @@
   padding: 0;
   border-radius: var(--radius-full);
   border: 2px solid color-mix(in srgb, var(--swatch) 70%, var(--text));
-  background: var(--swatch);
+  /* A palette's swatch paints its glow over its ground (--swatch-fill); an accent's is the flat colour. */
+  background: var(--swatch-fill, var(--swatch));
 }
 
 .swatches .swatch:hover:not(:disabled) {
-  background: var(--swatch);
+  background: var(--swatch-fill, var(--swatch));
   border-color: var(--text);
 }
 

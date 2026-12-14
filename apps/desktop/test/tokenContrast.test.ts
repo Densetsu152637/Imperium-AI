@@ -11,10 +11,12 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { DARK_PALETTES, DEFAULT_PALETTES, LIGHT_PALETTES } from "../src/settings/palettes.ts";
+
 type Rgb = [number, number, number];
 type Colour = { rgb: Rgb; alpha: number };
 type Rule = { selectors: string[]; order: number; vars: Map<string, string> };
-type State = { theme: string; accent: string; transparency: string };
+type State = { theme: string; accent: string; transparency: string; dark: string; light: string };
 
 const css = readFileSync(new URL("../../../packages/ui/src/styles/tokens.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 
@@ -54,19 +56,39 @@ const parseRules = (text: string): Rule[] =>
 const sheet = splitAtRules(css);
 const rules = parseRules(sheet.top);
 
-const ATTRIBUTE = /\[data-(theme|accent|transparency)="([\w-]+)"\]/g;
+const ATTRIBUTE = /\[data-(theme|accent|transparency|dark|light)="([\w-]+)"\]/g;
+/** `:where(…)` round attributes: they must match, and add nothing to the specificity (how a palette stays under reduced transparency). */
+const WHERE = /:where\(((?:\[[^\]]+\])+)\)/g;
 
-/** `:root` with any of data-theme, data-accent and data-transparency: matches a state? Its specificity is the attribute count. */
+/**
+ * `:root` with any of data-theme, data-accent, data-transparency, data-dark and data-light:
+ * matches a state? Its specificity is the count of attributes outside `:where()`.
+ */
 function specificity(selector: string, state: State): number | null {
-  const attributes = [...selector.matchAll(ATTRIBUTE)];
-  if (selector.replace(ATTRIBUTE, "") !== ":root") return null;
-  for (const [, name, value] of attributes) if (state[name as keyof State] !== value) return null;
-  return attributes.length;
+  const counted = selector.replace(WHERE, "");
+  if (counted.replace(ATTRIBUTE, "") !== ":root") return null;
+  for (const [, name, value] of selector.matchAll(ATTRIBUTE)) if (state[name as keyof State] !== value) return null;
+  return [...counted.matchAll(ATTRIBUTE)].length;
 }
 
-/** The custom properties in force for a state, by specificity then source order. */
-function resolve(theme: string, accent: string, transparency = "glass"): Map<string, string> {
-  const state = { theme, accent, transparency };
+/** A theme and its palette as one name: `dark` and `light` are the defaults, `dark:ember` and `light:peach` the others. */
+const LOOKS = [
+  ...Object.keys(DARK_PALETTES).map((palette) => (palette === DEFAULT_PALETTES.darkPalette ? "dark" : `dark:${palette}`)),
+  ...Object.keys(LIGHT_PALETTES).map((palette) => (palette === DEFAULT_PALETTES.lightPalette ? "light" : `light:${palette}`)),
+];
+/** The theme of a look. */
+const themeOf = (look: string): string => look.split(":")[0];
+
+/** The custom properties in force for a state, by specificity then source order. `look` is a theme, or a theme and one of its palettes. */
+function resolve(look: string, accent: string, transparency = "glass"): Map<string, string> {
+  const [theme, palette] = look.split(":");
+  const state = {
+    theme,
+    accent,
+    transparency,
+    dark: theme === "dark" && palette ? palette : DEFAULT_PALETTES.darkPalette,
+    light: theme === "light" && palette ? palette : DEFAULT_PALETTES.lightPalette,
+  };
   const matched = rules
     .flatMap((rule) => {
       const found = rule.selectors.map((selector) => specificity(selector, state)).filter((value): value is number => value !== null);
@@ -146,7 +168,7 @@ test("tokens.css defines exactly the accents of settings.ts, each for both theme
     }
   }
   assert.equal(resolve("dark", "white").get("--accent"), "#ffffff");
-  assert.equal(resolve("light", "white").get("--accent"), "#12245a");
+  assert.equal(resolve("light", "white").get("--accent"), "#2a1a66");
 });
 
 // ---- the backdrop and the glass composites ---------------------------------------------------------
@@ -163,7 +185,7 @@ function backdropStops(vars: Map<string, string>, label: string): Rgb[] {
  * only ever mix stops, so every pixel lies between the stops channel by channel.
  */
 function worstBackdrop(stops: Rgb[], theme: string): Rgb {
-  const pick = theme === "dark" ? Math.max : Math.min;
+  const pick = themeOf(theme) === "dark" ? Math.max : Math.min;
   return [0, 1, 2].map((i) => pick(...stops.map((stop) => stop[i]))) as Rgb;
 }
 
@@ -180,7 +202,7 @@ function rows(vars: Map<string, string>, theme: string, label: string): Row[] {
   const stops = backdropStops(vars, label);
   // A flat backdrop (reduced transparency) is --bg.
   const behind = stops.length ? worstBackdrop(stops, theme) : get("--bg").rgb;
-  const far: Rgb = theme === "dark" ? [255, 255, 255] : [0, 0, 0];
+  const far: Rgb = themeOf(theme) === "dark" ? [255, 255, 255] : [0, 0, 0];
   const glass0 = over(get("--glass-0"), behind);
   const glass1 = over(get("--glass-1"), behind);
   const glass3 = over(get("--glass-3"), far);
@@ -195,7 +217,7 @@ function rows(vars: Map<string, string>, theme: string, label: string): Row[] {
   ];
 }
 
-for (const theme of ["dark", "light"]) {
+for (const theme of LOOKS) {
   test(`${theme} theme: no backdrop stop is outside --backdrop-lo and --backdrop-hi`, () => {
     const vars = resolve(theme, "white");
     const lo = parseColour(value(vars, "--backdrop-lo"), "--backdrop-lo").rgb;
@@ -206,14 +228,14 @@ for (const theme of ["dark", "light"]) {
       for (const i of [0, 1, 2]) assert.ok(stop[i] >= lo[i] && stop[i] <= hi[i], `${hexOf(stop)} is outside ${hexOf(lo)} to ${hexOf(hi)}`);
     }
     // The bound the composites are computed from is the one the tokens declare.
-    assert.deepEqual(worstBackdrop(stops, theme), theme === "dark" ? hi : lo);
+    assert.deepEqual(worstBackdrop(stops, theme), themeOf(theme) === "dark" ? hi : lo);
   });
 }
 
 test("the glass composites are the plan's worst cases", () => {
   const composites = (theme: string) => Object.fromEntries(rows(resolve(theme, "white"), theme, theme).slice(6, 11).map((row) => [row.name, hexOf(row.rgb)]));
-  assert.deepEqual(Object.values(composites("dark")), ["#0a173e", "#0e1f54", "#0f1c43", "#101f4c", "#141b2f"]);
-  assert.deepEqual(Object.values(composites("light")), ["#eef2fb", "#e5ebf9", "#f9fbfe", "#f6f8fd", "#f0f0f0"]);
+  assert.deepEqual(Object.values(composites("dark")), ["#0c1b4a", "#0e1f54", "#112259", "#11245d", "#141b2f"]);
+  assert.deepEqual(Object.values(composites("light")), ["#e3dafb", "#e2d9fb", "#f4f0fd", "#f3f0fd", "#f0f0f0"]);
 });
 
 // ---- text, focus and edges on every row -------------------------------------------------------------
@@ -253,7 +275,7 @@ function failures(theme: string, accent: string, transparency: string): string[]
   return found;
 }
 
-for (const theme of ["dark", "light"]) {
+for (const theme of LOOKS) {
   for (const accent of ACCENTS) {
     for (const transparency of ["glass", "reduced"]) {
       test(`${theme} theme, ${accent} accent, ${transparency}: text, accent text, ink, status, focus and control edges are readable`, () => {
@@ -271,14 +293,20 @@ test("the weakest cells are the plan's: subtle text on a selected, pressed row",
     const subtle = parseColour(value(vars, "--text-subtle"), "--text-subtle").rgb;
     return ratio(subtle, over(parseColour(value(vars, "--selected-press"), "--selected-press"), row.rgb)).toFixed(2);
   };
-  assert.equal(cell("dark", "glass 1 over the backdrop's worst stop"), "5.41");
-  assert.equal(cell("light", "--surface-sunken"), "4.97");
+  // The weakest row of each default palette: a card on a rail over the brightest glow (dark), a rail over the deepest glow (light).
+  const weakest = (theme: string) => {
+    const vars = resolve(theme, "white");
+    const names = rows(vars, theme, theme).map((row) => row.name);
+    return names.reduce((worst, name) => (Number(cell(theme, name)) < Number(cell(theme, worst)) ? name : worst));
+  };
+  assert.deepEqual([weakest("dark"), cell("dark", weakest("dark"))], ["glass 2 on glass 1", "5.07"]);
+  assert.deepEqual([weakest("light"), cell("light", weakest("light"))], ["glass 1 over the backdrop's worst stop", "5.10"]);
 });
 
 // A secondary mark at rest (a hover-revealed tool, a placeholder) is drawn at --opacity-rest and
 // must still be found: 3:1, as a meaningful icon. The other two opacities are for things that need
 // not be read (disabled, a drag source).
-for (const theme of ["dark", "light"]) {
+for (const theme of LOOKS) {
   for (const transparency of ["glass", "reduced"]) {
     test(`${theme} theme, ${transparency}: the weakest text colour at --opacity-rest keeps 3:1 on every row`, () => {
       const vars = resolve(theme, "white", transparency);
@@ -314,7 +342,7 @@ const GLASS = ["--glass-0", "--glass-1", "--glass-2", "--glass-3"];
 /** Each glass token's opaque partner in reduced mode. */
 const PARTNER: Record<string, string> = { "--glass-0": "--surface", "--glass-1": "--surface", "--glass-2": "--surface-raised", "--glass-3": "--surface-overlay" };
 
-for (const theme of ["dark", "light"]) {
+for (const theme of LOOKS) {
   test(`${theme} theme: glass is translucent, and reduced transparency makes every tier its opaque surface`, () => {
     const glass = resolve(theme, "white", "glass");
     const reduced = resolve(theme, "white", "reduced");
@@ -346,6 +374,23 @@ test("forced colours set what reduced transparency sets, for any theme", () => {
   assert.deepEqual([...reduced.vars.keys()].filter((name) => name.startsWith("--glass-") || name === "--backdrop").sort(), ["--backdrop", ...GLASS, "--glass-blur-3", "--glass-edge", "--glass-shine"].sort());
 });
 
+// A raised surface is a step lighter than the pane it sits on wherever the backdrop is (docs/22,
+// Surfaces and elevation): at the backdrop's brightest and darkest stop, in every palette.
+for (const look of LOOKS) {
+  test(`${look}: tier 2 is lighter than the tier 1 pane under it at both ends of the backdrop`, () => {
+    const vars = resolve(look, "white");
+    const get = (name: string) => parseColour(value(vars, name), `${look} ${name}`);
+    for (const end of ["--backdrop-lo", "--backdrop-hi"]) {
+      const pane = over(get("--glass-1"), get(end).rgb);
+      const card = over(get("--glass-2"), pane);
+      // Strictly lighter where the pane is at its worst; over pure white a white card can only match it.
+      const worst = end === (themeOf(look) === "dark" ? "--backdrop-hi" : "--backdrop-lo");
+      assert.ok(worst ? luminance(card) > luminance(pane) : luminance(card) >= luminance(pane), `over ${end}: the card ${hexOf(card)} is not lighter than its pane ${hexOf(pane)}`);
+    }
+    if (themeOf(look) === "light") assert.ok(get("--glass-2").alpha > get("--glass-1").alpha, "a white card is the more opaque sheet");
+  });
+}
+
 test("the composer is docked, so no floating tier 2 token exists", () => {
   assert.ok(!css.includes("--glass-2-float"));
   assert.ok(!css.includes("--glass-blur-2"));
@@ -353,18 +398,54 @@ test("the composer is docked, so no floating tier 2 token exists", () => {
 
 // ---- the context breakdown's data colours ------------------------------------------------------------------
 
-test("dark theme: each context-breakdown colour stands 3:1 off every surface it can be drawn on", () => {
-  const vars = resolve("dark", "white");
-  const problems: string[] = [];
-  for (const [name, text] of vars) {
-    if (!name.startsWith("--ctx-") || text.startsWith("var(")) continue;
-    const colour = parseColour(text, name).rgb;
-    for (const row of rows(vars, "dark", "dark")) {
-      const actual = ratio(colour, row.rgb);
-      if (actual < 3) problems.push(`${name} on ${row.name} is ${actual.toFixed(2)}:1, under 3:1`);
+for (const look of LOOKS.filter((candidate) => themeOf(candidate) === "dark")) {
+  test(`${look}: each context-breakdown colour stands 3:1 off every surface it can be drawn on`, () => {
+    const vars = resolve(look, "white");
+    const problems: string[] = [];
+    for (const [name, text] of vars) {
+      if (!name.startsWith("--ctx-") || text.startsWith("var(")) continue;
+      const colour = parseColour(text, name).rgb;
+      for (const row of rows(vars, look, look)) {
+        const actual = ratio(colour, row.rgb);
+        if (actual < 3) problems.push(`${name} on ${row.name} is ${actual.toFixed(2)}:1, under 3:1`);
+      }
     }
+    assert.deepEqual(problems, []);
+  });
+}
+
+test("every palette of settings/palettes.ts is a token set here, and its picker entry shows its own --bg and glow", () => {
+  assert.deepEqual(LOOKS.slice(0, 1).concat(LOOKS.filter((look) => look === "light")), ["dark", "light"], "the defaults come first");
+  const selected = (attribute: string) => new Set([...css.matchAll(new RegExp(`\\[data-${attribute}="([\\w-]+)"\\]`, "g"))].map((match) => match[1]));
+  // The default of each theme is the theme's own block: only the others are keyed on the attribute.
+  assert.deepEqual([...selected("dark")].sort(), Object.keys(DARK_PALETTES).filter((name) => name !== DEFAULT_PALETTES.darkPalette).sort());
+  assert.deepEqual([...selected("light")].sort(), Object.keys(LIGHT_PALETTES).filter((name) => name !== DEFAULT_PALETTES.lightPalette).sort());
+  for (const [name, info] of Object.entries(DARK_PALETTES)) {
+    const vars = resolve(name === DEFAULT_PALETTES.darkPalette ? "dark" : `dark:${name}`, "white");
+    assert.deepEqual([value(vars, "--bg"), value(vars, "--backdrop-hi"), value(vars, "--backdrop-lo")], [info.bg, info.glow, info.base], name);
   }
-  assert.deepEqual(problems, []);
+  for (const [name, info] of Object.entries(LIGHT_PALETTES)) {
+    const vars = resolve(name === DEFAULT_PALETTES.lightPalette ? "light" : `light:${name}`, "white");
+    assert.deepEqual([value(vars, "--bg"), value(vars, "--backdrop-lo")], [info.bg, info.glow], name);
+    assert.ok(value(vars, "--backdrop").includes(info.base), `${name}: the backdrop's ground`);
+  }
+});
+
+test("a palette of one theme changes nothing in the other, and a coloured accent keeps its own values on every palette", () => {
+  const withPalette = (theme: string, dark: string, light: string) => {
+    // What resolve does, with the other theme's palette set too (both attributes are always on the root).
+    const state = { theme, accent: "cyan", transparency: "glass", dark, light };
+    const matched = rules
+      .flatMap((rule) => {
+        const found = rule.selectors.map((selector) => specificity(selector, state)).filter((weight): weight is number => weight !== null);
+        return found.length ? [{ rule, weight: Math.max(...found) }] : [];
+      })
+      .sort((a, b) => a.weight - b.weight || a.rule.order - b.rule.order);
+    return new Map(matched.flatMap(({ rule }) => [...rule.vars]));
+  };
+  assert.deepEqual([...withPalette("light", "ember", "lilac")], [...withPalette("light", "navy", "lilac")]);
+  assert.deepEqual([...withPalette("dark", "navy", "peach")], [...withPalette("dark", "navy", "lilac")]);
+  for (const light of Object.keys(LIGHT_PALETTES)) assert.equal(withPalette("light", "navy", light).get("--accent"), "#0a7186", light);
 });
 
 // ---- the tokens a mod frame is built with ------------------------------------------------------------------
@@ -383,7 +464,7 @@ test("a mod frame's tokens are opaque in every theme, accent and transparency, a
     }
     return seen;
   };
-  for (const theme of ["dark", "light"]) {
+  for (const theme of LOOKS) {
     for (const accent of ACCENTS) {
       for (const transparency of ["glass", "reduced"]) {
         const vars = resolve(theme, accent, transparency);
@@ -403,7 +484,7 @@ test("a mod frame's tokens are opaque in every theme, accent and transparency, a
 // The Files viewer (panels.css, `.files-viewer`): syntax colours sit on the sunken surface, on the
 // active-surface wash that marks the requested line, and under a search match; every text colour
 // also holds under the selection's accent wash.
-for (const theme of ["dark", "light"]) {
+for (const theme of LOOKS) {
   for (const accent of ACCENTS) {
     test(`${theme} theme, ${accent} accent: the file viewer's syntax colours and markers are readable`, () => {
       const vars = resolve(theme, accent);
