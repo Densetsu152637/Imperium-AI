@@ -295,7 +295,7 @@
 }
 
 .model-download-size {
-  opacity: 0.8;
+  opacity: var(--opacity-rest);
 }
 
 .model-download-chevron {
