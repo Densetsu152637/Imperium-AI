@@ -428,11 +428,11 @@ fn start(url: &str, dir: &std::path::Path, options: Options) -> Session {
                 tool_loading: options
                     .loading
                     .unwrap_or(imperium_config::HarnessSettings::default().tool_loading),
-                code_mode: if script.is_some() {
+                code_mode: options.code_mode.unwrap_or(if script.is_some() {
                     imperium_config::HarnessMode::On
                 } else {
                     imperium_config::HarnessMode::Off
-                },
+                }),
                 ..Default::default()
             },
             keep_agent_state: true,
@@ -2240,10 +2240,8 @@ async fn a_fork_whose_source_was_not_offered_run_script_cannot_run_a_program() {
     files(dir.path());
     // A runner exists, but `auto` is off for the hosted model: the source was not offered
     // run_script, so its fork has none.
-    let runner = imperium_script::FakeRunner::new().script(vec![program_call(
-        "read_file",
-        &[("path", "a.txt")],
-    )]);
+    let runner = imperium_script::FakeRunner::new()
+        .script(vec![program_call("read_file", &[("path", "a.txt")])]);
     let session = start(
         &url,
         dir.path(),
@@ -2308,6 +2306,48 @@ async fn a_frozen_list_with_run_script_does_not_let_a_fork_run_programs_once_cod
     .await;
     let fork = lab.forks().pop().expect("the fork ran");
     assert!(fork["tools"].to_string().contains("\"run_script\""));
+    let answer = tool_output(&resumed, "root", "ask_agent").unwrap();
+    assert!(
+        answer.contains("run_script is not one of your tools"),
+        "{answer}"
+    );
+    assert!(runner.started().is_empty());
+}
+
+#[tokio::test]
+async fn a_list_frozen_without_run_script_stays_without_it_when_code_mode_is_turned_on() {
+    let lab = Arc::new(Lab::default());
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    {
+        // Code mode off: the source's frozen list has no run_script.
+        let session = start(&url, dir.path(), Options::default());
+        let mut events = session.subscribe();
+        research(&session, &mut events, "research the alpha module").await;
+    }
+    // After a restart with code mode on (and a runner), the fork still has no run_script.
+    let runner = imperium_script::FakeRunner::new()
+        .script(vec![program_call("read_file", &[("path", "a.txt")])]);
+    let resumed = start(
+        &url,
+        dir.path(),
+        Options {
+            resume: true,
+            script: Some(runner.clone()),
+            code_mode: Some(imperium_config::HarnessMode::On),
+            ..Options::default()
+        },
+    );
+    let mut events = resumed.subscribe();
+    say(
+        &resumed,
+        &mut events,
+        &ask("t1", r#"tool run_script {"code": "print(1)"}"#),
+    )
+    .await;
+    let fork = lab.forks().pop().expect("the fork ran");
+    assert!(!fork["tools"].to_string().contains("\"run_script\""));
     let answer = tool_output(&resumed, "root", "ask_agent").unwrap();
     assert!(
         answer.contains("run_script is not one of your tools"),

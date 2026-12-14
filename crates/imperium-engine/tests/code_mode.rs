@@ -1214,12 +1214,14 @@ async fn a_named_agent_has_run_script_only_if_its_file_lists_it_and_calls_only_l
 
 #[tokio::test]
 async fn a_background_command_a_program_started_outlives_it_and_can_be_read() {
+    // The program starts the command; later turns read it until the output shows (bounded).
+    let mut root = vec![script_step()];
+    for _ in 0..25 {
+        root.push(Some(("command_output", json!({"id": "p1"}))));
+        root.push(None);
+    }
     let setup = start(Options {
-        root: vec![
-            script_step(),
-            Some(("command_output", json!({"id": "p1"}))),
-            None,
-        ],
+        root,
         runner: Some(FakeRunner::new().script(vec![call(
             "run_command",
             vec![
@@ -1230,14 +1232,24 @@ async fn a_background_command_a_program_started_outlives_it_and_can_be_read() {
         ..Options::default()
     })
     .await;
-    let events = run_turn(&setup.session, "go", no_answers).await;
+    let mut events = run_turn(&setup.session, "go", no_answers).await;
     let answers = setup.runner.answers();
     assert!(matches!(&answers[0], FakeAnswer::Value(_)), "{answers:?}");
-    let outputs = finished(&events);
-    let read = outputs
-        .iter()
-        .find(|(id, _, _)| id == "call1")
-        .expect("command_output finished");
-    assert!(read.1, "{read:?}");
-    assert!(read.2.contains("from-program"), "{read:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let found = loop {
+        let reads: Vec<_> = finished(&events)
+            .into_iter()
+            .filter(|(id, _, _)| id != "call0")
+            .collect();
+        if let Some(read) = reads.iter().find(|read| read.2.contains("from-program")) {
+            break read.clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no output from p1 within 5 s: {reads:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        events = run_turn(&setup.session, "again", no_answers).await;
+    };
+    assert!(found.1, "{found:?}");
 }
