@@ -622,3 +622,64 @@ fn broker_kills_every_worker_when_the_front_closes_the_pipe() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// What `CreateDesktopW` did in a probe started directly in `job`, with no broker.
+fn desktop_verdict(jobs: &[&Job]) -> String {
+    let fixture = fixture();
+    let (stdin_read, stdin_write) = pipe_pair().unwrap();
+    let (stdout_read, stdout_write) = pipe_pair().unwrap();
+    let child_in = Inheritable::new(&stdin_read).unwrap();
+    let child_out = Inheritable::new(&stdout_write).unwrap();
+    let child = spawn_confined(&SpawnSpec {
+        container: &fixture.container,
+        program: &fixture.probe,
+        args: &["worker".into()],
+        env: &minimal_env(),
+        cwd: &fixture.root,
+        jobs,
+        stdio: [Some(&child_in), Some(&child_out), None],
+        inherit: &[],
+    })
+    .expect("the probe starts");
+    drop((child_in, child_out, stdin_read, stdout_write));
+    let mut out = BufReader::new(File::from(stdout_read));
+    let mut ready = String::new();
+    out.read_line(&mut ready).unwrap();
+    assert!(ready.starts_with("ready "), "{ready:?}");
+    let mut stdin = File::from(stdin_write);
+    writeln!(stdin, "desktop").unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    child.terminate(1).unwrap();
+    line.trim().to_owned()
+}
+
+#[test]
+fn confine_a_worker_nested_in_the_server_job_cannot_create_a_desktop() {
+    // The server job holds the UI restrictions; the worker's job, nested in it, has none of its
+    // own. An AppContainer is refused a desktop anyway, so this pins the outcome rather than
+    // proving the job's share in it: outside a container (probed by hand on Windows 11), the
+    // outer job's restriction alone denies `CreateDesktop` to a nested process.
+    let server = Job::create(JobLimits::default()).unwrap();
+    let worker = Job::create(JobLimits {
+        nested: true,
+        ..JobLimits::default()
+    })
+    .unwrap();
+    assert_eq!(desktop_verdict(&[&server, &worker]), "desktop denied");
+}
+
+#[test]
+fn confine_a_worker_without_a_server_job_keeps_its_own_ui_restrictions() {
+    let worker = Job::create(JobLimits::default()).unwrap();
+    assert_eq!(desktop_verdict(&[&worker]), "desktop denied");
+}
+
+#[test]
+fn broker_a_worker_cannot_create_a_desktop() {
+    let mut harness = Harness::new(limits(30, 256, 60, 30, 256), 4, 0);
+    let mut live = start(&mut harness);
+    live.send("desktop");
+    assert_eq!(live.line(), "desktop denied");
+}

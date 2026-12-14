@@ -18,9 +18,9 @@ use windows_sys::Win32::System::SystemServices::JOB_OBJECT_UILIMIT_ALL;
 
 use super::{os_error, raw};
 
-/// What a job limits. Every job also kills its processes when its last handle closes, shows no
-/// error report for a crashed process (no Windows Error Reporting dump of the worker's memory),
-/// and takes away every UI right.
+/// What a job limits. Every job also kills its processes when its last handle closes and shows no
+/// error report for a crashed process (no Windows Error Reporting dump of the worker's memory).
+/// It takes away every UI right too, unless it is `nested` in an outer job that does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JobLimits {
     /// The most processes alive in the job and the jobs nested in it.
@@ -32,9 +32,11 @@ pub struct JobLimits {
     /// The most user-mode CPU time of one process, in 100 ns ticks. Windows checks it only now
     /// and then and counts no kernel time, so it is a backstop behind a poll.
     pub user_time_ticks: Option<i64>,
-    /// The job is created to be nested in another one (the server's). The UI restrictions are
-    /// then left to the outer job, which the nested one inherits: `AssignProcessToJobObject`
-    /// refuses with `ERROR_NOT_SUPPORTED` to nest a job that has UI restrictions of its own.
+    /// The job is created to be nested in another one (the server's) that has the UI restrictions.
+    /// The job then sets none of its own: `AssignProcessToJobObject` refuses with
+    /// `ERROR_NOT_SUPPORTED` to nest a job with UI restrictions in another that has them. The
+    /// outer job's restrictions still bind the nested job's process, though Microsoft's
+    /// documentation does not say so (checked by hand outside a container on Windows 11).
     pub nested: bool,
 }
 
