@@ -36,9 +36,8 @@ Every rule ends with its source:
 | `[C path]` | code or a test in this repository |
 | `[new]` | a rule first stated here; it follows from the others but no earlier source says it |
 
-A rule that names a component a later stage adds (`ConfirmDialog`, `ToastHost`, `Meter`, `InfoTip`,
-`SegmentedControl`: UIX/2) applies as soon as it exists; until then use the nearest existing
-component, never a native control. [Known differences](#known-differences-between-the-plan-and-todays-ui)
+The components the plan added in UIX/2 (`ConfirmDialog`, `ToastHost`, `Meter`, `InfoTip`,
+`SegmentedControl`) exist; a rule that names one applies now. [Known differences](#known-differences-between-the-plan-and-todays-ui)
 lists where today's interface does not yet match a rule.
 
 ## Clients
@@ -265,20 +264,21 @@ above is the rule.
 
 Look in this order before writing markup or CSS for a control: `[P goal 7]` `[07 Theming]`
 
-1. `@imperium/ui` (`packages/ui/src/index.ts`): `ApprovalCard`, `Badge`, `EmptyState`,
-   `Markdown`, `Notice`, `ThinkingBlock`, `ToolCall`, `ToolGroup`, `ToolState`, `WaitLine` today;
-   the plan moves the remaining primitives there and adds `InfoTip`, `SegmentedControl`,
-   `ConfirmDialog`, `Meter` and `ToastHost` (UIX/2).
-2. The desktop primitives (`apps/desktop/src/components`): `Dialog`, `Menu`, `Select`, `Switch`,
-   `Tabs`, `Tooltip`, `Field`, `IconButton`, `Kbd`, `LoadingState`; and the CSS classes
-   `.table`, `.card`, and the button classes `primary`, `ghost`, `danger`, `small`.
+1. `@imperium/ui` (`packages/ui/src/index.ts`): the primitives `Dialog`, `Menu`, `Select`,
+   `Switch`, `Tabs`, `Tooltip`, `Field`, `IconButton`, `Kbd`, `LoadingState`; `ConfirmDialog`
+   (with `useConfirm`), `ToastHost`, `InfoTip`, `SegmentedControl` and `Meter`; and `ApprovalCard`,
+   `Badge`, `EmptyState`, `Markdown`, `Notice`, `ThinkingBlock`, `ToolCall`, `ToolGroup`,
+   `ToolState`, `WaitLine`. The desktop's `components/` re-exports the primitives under their old
+   paths.
+2. The CSS classes `.table`, `.card`, `.row-tool`, `.row-more`, and the button classes `primary`,
+   `ghost`, `danger`, `small`.
 3. Only then a new component.
 
 Rules:
 
 - **Never use** a native `<select>`, `window.alert`, `window.confirm`, or a native `title`
   attribute as the only carrier of information. Use `Select`, a toast or `Notice`, a dialog
-  (`ConfirmDialog` once it exists), and `Tooltip` or `InfoTip` or inline helper text. `[P X1, X2,
+  (`ConfirmDialog`), and `Tooltip` or `InfoTip` or inline helper text. `[P X1, X2,
   goal 4]` `[07 Theming]`
 - **A component takes `className` for layout only**, never colour or size. `[07 Theming]`
 - **Add a component when** the same markup and rules would otherwise exist in two places, or an
@@ -623,21 +623,23 @@ rather than passing it.
 
 ## Known differences between the plan and today's UI
 
-Recorded on 2026-12-14 against the tree with UIX/1 and PH/2 merged. Each row closes in the named
+Recorded on 2026-12-14 against the tree with UIX/1 and PH/2 merged, and updated with UIX/2. Each row closes in the named
 stage; new work follows the rule above, not today's behaviour.
 
 | Area | Today | Rule here | Closes in |
 | --- | --- | --- | --- |
-| Shapes | the tokens have the new radii and 32 px controls, but buttons and chips are not yet pills and components keep their old shapes | pills; the radius table | UIX/2 |
-| Exit transitions | things leave without a transition ([07](07-desktop-ui.md#theming), Motion) | enter and exit | UIX/2 |
-| Hover-revealed controls | a panel's ⋯ menu is invisible until hover ([07](07-desktop-ui.md#quiet-interface-implemented)) | rests at `--opacity-rest` | UIX/2 |
-| Touch | controls take `--touch-min` under `(pointer: coarse)`, but always-visible tools are still keyed on `(hover: none)` | `(pointer: coarse)` | UIX/2 |
-| Native dialogs and titles | `window.alert` / `window.confirm` in `App.tsx`, `ApiSection.tsx`, `exportSession.ts`; information in `title` attributes | none | UIX/2 |
-| Names | *imperium-core*, *imperiumd* and *daemon*; the served phone page says *Approve* / *Decline* ([15](15-mobile-and-remote.md)) | *Imperium Core*; *Allow* / *Deny* | UIX/2, UIX/7 |
-| Approval prompt | a sentence with small buttons; the Approvals panel shows less than the inline prompt | one `ApprovalCard` | UIX/2 to UIX/4 |
+| Shapes | the button variants, chips, icon buttons, the segmented control and the meter are pills; surfaces a later stage restyles keep their old shapes | pills; the radius table | UIX/3 to UIX/6 (each surface) |
+| Exit transitions | things leave without a transition: the shared components unmount when they close, and the Motion rule above does not keep them mounted to animate out ([07](07-desktop-ui.md#theming), Motion); until the owner decides, a component leaves at once | enter and exit | owner question (a presence mechanism, or dropping exit transitions) |
+| Hover-revealed controls | a panel's ⋯ menu and a `.row-more` button rest at `--opacity-rest`; row ⋯ buttons in the rails and panels still use their own hover-only rules | rests at `--opacity-rest` | UIX/3 to UIX/5 (adopt `.row-more`) |
+| Touch | the shared rules and the panel menu are keyed on `(pointer: coarse)`; `sidebar.css`, `models.css` and `panels.css` still key always-visible tools on `(hover: none)` | `(pointer: coarse)` | UIX/3, UIX/5 |
+| Native dialogs and titles | no `window.alert` / `window.confirm` (`test/nativeUi.test.ts`); `title` attributes remain in the views listed in `apps/desktop/test/nativeTitles.known.json`, which may only shrink | none | UIX/3 to UIX/8, per that file |
+| Names | the copy table (`COPY` in `packages/ui/src/copy.ts`) and the `ApprovalCard` say *Imperium Core* and *Allow* / *Deny*; other views still say *imperium-core*, *imperiumd* or *daemon*, and the served phone page says *Approve* / *Decline* ([15](15-mobile-and-remote.md)) | *Imperium Core*; *Allow* / *Deny* | UIX/3 to UIX/7 |
+| Local InfoTip | the model configuration dialog has its own `InfoTip` (`models/ConfigParts.tsx`), and `modelConfig.css`'s `.info-tip-button` rule also reaches the shared one's button once that stylesheet loads | one `InfoTip` | UIX/6 |
+| Local meter | the Resources panel draws its own meter (`ResourcesPanel.tsx`, `.meter` in `panels.css`); the shared one is `.ui-meter` so the two cannot collide | one `Meter` | UIX/5 |
+| Approval prompt | the Approvals panel uses the redesigned `ApprovalCard`; the transcript's permission prompt is still a sentence with small buttons | one `ApprovalCard` | UIX/3, UIX/4 |
 | Composer | a footer row of up to nine controls; a second composer for new sessions; a drawer (`.session-drawer`) between transcript and composer | one docked composer bar with chips; popovers | UIX/4 |
 | Pane gutters | `--pane-gap` exists; the shell does not lay panes out with it yet | 8 px gutters | UIX/3 |
-| Selected rows | a selected row is the wash alone, with no accent bar or medium weight, and it keeps the wash when hovered (`sidebar.css`); no stylesheet reads `--selected-hover`, `--selected-press` or `--state-focus` yet | wash, bar and weight; the selected layers replace the wash | UIX/2 (components), UIX/3 (rails) |
+| Selected rows | the dialog navigation (Settings, the model and environment windows) draws wash, bar and weight with the selected layers; the rails' selected rows are the wash alone and keep it when hovered (`sidebar.css`) | wash, bar and weight; the selected layers replace the wash | UIX/3 (rails) |
 | Tokens defined but unused | `--code-bg`, `--glass-shine`, `--radius-xl` and `--ease-enter` are defined and read by no stylesheet; code blocks still paint `--surface-sunken` | each used as the rules above say | UIX/2 to UIX/4 |
 | Blur cost coverage | measured on one discrete GPU in headless Edge ([07](07-desktop-ui.md#theming), Blur cost); not on an integrated GPU, and not on WebKitGTK, where it is also unverified that `backdrop-filter` renders | the budget holds on every supported web view | UIX/8, or the first Linux check |
 | Phone app | `apps/phone/src/app.css` uses `system-ui` and raw `rem`, and imports neither the token file nor `@imperium/ui` | shared tokens and components | UIX/7 |
@@ -645,8 +647,6 @@ stage; new work follows the rule above, not today's behaviour.
 | Scale screenshots | the matrix covers three sizes, not UI scale; J17 is not automated | 200 % compact and 75 % spacious checked | UIX/8 |
 | axe and WCAG 2.2 | `a11y.ts` runs the 2.0 and 2.1 tags | 2.2 AA; adding `wcag22aa` is a follow-up to UIX/0 | follow-up |
 | Forced colours note | [07](07-desktop-ui.md#accessibility-implemented) says the rules were never run | J18 runs them under emulation; 07's note is stale | UIX/8 |
-| `packages/ui` contents | most primitives are still in `apps/desktop/src/components` | the shared primitives live in `packages/ui` | UIX/2 |
-| Panel title comment | `tokens.css` comments `--fs-lg` as "section and panel titles"; `shell.css` draws panel titles at `--fs-md` | `--fs-md`, as drawn | UIX/2 (the comment) |
 
 Three points where the plan's text differs from the tree, for whoever next edits the plan:
 `--opacity-rest` is 75 %, not the 55 % of finding X7; it says `packages/ui` does not exist (it does, since PH/1b), and it says the command
