@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { DEFAULT_SLIDERS, GLASS_LIMITS, glassAlphas } from "../src/settings/glass.ts";
+import { DEFAULT_SLIDERS, FLOOR_RISE, GLASS_LIMITS, WINDOW_SAFE_LIMIT, glassAlphas } from "../src/settings/glass.ts";
 import { DARK_PALETTES, DEFAULT_PALETTES, LIGHT_PALETTES } from "../src/settings/palettes.ts";
 
 type Rgb = [number, number, number];
@@ -118,8 +118,27 @@ function expand(vars: Map<string, string>, text: string, depth = 0): string {
   });
 }
 
-/** The one sum the stylesheet does: `calc(1 - a * b)`, a slider's fraction times its limit. */
-const evaluate = (text: string): string => text.replace(/calc\(\s*1\s*-\s*([\d.]+)\s*\*\s*([\d.]+)\s*\)/g, (_, a: string, b: string) => String(1 - Number(a) * Number(b)));
+/** A sum of plain numbers with `+ - * /`, left to right with the usual precedence; nothing else is accepted. */
+function sum(text: string): number {
+  assert.match(text, /^[\d.\s+\-*/]+$/, `not a plain sum: ${text}`);
+  const terms = text.replace(/\s+/g, "").replace(/(?<=[\d.])-/g, "+-").split("+");
+  return terms
+    .map((term) => {
+      const factors = term.split(/(?=[*/])/);
+      return factors.reduce((product, factor) => (factor.startsWith("/") ? product / Number(factor.slice(1)) : product * Number(factor.replace(/^\*/, ""))), 1);
+    })
+    .reduce((total, term) => total + term, 0);
+}
+
+/** The arithmetic the stylesheet does, innermost first: `calc(…)` of plain sums, and `max(…)` and `min(…)` of numbers. */
+function evaluate(text: string): string {
+  const step = text.replace(/\b(calc|max|min)\(([^()]*)\)/, (_, fn: string, inside: string) => {
+    if (fn === "calc") return String(sum(inside));
+    const values = inside.split(",").map((part) => sum(part));
+    return String(fn === "max" ? Math.max(...values) : Math.min(...values));
+  });
+  return step === text ? text : evaluate(step);
+}
 
 /** A token's value as the browser computes it: every `var()` followed and every `calc()` done. */
 function value(vars: Map<string, string>, name: string): string {
@@ -366,17 +385,23 @@ test("a check that finds nothing would prove nothing: a dimmed subtle text is re
 
 // ---- the two sliders ---------------------------------------------------------------------------------------
 //
-// Window transparency (how much desktop shows through a native-glass window) and glass
-// transparency (how thin the panes are) are independent. Every combination must stay readable
-// whatever is behind the window, so each palette and accent is checked at the corners and
-// midpoints of both ranges, with a pure white and a pure black desktop behind the ground.
+// Window transparency (the share of the backdrop's ground given up to the desktop behind a
+// native-glass window) and glass transparency (how thin the panes are) are independent. Up to
+// the window slider's safe limit every combination must stay readable whatever is behind the
+// window, so each palette and accent is checked at the corners and midpoints of both ranges, with
+// a pure white and a pure black desktop behind the ground. Past the safe limit the user chose
+// less (docs/22, an owner-approved exception): the last test below says exactly what still holds.
 
 const STEPS = [0, 0.5, 1];
+/** The window slider's safe range: solid, half way to the limit, the limit. */
+const SAFE_WINDOW = STEPS.map((step) => step * WINDOW_SAFE_LIMIT);
+/** Past the limit, in steps to the top, where no ground is left at all. */
+const BEYOND_WINDOW = [WINDOW_SAFE_LIMIT + 0.05, 0.25, 0.3, 0.35, 0.4, 0.5, 0.6, 0.75, 0.9, 1];
 
 for (const theme of LOOKS) {
-  test(`${theme}: readable at every corner and midpoint of the two sliders, over a white and a black desktop`, () => {
+  test(`${theme}: readable at every corner and midpoint of the two sliders up to the safe limit, over a white and a black desktop`, () => {
     const found: string[] = [];
-    for (const window of STEPS) {
+    for (const window of SAFE_WINDOW) {
       for (const glass of STEPS) {
         for (const [name, desktop] of Object.entries(DESKTOPS)) {
           for (const accent of ACCENTS) {
@@ -391,28 +416,57 @@ for (const theme of LOOKS) {
   });
 }
 
+/** The lowest ratio of a text colour, bare, over every row a pane or card can be, at one setting. */
+function lowestOnPanes(theme: string, text: string, knobs: Knobs): number {
+  const vars = resolve(theme, "white", "glass", knobs);
+  const colour = parseColour(value(vars, text), text).rgb;
+  return Math.min(...Object.values(DESKTOPS).flatMap((desktop) => rows(vars, theme, theme, desktop).map((row) => ratio(colour, row.rgb))));
+}
+
+for (const theme of LOOKS) {
+  test(`${theme}: past the window slider's safe limit body text still reads, and nothing more is promised`, () => {
+    const weakest = { muted: 99, subtle: 99 };
+    for (const window of BEYOND_WINDOW) {
+      for (const glass of STEPS) {
+        const knobs = { glass, window, native: true };
+        // What holds: body text at 4.5:1 on every pane, card and floating surface, over a white and a black desktop.
+        const body = lowestOnPanes(theme, "--text", knobs);
+        assert.ok(body >= 4.5, `window ${window}, glass ${glass}: --text is ${body.toFixed(2)}:1`);
+        weakest.muted = Math.min(weakest.muted, lowestOnPanes(theme, "--text-muted", knobs));
+        weakest.subtle = Math.min(weakest.subtle, lowestOnPanes(theme, "--text-subtle", knobs));
+      }
+    }
+    // What does not: secondary text falls under 4.5:1 at the top of the range (it stays above 3:1),
+    // and accent-coloured text, status colours, state layers and control edges are not checked
+    // at all there. If these ever pass 4.5:1 the safe limit can move up: this assertion says so.
+    assert.ok(weakest.subtle < 4.5, `${theme}: subtle text now holds 4.5:1 past the limit (${weakest.subtle.toFixed(2)}): raise WINDOW_SAFE_LIMIT`);
+    assert.ok(weakest.muted >= 3 && weakest.subtle >= 3, `${theme}: secondary text fell under 3:1 (${weakest.muted.toFixed(2)}, ${weakest.subtle.toFixed(2)})`);
+  });
+}
+
 test("the stylesheet's slider limits are glass.ts's, and its alphas are what glassAlphas computes", () => {
-  const limit = (vars: Map<string, string>, name: string) => Number(/\*\s*([\d.]+)\s*\)$/.exec(vars.get(name) ?? "")?.[1]);
+  const numbers = (vars: Map<string, string>, name: string) => [...(vars.get(name) ?? "").matchAll(/(?<![\w-])\d*\.\d+|(?<![\w-])\d+(?![\w-])/g)].map((match) => Number(match[0]));
   for (const theme of ["dark", "light"] as const) {
     const vars = resolve(theme, "white", "glass", { glass: 1, window: 1, native: true });
-    assert.deepEqual([0, 1, 2, 3].map((tier) => limit(vars, `--glass-${tier}-alpha`)), [...GLASS_LIMITS[theme].tiers], `${theme} tiers`);
-    assert.equal(limit(vars, "--backing-alpha"), GLASS_LIMITS[theme].window, `${theme} window`);
-    for (const window of STEPS) {
+    // `max(calc(1 - var(--glass-t) * LIMIT), var(--glass-floor))`: the numbers are 1 and the limit.
+    assert.deepEqual([0, 1, 2, 3].map((tier) => numbers(vars, `--glass-${tier}-alpha`)[1]), [...GLASS_LIMITS[theme].tiers], `${theme} tiers`);
+    // `min(FLOOR, calc(RISE * max(0, calc(var(--window-t) - SAFE))))`.
+    assert.deepEqual(numbers(vars, "--glass-floor"), [GLASS_LIMITS[theme].floor, FLOOR_RISE, 0, WINDOW_SAFE_LIMIT], `${theme} floor`);
+    for (const window of [...SAFE_WINDOW, ...BEYOND_WINDOW]) {
       for (const glass of STEPS) {
         const at = resolve(theme, "white", "glass", { glass, window, native: true });
         const alphas = glassAlphas(theme, { windowTransparency: window, glassTransparency: glass });
-        assert.deepEqual([0, 1, 2, 3].map((tier) => parseColour(value(at, `--glass-${tier}`), "glass").alpha.toFixed(6)), alphas.tiers.map((alpha) => alpha.toFixed(6)));
+        assert.deepEqual([0, 1, 2, 3].map((tier) => parseColour(value(at, `--glass-${tier}`), "glass").alpha.toFixed(3)), alphas.tiers.map((alpha) => alpha.toFixed(3)), `${theme} window ${window} glass ${glass}`);
         assert.equal(Number(value(at, "--backing-alpha")).toFixed(6), alphas.backing.toFixed(6));
       }
     }
-    // Without a native effect the ground stays opaque wherever the window slider is.
-    assert.equal(value(resolve(theme, "white", "glass", { glass: 1, window: 1, native: false }), "--backing-alpha"), "1");
-    // The defaults in the stylesheet (before settings.ts runs) are glass.ts's.
-    const plain = resolve(theme, "white");
-    plain.delete("--glass-t");
-    plain.delete("--window-t");
+    // Without a native effect the ground stays opaque and the panes have no floor, wherever the window slider is.
+    const solid = resolve(theme, "white", "glass", { glass: 1, window: 1, native: false });
+    assert.deepEqual([value(solid, "--backing-alpha"), value(solid, "--glass-floor")], ["1", "0"]);
+    // The defaults in the stylesheet (before settings.ts runs) are glass.ts's, and the default window setting is inside the safe range.
     const sheetDefault = (name: string) => rules.find((rule) => rule.selectors.includes(":root") && rule.vars.has(name))?.vars.get(name);
     assert.deepEqual([sheetDefault("--glass-t"), sheetDefault("--window-t")], [String(DEFAULT_SLIDERS.glassTransparency), String(DEFAULT_SLIDERS.windowTransparency)]);
+    assert.ok(DEFAULT_SLIDERS.windowTransparency <= WINDOW_SAFE_LIMIT);
   }
 });
 

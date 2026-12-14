@@ -61,9 +61,9 @@ test("in a window with a native effect, the window slider lets the desktop throu
     return Boolean(args.enabled);
   });
   await openApp(page);
-  // The defaults: half the allowed window transparency, most of the glass (dark limits 0.16 and 0.64).
+  // The defaults: a tenth of the ground given up (inside the safe 15 %), most of the glass (a rail keeps 1 - 0.8 × 0.64).
   await expect.poll(async () => (await glass(page)).native).toBe("on");
-  expect(await glass(page)).toMatchObject({ glassT: "0.8", windowT: "0.5", backing: 0.92, rail: 0.49, app: 0, body: 0 });
+  expect(await glass(page)).toMatchObject({ glassT: "0.8", windowT: "0.1", backing: 0.9, rail: 0.49, app: 0, body: 0 });
   expect(asked).toEqual([true]);
 
   const settings = await openAppearance(page);
@@ -71,10 +71,21 @@ test("in a window with a native effect, the window slider lets the desktop throu
   const windowSlider = settings.getByRole("slider", { name: "Window transparency" });
   const glassSlider = settings.getByRole("slider", { name: "Glass transparency" });
 
-  // All the way: the clamp. The ground keeps 84 % and a rail 36 %, which the contrast test proves readable.
-  await windowSlider.fill("1");
+  // To the safe limit: the ground keeps 85 % and a rail 36 %, which the contrast test proves readable. No warning yet.
+  const warning = settings.getByText("Above 15%, some text may be hard to read over bright or busy desktops.");
+  await windowSlider.fill("0.15");
   await glassSlider.fill("1");
-  expect(await glass(page)).toMatchObject({ native: "on", backing: 0.84, rail: 0.36 });
+  expect(await glass(page)).toMatchObject({ native: "on", backing: 0.85, rail: 0.36 });
+  await expect(warning).toHaveCount(0);
+
+  // Past it, to the top: the owner lets the user choose this. The warning shows, no ground is left,
+  // and the panes keep the floor (70 %) that holds body text readable, though the glass slider says 36 %.
+  await windowSlider.fill("1");
+  await expect(warning).toBeVisible();
+  expect(await glass(page)).toMatchObject({ native: "on", windowT: "1", backing: 0, rail: 0.7 });
+  await windowSlider.fill("0.2");
+  await expect(warning).toBeVisible();
+  expect(await glass(page)).toMatchObject({ backing: 0.8, rail: 0.36 });
 
   // The window slider alone: at 0 the effect is off and the window is solid; the panes stay as thin.
   await windowSlider.fill("0");
@@ -83,20 +94,21 @@ test("in a window with a native effect, the window slider lets the desktop throu
   expect(asked.at(-1)).toBe(false);
 
   // The glass slider alone: solid panes over a window that lets the desktop through.
-  await windowSlider.fill("0.5");
+  await expect(warning).toHaveCount(0);
+  await windowSlider.fill("0.1");
   await glassSlider.fill("0");
   await expect.poll(async () => (await glass(page)).native).toBe("on");
-  expect(await glass(page)).toMatchObject({ glassT: "0", backing: 0.92, rail: 1, app: 0 });
+  expect(await glass(page)).toMatchObject({ glassT: "0", backing: 0.9, rail: 1, app: 0 });
 
   // Saved, and remembered for the first paint of the next start.
   await page.reload();
   await expect(page.getByRole("banner")).toBeVisible();
   await expect.poll(async () => (await glass(page)).native).toBe("on");
-  expect(await glass(page)).toMatchObject({ glassT: "0", windowT: "0.5", rail: 1 });
-  expect(await page.evaluate(() => [localStorage.getItem("imperium.glass"), localStorage.getItem("imperium.window"), localStorage.getItem("imperium.native")])).toEqual(["0", "0.5", "on"]);
+  expect(await glass(page)).toMatchObject({ glassT: "0", windowT: "0.1", rail: 1 });
+  expect(await page.evaluate(() => [localStorage.getItem("imperium.glass"), localStorage.getItem("imperium.window"), localStorage.getItem("imperium.native")])).toEqual(["0", "0.1", "on"]);
 });
 
-test("reduced transparency makes both solid and turns the native effect off, whatever the sliders say", async ({ page, native }) => {
+test("reduced transparency makes both solid and turns the native effect off, even with the window slider at the top", async ({ page, native }) => {
   const asked: boolean[] = [];
   native.on("window_glass", (args) => {
     asked.push(Boolean(args.enabled));
@@ -104,6 +116,11 @@ test("reduced transparency makes both solid and turns the native effect off, wha
   });
   await openApp(page);
   await expect.poll(async () => (await glass(page)).native).toBe("on");
+  // Past the safe limit, at full transparency: reduced still wins.
+  const settings = await openAppearance(page);
+  await settings.getByRole("slider", { name: "Window transparency" }).fill("1");
+  expect(await glass(page)).toMatchObject({ backing: 0 });
+  await page.keyboard.press("Escape");
   // The operating system asks for more contrast while the app is open (one of the preferences System follows).
   await page.emulateMedia({ contrast: "more" });
   await expect.poll(async () => (await glass(page)).transparency).toBe("reduced");
@@ -113,7 +130,7 @@ test("reduced transparency makes both solid and turns the native effect off, wha
   // And back: the sliders' own values return.
   await page.emulateMedia({ contrast: "no-preference" });
   await expect.poll(async () => (await glass(page)).native).toBe("on");
-  expect(await glass(page)).toMatchObject({ glassT: "0.8", windowT: "0.5", backing: 0.92 });
+  expect(await glass(page)).toMatchObject({ glassT: "0.8", windowT: "1", backing: 0 });
 });
 
 test("a window with no native effect stays solid behind its panes at any window setting", async ({ page }) => {

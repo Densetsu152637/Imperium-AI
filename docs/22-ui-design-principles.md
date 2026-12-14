@@ -18,7 +18,7 @@ theme's palette, panes are translucent tints over it, and only floating surfaces
 behind them: this was decided in the UI touch-up plan (Imperium-Research,
 `docs/imperium-ai/plans/ui-touchup.md`, revision 3, signed off by the owner on 2026-12-13) and
 drawn in its mock-ups (`ui-touchup/` beside the plan). Under it, where the operating system has
-one, the window itself is a native translucent material (Acrylic, else Mica, on Windows 11;
+one, the window itself is a native translucent material (Acrylic or Mica on Windows 11;
 vibrancy on macOS), so the blurred desktop shows through the backdrop's ground: the owner approved
 this native layer on 2026-12-15, after seeing in-app glass alone. Everywhere else, and whenever
 transparency is reduced, the window is solid. The plan lands in stages UIX/0 to UIX/8.
@@ -144,15 +144,30 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
 - **Only tier 3 blurs**, and only tier 3 may have arbitrary content behind it, so it is
   near-opaque (92 % by default, never under 90 %). `[P D3]`
 - **The desktop is arbitrary content too.** Under native glass the backdrop's ground lets some
-  of the desktop through, so every tier is then proved readable over a pure white and a pure
-  black desktop, in every palette, at the corners and midpoints of both sliders
-  (`tokenContrast.test.ts`). The ground always keeps a backing tint (at least 84 % dark, 85 %
-  light): the sliders are clamped there, never left to make text fail. `[new]` (owner decision,
-  2026-12-15) `[C apps/desktop/src/settings/glass.ts]`
-- **Two sliders, independent.** *Window transparency* is how much of the desktop shows through
-  the window; at 0 the native effect is off and the window is solid. *Glass transparency* is how
-  thin the panes are over the backdrop; at 0 they are opaque. Each runs to the most that stays
-  readable, and reduced transparency makes both solid. They reach the stylesheet as two
+  of the desktop through, so every tier is proved readable over a pure white and a pure black
+  desktop, in every palette, at the corners and midpoints of both sliders, **up to the window
+  slider's safe limit** (15 % of the ground given up; `WINDOW_SAFE_LIMIT`). The default is inside
+  it. `[new]` (owner decision, 2026-12-15) `[C apps/desktop/src/settings/glass.ts]`
+- **The one exception to the contrast floors: window transparency past the safe limit.** The
+  owner allows the window slider to go on to 100 %, where none of the ground is left, as the
+  user's own choice (decided 2026-12-15, "allow below AA at the top"). It applies to this slider
+  only, and only on these terms:
+  - the safe limit is marked on the slider, and while the value is past it Settings shows, in
+    words with an icon, that some text may be hard to read over bright or busy desktops;
+  - body text is still held: past the limit tiers 0 to 2 keep a floor of opacity that rises to
+    70 %, so `--text` stays at 4.5:1 and secondary text at 3:1 on every pane, card and floating
+    surface over a white or a black desktop (`tokenContrast.test.ts` asserts both);
+  - nothing else is promised there: secondary text may be under 4.5:1, and accent-coloured text,
+    status colours, state layers and control edges are not checked;
+  - reduced transparency still makes the window solid, whatever the slider says;
+  - no other control may trade contrast for looks on the strength of this. `[new]` (owner
+    decision, 2026-12-15) `[C apps/desktop/test/tokenContrast.test.ts]`
+- **Two sliders, independent.** *Window transparency* is how much of the backdrop's ground is
+  given up to the desktop; at 0 the native effect is off and the window is solid. *Glass
+  transparency* is how thin the panes are over the backdrop; at 0 they are opaque, and its end
+  is the most that stays readable. Up to the safe limit neither touches the other; past it the
+  panes' floor may hold them thicker than the glass slider asks. Reduced transparency makes both
+  solid. They reach the stylesheet as two
   fractions, `--window-t` and `--glass-t`, which `tokens.css` turns into `--backing-alpha` and
   the tiers' alphas: a component never reads a slider. `[new]` (owner decision, 2026-12-15)
 - **Scrolling code blocks, diffs and tables** use opaque `--code-bg` or tier 0, never their own
@@ -189,7 +204,8 @@ with text that the transcript scrolls under.
   `--opacity-faint`, `--opacity-disabled` and `--opacity-rest` for the three allowed opacities.
   `[07 Theming]` `[P D4, X12]`
 - **Contrast floors.** Text and secondary text 4.5:1; focus rings, control edges and meaningful
-  icons 3:1. They hold in dark, light and reduced transparency, in every palette, for every accent, on every opaque
+  icons 3:1 (one owner-approved exception: window transparency past its safe limit, under
+  [surfaces and elevation](#surfaces-and-elevation)). They hold in dark, light and reduced transparency, in every palette, for every accent, on every opaque
   surface and on the worst-case composite of every glass tier, including a row that is selected,
   hovered or pressed. `tokenContrast.test.ts` computes them; a new token or a new surface pairing
   is added to that test in the same pull request. The margins are thin by design, so do not spend
@@ -525,7 +541,9 @@ tagged; the 2.2 floor itself is `[new]` (the plan says WCAG AA, and its checks r
   `tauri.conf.json` repeat each palette's `--bg` and are held together by `boot.test.ts`. A
   change to a `--bg` changes all of them. The window always opens solid, in that `--bg`, and
   becomes native glass only when the page has painted and asks for it, so the desktop is never
-  seen through an unpainted window. `[07 Loading screen and no white flash]`
+  seen through an unpainted window. `tauri.conf.json` gives the window no colour of its own: a
+  build-time colour is repainted under a transparent window on every redraw and would tint the
+  glass. `[07 Loading screen and no white flash]`
 - **Mod frames** are built with opaque token values and the resolved `color-scheme`. `[P D2]`
   `[07 Theming]`
 

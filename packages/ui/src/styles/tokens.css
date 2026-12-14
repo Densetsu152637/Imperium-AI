@@ -198,17 +198,21 @@
   --glass-1: rgb(8 16 38 / var(--glass-1-alpha)); /* panes: the title bar, the rails, a panel's own window */
   --glass-2: rgb(20 39 99 / var(--glass-2-alpha)); /* raised: cards, the queue, permission cards, the composer; sits on a pane, nothing scrolls under it */
   --glass-3: rgb(8 15 36 / var(--glass-3-alpha)); /* floating: menus, popovers, dialogs, sheets, toasts, tooltips */
-  /* How see-through: two fractions the user sets (Settings → Appearance; settings/glass.ts), 0 for
-     solid and 1 for the most that keeps every text readable. --glass-t thins the panes over the
-     backdrop; --window-t, where the window has a native effect (data-native="on"), thins the
-     backdrop's ground so the desktop shows through it. The factors are each theme's limits
-     (GLASS_LIMITS in glass.ts repeats them; test/tokenContrast.test.ts proves the far corner
-     against a white and a black desktop, so the sliders are clamped here and cannot make text fail). */
+  /* How see-through: two fractions the user sets (Settings → Appearance; settings/glass.ts).
+     --glass-t thins the panes over the backdrop: 0 is solid and 1 the most that keeps every text
+     readable, so its factors are each theme's clamp. --window-t, where the window has a native
+     effect (data-native="on"), is the share of the backdrop's ground given up to the desktop:
+     0 is solid and 1 is no ground at all. Up to 0.15 (WINDOW_SAFE_LIMIT) every text stays at
+     its contrast floor over any desktop; above it that is the user's choice (docs/22), and the
+     only thing kept is body text: --glass-floor then rises, so tiers 0 to 2 are never thinner
+     than keeps --text at 4.5:1 (and secondary text at 3:1) over a white or a black desktop. GLASS_LIMITS in glass.ts repeats
+     the numbers, and test/tokenContrast.test.ts proves both ranges. */
   --glass-t: 0.8;
-  --window-t: 0.5;
-  --glass-0-alpha: calc(1 - var(--glass-t) * 0.6);
-  --glass-1-alpha: calc(1 - var(--glass-t) * 0.64);
-  --glass-2-alpha: calc(1 - var(--glass-t) * 0.5);
+  --window-t: 0.1;
+  --glass-floor: 0; /* the least opacity of tiers 0 to 2: 0 unless the window slider is past its safe limit */
+  --glass-0-alpha: max(calc(1 - var(--glass-t) * 0.6), var(--glass-floor));
+  --glass-1-alpha: max(calc(1 - var(--glass-t) * 0.64), var(--glass-floor));
+  --glass-2-alpha: max(calc(1 - var(--glass-t) * 0.5), var(--glass-floor));
   --glass-3-alpha: calc(1 - var(--glass-t) * 0.1);
   --backing-alpha: 1; /* the ground under the backdrop's lights: opaque unless the window is native glass */
   --glass-blur-3: 36px;
@@ -404,9 +408,9 @@
   --glass-1: rgb(255 255 255 / var(--glass-1-alpha));
   --glass-2: rgb(255 255 255 / var(--glass-2-alpha));
   --glass-3: rgb(255 255 255 / var(--glass-3-alpha));
-  --glass-0-alpha: calc(1 - var(--glass-t) * 0.55);
-  --glass-1-alpha: calc(1 - var(--glass-t) * 0.57);
-  --glass-2-alpha: calc(1 - var(--glass-t) * 0.46);
+  --glass-0-alpha: max(calc(1 - var(--glass-t) * 0.55), var(--glass-floor));
+  --glass-1-alpha: max(calc(1 - var(--glass-t) * 0.57), var(--glass-floor));
+  --glass-2-alpha: max(calc(1 - var(--glass-t) * 0.46), var(--glass-floor));
   --glass-3-alpha: calc(1 - var(--glass-t) * 0.1);
   --glass-edge: rgb(255 255 255 / 0.9);
   --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.9);
@@ -534,14 +538,12 @@
 /* Native glass: where the window itself is translucent (Acrylic or Mica on Windows 11, vibrancy
    on macOS; settings.ts sets data-native="on" once the shell says the effect is on), the
    backdrop's ground thins by --window-t and the blurred desktop shows through it, under the
-   lights and the panes. Never fully: the factor is the most a white (dark) or black (light)
-   desktop may show and still leave every text readable. :where keeps reduced transparency on top. */
+   lights and the panes. Past the safe limit (0.15) the panes keep a floor that rises with the
+   slider, 2 for 1, to its full value (0.7) at half way and stays there to the top, where no
+   ground is left. :where keeps reduced transparency on top. */
 :root:where([data-native="on"]) {
-  --backing-alpha: calc(1 - var(--window-t) * 0.16);
-}
-
-:root[data-theme="light"]:where([data-native="on"]) {
-  --backing-alpha: calc(1 - var(--window-t) * 0.15);
+  --backing-alpha: calc(1 - var(--window-t));
+  --glass-floor: min(0.7, calc(2 * max(0, calc(var(--window-t) - 0.15))));
 }
 
 /* Reduced transparency: data-transparency="reduced" on the root (settings.ts sets it from

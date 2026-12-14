@@ -149,6 +149,28 @@
   width: calc(200 * var(--px));
 }
 
+/* A slider whose range goes past a readable limit: a tick on the track at the limit. The thumb's
+   centre travels the track less its own width, so the tick is placed the same way. */
+.settings-row .slider {
+  position: relative;
+}
+
+.settings-row .slider .slider-safe-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--icon) / 2 + var(--slider-safe) * (200 * var(--px) - var(--icon)));
+  width: 2px;
+  border-radius: var(--radius-full);
+  background: var(--border-control);
+  pointer-events: none;
+}
+
+.settings-row .slider-warning {
+  margin-top: var(--sp-2);
+  max-width: var(--settings-control-w);
+}
+
 .settings-row .slider output {
   min-width: calc(56 * var(--px));
   font-size: var(--fs-sm);

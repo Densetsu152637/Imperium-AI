@@ -1,5 +1,6 @@
 // The settings the window shows as plain fields, by section.
 
+import { WINDOW_SAFE_LIMIT } from "./glass";
 import { DARK_PALETTES, LIGHT_PALETTES, paletteOptions } from "./palettes";
 import { ACCENTS, type AppSettings } from "./settings";
 
@@ -8,8 +9,9 @@ type Control =
   | { type: "select"; options: { value: string; label: string }[] }
   // `color` rings the swatch; `fill`, when given, is the picture painted in it (a palette's glow) in place of the flat colour.
   | { type: "swatches"; options: { value: string; label: string; color: string; fill?: string }[] }
-  // `preview`: the row also shows the small picture of the window (GlassPreview).
-  | { type: "slider"; min: number; max: number; step: number; format: (value: number) => string; preview?: boolean };
+  // `preview`: the row also shows the small picture of the window (GlassPreview). `safeMax`: the
+  // slider goes on past this value, which is marked on its track, and `warning` shows while it is past it.
+  | { type: "slider"; min: number; max: number; step: number; format: (value: number) => string; preview?: boolean; safeMax?: number; warning?: string };
 
 export type Field = { key: keyof AppSettings; section: string; label: string; description: string; control: Control };
 
@@ -74,9 +76,16 @@ export const FIELDS: Field[] = [
     key: "windowTransparency",
     section: "appearance",
     label: "Window transparency",
-    description:
-      "How much of the desktop shows, blurred, through the window. At 0% the window is solid. Needs Windows 11 or macOS; elsewhere the window stays solid. 100% is the most that keeps text readable over any desktop.",
-    control: { type: "slider", min: 0, max: 1, step: 0.05, format: percent },
+    description: `How much of the desktop shows, blurred, through the window. At 0% the window is solid. Up to the mark at ${percent(WINDOW_SAFE_LIMIT)} every text keeps its contrast over any desktop; past it that is your choice. Needs Windows 11 or macOS; elsewhere the window stays solid.`,
+    control: {
+      type: "slider",
+      min: 0,
+      max: 1,
+      step: 0.05,
+      format: percent,
+      safeMax: WINDOW_SAFE_LIMIT,
+      warning: `Above ${percent(WINDOW_SAFE_LIMIT)}, some text may be hard to read over bright or busy desktops.`,
+    },
   },
   {
     key: "glassTransparency",
