@@ -162,7 +162,7 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
   - reduced transparency still makes the window solid, whatever the slider says;
   - no other control may trade contrast for looks on the strength of this. `[new]` (owner
     decision, 2026-12-15) `[C apps/desktop/test/tokenContrast.test.ts]`
-- **Two sliders, independent.** *Window transparency* is how much of the backdrop's ground is
+- **Two sliders, independent up to the safe limit.** *Window transparency* is how much of the backdrop's ground is
   given up to the desktop; at 0 the native effect is off and the window is solid. *Glass
   transparency* is how thin the panes are over the backdrop; at 0 they are opaque, and its end
   is the most that stays readable. Up to the safe limit neither touches the other; past it the

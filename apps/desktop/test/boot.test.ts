@@ -23,6 +23,7 @@ import {
   type SplashTimers,
 } from "../src/shared/boot.ts";
 import { DARK_PALETTES, DEFAULT_PALETTES, LIGHT_PALETTES } from "../src/settings/palettes.ts";
+import { readTokens } from "./tokensSource.ts";
 
 function fixture() {
   const timers: { id: number; ms: number; run: () => void; live: boolean }[] = [];
@@ -116,7 +117,7 @@ test("dismissing after the fallback has already fired is a no-op", () => {
 
 test("every palette's background agrees across the CSS, TypeScript, and Rust copies, and the loading screen's accent is the palette's", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8").toLowerCase();
-  const styles = read("../../../packages/ui/src/styles/tokens.css");
+  const styles = readTokens().toLowerCase();
   const bootCss = read("../public/boot.css");
   const mainRs = read("../src-tauri/src/main.rs");
   const config = read("../src-tauri/tauri.conf.json");

@@ -13,6 +13,7 @@ import { test } from "node:test";
 
 import { DEFAULT_SLIDERS, FLOOR_RISE, GLASS_LIMITS, WINDOW_SAFE_LIMIT, glassAlphas } from "../src/settings/glass.ts";
 import { DARK_PALETTES, DEFAULT_PALETTES, LIGHT_PALETTES } from "../src/settings/palettes.ts";
+import { readTokens } from "./tokensSource.ts";
 
 type Rgb = [number, number, number];
 type Colour = { rgb: Rgb; alpha: number };
@@ -22,7 +23,7 @@ type State = { theme: string; accent: string; transparency: string; dark: string
 type Knobs = { glass: number; window: number; native: boolean };
 const DEFAULT_KNOBS: Knobs = { glass: DEFAULT_SLIDERS.glassTransparency, window: DEFAULT_SLIDERS.windowTransparency, native: false };
 
-const css = readFileSync(new URL("../../../packages/ui/src/styles/tokens.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+const css = readTokens().replace(/\/\*[\s\S]*?\*\//g, "");
 
 /** The stylesheet with its at-rule blocks taken out, and those blocks by their prelude (`@media (…)`). */
 function splitAtRules(text: string): { top: string; blocks: { prelude: string; body: string }[] } {
