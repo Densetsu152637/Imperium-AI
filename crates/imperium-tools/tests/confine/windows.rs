@@ -300,12 +300,34 @@ fn the_allowed_root_is_readable_and_the_temporary_folder_writable() {
             "allowed",
             "{prefix}root"
         );
+        let temp = value(report, &format!("{prefix}temp"));
         assert_eq!(
-            value(report, &format!("{prefix}temp")),
+            temp,
             "allowed",
-            "{prefix}temp"
+            "{prefix}temp: {:?}\n{}",
+            report.get(&format!("{prefix}temp.error")),
+            temp_acls()
         );
     }
+}
+
+/// The access lists of the container's `AC` and `AC\Temp` folders, as `icacls` prints them, for
+/// a failure message.
+fn temp_acls() -> String {
+    let Ok(container) = AppContainer::open_or_create(CAS_CONTAINER) else {
+        return "the container cannot be opened".to_owned();
+    };
+    let Ok(folder) = container.folder() else {
+        return "the container has no folder".to_owned();
+    };
+    let ac = folder.join("AC");
+    [ac.clone(), ac.join("Temp")]
+        .iter()
+        .map(|path| match Command::new("icacls").arg(path).output() {
+            Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+            Err(error) => format!("icacls {}: {error}", path.display()),
+        })
+        .collect()
 }
 
 #[test]

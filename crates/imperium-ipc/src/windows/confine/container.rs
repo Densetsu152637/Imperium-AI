@@ -114,7 +114,8 @@ impl AppContainer {
         Ok(read_wide(text, &owned))
     }
 
-    /// The profile's own folder (`%LOCALAPPDATA%\Packages\<name>`).
+    /// The container's own folder, `%LOCALAPPDATA%\Packages\<name>\AC` (what
+    /// `GetAppContainerFolderPath` returns): the profile's folder the container can write.
     pub fn folder(&self) -> io::Result<PathBuf> {
         let sid = self.sid_string()?;
         let wide_sid = wide(OsStr::new(&sid))?;
@@ -129,12 +130,32 @@ impl AppContainer {
         Ok(PathBuf::from(text))
     }
 
-    /// The container's own temporary folder (`AC\Temp` in its profile folder), created when
-    /// missing. The container can write there and nowhere else.
+    /// The container's own temporary folder (`Temp` in [`folder`](Self::folder), so
+    /// `Packages\<name>\AC\Temp`), created when missing. The container can write there and
+    /// nowhere else outside its own folder.
     pub fn temp_folder(&self) -> io::Result<PathBuf> {
-        let temp = self.folder()?.join("AC").join("Temp");
+        let temp = self.folder()?.join("Temp");
         std::fs::create_dir_all(&temp)?;
         Ok(temp)
+    }
+
+    /// The `%LOCALAPPDATA%` the container's folder is under (its folder without
+    /// `Packages\<name>\AC`). An AppContainer launch takes `LOCALAPPDATA` from the environment
+    /// it is given and points it, `TEMP` and `TMP` at `LOCALAPPDATA\Packages\<name>\AC` and its
+    /// `Temp`, so this is the value to give for the container to get its own folders.
+    pub fn local_app_data(&self) -> io::Result<PathBuf> {
+        let folder = self.folder()?;
+        let names: Vec<&OsStr> = folder.iter().rev().take(3).collect();
+        let shaped = names.len() == 3
+            && names[0].eq_ignore_ascii_case("AC")
+            && names[2].eq_ignore_ascii_case("Packages");
+        match folder.ancestors().nth(3) {
+            Some(local) if shaped => Ok(local.to_path_buf()),
+            _ => Err(io::Error::other(format!(
+                "the AppContainer folder {} is not under Packages\\<name>\\AC",
+                folder.display()
+            ))),
+        }
     }
 }
 

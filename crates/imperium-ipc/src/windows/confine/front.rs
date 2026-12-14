@@ -72,7 +72,8 @@ fn minimal_environment(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| io::Error::other("SystemRoot is not set"))?;
     let temp = container.temp_folder()?;
-    let package = container.folder()?;
+    let own = container.folder()?;
+    let local = container.local_app_data()?;
     let folder = program
         .parent()
         .ok_or_else(|| io::Error::other("the program has no folder"))?;
@@ -81,11 +82,13 @@ fn minimal_environment(
         ("PATH".into(), owned(folder)),
         ("LANG".into(), "C.UTF-8".into()),
         ("SYSTEMROOT".into(), system_root),
-        // The container's own folders: Windows rewrites these five to them, and fails the launch
-        // when one is missing, so they are given (with no value of the user's).
-        ("APPDATA".into(), owned(&package.join("AC"))),
-        ("LOCALAPPDATA".into(), owned(&package.join("AC"))),
-        ("USERPROFILE".into(), owned(&package)),
+        // The container's own folders. A launch fails when one of these five is missing. Windows
+        // rewrites `LOCALAPPDATA` to `<LOCALAPPDATA>\Packages\<name>\AC` (from the value given,
+        // so it is given the folder that holds `Packages`) and `TEMP` and `TMP` to its `Temp`;
+        // `APPDATA` and `USERPROFILE` stay as given, so they name the container's own folder.
+        ("APPDATA".into(), owned(&own)),
+        ("LOCALAPPDATA".into(), owned(&local)),
+        ("USERPROFILE".into(), owned(&own)),
         ("TEMP".into(), owned(&temp)),
         ("TMP".into(), owned(&temp)),
     ])

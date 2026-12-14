@@ -244,6 +244,18 @@ mod windows {
         value.split_once('=').unwrap_or((value, ""))
     }
 
+    /// A file attempt's `name=outcome` line and, when it was refused, a `name.error` line with
+    /// the OS error code and the path it was made on, so a refusal says why and where.
+    fn file<T>(lines: &mut Vec<String>, name: &str, path: &str, result: std::io::Result<T>) {
+        lines.push(format!("{name}={}", outcome(result.as_ref())));
+        if let Err(error) = result {
+            let code = error
+                .raw_os_error()
+                .map_or_else(|| format!("{:?}", error.kind()), |code| code.to_string());
+            lines.push(format!("{name}.error={code}:{path}"));
+        }
+    }
+
     pub(super) fn main() -> ExitCode {
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         // The launcher: the program the daemon starts (`imperium-core`) in the real product.
@@ -422,24 +434,23 @@ mod windows {
             let Some(value) = iter.next() else { break };
             let (name, target) = split(value);
             match flag.as_str() {
-                "--read" => lines.push(format!("{name}={}", outcome(std::fs::read(target)))),
+                "--read" => file(&mut lines, name, target, std::fs::read(target)),
                 "--write" => {
                     let target = match std::env::var("TEMP") {
                         Ok(temp) => target.replace("@TEMP", &temp),
                         Err(_) => target.to_owned(),
                     };
-                    lines.push(format!("{name}={}", outcome(std::fs::write(target, b"x"))));
+                    let result = std::fs::write(&target, b"x");
+                    file(&mut lines, name, &target, result);
                 }
                 "--connect" => lines.push(format!("{name}={}", connect(target))),
-                "--pipe" => lines.push(format!(
-                    "{name}={}",
-                    outcome(
-                        std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .open(target)
-                    )
-                )),
+                "--pipe" => {
+                    let result = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(target);
+                    file(&mut lines, name, target, result);
+                }
                 "--exec" => lines.push(format!("{name}={}", exec(target))),
                 // `@FRONT` is the front's own PID, filled in when the front hands the attempt to
                 // its worker; the front itself skips it.

@@ -112,8 +112,9 @@ const ATTRIBUTES: u32 = 4;
 /// Starts the program in the AppContainer, detached from any console (a console would start a
 /// `conhost` process, which the jobs' process limits refuse: the process would then die with
 /// `STATUS_DLL_INIT_FAILED`). The environment must hold `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`
-/// and `USERPROFILE`: an AppContainer launch rewrites them to the container's own folders and
-/// fails with `ERROR_ENVVAR_NOT_FOUND` without them.
+/// and `USERPROFILE`: an AppContainer launch fails with `ERROR_ENVVAR_NOT_FOUND` without them,
+/// and rewrites `LOCALAPPDATA`, `TEMP` and `TMP` to the container's own folders under the
+/// `LOCALAPPDATA` it is given.
 ///
 /// Starts the program in the AppContainer. The process starts with no capability, in `spec.jobs`
 /// from its first instruction, unable to create processes, with only the handles of `spec.stdio`

@@ -78,12 +78,13 @@ fn limits(cpu: u32, memory: u32, wall: u32, warm_cpu: u32, warm_memory: u32) -> 
 /// What an AppContainer launch needs: the system folder and the container's own folders.
 fn minimal_env() -> Vec<(OsString, OsString)> {
     let fixture = fixture();
-    let package = fixture.container.folder().unwrap();
+    let own = fixture.container.folder().unwrap();
+    let local = fixture.container.local_app_data().unwrap();
     vec![
         ("SYSTEMROOT".into(), std::env::var_os("SystemRoot").unwrap()),
-        ("APPDATA".into(), package.join("AC").into_os_string()),
-        ("LOCALAPPDATA".into(), package.join("AC").into_os_string()),
-        ("USERPROFILE".into(), package.into_os_string()),
+        ("APPDATA".into(), own.clone().into_os_string()),
+        ("LOCALAPPDATA".into(), local.into_os_string()),
+        ("USERPROFILE".into(), own.into_os_string()),
         ("TEMP".into(), fixture.temp.clone().into_os_string()),
         ("TMP".into(), fixture.temp.clone().into_os_string()),
     ]
