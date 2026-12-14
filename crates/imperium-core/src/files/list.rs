@@ -97,6 +97,26 @@ fn read_ignore(dir: &Dir, relative: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Whether `path` is absolute and names a local file the plain way (a drive or a rooted path),
+/// never a network share, device or pipe path, which resolving would open.
+fn is_local_absolute(path: &Path) -> bool {
+    use std::path::Component;
+    let mut parts = path.components();
+    match parts.next() {
+        #[cfg(windows)]
+        Some(Component::Prefix(prefix)) => {
+            matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            ) && matches!(parts.next(), Some(Component::RootDir))
+        }
+        #[cfg(not(windows))]
+        Some(Component::Prefix(_)) => false,
+        Some(Component::RootDir) => cfg!(not(windows)),
+        _ => false,
+    }
+}
+
 /// Whether the link `name` in `target` leaves the root, or cannot be shown to stay inside it.
 ///
 /// A held directory refuses an absolute link target (a Windows junction is one) however
@@ -112,10 +132,12 @@ fn leaves_root(target: &Dir, name: &str, root: Option<&Path>) -> bool {
         // shown to lie under the root.
         Err(_) => {
             let Some(root) = root else { return true };
-            let Ok(destination) = target.read_link(name) else {
+            let Ok(destination) = target.read_link_contents(name) else {
                 return true;
             };
-            if !destination.is_absolute() {
+            // Only a plain drive or rooted path is opened to resolve it: a UNC or device
+            // path chosen by whoever made the link could reach out over the network.
+            if !is_local_absolute(&destination) {
                 return true;
             }
             !std::fs::canonicalize(&destination).is_ok_and(|found| found.starts_with(root))

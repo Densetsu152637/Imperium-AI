@@ -828,6 +828,31 @@ async fn an_absolute_link_is_inside_only_when_it_resolves_under_the_root() {
     let _ = fs::remove_dir_all(&sibling);
 }
 
+/// A link whose target is a network share path is marked outside, and resolving it is never
+/// tried (that could reach out over SMB).
+#[cfg(windows)]
+#[tokio::test]
+async fn a_link_to_a_network_share_is_marked_outside() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    if !link_dir(
+        Path::new(r"\imperium-test-host.invalid\share"),
+        &project.join("unc"),
+    ) {
+        eprintln!("skipped: no link could be made on this runner");
+        return;
+    }
+    let listed = daemon
+        .files_list(list_params(&session, None))
+        .await
+        .unwrap();
+    let unc = listed.entries.iter().find(|e| e.name == "unc").unwrap();
+    assert!(unc.link_outside);
+    unlink_dir(&project.join("unc"));
+}
+
 /// A FIFO lists as `other`.
 #[cfg(unix)]
 #[tokio::test]
