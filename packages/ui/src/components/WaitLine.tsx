@@ -57,7 +57,7 @@ export function WaitLine({ view, compact = false, stopShortcut, modelAliases, ..
       <LoaderCircle className="wait-spinner" aria-hidden="true" />
       {view.model ? (
         // The model the wait is about: a tooltip on the text, which the keyboard can reach.
-        <Tooltip text={`Model: ${modelLabel(view.model, modelAliases)}`}>
+        <Tooltip text={`Model: ${modelLabel(view.model, modelAliases)}`} tapToShow>
           <span className="wait-text" tabIndex={0}>
             {view.text}
           </span>

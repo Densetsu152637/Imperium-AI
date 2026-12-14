@@ -880,6 +880,11 @@ input[type="checkbox"]:disabled {
   outline-offset: 2px;
 }
 
+/* A badge's explanation is visually hidden text inside it: the badge keeps it in its own box. */
+.badge:has(> .visually-hidden) {
+  position: relative;
+}
+
 /* ---- Focusable text with a tooltip (a badge or wait line that explains itself) ---- */
 .badge[tabindex]:focus-visible,
 .wait-text[tabindex]:focus-visible {
@@ -977,31 +982,31 @@ input[type="checkbox"]:disabled {
   background: var(--surface-raised-hover);
 }
 
-/* ---- Meter: label and reading over a track; the fill's tone follows the thresholds ---- */
-.meter {
+/* ---- Meter (.ui-meter, namespaced so a view's own .meter cannot collide): label and reading over a track; the fill's tone follows the thresholds ---- */
+.ui-meter {
   display: flex;
   flex-direction: column;
   gap: var(--sp-1);
   min-width: 0;
 }
 
-.meter-head {
+.ui-meter-head {
   display: flex;
   justify-content: space-between;
   gap: var(--sp-2);
   font-size: var(--fs-sm);
 }
 
-.meter-label {
+.ui-meter-label {
   color: var(--text);
 }
 
-.meter-value {
+.ui-meter-value {
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.meter-track {
+.ui-meter-track {
   display: block;
   height: calc(6 * var(--px));
   overflow: hidden;
@@ -1010,20 +1015,21 @@ input[type="checkbox"]:disabled {
   border-radius: var(--radius-full);
 }
 
-.meter-fill {
+/* The fill is the full track scaled to the reading, so a change animates a transform only. */
+.ui-meter-fill {
   display: block;
   height: 100%;
-  inline-size: calc(var(--meter-fill) * 100%);
   background: var(--text-muted);
-  border-radius: var(--radius-full);
-  transition: inline-size var(--dur-base) var(--ease-standard);
+  transform: scaleX(var(--meter-fill));
+  transform-origin: left center;
+  transition: transform var(--dur-base) var(--ease-standard);
 }
 
-.meter.tone-warn .meter-fill {
+.ui-meter.tone-warn .ui-meter-fill {
   background: var(--warn);
 }
 
-.meter.tone-danger .meter-fill {
+.ui-meter.tone-danger .ui-meter-fill {
   background: var(--danger);
 }
 

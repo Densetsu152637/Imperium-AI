@@ -40,11 +40,15 @@ test("the wait line's model is a tooltip the keyboard reaches, not a native titl
   assert.match(render(ui.WaitLine, { view: { text: "Waiting", since: 0, model: null, action: null }, stopShortcut: "Ctrl+." }), /<span class="wait-text">Waiting<\/span>/);
 });
 
-test("a badge's title is a tooltip on a focusable badge, never a native title", () => {
+test("a badge's title is in the page as hidden text and a tooltip, never a native title", () => {
   const html = render(ui.Badge, { title: "More about it", children: "x" });
   assert.ok(!html.includes("title="));
-  assert.match(html, /class="badge tone-neutral" tabindex="0"/);
+  assert.match(html, /class="badge tone-neutral" tabindex="0">x<span class="visually-hidden"> \(More about it\)<\/span>/);
   assert.ok(!render(ui.Badge, { children: "x" }).includes("tabindex"));
+  // Inside a button it is no second tab stop; its text joins the button's name.
+  const inside = render(ui.Badge, { title: "More about it", focusable: false, children: "x" });
+  assert.ok(!inside.includes("tabindex"));
+  assert.ok(inside.includes("More about it"));
 });
 
 test("the segmented control is a radio group with one tab stop", () => {
@@ -67,7 +71,7 @@ test("the segmented control is a radio group with one tab stop", () => {
 test("the meter states its value, bounds and reading in words", () => {
   const html = render(ui.Meter, { label: "Memory", value: 15, max: 16, valueText: "15 of 16 GB", high: 12, danger: 15 });
   assert.match(html, /role="meter" aria-label="Memory" aria-valuenow="15" aria-valuemin="0" aria-valuemax="16" aria-valuetext="15 of 16 GB"/);
-  assert.match(html, /class="meter tone-danger"/);
+  assert.match(html, /class="ui-meter tone-danger"/);
   assert.equal(ui.meterTone(5, { high: 12, danger: 15 }), "neutral");
   assert.equal(ui.meterTone(12, { high: 12, danger: 15 }), "warn");
   assert.equal(ui.meterFraction(20, 0, 16), 1);
@@ -89,7 +93,7 @@ test("the info tip is a disclosure button, closed until pressed", () => {
   assert.ok(!html.includes("Capped sessions ask first."));
 });
 
-test("a failure toast is an alert and the rest are status messages, each with a dismiss button", () => {
+test("a failure toast is an alert; the rest are announced by the list's live region; each has a dismiss button", () => {
   const html = render(ui.ToastHost, {
     toasts: [
       { id: "a", tone: "danger", title: "Could not send" },
@@ -98,8 +102,9 @@ test("a failure toast is an alert and the rest are status messages, each with a 
     onDismiss: noop,
   });
   assert.match(html, /<section class="toast-host" aria-label="Notifications">/);
+  assert.match(html, /<div class="toast-list" aria-live="polite" aria-relevant="additions text">/);
   assert.equal(html.match(/role="alert"/g)?.length, 1);
-  assert.equal(html.match(/role="status"/g)?.length, 1);
+  assert.equal(html.match(/role="status"/g), null);
   assert.equal(html.match(/aria-label="Dismiss"/g)?.length, 2);
 });
 

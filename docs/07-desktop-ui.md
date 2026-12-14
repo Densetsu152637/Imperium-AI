@@ -1003,14 +1003,17 @@ a render test in `packages/ui/test/components.test.ts`.
   when that would be covered). A failed action with no place of its own (a send, a rename, an
   export, a subagent call) is a danger toast titled with what failed (*Could not send the
   message*) and the error's own words; so are GitHub automation failures. A failure is
-  `role="alert"`, anything else `role="status"`; each has *Dismiss* and at most one action, and
-  leaves after 15 s, a time that stops while the pointer is on it or focus is in it.
+  `role="alert"` and stays until dismissed, as the alert it replaces did; any other toast is
+  announced by the stack's polite live region, which is in the page before anything arrives, and
+  leaves after 15 s, a time that stops while the pointer is on it or focus is in it. Each has
+  *Dismiss* and at most one action.
 - **InfoTip** is a small ⓘ button that opens a floating note beside it, for an explanation that
   used to live in a native `title`: a disclosure (`aria-expanded`) whose note is a non-modal
-  dialog that takes focus, stays until dismissed and closes on Esc (focus returns to the button),
-  a press outside or Tab moving away. **Meter** is a measurement in a range (`role="meter"` with
-  its value text): a label and the reading in words over a track whose fill takes the warning
-  tone past `high` and the danger tone past `danger`.
+  dialog that takes focus, stays until dismissed and closes on Esc or Tab (focus returns to the
+  button, so a dialog's focus trap holds) or a press outside. **Meter** is a measurement in a
+  range (`role="meter"` with its value text, classes `ui-meter*`): a label and the reading in
+  words over a track whose fill takes the warning tone past `high` and the danger tone past
+  `danger`.
 - **ApprovalCard** is the one card for a decision the user is asked for, in a transcript, the
   Approvals panel and the phone: who asks, what (the exact command or text in a code well), its
   scope, *Details*, then *Allow* and *Deny*, with the "always" choices one step away under
@@ -1021,8 +1024,10 @@ a render test in `packages/ui/test/components.test.ts`.
   classes. **Badge** has the tones neutral, accent, ok, warn and danger; **EmptyState**,
   **LoadingState** (a spinner shown after 300 ms, so fast loads do not flash) and **Notice**
   (`info`, `ok`, `warn`, `danger`, with an icon; failures are `role="alert"`) replace bare
-  paragraphs; **Kbd** draws a key chord. A Badge's `title` is a **Tooltip**, not a native title:
-  a badge with one joins the Tab order so the keyboard reaches it. The waiting status line's
+  paragraphs; **Kbd** draws a key chord. A Badge's `title` is never a native title: it is
+  visually hidden text inside the badge (read in browse mode, and part of a button's name when
+  the badge sits in one) and a **Tooltip** on hover, keyboard focus and a tap. A badge with one
+  joins the Tab order, unless it sits in a control (`focusable={false}`). The waiting status line's
   model and its *Stop* explanation are tooltips too.
 - **Names (the copy table, `COPY` in `packages/ui/src/copy.ts`):** the background service is
   *Imperium Core* (not imperium-core, imperiumd or daemon); a permission or approval decision is
@@ -1039,9 +1044,9 @@ when they open downward (one that opens above its trigger only fades); tooltips 
 over `--dur-fast`; sheets slide in over `--dur-base` and dialogs rise in over `--dur-slow`; folding
 a panel and the chevron that turns with it use `--dur-base`; hover and press colour changes use
 `--dur-fast` with `--ease-standard`; dialogs, toasts and info tips enter with `--ease-enter`.
-Things appear with an animation and leave without one: an exit animation would need the
-component to stay mounted after it closes, which docs/22 rules out (a component is never kept
-mounted just to animate out). With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
+Things appear with an animation and leave without one: the shared components unmount when they
+close, and docs/22 does not keep a component mounted just to animate out, so exit transitions
+await an owner decision (a presence mechanism, or dropping them). With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
 motion, which sets `.reduce-motion` on the root; a mod frame gets the same class on its root,
 so the nursery stops roaming for either; the class is applied when the frame is built, like the tokens) `base.css` turns off every animation and
 transition and smooth scrolling, so nothing moves and elements settle in their final state at

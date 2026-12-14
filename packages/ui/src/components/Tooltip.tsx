@@ -17,11 +17,17 @@ const LEAVE_DELAY_MS = 120;
 export function Tooltip({
   text,
   describe = true,
+  tapToShow = false,
   children,
 }: {
   text: ReactNode;
   /** Link the tooltip to the element with aria-describedby. Off when the text only repeats the element's accessible name. */
   describe?: boolean;
+  /**
+   * A tap with a finger shows it (and a tap anywhere else hides it): for static text such as a
+   * badge, which a touch screen otherwise has no way to reach. Off for controls, where a tap acts.
+   */
+  tapToShow?: boolean;
   /** The one element the tooltip is for. */
   children: ReactElement<{ "aria-describedby"?: string }>;
 }) {
@@ -65,12 +71,16 @@ export function Tooltip({
     document.addEventListener("keydown", onKey, true);
     window.addEventListener("scroll", hide, true);
     window.addEventListener("resize", hide);
+    // A tap elsewhere hides a tooltip a tap showed.
+    const onOutside = (event: PointerEvent) => !anchor.current?.contains(event.target as Node) && hide();
+    if (tapToShow) document.addEventListener("pointerdown", onOutside, true);
     return () => {
+      document.removeEventListener("pointerdown", onOutside, true);
       document.removeEventListener("keydown", onKey, true);
       window.removeEventListener("scroll", hide, true);
       window.removeEventListener("resize", hide);
     };
-  }, [open, hide]);
+  }, [open, hide, tapToShow]);
 
   const described = open && describe ? [children.props["aria-describedby"], id].filter(Boolean).join(" ") : children.props["aria-describedby"];
 
@@ -81,7 +91,7 @@ export function Tooltip({
         className="tooltip-anchor"
         onPointerEnter={(event) => event.pointerType !== "touch" && showAfter(HOVER_DELAY_MS)}
         onPointerLeave={() => hideAfter(LEAVE_DELAY_MS)}
-        onPointerDown={hide}
+        onPointerDown={(event) => (tapToShow && event.pointerType === "touch" ? (clear(), setOpen(!open)) : hide())}
         // Focus from the keyboard shows it at once; focus from a click does not.
         onFocus={(event) => event.target instanceof Element && event.target.matches(":focus-visible") && (clear(), setOpen(true))}
         onBlur={hide}

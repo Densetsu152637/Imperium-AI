@@ -2,8 +2,8 @@
 // that used to live only in a native `title` (what a badge means, why a limit applies). It is a
 // WAI-ARIA disclosure: the button says `aria-expanded` and points at the note with `aria-controls`;
 // the note is a non-modal dialog named after the button, which takes focus when it opens so a
-// screen reader reads it. It stays until dismissed: Esc (focus returns to the button), the button
-// again, a press outside it, or Tab moving focus out of it.
+// screen reader reads it. It stays until dismissed: Esc or Tab (focus returns to the button, so a
+// dialog's focus trap holds), the button again, or a press outside it.
 
 import { Info } from "lucide-react";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -90,6 +90,13 @@ export function InfoTip({
             className="info-tip"
             style={position ?? { left: 0, top: 0, visibility: "hidden" }}
             onKeyDown={(event) => {
+              // The note sits at the end of the body: Tab out of it would leave a modal dialog the
+              // tip is in, so Tab closes it and focus goes back to its button.
+              if (event.key === "Tab") {
+                event.preventDefault();
+                close(true);
+                return;
+              }
               if (event.key !== "Escape") return;
               // Handled here, so a dialog the tip sits in stays open.
               event.stopPropagation();

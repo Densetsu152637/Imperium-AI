@@ -57,16 +57,16 @@ export function Meter({
       aria-valuemin={min}
       aria-valuemax={max}
       aria-valuetext={valueText}
-      className={`meter tone-${tone}${className ? ` ${className}` : ""}`}
+      className={`ui-meter tone-${tone}${className ? ` ${className}` : ""}`}
     >
       {showLabel && (
-        <span className="meter-head">
-          <span className="meter-label">{label}</span>
-          <span className="meter-value">{valueText}</span>
+        <span className="ui-meter-head">
+          <span className="ui-meter-label">{label}</span>
+          <span className="ui-meter-value">{valueText}</span>
         </span>
       )}
-      <span className="meter-track">
-        <span className="meter-fill" style={fill} />
+      <span className="ui-meter-track">
+        <span className="ui-meter-fill" style={fill} />
       </span>
     </div>
   );

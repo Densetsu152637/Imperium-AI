@@ -1,9 +1,10 @@
 // The one place transient messages appear: a stack of toasts in the window's corner, for a failed
 // action that has no place of its own (a send refused, an export that failed, an automation that
-// broke) and for a confirmation that needs no answer. Each toast is a `Notice`, so a failure is
-// `role="alert"` and the rest `role="status"`. A toast leaves by itself after its time, which stops
-// while the pointer is on it or focus is in it (WCAG 2.2.1), or when dismissed. It may offer one
-// action (Retry, Open settings). Text only, never markup from elsewhere.
+// broke) and for a confirmation that needs no answer. Each toast is a `Notice`. A failure is
+// `role="alert"` and stays until dismissed, as the browser alert it replaces did; the rest are
+// announced by the list, a polite live region that is in the page before anything arrives, and
+// leave by themselves after their time, which stops while the pointer is on one or focus is in it
+// (WCAG 2.2.1). A toast may offer one action (Retry, Open settings). Text only, never markup.
 
 import { X } from "lucide-react";
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
@@ -23,7 +24,7 @@ export type Toast = {
   body?: string;
   /** At most one next step. */
   action?: { label: string; onSelect: () => void };
-  /** How long it stays; null keeps it until dismissed. */
+  /** How long it stays; null keeps it until dismissed. A failure (`danger`) stays unless this says otherwise. */
   durationMs?: number | null;
 };
 
@@ -48,7 +49,7 @@ export function ToastHost({
 }) {
   return (
     <section className={`toast-host${className ? ` ${className}` : ""}`} aria-label={label} style={style}>
-      <div className="toast-list">
+      <div className="toast-list" aria-live="polite" aria-relevant="additions text">
         {toasts.map((toast) => (
           <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} />
         ))}
@@ -59,7 +60,8 @@ export function ToastHost({
 }
 
 function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string) => void }) {
-  const duration = toast.durationMs === undefined ? TOAST_SHOWN_MS : toast.durationMs;
+  const tone = toast.tone ?? "info";
+  const duration = toast.durationMs === undefined ? (tone === "danger" ? null : TOAST_SHOWN_MS) : toast.durationMs;
   const [held, setHeld] = useState({ pointer: false, focus: false });
   // Time left, kept across pauses so a held toast does not start its full time again.
   const left = useRef(duration ?? 0);
@@ -86,7 +88,8 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string)
       onBlur={(event) => !event.currentTarget.contains(event.relatedTarget as Node | null) && setHeld((h) => ({ ...h, focus: false }))}
     >
       <Notice
-        tone={toast.tone ?? "info"}
+        tone={tone}
+        announce={tone === "danger"}
         title={toast.title}
         action={
           <>

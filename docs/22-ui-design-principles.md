@@ -629,11 +629,13 @@ stage; new work follows the rule above, not today's behaviour.
 | Area | Today | Rule here | Closes in |
 | --- | --- | --- | --- |
 | Shapes | the button variants, chips, icon buttons, the segmented control and the meter are pills; surfaces a later stage restyles keep their old shapes | pills; the radius table | UIX/3 to UIX/6 (each surface) |
-| Exit transitions | things leave without a transition: the shared components unmount when they close, and the Motion rule above does not keep them mounted to animate out ([07](07-desktop-ui.md#theming), Motion) | enter and exit | open: needs a presence mechanism, or the row is dropped (UIX/8) |
+| Exit transitions | things leave without a transition: the shared components unmount when they close, and the Motion rule above does not keep them mounted to animate out ([07](07-desktop-ui.md#theming), Motion); until the owner decides, a component leaves at once | enter and exit | owner question (a presence mechanism, or dropping exit transitions) |
 | Hover-revealed controls | a panel's ⋯ menu and a `.row-more` button rest at `--opacity-rest`; row ⋯ buttons in the rails and panels still use their own hover-only rules | rests at `--opacity-rest` | UIX/3 to UIX/5 (adopt `.row-more`) |
 | Touch | the shared rules and the panel menu are keyed on `(pointer: coarse)`; `sidebar.css`, `models.css` and `panels.css` still key always-visible tools on `(hover: none)` | `(pointer: coarse)` | UIX/3, UIX/5 |
 | Native dialogs and titles | no `window.alert` / `window.confirm` (`test/nativeUi.test.ts`); `title` attributes remain in the views listed in `apps/desktop/test/nativeTitles.known.json`, which may only shrink | none | UIX/3 to UIX/8, per that file |
 | Names | the copy table (`COPY` in `packages/ui/src/copy.ts`) and the `ApprovalCard` say *Imperium Core* and *Allow* / *Deny*; other views still say *imperium-core*, *imperiumd* or *daemon*, and the served phone page says *Approve* / *Decline* ([15](15-mobile-and-remote.md)) | *Imperium Core*; *Allow* / *Deny* | UIX/3 to UIX/7 |
+| Local InfoTip | the model configuration dialog has its own `InfoTip` (`models/ConfigParts.tsx`), and `modelConfig.css`'s `.info-tip-button` rule also reaches the shared one's button once that stylesheet loads | one `InfoTip` | UIX/6 |
+| Local meter | the Resources panel draws its own meter (`ResourcesPanel.tsx`, `.meter` in `panels.css`); the shared one is `.ui-meter` so the two cannot collide | one `Meter` | UIX/5 |
 | Approval prompt | the Approvals panel uses the redesigned `ApprovalCard`; the transcript's permission prompt is still a sentence with small buttons | one `ApprovalCard` | UIX/3, UIX/4 |
 | Composer | a footer row of up to nine controls; a second composer for new sessions; a drawer (`.session-drawer`) between transcript and composer | one docked composer bar with chips; popovers | UIX/4 |
 | Pane gutters | `--pane-gap` exists; the shell does not lay panes out with it yet | 8 px gutters | UIX/3 |
