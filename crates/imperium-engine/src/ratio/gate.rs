@@ -430,11 +430,19 @@ pub(super) async fn run_gated(
     let mut run = std::pin::pin!(run);
     // The call is polled first, so one that starts at once is running before a token that has
     // already fired is looked at.
+    // At the deadline or the bound, a call that has not started is withdrawn first: a pending
+    // approval is taken back (`PermissionWithdrawn`), and a later answer never starts it.
     tokio::select! {
         biased;
         out = &mut run => return Ok(out),
-        () = sleep_until(deadline) => return Err(timeout("deadline")),
-        () = sleep_until(bound) => return Err(timeout("bound")),
+        () = sleep_until(deadline) => {
+            gate.withdraw();
+            return Err(timeout("deadline"));
+        }
+        () = sleep_until(bound) => {
+            gate.withdraw();
+            return Err(timeout("bound"));
+        }
         () = cancel.cancelled(), if !in_defer => {}
     }
     if gate.withdraw() {

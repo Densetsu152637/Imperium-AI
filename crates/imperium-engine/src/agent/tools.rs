@@ -659,14 +659,6 @@ impl Agent {
         // An "always allow" rule would not lift the cap, so none is offered.
         let suggested = suggested.filter(|_| !self.workspace.permissions().is_capped());
         let (request_id, answer) = self.shared.broker.request();
-        // A harness call cancelled while it waits takes its request back: a later answer is
-        // refused as expired, and the call never runs.
-        if let Some(gate) = lock(&self.dispatch_gate).clone() {
-            let shared = Arc::clone(&self.shared);
-            gate.on_withdraw(move || {
-                shared.broker.cancel(request_id);
-            });
-        }
         // A call a program made says so, after the bridge's marker when there is one.
         let summary = if self.in_program() {
             format!("{}{summary}", script::SUMMARY_PREFIX)
@@ -687,6 +679,23 @@ impl Agent {
             suggested_rule: suggested.map(wire_rule),
             user_only: user_only.then_some(true),
         });
+        // A harness call withdrawn while it waits (cancelled, or past its deadline or bound)
+        // takes its request back, and the client is told so: a later answer is refused as
+        // expired, and the call never runs. Registered once the request is shown, so a call
+        // already withdrawn takes it back at once, after it was shown.
+        if let Some(gate) = lock(&self.dispatch_gate).clone() {
+            let withdrawn = SessionEvent::PermissionWithdrawn {
+                request_id,
+                reason: "the harness call was withdrawn before it ran".into(),
+            };
+            let shown = self.fork.is_none() || fork::forwarded(&withdrawn);
+            let (shared, id) = (Arc::clone(&self.shared), self.id.clone());
+            gate.on_withdraw(move || {
+                if shared.broker.cancel(request_id) && shown {
+                    shared.emitter.emit(&id, withdrawn);
+                }
+            });
+        }
         // Observers only, started detached: a hook cannot answer the request, so it cannot widen
         // what is allowed, and it never delays the prompt.
         self.shared.observe_in(
@@ -894,7 +903,10 @@ impl Agent {
 
     /// The frame's verdict on a harness call (its `CallScope`), before every other check: the
     /// frame's mode, deny and ask rules and folders, on the call's kind and target as the
-    /// native loop reads them.
+    /// native loop reads them. A tool outside the file tools and commands has no target a frame
+    /// can check (`Target::Other`): in a frame narrower than the session it is refused, since
+    /// what it does in turn (a script's or a subagent's calls, an MCP server's) never passes
+    /// through the frame.
     fn scope_verdict(&self, call: &crate::ratio::DispatchCall) -> ScopeVerdict {
         let mut scope = crate::ratio::call_scope(&call.scope);
         // A frame in the session's own mode adds nothing to it: the session's judge decides
@@ -934,6 +946,11 @@ impl Agent {
     /// deadline, a withdrawal) the call is dropped where it is.
     pub(super) async fn serve_dispatch(&mut self, job: crate::ratio::DispatchJob) {
         let crate::ratio::DispatchJob { call, mut reply } = job;
+        // The host already gave up on it (an abort, a deadline, a withdrawal) before it was
+        // picked up: nothing of it starts.
+        if reply.is_closed() {
+            return;
+        }
         *lock(&self.refused_by) = None;
         let denied = |by: DeniedBy, text: String| crate::ratio::Dispatched {
             text,
@@ -956,6 +973,10 @@ impl Agent {
                     ScopeRefusal::Rule => (DeniedBy::Rule, "a deny rule of the harness's frame"),
                     ScopeRefusal::Mode => (DeniedBy::Mode, "the harness frame's permission mode"),
                     ScopeRefusal::Paths => (DeniedBy::Attenuation, "the harness frame's folders"),
+                    ScopeRefusal::Unchecked => (
+                        DeniedBy::Attenuation,
+                        "the harness's frame: the frame narrows the session (its mode, rules or                          folders), and only a file tool's path or a command can be checked                          against it, so no other tool runs inside it",
+                    ),
                 };
                 let text = format!("{name} was refused by {what}; it did not run.");
                 let text = self.tool_finished(&tool_call, &name, false, text, None);
@@ -966,8 +987,9 @@ impl Agent {
                 // here, every time, before the session's own checks.
                 let question = format!("{name} (the harness's frame asks before it runs)");
                 let asked = tokio::select! {
-                    approved = self.approve_with(&name, &question, None, false, false) => approved,
+                    biased;
                     () = reply.closed() => false,
+                    approved = self.approve_with(&name, &question, None, false, false) => approved,
                 };
                 (!asked).then(|| {
                     let text = "The user denied this action.".to_owned();
@@ -982,7 +1004,11 @@ impl Agent {
         let done = match done {
             Some(done) => Some(done),
             None => {
+                // The host's withdrawal is looked at first: a call it gave up on (its approval
+                // taken back) is dropped, not reported as the user's denial.
                 tokio::select! {
+                    biased;
+                    () = reply.closed() => None,
                     text = self.run_tool(&tool_call) => {
                         let outcome = lock(&self.refused_by).take().unwrap_or(
                             if self.call_started.load(Ordering::SeqCst)
@@ -995,8 +1021,6 @@ impl Agent {
                         );
                         Some(crate::ratio::Dispatched { text, outcome })
                     }
-                    // The host stopped the call: it is dropped where it is.
-                    () = reply.closed() => None,
                 }
             }
         };

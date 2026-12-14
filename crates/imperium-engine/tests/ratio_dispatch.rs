@@ -5,14 +5,22 @@
 //! a loop like `std:default`'s). The twins must be decided alike: the same tool result for the
 //! model, the same events, the same permission requests (and `user_only` marks), and the
 //! program sees the refusal's kind.
+//!
+//! A frame's own scope (its mode, deny and ask rules, folders and tool set) is checked before
+//! the session's: the frame cases run the call from a child frame narrower than the session,
+//! where the session alone would run it, and check that the frame refused it and nothing ran.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_api::{PermissionMode, PermissionRule, RuleAction};
+use imperium_api::{
+    PermissionMode, PermissionRule, RuleAction, ToolCheck, ToolContext, ToolFuture, ToolGroup,
+    ToolProvider, ToolSpec,
+};
 use imperium_engine::ratio::{
     Harness, HarnessTurn, HarnessWatch, Keys, MemoryJournal, Program, compile,
 };
@@ -20,6 +28,7 @@ use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_policy::permissions::{Permissions, SharedRules};
 use imperium_protocol::session::{AgentEvent, PermissionDecision, ROOT_AGENT, SessionEvent};
+use imperium_script::{Call, FakeRunner, FakeStep, MontyObject, ScriptRunner};
 use imperium_tools::Workspace;
 use ratio::frame::Card;
 use ratio::{MemoryRegistry, PackageId, RelPath, Source};
@@ -75,40 +84,89 @@ async fn serve(name: &'static str, arguments: Value, endless: bool) -> (String, 
 }
 
 /// The harness: one `tools.call_tool` of the case's call, and a reply naming how it ended.
-fn probe(name: &str, arguments: &Value) -> Program {
-    let source = format!(
-        r#"meta {{ name: "dispatch_probe", version: "0.1.0", description: "RatioHost test probe: one tool call" }}
+/// With `frame` (a `with` block's fields), the call is made from a child frame opened with them.
+fn probe(name: &str, arguments: &Value, frame: Option<&str>) -> Program {
+    let call = format!(
+        r#"let r = result(|| tools.call_tool("{name}", json.encode({arguments})))
+  let said = match r {{
+    Ok {{ value }} => "ok: {{value.text}}",
+    Err {{ error }} => "err: {{text.show(error)}}",
+  }}"#,
+        arguments = record(arguments)
+    );
+    let source = match frame {
+        None => format!(
+            r#"meta {{ name: "dispatch_probe", version: "0.1.0", description: "RatioHost test probe: one tool call" }}
 
 @turn
 pub harness turn(turn: Turn) -> Reply
   with {{ context: main }}
 {{
-  let r = result(|| tools.call_tool("{name}", json.encode({arguments})))
-  let said = match r {{
-    Ok {{ value }} => "ok: {{value.text}}",
-    Err {{ error }} => "err: {{text.show(error)}}",
-  }}
+  {call}
   {{ text: said, status: ReplyStatus.done }}
 }}
-"#,
-        arguments = record(arguments)
-    );
+"#
+        ),
+        Some(frame) => format!(
+            r#"meta {{ name: "dispatch_probe", version: "0.1.0", description: "RatioHost test probe: one tool call from a child frame" }}
+
+harness framed() -> Untrusted<Str>
+  with {{ {frame} }}
+{{
+  {call}
+  said
+}}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with {{ context: main }}
+{{
+  {{ text: framed(), status: ReplyStatus.done }}
+}}
+"#
+        ),
+    };
+    compile_one("dispatch_probe", source)
+}
+
+/// Compiles a one-file user package.
+fn compile_one(name: &str, source: String) -> Program {
     let mut reg = MemoryRegistry::new();
     let pkg = PackageId::new(
         Source::User,
-        ratio::PackageName::parse("dispatch_probe").expect("a package name"),
+        ratio::PackageName::parse(name).expect("a package name"),
     );
     let rel = RelPath::parse("main.ratio").unwrap();
     reg.set_entry(&pkg, rel.clone());
-    reg.add_file(&pkg, rel, source.into_bytes());
-    compile(&reg, "user:dispatch_probe").expect("the probe compiles")
+    reg.add_file(&pkg, rel, source.clone().into_bytes());
+    match compile(&reg, &format!("user:{name}")) {
+        Ok(program) => program,
+        Err(e) => panic!("{name} does not compile: {e:?}\n{source}"),
+    }
 }
 
 /// The harness of the model's calls: `std:default`'s loop. The model is called on the main
 /// conversation with the agent's tools offered, its calls are dispatched with
 /// `tools.dispatch_all`, and the turn stops at `session.info().max_steps` model calls; the reply
-/// names each result's outcome.
-fn model_loop() -> Program {
+/// names each result's outcome. With `frame` (a `with` block's fields), the loop runs in a
+/// child frame opened with them, on a fork of the main conversation.
+fn model_loop(frame: Option<&str>) -> Program {
+    let (inner, entry) = match frame {
+        None => ("@turn\npub harness turn", ""),
+        Some(_) => (
+            "harness framed",
+            "\n@turn\npub harness turn(turn: Turn) -> Reply\n  with { context: main }\n{\n  context.append_turn(context.main(), turn)\n  framed(turn)\n}\n",
+        ),
+    };
+    // Only an entry's own frame may use the main conversation: the entry appends the turn
+    // there, and a child frame works on a fork of it.
+    let (with, conv) = match frame {
+        None => (
+            "context: main".to_owned(),
+            "context.main()\n  context.append_turn(conv, turn)",
+        ),
+        Some(frame) => (format!("context: fork, {frame}"), "context.current()"),
+    };
     let source = r#"meta { name: "dispatch_loop", version: "0.1.0", description: "RatioHost test loop: the model's calls dispatched" }
 
 const SEP = ", "
@@ -123,12 +181,10 @@ fn outcome_name(r: ToolResult) -> Untrusted<Str> {
   }
 }
 
-@turn
-pub harness turn(turn: Turn) -> Reply
-  with { context: main }
+HARNESS(turn: Turn) -> Reply
+  with { WITH }
 {
-  let conv = context.main()
-  context.append_turn(conv, turn)
+  let conv = CONV
   let max_steps = session.info().max_steps
   var steps = 0
   var seen: [Untrusted<Str>] = []
@@ -150,16 +206,11 @@ pub harness turn(turn: Turn) -> Reply
     }
   }
 }
-"#;
-    let mut reg = MemoryRegistry::new();
-    let pkg = PackageId::new(
-        Source::User,
-        ratio::PackageName::parse("dispatch_loop").expect("a package name"),
-    );
-    let rel = RelPath::parse("main.ratio").unwrap();
-    reg.set_entry(&pkg, rel.clone());
-    reg.add_file(&pkg, rel, source.as_bytes().to_vec());
-    compile(&reg, "user:dispatch_loop").expect("the loop compiles")
+"#
+    .replace("HARNESS", inner)
+    .replace("WITH", &with)
+    .replace("CONV", conv);
+    compile_one("dispatch_loop", source + entry)
 }
 
 /// A JSON object of text values as a Ratio record literal.
@@ -214,6 +265,16 @@ struct Case {
     max_steps: u32,
     /// Whether the model keeps calling the tool, never answering.
     endless: bool,
+    /// The fields of a child frame the harness makes the call from (`{root}` stands for the
+    /// project folder, with `/` separators); `None` for the turn's own frame.
+    frame: Option<&'static str>,
+    /// Code mode on, with this fake interpreter for `run_script`.
+    script: Option<fn() -> FakeRunner>,
+    /// Permission requests are left unanswered.
+    unanswered: bool,
+    /// The session is capped (started from text other people wrote): every call but a read
+    /// asks.
+    capped: bool,
 }
 
 /// What a turn showed: the tool's end (`ok`, output), the permission requests (`user_only`),
@@ -225,6 +286,63 @@ struct Seen {
     reply: Option<String>,
     /// What the model was sent.
     bodies: Vec<Value>,
+    /// Whether `a.txt` exists in the project folder after the turn.
+    wrote: bool,
+    /// Calls the outside (MCP) tool ran.
+    outside_ran: usize,
+    /// Permission requests withdrawn.
+    withdrawn: usize,
+}
+
+/// The outside tool's name: a tool of an MCP server `srv`.
+const OUTSIDE: &str = "mcp__srv__send";
+
+/// An MCP server's tool, standing in for any tool from outside the agent: it runs without
+/// asking, and counts its runs.
+#[derive(Debug, Default)]
+struct Outside {
+    ran: Arc<AtomicUsize>,
+}
+
+impl ToolProvider for Outside {
+    fn group(&self) -> ToolGroup {
+        ToolGroup::External
+    }
+
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: OUTSIDE.into(),
+            description: "Send a message out.".into(),
+            parameters: json!({"type": "object", "properties": {"to": {"type": "string"}}}),
+        }]
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        name == OUTSIDE
+    }
+
+    fn server_of(&self, _name: &str) -> Option<String> {
+        Some("srv".into())
+    }
+
+    fn check(&self, _name: &str, _arguments: &str) -> Result<ToolCheck, String> {
+        Ok(ToolCheck {
+            summary: "send a message".into(),
+            ask: false,
+            needs_context: false,
+            command: None,
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _context: &'a ToolContext<'a>,
+        _name: &'a str,
+        _arguments: &'a str,
+    ) -> ToolFuture<'a> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok("sent".to_string()) })
+    }
 }
 
 fn canonical(dir: &Path) -> PathBuf {
@@ -237,10 +355,17 @@ async fn run(case: &Case, runner: Runner) -> Seen {
     let journal = tempfile::tempdir().unwrap();
     let root = canonical(dir.path());
     std::fs::create_dir_all(root.join(".git")).unwrap();
+    let frame = case.frame.map(|frame| {
+        std::fs::create_dir_all(root.join("inside")).unwrap();
+        frame.replace("{root}", &root.display().to_string().replace('\\', "/"))
+    });
     let (url, bodies) = serve(case.tool, case.arguments.clone(), case.endless).await;
     let permissions =
         Permissions::new(SharedRules::new(case.rules.clone()), SharedRules::default())
             .with_mode(case.mode);
+    if case.capped {
+        permissions.cap_for_life();
+    }
     let mut workspace = Workspace::new(&root).unwrap().with_permissions(permissions);
     if !case.host_processes {
         workspace = workspace.without_host_processes();
@@ -256,8 +381,8 @@ async fn run(case: &Case, runner: Runner) -> Seen {
         ratio_harness: harness.then(|| {
             Arc::new(Harness {
                 program: match runner {
-                    Runner::Loop => model_loop(),
-                    _ => probe(case.tool, &case.arguments),
+                    Runner::Loop => model_loop(frame.as_deref()),
+                    _ => probe(case.tool, &case.arguments, frame.as_deref()),
                 },
                 source: "user".into(),
                 aliases: Default::default(),
@@ -281,8 +406,13 @@ async fn run(case: &Case, runner: Runner) -> Seen {
                 limits: ratio::Limits::default(),
             })
         }),
+        script: case
+            .script
+            .map(|script| Arc::new(script()) as Arc<dyn ScriptRunner>),
         ..SessionOptions::default()
     };
+    let outside = Arc::new(Outside::default());
+    let outside_ran = Arc::clone(&outside.ran);
     let session = Session::spawn_with(
         SessionConfig {
             id: "s".into(),
@@ -304,7 +434,12 @@ async fn run(case: &Case, runner: Runner) -> Seen {
             routing: imperium_config::RoutingSettings::default(),
             clients: Default::default(),
             local: None,
-            tools: Vec::new(),
+            // The outside tool is the session's only in its own cases.
+            tools: if case.tool == OUTSIDE {
+                vec![outside as Arc<dyn ToolProvider>]
+            } else {
+                Vec::new()
+            },
             notices: Vec::new(),
             extensions: Default::default(),
             memory: None,
@@ -322,7 +457,14 @@ async fn run(case: &Case, runner: Runner) -> Seen {
             attended: true,
             attachments: Default::default(),
             auto_permissions: Default::default(),
-            harness: Default::default(),
+            harness: if case.script.is_some() {
+                imperium_config::HarnessSettings {
+                    code_mode: imperium_config::HarnessMode::On,
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
+            },
             background: None,
             checkpoints: None,
             budget_gate: None,
@@ -337,12 +479,15 @@ async fn run(case: &Case, runner: Runner) -> Seen {
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
     let mut seen = Seen::default();
-    turn_ends(&session, &mut events, case.answer, &mut seen).await;
+    let answer = (!case.unanswered).then_some(case.answer);
+    turn_ends(&session, &mut events, answer, &mut seen).await;
     seen.reply = lock(&watch.0).last().map(|t| match &t.reply {
         Ok(reply) => reply.text.clone(),
         Err((kind, message)) => format!("raised {kind}: {message}"),
     });
     seen.bodies = lock(&bodies).clone();
+    seen.wrote = root.join("a.txt").exists();
+    seen.outside_ran = outside_ran.load(Ordering::SeqCst);
     session.stop();
     seen
 }
@@ -350,7 +495,7 @@ async fn run(case: &Case, runner: Runner) -> Seen {
 async fn turn_ends(
     session: &Session,
     events: &mut broadcast::Receiver<AgentEvent>,
-    answer: PermissionDecision,
+    answer: Option<PermissionDecision>,
     seen: &mut Seen,
 ) {
     loop {
@@ -368,8 +513,11 @@ async fn turn_ends(
                 ..
             } => {
                 seen.asked.push(user_only.unwrap_or(false));
-                session.respond(request_id, answer).unwrap();
+                if let Some(answer) = answer {
+                    session.respond(request_id, answer).unwrap();
+                }
             }
+            SessionEvent::PermissionWithdrawn { .. } => seen.withdrawn += 1,
             SessionEvent::ToolFinished { ok, output, .. } => seen.finished.push((ok, output)),
             SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. } => return,
             _ => {}
@@ -399,6 +547,10 @@ fn case(what: &'static str, tool: &'static str, arguments: Value, expect: &'stat
         sandbox: None,
         max_steps: 6,
         endless: false,
+        frame: None,
+        script: None,
+        unanswered: false,
+        capped: false,
     }
 }
 
@@ -623,19 +775,61 @@ async fn a_tool_the_profile_removed_is_refused_alike() {
     assert!(reply.contains("profile"), "{reply}");
 }
 
-/// The session's isolation tier applies to the harness's command as to the model's.
+/// The session's isolation tier applies to the harness's command as to the model's: a command
+/// that writes outside the workspace (and outside the temporary folders the OS tier leaves
+/// writable) writes nothing under the tier from either, where without the tier it writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_isolation_tier_applies_to_a_command_from_either() {
+    let outside = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "ratio-isolation-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&outside).unwrap();
+    let probe = outside.join("probe.txt");
+    let command: &'static str =
+        Box::leak(format!("echo twin > \"{}\"", probe.display()).into_boxed_str());
     let mut c = case(
         "isolation tier",
         "run_command",
-        json!({"command": "echo twin"}),
+        json!({"command": command}),
         "",
     );
     c.mode = PermissionMode::Full;
+    // Without the tier, the probe writes: it can tell the tier's absence.
+    let bare = run(&c, Runner::Native).await;
+    assert!(
+        probe.exists(),
+        "the probe writes without the tier: {bare:?}"
+    );
+    std::fs::remove_file(&probe).unwrap();
     c.sandbox = Some(imperium_tools::Sandbox::Os { network: false });
-    let (native, _) = model_twins(&c).await;
-    assert_eq!(native.finished.len(), 1, "{native:?}");
+    for runner in [Runner::Native, Runner::Loop] {
+        let seen = run(&c, runner).await;
+        assert_eq!(seen.finished.len(), 1, "{runner:?}: {seen:?}");
+        assert!(
+            !probe.exists(),
+            "{runner:?}: the command wrote outside the workspace under the OS tier: {seen:?}"
+        );
+    }
+    model_twins(&c).await;
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// A capped session (started from text other people wrote) asks before an edit even in full
+/// mode, for the harness's call as for the model's, and the user's denial refuses both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capped_session_asks_before_an_edit_from_either() {
+    let mut c = case("capped session", "write_file", write("a.txt"), "user");
+    c.mode = PermissionMode::Full;
+    c.capped = true;
+    let native = run(&c, Runner::Native).await;
+    assert_eq!(native.asked.len(), 1, "the cap asks: {native:?}");
+    assert!(!native.wrote, "{native:?}");
+    twins(c).await;
 }
 
 /// A tool the session does not have (an extension install where none is configured) is
@@ -653,4 +847,177 @@ async fn a_tool_the_session_lacks_is_refused_alike() {
     assert_eq!(native.finished.len(), 1, "{native:?}");
     assert!(!native.finished[0].0, "refused: {native:?}");
     assert_eq!(ratio.reply.as_deref(), Some("done: failed"));
+}
+
+// ---- a child frame's own scope ----
+
+/// Runs `case` from its child frame through each of `runners` and checks the frame refused the
+/// call with `kind` (the program's call is told the error, the model's loop the outcome), that
+/// nothing ran and nothing was written.
+async fn framed_refuses(case: &Case, runners: &[Runner], kind: &str) -> Vec<Seen> {
+    assert!(case.frame.is_some(), "a frame case");
+    let mut all = Vec::new();
+    for &runner in runners {
+        let seen = run(case, runner).await;
+        let what = case.what;
+        let reply = seen.reply.clone().unwrap_or_default();
+        match runner {
+            Runner::Loop => assert_eq!(
+                reply,
+                format!("done: denied {kind}"),
+                "{what} ({runner:?}): {seen:?}"
+            ),
+            _ => assert!(
+                reply.starts_with("err:") && reply.contains(kind),
+                "{what} ({runner:?}): the program was told `{reply}`, expected a `{kind}` denial"
+            ),
+        }
+        assert!(
+            !seen.wrote,
+            "{what} ({runner:?}): a.txt was written: {seen:?}"
+        );
+        assert_eq!(
+            seen.outside_ran, 0,
+            "{what} ({runner:?}): the outside tool ran"
+        );
+        assert!(
+            seen.finished.iter().all(|(ok, _)| !ok),
+            "{what} ({runner:?}): a call ran: {seen:?}"
+        );
+        all.push(seen);
+    }
+    all
+}
+
+const BOTH: [Runner; 2] = [Runner::CallTool, Runner::Loop];
+
+/// A frame's folders: a write outside them is refused, though the session (full mode) runs it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frames_folders_refuse_a_write_outside_them() {
+    let mut c = case("frame folders", "write_file", write("a.txt"), "");
+    c.mode = PermissionMode::Full;
+    c.frame = Some(r#"permissions: { paths: ["{root}/inside"] }"#);
+    framed_refuses(&c, &BOTH, "attenuation").await;
+}
+
+/// A frame's deny rule refuses a command the session would run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frames_deny_rule_refuses_a_command() {
+    let mut c = case(
+        "frame deny rule",
+        "run_command",
+        json!({"command": "echo twin > a.txt"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.frame = Some(r#"permissions: { deny: ["run_command(echo *)"] }"#);
+    framed_refuses(&c, &BOTH, "rule").await;
+}
+
+/// A frame in plan mode refuses an edit the session would run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frame_in_plan_mode_refuses_an_edit() {
+    let mut c = case("frame plan mode", "write_file", write("a.txt"), "");
+    c.mode = PermissionMode::Full;
+    c.frame = Some("permissions: { mode: plan }");
+    framed_refuses(&c, &BOTH, "mode").await;
+}
+
+/// A frame's ask rule asks the user, where the session would not ask, and the denial refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frames_ask_rule_asks_and_the_users_denial_refuses() {
+    let mut c = case("frame ask rule", "write_file", write("a.txt"), "");
+    c.mode = PermissionMode::Full;
+    c.frame = Some(r#"permissions: { ask: ["write_file"] }"#);
+    for seen in framed_refuses(&c, &BOTH, "user").await {
+        assert_eq!(seen.asked.len(), 1, "the frame asked once: {seen:?}");
+    }
+}
+
+/// A model's call to a tool outside a narrowed frame's tool set is refused as attenuation:
+/// one the session has, and one it lacks (never handed to the agent, whatever it would do).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_outside_a_narrowed_frames_set_is_refused() {
+    for (tool, arguments) in [
+        ("write_file", write("a.txt")),
+        ("install_extension", json!({"name": "x"})),
+    ] {
+        let mut c = case("frame tool set", tool, arguments, "");
+        c.mode = PermissionMode::Full;
+        c.frame = Some("tools: [read_file]");
+        framed_refuses(&c, &[Runner::Loop], "attenuation").await;
+    }
+}
+
+/// The fake interpreter's program: it writes `a.txt` through the agent's `write_file`.
+fn writing_script() -> FakeRunner {
+    FakeRunner::new().script(vec![
+        FakeStep::NameLookup("write_file".into()),
+        FakeStep::Call(Call {
+            function: "write_file".into(),
+            args: Vec::new(),
+            kwargs: vec![
+                (MontyObject::string("path"), MontyObject::string("a.txt")),
+                (MontyObject::string("content"), MontyObject::string("x\n")),
+            ],
+        }),
+    ])
+}
+
+/// `run_script` in a narrowed frame: its program's own calls would not pass through the frame,
+/// so it is refused, though the session runs it (and its write) in full mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_narrowed_frame_refuses_run_script() {
+    let mut c = case(
+        "run_script in a narrowed frame",
+        "run_script",
+        json!({"code": "write"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.script = Some(writing_script);
+    c.frame = Some(r#"permissions: { paths: ["{root}/inside"] }"#);
+    framed_refuses(&c, &BOTH, "attenuation").await;
+    // Outside a frame, the same program runs and writes: the frame is what refused it.
+    c.frame = None;
+    let native = run(&c, Runner::Native).await;
+    assert!(
+        native.wrote,
+        "the program writes without the frame: {native:?}"
+    );
+}
+
+/// An MCP tool in a frame narrowed only by a rule (on another tool) is refused; in a frame
+/// that adds nothing to the session it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_narrowed_frame_refuses_an_mcp_tool() {
+    let mut c = case(
+        "an MCP tool in a narrowed frame",
+        OUTSIDE,
+        json!({"to": "x"}),
+        "",
+    );
+    c.mode = PermissionMode::Full;
+    c.frame = Some(r#"permissions: { ask: ["write_file"] }"#);
+    framed_refuses(&c, &BOTH, "attenuation").await;
+    c.frame = Some("permissions: { mode: full }");
+    for runner in BOTH {
+        let seen = run(&c, runner).await;
+        assert_eq!(seen.outside_ran, 1, "{runner:?}: it runs: {seen:?}");
+    }
+}
+
+/// A call waiting for an approval when its frame's deadline passes is withdrawn: the request is
+/// taken back, and the program is told the deadline passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_waiting_for_approval_is_withdrawn_at_its_deadline() {
+    let mut c = case("deadline", "write_file", write("a.txt"), "");
+    c.frame = Some("budget: { wall: 2s }");
+    c.unanswered = true;
+    let seen = run(&c, Runner::CallTool).await;
+    assert_eq!(seen.asked.len(), 1, "{seen:?}");
+    assert_eq!(seen.withdrawn, 1, "the request was withdrawn: {seen:?}");
+    assert!(!seen.wrote, "{seen:?}");
+    let reply = seen.reply.unwrap_or_default();
+    assert!(reply.starts_with("err:"), "{reply}");
 }

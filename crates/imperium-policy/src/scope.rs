@@ -7,6 +7,11 @@
 //! that the session would refuse: an allow rule of the frame counts for nothing, a frame in
 //! `full` mode adds nothing, and the most a frame can say is that the call is refused, or that
 //! the user must be asked even where the session would run it.
+//!
+//! A frame narrower than the session in any way (a stricter mode, a deny or ask rule, or
+//! folders) fails closed on a call whose reach it cannot read: only a file tool's path and a
+//! command line are checked against a frame, so any other tool (a script, a subagent, an MCP or
+//! browser tool, whose own calls the frame would never see) is refused inside such a frame.
 
 use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 
@@ -46,6 +51,10 @@ pub enum ScopeRefusal {
     /// The call reaches outside the frame's folders: a file tool's path outside them, or a
     /// command (which no folder confines).
     Paths,
+    /// The frame is narrower than the session and the call's reach cannot be checked against
+    /// it: a tool that is neither a file tool nor a command (a script, a subagent, an MCP or
+    /// browser tool), whose own calls would not pass through the frame.
+    Unchecked,
 }
 
 /// A rule as a frame writes it: `tool` or `tool(pattern)`, with `action`. `None` for text that
@@ -89,8 +98,21 @@ fn within(absolute: &str, folder: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether the frame narrows the session at all. `scope.mode` is the frame's mode as the
+/// caller normalized it: [`PermissionMode::Full`] when it adds nothing to the session's own.
+/// Any other mode counts as narrower, even one the session's mode is already stricter than,
+/// so the doubt falls on the side of refusing.
+fn narrows(scope: &CallScope) -> bool {
+    scope.mode != PermissionMode::Full || !scope.rules.is_empty() || scope.folders.is_some()
+}
+
 /// The frame's verdict on a call to `tool` of `kind` on `target`. Checked before every other
 /// check; a verdict of [`ScopeVerdict::Within`] leaves the call to the session's own decision.
+///
+/// The caller passes `scope.mode` as [`PermissionMode::Full`] when the frame's mode is the
+/// session's own (it adds nothing). In a frame that narrows the session, a call on
+/// [`Target::Other`] is refused ([`ScopeRefusal::Unchecked`]) unless a frame's deny rule
+/// refuses it first.
 #[must_use]
 pub fn decide_scope(
     scope: &CallScope,
@@ -112,6 +134,9 @@ pub fn decide_scope(
     }
     // Only the frame's deny and ask rules count: an allow rule never widens the session.
     let rule = evaluate(&[], &scope.rules, tool, target).filter(|a| *a != RuleAction::Allow);
+    if rule != Some(RuleAction::Deny) && *target == Target::Other && narrows(scope) {
+        return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
+    }
     match decide_call(scope.mode, kind, rule, false) {
         Decision::Run => ScopeVerdict::Within,
         Decision::Ask { .. } => ScopeVerdict::Ask {
@@ -236,12 +261,67 @@ mod tests {
             ),
             ScopeVerdict::Refused(ScopeRefusal::Paths)
         );
+        // Folders cannot confine a tool whose reach is not a path: it is refused.
         assert_eq!(
             decide_scope(
                 &s,
                 "web_search",
                 CallKind::Other { asks: false },
                 &Target::Other
+            ),
+            ScopeVerdict::Refused(ScopeRefusal::Unchecked)
+        );
+    }
+
+    #[test]
+    fn a_narrowed_frame_refuses_a_tool_whose_reach_it_cannot_check() {
+        let other = |s: &CallScope, tool: &str| {
+            decide_scope(s, tool, CallKind::Other { asks: true }, &Target::Other)
+        };
+        // A frame that adds nothing to the session: the session decides.
+        assert_eq!(
+            other(&scope(PermissionMode::Full), "run_script"),
+            ScopeVerdict::Within
+        );
+        // A narrower mode, an ask rule (on any tool), folders: refused.
+        for mode in [
+            PermissionMode::Plan,
+            PermissionMode::Ask,
+            PermissionMode::Default,
+            PermissionMode::Auto,
+            PermissionMode::AcceptEdits,
+        ] {
+            assert_eq!(
+                other(&scope(mode), "spawn_agent"),
+                ScopeVerdict::Refused(ScopeRefusal::Unchecked),
+                "{mode:?}"
+            );
+        }
+        let mut ruled = scope(PermissionMode::Full);
+        ruled.rules = vec![rule_of("write_file", RuleAction::Ask).unwrap()];
+        assert_eq!(
+            other(&ruled, "mcp__srv__send"),
+            ScopeVerdict::Refused(ScopeRefusal::Unchecked)
+        );
+        // A frame's deny rule naming the tool still refuses it as the rule.
+        ruled.rules = vec![rule_of("mcp__srv__send", RuleAction::Deny).unwrap()];
+        assert_eq!(
+            other(&ruled, "mcp__srv__send"),
+            ScopeVerdict::Refused(ScopeRefusal::Rule)
+        );
+        let mut folders = scope(PermissionMode::Full);
+        folders.folders = Some(vec!["/work".into()]);
+        assert_eq!(
+            other(&folders, "browser_navigate"),
+            ScopeVerdict::Refused(ScopeRefusal::Unchecked)
+        );
+        // An allow rule narrows nothing, so it is not counted (the caller leaves it out).
+        assert_eq!(
+            decide_scope(
+                &scope(PermissionMode::Full),
+                "read_file",
+                CallKind::Read,
+                &path("/w/a")
             ),
             ScopeVerdict::Within
         );
