@@ -106,10 +106,10 @@ enum Command {
         /// line, `thinking… (10 seconds)`.
         #[arg(long)]
         show_thinking: bool,
-        /// The session's mode: `chat` runs the native loop; `work` runs your Ratio work harness
+        /// The session's mode: `chat` runs the native loop; `code` runs your Ratio code harness
         /// (`harness.select`, else `std:default`; needs `ratio.enabled`). Without it: chat in
-        /// Home, work in any other environment when `ratio.enabled` is on, else chat. Switch
-        /// later with `/mode chat` or `/mode work`.
+        /// Home, code in any other environment when `ratio.enabled` is on, else chat. Switch
+        /// later with `/mode chat` or `/mode code`.
         #[arg(long, value_name = "MODE")]
         mode: Option<imperium_protocol::methods::SessionMode>,
     },

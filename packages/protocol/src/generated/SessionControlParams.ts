@@ -19,7 +19,7 @@ export type SessionControlParams = { session_id: string,
  * `resume` (continue a stopped session; not to be confused with `resume_now`, which ends
  * a usage-limit wait), or `set_harness` (with `harness`: `native`, a profile, a package or
  * a `.ratio` file; takes effect at the next turn, refused while a turn runs with `-32006`,
- * the user's own call; added in 0.103), or `set_mode` (with `mode`: `chat` or `work`; the
+ * the user's own call; added in 0.103), or `set_mode` (with `mode`: `chat` or `code`; the
  * same switch seen as a mode; added in 0.115).
  */
 action: "set_resume_policy" | "resume_now" | "watch" | "unwatch" | "set_model" | "set_effort" | "set_permission_mode" | "compact" | "set_pinned" | "rename" | "archive" | "unarchive" | "stop" | "resume" | "set_harness" | "set_mode", resume_policy: ResumePolicy | null, repo: string | null, pull_request: number | null, 

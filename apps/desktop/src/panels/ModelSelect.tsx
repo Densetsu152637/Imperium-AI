@@ -196,13 +196,13 @@ export function needsRuntime(spec: string, runtime: RuntimeInfo | null | undefin
 
 const SESSION_MODE_OPTIONS: SelectOption[] = [
   { value: "chat", label: "Chat", description: "The model's own loop, with all your tools, servers and rules" },
-  { value: "work", label: "Work", description: "A Ratio harness drives the loop (needs Ratio turned on)" },
+  { value: "code", label: "Code", description: "A Ratio harness drives the loop (needs Ratio turned on)" },
 ];
 
 /**
- * The open session's mode, beside its model: chat or work. A change takes effect at the next
+ * The open session's mode, beside its model: chat or code. A change takes effect at the next
  * turn, so the control waits while a turn runs, saying why; the daemon's refusal (Ratio off, for
- * work) shows beside it.
+ * code) shows beside it.
  */
 export function SessionModeSelect({
   current,

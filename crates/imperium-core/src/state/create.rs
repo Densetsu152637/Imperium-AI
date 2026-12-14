@@ -964,20 +964,37 @@ impl DaemonState {
                 // profile's tools and body into the prompt the way the harness session would,
                 // so the preview prints what the entry sees.
                 None => {
-                    if let Some(spec) = &eval.preview_harness {
-                        profile_agent = crate::harnesses::select(
-                            spec,
-                            &self.harness_profiles(),
-                            &settings.harness.settings,
-                            self.paths.config_dir(),
+                    // No `--harness`: the run's mode decides, as for an interactive session
+                    // (`--mode`, else the environment's default). A preview shows the native
+                    // prompt unless it names a harness.
+                    let mode = eval.mode.unwrap_or_else(|| {
+                        Self::default_mode(
+                            options.environment_id.as_deref(),
+                            settings.ratio.enabled,
                         )
-                        .map_err(|error| {
-                            CreateError::Harness(format!("--harness {spec}: {error}"))
-                        })?
-                        .agent()
-                        .cloned();
+                    });
+                    if mode == SessionMode::Code && eval.preview_harness.is_none() && !eval.preview
+                    {
+                        let spec = self.code_harness_spec();
+                        let (harness, agent) = self.ratio_harness(eval, &spec, settings)?;
+                        profile_agent = agent;
+                        harness
+                    } else {
+                        if let Some(spec) = &eval.preview_harness {
+                            profile_agent = crate::harnesses::select(
+                                spec,
+                                &self.harness_profiles(),
+                                &settings.harness.settings,
+                                self.paths.config_dir(),
+                            )
+                            .map_err(|error| {
+                                CreateError::Harness(format!("--harness {spec}: {error}"))
+                            })?
+                            .agent()
+                            .cloned();
+                        }
+                        None
                     }
-                    None
                 }
             },
             None => {
@@ -1438,14 +1455,15 @@ impl DaemonState {
             (Some(spec), _, _) => (spec.clone(), None),
             // Chat is the native loop: nothing to select or pin.
             (None, Some(SessionMode::Chat), _) => return Ok(None),
-            (None, Some(SessionMode::Work), _) => (self.work_harness_spec(), None),
+            (None, Some(SessionMode::Code), _) => (self.code_harness_spec(), None),
             (None, None, Some((spec, hash))) => (spec, hash),
-            // The default mode of the environment: work is `harness.select`, which is the
+            // The default mode of the environment: code is `harness.select`, which is the
             // user's own setting, never an environment's.
             (None, None, None) if attended_start => {
-                match Self::default_mode(options.environment_id.as_deref(), settings) {
+                match Self::default_mode(options.environment_id.as_deref(), settings.ratio.enabled)
+                {
                     SessionMode::Chat => return Ok(None),
-                    SessionMode::Work => (self.work_harness_spec(), None),
+                    SessionMode::Code => (self.code_harness_spec(), None),
                 }
             }
             (None, None, None) => return Ok(None),
@@ -1459,7 +1477,7 @@ impl DaemonState {
         // A mode and a harness named together must agree.
         if let (Some(mode), Ok(choice)) = (options.mode, &choice) {
             let actual = match choice {
-                crate::harnesses::Choice::Ratio(_) => SessionMode::Work,
+                crate::harnesses::Choice::Ratio(_) => SessionMode::Code,
                 crate::harnesses::Choice::Native { .. } => SessionMode::Chat,
             };
             if actual != mode {
@@ -1476,7 +1494,7 @@ impl DaemonState {
     /// Whether the caller named the session's harness or mode, so a selection that does not
     /// resolve is refused rather than falling back to the native loop with a notice.
     fn selection_is_explicit(options: &SessionOptions) -> bool {
-        options.harness.is_some() || options.mode == Some(SessionMode::Work)
+        options.harness.is_some() || options.mode == Some(SessionMode::Code)
     }
 
     /// The harness an interactive session starts with, compiled and pinned: the one

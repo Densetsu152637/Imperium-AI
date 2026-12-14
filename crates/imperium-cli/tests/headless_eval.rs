@@ -892,6 +892,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             timeout_s: None,
             sandbox: EvalSandboxMode::Auto,
             harness: None,
+            mode: None,
             model_aliases: Vec::new(),
             ratio_tape: None,
             plugin_dirs: Vec::new(),

@@ -1,4 +1,4 @@
-// A session's mode (roadmap node MODE): chat runs the native loop, work runs a Ratio harness.
+// A session's mode (roadmap node MODE): chat runs the native loop, code runs a Ratio harness.
 // The daemon reports it per session (`SessionSummary.mode`, protocol 0.115); an older daemon
 // reports only the harness, from which it follows. Run its tests with `pnpm test`.
 
@@ -9,7 +9,7 @@ export type { SessionMode };
 /** The mode a session runs in: its reported mode, else its harness's (`native` is chat). */
 export function sessionModeOf(summary: { mode?: SessionMode; harness?: { name: string } }): SessionMode {
   if (summary.mode) return summary.mode;
-  return summary.harness && summary.harness.name !== "native" ? "work" : "chat";
+  return summary.harness && summary.harness.name !== "native" ? "code" : "chat";
 }
 
 /** The mode to send: none when the session is already in it. */

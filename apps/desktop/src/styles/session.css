@@ -131,7 +131,7 @@
   cursor: not-allowed;
 }
 
-/* Chat or work: as quiet as the effort beside it; greyed out, with the reason, while a turn runs. */
+/* Chat or code: as quiet as the effort beside it; greyed out, with the reason, while a turn runs. */
 .session-mode-select {
   display: inline-flex;
   align-items: center;

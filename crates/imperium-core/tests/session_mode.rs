@@ -1,5 +1,5 @@
 //! Roadmap node MODE through the daemon: every session has a mode, chat (the native loop) or
-//! work (a Ratio harness). The default is the environment's (chat in Home, work elsewhere when
+//! code (a Ratio harness). The default is the environment's (chat in Home, code elsewhere when
 //! Ratio is on), `session.create` `mode` and `session.control` `set_mode` name one, and a mode
 //! and a harness named together must agree.
 
@@ -118,7 +118,7 @@ async fn a_custom_environment_defaults_to_work_when_ratio_is_on() {
     let mut user = connect(&state);
     let id = create(&mut user, project.path(), json!({})).await.unwrap();
     let shown = summary(&mut user, &id).await;
-    assert_eq!(shown["mode"], "work");
+    assert_eq!(shown["mode"], "code");
     assert_eq!(shown["harness"]["name"], "std:default");
 }
 
@@ -133,7 +133,7 @@ async fn a_custom_environment_work_mode_runs_the_selected_harness() {
     let mut user = connect(&state);
     let id = create(&mut user, project.path(), json!({})).await.unwrap();
     let shown = summary(&mut user, &id).await;
-    assert_eq!(shown["mode"], "work");
+    assert_eq!(shown["mode"], "code");
     assert_eq!(shown["harness"]["name"], "user:consul");
 }
 
@@ -159,9 +159,9 @@ async fn a_named_mode_overrides_the_environment_default() {
         .await
         .unwrap();
     assert_eq!(summary(&mut user, &chat).await["mode"], "chat");
-    let work = create_home(&mut user, json!({"mode": "work"})).await;
+    let work = create_home(&mut user, json!({"mode": "code"})).await;
     let shown = summary(&mut user, &work).await;
-    assert_eq!(shown["mode"], "work");
+    assert_eq!(shown["mode"], "code");
     assert_eq!(shown["harness"]["name"], "std:default");
 }
 
@@ -170,7 +170,7 @@ async fn work_mode_asked_for_by_name_is_refused_while_ratio_is_off() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), "");
     let mut user = connect(&state);
-    let refused = rpc(&mut user, "session.create", json!({"mode": "work"}))
+    let refused = rpc(&mut user, "session.create", json!({"mode": "code"}))
         .await
         .expect_err("refused");
     assert!(refused.contains("ratio.enabled"), "{refused}");
@@ -188,9 +188,9 @@ async fn a_mode_and_a_harness_that_disagree_are_refused() {
     )
     .await
     .expect_err("refused");
-    assert!(refused.contains("work mode"), "{refused}");
-    let agreed = create_home(&mut user, json!({"mode": "work", "harness": "consul"})).await;
-    assert_eq!(summary(&mut user, &agreed).await["mode"], "work");
+    assert!(refused.contains("code mode"), "{refused}");
+    let agreed = create_home(&mut user, json!({"mode": "code", "harness": "consul"})).await;
+    assert_eq!(summary(&mut user, &agreed).await["mode"], "code");
 }
 
 #[tokio::test]
@@ -204,25 +204,25 @@ async fn set_mode_switches_between_chat_and_work_and_reports_both() {
     let work = rpc(
         &mut user,
         "session.control",
-        json!({"session_id": id, "action": "set_mode", "mode": "work"}),
+        json!({"session_id": id, "action": "set_mode", "mode": "code"}),
     )
     .await
     .expect("switched");
-    assert_eq!(work["mode"], "work");
+    assert_eq!(work["mode"], "code");
     assert_eq!(work["previous_mode"], "chat");
     assert_eq!(work["harness"]["name"], "std:default");
     let shown = summary(&mut user, &id).await;
-    assert_eq!(shown["mode"], "work");
+    assert_eq!(shown["mode"], "code");
 
-    // Already in work: nothing changes.
+    // Already in code: nothing changes.
     let again = rpc(
         &mut user,
         "session.control",
-        json!({"session_id": id, "action": "set_mode", "mode": "work"}),
+        json!({"session_id": id, "action": "set_mode", "mode": "code"}),
     )
     .await
     .unwrap();
-    assert_eq!(again["previous_mode"], "work");
+    assert_eq!(again["previous_mode"], "code");
 
     let chat = rpc(
         &mut user,
@@ -232,7 +232,7 @@ async fn set_mode_switches_between_chat_and_work_and_reports_both() {
     .await
     .unwrap();
     assert_eq!(chat["mode"], "chat");
-    assert_eq!(chat["previous_mode"], "work");
+    assert_eq!(chat["previous_mode"], "code");
     assert_eq!(summary(&mut user, &id).await["harness"]["name"], "native");
 
     let missing = rpc(
@@ -254,11 +254,11 @@ async fn set_mode_work_is_refused_while_ratio_is_off() {
     let refused = rpc(
         &mut user,
         "session.control",
-        json!({"session_id": id, "action": "set_mode", "mode": "work"}),
+        json!({"session_id": id, "action": "set_mode", "mode": "code"}),
     )
     .await
     .expect_err("refused");
-    assert!(refused.contains("work mode"), "{refused}");
+    assert!(refused.contains("code mode"), "{refused}");
     assert!(refused.contains("ratio.enabled"), "{refused}");
     assert_eq!(summary(&mut user, &id).await["mode"], "chat");
 }
@@ -276,7 +276,7 @@ async fn a_set_harness_switch_changes_the_mode_it_reports() {
     )
     .await
     .unwrap();
-    assert_eq!(switched["mode"], "work");
+    assert_eq!(switched["mode"], "code");
     assert_eq!(switched["previous_mode"], "chat");
 }
 
@@ -289,7 +289,7 @@ async fn a_resumed_session_keeps_the_mode_it_recorded() {
     let (work, chat) = {
         let state = daemon(home.path(), RATIO_ON);
         let mut user = connect(&state);
-        // Started in work (the custom environment's default), and switched to chat.
+        // Started in code (the custom environment's default), and switched to chat.
         let work = create(&mut user, project.path(), json!({})).await.unwrap();
         let chat = create(&mut user, project.path(), json!({})).await.unwrap();
         rpc(
@@ -308,7 +308,7 @@ async fn a_resumed_session_keeps_the_mode_it_recorded() {
     let restarted = daemon(home.path(), RATIO_ON);
     assert_eq!(restarted.resume_sessions(), 2);
     let mut user = connect(&restarted);
-    assert_eq!(summary(&mut user, &work).await["mode"], "work");
+    assert_eq!(summary(&mut user, &work).await["mode"], "code");
     assert_eq!(summary(&mut user, &chat).await["mode"], "chat");
 }
 

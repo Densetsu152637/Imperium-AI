@@ -137,7 +137,7 @@ reaches_further: boolean,
  */
 harness?: HarnessInfo, 
 /**
- * The session's mode: `chat` (the native loop) or `work` (a Ratio harness). Absent from
+ * The session's mode: `chat` (the native loop) or `code` (a Ratio harness). Absent from
  * daemons before 0.115; a client then derives it from `harness`.
  */
 mode?: SessionMode, };

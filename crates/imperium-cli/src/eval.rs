@@ -258,9 +258,11 @@ pub struct RunArgs {
     #[arg(long, alias = "profile", value_name = "PROFILE|PACKAGE|FILE")]
     pub harness: Option<String>,
     /// The run's mode, stated explicitly so a scored baseline cannot change with a default:
-    /// `chat` is the native loop (no `--harness`), `work` runs the Ratio harness `--harness`
-    /// names. Without it the run is chat unless `--harness` is given. The result's `harness` says
-    /// which ran: `native` is chat.
+    /// `chat` is the native loop (no `--harness`), `code` runs the Ratio harness `--harness`
+    /// names, else your code harness (`harness.select`, else `std:default`). Without it the
+    /// environment decides, as for a chat session: chat in Home, code elsewhere while
+    /// `ratio.enabled` allows, unless `--harness` is given. The result's `harness` says which
+    /// ran: `native` is chat.
     #[arg(long, value_name = "MODE")]
     pub mode: Option<imperium_protocol::methods::SessionMode>,
     /// A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the
@@ -437,6 +439,16 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
             protocol.minor,
             EVAL_PLUGIN_DIRS_PROTOCOL.major,
             EVAL_PLUGIN_DIRS_PROTOCOL.minor
+        );
+    }
+    // A daemon older than session modes drops `mode` unread, and the run would take the wrong loop.
+    if setup.options.mode.is_some() && !imperium_protocol::methods::has_session_modes(protocol) {
+        bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --mode:              restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            imperium_protocol::methods::SESSION_MODE_PROTOCOL.major,
+            imperium_protocol::methods::SESSION_MODE_PROTOCOL.minor
         );
     }
     let wants_harness = setup.options.harness.is_some() || !setup.options.model_aliases.is_empty();
@@ -1014,6 +1026,7 @@ impl Setup {
                 timeout_s: Some(args.timeout_s),
                 sandbox: args.sandbox.into(),
                 harness: run_harness(args.mode, args.harness.as_deref())?,
+                mode: args.mode,
                 model_aliases: model_aliases(&args.model_aliases)?,
                 ratio_tape: match (&args.ratio_tape, args.ratio_tape_mode) {
                     (None, _) => None,
@@ -1057,8 +1070,8 @@ fn variant_json(variant: &EvalVariant, config_hash: &str, warnings: &[String]) -
     })
 }
 
-/// `--mode` with `--harness`: chat is the native loop, so it takes no harness; work is a harness
-/// and needs one (a headless run states its harness rather than reading `harness.select`).
+/// `--mode` with `--harness`: chat is the native loop, so it takes no harness. Code without one
+/// runs the user's code harness, which the daemon resolves (`harness.select`, else `std:default`).
 fn run_harness(
     mode: Option<imperium_protocol::methods::SessionMode>,
     spec: Option<&str>,
@@ -1066,10 +1079,7 @@ fn run_harness(
     use imperium_protocol::methods::SessionMode;
     match (mode, spec) {
         (Some(SessionMode::Chat), Some(_)) => {
-            bail!("--mode chat runs the native loop: drop --harness, or use --mode work")
-        }
-        (Some(SessionMode::Work), None) => {
-            bail!("--mode work runs a harness: give --harness <profile|package|file>")
+            bail!("--mode chat runs the native loop: drop --harness, or use --mode code")
         }
         _ => harness_spec(spec),
     }
@@ -1211,11 +1221,11 @@ mod tests {
 
     #[test]
     fn a_runs_mode_and_harness_must_agree() {
-        use imperium_protocol::methods::SessionMode::{Chat, Work};
+        use imperium_protocol::methods::SessionMode::{Chat, Code};
         assert_eq!(run_harness(None, None).unwrap(), None);
         assert_eq!(run_harness(Some(Chat), None).unwrap(), None);
         assert_eq!(
-            run_harness(Some(Work), Some("consul")).unwrap().as_deref(),
+            run_harness(Some(Code), Some("consul")).unwrap().as_deref(),
             Some("consul")
         );
         assert_eq!(
@@ -1223,7 +1233,7 @@ mod tests {
             Some("consul")
         );
         assert!(run_harness(Some(Chat), Some("consul")).is_err());
-        assert!(run_harness(Some(Work), None).is_err());
+        assert_eq!(run_harness(Some(Code), None).unwrap(), None);
     }
 
     #[test]

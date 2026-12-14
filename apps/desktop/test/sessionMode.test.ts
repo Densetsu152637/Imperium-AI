@@ -6,19 +6,19 @@ import { test } from "node:test";
 import { modeLockedHint, modeToSend, sessionModeOf } from "../src/sessions/sessionMode.ts";
 
 test("the reported mode wins over the harness", () => {
-  assert.equal(sessionModeOf({ mode: "work", harness: { name: "native" } }), "work");
+  assert.equal(sessionModeOf({ mode: "code", harness: { name: "native" } }), "code");
   assert.equal(sessionModeOf({ mode: "chat", harness: { name: "std:default" } }), "chat");
 });
 
 test("an older daemon's mode follows from its harness: native is chat", () => {
   assert.equal(sessionModeOf({ harness: { name: "native" } }), "chat");
-  assert.equal(sessionModeOf({ harness: { name: "user:consul" } }), "work");
+  assert.equal(sessionModeOf({ harness: { name: "user:consul" } }), "code");
   assert.equal(sessionModeOf({}), "chat");
 });
 
 test("a mode is sent only when it changes", () => {
-  assert.equal(modeToSend("chat", "work"), "work");
-  assert.equal(modeToSend("work", "work"), null);
+  assert.equal(modeToSend("chat", "code"), "code");
+  assert.equal(modeToSend("code", "code"), null);
 });
 
 test("the control says why it cannot change now", () => {

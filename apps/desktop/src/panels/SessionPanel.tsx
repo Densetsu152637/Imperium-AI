@@ -117,7 +117,7 @@ type Props = {
   onSetModel: (model: string) => Promise<SessionControlResult>;
   /** Sets the session's reasoning effort; rejects with the daemon's reason. */
   onSetEffort?: (effort: Effort) => Promise<SessionControlResult>;
-  /** Switches the session between chat and work; rejects with the daemon's reason. */
+  /** Switches the session between chat and code; rejects with the daemon's reason. */
   onSetSessionMode?: (mode: SessionMode) => Promise<SessionControlResult>;
   /** Sets the session's permission mode; rejects with the daemon's reason. */
   onSetPermissionMode?: (mode: PermissionMode) => Promise<SessionControlResult>;

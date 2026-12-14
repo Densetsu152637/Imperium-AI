@@ -120,7 +120,7 @@ pub fn run(
              <text> adds a message to the running turn, /queue lists what waits. /context shows \
              what the model is reading, /model <id> switches models, /effort <low|medium|high|max> \
              sets how hard a reasoning model thinks, /mode <ask|default|auto|accept_edits|plan|full> \
-             sets how actions are approved, /mode <chat|work> switches between chat and the work harness, /compact summarises older turns, /rewind lists \
+             sets how actions are approved, /mode <chat|code> switches between chat and the code harness, /compact summarises older turns, /rewind lists \
              checkpoints and puts files and the conversation back to one, /diff [n] shows what \
              the session changed (since checkpoint n); /branch continues in a copy of this \
              conversation, /compare <model> <model> -- <message> runs a message on several \
@@ -1802,7 +1802,7 @@ enum Control {
     SetMode(String),
     /// `/compact`: summarise older turns now.
     Compact,
-    /// `/mode chat` or `/mode work`: the session's mode (the native loop, or the work harness).
+    /// `/mode chat` or `/mode code`: the session's mode (the native loop, or the code harness).
     SetSessionMode(imperium_protocol::methods::SessionMode),
     /// `/harness <name>`: the loop the root agent runs from the next turn (`native`, a profile,
     /// a package or a `.ratio` file).
@@ -1823,7 +1823,7 @@ fn control_command(text: &str) -> Option<Control> {
     }
     if let Some(mode) = text.strip_prefix("/mode ") {
         let mode = mode.trim().to_ascii_lowercase();
-        // `chat` and `work` are the session's mode; every other value is a permission mode.
+        // `chat` and `code` are the session's mode; every other value is a permission mode.
         if let Ok(session_mode) = mode.parse() {
             return Some(Control::SetSessionMode(session_mode));
         }
@@ -2267,11 +2267,11 @@ mod tests {
             Some(Control::SetMode("plan".into()))
         );
         assert_eq!(control_command("/mode "), None);
-        // `chat` and `work` are the session's mode, not a permission mode.
+        // `chat` and `code` are the session's mode, not a permission mode.
         assert_eq!(
-            control_command("/mode Work"),
+            control_command("/mode Code"),
             Some(Control::SetSessionMode(
-                imperium_protocol::methods::SessionMode::Work
+                imperium_protocol::methods::SessionMode::Code
             ))
         );
         assert_eq!(

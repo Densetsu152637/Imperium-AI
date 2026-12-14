@@ -1181,7 +1181,7 @@ export function App() {
     return result;
   };
 
-  /** Switches the selected session between chat and work from its next turn on (the user's
+  /** Switches the selected session between chat and code from its next turn on (the user's
    * own call). Rejects with the daemon's reason, which the mode selector shows beside itself. */
   const setSessionMode = async (mode: SessionMode): Promise<SessionControlResult> => {
     if (!selected) throw new Error("No session is open.");

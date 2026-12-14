@@ -47,9 +47,9 @@ read_only?: boolean,
  */
 harness?: string, 
 /**
- * The session's mode: `chat` runs the native loop, `work` the harness `harness.select`
+ * The session's mode: `chat` runs the native loop, `code` the harness `harness.select`
  * names (else `std:default`; needs `ratio.enabled`). Unset, the default of the
- * environment: chat in Home, work in any other environment when `ratio.enabled` allows,
+ * environment: chat in Home, code in any other environment when `ratio.enabled` allows,
  * else chat. A resumed session keeps its recorded mode. With `harness`, the two must
  * agree. Added in 0.115.
  */

@@ -3,9 +3,9 @@
 /**
  * How a session's root agent runs (roadmap node MODE). **Chat** is the built-in `native`
  * harness: the model's default behaviour, with every tool, MCP server, hook, skill, plugin and
- * permission rule the session would otherwise have. **Work** is a Ratio harness driving the
+ * permission rule the session would otherwise have. **Code** is a Ratio harness driving the
  * loop (`harness.select`, else `std:default`); it needs `ratio.enabled` in the user's own
  * configuration. A session's mode is its harness seen from one side: `native` is chat, any
- * other harness is work.
+ * other harness is code.
  */
-export type SessionMode = "chat" | "work";
+export type SessionMode = "chat" | "code";

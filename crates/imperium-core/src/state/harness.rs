@@ -109,13 +109,13 @@ pub(crate) fn info(selection: &Selection) -> HarnessInfo {
     }
 }
 
-/// The harness work mode runs when `harness.select` names none.
+/// The harness code mode runs when `harness.select` names none.
 pub(crate) const DEFAULT_WORK_HARNESS: &str = "std:default";
 
 impl DaemonState {
-    /// The harness work mode runs: the user's own `harness.select` when it names a Ratio
+    /// The harness code mode runs: the user's own `harness.select` when it names a Ratio
     /// harness, else [`DEFAULT_WORK_HARNESS`].
-    pub(crate) fn work_harness_spec(&self) -> String {
+    pub(crate) fn code_harness_spec(&self) -> String {
         match &self.settings().harness.select {
             Some(spec) if !spec.trim().is_empty() && spec.trim() != "native" => spec.clone(),
             _ => DEFAULT_WORK_HARNESS.to_owned(),
@@ -123,27 +123,27 @@ impl DaemonState {
     }
 
     /// The mode a new attended session starts in when nothing names one (D-mode, decided by the
-    /// owner): chat in the Home environment; in any other environment, work. Work needs Ratio,
+    /// owner): chat in the Home environment; in any other environment, code. Code needs Ratio,
     /// so while `ratio.enabled` is off (in the user's configuration or the environment's) the
     /// default stays chat: a proposal beyond the decision, for root to confirm.
     pub(crate) fn default_mode(
         environment_id: Option<&str>,
-        settings: &imperium_config::Settings,
+        ratio_enabled: bool,
     ) -> imperium_protocol::methods::SessionMode {
         use imperium_protocol::methods::SessionMode;
-        if environment_id == Some(crate::environments::HOME_ID) || !settings.ratio.enabled {
+        if environment_id == Some(crate::environments::HOME_ID) || !ratio_enabled {
             SessionMode::Chat
         } else {
-            SessionMode::Work
+            SessionMode::Code
         }
     }
 
-    /// `session.control` `set_mode`: chat selects `native`, work the work harness
-    /// ([`Self::work_harness_spec`]). A session already in the mode keeps its harness.
+    /// `session.control` `set_mode`: chat selects `native`, code the code harness
+    /// ([`Self::code_harness_spec`]). A session already in the mode keeps its harness.
     ///
     /// # Errors
     ///
-    /// As [`Self::set_harness`]; work mode with `ratio.enabled` off names that.
+    /// As [`Self::set_harness`]; code mode with `ratio.enabled` off names that.
     pub(crate) async fn set_mode(
         &self,
         session: &Session,
@@ -158,7 +158,7 @@ impl DaemonState {
         }
         let spec = match mode {
             SessionMode::Chat => "native".to_owned(),
-            SessionMode::Work => self.work_harness_spec(),
+            SessionMode::Code => self.code_harness_spec(),
         };
         self.set_harness(session, &spec)
             .await
@@ -699,5 +699,22 @@ impl DaemonState {
                     .collect(),
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use imperium_protocol::methods::SessionMode::{Chat, Code};
+
+    #[test]
+    fn the_default_mode_is_chat_in_home_and_code_elsewhere_while_ratio_is_on() {
+        let on = true;
+        assert_eq!(DaemonState::default_mode(Some("home"), on), Chat);
+        assert_eq!(DaemonState::default_mode(Some("proj"), on), Code);
+        assert_eq!(DaemonState::default_mode(None, on), Code);
+        let off = false;
+        assert_eq!(DaemonState::default_mode(Some("proj"), off), Chat);
+        assert_eq!(DaemonState::default_mode(Some("home"), off), Chat);
     }
 }
