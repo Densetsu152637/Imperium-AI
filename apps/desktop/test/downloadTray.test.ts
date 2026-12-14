@@ -24,6 +24,8 @@ import {
   type TrayRow,
 } from "../src/models/downloads/trayRows.ts";
 
+import { appSource } from "./appSource.ts";
+
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
 
 const GIB = 1024 ** 3;
@@ -115,7 +117,7 @@ test("the corner stack rises above the composer's send button only when it would
 });
 
 test("the card is mounted in the main window's corner stack, labelled, with Cancel and Dismiss buttons", () => {
-  const app = src("App.tsx");
+  const app = appSource();
   assert.match(app, /<FailureToasts toasts=\{failureToasts\} onDismiss=\{dismissFailureToast\}>\s*\{\/\*[^*]*\*\/\}\s*\{!isDetached && <DownloadTray client=\{client\} \/>\}/);
   const tray = src("models/downloads/DownloadTray.tsx");
   assert.match(tray, /aria-label="Model downloads"/);

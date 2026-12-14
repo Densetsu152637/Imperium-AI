@@ -92,7 +92,6 @@ export function useConnection(windowSinks: ConnectionSinks, setStatus: Dispatch<
     } catch (error) {
       if (live()) setStatus({ kind: "failed", message: error instanceof Error ? error.message : String(error) });
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modBus, isDetached]);
 
   const disconnect = useCallback(() => {

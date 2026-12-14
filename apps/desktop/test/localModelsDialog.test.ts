@@ -14,6 +14,8 @@ import { REMOVED_PANELS, layoutWithoutRemoved, namesRemoved, shapeWithoutRemoved
 import { canRemove, downloadFolders, removeFolder, removeModel, removeQuestion, removedText, unloadModel, type Call } from "../src/models/local/overview.ts";
 import { TOUR_STEPS } from "../src/tour/tourSteps.ts";
 
+import { appSource } from "./appSource.ts";
+
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
 
 const GIB = 1024 ** 3;
@@ -104,13 +106,13 @@ test("the dialog opened on its local tab with no model shows the Local models pa
 
 test("the panel is gone from the registry, Settings → Panels and the app", () => {
   assert.equal(existsSync(new URL("../src/panels/LocalModelsPanel.tsx", import.meta.url)), false);
-  const app = src("App.tsx");
+  const app = appSource();
   assert.doesNotMatch(app, /local-models|LocalModelsPanel/);
   assert.ok(REMOVED_PANELS.includes("local-models"));
 });
 
 test("the titlebar's tool group has the Local models button, which opens the dialog's page", () => {
-  const app = src("App.tsx");
+  const app = appSource();
   const tools = app.slice(app.indexOf('<div className="titlebar-tools">'));
   const group = tools.slice(0, tools.indexOf("</div>"));
   assert.match(group, /label="Local models"/);
@@ -123,11 +125,11 @@ test("the titlebar's tool group has the Local models button, which opens the dia
   assert.match(dialog, /useEffect\(\(\) => pageShown\.current\?\.\(overview\), \[overview\]\);/);
   assert.match(dialog, /useEffect\(\(\) => \(\) => pageShown\.current\?\.\(false\), \[\]\);/);
   assert.ok(group.indexOf('label="Model browser"') < group.indexOf('label="Local models"'), "beside the model browser's");
-  assert.match(src("app/useOverlays.ts"), /const openLocalModels = \(\) => windows\.setModelDialog\(\{ tab: "local" \}\);/);
+  assert.match(appSource(), /const openLocalModels = \(\) => windows\.setModelDialog\(\{ tab: "local" \}\);/);
 });
 
 test("the callers that opened the panel open the dialog", () => {
-  const app = src("App.tsx");
+  const app = appSource();
   assert.doesNotMatch(app, /togglePanel\("local-models"/);
   assert.equal(app.match(/onOpenLocalModels=\{openLocalModels\}/g)?.length, 2, "the session and the new-session views");
   assert.match(app, /onOpenModels=\{\(\) => \{\s*setShowSettings\(false\);\s*setModelDialog\(\{ tab: "local" \}\);/, "Settings → Models");
@@ -138,7 +140,7 @@ test("the command palette opens Local models and the model browser, and lists no
   assert.match(commands, /id: "models\.local",[\s\S]*?run: app\.openLocalModels/);
   assert.match(commands, /id: "models\.browse",[\s\S]*?run: app\.openModelBrowser/);
   assert.doesNotMatch(commands, /"local-models"/);
-  const app = src("App.tsx");
+  const app = appSource();
   assert.match(app, /\n\s+openLocalModels,\n\s+openModelBrowser: \(\) => setShowModelBrowser\(true\),/);
 });
 
@@ -146,7 +148,7 @@ test("the tour points at the model buttons, and at no Local models panel", () =>
   const step = TOUR_STEPS.find((candidate) => candidate.id === "models");
   assert.equal(step?.target, '[data-tour="models"]');
   assert.ok(TOUR_STEPS.every((candidate) => !candidate.target?.includes("local-models")));
-  assert.match(src("App.tsx"), /data-tour="models"/);
+  assert.match(appSource(), /data-tour="models"/);
 });
 
 // ---- Saved layouts drop the panel, one test per source ----------------------------------------

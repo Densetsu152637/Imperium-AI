@@ -50,6 +50,8 @@ import {
   overheadOf,
 } from "../src/models/browser/browserModel.ts";
 
+import { appSource } from "./appSource.ts";
+
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
 
 const GIB = 1024 ** 3;
@@ -350,7 +352,7 @@ test("numbers and dates read briefly", () => {
 });
 
 test("the titlebar's tool group has the Model browser button, which opens the modal", () => {
-  const app = src("App.tsx");
+  const app = appSource();
   const tools = app.slice(app.indexOf('<div className="titlebar-tools">'));
   const group = tools.slice(0, tools.indexOf("</div>"));
   assert.match(group, /label="Model browser"/);
