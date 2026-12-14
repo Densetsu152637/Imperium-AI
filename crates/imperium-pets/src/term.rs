@@ -3,7 +3,8 @@
 //! terminal's abilities, picks an encoder and writes the result.
 //!
 //! Pixel art is only ever scaled by an integer factor with nearest neighbour, never smoothed.
-//! Pixels with an alpha below [`OPAQUE_FROM`] are transparent in every encoder.
+//! Pixels with an alpha below [`OPAQUE_FROM`] are transparent in the half-block and Sixel
+//! encoders; the Kitty encoder passes alpha through in its PNG and leaves blending to the terminal.
 //!
 //! Text that comes from a pet package (name, description, author, animation names) is untrusted.
 //! It reaches the terminal only through [`sanitize`] (and so through [`text_label`]); no encoder
@@ -231,12 +232,26 @@ pub fn scale(image: &Rgba, factor: u32) -> Result<Rgba, TermError> {
     Rgba::new(width, height, data)
 }
 
-/// Replaces C0 and C1 control characters and DEL with U+FFFD, so text from a package cannot start
-/// an escape sequence, move the cursor or write to the clipboard.
+/// Replaces C0 and C1 control characters, DEL, and the invisible Unicode format characters with
+/// U+FFFD, so text from a package cannot start an escape sequence, move the cursor, write to the
+/// clipboard, reorder the text around it (bidi overrides and isolates) or hide itself (zero-width
+/// characters, line and paragraph separators).
 pub fn sanitize(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .map(|c| if is_unsafe(c) { '\u{fffd}' } else { c })
         .collect()
+}
+
+fn is_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061c}'
+                | '\u{feff}'
+        )
 }
 
 /// A one-line label, `name: animation`, for terminals that cannot draw pictures and for

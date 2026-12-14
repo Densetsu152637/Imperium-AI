@@ -32,11 +32,16 @@ fn idle_frame(factor: u32) -> Rgba {
     scale(&frame(&strip, cell, 2).unwrap(), factor).unwrap()
 }
 
+/// Snapshots are rewritten only when `UPDATE_SNAPSHOTS` is exactly `1`.
+fn blessing(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
 fn snapshot(name: &str, actual: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/snapshots")
         .join(name);
-    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+    if blessing(std::env::var_os("UPDATE_SNAPSHOTS").as_deref()) {
         std::fs::write(&path, actual).unwrap();
         return;
     }
@@ -564,6 +569,19 @@ fn sanitize_replaces_c0_c1_and_del_and_keeps_everything_else() {
         sanitize("a\u{1b}b\u{7}c\u{7f}d\u{9b}e\u{85}f\n\t\r"),
         "a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\u{fffd}f\u{fffd}\u{fffd}\u{fffd}"
     );
+    // Bidi controls, zero-width and format characters, line and paragraph separators.
+    for c in [
+        '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+        '\u{2068}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{061c}', '\u{2028}', '\u{2029}',
+        '\u{200b}', '\u{200c}', '\u{200d}', '\u{feff}',
+    ] {
+        assert_eq!(
+            sanitize(&format!("a{c}b")),
+            "a\u{fffd}b",
+            "U+{:04X}",
+            c as u32
+        );
+    }
     assert_eq!(
         sanitize("Pixel Clawd - ピクセル ✓"),
         "Pixel Clawd - ピクセル ✓"
@@ -634,4 +652,77 @@ fn encoders_emit_only_their_own_escape_sequences() {
     let out = sixel(&image);
     assert_eq!(esc_followers(&out), ['P', '\\']);
     assert_eq!(controls(&out.replace('\u{1b}', "")), 0);
+}
+
+#[test]
+fn snapshots_are_blessed_only_when_the_variable_is_exactly_1() {
+    use std::ffi::OsStr;
+    assert!(blessing(Some(OsStr::new("1"))));
+    for other in ["", "0", "true", "yes", "11", " 1"] {
+        assert!(!blessing(Some(OsStr::new(other))), "{other:?}");
+    }
+    assert!(!blessing(None));
+}
+
+#[test]
+fn kitty_chunks_split_exactly_at_multiples_of_4096() {
+    // Find one-row images whose base64 payload is exactly 1 and 2 chunks long.
+    let mut found = [false; 2];
+    for width in 1..=2000u32 {
+        let image = Rgba::new(width, 1, vec![7; width as usize * 4]).unwrap();
+        let out = kitty(&image).unwrap();
+        let chunks: Vec<(&str, &str)> = out
+            .split("\x1b\\")
+            .filter(|c| !c.is_empty())
+            .map(|c| c.split_once(';').unwrap())
+            .collect();
+        let total: usize = chunks.iter().map(|(_, body)| body.len()).sum();
+        if total % KITTY_CHUNK != 0 {
+            continue;
+        }
+        let n = total / KITTY_CHUNK;
+        assert_eq!(chunks.len(), n, "no empty trailing chunk at {n} x 4096");
+        assert!(chunks.iter().all(|(_, body)| body.len() == KITTY_CHUNK));
+        for (i, (head, _)) in chunks.iter().enumerate() {
+            let want = if i + 1 == n { "m=0" } else { "m=1" };
+            assert!(head.ends_with(want), "chunk {i} of {n}: {head:?}");
+        }
+        if n <= 2 {
+            found[n - 1] = true;
+        }
+    }
+    assert_eq!(found, [true, true], "need exact 1x and 2x multiples");
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[test]
+fn a_truncated_or_interlaced_png_does_not_panic() {
+    let bytes = std::fs::read(bundled().join("strips/idle.png")).unwrap();
+    for cut in [0, 4, 8, 20, 33, bytes.len() / 2, bytes.len() - 1] {
+        assert!(decode_strip(&bytes[..cut]).is_err(), "cut at {cut}");
+    }
+    // Flip the IHDR interlace byte (offset 28) to Adam7 and fix the chunk CRC. The image data
+    // is still the non-interlaced stream, so the decoder may refuse or mis-read it; it must
+    // never panic.
+    let mut interlaced = bytes.clone();
+    interlaced[28] = 1;
+    let crc = crc32(&interlaced[12..29]);
+    interlaced[29..33].copy_from_slice(&crc.to_be_bytes());
+    if let Ok(image) = decode_strip(&interlaced) {
+        assert!(image.width() > 0 && image.height() > 0);
+    }
 }
