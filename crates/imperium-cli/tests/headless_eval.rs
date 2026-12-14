@@ -445,6 +445,8 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
                 "32768",
                 "--subagent-replay",
                 &recordings,
+                "--sandbox",
+                "none",
                 "--price-in",
                 "1",
                 "--price-out",
@@ -566,7 +568,9 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
         "{cost}"
     );
 
-    // The same run again gives the same hash and the same transcript: nothing random in it.
+    // The same run again gives the same hash and the same transcript: nothing random in it. Both
+    // runs use no throwaway sandbox: its run folder (the working folder in the transcript) is
+    // new for every run, and only the hash replaces it.
     let (url, _) = endpoint(script()).await;
     let again = daemon
         .run(&run_args(
@@ -574,6 +578,8 @@ async fn a_run_replays_subagents_and_prints_the_documented_json() {
             workspace.path(),
             &url,
             &[
+                "--sandbox",
+                "none",
                 "--context-tokens",
                 "32768",
                 "--subagent-replay",
@@ -853,7 +859,9 @@ async fn a_write_into_the_extension_folders_is_refused_without_asking_even_in_fu
             "Write notes.txt.",
             &mods,
             &url,
-            &["--permission-mode", "full"],
+            // No sandbox: with one, the run is refused up front (the folder is Imperium's own),
+            // and this tests the refusal of the write itself.
+            &["--sandbox", "none", "--permission-mode", "full"],
         ))
         .await;
     let out = &outcome.json;
@@ -905,16 +913,16 @@ async fn the_users_isolation_tier_applies_to_a_headless_session() {
     let workspace = tempfile::tempdir().unwrap();
     let plain = Daemon::start("").await;
     let isolated = Daemon::start("[isolation]\ntier = \"os\"\n").await;
+    // No throwaway sandbox: with one, the session reports the sandbox as its isolation.
+    let mut params = eval_params(workspace.path());
+    params.options.sandbox = EvalSandboxMode::None;
     let mut client = plain.client().await;
     let policy = client
-        .call::<SessionEvalCreate>(eval_params(workspace.path()))
+        .call::<SessionEvalCreate>(params.clone())
         .await
         .unwrap();
     let mut client = isolated.client().await;
-    let os = client
-        .call::<SessionEvalCreate>(eval_params(workspace.path()))
-        .await
-        .unwrap();
+    let os = client.call::<SessionEvalCreate>(params).await.unwrap();
     assert!(policy.isolation.contains("tier 0"), "{}", policy.isolation);
     assert!(os.isolation.contains("tier 1"), "{}", os.isolation);
 }
