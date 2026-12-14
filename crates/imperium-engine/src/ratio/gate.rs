@@ -559,6 +559,7 @@ impl super::RatioHost {
             return Err(super::no_tools(tool));
         }
         let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        let tools_narrowed = scope.tools != self.scope.tools;
         Ok(Begun::Dispatch(DispatchCall {
             id: format!("ratio-{n}"),
             name: tool.to_owned(),
@@ -566,7 +567,7 @@ impl super::RatioHost {
             scope,
             gate: Arc::new(CallGate::default()),
             desk: Arc::clone(&self.desk),
-            tools_narrowed: scope.tools != self.scope.tools,
+            tools_narrowed,
         }))
     }
 
