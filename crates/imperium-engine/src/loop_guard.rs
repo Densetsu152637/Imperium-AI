@@ -140,8 +140,10 @@ impl LoopGuard {
             label: label(name, &canonical),
         };
         let repeats_last = self.calls.back() == Some(&call);
-        if !OBSERVING.contains(&name) && !repeats_last {
-            // A call that changes things is progress, and what came before it no longer counts.
+        if !OBSERVING.contains(&name) && !repeats_last && !self.calls.contains(&call) {
+            // A call that changes things, and did not just happen with the same result, is
+            // progress: what came before it no longer counts. One that did (a failing edit
+            // or test tried again) keeps the history, so a cycle through it is seen.
             self.calls.clear();
             self.fresh_this_round = true;
         } else if !self.calls.contains(&call) {
@@ -452,6 +454,52 @@ mod tests {
             assert_eq!(round(&mut guard, "edit_file", r#"{"p":1}"#, "ok"), None);
             assert_eq!(
                 round(&mut guard, "run_command", r#"{"c":"t"}"#, "FAILED"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_read_then_the_same_failing_edit_over_and_over_is_a_loop() {
+        let mut guard = guard();
+        let step = |guard: &mut LoopGuard| {
+            let read = round(guard, "read_file", r#"{"p":"a"}"#, "text");
+            read.or(round(
+                guard,
+                "edit_file",
+                r#"{"p":"a","new":"b"}"#,
+                "no match",
+            ))
+        };
+        let mut found = None;
+        for _ in 0..4 {
+            found = step(&mut guard).or(found);
+        }
+        let Some(Detection::Nudge(what)) = found else {
+            panic!("expected a nudge");
+        };
+        assert!(what.contains("cycle of 2"), "{what}");
+        let mut found = None;
+        for _ in 0..4 {
+            found = step(&mut guard).or(found);
+        }
+        assert!(matches!(found, Some(Detection::Stop(_))), "{found:?}");
+    }
+
+    #[test]
+    fn a_read_then_edits_that_differ_is_never_a_loop() {
+        let mut guard = guard();
+        for index in 0..30 {
+            assert_eq!(round(&mut guard, "read_file", r#"{"p":"a"}"#, "text"), None);
+            let args = format!(r#"{{"p":"a","new":"{index}"}}"#);
+            assert_eq!(round(&mut guard, "edit_file", &args, "no match"), None);
+            assert_eq!(
+                round(
+                    &mut guard,
+                    "run_command",
+                    r#"{"c":"t"}"#,
+                    &format!("fail {index}")
+                ),
                 None
             );
         }
