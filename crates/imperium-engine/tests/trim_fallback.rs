@@ -256,3 +256,98 @@ async fn a_conversation_that_cannot_fit_the_window_fails_the_turn_without_a_requ
     assert!(message.contains("does not fit"), "{message}");
     assert_eq!(fake.total(), 0, "no request was sent");
 }
+
+/// Approximate tokens of a request body, counting its serialized size at four characters a
+/// token (an over-estimate of what the engine counts: JSON framing is included).
+fn approx_tokens(request: &Value) -> u64 {
+    request.to_string().len() as u64 / 4
+}
+
+#[tokio::test]
+async fn an_oversized_but_trimmable_conversation_is_trimmed_and_sent_once_within_the_window() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "word ".repeat(2_000)).unwrap();
+    // Compaction is off: only the pre-request fit can keep the conversation within the window.
+    let session = start_in(&url, dir.path(), None, WINDOW);
+
+    let mut trimmed_round = None;
+    for round in 0..10 {
+        let before = fake.total();
+        let events = turn(&session, &format!("brief {round}: read a.txt")).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::TurnCompleted { .. })),
+            "round {round}: {events:?}"
+        );
+        let trimmed = events.iter().any(
+            |event| matches!(event, SessionEvent::Notice { message } if message.contains("trimmed")),
+        );
+        if trimmed {
+            // One request for the read, one for the reply: the trim cost no extra request and
+            // none was sent over the window.
+            assert_eq!(fake.total() - before, 2, "requests in the trimmed round");
+            trimmed_round = Some(round);
+            break;
+        }
+    }
+    assert!(
+        trimmed_round.is_some(),
+        "the conversation outgrew the window"
+    );
+    for request in fake.turns() {
+        assert!(
+            approx_tokens(&request) <= WINDOW,
+            "a request exceeded the window: {} tokens",
+            approx_tokens(&request)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_trimmable_conversation_that_still_overflows_fails_the_turn_without_a_request() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    // Small results at first, then one that fills the room: the window holds the system
+    // prompt and tools (about 5,200 tokens) and little more.
+    std::fs::write(dir.path().join("a.txt"), "word ".repeat(400)).unwrap();
+    let session = start_in(&url, dir.path(), None, 6_500);
+
+    // Two ordinary rounds leave old tool results that can be trimmed.
+    for round in 0..2 {
+        let events = turn(&session, &format!("brief {round}: read a.txt")).await;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::TurnCompleted { .. })),
+            "round {round}: {events:?}"
+        );
+    }
+    let before = fake.total();
+
+    // The next read is larger, and it is the newest result, which is never trimmed: after the
+    // read the request for the reply cannot be made to fit even with the old results gone.
+    std::fs::write(dir.path().join("a.txt"), "word ".repeat(2_000)).unwrap();
+    let events = turn(&session, "brief 2: read a.txt").await;
+
+    assert!(
+        events.iter().any(
+            |event| matches!(event, SessionEvent::Notice { message } if message.contains("trimmed"))
+        ),
+        "old results were trimmed first: {events:?}"
+    );
+    let failure = events.iter().find_map(|event| match event {
+        SessionEvent::TurnFailed { message } => Some(message.clone()),
+        _ => None,
+    });
+    let message = failure.unwrap_or_else(|| panic!("the turn failed: {events:?}"));
+    assert!(message.contains("does not fit"), "{message}");
+    assert_eq!(
+        fake.total(),
+        before + 1,
+        "only the read was requested; the oversized reply request was never sent"
+    );
+}
