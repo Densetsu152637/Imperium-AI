@@ -905,3 +905,63 @@ async fn a_subagent_cancelled_before_its_first_turn_leaves_its_frame_budget_free
         "the frame's own model call ran: {seen:?}"
     );
 }
+
+/// A harness root that starts `user:limits` from its attended turn frame (turn 0), then
+/// resumes it from a frame that is unattended (turn 1).
+const NARROWER: &str = r#"meta { name: "narrower", version: "0.1.0", description: "RatioHost test root: resumes its subagent from a narrower frame" }
+
+fn said(r: Result<Untrusted<ToolResult>>) -> Untrusted<Str> {
+  match r {
+    Ok { value } => value.text,
+    Err { error } => "err: {text.show(error)}",
+  }
+}
+
+harness started() -> Untrusted<Str> {
+  let a = said(result(|| tools.call_tool("spawn_agent", json.parse(r"""{"brief": "report your limits", "harness": "user:limits"}"""))))
+  let report = said(result(|| tools.call_tool("await_tasks", json.encode({}))))
+  "{a} / {report}"
+}
+
+harness resumed() -> Untrusted<Str>
+  with { attended: false }
+{
+  let a = said(result(|| tools.call_tool("resume_agent", json.parse(r"""{"agent_id": "t1", "text": "report again"}"""))))
+  let report = said(result(|| tools.call_tool("await_tasks", json.encode({}))))
+  "{a} / {report}"
+}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let text = if turn.index == 0 { started() } else { resumed() }
+  { text: text, status: ReplyStatus.done }
+}
+"#;
+
+/// A subagent started from an attended frame and resumed from an unattended one runs
+/// unattended: a resumed run is within its resumer's authority too, never only the wider one it
+/// was started with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subagent_resumed_from_a_narrower_frame_runs_within_it() {
+    let mut run = start_with(
+        json!({}),
+        Setup {
+            registry: true,
+            root: Some(harness(compile_one("narrower", NARROWER), None)),
+            hooks: Vec::new(),
+            resume: None,
+            send: true,
+        },
+    )
+    .await;
+    let first = until_root_ends(&mut run, false).await;
+    run.session.send("again".into()).unwrap();
+    let second = until_root_ends(&mut run, false).await;
+    run.session.stop();
+    assert_eq!(first.finished.len(), 1, "{first:?}");
+    assert_eq!(first.finished[0].2, "tokens none; attended");
+    assert_eq!(second.finished.len(), 1, "{second:?}");
+    assert_eq!(second.finished[0].2, "tokens none; unattended");
+}

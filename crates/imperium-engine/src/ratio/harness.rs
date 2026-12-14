@@ -94,11 +94,23 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// A running harness subagent's run, by its id: its cancellation and the authority it runs
+/// within.
+pub(crate) type RunEntries = Mutex<std::collections::HashMap<String, RunEntry>>;
+
+/// One harness subagent run in [`RunEntries`].
+pub(crate) struct RunEntry {
+    seq: u64,
+    pub(crate) token: CancelToken,
+    /// The authority its run may not exceed (its parent's, met with whoever resumed it).
+    pub(crate) parent: Arc<Scope>,
+}
+
 /// Removes a running harness subagent's cancellation from the session's map when dropped, so a
 /// run that ends any way (its task aborted included) leaves no entry a later cancellation would
 /// reach. Only its own entry: one registered since under the same id stays.
 pub(crate) struct CancelEntry<'a> {
-    map: &'a Mutex<std::collections::HashMap<String, (u64, CancelToken)>>,
+    map: &'a RunEntries,
     id: String,
     seq: u64,
 }
@@ -106,15 +118,16 @@ pub(crate) struct CancelEntry<'a> {
 impl<'a> CancelEntry<'a> {
     /// Registers `token` as `id`'s cancellation until the entry is dropped.
     pub(crate) fn register(
-        map: &'a Mutex<std::collections::HashMap<String, (u64, CancelToken)>>,
+        map: &'a RunEntries,
         id: &str,
         token: CancelToken,
+        parent: Arc<Scope>,
     ) -> CancelEntry<'a> {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         map.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.to_owned(), (seq, token));
+            .insert(id.to_owned(), RunEntry { seq, token, parent });
         CancelEntry {
             map,
             id: id.to_owned(),
@@ -126,7 +139,7 @@ impl<'a> CancelEntry<'a> {
 impl Drop for CancelEntry<'_> {
     fn drop(&mut self) {
         let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        if map.get(&self.id).is_some_and(|(seq, _)| *seq == self.seq) {
+        if map.get(&self.id).is_some_and(|entry| entry.seq == self.seq) {
             map.remove(&self.id);
         }
     }
@@ -136,9 +149,14 @@ impl Drop for CancelEntry<'_> {
 /// what its model calls spend, which its turn counts.
 const CARVED: [BudgetKind; 3] = [BudgetKind::Tokens, BudgetKind::Cost, BudgetKind::ModelCalls];
 
-/// How many shares of what a frame has left one turn of a subagent takes when the frame's
-/// width gives no bound.
-const DEFAULT_SHARES: u64 = 4;
+/// The most shares a frame's remaining budget is split into for a subagent's turn without a
+/// budget of its own: its share is what the frame has left over min(width, this), so a frame
+/// with little left (8 model calls under the default width 16) still funds one.
+const MAX_SHARES: u64 = 4;
+
+/// Held while a turn reads what a frame has left and holds its carve, so carves made at once
+/// never see the same remainder (Ratio's own admissions are outside it: see `docs/05`).
+static CARVING: Mutex<()> = Mutex::new(());
 
 /// The budget ledger of the harness frame a tool call was made in (Ratio's own, for the
 /// evaluation that made it), so a subagent the call starts is charged to that frame.
@@ -234,9 +252,8 @@ impl Carve {
         let left = frame
             .filter(|frame| frame.capped)
             .map(|frame| frame.ledger.ledgers.remaining(frame.ledger.node));
-        let shares = frame.map_or(DEFAULT_SHARES, |frame| match frame.ledger.width {
-            0 => DEFAULT_SHARES,
-            width => u64::from(width),
+        let shares = frame.map_or(MAX_SHARES, |frame| {
+            u64::from(frame.ledger.width).clamp(1, MAX_SHARES)
         });
         let mut caps = Caps::NONE;
         for kind in CARVED {
@@ -267,6 +284,8 @@ impl Carve {
     /// The budget for one turn charged to `frame`: held on the frame's ledger when a carved
     /// kind is capped there.
     fn begin(self: &Arc<Self>, frame: Option<&RunFrame>) -> Result<CarveHold, String> {
+        // What is left is read and the carve held as one step.
+        let _carving = CARVING.lock().unwrap_or_else(PoisonError::into_inner);
         let caps = self.plan(frame)?;
         let held = match frame.filter(|frame| frame.capped) {
             Some(frame) => {
@@ -401,31 +420,60 @@ pub fn subagent_scope(parent: &Scope, own: &Scope) -> Result<Scope, String> {
             parent.max_depth
         ));
     }
-    let mut rules = own.rules.clone();
-    // No allow rule the parent lacks; every ask and deny rule the parent has.
-    rules.allow.retain(|rule| parent.rules.allow.contains(rule));
-    rules.ask.extend(parent.rules.ask.iter().cloned());
-    rules.deny.extend(parent.rules.deny.iter().cloned());
-    let heap = match (own.heap, parent.heap) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
     Ok(Scope {
-        tools: own.tools.meet(&parent.tools),
-        mode: own.mode.meet(parent.mode),
-        rules,
-        paths: own.paths.meet(&parent.paths),
-        location: own.location.meet(parent.location),
-        budget: own.budget.meet(&parent.budget),
-        sees: own.sees.meet(parent.sees),
         depth: parent.depth + 1,
-        max_depth: own.max_depth.min(parent.max_depth),
-        width: own.width.min(parent.width),
-        heap,
-        attended: own.attended && parent.attended,
         memory_writes: false,
         context: Context::Main,
+        ..scope_meet(own, parent)
     })
+}
+
+/// The meet of two scopes in every dimension Ratio attenuates: what both allow. The deeper
+/// depth is kept, and `a`'s context.
+#[must_use]
+pub fn scope_meet(a: &Scope, b: &Scope) -> Scope {
+    let mut rules = a.rules.clone();
+    // No allow rule `b` lacks; every ask and deny rule `b` has.
+    rules.allow.retain(|rule| b.rules.allow.contains(rule));
+    rules.ask.extend(b.rules.ask.iter().cloned());
+    rules.deny.extend(b.rules.deny.iter().cloned());
+    let heap = match (a.heap, b.heap) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    };
+    Scope {
+        tools: a.tools.meet(&b.tools),
+        mode: a.mode.meet(b.mode),
+        rules,
+        paths: a.paths.meet(&b.paths),
+        location: a.location.meet(b.location),
+        budget: a.budget.meet(&b.budget),
+        sees: a.sees.meet(b.sees),
+        depth: a.depth.max(b.depth),
+        max_depth: a.max_depth.min(b.max_depth),
+        width: a.width.min(b.width),
+        heap,
+        attended: a.attended && b.attended,
+        memory_writes: a.memory_writes && b.memory_writes,
+        context: a.context,
+    }
+}
+
+/// Whether a frame of scope `caller` may send a running harness subagent a message
+/// (`queue_agent`, `steer_agent`): only when the subagent's run is no wider than the caller in
+/// any dimension (its parent's authority within the caller's; depth, context and memory
+/// writes, which a subagent's own frame sets, are not compared).
+///
+/// # Errors
+///
+/// The first dimension in which the subagent's run is wider.
+pub fn within_caller(caller: &Scope, parent: &Scope) -> Result<(), String> {
+    let mut run = parent.clone();
+    run.depth = caller.depth;
+    run.memory_writes = false;
+    run.context = Context::Fresh;
+    ::ratio::frame::check_within(caller, &run, ::ratio::frame::FrameKind::Block)
+        .map_err(|dimension| format!("its run is wider than this frame in {dimension:?}"))
 }
 
 /// How a harness turn ended, for whoever runs the session (an evaluation's result).
@@ -1098,6 +1146,79 @@ mod tests {
         assert_eq!(frame.ledger.ledgers.reserved(root).tokens, 0);
     }
 
+    /// Carves made at once never see the same remainder: what all of them hold together stays
+    /// within what the frame had left.
+    #[test]
+    fn concurrent_carves_hold_no_more_than_the_frame_has_left() {
+        let (frame, _) = frame(Some(1_000), 1);
+        let frame = Arc::new(frame);
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let holds: Vec<_> = (0..8)
+            .map(|_| {
+                let (frame, start) = (Arc::clone(&frame), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    start.wait();
+                    Arc::new(Carve::default()).begin(Some(&frame)).ok()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        let held: u64 = holds
+            .iter()
+            .flatten()
+            .filter_map(|hold| hold.held.as_ref())
+            .map(|(_, reservation)| reservation.held.tokens)
+            .sum();
+        assert!(held <= 1_000, "held {held} of 1000");
+        // Width 1: the first takes all of it, and every other is refused.
+        assert_eq!(holds.iter().flatten().count(), 1);
+        for hold in holds.into_iter().flatten() {
+            hold.complete(Amounts::default());
+        }
+    }
+
+    /// A frame's share is over min(width, 4): one with 8 model calls under the default width
+    /// 16 still starts a subagent without a budget, which gets 2.
+    #[test]
+    fn a_share_is_over_at_most_4() {
+        let caps = Caps {
+            model_calls: Some(8),
+            ..Caps::NONE
+        };
+        let (ledgers, root) = Ledgers::new(caps, 16);
+        let node = ledgers.open(root, Caps::NONE, 16).unwrap();
+        let frame = RunFrame::new(FrameLedger {
+            ledgers,
+            node,
+            width: ::ratio::frame::DEFAULT_WIDTH,
+        });
+        let carve = Arc::new(Carve::default());
+        carve.check(Some(&frame)).unwrap();
+        let hold = carve.begin(Some(&frame)).unwrap();
+        assert_eq!(hold.caps.model_calls, Some(2));
+        hold.complete(Amounts::default());
+    }
+
+    /// A frame sends a running harness subagent nothing when the subagent's run is wider than
+    /// the frame (here: attended, or able to reach a hosted model, where the frame is not).
+    #[test]
+    fn a_narrower_frame_cannot_reach_a_wider_run() {
+        let run = Scope::session();
+        assert!(within_caller(&Scope::session(), &run).is_ok());
+        let mut unattended = Scope::session();
+        unattended.attended = false;
+        let refused = within_caller(&unattended, &run).unwrap_err();
+        assert!(refused.contains("Attended"), "{refused}");
+        let mut local = Scope::session();
+        local.location = Location::Local;
+        let refused = within_caller(&local, &run).unwrap_err();
+        assert!(refused.contains("Location"), "{refused}");
+        // A run already within the frame is reached.
+        assert!(within_caller(&local, &scope_meet(&run, &local)).is_ok());
+    }
+
     /// A child's session scope is capped at its carve, below the frame's own cap.
     #[test]
     fn a_childs_budget_is_its_carve() {
@@ -1117,8 +1238,9 @@ mod tests {
     #[test]
     fn a_cancel_entry_removes_only_itself() {
         let map = Mutex::new(std::collections::HashMap::new());
-        let old = CancelEntry::register(&map, "t1", CancelToken::new());
-        let new = CancelEntry::register(&map, "t1", CancelToken::new());
+        let parent = Arc::new(Scope::session());
+        let old = CancelEntry::register(&map, "t1", CancelToken::new(), Arc::clone(&parent));
+        let new = CancelEntry::register(&map, "t1", CancelToken::new(), parent);
         drop(old);
         assert!(lock_map(&map).contains_key("t1"));
         drop(new);

@@ -19,7 +19,7 @@
         "type": "string"
       },
       "budget": {
-        "description": "With harness: its spend cap from your budget: tokens, cost_usd, model_calls.",
+        "description": "With harness: spend cap {tokens, cost_usd, model_calls}.",
         "type": "object"
       },
       "deadline_s": {
@@ -39,7 +39,7 @@
         "type": "string"
       },
       "harness": {
-        "description": "A Ratio harness package the subagent runs instead of the native loop, such as std:default; only one harness.offered lists. Its permissions are never wider than yours. Not with single_call or knowledge.",
+        "description": "A Ratio harness package to run instead of the native loop, one harness.offered lists (e.g. std:default).",
         "type": "string"
       },
       "knowledge": {

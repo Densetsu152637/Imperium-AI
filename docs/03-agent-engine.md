@@ -1704,7 +1704,12 @@ loop, whatever the root agent runs.
   parent at its depth limit starts none. A frame narrowed in its tool set cannot call
   `spawn_agent` at all ([tool calls](#ratio-harness-tool-calls-implemented-in-part)); one
   narrowed only in its budget, `sees`, location, attendance, depth, width or heap can, and the
-  meet above applies there (an unattended frame starts an unattended subagent). Its calls go
+  meet above applies there (an unattended frame starts an unattended subagent). A resumed run
+  (`resume_agent`) is also within the authority of whoever resumes it: its parent for that run
+  is the meet of the authority it was started with and the resuming frame's (or agent's), so a
+  local-only or unattended frame resumes it local-only or unattended. A harness frame cannot
+  `queue_agent` or `steer_agent` into a running harness subagent whose run is wider than the
+  frame in any dimension (Ratio's `check_within`); the call is refused and nothing is sent. Its calls go
   through its own agent's path like any harness call, so the session's rules, mode, floor,
   hooks and approvals apply too.
 - **Its budget is carved from the frame.** A harness subagent's run (its turns until it
@@ -1713,7 +1718,7 @@ loop, whatever the root agent runs.
   frame. Each turn holds, on that frame's Ratio ledger (and its ancestors'), its carve of
   tokens, cost and model calls: what is left of `spawn_agent`'s `budget` (`tokens`,
   `cost_usd`, `model_calls`, for the subagent's whole life) within what the frame has left, or
-  without one a share of what the frame has left, 1 / the frame's width. The turn runs capped
+  without one a share of what the frame has left, 1 / min(the frame's width, 4). The turn runs capped
   at its carve, and when it ends the frame is charged what it spent and given back the rest (a
   turn dropped before it ended is charged all it held). So a frame's children together never
   spend more than its cap, several run at once, and the frame keeps budget for its own calls.

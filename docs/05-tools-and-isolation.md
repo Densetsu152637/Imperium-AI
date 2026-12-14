@@ -1619,13 +1619,15 @@ no wider than its parent's: the meet, in every dimension (tools, mode, rules, fo
 location, `sees`, caps, depth, width, heap, attended), of its own authority and the parent's,
 where the parent's is Imperium's record of the frame whose `spawn_agent` call started it, or the
 delegating agent's own authority. Each turn's tokens, cost and model calls are carved from what
-that frame has left (its `spawn_agent` `budget`, else a 1 / width share), held on the frame's
-ledger while it runs and charged back what it spent, so a frame's children together never spend
-more than its cap. Residual risk: Ratio v0.7.0 offers a host no checked reservation of
-arbitrary amounts, so a turn reads what is left and then holds it under two locks; a model
-call a parallel branch of the same frame admits between the two can overcommit the frame by
-that one call. It needs a Ratio follow-up: a checked `try_hold` of arbitrary amounts under the
-ledger lock. Its frame is one deeper than the parent's (a parent at the depth limit starts none) and
+that frame has left (its `spawn_agent` `budget`, else a 1 / min(width, 4) share), held on the
+frame's ledger while it runs and charged back what it spent, so a frame's children together
+never spend more than its cap. Carves are read and held under one host lock, so carves made at
+once never share a remainder. Residual risk: Ratio v0.7.0 offers a host no checked reservation
+of arbitrary amounts, and its own admissions do not take that lock, so a model call a parallel
+branch of the same frame admits between a carve's read and its hold can overcommit the frame
+by that one call. It needs a Ratio follow-up: a checked `try_hold` of arbitrary amounts under
+the ledger lock. A resumed run is within its resumer's authority too, and a narrower frame
+cannot message a wider running harness subagent. Its frame is one deeper than the parent's (a parent at the depth limit starts none) and
 never writes memory. Its calls then pass the four steps above on
 its own agent, so the session's rules, floor and approvals apply as for any call. Which package
 it may run is decided before it starts: only with `ratio.enabled`, only an offered package when

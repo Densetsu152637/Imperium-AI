@@ -1187,7 +1187,11 @@ impl Agent {
             .dispatch_ledger
             .clone()
             .map(crate::ratio::RunFrame::new);
-        let (handle, model) = resume_subagent(&self.shared, &args.agent_id, args.text, frame)?;
+        // And it runs within this caller's authority as well as the authority it was started
+        // with: a frame narrower than its starter never resumes it wider than itself.
+        let scope = self.delegation_scope();
+        let (handle, model) =
+            resume_subagent(&self.shared, &args.agent_id, args.text, frame, Some(&scope))?;
         self.tasks.insert(args.agent_id.clone(), handle);
         self.pausable_tasks.insert(args.agent_id.clone());
         Ok(format!(
@@ -1217,6 +1221,28 @@ impl Agent {
             &args.agent_id,
         ) {
             return Err(refused);
+        }
+        // A harness frame sends nothing into a running harness subagent whose run is wider
+        // than the frame: the message would run with the subagent's authority.
+        if let Some(scope) = &self.dispatch_scope {
+            let running = lock(&self.shared.ratio_cancels)
+                .get(&args.agent_id)
+                .map(|run| Arc::clone(&run.parent));
+            let parent = running.or_else(|| {
+                lock(&self.shared.subagent_ratio)
+                    .get(&args.agent_id)
+                    .map(|sub| Arc::clone(&sub.parent))
+            });
+            if let Some(parent) = parent
+                && let Err(why) = crate::ratio::within_caller(scope, &parent)
+            {
+                return Err(format!(
+                    "{} runs a Ratio harness with more authority than this harness frame \
+                     ({why}), so nothing was sent; resume it from this frame once it has \
+                     finished instead",
+                    args.agent_id
+                ));
+            }
         }
         // What it reads now came from a labelled conversation: it is labelled too (it takes
         // the label in at its next safe point, and a retry of its task keeps it).
@@ -1641,9 +1667,18 @@ pub(super) async fn run_subagent(
     // A harness subagent can be cancelled from now until it reports: before its first turn,
     // during any, and between its queued turns. The entry goes when the run does, however.
     let cancel = agent.ratio.is_some().then(::ratio::CancelToken::new);
-    let _cancel_entry = cancel
-        .clone()
-        .map(|token| crate::ratio::CancelEntry::register(&shared.ratio_cancels, &id, token));
+    let _cancel_entry = agent
+        .ratio
+        .as_ref()
+        .zip(cancel.clone())
+        .map(|(sub, token)| {
+            crate::ratio::CancelEntry::register(
+                &shared.ratio_cancels,
+                &id,
+                token,
+                Arc::clone(&sub.parent),
+            )
+        });
     agent.ratio_cancel = cancel;
     if let Some(payload) = spawned {
         shared
@@ -1865,8 +1900,8 @@ struct SubHarness {
 /// tool call in flight finishes first), it takes no further turn, and it reports as cancelled
 /// when it ends.
 pub(crate) fn cancel_subagent(shared: &Arc<Shared>, agent_id: &str) -> Result<(), String> {
-    if let Some((_, running)) = lock(&shared.ratio_cancels).get(agent_id) {
-        running.cancel();
+    if let Some(running) = lock(&shared.ratio_cancels).get(agent_id) {
+        running.token.cancel();
         return Ok(());
     }
     shared.agents.cancel(agent_id)?;
@@ -1888,12 +1923,15 @@ pub(crate) fn cancel_subagent(shared: &Arc<Shared>, agent_id: &str) -> Result<()
 /// Resumes a finished subagent with `text` as a new turn after its kept conversation, on the
 /// model it last ran on (found by spec after a restart; the session's model when it is gone).
 /// A harness subagent's run is charged to `frame`, the harness frame of the call resuming it
-/// (none for a native caller or the user). Returns its task and the model's spec.
+/// (none for a native caller or the user), and runs within `caller`'s authority (the resuming
+/// agent's or frame's) as well as the authority it was started with. Returns its task and the
+/// model's spec.
 pub(crate) fn resume_subagent(
     shared: &Arc<Shared>,
     agent_id: &str,
     text: String,
     frame: Option<crate::ratio::RunFrame>,
+    caller: Option<&::ratio::frame::Scope>,
 ) -> Result<(JoinHandle<TaskReport>, String), String> {
     if text.trim().is_empty() {
         return Err("the follow-up must not be empty".into());
@@ -1974,7 +2012,12 @@ pub(crate) fn resume_subagent(
     if tree.is_some() {
         agent = agent.writing();
     }
-    agent.ratio = ratio;
+    agent.ratio = ratio.map(|mut sub| {
+        if let Some(caller) = caller {
+            sub.parent = Arc::new(crate::ratio::scope_meet(&sub.parent, caller));
+        }
+        sub
+    });
     agent.run_frame = frame;
     agent.restore(shared.agents.conversation(agent_id));
     // Labelled as its own journalled events and its delegator's say.

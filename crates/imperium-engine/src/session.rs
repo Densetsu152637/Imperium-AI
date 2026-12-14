@@ -887,7 +887,7 @@ impl Session {
             .ok_or("the session is still starting; try again in a moment")?;
         // Nobody awaits a subagent the user resumed: its report is its `task_finished`.
         // The user's follow-up is charged to no harness frame (only to the subagent's budget).
-        let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text, None)?;
+        let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text, None, None)?;
         Ok(model)
     }
 
@@ -1129,7 +1129,7 @@ pub(crate) struct Shared {
     /// The cancellation of each harness subagent whose run (its turns before it reports) is
     /// under way, by its id, with the sequence number of the entry that registered it
     /// ([`crate::ratio::CancelEntry`]).
-    pub(crate) ratio_cancels: Mutex<HashMap<String, (u64, ::ratio::CancelToken)>>,
+    pub(crate) ratio_cancels: crate::ratio::RunEntries,
     /// Starts the programs of `run_script`; `None` when code mode is not available.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     /// Held by every read of a parallel run before it reads (tests only).
