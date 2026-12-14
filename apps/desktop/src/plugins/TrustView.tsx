@@ -88,7 +88,7 @@ function Diff({ diff }: { diff: RunDiff }) {
   );
 }
 
-const runLinesCount = (preview: PluginPreview): number => preview.hooks.length + preview.servers.length;
+const runLinesCount = (preview: PluginPreview): number => preview.hooks.length + preview.servers.length + preview.harnesses.length;
 
 export function TrustView({
   preview,
@@ -117,7 +117,7 @@ export function TrustView({
 }) {
   const back = useRef<HTMLButtonElement>(null);
   useEffect(() => back.current?.focus(), []);
-  const { hooks, servers } = runLines(preview);
+  const { hooks, servers, harnesses } = runLines(preview);
   const approvable = needsApproval(preview);
   const upToDate = action === "update" && isUpToDate(preview);
   // A folder or skill is approved as it is (nothing to compare with); a marketplace plugin as the marketplace offers it now.
@@ -176,6 +176,7 @@ export function TrustView({
       )}
       <Lines title="Hooks" lines={hooks} />
       <Lines title="MCP servers" lines={servers} />
+      <Lines title="Ratio harnesses (run with the plugin's trust)" lines={harnesses} />
       {!approvable && <p className="connectors-note">This plugin has no hooks or servers, so there is nothing to approve. It adds only skills, commands or agents.</p>}
       <dl className="plugin-facts">
         {facts.map(([label, value]) =>

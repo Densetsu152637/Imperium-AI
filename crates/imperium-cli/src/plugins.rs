@@ -880,7 +880,8 @@ fn render(preview: &PluginPreview) -> String {
             claims.join("; ")
         ));
     }
-    let has_code = !preview.hooks.is_empty() || !preview.servers.is_empty();
+    let has_code =
+        !preview.hooks.is_empty() || !preview.servers.is_empty() || !preview.harnesses.is_empty();
     if has_code {
         text.push_str("It would run:\n");
         for hook in &preview.hooks {
@@ -924,13 +925,18 @@ fn render(preview: &PluginPreview) -> String {
                 ));
             }
         }
+        for harness in &preview.harnesses {
+            text.push_str(&format!(
+                "  Ratio harness {harness} (runs with the plugin's trust)\n"
+            ));
+        }
         if preview.launcher {
             text.push_str(
                 "WARNING: something it runs starts a launcher that fetches more code (npx, uvx, @latest), which this listing cannot show. Even without this warning, a script can download and run code.\n",
             );
         }
     } else {
-        text.push_str("It has no hooks or servers, so nothing in it runs.\n");
+        text.push_str("It has no hooks, servers or harnesses, so nothing in it runs.\n");
     }
     for (label, names) in [
         ("skills", &preview.skills),
@@ -1029,7 +1035,7 @@ fn render_list(listing: &PluginsListResult) -> String {
                 .unwrap_or_default();
             text.push_str(&format!("  source: {source}{commit}\n"));
         }
-        if plugin.hooks > 0 || !plugin.servers.is_empty() {
+        if plugin.hooks > 0 || !plugin.servers.is_empty() || !plugin.harnesses.is_empty() {
             text.push_str(&format!(
                 "  runs: {} hooks; servers: {}\n",
                 plugin.hooks,
@@ -1039,6 +1045,13 @@ fn render_list(listing: &PluginsListResult) -> String {
                     plugin.servers.join(", ")
                 }
             ));
+            if !plugin.harnesses.is_empty() {
+                text.push_str(&format!(
+                    "  harnesses: {}
+",
+                    plugin.harnesses.join(", ")
+                ));
+            }
         }
         if !plugin.missing_secrets.is_empty() {
             text.push_str(&format!(
@@ -1459,6 +1472,7 @@ mod tests {
             commands: Vec::new(),
             agents: Vec::new(),
             commands_with_shell: Vec::new(),
+            harnesses: Vec::new(),
             sha256: "aa".repeat(32),
             runs_digest: String::new(),
             installed,

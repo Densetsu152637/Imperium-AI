@@ -92,7 +92,7 @@ permissions, UI mod entry points, and router hints.
   of another name); the folder is, or holds, a symbolic
   link, junction or other reparse point; its content hash differs from the recorded one; or it
   has hooks, servers or harnesses and no approval the build honours whose hash and run summary digest
-  (`plugins::runs`) equal what is there now. An unrecorded folder with neither hooks nor servers
+  (`plugins::runs`) equal what is there now. An unrecorded folder with no hooks, servers or harnesses
   loads, except one an agent installed (`origin = agent`): that is withheld, with or without code,
   unless it has an approval the build honours whose hash equals what is there now (`an agent
   installed it and you have not approved it`). The gate returns the folders it allows, and a session loads a folder under
@@ -245,7 +245,7 @@ unlike the entry's, and any link or junction in the source. It creates
 folder is never merged into or overwritten; on Windows the move's copy fallback still always runs,
 but only into the empty folder just claimed), moves the content into it, writes `.imperium-source.json` and the record (`origin = marketplace`,
 no approval) and journals a `config.changes` entry (`config.undo` removes the folder). It never
-approves: a plugin with hooks or servers is installed **withheld**, and the result's `withheld`
+approves: a plugin with hooks, servers or Ratio harnesses is installed **withheld**, and the result's `withheld`
 and `reason` (the gate's) say so and point at the desktop app, the only place an approval
 counts; a plugin with neither loads. A stray `approve` or `environment` is ignored and noted.
 
@@ -261,7 +261,7 @@ load"), and its hook and server counts; folders that hold no plugin are listed a
 does not matter), moves the folder to `<data>/config-trash/` and removes its record, and journals
 a `config.changes` entry holding the folder's content hash and the record. Its secrets are not
 touched (stage 5). An agent's `install_extension` of a plugin, from a git URL, a folder or `name@marketplace`, is recorded too (`origin = agent`,
-no approval, so one with hooks or servers stays withheld whatever the user turns on); the daemon
+no approval, so one with hooks, servers or harnesses stays withheld whatever the user turns on); the daemon
 runs the first-start migration first if it has not, and refuses the install if the record file
 cannot be written.
 
@@ -290,7 +290,7 @@ hash answers `up_to_date` and changes nothing. Otherwise the swap is: take the o
 the store; move the old folder to `<data>/config-trash/`; create the folder exclusively and fill
 it; write the new record with **no approval**. At no instant does an old record or approval meet
 new content, and between the last two steps the new content has no record, so the gate withholds
-its code. A failure puts the old folder and record back. Any plugin with hooks or servers is
+its code. A failure puts the old folder and record back. Any plugin with hooks, servers or harnesses is
 withheld after an update until approved afresh, even when only a skill changed.
 
 **Secrets (protocol 0.54; not a paired phone).** For a plugin installed from a marketplace or by an
@@ -456,7 +456,7 @@ never read as an option; nothing is run.
 `install <name@mp> [--env e] [--sha256 h] [--yes]`, `update <name> [--sha256 h] [--yes]`,
 `enable|disable <name> [--env e]`, `uninstall <name> [--delete-secrets]`, `list [--env e]` and
 `secret set|delete <name> <VAR>`. **There is no approving command**: a command line can be driven
-by an agent, so nothing it does counts as the user's approval; a plugin with hooks or servers
+by an agent, so nothing it does counts as the user's approval; a plugin with hooks, servers or harnesses
 is approved only by the desktop app's native dialog. `install` and `update` call
 `plugins.inspect` and print the trust prompt (the marketplace and plugin source with commits, the
 plugin's own unverified claims, every hook and server with the install folder expanded, the
@@ -885,7 +885,7 @@ it does not count as the desktop app's approval, so it is kept apart from the ne
 
 **What an agent installs is withheld until the desktop app approves it.** A plugin or skill an
 agent installs is recorded with `origin = agent` and no approval, and the load-time gate (below)
-withholds it from every session, with or without hooks or servers, until the user approves it in
+withholds it from every session, with or without hooks, servers or harnesses, until the user approves it in
 the Imperium desktop app (Plugins, Installed) from the preview of its folder
 (`plugins.inspect_folder`, with `kind: "skill"` for a skill) through the same identity-checked
 challenge as any plugin approval. The install question and the desktop approval are two steps on
@@ -933,7 +933,7 @@ journalled with the session, and the agent is told when the plugin is withheld. 
 approve: that needs the desktop app's native dialog and the OS presence check ([who may
 approve](plans/plugin-marketplace.md#who-may-approve)).
 
-**A plugin with hooks or MCP servers installs turned off.** Its hooks are active from a session's
+**A plugin with hooks, MCP servers or Ratio harnesses installs turned off.** Its hooks are active from a session's
 start, and an agent's `activate_plugin` would start its servers: downloaded code running as the
 user with no approval, which is the same as the install running it. So the install adds the
 plugin to `extensions.disabled_plugins` and tells the agent so. A disabled plugin is not offered

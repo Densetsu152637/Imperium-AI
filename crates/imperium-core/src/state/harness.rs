@@ -116,8 +116,19 @@ impl DaemonState {
     /// (which skip the gate, as their hooks do); and `project`'s `.imperium/harnesses/` only when
     /// it is in `ratio.trusted_projects` of the user's own configuration (an environment's file
     /// cannot set it).
-    pub(crate) fn harness_sources(&self, project: Option<&Path>) -> crate::harnesses::Sources {
+    ///
+    /// A plugin counts only while it is switched on for the session: the user's list, the
+    /// environment's lists and a trusted repository's (merged into `settings`) all apply, as they
+    /// do when the session loads its plugins.
+    pub(crate) fn harness_sources(
+        &self,
+        project: Option<&Path>,
+        settings: &imperium_config::Settings,
+        environment_id: Option<&str>,
+    ) -> crate::harnesses::Sources {
         let user = self.settings();
+        let (user_list, repository, environment) =
+            self.plugin_lists(&settings.extensions.disabled_plugins, &[], environment_id);
         let gate =
             crate::plugin_records::gate(&self.paths, crate::plugin_records::production_verifier());
         let folders = gate
@@ -128,7 +139,8 @@ impl DaemonState {
             ));
         let plugins = folders.filter_map(|folder| {
             let plugin = crate::plugin_records::parse(&folder)?;
-            (!user.extensions.disabled_plugins.contains(&plugin.name))
+            plugin_switch(&plugin.name, &user_list, &repository, &environment)
+                .on
                 .then(|| (plugin.name.clone(), folder))
         });
         let mut sources = crate::harnesses::Sources::none().with_plugins(plugins);
@@ -150,13 +162,14 @@ impl DaemonState {
         spec: &str,
         settings: &imperium_config::Settings,
         project: Option<&Path>,
+        environment_id: Option<&str>,
     ) -> Result<Choice, String> {
         let choice = crate::harnesses::select(
             spec,
             &self.harness_profiles(),
             &self.settings().harness.settings,
             self.paths.config_dir(),
-            &self.harness_sources(project),
+            &self.harness_sources(project, settings, environment_id),
             &self.settings().harness.offered,
         )?;
         if matches!(choice, Choice::Ratio(_)) && !settings.ratio.enabled {
@@ -361,8 +374,19 @@ impl DaemonState {
         use imperium_protocol::jsonrpc::codes;
         let id = session.id().to_owned();
         let settings = self.session_settings(&id);
+        let environment_id = self
+            .placements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .and_then(|p| p.environment_id.clone());
         let choice = self
-            .select_harness(spec, &settings, Some(Path::new(session.project_dir())))
+            .select_harness(
+                spec,
+                &settings,
+                Some(Path::new(session.project_dir())),
+                environment_id.as_deref(),
+            )
             .map_err(|e| (codes::INVALID_PARAMS, e))?;
         // A running session's tools, model and instructions are fixed when it starts: a profile
         // that carries any of them is selected by starting the session with it, never applied
@@ -449,22 +473,22 @@ impl DaemonState {
         let packages = crate::harnesses::list(
             self.paths.config_dir(),
             &settings.harness.offered,
-            &self.harness_sources(None),
+            &self.harness_sources(None, &self.settings(), None),
         )
-            .into_iter()
-            .map(|l| HarnessPackage {
-                name: l.name,
-                version: l.version,
-                source: l.source,
-                path: l.path.map(|p| p.display().to_string()),
-                hash: l.hash,
-                closure_hash: l.closure_hash,
-                has_turn: l.has_turn,
-                diagnostics: l.diagnostics,
-                offered: l.offered,
-                active: l.active,
-            })
-            .collect();
+        .into_iter()
+        .map(|l| HarnessPackage {
+            name: l.name,
+            version: l.version,
+            source: l.source,
+            path: l.path.map(|p| p.display().to_string()),
+            hash: l.hash,
+            closure_hash: l.closure_hash,
+            has_turn: l.has_turn,
+            diagnostics: l.diagnostics,
+            offered: l.offered,
+            active: l.active,
+        })
+        .collect();
         let profiles = self
             .harness_profiles()
             .into_iter()
@@ -504,7 +528,7 @@ impl DaemonState {
             match crate::harnesses::test(
                 &target,
                 self.paths.config_dir(),
-                &self.harness_sources(None),
+                &self.harness_sources(None, &self.settings(), None),
             ) {
                 Ok(report) => {
                     result.tests = Some(imperium_protocol::methods::HarnessTestReport {
@@ -535,7 +559,7 @@ impl DaemonState {
             &self.harness_profiles(),
             &self.settings().harness.settings,
             self.paths.config_dir(),
-            &self.harness_sources(None),
+            &self.harness_sources(None, &self.settings(), None),
             &self.settings().harness.offered,
         ) {
             Ok(Choice::Native { profile, .. }) => HarnessesCheckResult {
@@ -574,7 +598,7 @@ impl DaemonState {
         let (resolved, files) = crate::harnesses::source(
             spec,
             self.paths.config_dir(),
-            &self.harness_sources(None),
+            &self.harness_sources(None, &self.settings(), None),
         )?;
         let program = &resolved.program;
         Ok(HarnessesSourceResult {
@@ -608,7 +632,7 @@ impl DaemonState {
         template: &str,
     ) -> Result<(String, HarnessPromptPreview), String> {
         let settings = self.settings();
-        let selection = match self.select_harness(spec, &settings, None)? {
+        let selection = match self.select_harness(spec, &settings, None, None)? {
             Choice::Ratio(selection) => selection,
             Choice::Native { .. } => {
                 return Err(format!(

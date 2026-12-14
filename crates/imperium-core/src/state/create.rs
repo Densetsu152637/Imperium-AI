@@ -462,7 +462,12 @@ impl DaemonState {
         let early_harness = if options.eval.is_some() {
             None
         } else {
-            self.early_harness(&options, settings, Some(Path::new(project_dir)))?
+            self.early_harness(
+                &options,
+                settings,
+                Some(Path::new(project_dir)),
+                options.environment_id.as_deref(),
+            )?
         };
         let profile_agent = early_harness
             .as_ref()
@@ -970,7 +975,7 @@ impl DaemonState {
                             &self.harness_profiles(),
                             &settings.harness.settings,
                             self.paths.config_dir(),
-                            &self.harness_sources(Some(Path::new(project_dir))),
+                            &self.harness_sources(Some(Path::new(project_dir)), settings, None),
                             &self.settings().harness.offered,
                         )
                         .map_err(|error| {
@@ -1279,7 +1284,7 @@ impl DaemonState {
         if options.eval.is_none() && options.harness.is_some() {
             let narrowed = self.environment_settings(Some(&env.id)).settings;
             let project = env.folders.first().map(Path::new);
-            self.early_harness(&options, &narrowed, project)?;
+            self.early_harness(&options, &narrowed, project, Some(&env.id))?;
         }
         if options.subfolder.is_some() && env.folders.is_empty() {
             return Err(EnvironmentError::Invalid(format!(
@@ -1428,6 +1433,7 @@ impl DaemonState {
         options: &SessionOptions,
         settings: &imperium_config::Settings,
         project: Option<&Path>,
+        environment_id: Option<&str>,
     ) -> Result<Option<EarlyHarness>, CreateError> {
         let recorded = options.resume_id.as_ref().and_then(|id| {
             let text = std::fs::read_to_string(self.meta_path(id)).ok()?;
@@ -1448,7 +1454,7 @@ impl DaemonState {
             },
             (None, None) => return Ok(None),
         };
-        let choice = self.select_harness(&spec, settings, project);
+        let choice = self.select_harness(&spec, settings, project, environment_id);
         if options.harness.is_some()
             && let Err(error) = &choice
         {
@@ -1549,7 +1555,7 @@ impl DaemonState {
             &self.harness_profiles(),
             &settings.harness.settings,
             self.paths.config_dir(),
-            &self.harness_sources(Some(project)),
+            &self.harness_sources(Some(project), settings, None),
             &self.settings().harness.offered,
         )
         .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;

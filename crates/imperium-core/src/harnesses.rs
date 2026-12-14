@@ -134,7 +134,11 @@ impl Sources {
 
     /// The package `name` of `source` on disk: `Ok(None)` when the source is not covered or the
     /// folder holds none of that name; a link anywhere above the package is refused.
-    fn package(&self, source: &Source, name: &PackageName) -> Result<Option<DiskPackage>, RegistryError> {
+    fn package(
+        &self,
+        source: &Source,
+        name: &PackageName,
+    ) -> Result<Option<DiskPackage>, RegistryError> {
         let Some(folder) = self.folder(source) else {
             return Ok(None);
         };
@@ -885,7 +889,7 @@ pub fn select(
     };
     let resolved = resolve_in(package, config_dir, sources)
         .and_then(runnable)
-        .and_then(|resolved| profile_may_use(profile, resolved, offered_by))
+        .and_then(|resolved| profile_may_use(profile, package, resolved, offered_by))
         .map_err(|e| format!("the profile {} names {package}: {e}", profile.name))?;
     let mut merged = settings.clone();
     let mut notices = Vec::new();
@@ -919,11 +923,21 @@ pub fn select(
 /// another plugin's.
 fn profile_may_use(
     profile: &AgentDef,
+    package: &str,
     resolved: Resolved,
     offered_by: &[String],
 ) -> Result<Resolved, String> {
     if settings_trusted(&profile.origin) {
         return Ok(resolved);
+    }
+    // A file is never a package of a source: a path would otherwise load as `project:<stem>`
+    // from anywhere on disk, with no `ratio.trusted_projects` check, and `project:*` in
+    // `harness.offered` would match it.
+    if package.trim().ends_with(".ratio") {
+        return Err(format!(
+            "a {} profile cannot name a file; name a package of its own source or one in              harness.offered",
+            profile.origin
+        ));
     }
     let name = resolved.program.name.as_str();
     let own = match profile.origin.split_once(':') {
@@ -1194,48 +1208,48 @@ pub fn source(
             // `plugin:<plugin>/<name>` names its package after the slash.
             let bare = qualified_rest.rsplit('/').next().unwrap_or(qualified_rest);
             match &resolved.path {
-            None => {
-                for (_, path, text) in SHIPPED.iter().filter(|(p, _, _)| *p == bare) {
-                    files.push(SourceFile {
-                        path: (*path).to_owned(),
-                        text: (*text).to_owned(),
-                    });
-                }
-            }
-            Some(path) => {
-                let (root, source) = if path.is_dir() {
-                    (path.clone(), Source::User)
-                } else {
-                    let label = resolved.source.as_str();
-                    (
-                        path.parent().map(Path::to_path_buf).unwrap_or_default(),
-                        if label == "user" {
-                            Source::User
-                        } else {
-                            Source::Project
-                        },
-                    )
-                };
-                let disk = DiskPackage {
-                    id: package_id(source, bare)?,
-                    root: root.clone(),
-                    entry: RelPath::parse("main.ratio").map_err(|e| format!("{e:?}"))?,
-                };
-                let mut paths = Vec::new();
-                ratio_files(&root, "", 0, &mut paths);
-                paths.sort();
-                for rel in paths {
-                    let Ok(parsed) = RelPath::parse(&rel) else {
-                        continue;
-                    };
-                    if let Ok(bytes) = disk.open(&parsed, MAX_SOURCE_BYTES) {
+                None => {
+                    for (_, path, text) in SHIPPED.iter().filter(|(p, _, _)| *p == bare) {
                         files.push(SourceFile {
-                            path: rel,
-                            text: String::from_utf8_lossy(&bytes).into_owned(),
+                            path: (*path).to_owned(),
+                            text: (*text).to_owned(),
                         });
                     }
                 }
-            }
+                Some(path) => {
+                    let (root, source) = if path.is_dir() {
+                        (path.clone(), Source::User)
+                    } else {
+                        let label = resolved.source.as_str();
+                        (
+                            path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                            if label == "user" {
+                                Source::User
+                            } else {
+                                Source::Project
+                            },
+                        )
+                    };
+                    let disk = DiskPackage {
+                        id: package_id(source, bare)?,
+                        root: root.clone(),
+                        entry: RelPath::parse("main.ratio").map_err(|e| format!("{e:?}"))?,
+                    };
+                    let mut paths = Vec::new();
+                    ratio_files(&root, "", 0, &mut paths);
+                    paths.sort();
+                    for rel in paths {
+                        let Ok(parsed) = RelPath::parse(&rel) else {
+                            continue;
+                        };
+                        if let Ok(bytes) = disk.open(&parsed, MAX_SOURCE_BYTES) {
+                            files.push(SourceFile {
+                                path: rel,
+                                text: String::from_utf8_lossy(&bytes).into_owned(),
+                            });
+                        }
+                    }
+                }
             }
         }
         None => {}
@@ -1460,12 +1474,30 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (profiles, _) = profiles(home.path(), &[]);
         let empty = BTreeMap::new();
-        let error = select("emperor", &profiles, &empty, home.path(), &Sources::none(), &[]).unwrap_err();
+        let error = select(
+            "emperor",
+            &profiles,
+            &empty,
+            home.path(),
+            &Sources::none(),
+            &[],
+        )
+        .unwrap_err();
         assert!(
             error.contains("cannot run") && error.contains("user:consul"),
             "{error}"
         );
-        assert!(select("user:emperor", &profiles, &empty, home.path(), &Sources::none(), &[]).is_err());
+        assert!(
+            select(
+                "user:emperor",
+                &profiles,
+                &empty,
+                home.path(),
+                &Sources::none(),
+                &[]
+            )
+            .is_err()
+        );
         let listed = list(home.path(), &[], &Sources::none());
         let emperor = listed.iter().find(|l| l.name == "user:emperor").unwrap();
         assert!(!emperor.has_turn && emperor.hash.is_some());
@@ -1484,12 +1516,40 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let (profiles, _) = profiles(home.path(), &[]);
         let empty = BTreeMap::new();
-        let profile = ratio(select("consul", &profiles, &empty, home.path(), &Sources::none(), &[]).unwrap());
-        let package = ratio(select("user:consul", &profiles, &empty, home.path(), &Sources::none(), &[]).unwrap());
+        let profile = ratio(
+            select(
+                "consul",
+                &profiles,
+                &empty,
+                home.path(),
+                &Sources::none(),
+                &[],
+            )
+            .unwrap(),
+        );
+        let package = ratio(
+            select(
+                "user:consul",
+                &profiles,
+                &empty,
+                home.path(),
+                &Sources::none(),
+                &[],
+            )
+            .unwrap(),
+        );
         assert_eq!(profile.profile.as_deref(), Some("consul"));
         assert_eq!(profile.resolved.program.hash, package.resolved.program.hash);
         assert!(matches!(
-            select("native", &profiles, &empty, home.path(), &Sources::none(), &[]).unwrap(),
+            select(
+                "native",
+                &profiles,
+                &empty,
+                home.path(),
+                &Sources::none(),
+                &[]
+            )
+            .unwrap(),
             Choice::Native {
                 profile: None,
                 agent: None
@@ -1554,7 +1614,8 @@ mod tests {
             "{notices:?}"
         );
         let empty = BTreeMap::new();
-        let chosen = ratio(select("consul", &all, &empty, home.path(), &Sources::none(), &[]).unwrap());
+        let chosen =
+            ratio(select("consul", &all, &empty, home.path(), &Sources::none(), &[]).unwrap());
         assert_eq!(chosen.profile_origin.as_deref(), Some("builtin"));
         assert_eq!(chosen.resolved.program.name, "user:consul");
         // With a `harness` of its own the file is a profile and replaces the built-in one.
@@ -1565,7 +1626,8 @@ mod tests {
         .unwrap();
         let (all, notices) = profiles(home.path(), &[]);
         assert!(notices.is_empty(), "{notices:?}");
-        let chosen = ratio(select("consul", &all, &empty, home.path(), &Sources::none(), &[]).unwrap());
+        let chosen =
+            ratio(select("consul", &all, &empty, home.path(), &Sources::none(), &[]).unwrap());
         assert_eq!(chosen.profile_origin.as_deref(), Some("user"));
     }
 
@@ -1619,7 +1681,9 @@ mod tests {
         assert!(resolve_offered("user:emperor", &consul, home.path(), &Sources::none()).is_err());
         let file = home.path().join("x.ratio");
         let all = vec!["user:*".to_owned(), "project:*".to_owned()];
-        assert!(resolve_offered(&file.to_string_lossy(), &all, home.path(), &Sources::none()).is_err());
+        assert!(
+            resolve_offered(&file.to_string_lossy(), &all, home.path(), &Sources::none()).is_err()
+        );
         assert!(
             !offered("user:consul", &["*".to_owned()]),
             "a bare * names no source"
@@ -1652,12 +1716,32 @@ mod tests {
             "user:consul".to_owned(),
             BTreeMap::from([("calculator".to_owned(), "x".to_owned())]),
         );
-        let careful = ratio(select("careful", &profiles, &user_settings, home.path(), &Sources::none(), &[]).unwrap());
+        let careful = ratio(
+            select(
+                "careful",
+                &profiles,
+                &user_settings,
+                home.path(),
+                &Sources::none(),
+                &[],
+            )
+            .unwrap(),
+        );
         let consul = &careful.settings["user:consul"];
         assert_eq!(consul["methods"], "warrant,defeater");
         assert_eq!(consul["calculator"], "x", "the user's own settings stay");
         assert!(careful.notices.is_empty());
-        let loud = ratio(select("loud", &profiles, &user_settings, home.path(), &Sources::none(), &[]).unwrap());
+        let loud = ratio(
+            select(
+                "loud",
+                &profiles,
+                &user_settings,
+                home.path(),
+                &Sources::none(),
+                &["user:consul".to_owned()],
+            )
+            .unwrap(),
+        );
         assert!(!loud.settings["user:consul"].contains_key("methods"));
         assert!(
             loud.notices[0].contains("were ignored"),
@@ -1665,7 +1749,17 @@ mod tests {
             loud.notices
         );
         // Another agent's selection of the package does not get the profile's settings.
-        let plain = ratio(select("user:consul", &profiles, &user_settings, home.path(), &Sources::none(), &[]).unwrap());
+        let plain = ratio(
+            select(
+                "user:consul",
+                &profiles,
+                &user_settings,
+                home.path(),
+                &Sources::none(),
+                &[],
+            )
+            .unwrap(),
+        );
         assert!(!plain.settings["user:consul"].contains_key("methods"));
     }
 
@@ -1751,7 +1845,10 @@ pub harness turn(turn: Turn) -> Reply
     fn a_projects_package_loads_only_when_its_folder_is_trusted() {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        write_package(&project.path().join(".imperium").join("harnesses"), "greeter");
+        write_package(
+            &project.path().join(".imperium").join("harnesses"),
+            "greeter",
+        );
         let untrusted = Sources::none().with_project(project.path(), &[]);
         let elsewhere = tempfile::tempdir().unwrap();
         let other = Sources::none().with_project(project.path(), &[elsewhere.path().to_path_buf()]);
@@ -1764,8 +1861,7 @@ pub harness turn(turn: Turn) -> Reply
                     .any(|l| l.name.starts_with("project:"))
             );
         }
-        let trusted =
-            Sources::none().with_project(project.path(), &[project.path().to_path_buf()]);
+        let trusted = Sources::none().with_project(project.path(), &[project.path().to_path_buf()]);
         let found = resolve_in("project:greeter", home.path(), &trusted).unwrap();
         assert_eq!(found.source, "project");
         assert_eq!(found.program.name, "project:greeter");
@@ -1799,9 +1895,8 @@ pub harness turn(turn: Turn) -> Reply
         write_package(&home.path().join("harnesses"), "mine");
         let covered = Sources::none().with_plugins([("acme".to_owned(), acme)]);
         let agent = |origin: &str, harness: &str| {
-            let text = format!(
-                "---\nname: p\ndescription: d\nharness: ratio:{harness}\n---\nBody.\n"
-            );
+            let text =
+                format!("---\nname: p\ndescription: d\nharness: ratio:{harness}\n---\nBody.\n");
             imperium_extensions::agents::parse(&text, origin, Path::new("p.md"))
                 .expect("parses")
                 .0
@@ -1824,9 +1919,22 @@ pub harness turn(turn: Turn) -> Reply
         assert!(pick("plugin:acme", "user:mine", &[]).is_err());
         assert!(pick("project", "user:mine", &[]).is_err());
         assert!(pick("plugin:acme", "user:mine", &["user:mine".to_owned()]).is_ok());
-        assert!(pick("plugin:other", "plugin:acme/greeter", &["plugin:acme/*".to_owned()]).is_ok());
+        assert!(
+            pick(
+                "plugin:other",
+                "plugin:acme/greeter",
+                &["plugin:acme/*".to_owned()]
+            )
+            .is_ok()
+        );
         // A bare name is judged by what it resolves to.
         assert!(pick("project", "mine", &[]).is_err());
+        // A file path is refused for a foreign profile, offered or not.
+        let file = home.path().join("harnesses").join("x.ratio");
+        std::fs::write(&file, GREETER).unwrap();
+        let file = file.to_string_lossy().into_owned();
+        assert!(pick("project", &file, &[]).is_err());
+        assert!(pick("project", &file, &["project:*".to_owned()]).is_err());
         // The user's own profile and the built-in ones are not held to it.
         assert!(pick("user", "user:mine", &[]).is_ok());
         assert!(pick(imperium_extensions::BUILTIN_ORIGIN, "user:mine", &[]).is_ok());

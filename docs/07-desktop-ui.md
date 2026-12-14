@@ -1345,7 +1345,7 @@ installed version read at its own commit; if that cannot be read it says so and 
   (`counted`, `dialog-only`, `dev`), that they cancelled (nothing changed), or why not, noting an install that is now
   withheld.
 - **Install without approving** and **Update without approving** call the daemon's install and update and leave a plugin
-  with code withheld. A plugin with no hooks or servers has nothing to approve and only offers *Install* or *Update*.
+  with code withheld. A plugin with no hooks, servers or Ratio harnesses has nothing to approve and only offers *Install* or *Update*.
 - **Where the platform cannot approve** (Windows before signed releases, or when the answer says no approval counts)
   *Approve* is replaced by the reason, and installing without approving stays.
 - **Secrets** are write-only: one password field per variable a plugin's servers need, a *Saved* or *Missing* badge, and
