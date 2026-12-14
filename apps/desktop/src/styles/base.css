@@ -31,7 +31,10 @@ textarea {
   color: inherit;
 }
 
-/* Buttons: flat, a hairline edge; .primary fills with the accent, .ghost is bare. */
+/* Buttons: a hairline edge; .primary fills with the accent, .ghost is bare. The button variants
+   are pills (docs/22, Spacing, shape and size); a bare <button> that a component restyles keeps
+   its own shape. State layers: hover --state-hover, keyboard focus --state-focus, press
+   --state-press on the bare variants; a raised button lightens its own surface. */
 button {
   font: inherit;
   color: inherit;
@@ -61,6 +64,15 @@ button:disabled {
   cursor: default;
 }
 
+button:not([class]),
+button.primary,
+button.ghost,
+button.danger,
+button.small,
+button.icon-only {
+  border-radius: var(--radius-full);
+}
+
 button.primary {
   background: var(--accent);
   border-color: transparent;
@@ -82,8 +94,17 @@ button.ghost {
 
 button.ghost:hover:not(:disabled),
 button.ghost[aria-expanded="true"] {
-  background: var(--surface-hover);
+  background: var(--state-hover);
   color: var(--text);
+}
+
+button.ghost:focus-visible {
+  background: var(--state-focus);
+  color: var(--text);
+}
+
+button.ghost:active:not(:disabled) {
+  background: var(--state-press);
 }
 
 /* A link reads --link, not the accent: a white accent cannot say "link" by hue. */
