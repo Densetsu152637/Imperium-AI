@@ -176,8 +176,18 @@ async fn commands_on_the_default_tier_cannot_write_the_daemons_folders() {
     assert_eq!(results.len(), 4, "{results:?}");
     assert!(results[0].0, "the control command runs: {results:?}");
     assert!(project.join("inside.txt").exists(), "{results:?}");
-    for (index, (ok, output)) in results.iter().enumerate().skip(1) {
-        assert!(!ok, "command {index} must fail: {output}");
+    // A command that exits nonzero is a normal tool result (`ok` is true, the exit code leads the
+    // output; `run_command` in imperium-tools exec.rs), so a refused write shows as a nonzero
+    // exit code, not as `ok == false`.
+    assert!(
+        results[0].1.starts_with("exit code 0"),
+        "the control exits 0: {results:?}"
+    );
+    for (index, (_, output)) in results.iter().enumerate().skip(1) {
+        assert!(
+            output.starts_with("exit code ") && !output.starts_with("exit code 0"),
+            "command {index} must fail with a nonzero exit code: {output}"
+        );
     }
     assert_eq!(
         std::fs::read_to_string(&config_file).unwrap(),
