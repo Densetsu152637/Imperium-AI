@@ -36,12 +36,13 @@ test("errors and notes are Notices, not .error paragraphs", () => {
 });
 
 test("the Danger zone is a danger Notice with one destructive button", () => {
-  const source = read("environments/EnvironmentWindow.tsx");
-  const danger = source.slice(source.indexOf('current.id === "danger"'));
-  assert.ok(danger.includes('<Notice\n            tone="danger"'));
+  const danger = read("environments/window/DangerSection.tsx");
+  assert.ok(/<Notice\s+tone="danger"/.test(danger));
   // Asking and confirming each show one destructive (danger) button; Keep is the neutral way out.
   assert.equal((danger.match(/className="danger"/g) ?? []).length, 2);
   assert.ok(!danger.includes("<Row"));
+  // The window draws it only for a saved environment that is not built in.
+  assert.ok(read("environments/window/WindowSections.tsx").includes('current.id === "danger"'));
 });
 
 test("agent and folder lists are rows at --row-h", () => {

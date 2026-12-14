@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 /** The parts of a split component: each main file and the folder (under src) holding its other files. */
 const PARTS: Record<string, string> = {
   "panels/EnvironmentAgents.tsx": "panels/agents",
+  "environments/EnvironmentWindow.tsx": "environments/window",
 };
 
 const text = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
