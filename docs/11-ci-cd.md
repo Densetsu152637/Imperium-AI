@@ -252,8 +252,8 @@ or Chrome. The Linux legs whose tests skip, or report "not enforced" as success,
 hosted today.
 
 The Windows runners have no PowerShell 7 (`pwsh`): `taiki-e/install-action`, whose Windows path
-needs it, runs only on hosted runners, and the local runner builds `cargo-nextest` with `cargo
-install` into `~/.cargo-tools` (outside the cached `CARGO_HOME/bin`, which `rust-cache` empties of
+needs it, runs only on hosted runners, and the local runner downloads the official `cargo-nextest`
+release archive, checks its pinned SHA-256 and moves the binary into `~/.cargo-tools` (outside the cached `CARGO_HOME/bin`, which `rust-cache` empties of
 anything it did not restore).
 
 ### Presence end-to-end (`presence-e2e.yml`)

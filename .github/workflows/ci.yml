@@ -203,18 +203,21 @@ jobs:
         shell: bash
         run: |
           # Outside CARGO_HOME/bin (rust-cache deletes the binaries there that it did not restore),
-          # and per runner user, so sibling runners sharing CARGO_HOME do not contend for it.
+          # shared by the local runners (one user), so a new binary is moved into place whole.
           tools="$HOME/.cargo-tools"
           if "$tools/bin/cargo-nextest" nextest --version 2>/dev/null | grep -q '0\.9\.152'; then
             echo "cargo-nextest 0.9.152 is already installed"
           else
-            archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+            # GNU tar reads "F:" in a Windows path as a remote host: use the POSIX form.
+            temp="$(cygpath -u "$RUNNER_TEMP")"
+            archive="$temp/cargo-nextest.tar.gz"
             curl --fail --silent --show-error --location --retry 3 --output "$archive" \
               https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz
             echo "0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941  $archive" | sha256sum --check -
-            mkdir -p "$tools/bin"
-            tar -xzf "$archive" -C "$tools/bin"
-            rm -f "$archive"
+            mkdir -p "$tools/bin" "$temp/nextest"
+            tar -xzf "$archive" -C "$temp/nextest"
+            mv -f "$temp/nextest/cargo-nextest.exe" "$tools/bin/cargo-nextest.exe"
+            rm -rf "$archive" "$temp/nextest"
             "$tools/bin/cargo-nextest" nextest --version
           fi
           # Windows programs (cargo.exe) need a Windows path in GITHUB_PATH, not a Git Bash one.
