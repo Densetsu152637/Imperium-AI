@@ -148,8 +148,32 @@ pub(super) fn open(root: &Dir, canonical: &Path, names: &[&str]) -> Result<Opene
         // What was opened must be the name in the folder that was opened: the identity of the
         // handle's own place agrees with the judged parent and name. A name that was swapped
         // for a link between the check and the open is not, and the open starts again.
-        if folded(&final_path) != folded(&parent_path.join(name)) {
+        // (Not for a file with several names: macOS names any of them, so it is the file's own
+        // identity that was checked, and the name asked for is the one judged.)
+        let final_path = if meta.links > 1 {
+            parent_path.join(name)
+        } else if folded(&final_path) != folded(&parent_path.join(name)) {
+            #[cfg(windows)]
+            if name.contains('~') {
+                return Err(FilesError::BadPath(format!(
+                    "{name:?} is a short (8.3) name; use the file's own name"
+                )));
+            }
             continue;
+        } else {
+            final_path
+        };
+        #[cfg(windows)]
+        if let Ok(std_file) = file.try_clone().map(File::into_std)
+            && let Ok(found) = std_file.metadata()
+        {
+            use std::os::windows::fs::MetadataExt;
+            if is_reparse_point(found.file_attributes()) {
+                return Err(FilesError::Open(
+                    "the file is a reparse point (a link, a cloud placeholder); it is not shown"
+                        .to_owned(),
+                ));
+            }
         }
         #[cfg(windows)]
         check_short_names(&names, &final_path, canonical)?;
@@ -223,6 +247,14 @@ fn mount_differs(file: &File, parent: &Dir) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn mount_differs(_file: &File, _parent: &Dir) -> bool {
     false
+}
+
+/// Whether Windows file attributes mark a reparse point (FILE_ATTRIBUTE_REPARSE_POINT). The open
+/// uses FILE_FLAG_OPEN_REPARSE_POINT so a link is not followed, which also opens any other
+/// reparse point (a cloud placeholder, a dedup stub) raw; those are refused too, as D4 says.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_reparse_point(attributes: u32) -> bool {
+    attributes & 0x0400 != 0
 }
 
 fn missing(parent: Dir, name: String) -> Result<Opened, FilesError> {
@@ -718,5 +750,15 @@ mod folder_tests {
         assert!(!ids.is_empty());
         assert!(ids.contains(&identity_of_path(&root.join(".git")).unwrap()));
         assert!(git_folder_ids(&std::env::temp_dir().join("no-such-repo-folder")).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reparse_tests {
+    #[test]
+    fn a_reparse_point_attribute_is_recognised() {
+        assert!(super::is_reparse_point(0x0400 | 0x20));
+        assert!(!super::is_reparse_point(0x20));
+        assert!(!super::is_reparse_point(0));
     }
 }

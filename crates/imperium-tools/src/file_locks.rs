@@ -138,6 +138,11 @@ pub fn key_for(path: &Path) -> io::Result<LockKey> {
     loop {
         match open_for_path(at) {
             Ok(file) => {
+                if missing.is_empty()
+                    && let Some(key) = identity_key(&file)
+                {
+                    return Ok(key);
+                }
                 let mut full = final_path(&file)?;
                 for name in missing.iter().rev() {
                     full.push(name);
@@ -171,7 +176,27 @@ pub fn key_for(path: &Path) -> io::Result<LockKey> {
 /// # Errors
 /// When the system cannot name the file.
 pub fn key_of_open(file: &std::fs::File) -> io::Result<LockKey> {
+    if let Some(key) = identity_key(file) {
+        return Ok(key);
+    }
     Ok(LockKey::of_path(&final_path(file)?))
+}
+
+/// A file with several names has one lock whichever name reached it (macOS' path of a handle may
+/// be any of them): its device and inode.
+fn identity_key(file: &std::fs::File) -> Option<LockKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file.metadata().ok()?;
+        (metadata.is_file() && metadata.nlink() > 1)
+            .then(|| LockKey(format!("id:{:x}:{:x}", metadata.dev(), metadata.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        None
+    }
 }
 
 type Table = Mutex<HashMap<LockKey, Weak<AsyncMutex<()>>>>;
