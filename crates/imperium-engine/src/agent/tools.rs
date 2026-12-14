@@ -972,6 +972,8 @@ impl Agent {
         };
         let verdict = self.scope_verdict(&call);
         *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
+        // A subagent this call starts is never wider than the frame it was made in.
+        self.dispatch_scope = Some(Arc::clone(&call.scope));
         let done = match verdict {
             ScopeVerdict::Refused(why) => {
                 let (by, what) = match why {
@@ -1032,6 +1034,7 @@ impl Agent {
             }
         };
         *lock(&self.dispatch_gate) = None;
+        self.dispatch_scope = None;
         if let Some(done) = done {
             let _ = reply.send(done);
         }

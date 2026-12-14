@@ -34,6 +34,10 @@
         ],
         "type": "string"
       },
+      "harness": {
+        "description": "A Ratio harness package the subagent runs instead of the native loop, such as std:default; only one harness.offered lists. Its permissions are never wider than yours. Not with single_call or knowledge.",
+        "type": "string"
+      },
       "knowledge": {
         "description": "A topic (up to 300 characters) that keeps this read-only subagent as a knowledge agent when its first turn finishes, so you and other subagents can ask it questions with ask_agent instead of reading what it read again. Use it for research whose results several later tasks will need, such as reading a module, a specification or a set of pages; it runs on Emperor when that model is installed. Not for writers or single_call subagents.",
         "type": "string"

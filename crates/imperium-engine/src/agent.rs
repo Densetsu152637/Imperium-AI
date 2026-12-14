@@ -329,6 +329,26 @@ pub(crate) struct Agent {
     /// set, no hosted model is given the conversation. Kept across restarts by the journal's
     /// `conversation_labelled` events on the main conversation.
     labelled: u32,
+    /// For a subagent that runs a Ratio harness instead of the native loop: the harness, and
+    /// the authority it may not exceed.
+    ratio: Option<SubagentRatio>,
+    /// The scope of the harness frame whose call this agent is running now (its Ratio
+    /// harness's `spawn_agent`), so a subagent it starts is never wider than that frame.
+    dispatch_scope: Option<Arc<::ratio::frame::Scope>>,
+    /// Its harness turn was cancelled: it takes no further turn.
+    cancelled: bool,
+}
+
+/// A subagent's Ratio harness (RatioHost stage 6): the package it runs instead of the native
+/// loop, and the authority of whoever started it, which its session scope is narrowed to.
+#[derive(Debug, Clone)]
+pub(crate) struct SubagentRatio {
+    pub(crate) harness: Arc<crate::ratio::Harness>,
+    pub(crate) parent: Arc<::ratio::frame::Scope>,
+    /// The agent file it runs as (`TaskInput.profile`).
+    pub(crate) profile: Option<String>,
+    /// The task's title (`TaskInput.title`).
+    pub(crate) title: String,
 }
 
 /// The labels the journal says the main conversations of `agents` hold: every
@@ -594,6 +614,9 @@ impl Agent {
             program: Mutex::new(None),
             program_touched: Mutex::new(Vec::new()),
             labelled: 0,
+            ratio: None,
+            dispatch_scope: None,
+            cancelled: false,
         }
     }
 

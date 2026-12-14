@@ -1145,6 +1145,19 @@ impl DaemonState {
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
                 ratio_harness,
+                // The harnesses subagents may run (RatioHost stage 6): `ratio.enabled` and
+                // `harness.offered` as the session has them, the user's own harness settings.
+                subagent_harnesses: Some(Arc::new(crate::harnesses::SubagentRegistry {
+                    config_dir: self.paths.config_dir().to_path_buf(),
+                    enabled: settings.ratio.enabled,
+                    offered: settings.harness.offered.clone(),
+                    settings: self.settings().harness.settings.clone(),
+                    base: eval.as_ref().map_or_else(
+                        || crate::harnesses::HarnessBase::interactive(settings),
+                        |eval| eval.subagent_base(settings),
+                    ),
+                })
+                    as Arc<dyn imperium_engine::ratio::SubagentHarnesses>),
                 // An evaluation session is given no runner (code mode there waits for the
                 // throwaway sandbox); for the rest, a runner exists only when code mode is on or
                 // `auto` and the worker is installed beside the daemon.

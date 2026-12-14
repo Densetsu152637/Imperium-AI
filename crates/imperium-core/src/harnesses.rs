@@ -28,6 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use imperium_extensions::AgentDef;
 
@@ -627,7 +628,7 @@ pub fn start_only(agent: &AgentDef) -> Option<&'static str> {
 
 /// Whether a profile's `harness_settings` may reach `meta.setting`: only the user's own
 /// configuration and the built-in source, never a plugin's or a project's file.
-fn settings_trusted(origin: &str) -> bool {
+pub(crate) fn settings_trusted(origin: &str) -> bool {
     origin == "user" || origin == imperium_extensions::BUILTIN_ORIGIN
 }
 
@@ -1056,6 +1057,147 @@ pub fn test(
     imperium_engine::ratio::lang::test::run(&loaded, &options).map_err(|e| format!("{name}: {e:?}"))
 }
 
+/// What every subagent harness of a session shares: the names its packages use for models,
+/// whether the session is a headless run, its caps, its model's card and `ratio.limits`.
+#[derive(Debug, Clone)]
+pub struct HarnessBase {
+    pub aliases: BTreeMap<String, Option<String>>,
+    pub headless: bool,
+    pub cost_cap: Option<u64>,
+    pub token_cap: Option<u64>,
+    pub card: imperium_engine::ratio::lang::frame::Card,
+    pub limits: imperium_engine::ratio::lang::Limits,
+}
+
+impl HarnessBase {
+    /// An interactive session's: the packages' model names are the session's model, no caps
+    /// beyond the session's budgets, and the card the session's harness has.
+    pub fn interactive(settings: &imperium_config::Settings) -> HarnessBase {
+        let mut aliases = BTreeMap::new();
+        aliases.insert("princeps".to_owned(), None);
+        aliases.insert(imperium_engine::ratio::ROOT_MODEL.to_owned(), None);
+        HarnessBase {
+            aliases,
+            headless: false,
+            cost_cap: None,
+            token_cap: None,
+            card: imperium_engine::ratio::lang::frame::Card {
+                max_output: None,
+                window: None,
+                prices: None,
+                local: false,
+                structured: imperium_engine::ratio::lang::frame::Structured::None,
+                logprobs: false,
+            },
+            limits: limits(&settings.ratio.limits),
+        }
+    }
+}
+
+/// The harnesses a session's subagents may run (RatioHost stage 6), from the daemon's registry.
+///
+/// - Nothing runs unless `ratio.enabled` is on (the user's own, narrowed by the environment's).
+/// - A model (`spawn_agent`'s `harness`) names only a package `harness.offered` lists, never a
+///   file or a path ([`resolve_offered`]), with the user's own `[harness.settings]`.
+/// - An agent file names any package when it is the user's own or built in, with its
+///   `harness_settings` merged; a project's, a plugin's or a pack's file names only an offered
+///   package, and its `harness_settings` are ignored with a notice. Plugins' and projects'
+///   packages are refused by [`resolve`] until their stage (the plugin approval and
+///   `ratio.trusted_projects`), whoever names them.
+/// - The package needs a `@task` entry (the brief as its `TaskInput`) or a `@turn` entry (the
+///   brief as the message).
+///
+/// Each subagent gets fresh keys and a store kept in memory: its state is not resumed after a
+/// restart.
+#[derive(Debug, Clone)]
+pub struct SubagentRegistry {
+    pub config_dir: PathBuf,
+    pub enabled: bool,
+    pub offered: Vec<String>,
+    /// `[harness.settings]` of the user's own configuration.
+    pub settings: BTreeMap<String, BTreeMap<String, String>>,
+    pub base: HarnessBase,
+}
+
+impl imperium_engine::ratio::SubagentHarnesses for SubagentRegistry {
+    fn resolve(
+        &self,
+        name: &str,
+        by: imperium_engine::ratio::HarnessNamer<'_>,
+    ) -> Result<imperium_engine::ratio::SubagentHarness, String> {
+        use imperium_engine::ratio::HarnessNamer;
+        if !self.enabled {
+            return Err(
+                "`ratio.enabled` is off: set `[ratio] enabled = true` in your own config.toml to \
+                 run a Ratio harness"
+                    .to_owned(),
+            );
+        }
+        let mut settings = self.settings.clone();
+        let mut notices = Vec::new();
+        let resolved = match by {
+            HarnessNamer::Model => resolve_offered(name, &self.offered, &self.config_dir)?,
+            HarnessNamer::AgentFile {
+                origin,
+                settings: own,
+            } => {
+                let trusted = settings_trusted(origin);
+                let resolved = if trusted {
+                    resolve(name, &self.config_dir)?
+                } else {
+                    resolve_offered(name, &self.offered, &self.config_dir).map_err(|error| {
+                        format!(
+                            "a {origin} agent file may name only a package harness.offered \
+                             lists: {error}"
+                        )
+                    })?
+                };
+                if !own.is_empty() {
+                    if trusted {
+                        settings
+                            .entry(resolved.program.name.clone())
+                            .or_default()
+                            .extend(own.clone());
+                    } else {
+                        notices.push(format!(
+                            "the {origin} agent file's harness_settings were ignored: only your \
+                             own agent files and the built-in ones configure a harness"
+                        ));
+                    }
+                }
+                resolved
+            }
+        };
+        if !resolved.program.has_task() && resolved.program.turn_entry().is_none() {
+            return Err(format!(
+                "{} has neither a `@task` nor a `@turn` entry, so no subagent can start it",
+                resolved.program.name
+            ));
+        }
+        let (_, keys) = imperium_engine::ratio::Keys::fresh()?;
+        let base = self.base.clone();
+        Ok(imperium_engine::ratio::SubagentHarness {
+            harness: imperium_engine::ratio::Harness {
+                program: resolved.program,
+                source: resolved.source,
+                aliases: base.aliases,
+                settings,
+                headless: base.headless,
+                cost_cap: base.cost_cap,
+                token_cap: base.token_cap,
+                card: base.card,
+                watch: None,
+                keys,
+                journal: Arc::new(imperium_engine::ratio::MemoryJournal::default()),
+                tape: None,
+                store: Arc::default(),
+                limits: base.limits,
+            },
+            notices,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1375,6 +1517,120 @@ mod tests {
     }
 
     /// A file loaded by path imports another `user:` package through the combined registry.
+    fn subagents(home: &Path, enabled: bool, offered: &[&str]) -> SubagentRegistry {
+        let settings: imperium_config::Settings =
+            imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
+                .settings()
+                .unwrap();
+        SubagentRegistry {
+            config_dir: home.to_path_buf(),
+            enabled,
+            offered: offered.iter().map(|p| (*p).to_owned()).collect(),
+            settings: BTreeMap::new(),
+            base: HarnessBase::interactive(&settings),
+        }
+    }
+
+    fn file_named<'a>(
+        origin: &'a str,
+        settings: &'a BTreeMap<String, String>,
+    ) -> imperium_engine::ratio::HarnessNamer<'a> {
+        imperium_engine::ratio::HarnessNamer::AgentFile { origin, settings }
+    }
+
+    /// RatioHost stage 6: what a subagent may run. Nothing without `ratio.enabled`; a model
+    /// names only an offered package and never a file; the user's own agent file names any
+    /// package; a project's or a plugin's file names only an offered one; plugins' and projects'
+    /// packages never load before their stage, whoever names them.
+    #[test]
+    fn a_subagent_harness_is_refused_unless_enabled_offered_or_the_users_own() {
+        use imperium_engine::ratio::{HarnessNamer, SubagentHarnesses};
+        let home = tempfile::tempdir().unwrap();
+        let none = BTreeMap::new();
+        let refused = |registry: &SubagentRegistry, name: &str, by: HarnessNamer<'_>| {
+            registry.resolve(name, by).err().unwrap_or_else(|| {
+                panic!("{name} was not refused");
+            })
+        };
+
+        let off = subagents(home.path(), false, &["std:*", "user:*"]);
+        assert!(refused(&off, "std:default", HarnessNamer::Model).contains("ratio.enabled"));
+        assert!(refused(&off, "user:aedile", file_named("user", &none)).contains("ratio.enabled"));
+
+        let std_only = subagents(home.path(), true, &["std:*"]);
+        let ran = std_only
+            .resolve("std:default", HarnessNamer::Model)
+            .unwrap();
+        assert_eq!(ran.harness.program.name, "std:default");
+        assert!(ran.harness.program.has_task());
+        assert!(refused(&std_only, "user:aedile", HarnessNamer::Model).contains("harness.offered"));
+        refused(&std_only, "no_such_package", HarnessNamer::Model);
+        let file = home.path().join("harnesses").join("x.ratio");
+        refused(&std_only, &file.to_string_lossy(), HarnessNamer::Model);
+        // The user's own agent file and a built-in profile name what they like.
+        let aedile = std_only
+            .resolve("user:aedile", file_named("user", &none))
+            .unwrap();
+        assert_eq!(aedile.harness.program.name, "user:aedile");
+        assert!(aedile.harness.program.has_task());
+        std_only
+            .resolve(
+                "user:aedile",
+                file_named(imperium_extensions::BUILTIN_ORIGIN, &none),
+            )
+            .unwrap();
+        // A project's or a plugin's file names only an offered package.
+        for origin in ["project", "plugin:acme", "pack:acme"] {
+            let why = refused(&std_only, "user:aedile", file_named(origin, &none));
+            assert!(why.contains("harness.offered"), "{origin}: {why}");
+            std_only
+                .resolve("std:default", file_named(origin, &none))
+                .unwrap();
+        }
+
+        // Plugins' and projects' packages do not load yet, offered or not.
+        let everything = subagents(
+            home.path(),
+            true,
+            &["std:*", "user:*", "plugin:*", "project:*"],
+        );
+        for name in ["plugin:acme/worker", "project:worker"] {
+            refused(&everything, name, HarnessNamer::Model);
+            refused(&everything, name, file_named("user", &none));
+            refused(&everything, name, file_named("project", &none));
+        }
+    }
+
+    /// An agent file's `harness_settings` reach its subagent's package only when the file is the
+    /// user's own or built in; a project's are ignored with a notice.
+    #[test]
+    fn only_a_users_agent_file_configures_its_subagents_harness() {
+        use imperium_engine::ratio::SubagentHarnesses;
+        let home = tempfile::tempdir().unwrap();
+        let registry = subagents(home.path(), true, &["std:*", "user:*"]);
+        let mut own = BTreeMap::new();
+        own.insert("craft".to_owned(), "code".to_owned());
+        let user = registry
+            .resolve("user:aedile", file_named("user", &own))
+            .unwrap();
+        assert_eq!(
+            user.harness.settings["user:aedile"]
+                .get("craft")
+                .map(String::as_str),
+            Some("code")
+        );
+        assert!(user.notices.is_empty());
+        let project = registry
+            .resolve("user:aedile", file_named("project", &own))
+            .unwrap();
+        assert!(!project.harness.settings.contains_key("user:aedile"));
+        assert!(
+            project.notices[0].contains("ignored"),
+            "{:?}",
+            project.notices
+        );
+    }
+
     #[test]
     fn a_package_by_path_can_import_a_user_package() {
         let home = tempfile::tempdir().unwrap();

@@ -155,9 +155,14 @@ impl Agent {
     /// makes the turn's model calls through a [`crate::ratio::RatioHost`] built from this agent's
     /// authority now (its model, permission mode, budgets and whether anyone attends). The
     /// message and the entry's reply join the conversation, so it is saved as a native turn's is.
+    ///
+    /// A subagent's harness (`sub`) runs its `@task` entry with the message as the brief when
+    /// the package has one (its `@turn` entry otherwise), in a session scope narrowed to the
+    /// authority of whoever started it, and can be cancelled while it runs.
     async fn run_ratio_turn(
         &mut self,
         harness: &crate::ratio::Harness,
+        sub: Option<&super::SubagentRatio>,
         text: String,
         attachments: Vec<Attachment>,
         recalled: bool,
@@ -264,7 +269,28 @@ impl Agent {
             turn_index: i64::try_from(index).unwrap_or(0),
             max_steps: self.shared.max_steps,
         };
+        let task = sub
+            .filter(|_| harness.program.has_task())
+            .map(|sub| crate::ratio::TaskStart {
+                brief: text.clone(),
+                title: sub.title.clone(),
+                profile: sub.profile.clone(),
+                follow_up: index > 0,
+                labels: ::ratio::Labels::from_bits(self.labelled),
+            });
+        let cancel = ::ratio::CancelToken::new();
+        if sub.is_some() {
+            lock(&self.shared.ratio_cancels).insert(self.id.clone(), cancel.clone());
+        }
         let side = crate::ratio::AgentSide {
+            agent: if sub.is_some() {
+                self.id.clone()
+            } else {
+                crate::ratio::HARNESS_ROOT.to_owned()
+            },
+            parent: sub.map(|sub| Arc::clone(&sub.parent)),
+            task,
+            cancel: cancel.clone(),
             tools,
             info,
             plan: Some(Arc::clone(&self.plan)),
@@ -301,6 +327,11 @@ impl Agent {
                 }
             }
         };
+        if sub.is_some() {
+            lock(&self.shared.ratio_cancels).remove(&self.id);
+        }
+        let cancelled = cancel.is_cancelled();
+        self.cancelled |= cancelled;
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
@@ -329,6 +360,9 @@ impl Agent {
                     cost_usd: self.cost(&usage),
                     steps: 1,
                 });
+                // A subagent's report succeeded only when its harness said so (`Report.ok`, or
+                // a `done` reply); the root's turn completed whatever its status.
+                let ok = sub.is_none() || reply.status == "done";
                 // A labelled reply stays whole in the conversation (a later turn on a local
                 // model reads it) but leaves the daemon only as its `k_redact` digest: its
                 // deltas were never streamed, and the turn's text is the placeholder.
@@ -337,7 +371,7 @@ impl Agent {
                 } else {
                     crate::ratio::redacted(&harness.keys.redact(), &reply.text)
                 };
-                self.outcome(text, true, usage)
+                self.outcome(text, ok, usage)
             }
             Err((kind, message)) => {
                 if labelled {
@@ -347,10 +381,14 @@ impl Agent {
                         labels: self.labelled,
                     });
                 }
-                let message = format!(
-                    "the harness {} raised `{kind}`: {message}",
-                    harness.program.name
-                );
+                let message = if cancelled {
+                    format!("Cancelled while the harness {} ran.", harness.program.name)
+                } else {
+                    format!(
+                        "the harness {} raised `{kind}`: {message}",
+                        harness.program.name
+                    )
+                };
                 self.emit(SessionEvent::TurnFailed {
                     message: message.clone(),
                 });
@@ -443,7 +481,19 @@ impl Agent {
             && let Some(harness) = ratio_harness
         {
             return self
-                .run_ratio_turn(&harness, text, attachments, context.is_some())
+                .run_ratio_turn(&harness, None, text, attachments, context.is_some())
+                .await;
+        }
+        // A subagent started with a harness of its own (RatioHost stage 6) runs it instead.
+        if let Some(sub) = self.ratio.clone() {
+            return self
+                .run_ratio_turn(
+                    &sub.harness,
+                    Some(&sub),
+                    text,
+                    attachments,
+                    context.is_some(),
+                )
                 .await;
         }
         let text = if self.can_delegate {

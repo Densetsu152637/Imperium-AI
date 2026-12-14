@@ -29,6 +29,8 @@ impl Agent {
             agent: Option<String>,
             #[serde(default)]
             deadline_s: Option<u64>,
+            #[serde(default)]
+            harness: Option<String>,
         }
         let args: Args = parse(arguments)?;
         if args.brief.trim().is_empty() {
@@ -144,6 +146,15 @@ impl Agent {
                 );
             }
         }
+        // The Ratio harness the subagent runs instead of the native loop (RatioHost stage 6),
+        // named by the call or by the agent file, resolved before anything starts, with the
+        // authority it may never exceed.
+        let sub_harness = self.subagent_harness(
+            args.harness.as_deref(),
+            named_def.as_ref(),
+            args.single_call,
+            knowledge.is_some(),
+        )?;
         let mut tags = args.tags.clone();
         if knowledge.is_some() && !tags.iter().any(|tag| tag == "knowledge") {
             tags.push("knowledge".into());
@@ -409,7 +420,8 @@ impl Agent {
         }
         // A failed task is retried on a stronger route, except a writer: its half-finished
         // edits stay in its worktree, and a second model would start over on top of them.
-        let retry = (!isolated && !writes).then(|| Retry {
+        // A harness subagent is not either: its harness decides how it retries.
+        let retry = (!isolated && !writes && sub_harness.is_none()).then(|| Retry {
             tier,
             // Where the task was confined (the call's location, else a rule's) stays so.
             location: crate::model::effective_location(
@@ -463,10 +475,35 @@ impl Agent {
             agent.leave_task_scopes();
             self.shared.knowledge.expect(&task_id, topic.to_string());
         }
+        let harness_name = sub_harness
+            .as_ref()
+            .map(|(resolved, _)| resolved.harness.program.name.clone());
+        if let Some((resolved, parent)) = sub_harness {
+            for message in resolved.notices {
+                self.emit(SessionEvent::Notice {
+                    message: format!("{task_id}: {message}"),
+                });
+            }
+            let sub = super::SubagentRatio {
+                harness: Arc::new(resolved.harness),
+                parent: Arc::new(parent),
+                profile: named.as_ref().map(|named| named.name.clone()),
+                title: crate::title::task_title(args.title.as_deref(), &args.brief),
+            };
+            // Kept for its follow-ups, and named in its summary.
+            lock(&self.shared.subagent_ratio).insert(task_id.clone(), sub.clone());
+            self.shared
+                .agents
+                .set_harness(&task_id, &sub.harness.program.name);
+            agent.ratio = Some(sub);
+        }
         self.launch_subagent(agent.pausable(), args.brief, &task_id, retry);
         let mut started = format!("started {task_id}; call await_tasks to collect its report");
         if let Some(named) = &named {
             started.push_str(&format!("; it runs as the agent {}", named.name));
+        }
+        if let Some(name) = &harness_name {
+            started.push_str(&format!("; it runs the Ratio harness {name}"));
         }
         if knowledge.is_some() {
             started.push_str("; it is kept as a knowledge agent when it finishes");
@@ -478,6 +515,99 @@ impl Agent {
             started.push_str(&format!("\nNote: {notice}."));
         }
         Ok(started)
+    }
+
+    /// The Ratio harness a new subagent runs, if any: `called` (the call's `harness`), else the
+    /// agent file's `harness`, resolved by the daemon's registry under the rules for whoever
+    /// named it, with the authority the subagent may never exceed ([`Self::delegation_scope`]).
+    /// `Ok(None)` for the native loop.
+    fn subagent_harness(
+        &self,
+        called: Option<&str>,
+        file: Option<&imperium_extensions::AgentDef>,
+        single_call: bool,
+        knowledge: bool,
+    ) -> Result<Option<(crate::ratio::SubagentHarness, ::ratio::frame::Scope)>, String> {
+        let called = called
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != "native");
+        let from_file = file.and_then(|def| {
+            def.harness
+                .as_deref()
+                .map(str::trim)
+                .filter(|harness| *harness != "native")
+                .map(|harness| (def, harness))
+        });
+        let (name, by) = match (called, from_file) {
+            (None, None) => return Ok(None),
+            (Some(_), Some((def, _))) => {
+                return Err(format!(
+                    "harness cannot be given for the agent {}: its file names the harness it runs",
+                    def.name
+                ));
+            }
+            (Some(name), None) => (name, crate::ratio::HarnessNamer::Model),
+            (None, Some((def, harness))) => (
+                harness,
+                crate::ratio::HarnessNamer::AgentFile {
+                    origin: &def.origin,
+                    settings: &def.harness_settings,
+                },
+            ),
+        };
+        let name = name.strip_prefix("ratio:").unwrap_or(name);
+        if single_call {
+            return Err(
+                "a harness cannot be combined with single_call: a single_call subagent answers in \
+                 one model call, which no harness runs"
+                    .into(),
+            );
+        }
+        if knowledge {
+            return Err(
+                "a harness subagent cannot be kept as a knowledge agent: a knowledge agent's \
+                 questions run the native loop"
+                    .into(),
+            );
+        }
+        let Some(registry) = &self.shared.subagent_harnesses else {
+            return Err(format!(
+                "the harness {name} was refused: this session runs no Ratio harness for a subagent"
+            ));
+        };
+        let parent = self.delegation_scope();
+        // Refused now, not at its first turn, when it could not open within the parent.
+        crate::ratio::subagent_scope(&parent, &::ratio::frame::Scope::session())
+            .map_err(|message| format!("the harness {name} was refused: {message}"))?;
+        let resolved = registry
+            .resolve(name, by)
+            .map_err(|message| format!("the harness {name} was refused: {message}"))?;
+        Ok(Some((resolved, parent)))
+    }
+
+    /// The authority a subagent this agent starts may not exceed: the scope of the harness
+    /// frame whose call is starting it (Imperium's own record of that frame, never what the
+    /// program supplied), else this agent's own: its permission mode, its tools, whether anyone
+    /// attends, and the caps of the session's harness when this is its root agent.
+    fn delegation_scope(&self) -> ::ratio::frame::Scope {
+        if let Some(scope) = &self.dispatch_scope {
+            return (**scope).clone();
+        }
+        let caps = (self.id == ROOT_AGENT)
+            .then(|| lock(&self.shared.ratio_harness).clone())
+            .flatten()
+            .map_or((None, None), |harness| {
+                (harness.cost_cap, harness.token_cap)
+            });
+        let tools = self.tool_universe().0;
+        crate::ratio::authority(
+            self.workspace.permissions().mode(),
+            Some(tools.iter().map(|tool| tool.name.as_str())),
+            true,
+            self.shared.attended,
+            caps.0,
+            caps.1,
+        )
     }
 
     /// Whether routing would take the model-table row `which` (a table id or a spec) for
@@ -1494,6 +1624,7 @@ pub(super) async fn run_subagent(
     // Messages queued for the subagent run as further turns before it reports; the
     // report is the last turn's reply, with every turn's usage.
     while !outcome.paused
+        && !agent.cancelled
         && let Some(message) = agent.inbox().pop_or_close()
     {
         let next = agent
@@ -1609,7 +1740,15 @@ pub(super) async fn run_subagent(
 
 /// Ends a paused (or otherwise finished) subagent without resuming it: it reports as cancelled
 /// and is no longer listed as paused. Its conversation stays, so it can still be resumed.
+///
+/// A harness subagent whose turn runs now is cancelled where it is: its evaluation stops (a
+/// tool call in flight finishes first), it takes no further turn, and it reports as cancelled
+/// when it ends.
 pub(crate) fn cancel_subagent(shared: &Arc<Shared>, agent_id: &str) -> Result<(), String> {
+    if let Some(running) = lock(&shared.ratio_cancels).get(agent_id) {
+        running.cancel();
+        return Ok(());
+    }
     shared.agents.cancel(agent_id)?;
     shared.emitter.emit(
         agent_id,
@@ -1680,6 +1819,17 @@ pub(crate) fn resume_subagent(
         shared.agents.release(agent_id, before.status);
         return Err("the session has no model to run the subagent on".into());
     };
+    // A harness subagent resumes on its harness, kept for the session; after a restart it is
+    // gone, and the subagent is not resumed on the native loop instead.
+    let ratio = lock(&shared.subagent_ratio).get(agent_id).cloned();
+    if ratio.is_none()
+        && let Some(harness) = shared.agents.harness(agent_id)
+    {
+        shared.agents.release(agent_id, before.status);
+        return Err(format!(
+            "{agent_id} ran the Ratio harness {harness}, which is not kept across a restart, so              it cannot be resumed; start a new subagent instead"
+        ));
+    }
     let spec = model.spec.clone();
     let note = tree.as_ref().map(|(_, start)| writer_prompt(start));
     let mut agent = Agent::new_in(
@@ -1701,6 +1851,7 @@ pub(crate) fn resume_subagent(
     if tree.is_some() {
         agent = agent.writing();
     }
+    agent.ratio = ratio;
     agent.restore(shared.agents.conversation(agent_id));
     // Labelled as its own journalled events and its delegator's say.
     agent.labelled = shared
