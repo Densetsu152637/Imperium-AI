@@ -10,7 +10,8 @@ use imperium_engine::ratio::{
     TurnInput, chain, compile, run_turn,
 };
 use imperium_models::{
-    ChatClient, ChatFuture, ChatRequest, Completion, Enforced, RequestSeam, SeamCompletion,
+    ChatClient, ChatFuture, ChatRequest, Completion, Enforced, RequestSeam, SamplingFields,
+    SeamCompletion,
     SeamFuture, SeamSupport, StreamDelta, TokenLogprob,
 };
 use ratio::frame::{
@@ -821,6 +822,7 @@ fn a_schema_goes_to_a_backend_that_enforces_it_and_never_to_an_ncm_row() {
         logprobs: true,
         raw: false,
         temperature: true,
+        sampling: SamplingFields::default(),
     };
     let client = endpoint(support);
     let host = new_host(
@@ -883,6 +885,7 @@ fn log_probabilities_come_back_only_from_a_backend_that_gives_them() {
         logprobs: true,
         raw: false,
         temperature: true,
+        sampling: SamplingFields::default(),
     };
     let with = Arc::new(Endpoint {
         calls: Mutex::new(Vec::new()),
@@ -978,6 +981,132 @@ fn a_temperature_goes_only_where_it_is_applied() {
         "{:?}",
         host.notices()
     );
+}
+
+/// The sampling fields beyond the temperature (`top_p`, `top_k`, `seed`, `min_p`,
+/// `frequency_penalty`) a call sets in `opts.sampling` go to a client that sends them and a model
+/// that takes them; a reasoning model and a client that sends none are sent none, and the program
+/// is told once; a value out of its range fails the call before anything is sent.
+#[test]
+fn per_call_sampling_goes_only_where_it_is_applied() {
+    let rt = runtime();
+    let sampling = |fields: Vec<(&str, Value)>| {
+        vec![(
+            Arc::from("opts"),
+            Value::record(vec![("sampling", Value::record(fields))]),
+        )]
+    };
+    let all = || {
+        sampling(vec![
+            ("top_p", Value::float(0.9)),
+            ("top_k", Value::int(40)),
+            ("seed", Value::int(7)),
+            ("min_p", Value::float(0.05)),
+            ("frequency_penalty", Value::float(0.5)),
+        ])
+    };
+    let support = SeamSupport {
+        temperature: true,
+        sampling: SamplingFields::ALL,
+        ..SeamSupport::default()
+    };
+    let client = endpoint(support);
+    let host = new_host(
+        &rt,
+        vec![entry(
+            "llama:qwen",
+            client.clone(),
+            Location::Local,
+            card(Structured::None, false, false),
+        )],
+    );
+    let mut req = model_request(None);
+    req.options = all();
+    generate(&host, req, None).expect("replies");
+    let seam = client.calls()[0].seam.clone();
+    assert_eq!(seam.top_p, Some(0.9));
+    assert_eq!(seam.top_k, Some(40));
+    assert_eq!(seam.seed, Some(7));
+    assert_eq!(seam.min_p, Some(0.05));
+    assert_eq!(seam.frequency_penalty, Some(0.5));
+    assert!(host.notices().is_empty(), "{:?}", host.notices());
+
+    // A client that sends only the standard fields drops `top_k` and `min_p`, and says so.
+    let standard = endpoint(SeamSupport {
+        sampling: SamplingFields {
+            top_k: false,
+            min_p: false,
+            ..SamplingFields::ALL
+        },
+        ..support
+    });
+    let host = new_host(
+        &rt,
+        vec![entry(
+            "openai:gpt-4.1",
+            standard.clone(),
+            Location::Cloud,
+            card(Structured::None, false, false),
+        )],
+    );
+    let mut req = model_request(None);
+    req.options = all();
+    generate(&host, req, None).expect("replies");
+    let seam = standard.calls()[0].seam.clone();
+    assert_eq!((seam.top_p, seam.seed), (Some(0.9), Some(7)));
+    assert_eq!((seam.top_k, seam.min_p), (None, None));
+    let notices = host.notices();
+    assert!(notices.iter().any(|n| n.contains("a top-k")), "{notices:?}");
+    assert!(notices.iter().any(|n| n.contains("a min-p")), "{notices:?}");
+    assert!(!notices.iter().any(|n| n.contains("a top-p")), "{notices:?}");
+
+    // A reasoning model takes none of them.
+    let reasoning = endpoint(support);
+    let mut o3 = entry(
+        "openai:o3-mini",
+        reasoning.clone(),
+        Location::Cloud,
+        card(Structured::None, false, false),
+    );
+    o3.model_id = "o3-mini".to_owned();
+    let host = new_host(&rt, vec![o3]);
+    let mut req = model_request(None);
+    req.options = all();
+    generate(&host, req, None).expect("replies");
+    let seam = reasoning.calls()[0].seam.clone();
+    assert_eq!(
+        (seam.top_p, seam.top_k, seam.seed, seam.min_p, seam.frequency_penalty),
+        (None, None, None, None, None)
+    );
+    assert!(
+        host.notices().iter().any(|n| n.contains("a top-p")),
+        "{:?}",
+        host.notices()
+    );
+
+    // A value out of range fails the call; nothing is sent.
+    let host = new_host(
+        &rt,
+        vec![entry(
+            "llama:qwen",
+            client.clone(),
+            Location::Local,
+            card(Structured::None, false, false),
+        )],
+    );
+    let sent = client.calls().len();
+    for bad in [
+        sampling(vec![("top_p", Value::float(1.5))]),
+        sampling(vec![("min_p", Value::float(-0.1))]),
+        sampling(vec![("frequency_penalty", Value::float(3.0))]),
+        sampling(vec![("top_k", Value::int(-1))]),
+    ] {
+        let mut req = model_request(None);
+        req.options = bad;
+        let err = generate(&host, req, None).expect_err("invalid");
+        assert!(matches!(err, HostError::Invalid { .. }), "{err:?}");
+    }
+    assert_eq!(client.calls().len(), sent, "nothing was sent");
 }
 
 /// `enforced` is claimed only when the client wrote the schema: a call that requires it fails
