@@ -196,7 +196,7 @@ fn a_wrong_start_time_makes_the_supervisor_exit_at_once() {
 fn sigterm_to_the_supervisor_ends_every_descendant() {
     let dir = work_dir();
     let pty = Pty::spawn(spec(BASH, &BASH_ARGS, dir.path())).unwrap();
-    pty.write(b"sleep 60 & echo JOB:$!:END\n").unwrap();
+    pty.write(b"sleep 60 & echo JOB:$(jobs -p):END\n").unwrap();
     let job = wait_for_number(&pty, "JOB:", ":END");
     assert!(alive(job));
     kill_process(pid_of(pty.pid().unwrap()), Signal::TERM).unwrap();
