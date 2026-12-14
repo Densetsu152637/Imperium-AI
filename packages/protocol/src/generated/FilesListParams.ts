@@ -9,4 +9,9 @@ root: number,
  * A folder relative to the root, with `/` between folders; the root itself when absent
  * or empty. The same spelling rules as `files.read`.
  */
-path?: string, };
+path?: string, 
+/**
+ * List the entries the folder's `.gitignore` files hide (and `.git`), marked `ignored`;
+ * hidden by default.
+ */
+show_ignored?: boolean, };

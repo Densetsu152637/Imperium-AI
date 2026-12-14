@@ -1,5 +1,9 @@
 # 07 — Desktop interface
 
+This document describes the desktop interface as built. The rules a new or changed view must
+follow (surface tiers, tokens, states, accessibility, copy), with the checklist for briefs and
+reviews, are in [22, UI design principles](22-ui-design-principles.md).
+
 ## Implemented in phase 2
 
 - The Tauri 2 shell (`apps/desktop`) reads the daemon's endpoint file through a native command
@@ -42,8 +46,9 @@
 - Display settings: UI scale, prose and code text scale, density, and line length. They are
   stored per viewer in local storage for now and move into the daemon's configuration with
   the settings UI.
-- Light and dark themes follow the system: flat graphite surfaces (dark) and light neutral surfaces
-  (light), quiet hairline borders and one accent, with the chrome finish kept to the wordmark.
+- Light and dark themes follow the system: navy glass panes over the app's own backdrop (dark,
+  Imperium Navy) and white panes over an ice one (light, Imperium Ice), quiet hairline borders and
+  one accent (white by default), with the chrome finish kept to the wordmark.
   Side columns are plain panels; the conversation is a centred column with the user's turns
   as pills on the right.
 
@@ -802,6 +807,9 @@ the two drift apart. A column never draws narrower than its minimum, whatever pr
 
 ## Theming
 
+The rules for using these tokens and components, and the values the UI touch-up moves them to, are
+in [22, UI design principles](22-ui-design-principles.md#colour-and-tokens).
+
 Design tokens (colour, type, spacing, radius, motion) are CSS custom properties. Themes are
 token sets; light, dark, and high-contrast ship by default. Fonts are user-selectable,
 including ligatures for code.
@@ -831,7 +839,8 @@ element and `packages/ui/src/styles/tokens.css` keys the light tokens on `:root[
 palette's *Switch to light/dark theme* flips it. Mod panels pick up the tokens when they open.
 
 **Mod frames (implemented):** a mod panel's sandboxed frame is built with the tokens and the theme
-the app has at that moment (`mods/ModFrame.tsx`): `color-scheme` is `dark` or `light`, the app's
+the app has at that moment (`mods/ModFrame.tsx`); those tokens are opaque in every theme and
+transparency mode (the frame's body is transparent, so it shows the pane it sits on): `color-scheme` is `dark` or `light`, the app's
 resolved theme (never `light dark`), so a mod's native controls (selects, checkboxes, scrollbars)
 match the app instead of the operating system, and the frame body's padding is `--space`. A frame
 opened before a theme switch keeps its old scheme and tokens until it is reopened. A frame's requests to the daemon (pets) made before the app has connected wait for the connection (up to 30 s) instead of failing. The contract is
@@ -854,25 +863,106 @@ Appearance → UI scale zooms everything. Spacing, row and control heights also 
 
 | Group | Tokens |
 | --- | --- |
-| Type | `--font-ui` (Inter Variable, bundled with `@fontsource-variable/inter`), `--font-code`; six sizes `--fs-xs` 11, `--fs-sm` 12, `--fs-md` 13 (controls, rows, labels), `--fs-base` 15 (prose), `--fs-lg` 17, `--fs-xl` 21 px, plus `--fs-prose` and `--fs-code` (the prose and code sizes times the user's scales); `--fw-regular`, `--fw-medium`, `--fw-semibold`; `--lh-tight`, `--lh-ui`, `--lh-prose`; `--tracking-caps` |
+| Type | `--font-ui` (Inter Variable, bundled with `@fontsource-variable/inter`), `--font-code`; six sizes `--fs-xs` 11, `--fs-sm` 12, `--fs-md` 13 (controls, rows, labels), `--fs-base` 15 (prose), `--fs-lg` 17, `--fs-xl` 22 px, plus `--fs-prose` and `--fs-code` (the prose and code sizes times the user's scales); `--fw-regular`, `--fw-medium`, `--fw-semibold`; `--lh-tight`, `--lh-ui`, `--lh-prose`; `--tracking-caps` |
 | Spacing | `--sp-1` to `--sp-8` on 4 px steps (4, 8, 12, 16, 24, 32, 48); `--space` is `--sp-2` |
-| Sizes | `--control-h-sm` (24 px at every density), `--control-h` (30 px, floor 24), `--control-h-lg` (40 px), `--row-h` (a row, menu or navigation item is a control tall), `--icon-sm`, `--icon`, `--icon-lg`, `--panel-header-h`, `--dialog-gutter`, the column minimums `--col-min-*` and `--sheet-w` |
-| Radii | `--radius-xs` 4 (badges, keys), `--radius-sm` 6 (buttons, inputs), `--radius` 8 (cards, rows, menus), `--radius-lg` 12 (dialogs, the composer), `--radius-full`; radii follow the UI scale, not density |
+| Sizes | `--control-h-sm` (24 px at every density), `--control-h` (32 px, floor 24, and 44 through `--touch-min` under a coarse pointer), `--control-h-lg` (40 px), `--row-h` (a row, menu or navigation item is a control tall), `--icon-sm`, `--icon`, `--icon-lg`, `--panel-header-h`, `--dialog-gutter`, the column minimums `--col-min-*` and `--sheet-w` |
+| Radii | `--radius-xs` 6 (badges, keys), `--radius-sm` 8 (inputs, menu items), `--radius` 12 (cards, rows, menus), `--radius-lg` 16 (dialogs, panes), `--radius-xl` 22 (the composer, sheets), `--radius-full`; radii follow the UI scale, not density |
 | Elevation | `--elev-1` to `--elev-3`, used only by floating things (menus, popovers, dialogs, sheets), `--scrim`, and `--surface-overlay` (floating surfaces are one step lighter in dark mode, where a shadow barely shows) |
-| Motion | `--dur-fast` 120 ms (hover, press, colour), `--dur-base` 180 ms (menus, popovers, sheets, folding a panel), `--dur-slow` 260 ms (dialogs), `--ease-standard`, `--ease-exit`; `--dur-pulse`, `--dur-spin` and `--dur-spin-fast` for the looping dots and spinners |
+| Motion | `--dur-fast` 120 ms (hover, press, colour), `--dur-base` 200 ms (menus, popovers, sheets, folding a panel), `--dur-slow` 300 ms (dialogs), `--ease-standard`, `--ease-exit`, `--ease-enter` (emphasized decelerate, for dialogs and sheets arriving); `--dur-pulse`, `--dur-spin` and `--dur-spin-fast` for the looping dots and spinners |
 | Layers | `--z-raised`, `--z-sticky`, `--z-overlay`, `--z-popover`, `--z-tour`, and the workspace's own `--z-divider`, `--z-drop`, `--z-edge`, `--z-sheet` |
 | Colour | `--bg`, `--surface`, `--surface-raised`, `--surface-sunken`, `--surface-hover`, `--surface-active`; `--border` and `--border-strong` (decorative) and `--border-control` (3:1 or more, for the edges of inputs, selects, checkboxes and switches); `--text`, `--text-muted`, `--text-subtle`; `--accent`, `--accent-hover`, `--accent-soft`, `--accent-ink`, `--accent-text`, `--focus`; `--danger`, `--ok`, `--warn` with `-soft` washes; the context chart's `--ctx-*` set (data colours, exempt from the one-accent rule) |
 
 `--panel`, `--fg`, `--muted`, `--space` and `--radius` are the names UI mods read
 ([06](06-extensibility.md#ui-mods)); they keep their meaning for good. No other alias remains.
-Surfaces are flat; only floating things have a shadow, and the title-bar wordmark is the one
-gradient (`--wordmark`). `--bg` keeps its values (`#0b0c0e`, `#f4f5f7`) because the loading screen,
-`shared/boot.ts`, `main.rs` and `tauri.conf.json` repeat them (`test/boot.test.ts`). Each of the
-twelve accents has a dark and a light value (fill, hover, wash, ink, accent text, focus) under
+The title-bar wordmark is the one gradient on a component (`--wordmark`). `--bg` is `#070d1c`
+(dark) and `#edf1f8` (light); the loading screen, `shared/boot.ts`, `main.rs` and
+`tauri.conf.json` repeat it (`test/boot.test.ts`). The surface tokens (`--bg`, `--surface`,
+`--surface-raised`, `--surface-sunken`, `--surface-overlay`, `--code-bg`) are opaque, because mod
+frames, the native window and every `color-mix` read them.
+
+**Colours and state (implemented):** dark is *Imperium Navy* and light is *Imperium Ice*. A row
+under the pointer, with keyboard focus, or pressed paints a state layer, `--state-hover`,
+`--state-focus` or `--state-press` (8, 10 and 12 % of white in dark; 6, 8 and 10 % of navy in
+light); `--surface-hover` and `--surface-active` are the hover and press layers under their old
+names. A selected row paints the wash `--accent-soft`. `--selected-hover` and `--selected-press`
+are defined to replace the wash under the pointer and on press, so that a state layer is never
+stacked on it, and `--state-focus` for an unselected row with keyboard focus; these three are
+defined and contrast-checked but not applied yet (see *Defined, not yet applied* below). Links
+read `--link`.
+The other values a stylesheet may not spell out are `--opacity-faint`, `--opacity-disabled` and
+`--opacity-rest` (the only opacities besides 0 and 1), `--tracking-caps` and `--tracking-brand`
+(the only letter-spacings) and `--stroke-bold`; `test/styleTokens.test.ts` fails on a literal
+opacity, letter-spacing or blur radius as it does on a literal colour.
+
+**Accents (implemented):** thirteen. White is the default: a white fill with navy ink in dark, a
+navy fill with white ink in light. Because white cannot say "link" or "selected" by hue, links use
+`--link`; a selected row is today the wash alone (10 % of white in dark), and gains a 2 px accent
+bar and medium weight with the rails. The twelve colours keep their fills;
+their text and focus values were re-tuned for the navy and ice surfaces. Each accent has a dark and a light
+value (fill, hover, wash, the two selected layers, ink, accent text, focus) under
 `:root[data-accent="…"]` and `:root[data-theme="light"][data-accent="…"]`; `settings.ts` sets
-`data-accent` rather than writing colours inline, so the light theme's values win.
-`test/tokenContrast.test.ts` checks the contrast of text, accent text, ink, focus and control edges
-for both themes and all accents.
+`data-accent` rather than writing colours inline, so the light theme's values win. A settings
+document from before white was the default has its saved cyan moved to white once
+(`settings/appearance.ts`, `migrateAccent`; settings are saved whole, so a saved cyan cannot be told
+from the old default); cyan stays a choice, and any other saved accent is kept.
+
+**Glass (implemented):** the app paints its own backdrop on `.app` (`--backdrop`: soft lights over
+a gradient, every stop between `--backdrop-lo` and `--backdrop-hi`), and its chrome is a tint over
+it. `packages/ui/src/styles/glass.css` is the whole list of what is glass, in four tiers; a
+surface it does not name stays on its opaque token.
+
+| Tier | Token | Used by | May sit over | Blur |
+| --- | --- | --- | --- | --- |
+| 0 | `--glass-0` | the reading surface: the session column | the backdrop only | none |
+| 1 | `--glass-1` | panes: the title bar, the rails, the connection banner, a detached panel's window | the backdrop only | none |
+| 2 | `--glass-2` | raised: cards, the plan, the queue, permission and question cards, the session drawer, the docked composer | a pane; it scrolls with its content and nothing scrolls under it | none |
+| 3 | `--glass-3` | floating: menus, select lists, tooltips, dialogs, sheets, toasts, pickers, tips, *Jump to latest* | anything | `--glass-blur-3` (36 px) |
+
+Tiers 0 to 2 are plain tints, because only a pane or the fixed backdrop is ever behind them; tier
+3 may have anything behind it, so it is near-opaque (95 % dark, 94 % light) and the only tier with
+a `backdrop-filter`. The composer is docked (the transcript ends at its top edge), so nothing is
+blurred at rest and there is no floating tier 2. `--glass-edge` and `--glass-shine` are the edge
+and the top highlight of a glass sheet, and `--pane-gap` the gutter between panes (the shell
+adopts both with the pane layout). Text never sits on the backdrop itself.
+
+**Transparency (implemented):** Settings → Appearance → Transparency picks System (the default),
+Glass or Reduced. `settings.ts` sets `data-transparency` on the root to `glass` or `reduced`;
+System is reduced when the operating system asks for less transparency
+(`prefers-reduced-transparency: reduce`) or more contrast (`prefers-contrast: more`), and follows
+changes to either. Under forced colours the mode is always reduced, whatever was chosen
+(`settings/appearance.ts`, `resolvedTransparency`, and a `forced-colors` rule in the token file,
+so it holds before any script runs). Reduced gives every glass token its opaque partner
+(`--glass-0` and `--glass-1` are `--surface`, `--glass-2` is `--surface-raised`, `--glass-3` is
+`--surface-overlay`), makes the backdrop flat (`--bg`) and turns `backdrop-filter` off everywhere,
+so no component branches on the mode and the layout does not move.
+
+**Contrast (implemented):** `test/tokenContrast.test.ts` computes, for both themes, all thirteen
+accents and both transparency modes, every opaque surface and the worst case of every glass tier
+where it may sit: tiers 0 and 1 over the brightest (dark) or darkest (light) stop it parses from
+`--backdrop`, tier 2 over those two composites and over tier 3 (a card in a dialog), and tier 3 over
+pure white (dark) or pure black (light). On each it requires 4.5:1 for the three text colours bare
+and under every layer a row paints (wash, hover, focus, press, selected-hover, selected-press), for
+accent text on the selected layers, and for `--danger`, `--ok`, `--warn` and `--link`; 3:1 for the
+focus ring and control edges; and 4.5:1 for accent ink on the fill and its hover. It also fails if
+a backdrop stop is outside the two bounds, if a glass token is not its opaque partner in reduced
+mode, and if a token a mod frame is built with is translucent or reads a glass token. In dark the
+context breakdown's data colours stand 3:1 off every surface. `--danger`, `--ok` and `--warn` also
+reach 4.5:1 as text on their own soft fills (`--danger-soft`, `--ok-soft`, `--warn-soft`) over every
+row. With the white accent the lowest ratio of a text colour is 4.97 in both themes (subtle text on
+a selected, pressed row); the lowest of all is accent-coloured text on a selected layer, which the
+coloured accents were tuned to just clear: 4.58 in dark (orange) and 4.60 in light (lime).
+
+**Defined, not yet applied:** this stage sets the tokens and the glass tiers; the shapes follow
+with the components and panels. No stylesheet reads `--selected-hover`, `--selected-press`,
+`--state-focus`, `--code-bg`, `--glass-shine`, `--pane-gap`, `--radius-xl` or `--ease-enter` yet,
+and a selected row has no accent bar or heavier weight and keeps the wash when hovered.
+
+**Blur cost (measured 2026-12-13):** frame intervals while a reply streams (a delta every 30 ms)
+in headless Edge on an RTX 5080 at 240 Hz: at 1440 × 900 and 3840 × 2160, glass and reduced both
+have a median of 4.2 ms and a 95th percentile of 4.3 to 8.3 ms, at rest (nothing is blurred) and
+with a dialog open over the streaming transcript (the one blurred layer). The budget is 16.7 ms.
+Not measured: an integrated GPU, and WebKitGTK on Linux, where it is also unverified that
+`backdrop-filter` renders.
 
 **Shared components (implemented):** plain React and CSS, in `components/` with their rules in
 `styles/primitives.css` (the dialog, menu and popover rules in `styles/dialog.css`). A component
@@ -928,7 +1018,7 @@ takes a moment) nothing shows white:
   before first paint. When the webview has nothing remembered (first launch after an upgrade,
   cleared data), `main.rs` seeds that key from the saved `settings.json` with an initialization
   script. With "System", `prefers-color-scheme` decides. The loading screen uses the theme's
-  accent (`#1fb2c8` dark, `#0a7186` light).
+  accent (`#ffffff` dark, `#12245a` light).
 - **Native window:** the configuration gives the main window the dark `--bg` as its
   `backgroundColor`. `main.rs` creates it hidden, reads the saved theme from `settings.json`
   (the window's system theme under "System"), sets the matching native and webview background,
@@ -1131,9 +1221,13 @@ Esc in the composer or a menu keeps its own meaning. Tips are declarative (`FIRS
 - **Names:** an icon-only button is an `IconButton` and cannot be built without a `label`; a
   field's label, hint and error are tied to it by `Field`; status is never colour alone (badges
   and notices carry words and icons, and a status dot is an image whose label is the status).
-- **Contrast:** text and secondary text 4.5:1 on every surface, the focus ring and control edges
-  3:1, in both themes and for all twelve accents (`test/tokenContrast.test.ts`); controls are at
-  least 24 px tall at every density.
+- **Contrast:** text and secondary text 4.5:1 on every surface and on the worst case of every glass
+  tier, bare and under each state layer; the focus ring and control edges 3:1; in both themes, both
+  transparency modes and for all thirteen accents (`test/tokenContrast.test.ts`, see
+  [Theming](#theming)); controls are at least 24 px tall at every density, and 44 px under a coarse
+  pointer.
+- **Reduced transparency:** see [Theming](#theming); the end-to-end journeys check that nothing
+  blurs and no glass is translucent in reduced mode and under forced colours.
 - **Reduced motion:** see [Theming](#theming).
 - **Forced colours:** `styles/forced-colors.css` is the one place for `@media (forced-colors:
   active)`. A state drawn by a soft background (selected, pressed, active) gets a `Highlight`
@@ -1268,8 +1362,8 @@ The rules and the daemon calls live in `plugins/model.ts` and `plugins/trust.ts`
 every setting:
 
 - **Imperium:** General (reopen where you left off), Appearance
-  (theme, accent colour, interface, message, and code scale, line length, density, message font,
-  reduce motion), Chat (send key, Markdown, code wrapping, following new output, the
+  (theme, accent colour, transparency, interface, message, and code scale, line length, density,
+  message font, reduce motion), Chat (send key, Markdown, code wrapping, following new output, the
   [push-to-talk](#attachments-and-voice-input-implemented) key),
   Notifications (sounds, a title badge, and system notifications; see
   [notifications](#notifications-implemented)), Panels (show or
@@ -1282,8 +1376,9 @@ every setting:
   which build it would install, notes when the number is older, and installs only after
   **Install** is pressed, and a channel with no release says so), and Connectors (opens the Connectors
   window; the `mcp.*` and `extensions.*` settings are here and nowhere else).
-- **Accent colours:** twelve, shown as a row of swatches in hue order (cyan, teal, green, lime,
-  amber, orange, rose, magenta, violet, indigo, blue, silver); the chosen one is ringed.
+- **Accent colours:** thirteen, shown as a row of swatches: white (the default), then in hue
+  order cyan, teal, green, lime, amber, orange, rose, magenta, violet, indigo, blue and silver;
+  the chosen one is ringed.
 - **Layout:** every section uses the same rows, and every row starts on one left edge, the
   dialog's gutter (`--dialog-gutter`, the same inset as the title, notices and footer): the
   setting's title and description, then its control under them, flush left (text fields, selects

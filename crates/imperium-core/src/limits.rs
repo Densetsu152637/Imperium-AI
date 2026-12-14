@@ -568,7 +568,16 @@ impl imperium_tools::CapSource for LimitsState {
                 .as_ref()
                 .and_then(|environment| effective.environments.get(environment))
                 .unwrap_or(&effective.commands),
-            // Other classes get their units in later stages.
+            // A server's own caps are the user's setting for its name, wherever it is defined.
+            Class::Mcp => scope
+                .server
+                .as_ref()
+                .and_then(|server| effective.servers.get(server))
+                .unwrap_or(&effective.mcp),
+            Class::Hook => &effective.hooks,
+            Class::Browser => &effective.browser,
+            Class::Internal => &effective.internal,
+            // The other classes get their units in later stages.
             _ => return None,
         };
         Some(Plan {

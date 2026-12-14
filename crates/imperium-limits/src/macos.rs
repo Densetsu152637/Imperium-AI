@@ -303,8 +303,18 @@ impl Monitor {
     /// Whether any process of the unit is left. A live member that cannot be read or signalled
     /// (another user's process, say) keeps this true until the unit is stopped or a cap trips:
     /// the unit is not finished while it runs.
+    ///
+    /// It also refreshes the unit's process count: after the main process exits the last
+    /// poll's count (which still included it) is otherwise never replaced, and a command that
+    /// left nothing would be reported as leaving a process behind.
     pub(crate) fn alive(&mut self) -> bool {
-        !self.members().is_empty()
+        let members = self.members();
+        let count = u32::try_from(members.len()).unwrap_or(u32::MAX);
+        self.os
+            .shared
+            .processes
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+        !members.is_empty()
     }
 
     /// After the leader is reaped: kills every member whose start time still matches. Darwin has

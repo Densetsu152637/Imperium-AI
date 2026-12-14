@@ -37,6 +37,8 @@ pub const USER_ONLY_ROOTS: &[&str] = &[
     "phone",
     "api",
     "terminal",
+    // A program the daemon launches (`gpu.afterburner_path`) and the clock profile the GPU runs.
+    "gpu",
     "ratio",
     "harness",
     "secrets",

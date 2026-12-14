@@ -78,6 +78,18 @@ impl ApprovalDesk {
         Pending { id, receiver }
     }
 
+    /// Queues a request for whoever asks outside this module (a dispatcher without a broker of
+    /// its own): its id, and where the answer arrives.
+    pub fn ask(&self, kind: &str, summary: String) -> (u64, oneshot::Receiver<Answer>) {
+        let Pending { id, receiver } = self.request(kind, summary);
+        (id, receiver)
+    }
+
+    /// Takes a request back; `false` when the answer won the race. A later answer is discarded.
+    pub fn take_back(&self, id: u64) -> bool {
+        self.withdraw(id)
+    }
+
     pub fn list(&self) -> Vec<ApprovalInfo> {
         self.lock().values().map(|e| e.info.clone()).collect()
     }

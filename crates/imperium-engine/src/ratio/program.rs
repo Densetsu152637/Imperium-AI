@@ -39,9 +39,9 @@ pub struct Program {
     pub constants: Vec<(String, String)>,
     /// The `@turn` entry: its module path, its name and the origin its frame carries.
     turn: Option<(String, String)>,
-    /// Why the package's `@turn` entry cannot run, when it has one that cannot: another package
-    /// of the program has an item of the same module path and name, and Ratio finds an entry by
-    /// those alone (`Prepared::find`), so the evaluation would start the other package's.
+    /// Why the package's `@turn` entry cannot run, when it has one that cannot. None since
+    /// Ratio 0.7.0: an entry is found in the package's own modules (`Prepared::find_in`), so
+    /// an imported package's item of the same module path and name never stands in for it.
     pub turn_problem: Option<String>,
 }
 
@@ -49,7 +49,9 @@ impl Program {
     /// The `@turn` entry, as the evaluation starts it, and the origin its frame carries.
     pub fn turn_entry(&self) -> Option<(Entry, FrameOrigin)> {
         let (path, name) = self.turn.as_ref()?;
-        let entry = self.prepared.find(path, name)?;
+        // In this package only: an import's `main.ratio::turn` (Emperor imports Consul) is
+        // never the entry.
+        let entry = self.prepared.find_in(&self.name, path, name)?;
         let key = format!("{path}::{name}");
         let origin = self
             .prepared
@@ -173,24 +175,7 @@ pub fn compile(registry: &dyn Registry, name: &str) -> Result<Program, ProgramEr
         let item = module.items.get(sig.item.item as usize)?.as_ref()?;
         Some((module.path.clone(), item.name.clone()))
     });
-    // An entry another package's item shadows cannot be started by name: refuse it rather than
-    // run the other package's code under this package's identity.
-    let shadowed_by = turn.as_ref().and_then(|(path, item)| {
-        program
-            .modules
-            .iter()
-            .filter(|m| m.package != name && &m.path == path)
-            .find(|m| m.items.iter().flatten().any(|i| &i.name == item))
-            .map(|m| m.package.clone())
-    });
-    let turn_problem = shadowed_by.as_ref().zip(turn.as_ref()).map(|(other, (path, item))| {
-        format!(
-            "{name}'s `@turn` entry `{path}::{item}` cannot run: {other}, which it imports, has \
-             an item of the same module path and name, and this Ratio release finds an entry by \
-             those alone"
-        )
-    });
-    let turn = if turn_problem.is_some() { None } else { turn };
+    let turn_problem = None;
     Ok(Program {
         name: name.to_owned(),
         version,

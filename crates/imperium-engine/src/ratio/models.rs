@@ -21,7 +21,7 @@ use ::ratio::host::{
     StreamEnd, StreamItem, Usage,
 };
 use ::ratio::interp::prompt::{Rendered, Role};
-use imperium_api::ChatMessage;
+use imperium_api::{ChatMessage, ToolCall as ApiToolCall, ToolSpec};
 use imperium_models::{
     ChatClient, ChatRequest, Enforced, RawRequest, RequestSeam, StreamDelta, TokenLogprob,
 };
@@ -180,6 +180,8 @@ impl<T> Drop for Task<T> {
 pub(super) struct StreamRequest {
     pub(super) entry: ModelEntry,
     pub(super) messages: Vec<ChatMessage>,
+    /// The tools the request offers the model (a `model.chat`'s; empty for every other).
+    pub(super) tools: Vec<ToolSpec>,
     pub(super) max_tokens: Option<u64>,
     /// The request's input as Imperium counts it, for the usage of a reply whose provider
     /// reported none.
@@ -227,6 +229,8 @@ impl Observe {
 pub(super) struct Extras {
     pub(super) tokens: Option<Vec<TokenLogprob>>,
     pub(super) enforced: Option<Enforced>,
+    /// The tool calls the model made, in its order.
+    pub(super) tool_calls: Vec<ApiToolCall>,
 }
 
 /// The stream [`super::RatioHost`] gives Ratio: the chat client's stream, run on Imperium's
@@ -399,7 +403,7 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
         let request = ChatRequest {
             model: &req.entry.model_id,
             messages: &req.messages,
-            tools: &[],
+            tools: &req.tools,
             slot: None,
             max_tokens,
             effort: None,
@@ -451,6 +455,7 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
                 let mut extras = req.extras.lock().unwrap_or_else(PoisonError::into_inner);
                 extras.tokens = sent.logprobs;
                 extras.enforced = sent.enforced;
+                extras.tool_calls.clone_from(&sent.completion.tool_calls);
             }
             let completion = sent.completion;
             // A client that does not stream gives the whole reply at the end.
@@ -486,7 +491,9 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
                 None => charged.estimate(),
             };
             charged.charge(&usage);
-            let finish = if completion.finish_reason.as_deref() == Some("length") {
+            let finish = if !completion.tool_calls.is_empty() {
+                Finish::ToolCalls
+            } else if completion.finish_reason.as_deref() == Some("length") {
                 Finish::MaxTokens
             } else {
                 Finish::Done

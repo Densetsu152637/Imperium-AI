@@ -57,7 +57,7 @@ button:active:not(:disabled) {
 }
 
 button:disabled {
-  opacity: 0.5;
+  opacity: var(--opacity-disabled);
   cursor: default;
 }
 
@@ -84,6 +84,11 @@ button.ghost:hover:not(:disabled),
 button.ghost[aria-expanded="true"] {
   background: var(--surface-hover);
   color: var(--text);
+}
+
+/* A link reads --link, not the accent: a white accent cannot say "link" by hue. */
+a {
+  color: var(--link);
 }
 
 button:focus-visible,
@@ -142,7 +147,7 @@ button.danger:hover:not(:disabled) {
 
 @keyframes status-dot-pulse {
   50% {
-    opacity: 0.35;
+    opacity: var(--opacity-faint);
   }
 }
 
@@ -156,7 +161,7 @@ button.danger:hover:not(:disabled) {
 
 @keyframes pulse {
   50% {
-    opacity: 0.35;
+    opacity: var(--opacity-faint);
   }
 }
 
