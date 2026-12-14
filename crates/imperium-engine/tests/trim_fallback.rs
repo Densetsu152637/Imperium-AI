@@ -257,8 +257,8 @@ async fn a_conversation_that_cannot_fit_the_window_fails_the_turn_without_a_requ
     assert_eq!(fake.total(), 0, "no request was sent");
 }
 
-/// Approximate tokens of a request body, counting its serialized size at four characters a
-/// token (an over-estimate of what the engine counts: JSON framing is included).
+/// A loose sanity check, not the engine's count: a request body's serialized size at four
+/// characters a token. The engine counts JSON more densely, so this is not an over-estimate.
 fn approx_tokens(request: &Value) -> u64 {
     request.to_string().len() as u64 / 4
 }
