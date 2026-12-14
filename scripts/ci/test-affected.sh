@@ -24,7 +24,7 @@ check() { # what expected-output-line paths...
   local what="$1" want="$2" got
   shift 2
   printf '%s\n' "$@" > "$dir/changed"
-  got="$(python3 "$here/affected.py" --metadata "$dir/meta.json" --changed "$dir/changed" 2> /dev/null)"
+  got="$(env -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY python3 "$here/affected.py" --metadata "$dir/meta.json" --changed "$dir/changed" 2> /dev/null)"
   if ! grep -qx -- "$want" <<< "$got"; then
     echo "FAILED: $what: wanted '$want' in:" >&2
     echo "$got" >&2
