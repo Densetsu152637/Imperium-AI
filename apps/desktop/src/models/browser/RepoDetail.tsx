@@ -45,6 +45,61 @@ function useRepoData(api: Api, repo: string) {
   return { files, card, error, setError, cardError };
 }
 
+/** The notices above the memory strip: gated terms, errors, a failed download, loading and no weights. */
+function RepoNotices({
+  summary,
+  files,
+  error,
+  status,
+  onDismiss,
+}: {
+  summary: HfModelSummary | null;
+  files: HfFilesResult | null;
+  error: string | null;
+  status: ReturnType<typeof variantStatus> | { kind: "idle" };
+  onDismiss: (jobId: string) => void;
+}) {
+  return (
+    <>
+    {summary?.gated && (
+      <Notice tone="warn">
+        Downloading needs a Hugging Face token whose account accepted the repository's terms: run <code>imperium secret set huggingface</code>.
+      </Notice>
+    )}
+    {error && <Notice tone="danger">{error}</Notice>}
+    {status.kind === "failed" && (
+      <Notice tone="danger" action={<button className="small" onClick={() => onDismiss(status.job.job_id)}>Dismiss</button>}>
+        {`Downloading ${status.job.variant} failed: ${status.job.message ?? "no reason given"}`}
+      </Notice>
+    )}
+    {!files && !error && <LoadingState label="Listing the quantisations…" />}
+    {files && files.variants.length === 0 && <Notice tone="info">{files.repo} has no GGUF or safetensors weights to download.</Notice>}
+    </>
+  );
+}
+
+/** The Download button's action: starts the chosen quantisation, showing a failure as the pane's error. */
+function useDownload(
+  api: Api,
+  files: HfFilesResult | null,
+  variant: HfVariant | null,
+  mmproj: boolean,
+  on: { setStarting: (starting: boolean) => void; setError: (text: string | null) => void; onJob: (job: DownloadJob) => void },
+) {
+  return async () => {
+    if (!files || !variant) return;
+    on.setStarting(true);
+    on.setError(null);
+    try {
+      on.onJob(await api.download(files, variant.name, mmproj));
+    } catch (failure) {
+      on.setError(message(failure));
+    } finally {
+      on.setStarting(false);
+    }
+  };
+}
+
 /** What `RepoDetail` is given by the browser. */
 interface RepoDetailProps {
   api: Api;
@@ -104,18 +159,7 @@ export function RepoDetail({
   const shownContext = steps[stepIndex];
   const estimateOf = (candidate: HfVariant) => estimateVariant(candidate, shownContext, kvType, budget, linux);
 
-  const download = async () => {
-    if (!files || !variant) return;
-    setStarting(true);
-    setError(null);
-    try {
-      onJob(await api.download(files, variant.name, mmproj));
-    } catch (failure) {
-      setError(message(failure));
-    } finally {
-      setStarting(false);
-    }
-  };
+  const download = useDownload(api, files, variant, mmproj, { setStarting, setError, onJob });
   const status = files && variant ? variantStatus(jobs, dismissed, listing?.models ?? [], files.repo, variant) : { kind: "idle" as const };
   const estimate = variant ? estimateOf(variant) : null;
   const controls = (
@@ -155,19 +199,7 @@ export function RepoDetail({
           />
         )}
       </header>
-      {summary?.gated && (
-        <Notice tone="warn">
-          Downloading needs a Hugging Face token whose account accepted the repository's terms: run <code>imperium secret set huggingface</code>.
-        </Notice>
-      )}
-      {error && <Notice tone="danger">{error}</Notice>}
-      {status.kind === "failed" && (
-        <Notice tone="danger" action={<button className="small" onClick={() => onDismiss(status.job.job_id)}>Dismiss</button>}>
-          {`Downloading ${status.job.variant} failed: ${status.job.message ?? "no reason given"}`}
-        </Notice>
-      )}
-      {!files && !error && <LoadingState label="Listing the quantisations…" />}
-      {files && files.variants.length === 0 && <Notice tone="info">{files.repo} has no GGUF or safetensors weights to download.</Notice>}
+      <RepoNotices summary={summary} files={files} error={error} status={status} onDismiss={onDismiss} />
       {variant && estimate && (
         <div className="model-browser-strip" role="group" aria-label="Memory of the chosen quantisation">
           <MemoryStrip weights={variant.size_bytes} estimate={estimate} context={shownContext} kvType={kvType} name={variant.name} />

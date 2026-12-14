@@ -4,7 +4,7 @@
 // does not cover the composer's send button.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -125,7 +125,7 @@ test("the card is mounted in the main window's corner stack, labelled, with Canc
   assert.match(tray, /document\.visibilityState === "visible" && document\.hasFocus\(\) && onScreen\.current/);
   assert.match(src("models/downloads/downloadTray.css"), /prefers-reduced-motion: reduce/);
   // The model browser no longer lists other downloads itself.
-  for (const name of ["ModelBrowser.tsx", "BrowserPanes.tsx", "RepoDetail.tsx"]) {
+  for (const name of readdirSync(new URL("../src/models/browser/", import.meta.url)).filter((file) => /\.tsx?$/.test(file))) {
     assert.doesNotMatch(src(`models/browser/${name}`), /DownloadList|model-browser-downloads/);
   }
 });
