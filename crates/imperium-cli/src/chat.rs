@@ -866,6 +866,21 @@ impl Chat {
         Ok(())
     }
 
+    /// The line for a started call; a call a program made is remembered, so its failure indents too.
+    fn started(&mut self, tag: &str, call_id: String, summary: &str, nested: bool) -> String {
+        if nested {
+            self.program_calls.insert(call_id);
+        }
+        started_line(tag, summary, nested)
+    }
+
+    /// The line for a finished call: only a failure prints. A finish with no start is not known to
+    /// be a program's (the event carries no parent), so it prints at the top level.
+    fn finished(&mut self, tag: &str, call_id: &str, ok: bool, output: &str) -> Option<String> {
+        let nested = self.program_calls.remove(call_id);
+        (!ok).then(|| failed_line(tag, output, nested))
+    }
+
     /// Prints one event. Subagent lines are prefixed with their task id.
     fn on_event(&mut self, AgentEvent { agent_id, event }: AgentEvent) {
         let root = agent_id == ROOT_AGENT;
@@ -928,7 +943,15 @@ impl Chat {
                 }
             }
             SessionEvent::ThinkingDelta { .. } | SessionEvent::ThinkingFinished { .. } => {}
-            SessionEvent::ToolStarted { summary, .. } => println!("\n{tag}· {summary}"),
+            SessionEvent::ToolStarted {
+                call_id,
+                summary,
+                parent_call_id,
+                ..
+            } => println!(
+                "\n{}",
+                self.started(&tag, call_id, &summary, parent_call_id.is_some())
+            ),
             SessionEvent::PermissionRequested {
                 request_id,
                 summary,
@@ -994,9 +1017,8 @@ impl Chat {
                 output,
                 ..
             } => {
-                let nested = self.program_calls.remove(&call_id);
-                if !ok {
-                    println!("{}", failed_line(&tag, &output, nested));
+                if let Some(line) = self.finished(&tag, &call_id, ok, &output) {
+                    println!("{line}");
                 }
             }
             SessionEvent::PlanUpdated { plan } => {
@@ -2118,6 +2140,33 @@ mod tests {
             failed_line("", "no such file\nmore", true),
             format!("{}✗ no such file", " ".repeat(6))
         );
+    }
+
+    #[test]
+    fn a_failed_call_of_a_program_indents_through_the_event_path() {
+        let mut chat = Chat::default();
+        assert_eq!(
+            chat.started("", "c1".into(), "run a program", false),
+            "· run a program"
+        );
+        assert_eq!(
+            chat.started("", "c1:1".into(), "read a.txt", true),
+            "    · read a.txt"
+        );
+        assert_eq!(chat.finished("", "c1:1", true, "ok"), None);
+        assert_eq!(
+            chat.started("", "c1:2".into(), "grep x", true),
+            "    · grep x"
+        );
+        assert_eq!(
+            chat.finished("", "c1:2", false, "no match"),
+            Some(format!("{}✗ no match", " ".repeat(6)))
+        );
+        assert_eq!(
+            chat.finished("", "c1", false, "boom"),
+            Some("  ✗ boom".to_string())
+        );
+        assert!(chat.program_calls.is_empty());
     }
 
     #[test]

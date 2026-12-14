@@ -41,3 +41,7 @@ export function programCardView(program: ToolEntry, calls: readonly ToolEntry[])
     openWhileRunning: running,
   };
 }
+
+/** The choice a click on the card's row records: the opposite of what is shown now. `chosen` is `null`
+ * until the reader has clicked, and the card then follows the program (open while it runs). */
+export const toggledOpen = (chosen: boolean | null, openWhileRunning: boolean): boolean => !(chosen ?? openWhileRunning);

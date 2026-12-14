@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import type { ToolEntry } from "@imperium/client";
 
-import { describeProgramCalls, programCardView } from "../src/sessions/programCard.ts";
+import { describeProgramCalls, programCardView, toggledOpen } from "../src/sessions/programCard.ts";
 
 const entry = (over: Partial<ToolEntry>): ToolEntry => ({
   kind: "tool",
@@ -48,4 +48,16 @@ test("a program with no calls says so", () => {
   const view = programCardView(program({ output: "(no tool calls)" }), []);
   assert.equal(view.heading, "no tool calls");
   assert.equal(view.printed, "");
+});
+
+test("only a click records a choice; a card nobody clicked closes when its program ends", () => {
+  const running = programCardView(program({ ok: null }), []);
+  const ended = programCardView(program({ output: "1" }), []);
+  // Nothing chosen: open while it runs, closed after.
+  assert.equal(null ?? running.openWhileRunning, true);
+  assert.equal(null ?? ended.openWhileRunning, false);
+  // A click on a running card closes it, and it stays closed; a click on a finished one opens it.
+  assert.equal(toggledOpen(null, running.openWhileRunning), false);
+  assert.equal(toggledOpen(null, ended.openWhileRunning), true);
+  assert.equal(toggledOpen(true, false), false);
 });

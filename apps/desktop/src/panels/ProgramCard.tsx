@@ -7,7 +7,7 @@ import { useState } from "react";
 import { type ToolEntry, clipText } from "@imperium/client";
 import { ToolCall, ToolState } from "@imperium/ui";
 
-import { programCardView } from "../sessions/programCard";
+import { programCardView, toggledOpen } from "../sessions/programCard";
 
 export function ProgramCard({ program, calls }: { program: ToolEntry; calls: ToolEntry[] }) {
   // `null` follows the program (open while it runs); a click on the row decides from then on.
@@ -18,9 +18,15 @@ export function ProgramCard({ program, calls }: { program: ToolEntry; calls: Too
     <details
       className={`tool program${program.ok === false ? " failed" : ""}`}
       open={open}
-      onToggle={(event) => setChosen(event.currentTarget.open)}
     >
-      <summary>
+      {/* Only a click on the row (Enter and Space click it too) records a choice; the browser's own
+          toggle, including the one when the card mounts open, does not. */}
+      <summary
+        onClick={(event) => {
+          event.preventDefault();
+          setChosen(toggledOpen(chosen, view.openWhileRunning));
+        }}
+      >
         <span className="tool-state">
           <ToolState ok={program.ok} />
         </span>
