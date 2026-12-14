@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
-"""Fails when a workflow can reach a self-hosted runner outside the owner-PR guard.
+"""An allowlist for `runs-on` in every `.github/workflows/*.y*ml`: no workflow can reach a
+self-hosted runner except an owner pull request that the kill switch has not turned off.
 
-Two rules, over every `.github/workflows/*.y*ml`:
+Every job's `runs-on` must be exactly one of:
 
-1. A `runs-on` that mentions `self-hosted` or `imperium-local` must have exactly this shape, on one
-   line: `${{ (GUARD && KILL_SWITCH) && <labels> || <fallback> }}`, where GUARD is the owner-PR
-   condition (a pull request from this repository by its owner), KILL_SWITCH is
-   `vars.IMPERIUM_LOCAL_RUNNERS != 'off'`, `<labels>` holds the local labels, and `<fallback>` is a
-   quoted hosted label without local words, or `matrix.os`.
-2. Those words appear nowhere else in a workflow file outside comments: not in a matrix, env,
-   outputs or fromJSON, and not in another `runs-on`.
+  (a) a hosted label: `ubuntu-latest`, `windows-latest`, `macos-14`, `ubuntu-24.04-arm`, ...
+      (`^(ubuntu|windows|macos)-[A-Za-z0-9.-]+$`);
+  (b) `${{ matrix.X }}`, where every value of X in the job's matrix (the axis list and every
+      `include` entry) is an (a) label;
+  (c) `${{ (GUARD && KILL_SWITCH) && L || F }}`, with GUARD the owner-pull-request condition,
+      KILL_SWITCH `vars.IMPERIUM_LOCAL_RUNNERS != 'off'`, L a single `fromJSON('["imperium-local"]')`,
+      one quoted local label, or `matrix.X` whose values are local or hosted labels, and F a quoted
+      (a) label or a `matrix.X` under rule (b). Nothing else: no other `||`, `&&` or function.
 
-Run by ci.yml's `workflows` job; tested by test-check-runner-routing.sh.
+The local labels are `imperium-local` and `imperium-local-linux` only (the runners carry no
+default labels). Anything else fails, including format(), toJSON, `vars` and `needs` outputs and
+lists. Last, `self-hosted` or a local label anywhere else in the parsed workflow (env, outputs,
+inputs, an unused matrix axis, `with:` of a reusable workflow) fails.
+
+Run by ci.yml's `workflows` job (needs PyYAML, which the hosted images have); tested by
+test-check-runner-routing.sh.
 
   check-runner-routing.py [workflow-file ...]    (default: .github/workflows/*.y*ml)
 """
@@ -19,58 +27,122 @@ import glob
 import re
 import sys
 
+import yaml
+
 OWNER_PR = ("github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == "
             "github.repository && github.event.pull_request.user.login == 'Densetsu152637'")
 KILL_SWITCH = "vars.IMPERIUM_LOCAL_RUNNERS != 'off'"
-LOCAL = re.compile(r"self-hosted|imperium-local")
-# Outside runs-on, `imperium-local` is also a crate and a path, so only the words as a runner label
-# count there: `self-hosted`, or the label as a quoted string or list item.
-LABEL = re.compile(r"self-hosted|[\"'\[,]\s*imperium-local(?:-[a-z]+)*\s*[\"',\]]")
 PREFIX = "${{ (" + OWNER_PR + " && " + KILL_SWITCH + ") && "
 SUFFIX = " }}"
+HOSTED = re.compile(r"(ubuntu|windows|macos)-[A-Za-z0-9.-]+")
+LOCAL_LABELS = ("imperium-local", "imperium-local-linux")
+LOCAL_JSON = re.compile(r"fromJSON\('\[\s*\"(?:imperium-local|imperium-local-linux)\"(?:\s*,\s*\"(?:imperium-local|imperium-local-linux)\")*\s*\]'\)")
+LOCAL_QUOTED = re.compile(r"'(?:imperium-local|imperium-local-linux)'")
+HOSTED_QUOTED = re.compile(r"'((?:ubuntu|windows|macos)-[A-Za-z0-9.-]+)'")
+MATRIX_REF = re.compile(r"matrix\.([A-Za-z_][A-Za-z0-9_-]*)")
+SELF_HOSTED = re.compile(r"self-hosted|^\s*imperium-local(?:-linux)?\s*$|[\"']\s*imperium-local(?:-linux)?\s*[\"']", re.I)
 
 
-def runs_on_blocks(lines):
-    """(first line index, last line index, text) of each `runs-on:` value, with continuation lines."""
-    for i, line in enumerate(lines):
-        m = re.match(r"^(\s*)runs-on:(.*)$", line)
-        if not m:
-            continue
-        indent, text = len(m.group(1)), m.group(2).strip()
-        j = i + 1
-        while j < len(lines) and (not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip()) > indent):
-            text += " " + lines[j].strip()
-            j += 1
-        yield i, j - 1, text.strip()
+def matrix_values(job, axis):
+    """Every value of `axis` in the job's matrix, or None when it is not a plain list of strings."""
+    matrix = (job.get("strategy") or {}).get("matrix")
+    if not isinstance(matrix, dict):
+        return None
+    values = []
+    axis_values = matrix.get(axis, [])
+    if axis in matrix and not isinstance(axis_values, list):
+        return None
+    values.extend(axis_values)
+    for entry in matrix.get("include", []) or []:
+        if not isinstance(entry, dict):
+            return None
+        if axis in entry:
+            values.append(entry[axis])
+    if not values or not all(isinstance(v, str) for v in values):
+        return None
+    return values
 
 
-def shape_ok(text):
-    if not (text.startswith(PREFIX) and text.endswith(SUFFIX)):
-        return False
-    rest = text[len(PREFIX):-len(SUFFIX)]
-    labels, sep, fallback = rest.rpartition(" || ")
-    if not sep or not labels:
-        return False
-    hosted_literal = re.fullmatch(r"'[^']*'", fallback) and not LOCAL.search(fallback)
-    return bool(hosted_literal or fallback == "matrix.os")
+def hosted_matrix(job, axis):
+    values = matrix_values(job, axis)
+    return values is not None and all(HOSTED.fullmatch(v) for v in values)
+
+
+def local_or_hosted_matrix(job, axis):
+    values = matrix_values(job, axis)
+    return values is not None and all(HOSTED.fullmatch(v) or v in LOCAL_LABELS for v in values)
+
+
+def classify(job, value):
+    """The set of matrix axes holding local labels if `value` is allowed, else None."""
+    if not isinstance(value, str):
+        return None
+    if HOSTED.fullmatch(value):
+        return set()
+    m = re.fullmatch(r"\$\{\{ matrix\.([A-Za-z_][A-Za-z0-9_-]*) \}\}", value)
+    if m:
+        return set() if hosted_matrix(job, m.group(1)) else None
+    if not (value.startswith(PREFIX) and value.endswith(SUFFIX)):
+        return None
+    rest = value[len(PREFIX):-len(SUFFIX)]
+    if rest.count(" || ") != 1 or "&&" in rest or "${{" in rest:
+        return None
+    local, fallback = rest.split(" || ")
+    axes = set()
+    if not (LOCAL_JSON.fullmatch(local) or LOCAL_QUOTED.fullmatch(local)):
+        m = MATRIX_REF.fullmatch(local)
+        if not (m and local_or_hosted_matrix(job, m.group(1))):
+            return None
+        axes.add(m.group(1))
+    if not HOSTED_QUOTED.fullmatch(fallback):
+        m = MATRIX_REF.fullmatch(fallback)
+        if not (m and hosted_matrix(job, m.group(1))):
+            return None
+    return axes
+
+
+def walk(node, path=()):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield from walk(k, path + ("<key>",))
+            yield from walk(v, path + (str(k),))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from walk(v, path + (i,))
+    elif isinstance(node, str):
+        yield path, node
 
 
 def check(path):
     bad = []
-    lines = open(path, encoding="utf-8").read().split("\n")
-    covered = set()
-    for first, last, text in runs_on_blocks(lines):
-        covered.update(range(first, last + 1))
-        if LOCAL.search(text) and not shape_ok(text):
-            bad.append(f"{path}:{first + 1}: a runs-on that can reach a self-hosted runner is not exactly "
-                       f"`${{{{ (owner-PR guard && kill switch) && labels || 'hosted' | matrix.os }}}}`")
-    for i, line in enumerate(lines):
-        if i in covered:
+    try:
+        doc = yaml.safe_load(open(path, encoding="utf-8"))
+    except Exception as e:  # unparsable: GitHub would reject it too, but do not guess
+        return [f"{path}: cannot parse: {e}"]
+    jobs = (doc or {}).get("jobs") or {}
+    allowed = set()
+    for name, job in jobs.items():
+        if not isinstance(job, dict) or "runs-on" not in job:
             continue
-        code = re.sub(r"(^|\s)#.*$", "", line)
-        if LABEL.search(code):
-            bad.append(f"{path}:{i + 1}: a self-hosted label outside a guarded runs-on (matrix, env, "
-                       f"outputs or fromJSON)")
+        axes = classify(job, job["runs-on"])
+        if axes is None:
+            bad.append(f"{path}: job {name}: runs-on {job['runs-on']!r} is not a hosted label, a hosted matrix "
+                       f"or the guarded `${{{{ (owner-PR guard && kill switch) && local || hosted }}}}` form")
+            continue
+        allowed.add(("jobs", name, "runs-on"))
+        for axis in axes:
+            matrix = job["strategy"]["matrix"]
+            for i in range(len(matrix.get(axis, []) or [])):
+                allowed.add(("jobs", name, "strategy", "matrix", axis, i))
+            for i, entry in enumerate(matrix.get("include", []) or []):
+                if axis in entry:
+                    allowed.add(("jobs", name, "strategy", "matrix", "include", i, axis))
+    for where, text in walk(doc):
+        if tuple(where) in allowed:
+            continue
+        if SELF_HOSTED.search(text):
+            bad.append(f"{path}: {'.'.join(map(str, where))}: a self-hosted or local runner label outside a "
+                       f"guarded runs-on")
     return bad
 
 
@@ -80,7 +152,7 @@ def main(argv):
     if bad:
         print("\n".join(bad), file=sys.stderr)
         return 1
-    print(f"ok: self-hosted labels appear only in guarded runs-on lines ({len(files)} workflows)")
+    print(f"ok: every runs-on is hosted or guarded, and no local label appears elsewhere ({len(files)} workflows)")
     return 0
 
 

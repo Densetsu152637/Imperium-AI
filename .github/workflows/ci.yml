@@ -14,13 +14,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Runner routing. Every `runs-on` below has the same shape, `(OWNER_PR) && LOCAL || HOSTED`:
-# OWNER_PR is a pull request from this repository by its owner (never a fork, a bot, a push, a
-# train or a merge group, which always run on GitHub-hosted runners), LOCAL the self-hosted
-# runner for that job's OS (`[self-hosted, Windows, imperium-local]`; the Linux label
-# `imperium-local-linux` is unused until Landlock enforcement is confirmed there), HOSTED the usual
-# hosted label. Matrix jobs pick
-# the local runner per leg and leave the other legs hosted. docs/11-ci-cd.md has the job table.
+# Runner routing (scripts/ci/check-runner-routing.py enforces it). A `runs-on` is a hosted label, a
+# hosted matrix, or `(OWNER_PR && KILL_SWITCH) && LOCAL || HOSTED`: OWNER_PR is a pull request from
+# this repository by its owner (never a fork, a bot, a push, a train or a merge group, which always
+# run on GitHub-hosted runners), KILL_SWITCH the repository variable IMPERIUM_LOCAL_RUNNERS not being
+# `off`, LOCAL the local runner's label (`imperium-local` on Windows; matrix jobs name it in their
+# `runner` matrix key, and only the Windows leg has one), HOSTED the usual hosted label.
+# docs/11-ci-cd.md has the job table. `imperium-local-linux` is unused until Landlock enforcement
+# is confirmed there.
 
 jobs:
   detect:
@@ -99,7 +100,7 @@ jobs:
           fi
 
   docs:
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     defaults:
       run:
@@ -126,8 +127,8 @@ jobs:
         uses: docker://rhysd/actionlint:1.7.12
         with:
           args: -color
-      # A runs-on that can reach a self-hosted runner must carry the owner-PR guard and kill switch.
-      - name: Self-hosted routing guard
+      # Only the allowed runs-on forms may reach a local runner (the owner-PR guard and kill switch).
+      - name: Local runner routing guard
         run: |
           bash scripts/ci/test-check-runner-routing.sh
           python3 scripts/ci/check-runner-routing.py
@@ -161,7 +162,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
+        # `runner` is the local runner for the Windows leg (scripts/ci/check-runner-routing.py).
+        include:
+          - { os: ubuntu-22.04, runner: ubuntu-22.04 }
+          - { os: windows-latest, runner: "imperium-local" }
+          - { os: macos-latest, runner: macos-latest }
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && matrix.runner || matrix.os }}
     timeout-minutes: 70
     steps:
       # The hosted Linux runner's disk fills during the workspace build ("No space left on
@@ -210,7 +216,7 @@ jobs:
   web:
     needs: detect
     if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -267,7 +273,7 @@ jobs:
   python:
     needs: detect
     if: needs.detect.outputs.python == 'true' && needs.detect.outputs.code == 'true'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -287,7 +293,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
+        # `runner` is the local runner for the Windows leg (scripts/ci/check-runner-routing.py).
+        include:
+          - { os: ubuntu-latest, runner: ubuntu-latest }
+          - { os: windows-latest, runner: "imperium-local" }
+          - { os: macos-latest, runner: macos-latest }
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && matrix.runner || matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -350,7 +361,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
+        # `runner` is the local runner for the Windows leg (scripts/ci/check-runner-routing.py).
+        include:
+          - { os: ubuntu-22.04, runner: ubuntu-22.04 }
+          - { os: ubuntu-24.04-arm, runner: ubuntu-24.04-arm }
+          - { os: macos-latest, runner: macos-latest }
+          - { os: windows-latest, runner: "imperium-local" }
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && matrix.runner || matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -384,7 +401,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
+        # `runner` is the local runner for the Windows leg (scripts/ci/check-runner-routing.py).
+        include:
+          - { os: ubuntu-22.04, runner: ubuntu-22.04 }
+          - { os: windows-latest, runner: "imperium-local" }
+          - { os: macos-latest, runner: macos-latest }
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && matrix.runner || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -517,7 +539,7 @@ jobs:
   # Work lands on experimental; main only takes experimental, once it has been released there.
   source:
     name: source branch
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637' && vars.IMPERIUM_LOCAL_RUNNERS != 'off') && fromJSON('["imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 2
     defaults:
       run:
