@@ -431,4 +431,26 @@ mod tests {
         }));
         assert_eq!(controls.status().0, SessionStatus::NeedsAttention);
     }
+
+    #[test]
+    fn a_withdrawn_request_ends_its_wait_with_no_turn_completing() {
+        let controls = Controls::new(policy("stop"));
+        let event = |event| AgentEvent {
+            agent_id: "root".into(),
+            event,
+        };
+        controls.observe(&event(SessionEvent::PermissionRequested {
+            request_id: 1,
+            tool: "memory_lesson".into(),
+            summary: String::new(),
+            suggested_rule: None,
+            user_only: Some(true),
+        }));
+        assert!(controls.is_asking());
+        controls.observe(&event(SessionEvent::PermissionWithdrawn {
+            request_id: 1,
+            reason: "answered".into(),
+        }));
+        assert!(!controls.is_asking());
+    }
 }
