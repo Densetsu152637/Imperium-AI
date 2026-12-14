@@ -20,7 +20,7 @@ pub mod time;
 mod tools;
 
 pub use admission::{
-    AdmitError, AdmitFuture, Admission, Lane, LaneKind, Permit, PermitHold, Placement, QueueFull,
+    Admission, AdmitError, AdmitFuture, Lane, LaneKind, Permit, PermitHold, Placement, QueueFull,
     QueueScope, TicketId, TicketInfo, TicketState, TurnGate, TurnRequest,
 };
 pub use chat::{BillingCurrency, Charged, ChatMessage, FunctionCall, ToolCall, ToolSpec, Usage};

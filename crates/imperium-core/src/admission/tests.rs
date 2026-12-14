@@ -115,6 +115,7 @@ struct Waiter {
     wait: Option<AdmitFuture>,
     permit: Option<Permit>,
     outcome: Option<AdmitError>,
+    ran: bool,
 }
 
 impl Waiter {
@@ -124,6 +125,7 @@ impl Waiter {
             wait: Some(admission.wait),
             permit: None,
             outcome: None,
+            ran: false,
         }
     }
 
@@ -132,6 +134,7 @@ impl Waiter {
             match wait.now_or_never() {
                 Some(Ok(permit)) => {
                     self.permit = Some(permit);
+                    self.ran = true;
                     self.wait = None;
                 }
                 Some(Err(error)) => {
@@ -145,7 +148,7 @@ impl Waiter {
 
     fn runs(&mut self) -> bool {
         self.poll();
-        self.permit.is_some()
+        self.ran
     }
 
     fn cancelled(&mut self) -> bool {
@@ -279,15 +282,16 @@ fn permits_go_to_the_least_served_origin_first() {
 fn an_origin_holding_a_permit_waits_behind_one_holding_none_even_if_older() {
     let rig = Rig::new();
     let lane = model("m");
-    rig.lane(&lane, 1);
+    rig.lane(&lane, 2);
     let mut a_running = rig.submit("a", "a1", &lane);
-    assert!(a_running.runs());
+    let mut a_also = rig.submit("a", "a0", &lane);
+    assert!(a_running.runs() && a_also.runs());
     rig.advance(1);
     let mut a_next = rig.submit("a", "a2", &lane);
     rig.advance(1);
     let mut b_first = rig.submit("b", "b1", &lane);
     a_running.finish();
-    assert!(b_first.runs());
+    assert!(b_first.runs(), "a still holds one permit and b none");
     assert!(!a_next.runs());
 }
 
@@ -602,7 +606,8 @@ fn the_per_origin_queue_cap_counts_queued_and_running_turns() {
     assert_eq!(full.scope, QueueScope::Origin);
     assert_eq!((full.limit, full.queued, full.running), (3, 2, 1));
     assert!(full.retry_after_s >= 1);
-    rig.gate
+    let _kept = rig
+        .gate
         .enqueue(TurnRequest::new("b", "s4", lane.clone()))
         .expect("other origins are not affected");
     assert_eq!(rig.queued(), 3, "the refused turn left nothing behind");
@@ -672,7 +677,7 @@ fn retry_after_follows_the_recent_admission_rate_and_is_clamped() {
 
     // Ten admissions in the last minute is 1/6 a second: the 4 still queued wait 24 s.
     rig.lane(&lane, 10);
-    let _more: Vec<Waiter> = (0..10)
+    let _more: Vec<Waiter> = (0..6)
         .map(|n| rig.submit("b", &format!("b{n}"), &lane))
         .collect();
     assert_eq!(rig.running(), 10);
