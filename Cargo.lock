@@ -3226,6 +3226,7 @@ dependencies = [
 name = "imperium-pets"
 version = "0.2.0"
 dependencies = [
+ "png 0.18.1",
  "serde",
  "serde_json",
  "tempfile",
