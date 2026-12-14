@@ -526,6 +526,12 @@ On **Linux only**, where there is no usable keychain (headless without a Secret 
 daemon and `imperium secret` keep secrets in `secrets.enc` in the data folder instead. Windows
 and macOS always use their keychain and never the file.
 
+On macOS every keychain call is time-limited (5 seconds), because the login keychain can wait
+forever for an unlock prompt nobody can answer (a daemon under launchd with no logged-in GUI
+session). A call that times out fails as an unavailable keychain, so Ratio keeps its state in
+memory for that session, as on headless Linux. After a timeout the daemon reports the keychain
+unavailable for 30 seconds without asking it again, then probes it afresh.
+
 The daemon makes the choice **once**, when it starts, keeps it, and records it in
 `secrets.backend` in the data folder; `imperium secret` follows that record (and detects for
 itself only when the daemon has recorded nothing, warning when a running daemon might use the
