@@ -909,10 +909,13 @@ async fn an_mcp_server_naming_the_imperium_key_is_refused() {
 const KEY_BODY: &str = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345";
 
 fn test_key() -> String {
-    imperium_cloud_client::key::ApiKey::from_body(imperium_cloud_client::key::KeyKind::Test, KEY_BODY)
-        .unwrap()
-        .expose_secret()
-        .to_string()
+    imperium_cloud_client::key::ApiKey::from_body(
+        imperium_cloud_client::key::KeyKind::Test,
+        KEY_BODY,
+    )
+    .unwrap()
+    .expose_secret()
+    .to_string()
 }
 
 /// No 16 characters of the test key's body in a row show in `text` (a key cut to fewer is not

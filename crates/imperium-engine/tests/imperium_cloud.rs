@@ -77,10 +77,12 @@ async fn pass_through(
                     fake.script_request_id(
                         fake.test_key(),
                         &id,
-                        imperium_cloud_fake::IdState::Charged(imperium_cloud_client::error::Charge {
-                            cost_micro: micro,
-                            currency: imperium_cloud_client::currency::Currency::Usd,
-                        }),
+                        imperium_cloud_fake::IdState::Charged(
+                            imperium_cloud_client::error::Charge {
+                                cost_micro: micro,
+                                currency: imperium_cloud_client::currency::Currency::Usd,
+                            },
+                        ),
                     );
                 }
                 let mut json: Value = serde_json::from_slice(&body).unwrap();
