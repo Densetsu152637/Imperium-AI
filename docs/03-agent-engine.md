@@ -1568,8 +1568,8 @@ configuration or the environment's) the default there falls back to chat: a tech
 `DaemonState::default_mode`. A default that does not resolve (for example, a `harness.select`
 that names a missing package) runs chat with a notice; a mode the caller named that does not
 resolve is refused. Interactive sessions a person starts take the default (resumed ones keep their
-recorded mode; background, persistent and launcher-made ones keep running the native loop unless
-a mode is named), and `harness.select` no longer picks the harness of a Home session.
+recorded mode; background, persistent, launcher-made and scheduled ones keep running the native
+loop unless a mode is named), and `harness.select` no longer picks the harness of a Home session.
 
 **Choosing and switching.** `session.create` `mode`; `imperium chat --mode chat|code`; for a
 resumed session, the mode it recorded (each harness record in the session's meta carries the mode
@@ -1580,11 +1580,20 @@ desktop session footer all switch at the next turn and are refused while a turn 
 switching to the mode a session is in changes nothing. `SessionSummary.mode`, the control's
 `mode` and `previous_mode`, and the session's meta record (`harness.mode`) report it.
 
-**Headless runs** (`imperium run`) follow the same environment rule (chat in Home, code in a custom
-environment while `ratio.enabled` allows) unless `--mode chat|code` or `--harness` says otherwise:
-`--mode chat` is the native loop, `--mode code` runs `--harness` or else the code harness, and
-`--harness` alone is code. The result's `harness` reports which ran (`native` is chat); the result
-gains no key. Scored baselines state `--mode` so a default can never change them.
+**Headless runs** (`imperium run`) send no environment, so they count as Home: **chat** by default,
+whatever `ratio.enabled` says. A run is in code only when it says so: `--mode code` runs
+`--harness` or else the code harness, and `--harness` alone is code. `--mode chat` is the native
+loop (it takes no `--harness`). A run that names no mode and whose default cannot resolve (an
+environment that defaults to code, with a harness that cannot run) falls back to chat with a
+notice; `--mode code` that cannot run is refused. The result's `harness` reports which ran
+(`native` is chat); the result gains no key. Scored baselines state `--mode` so a default can
+never change them. A daemon older than protocol 0.115 would drop `--mode` unread, so `imperium
+run --mode` and `imperium chat --mode` refuse it.
+
+**Current limits.** Background, persistent, launcher-made and scheduled sessions keep running the
+native loop in every environment unless a mode is named; they do not follow the environment
+default yet. `imperium run --print-prompt` previews the native prompt unless `--harness` or
+`--mode` names one: it does not apply the environment's default mode.
 
 ## Ratio harness conversations (implemented)
 
@@ -1683,7 +1692,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
 | `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
-| `--mode <chat\|code>` | State the run's mode: `chat` is the native loop (no `--harness`), `code` runs the harness `--harness` names, else your code harness. Without it the environment decides as for a chat session (chat in Home, code elsewhere while `ratio.enabled` allows), unless `--harness` is given; the result's `harness` reports which ran ([session modes](#session-modes-chat-and-code-implemented)). |
+| `--mode <chat\|code>` | State the run's mode: `chat` is the native loop (no `--harness`), `code` runs the harness `--harness` names, else your code harness. Without it a run is a Home run, in chat, unless `--harness` is given; the result's `harness` reports which ran ([session modes](#session-modes-chat-and-code-implemented)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |

@@ -31,6 +31,25 @@ use tokio::sync::mpsc;
 
 use crate::{block_on, connect, thinking};
 
+/// A daemon older than session modes drops `mode` unread and starts the session in its own
+/// default, which would pass for the mode asked for.
+fn refuse_mode_on_old_daemon(
+    mode: Option<imperium_protocol::methods::SessionMode>,
+    protocol: imperium_protocol::ProtocolVersion,
+) -> anyhow::Result<()> {
+    if mode.is_some() && !imperium_protocol::methods::has_session_modes(protocol) {
+        anyhow::bail!(
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --mode: \
+             restart or upgrade the daemon",
+            protocol.major,
+            protocol.minor,
+            imperium_protocol::methods::SESSION_MODE_PROTOCOL.major,
+            imperium_protocol::methods::SESSION_MODE_PROTOCOL.minor
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     env: Option<String>,
@@ -69,6 +88,7 @@ pub fn run(
         .transpose()?;
     block_on(async {
         let (mut client, _) = connect().await?;
+        refuse_mode_on_old_daemon(mode, client.daemon().protocol)?;
         let environment_id = match &env {
             Some(env) => Some(crate::env::resolve(&mut client, env).await?.id),
             None => None,
@@ -2280,6 +2300,18 @@ mod tests {
                 imperium_protocol::methods::SessionMode::Chat
             ))
         );
+        // `--mode` against a daemon without session modes is refused, not ignored.
+        let old = imperium_protocol::ProtocolVersion {
+            major: 0,
+            minor: imperium_protocol::methods::SESSION_MODE_PROTOCOL.minor - 1,
+        };
+        let code = Some(imperium_protocol::methods::SessionMode::Code);
+        let error = refuse_mode_on_old_daemon(code, old)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("would ignore --mode: restart"), "{error}");
+        assert!(refuse_mode_on_old_daemon(None, old).is_ok());
+        assert!(refuse_mode_on_old_daemon(code, imperium_protocol::PROTOCOL_VERSION).is_ok());
         assert!(describe_mode("plan").contains("refused"));
         assert!(describe_effort("max", true).ends_with("max."));
         assert!(describe_effort("low", false).contains("cannot reason"));

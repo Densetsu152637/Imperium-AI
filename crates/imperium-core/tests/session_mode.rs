@@ -20,8 +20,17 @@ fn daemon_with_secrets(
     extra: &str,
     secrets: Arc<dyn imperium_config::SecretStore>,
 ) -> Arc<DaemonState> {
+    daemon_at(home, extra, "http://127.0.0.1:9/v1", secrets)
+}
+
+fn daemon_at(
+    home: &Path,
+    extra: &str,
+    base_url: &str,
+    secrets: Arc<dyn imperium_config::SecretStore>,
+) -> Arc<DaemonState> {
     let config = format!(
-        "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+        "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{base_url}\"\n\
          [workflow]\nenabled = false\n[memory]\nenabled = false\n{extra}"
     );
     let paths = imperium_config::Paths::under(home);
@@ -111,7 +120,7 @@ async fn home_defaults_to_chat_even_with_ratio_on_and_a_selected_harness() {
 }
 
 #[tokio::test]
-async fn a_custom_environment_defaults_to_work_when_ratio_is_on() {
+async fn a_custom_environment_defaults_to_code_when_ratio_is_on() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), RATIO_ON);
     let project = tempfile::tempdir().unwrap();
@@ -123,7 +132,7 @@ async fn a_custom_environment_defaults_to_work_when_ratio_is_on() {
 }
 
 #[tokio::test]
-async fn a_custom_environment_work_mode_runs_the_selected_harness() {
+async fn a_custom_environment_code_mode_runs_the_selected_harness() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon(
         home.path(),
@@ -166,7 +175,7 @@ async fn a_named_mode_overrides_the_environment_default() {
 }
 
 #[tokio::test]
-async fn work_mode_asked_for_by_name_is_refused_while_ratio_is_off() {
+async fn code_mode_asked_for_by_name_is_refused_while_ratio_is_off() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), "");
     let mut user = connect(&state);
@@ -194,7 +203,7 @@ async fn a_mode_and_a_harness_that_disagree_are_refused() {
 }
 
 #[tokio::test]
-async fn set_mode_switches_between_chat_and_work_and_reports_both() {
+async fn set_mode_switches_between_chat_and_code_and_reports_both() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), RATIO_ON);
     let mut user = connect(&state);
@@ -246,7 +255,7 @@ async fn set_mode_switches_between_chat_and_work_and_reports_both() {
 }
 
 #[tokio::test]
-async fn set_mode_work_is_refused_while_ratio_is_off() {
+async fn set_mode_code_is_refused_while_ratio_is_off() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon(home.path(), "");
     let mut user = connect(&state);
@@ -322,4 +331,134 @@ fn touch_journal(home: &Path, id: &str) {
         .append(true)
         .open(path)
         .unwrap();
+}
+
+/// A model that answers after `delay`, so a turn is running for a while.
+async fn slow_model(delay: Duration) -> String {
+    use axum::{Router, routing::post};
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            tokio::time::sleep(delay).await;
+            (
+                [("content-type", "text/event-stream")],
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2}}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+#[tokio::test]
+async fn set_mode_is_refused_while_a_turn_is_running() {
+    let home = tempfile::tempdir().unwrap();
+    let url = slow_model(Duration::from_secs(3)).await;
+    let state = daemon_at(
+        home.path(),
+        RATIO_ON,
+        &url,
+        Arc::new(imperium_config::MemorySecrets::new()),
+    );
+    let mut user = connect(&state);
+    let id = create_home(&mut user, json!({})).await;
+    rpc(
+        &mut user,
+        "session.send",
+        json!({"session_id": id, "text": "hello"}),
+    )
+    .await
+    .expect("the turn starts");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let refused = rpc(
+        &mut user,
+        "session.control",
+        json!({"session_id": id, "action": "set_mode", "mode": "code"}),
+    )
+    .await
+    .expect_err("busy");
+    assert!(refused.contains("a turn is running"), "{refused}");
+    assert_eq!(summary(&mut user, &id).await["mode"], "chat");
+}
+
+fn connect_cli(state: &Arc<DaemonState>) -> Connection {
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let mut connection =
+        Connection::new(Arc::clone(state)).with_peer(Some((std::process::id(), 0)));
+    let frame = json!({"jsonrpc": "2.0", "id": 1, "method": "system.handshake", "params":
+        {"client": {"name": imperium_protocol::methods::EVAL_CLIENT, "version": "0"},
+         "protocol": {"major": 0, "minor": 115}}});
+    connection.handle_text(&frame.to_string());
+    connection
+}
+
+fn eval_options(extra: Value) -> Value {
+    let mut options = json!({"model": {"base_url": "http://127.0.0.1:9/v1", "model_id": "m"},
+        "sandbox": "none"});
+    for (key, value) in extra.as_object().unwrap() {
+        options[key] = value.clone();
+    }
+    options
+}
+
+/// A headless run that sends no environment is a Home run: chat, so a code harness that cannot
+/// resolve is never reached. In a custom environment the default is code, which falls back to
+/// chat when it cannot run (the unnamed default) and is refused when `--mode code` named it.
+/// (An evaluation session is not listed and carries no harness record, so the mode it ran in
+/// shows only as these outcomes; `default_mode` itself is pinned in `state::harness`.)
+#[tokio::test]
+async fn a_headless_run_defaults_to_chat_in_home_and_code_in_a_custom_environment() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    // `harness.select` names a harness that does not exist: code cannot run.
+    let state = daemon(
+        home.path(),
+        "[ratio]\nenabled = true\n[harness]\nselect = \"user:no-such-harness\"",
+    );
+    let mut cli = connect_cli(&state);
+    let environment = rpc(
+        &mut cli,
+        "environments.create",
+        json!({"name": "Repo", "folders": [project.path().display().to_string()]}),
+    )
+    .await
+    .unwrap();
+    let custom = environment["id"].as_str().unwrap().to_owned();
+
+    // No environment (what `imperium run` sends): Home, chat; the broken harness is not touched.
+    let created = rpc(
+        &mut cli,
+        "session.eval_create",
+        json!({"project_dir": project.path().to_string_lossy(), "options": eval_options(json!({}))}),
+    )
+    .await
+    .expect("a Home run starts in chat");
+    assert!(created["session_id"].is_string());
+
+    // A custom environment: code is the default, so the broken harness is tried, and the
+    // unnamed default falls back to chat rather than failing the run.
+    let created = rpc(
+        &mut cli,
+        "session.eval_create",
+        json!({"environment_id": custom, "options": eval_options(json!({}))}),
+    )
+    .await
+    .expect("the default that cannot run falls back to chat");
+    assert!(created["session_id"].is_string());
+
+    // The same environment with `--mode code` named is refused.
+    let refused = rpc(
+        &mut cli,
+        "session.eval_create",
+        json!({"environment_id": custom, "options": eval_options(json!({"mode": "code"}))}),
+    )
+    .await
+    .expect_err("a named mode that cannot run is refused");
+    assert!(refused.contains("no-such-harness"), "{refused}");
 }

@@ -260,9 +260,8 @@ pub struct RunArgs {
     /// The run's mode, stated explicitly so a scored baseline cannot change with a default:
     /// `chat` is the native loop (no `--harness`), `code` runs the Ratio harness `--harness`
     /// names, else your code harness (`harness.select`, else `std:default`). Without it the
-    /// environment decides, as for a chat session: chat in Home, code elsewhere while
-    /// `ratio.enabled` allows, unless `--harness` is given. The result's `harness` says which
-    /// ran: `native` is chat.
+    /// run is a Home run, in chat, unless `--harness` is given. The result's `harness` says
+    /// which ran: `native` is chat.
     #[arg(long, value_name = "MODE")]
     pub mode: Option<imperium_protocol::methods::SessionMode>,
     /// A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the
@@ -444,7 +443,8 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
     // A daemon older than session modes drops `mode` unread, and the run would take the wrong loop.
     if setup.options.mode.is_some() && !imperium_protocol::methods::has_session_modes(protocol) {
         bail!(
-            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --mode:              restart or upgrade the daemon",
+            "the daemon speaks protocol {}.{}, older than {}.{}, and would ignore --mode: \
+             restart or upgrade the daemon",
             protocol.major,
             protocol.minor,
             imperium_protocol::methods::SESSION_MODE_PROTOCOL.major,

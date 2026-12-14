@@ -122,16 +122,18 @@ impl DaemonState {
         }
     }
 
-    /// The mode a new attended session starts in when nothing names one (D-mode, decided by the
-    /// owner): chat in the Home environment; in any other environment, code. Code needs Ratio,
-    /// so while `ratio.enabled` is off (in the user's configuration or the environment's) the
-    /// default stays chat: a proposal beyond the decision, for root to confirm.
+    /// The mode a new session starts in when nothing names one (D-mode, decided by the owner):
+    /// chat in the Home environment; in a custom environment, code. No environment (a headless
+    /// `imperium run` names none) counts as Home: chat. Code needs Ratio, so while
+    /// `ratio.enabled` is off (in the user's configuration or the environment's) the default
+    /// stays chat: a proposal beyond the decision, for root to confirm.
     pub(crate) fn default_mode(
         environment_id: Option<&str>,
         ratio_enabled: bool,
     ) -> imperium_protocol::methods::SessionMode {
         use imperium_protocol::methods::SessionMode;
-        if environment_id == Some(crate::environments::HOME_ID) || !ratio_enabled {
+        let custom = environment_id.is_some_and(|id| id != crate::environments::HOME_ID);
+        if !custom || !ratio_enabled {
             SessionMode::Chat
         } else {
             SessionMode::Code
@@ -423,7 +425,8 @@ impl DaemonState {
                 codes::INVALID_PARAMS,
                 format!(
                     "the profile {} sets {what}, which apply only when a session starts: start \
-                     the session with `harness: {}` instead",
+                     the session with `harness: {}` (or in code mode, with `harness.select` \
+                     naming it) instead of switching a running one",
                     agent.name, agent.name
                 ),
             ));
@@ -712,7 +715,7 @@ mod mode_tests {
         let on = true;
         assert_eq!(DaemonState::default_mode(Some("home"), on), Chat);
         assert_eq!(DaemonState::default_mode(Some("proj"), on), Code);
-        assert_eq!(DaemonState::default_mode(None, on), Code);
+        assert_eq!(DaemonState::default_mode(None, on), Chat);
         let off = false;
         assert_eq!(DaemonState::default_mode(Some("proj"), off), Chat);
         assert_eq!(DaemonState::default_mode(Some("home"), off), Chat);

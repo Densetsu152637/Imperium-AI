@@ -967,7 +967,8 @@ impl DaemonState {
                     // No `--harness`: the run's mode decides, as for an interactive session
                     // (`--mode`, else the environment's default). A preview shows the native
                     // prompt unless it names a harness.
-                    let mode = eval.mode.unwrap_or_else(|| {
+                    let named = eval.mode;
+                    let mode = named.unwrap_or_else(|| {
                         Self::default_mode(
                             options.environment_id.as_deref(),
                             settings.ratio.enabled,
@@ -976,9 +977,23 @@ impl DaemonState {
                     if mode == SessionMode::Code && eval.preview_harness.is_none() && !eval.preview
                     {
                         let spec = self.code_harness_spec();
-                        let (harness, agent) = self.ratio_harness(eval, &spec, settings)?;
-                        profile_agent = agent;
-                        harness
+                        match self.ratio_harness(eval, &spec, settings) {
+                            Ok((harness, agent)) => {
+                                profile_agent = agent;
+                                harness
+                            }
+                            // The default that cannot run falls back to chat with a notice, as
+                            // an interactive session does; a `--mode code` the user named is
+                            // refused.
+                            Err(error) if named.is_none() => {
+                                notices.push(format!(
+                                    "The default mode for this run is code, but its harness \
+                                     {spec} cannot run, so it runs in chat mode: {error}"
+                                ));
+                                None
+                            }
+                            Err(error) => return Err(error),
+                        }
                     } else {
                         if let Some(spec) = &eval.preview_harness {
                             profile_agent = crate::harnesses::select(
@@ -1291,7 +1306,7 @@ impl DaemonState {
         let mut options = options;
         // A harness the caller names is checked before a worktree, a folder or a branch is made,
         // so a refused selection leaves nothing behind.
-        if options.eval.is_none() && options.harness.is_some() {
+        if options.eval.is_none() && Self::selection_is_explicit(&options) {
             let narrowed = self.environment_settings(Some(&env.id)).settings;
             self.early_harness(&options, &narrowed)?;
         }
