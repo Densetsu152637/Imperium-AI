@@ -39,6 +39,7 @@ export const SECTION_PANES: Record<string, string> = {
   routing: "config:models",
   runtime: "config:models",
   hardware: "config:models",
+  gpu: "config:models",
   knowledge: "config:knowledge",
   memory: "config:memory",
   workflow: "config:workflow",

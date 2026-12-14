@@ -152,14 +152,21 @@ enum Ended {
 impl Agent {
     /// Whether this agent is offered `run_script`: a runner exists, the mode is on for the
     /// agent's model (`auto` means a model on this machine), and the agent is one that may run
-    /// programs (not a single-call agent or a fork, and not in a workspace that starts no
-    /// process on this machine).
+    /// programs (not a single-call agent, a fork whose frozen list lacks the tool, or a workspace
+    /// that starts no process on this machine).
     pub(super) fn code_mode(&self) -> bool {
         self.shared.script.is_some()
             && !self.single_call
-            && self.fork.is_none()
             && self.shared.workspace.host_processes_allowed()
-            && mode_on(self.shared.harness.code_mode, self.model.local)
+            && match &self.fork {
+                // A question's fork answers with its source's frozen tool list: it runs programs
+                // only if the source was offered `run_script` and the setting is still on for
+                // the model (a list frozen before the setting was turned off does not count).
+                Some(fork) => {
+                    fork.program && mode_on(self.shared.harness.code_mode, self.model.local)
+                }
+                None => mode_on(self.shared.harness.code_mode, self.model.local),
+            }
     }
 
     /// The code-mode sentence for the system prompt: empty unless `run_script` is offered.

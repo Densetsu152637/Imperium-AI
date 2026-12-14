@@ -1,6 +1,6 @@
 use super::*;
-use imperium_cloud_api::catalogue::{Capabilities, Pricing, RoutePolicy};
-use imperium_cloud_api::currency::Currency;
+use imperium_cloud_client::catalogue::{Capabilities, Pricing, RoutePolicy};
+use imperium_cloud_client::currency::Currency;
 use imperium_config::{CloudSecret, CloudSecrets, Location, MemorySecrets, Paths, SecretStore};
 use imperium_engine::{CatalogModel, ResolvedModel, TaskRequest, route_noted};
 

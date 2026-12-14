@@ -197,16 +197,19 @@ impl Config {
         config
     }
 
-    /// Looks up a dotted key such as `daemon.port`.
+    /// Looks up a dotted key such as `daemon.port`, written as TOML writes one: a part may be
+    /// quoted, so a local model whose id holds a dot is
+    /// `runtime.llamacpp.models."Qwen3.5-9B-Q8_0".context`.
     pub fn explain(&self, key: &str) -> Option<Explained<'_>> {
-        let mut parts = key.split('.');
-        let mut value = self.merged.get(parts.next()?)?;
-        for part in parts {
+        let parts = key_parts(key)?;
+        let (first, rest) = parts.split_first()?;
+        let mut value = self.merged.get(first)?;
+        for part in rest {
             value = value.as_table()?.get(part)?;
         }
         Some(Explained {
             value,
-            source: self.origins.get(key),
+            source: self.origins.get(&parts.join(".")),
         })
     }
 
@@ -328,6 +331,27 @@ fn merge_into(
                 target.insert(key, incoming);
             }
         }
+    }
+}
+
+/// The parts of a dotted TOML key (`a.b`, `a."b.c"`), unquoted; `None` when it does not read as
+/// one.
+pub fn key_parts(key: &str) -> Option<Vec<String>> {
+    let parsed = toml_edit::Key::parse(key).ok()?;
+    Some(parsed.iter().map(|part| part.get().to_owned()).collect())
+}
+
+/// A local model's own setting, `runtime.llamacpp.models."<id>".<setting>` (the id quoted or
+/// not), as the id and the setting. Such keys are not in the settings table: they are saved in
+/// the app file, as the model dialog saves them.
+pub fn local_model_key(key: &str) -> Option<(String, String)> {
+    match key_parts(key)?.as_slice() {
+        [runtime, llamacpp, models, id, setting]
+            if runtime == "runtime" && llamacpp == "llamacpp" && models == "models" =>
+        {
+            Some((id.clone(), setting.clone()))
+        }
+        _ => None,
     }
 }
 
@@ -722,6 +746,38 @@ mod tests {
         assert!(section.value.is_table());
         assert_eq!(section.source, None);
         assert!(config.explain("daemon.missing").is_none());
+    }
+
+    /// A local model's own setting is explained by its key, the id quoted or not; the pilot's
+    /// `config explain runtime.llamacpp.models."<id>".context` was refused.
+    #[test]
+    fn a_per_model_key_is_explained_with_its_id_quoted_or_not() {
+        let app = Source::App("models.toml".into());
+        let config = Config::from_layers([layer(
+            app.clone(),
+            "[runtime.llamacpp.models.\"Qwen3.5-9B\"]
+context = 4096
+             [runtime.llamacpp.models.Coder]
+slots = 2",
+        )]);
+        let dotted = config
+            .explain(r#"runtime.llamacpp.models."Qwen3.5-9B".context"#)
+            .unwrap();
+        assert_eq!(dotted.value, &Value::Integer(4096));
+        assert_eq!(dotted.source, Some(&app));
+        for key in [
+            "runtime.llamacpp.models.Coder.slots",
+            r#"runtime.llamacpp.models."Coder".slots"#,
+        ] {
+            let plain = config.explain(key).unwrap();
+            assert_eq!(plain.value, &Value::Integer(2), "{key}");
+            assert_eq!(plain.source, Some(&app), "{key}");
+        }
+        assert!(
+            config
+                .explain("runtime.llamacpp.models.\"unclosed")
+                .is_none()
+        );
     }
 
     /// A process an agent's command started (it carries the spawn mark) takes no `IMPERIUM_*`
@@ -1219,6 +1275,94 @@ max_wait_s = 9",
         );
         assert!(settings.models.folders.is_empty());
         assert_eq!(settings.hardware.vram_mb, None);
+    }
+
+    #[test]
+    fn gpu_profile_switching_is_off_by_default_and_needs_both_profiles() {
+        let load = |toml: &str| {
+            Config::from_layers([
+                Layer::defaults(),
+                layer(Source::User("c.toml".into()), toml),
+            ])
+            .settings()
+            .unwrap()
+            .gpu
+        };
+        let defaults = Config::from_layers([Layer::defaults()])
+            .settings()
+            .unwrap()
+            .gpu;
+        assert!(!defaults.enabled && !defaults.switching());
+        assert_eq!(defaults.backend, crate::GpuBackend::Afterburner);
+        assert!(
+            defaults
+                .afterburner_path
+                .to_string_lossy()
+                .ends_with("MSIAfterburner.exe")
+        );
+        assert_eq!(
+            (defaults.compute_profile, defaults.restore_profile),
+            (None, None)
+        );
+
+        // Enabling alone does not switch: Imperium will not guess a profile number.
+        assert!(
+            !load(
+                "[gpu]
+enabled = true
+"
+            )
+            .switching()
+        );
+        assert!(
+            !load(
+                "[gpu]
+enabled = true
+compute_profile = 1
+"
+            )
+            .switching()
+        );
+        // An out-of-range number is a clear config error, not a silent no-op.
+        for bad in ["6", "0", "300", "-1"] {
+            let error = Config::from_layers([
+                Layer::defaults(),
+                layer(
+                    Source::User("c.toml".into()),
+                    &format!(
+                        "[gpu]
+enabled = true
+compute_profile = 1
+restore_profile = {bad}
+"
+                    ),
+                ),
+            ])
+            .settings()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("from 1 to 5"), "{bad}: {error}");
+        }
+        let on = load(
+            "[gpu]
+enabled = true
+compute_profile = 1
+restore_profile = 2
+max_clock_mhz = 2800
+",
+        );
+        assert!(on.switching());
+        assert_eq!(on.max_clock_mhz, Some(2800));
+        // Both profiles set but not enabled: still off.
+        assert!(
+            !load(
+                "[gpu]
+compute_profile = 1
+restore_profile = 2
+"
+            )
+            .switching()
+        );
     }
 
     #[test]

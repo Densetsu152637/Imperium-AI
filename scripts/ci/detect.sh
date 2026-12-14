@@ -28,6 +28,15 @@ server_paths+='runtimes/llama-cpp\.env|runtimes/vllm\.env|scripts/ci/package-cli
 server_paths+='scripts/ci/install-linux-deps\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml'
 server_paths+=')'
 
+# The relay wire protocol's fuzz job (10 minutes of cargo fuzz) runs when the crate's fuzz target
+# exists and the change touches the crate (its fuzz target included), the lockfile or toolchain, the
+# fuzz script, the workflow or this script.
+remote_proto_exists="$(has crates/imperium-remote-proto/fuzz/Cargo.toml)"
+remote_proto_paths='^('
+remote_proto_paths+='crates/imperium-remote-proto/|Cargo\.lock|Cargo\.toml|rust-toolchain\.toml|'
+remote_proto_paths+='scripts/ci/fuzz-remote-proto\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml'
+remote_proto_paths+=')'
+
 # The paths the presence end-to-end test covers (.github/workflows/presence-e2e.yml): the approval
 # flow, what it is built and run with, and this detection itself.
 presence_paths='^('
@@ -49,6 +58,7 @@ presence_paths+=')'
 docs_only_paths='^docs/.+[.]md$'
 presence=true
 server="$server_exists"
+remote_proto="$remote_proto_exists"
 code=true
 docs_only=false
 base_green=false
@@ -65,6 +75,10 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
   fi
   if [ "$server_exists" = true ] && ! git diff --name-only --no-renames "$base" HEAD | grep -qE "$server_paths"; then
     server=false
+  fi
+  if [ "$remote_proto_exists" = true ] &&
+    ! git diff --name-only --no-renames "$base" HEAD | grep -qE "$remote_proto_paths"; then
+    remote_proto=false
   fi
   # Only a pull request or a merge group may skip: a push to experimental or main runs everything.
   # An empty or unreadable diff runs everything too, and so does a path git has to quote.
@@ -92,6 +106,7 @@ fi
 {
   echo "presence=$presence"
   echo "server=$server"
+  echo "remote_proto=$remote_proto"
   echo "docs_only=$docs_only"
   echo "base_green=$base_green"
   echo "code=$code"

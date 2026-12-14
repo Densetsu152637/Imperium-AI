@@ -376,16 +376,14 @@ enum Merge {
 /// Merges `theirs` into `ours` in memory (`git merge-tree`, both commits): no checkout, index or
 /// ref is touched, so the answer costs nobody anything.
 fn merge_check(repo: &Path, ours: &str, theirs: &str) -> Merge {
-    let output = safe_git::command(repo)
-        .args([
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            ours,
-            theirs,
-        ])
-        .output();
+    let output = safe_git::output(safe_git::command(repo).args([
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        ours,
+        theirs,
+    ]));
     match output {
         Ok(out) if out.status.success() => Merge::Clean,
         Ok(out) if out.status.code() == Some(1) => {
@@ -425,33 +423,15 @@ fn merge_driver_refusal(drivers: &[String]) -> String {
 
 /// Runs `command` for at most `seconds`; it is killed when it takes longer.
 fn run_for(command: &mut Command, seconds: u64) -> Result<(), String> {
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("could not run git: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("git did not finish within {seconds} seconds"));
+    safe_git::run_until(command, None, Instant::now() + Duration::from_secs(seconds))
+        .map(|_| ())
+        .map_err(|error| {
+            if error.contains("did not finish") {
+                format!("git did not finish within {seconds} seconds")
+            } else {
+                error
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+        })
 }
 
 /// Commits everything changed in the worktree at `root` on its branch `branch` (nothing when
@@ -500,16 +480,14 @@ fn commit_all(root: &Path, task: &str, branch: &str) -> Result<(String, Vec<Stri
         reset.args(["reset", "-q", "HEAD", "--"]).args(&held);
         safe_git::run(&mut reset)?;
     }
-    let staged = safe_git::command(root)
-        .args([
-            "diff",
-            "--cached",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-        ])
-        .output()
-        .map_err(|error| error.to_string())?;
+    let staged = safe_git::output(safe_git::command(root).args([
+        "diff",
+        "--cached",
+        "--quiet",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]))
+    .map_err(|error| error.to_string())?;
     if staged.status.code() == Some(1) {
         let message = format!("Writer subagent {task}");
         let mut commit = safe_git::command(root);

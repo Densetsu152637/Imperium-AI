@@ -167,6 +167,42 @@ git commit -qm "pin"
 expect "a llama.cpp pin edit" true "$(server "$before")"
 expect "an unreadable base runs the server job" true "$(server deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
 
+# The relay protocol's fuzz job: it needs the crate's fuzz target, and a change must touch the crate,
+# the lockfile, the fuzz script or the workflow.
+remote_proto() {
+  local out
+  out="$(mktemp)"
+  DIFF_BASE="$1" GITHUB_OUTPUT="$out" bash "$detect"
+  sed -n 's/^remote_proto=//p' "$out"
+  rm -f "$out"
+}
+expect "no relay protocol fuzz target" false "$(remote_proto "")"
+mkdir -p crates/imperium-remote-proto/fuzz
+printf '[package]\n' > crates/imperium-remote-proto/fuzz/Cargo.toml
+git add -A
+git commit -qm "fuzz target"
+expect "the fuzz target, no base" true "$(remote_proto "")"
+expect "the fuzz target added" true "$(remote_proto "$(git rev-parse HEAD~1)")"
+before="$(git rev-parse HEAD)"
+printf 'more\n' >> docs/notes.md
+git commit -qam "docs for the fuzz job"
+expect "an unrelated edit skips the fuzz job" false "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+printf 'pub fn more() {}\n' >> crates/imperium-core/src/moved.rs
+git commit -qam "another crate"
+expect "another crate's edit skips the fuzz job" false "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+mkdir -p crates/imperium-remote-proto/src
+printf 'pub fn decode() {}\n' > crates/imperium-remote-proto/src/lib.rs
+git add -A
+git commit -qm "protocol"
+expect "a relay protocol edit" true "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+printf 'y\n' >> Cargo.lock
+git commit -qam "lock again"
+expect "a lockfile edit" true "$(remote_proto "$before")"
+expect "an unreadable base runs the fuzz job" true "$(remote_proto deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
+
 # The sidecar outputs: each job runs only when its own sidecar exists.
 output() {
   local out

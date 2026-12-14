@@ -585,6 +585,19 @@ saved to a file (the output is already capped), and the folders the file calls o
 in load their instruction files after the program, as for direct calls. With the setting off the
 tool list, the prompts and the dispatch are byte for byte what they were.
 
+**Subagents, named agents, forks and reviews.** A subagent is offered `run_script` by the same
+rule for its own model, and its program's callable set is its own tools (its permission profile
+applies). A named agent whose file lists `tools` is offered `run_script` only if the list names
+it, and its program may call only the listed tools. A question's fork (knowledge agents) answers
+with its source's frozen tool list, so it has `run_script` only if the source was offered it and `harness.code_mode` is still on for the model (a list frozen before the setting was turned off, then restored, does not count), and
+its program's calls meet the fork's limits: it can read, search and use the web, nothing else,
+and a call that would ask for approval is refused. An initiative review's launcher does not list
+`run_script`, so it is refused during a review. A command a program starts with
+`run_command(..., background=True)` outlives the program like any background command:
+`command_output` and `command_stop` reach it, and its completion notice arrives at the next
+steering point. A compaction transcript shows the program's call as
+`[called run_script with {...}]` followed by its result.
+
 ## Planning
 
 **Implemented (phase 3):** the `update_plan` tool (a goal and steps with `pending`,
@@ -1294,7 +1307,11 @@ outside the session's folders or one a permission rule guards is reported and no
 
 - **Stop:** `session.control` with `action: "stop"` emits `work_stopped` from the root. The
   root and every subagent (including `delegate_chunks` agents) halt at their next safe point,
-  before their next model call. A tool call in flight finishes first (reads running together in a
+  before their next model call. A permission request waiting for an answer (a code-mode program's too, which
+  otherwise gives up only at its approval budget) is taken back
+  (`permission_withdrawn`, not denied: the model is not told the user refused) and the call
+  waits for the resume, where it is asked again; the session shows as stopped, not asking. A
+  tool call in flight finishes first (reads running together in a
   [parallel run](#parallel-reads-implemented) are dropped and read again in order, with the
   same results). A model request in
   flight is cancelled (a notice says so) and sent again on resume. While halted, an agent

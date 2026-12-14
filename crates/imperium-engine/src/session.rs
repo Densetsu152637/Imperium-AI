@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use imperium_api::{Effort, PermissionMode, ToolProvider};
-use imperium_cloud_api::key::StreamRedactor;
+use imperium_cloud_client::key::StreamRedactor;
 use imperium_config::RoutingSettings;
 use imperium_protocol::methods::SessionHold;
 use imperium_protocol::session::{
@@ -2099,13 +2099,13 @@ impl KeyMask {
     }
 }
 
-/// `event` with every key in its text masked ([`imperium_cloud_api::key::redact`] over its JSON
+/// `event` with every key in its text masked ([`imperium_cloud_client::key::redact`] over its JSON
 /// form, which keeps the JSON valid: a key is base62 inside one string).
 fn masked(event: SessionEvent) -> SessionEvent {
     let Ok(text) = serde_json::to_string(&event) else {
         return event;
     };
-    match imperium_cloud_api::key::redact(&text) {
+    match imperium_cloud_client::key::redact(&text) {
         std::borrow::Cow::Borrowed(_) => event,
         std::borrow::Cow::Owned(masked) => {
             serde_json::from_str(&masked).unwrap_or_else(|_| SessionEvent::Notice {
