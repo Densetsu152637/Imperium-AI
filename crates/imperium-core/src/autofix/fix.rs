@@ -1,6 +1,7 @@
 //! The Fix CI responder: one session in the failing pull request's own worktree, then the
 //! shared commit and push.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use imperium_config::GithubWatch;
@@ -30,34 +31,8 @@ pub async fn fix_ci(
         None,
         format!("fixing {checks}"),
     );
-    // A pull request from a fork (or whose fork is gone) has its branch somewhere the daemon
-    // does not push to: a fork's branch named like one of this repository's would be fixed and
-    // pushed to the repository's own.
-    match github.pr_head_repo(repo, pr.number).await {
-        Ok(Some(head)) if head.eq_ignore_ascii_case(repo) => {}
-        Ok(_) => {
-            announce(
-                state,
-                repo,
-                pr.number,
-                "stopped",
-                None,
-                "this pull request comes from a fork, whose branch auto-fix cannot push to; leaving it to you".to_string(),
-            );
-            return;
-        }
-        Err(error) if imperium_github::is_unsupported(&error) => {}
-        Err(error) => {
-            announce(
-                state,
-                repo,
-                pr.number,
-                "failed",
-                None,
-                format!("could not tell where the pull request's branch is: {error}"),
-            );
-            return;
-        }
+    if !branch_is_ours(state, github, repo, pr.number).await {
+        return;
     }
     let worktree = worktree_path(&state.settings(), state.data_dir(), repo, pr.number);
     let local_branch = format!("imperium/fix-pr-{}", pr.number);
@@ -74,29 +49,20 @@ pub async fn fix_ci(
         announce(state, repo, pr.number, "failed", None, error);
         return;
     }
-    let log = match github.failure_log(repo, &pr.details_url).await {
-        Ok(log) => tail(&log, LOG_CHARS),
-        Err(error) => format!("(the log could not be read: {error})"),
+    let prompt = ci_prompt(
+        pr.number,
+        &pr.branch,
+        &pr.checks,
+        &pr.details_url,
+        &failure_log(github, repo, &pr.details_url).await,
+    );
+    let (summary, session_id) = match run_session(state, &worktree, prompt).await {
+        Ok(done) => done,
+        Err((session_id, summary)) => {
+            announce(state, repo, pr.number, "failed", session_id, summary);
+            return;
+        }
     };
-    let prompt = ci_prompt(pr.number, &pr.branch, &pr.checks, &pr.details_url, &log);
-    let project = worktree.display().to_string();
-    let model = state.settings().github.autofix.model.clone();
-    let (ok, summary, session_id) = state
-        .run_prompt(
-            &project,
-            model.as_deref(),
-            prompt,
-            fix_ci_options(),
-            FIX_TIMEOUT,
-        )
-        .await;
-    if let Some(id) = &session_id {
-        review::untag_later(state, id);
-    }
-    if !ok {
-        announce(state, repo, pr.number, "failed", session_id, summary);
-        return;
-    }
     let delivered = deliver(
         state,
         github,
@@ -122,6 +88,80 @@ pub async fn fix_ci(
         && let Some(session) = session_id.as_deref().and_then(|id| state.session(id))
     {
         state.watch(&session, Some((repo.clone(), pr.number)));
+    }
+}
+
+/// Whether the pull request's branch is in `repo` itself, saying why when it is not (or could
+/// not be told). A pull request from a fork (or whose fork is gone) has its branch somewhere
+/// the daemon does not push to: a fork's branch named like one of this repository's would be
+/// fixed and pushed to the repository's own.
+async fn branch_is_ours(
+    state: &Arc<DaemonState>,
+    github: &dyn GitHub,
+    repo: &str,
+    number: u64,
+) -> bool {
+    match github.pr_head_repo(repo, number).await {
+        Ok(Some(head)) if head.eq_ignore_ascii_case(repo) => true,
+        Ok(_) => {
+            announce(
+                state,
+                repo,
+                number,
+                "stopped",
+                None,
+                "this pull request comes from a fork, whose branch auto-fix cannot push to; leaving it to you".to_string(),
+            );
+            false
+        }
+        Err(error) if imperium_github::is_unsupported(&error) => true,
+        Err(error) => {
+            announce(
+                state,
+                repo,
+                number,
+                "failed",
+                None,
+                format!("could not tell where the pull request's branch is: {error}"),
+            );
+            false
+        }
+    }
+}
+
+/// The end of the failing check's log, or a note that it could not be read.
+async fn failure_log(github: &dyn GitHub, repo: &str, details_url: &str) -> String {
+    match github.failure_log(repo, details_url).await {
+        Ok(log) => tail(&log, LOG_CHARS),
+        Err(error) => format!("(the log could not be read: {error})"),
+    }
+}
+
+/// Runs the fix session in `worktree` and returns its summary and id, or the id and the reason
+/// it failed. Its later model calls (a user who takes it over) are not auto-fix's.
+async fn run_session(
+    state: &Arc<DaemonState>,
+    worktree: &Path,
+    prompt: String,
+) -> Result<(String, Option<String>), (Option<String>, String)> {
+    let project = worktree.display().to_string();
+    let model = state.settings().github.autofix.model.clone();
+    let (ok, summary, session_id) = state
+        .run_prompt(
+            &project,
+            model.as_deref(),
+            prompt,
+            fix_ci_options(),
+            FIX_TIMEOUT,
+        )
+        .await;
+    if let Some(id) = &session_id {
+        review::untag_later(state, id);
+    }
+    if ok {
+        Ok((summary, session_id))
+    } else {
+        Err((session_id, summary))
     }
 }
 
