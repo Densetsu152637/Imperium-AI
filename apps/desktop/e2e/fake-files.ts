@@ -51,7 +51,7 @@ export class FakeFiles {
     const entry = this.files.get(params.path);
     if (!entry) throw new RpcFailure(INVALID_PARAMS, `no such file: ${params.path}`);
     const { stored } = entry;
-    const base = { modified_ms: 1_700_000_000_000 + entry.version, etag: this.etag(params.path), offset: params.offset ?? 0 };
+    const base = { modified_ms: 1_700_000_000_000 + entry.version, etag: this.etag(params.path), offset: params.offset ?? 0, writable: false };
     this.reads.push({ path: params.path, offset: base.offset, etag: base.etag });
     if (stored.kind === "binary") return { kind: "binary", size: stored.size, ...base, ...(stored.note ? { note: stored.note } : {}) };
     if (stored.kind === "image") return { kind: "image", size: stored.size, ...base, image: { mime: stored.mime, data: stored.data } };

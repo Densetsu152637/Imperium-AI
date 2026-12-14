@@ -39,9 +39,9 @@ use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
 use imperium_protocol::methods::{
-    FILES_STAT_MAX, FileContent, FileRoot, FileRootKind, FilesBaselineParams,
-    FilesBaselineResult, FilesListParams, FilesListResult, FilesLocateParams, FilesLocateResult,
-    FilesReadParams, FilesStatParams, FilesStatResult, SessionWorktree,
+    FILES_STAT_MAX, FileContent, FileRoot, FileRootKind, FilesBaselineParams, FilesBaselineResult,
+    FilesListParams, FilesListResult, FilesLocateParams, FilesLocateResult, FilesReadParams,
+    FilesStatParams, FilesStatResult, SessionWorktree,
 };
 use imperium_tools::Workspace;
 use serde::{Deserialize, Serialize};
@@ -579,7 +579,10 @@ impl DaemonState {
     /// the folders of sessions inside them (`workspaces.root`, the worktree folders).
     fn record_daemon_folders(&self) {
         let data = self.paths().data_dir().to_path_buf();
-        let mut allowed = vec![self.settings().workspaces.root(self.paths()), data.join("worktrees")];
+        let mut allowed = vec![
+            self.settings().workspaces.root(self.paths()),
+            data.join("worktrees"),
+        ];
         allowed.extend(
             self.environments()
                 .list()
@@ -588,10 +591,8 @@ impl DaemonState {
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from),
         );
-        self.files.record_daemon_folders(
-            &[data, self.paths().config_dir().to_path_buf()],
-            &allowed,
-        );
+        self.files
+            .record_daemon_folders(&[data, self.paths().config_dir().to_path_buf()], &allowed);
     }
 
     /// `files.read`: one read of a file below one of the session's roots. A read with neither
@@ -684,9 +685,9 @@ impl DaemonState {
         names::components(&params.path)?;
         self.record_daemon_folders();
         let service = Arc::clone(&self.files);
-        let state = self.this().ok_or_else(|| {
-            FilesError::Unavailable("the daemon is stopping".to_owned())
-        })?;
+        let state = self
+            .this()
+            .ok_or_else(|| FilesError::Unavailable("the daemon is stopping".to_owned()))?;
         let work = {
             let files = Arc::clone(&files);
             move || {

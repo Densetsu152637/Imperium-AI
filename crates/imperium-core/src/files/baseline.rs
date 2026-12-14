@@ -16,7 +16,11 @@ use crate::state::DaemonState;
 /// volumes do.
 fn below(path: &Path, top: &Path) -> Option<String> {
     let fold = cfg!(any(windows, target_os = "macos"));
-    let shown = |p: &Path| imperium_tools::file_locks::plain(p).to_string_lossy().replace('\\', "/");
+    let shown = |p: &Path| {
+        imperium_tools::file_locks::plain(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
     let (path, top) = (shown(path), shown(top));
     let (comparable_path, comparable_top) = if fold {
         (path.to_lowercase(), top.to_lowercase())
@@ -32,7 +36,11 @@ fn below(path: &Path, top: &Path) -> Option<String> {
 }
 
 fn text_of(bytes: Vec<u8>) -> Option<String> {
-    let skip = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) { 3 } else { 0 };
+    let skip = if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else {
+        0
+    };
     String::from_utf8(bytes[skip..].to_vec()).ok()
 }
 
@@ -106,7 +114,11 @@ mod tests {
 
     #[test]
     fn a_path_below_a_repository_is_relative_to_it() {
-        let top = Path::new(if cfg!(windows) { r"C:\work\repo" } else { "/work/repo" });
+        let top = Path::new(if cfg!(windows) {
+            r"C:\work\repo"
+        } else {
+            "/work/repo"
+        });
         let file = top.join("src").join("a.rs");
         assert_eq!(below(&file, top).as_deref(), Some("src/a.rs"));
         assert_eq!(below(top, top), None);

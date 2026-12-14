@@ -512,3 +512,134 @@ async fn a_partly_failed_rewind_names_its_undo_checkpoint() {
     assert_eq!(read(first.path().join("a.txt")), "one\n");
     assert!(!first.path().join("new.txt").exists());
 }
+
+// ---- Stage E1a: baselines and the shared file lock ----
+
+/// `files.baseline` after a turn: the checkpoint's file (the file before the turn), `none` for a
+/// file the turn made, `HEAD` for a repository the session has no checkpoint of, and whether an
+/// agent changed the file. A rewind waits for a tool that holds one of its files, holding none.
+#[tokio::test]
+async fn the_baseline_follows_the_last_checkpoint_and_a_rewind_waits_for_a_held_file() {
+    use imperium_protocol::methods::{BaselineSource, FilesBaselineParams};
+    use imperium_tools::file_locks;
+    let repo = repository();
+    let dir = repo.path().to_path_buf();
+    let url = serve(dir.clone()).await;
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), &url);
+    let id = edited(&state, &dir).await;
+    let baseline = |path: &'static str| {
+        let state = Arc::clone(&state);
+        let session_id = id.clone();
+        async move {
+            state
+                .files_baseline(FilesBaselineParams {
+                    session_id,
+                    root: 0,
+                    path: path.to_owned(),
+                })
+                .await
+                .unwrap()
+        }
+    };
+    // `a.txt` was "one" before the turn wrote "two".
+    let changed = baseline("a.txt").await;
+    assert_eq!(changed.source, BaselineSource::Checkpoint);
+    assert_eq!(
+        changed.text.as_deref(),
+        Some(
+            "one
+"
+        )
+    );
+    assert!(changed.agent_changed_this_session);
+    // `new.txt` did not exist at the checkpoint.
+    let made = baseline("new.txt").await;
+    assert_eq!((made.source, made.text), (BaselineSource::None, None));
+    assert!(made.agent_changed_this_session);
+    // A file the turn left alone is the checkpoint's, and no agent changed it.
+    let same = baseline(".gitignore").await;
+    assert_eq!(same.source, BaselineSource::Checkpoint);
+    assert_eq!(
+        same.text.as_deref(),
+        Some(
+            "*.log
+"
+        )
+    );
+    assert!(!same.agent_changed_this_session);
+
+    // A session with no checkpoint reads HEAD.
+    let (fresh, _) = state
+        .create_session(&dir.display().to_string(), None)
+        .unwrap();
+    let head = state
+        .files_baseline(FilesBaselineParams {
+            session_id: fresh.id().to_string(),
+            root: 0,
+            path: "a.txt".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(head.source, BaselineSource::Head);
+    assert_eq!(
+        head.text.as_deref(),
+        Some(
+            "one
+"
+        )
+    );
+    assert!(!head.agent_changed_this_session);
+
+    // A tool holds `a.txt`: the rewind lets nothing go and takes nothing until it is let go.
+    let held = file_locks::key_for(&dir.join("a.txt")).unwrap();
+    let others = [
+        file_locks::key_for(&dir.join("new.txt")).unwrap(),
+        file_locks::key_for(&dir.join("b.txt")).unwrap(),
+    ];
+    let tool = file_locks::lock(&held).await;
+    let rewind = tokio::spawn({
+        let state = Arc::clone(&state);
+        let id = id.clone();
+        async move {
+            let mut connection = connect(&state).await;
+            call(
+                &mut connection,
+                "session.rewind",
+                json!({"session_id": id, "checkpoint": 1, "mode": "files"}),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !rewind.is_finished(),
+        "the rewind went on while a tool held a file"
+    );
+    assert_eq!(
+        read(dir.join("a.txt")),
+        "two
+",
+        "nothing was written yet"
+    );
+    for key in &others {
+        assert!(
+            !file_locks::holds(key),
+            "the rewind holds a lock while it waits"
+        );
+    }
+    drop(tool);
+    tokio::time::timeout(Duration::from_secs(30), rewind)
+        .await
+        .expect("the rewind finishes once the tool lets go")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read(dir.join("a.txt")),
+        "one
+"
+    );
+    for key in others.iter().chain([&held]) {
+        assert!(!file_locks::holds(key), "the lock table still holds a key");
+    }
+}

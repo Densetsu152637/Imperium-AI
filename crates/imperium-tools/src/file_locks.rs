@@ -201,6 +201,16 @@ pub fn live_keys() -> usize {
     table.len()
 }
 
+/// Whether `key` is held or waited on now.
+#[must_use]
+pub fn holds(key: &LockKey) -> bool {
+    table()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .is_some_and(|weak| weak.strong_count() > 0)
+}
+
 /// A held lock, let go when dropped.
 #[derive(Debug)]
 pub struct FileGuard {
@@ -513,6 +523,41 @@ mod tests {
                 .get(&other)
                 .is_none_or(|weak| weak.strong_count() == 0)
         );
+    }
+
+    /// Two operations that each need the same two files, named in opposite orders and started
+    /// together, always finish: the keys are taken in sorted order and never held while waiting.
+    #[test]
+    fn opposite_orders_never_deadlock() {
+        let (a, b) = (
+            LockKey("unit:order:a".into()),
+            LockKey("unit:order:b".into()),
+        );
+        let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for (first, second) in [(a.clone(), b.clone()), (b.clone(), a.clone())] {
+            let finished = Arc::clone(&finished);
+            threads.push(std::thread::spawn(move || {
+                for _ in 0..300 {
+                    let held = lock_many_blocking(&[first.clone(), second.clone()]);
+                    std::thread::yield_now();
+                    drop(held);
+                }
+                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while finished.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the two sets deadlocked"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(!holds(&a) && !holds(&b));
     }
 
     #[tokio::test]

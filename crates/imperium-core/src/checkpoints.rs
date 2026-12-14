@@ -28,8 +28,8 @@ use imperium_protocol::methods::{
 use serde::{Deserialize, Serialize};
 
 use crate::safe_git::{self, command, run, run_with_input, text};
-use imperium_tools::file_locks;
 use crate::state::DaemonState;
+use imperium_tools::file_locks;
 
 /// Where checkpoint refs live in a repository.
 pub(crate) const REF_PREFIX: &str = "refs/imperium/checkpoints";
@@ -908,11 +908,13 @@ impl SessionCheckpoints {
     /// checkpoint that covers the repository held it: `None` when no checkpoint covers it,
     /// `Some(None)` when the checkpoint has no such file (it is new since).
     pub(crate) fn baseline_of(&self, top: &Path, path: &str) -> Option<Option<Vec<u8>>> {
-        let record = self
-            .records()
-            .into_iter()
-            .rev()
-            .find(|record| record.checkpoint.repos.iter().any(|repo| same_folder(&repo.root, top)))?;
+        let record = self.records().into_iter().rev().find(|record| {
+            record
+                .checkpoint
+                .repos
+                .iter()
+                .any(|repo| same_folder(&repo.root, top))
+        })?;
         let repo = record
             .checkpoint
             .repos
@@ -927,9 +929,9 @@ impl SessionCheckpoints {
 
     /// Whether a turn of the session that has ended changed `path` of the repository at `top`.
     pub(crate) fn touched_in(&self, top: &Path, path: &str) -> bool {
-        self.touched_since(0).iter().any(|(root, paths)| {
-            same_folder(root, top) && paths.contains(path)
-        })
+        self.touched_since(0)
+            .iter()
+            .any(|(root, paths)| same_folder(root, top) && paths.contains(path))
     }
 
     /// Puts the files back to checkpoint `record`, first keeping them as they are as a `rewind`

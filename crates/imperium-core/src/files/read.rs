@@ -174,7 +174,10 @@ pub(super) fn read_whole(
     verdict: &super::judge::Verdict,
 ) -> Result<FileContent, FilesError> {
     let mut file = opened.file.take().ok_or(FilesError::Missing)?;
-    let bytes = read_up_to(&mut file, usize::try_from(MAX_EDITABLE + 1).unwrap_or(usize::MAX))?;
+    let bytes = read_up_to(
+        &mut file,
+        usize::try_from(MAX_EDITABLE + 1).unwrap_or(usize::MAX),
+    )?;
     let metadata = file.metadata().map_err(FilesError::Io)?;
     let head = &bytes[..bytes.len().min(ETAG_HEAD)];
     let encoding = Encoding::of(head);
@@ -239,7 +242,10 @@ pub(super) fn read_whole(
 /// The SHA-256 of a whole file read from the start, for `files.stat`; `None` when it is over
 /// [`MAX_EDITABLE`] bytes.
 pub(super) fn hash_of(file: &mut cap_std::fs::File) -> Result<Option<String>, FilesError> {
-    let bytes = read_up_to(file, usize::try_from(MAX_EDITABLE + 1).unwrap_or(usize::MAX))?;
+    let bytes = read_up_to(
+        file,
+        usize::try_from(MAX_EDITABLE + 1).unwrap_or(usize::MAX),
+    )?;
     if bytes.len() as u64 > MAX_EDITABLE {
         return Ok(None);
     }
@@ -250,10 +256,12 @@ pub(super) fn hash_of(file: &mut cap_std::fs::File) -> Result<Option<String>, Fi
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
 }
 
 /// The line endings of a text: `lf`, `crlf`, `mixed` (any lone CR is mixed) or `none`, and for

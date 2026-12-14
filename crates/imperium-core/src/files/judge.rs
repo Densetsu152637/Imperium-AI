@@ -174,7 +174,11 @@ fn open_parent(root: &Dir, names: &[String]) -> Result<Dir, FilesError> {
 }
 
 /// The names of the file a link as the last component leads to, below the root.
-fn follow_link(parent: &Dir, parent_names: &[String], name: &str) -> Result<Vec<String>, FilesError> {
+fn follow_link(
+    parent: &Dir,
+    parent_names: &[String],
+    name: &str,
+) -> Result<Vec<String>, FilesError> {
     let target = parent
         .read_link_contents(name)
         .map_err(|error| FilesError::Open(error.to_string()))?;
@@ -367,10 +371,10 @@ pub(super) fn git_folder_ids(root: &Path) -> Vec<String> {
     };
     let mut ids: Vec<String> = Vec::new();
     for line in crate::safe_git::text(&output).lines() {
-        if let Some(id) = identity_of_path(Path::new(line.trim())) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+        if let Some(id) = identity_of_path(Path::new(line.trim()))
+            && !ids.contains(&id)
+        {
+            ids.push(id);
         }
     }
     ids
@@ -395,10 +399,7 @@ pub(super) struct Context<'a> {
 
 /// Judges an opened target: refused, asking, or free. Only what was opened is judged.
 pub(super) fn judge(opened: &Opened, context: &Context<'_>) -> Verdict {
-    let absolute = opened
-        .final_path
-        .to_string_lossy()
-        .replace('\\', "/");
+    let absolute = opened.final_path.to_string_lossy().replace('\\', "/");
     let fold = cfg!(any(windows, target_os = "macos"));
     let named = |part: &str, wanted: &str| {
         if fold {
@@ -518,7 +519,15 @@ mod tests {
 
     #[test]
     fn the_floors_secret_names_match_with_a_wildcard() {
-        for name in [".env", ".env.local", "server.pem", "my.key", "id_rsa", "id_rsa.pub", ".npmrc"] {
+        for name in [
+            ".env",
+            ".env.local",
+            "server.pem",
+            "my.key",
+            "id_rsa",
+            "id_rsa.pub",
+            ".npmrc",
+        ] {
             assert!(floor_pattern_names(name), "{name}");
         }
         for name in ["env", "readme.md", "keyboard.rs", "key", "a.pem.txt"] {

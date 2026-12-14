@@ -10,9 +10,9 @@
 
 use imperium_protocol::methods::{
     FileContent, FilesBaseline, FilesBaselineParams, FilesBaselineResult, FilesList,
-    FilesListParams, FilesListResult, FilesLocate, FilesLocateParams, FilesLocateResult,
-    FilesRead, FilesReadParams, FilesRoots, FilesRootsParams, FilesRootsResult, FilesStat,
-    FilesStatParams, FilesStatResult,
+    FilesListParams, FilesListResult, FilesLocate, FilesLocateParams, FilesLocateResult, FilesRead,
+    FilesReadParams, FilesRoots, FilesRootsParams, FilesRootsResult, FilesStat, FilesStatParams,
+    FilesStatResult,
 };
 
 use super::*;
