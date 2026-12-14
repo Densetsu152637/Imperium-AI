@@ -7,55 +7,11 @@
 // owns the layout and the list of detached panels; see panelWindows.ts.
 
 import { Check, Cpu, PackageSearch, PanelLeft, PanelRight, Plug, Plus, Puzzle, Settings } from "lucide-react";
-import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 
-import type {
-  Attachment,
-  EnvironmentInfo,
-  PermissionDecision,
-  PermissionRule,
-  ResumePolicy,
-  SendMode,
-  SessionControlParams,
-  SessionAgentAskParams,
-  SessionAgentCancelParams,
-  SessionAgentKnowledgeParams,
-  SessionAgentResumeParams,
-  SessionSendParams,
-  BuiltinCommand,
-  SessionControlResult,
-  SessionCreateParams,
-  SessionBranchParams,
-  SessionBranchResult,
-  SessionCompareParams,
-  SessionCompareResult,
-  SessionComparePickParams,
-  SessionMergeParams,
-  SessionMergeResult,
-  SessionCreateResult,
-  LocalModelListResult,
-  ModListResult,
-  ModelListResult,
-  SessionSummary,
-  SessionSubscribeResult,
-  WorktreeInfo,
-} from "@imperium/protocol";
 
 import {
-  DaemonClient,
-  agentDelivery,
-  finishedMeanwhile,
-  followUpText,
-  applyEvent,
-  DEFAULT_RESUME_POLICY,
-  markAnswered,
-  markQuestionsAnswered,
-  markSent,
-  newSession,
   sessionTitle,
-  updateSent,
-  type SessionState,
 } from "@imperium/client";
 import { addColumn, reconcile, removeColumn, sameArrangement, visibleColumns, type Arrangement, type DropTarget } from "./layout/arrangement";
 import { classifyColumns, foldColumns } from "./layout/fold";
@@ -69,7 +25,6 @@ import { makePreset, missingMods, parsePreset, presetFileName, presetText } from
 import { clearOverride, DEFAULT_CLOSED, DEFAULT_SHAPE, editShape, saveOverride, usingRepoLayout } from "./layout/shapes";
 import { RepoLayoutBadge } from "./layout/RepoLayoutBadge";
 import { updateNotice } from "./shared/attention";
-import { budgetStop } from "./models/budgets";
 import { focusMainWindow, notify, onNoticeOpened } from "./shared/notify";
 import { FailureToasts } from "./shared/FailureToasts";
 import {
@@ -78,22 +33,17 @@ import {
   SessionsPanel,
   environmentOf,
   groupSessions,
-  type EnvironmentActions,
 } from "./panels/NavigationPanels";
-import { eraseSession } from "./sessions/deleteSession";
-import { exportSession, saveTextFile } from "./sessions/exportSession";
+import { saveTextFile } from "./sessions/exportSession";
 import { DeleteSessionDialog } from "./panels/DeleteSessionDialog";
 import { SessionPanel } from "./panels/SessionPanel";
 import { ComparePanel } from "./panels/ComparePanel";
 import { branchRun, comparisonMembers, comparisonOpen } from "./sessions/branches";
 import { MergeDialog } from "./sessions/MergeDialog";
-import type { Effort, PermissionMode } from "./panels/ModelSelect";
-import { NewSessionPanel, type NewSessionOptions } from "./panels/NewSessionPanel";
+import { NewSessionPanel } from "./panels/NewSessionPanel";
 import { AgentsPanel } from "./panels/AgentsPanel";
 import { ReviewPanel } from "./panels/ReviewPanel";
 import { AgentView } from "./panels/AgentView";
-import { queueParams, type QueueChange } from "./sessions/queue";
-import { builtinParams } from "./sessions/slash";
 import { ModFrame } from "./mods/ModFrame";
 import { MainContextPanel } from "./mods/MainContextHost";
 import { modCommandEntries } from "./mods/modCommands";
@@ -142,13 +92,13 @@ import { ConnectionBanner } from "./shared/ConnectionBanner";
 import { Badge } from "@imperium/ui";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+import { userCaller } from "./daemon/userCall";
 
-import { sessionOptions } from "./app/migrateProjects";
 import { PANELS } from "./app/panelCatalog";
+import { useSessionActions } from "./app/sessions/useSessionActions";
 import { useAppState } from "./app/useAppState";
+import { workspaceActions } from "./app/workspaceActions";
 import { useDaemonLink } from "./app/useDaemonLink";
-import { errorMessage } from "./app/useFailures";
 
 export function App() {
   const state = useAppState();
@@ -160,570 +110,32 @@ export function App() {
   const { arrangement, hidden, modules } = shape;
   const { envWindow, setEnvWindow, editingLayout, setEditingLayout, showSettings, setShowSettings, settingsRequest, setSettingsRequest, modelDialog, setModelDialog, showConnectors, setShowConnectors, showPlugins, setShowPlugins, deleting, setDeleting, cloudPicker, setCloudPicker, showModelBrowser, setShowModelBrowser, localPageOpen, setLocalPageOpen, openLocalModels } = overlays;
   const { layoutWidth, narrow, sheet, setSheet, sidebarButton } = foldState;
-  const { modelTable, setModelTable, localModels, setLocalModels, mods, setMods, runtimeInstall, residency, approvals, setApprovals, budgets } = data;
+  const { modelTable, localModels, setLocalModels, mods, runtimeInstall, residency, approvals, budgets } = data;
   const { failureToasts, dismissFailureToast, report, fail } = failures;
   const { appRoot, connect, known, daemon, cloudCall, modHost, mainMods } = useDaemonLink(state);
-  const message = errorMessage;
 
-  const respondToApproval = (id: number, approve: boolean) => {
-    // Approving is the user's own call: the daemon answers it only on the app's own connection.
-    if (!client) return;
-    userCaller
-      .call("approvals.respond", { id, approve })
-      .then(() => setApprovals((all) => all.filter((a) => a.id !== id)), fail("Could not answer the approval"));
-  };
-
-  const refreshLocalModels = () => {
-    client?.call<LocalModelListResult>("models.local").then(setLocalModels, fail("Could not load the local models"));
-  };
-
-  const refreshModels = () => {
-    client?.call<ModelListResult>("models.list").then(setModelTable, fail("Could not load the models"));
-    refreshLocalModels();
-  };
-
-
-  /** Puts a changed environment in the list (the daemon's notice may arrive later). */
-  const replaceEnvironment = (env: EnvironmentInfo) =>
-    setEnvironments((all) => (all.some((e) => e.id === env.id) ? all.map((e) => (e.id === env.id ? env : e)) : [...all, env]));
-
-  const envActions: EnvironmentActions = {
-    onEdit: (id) => setEnvWindow({ id }),
-    onSetPinned: (env, pinned) => {
-      client?.call<EnvironmentInfo>("environments.update", { id: env.id, pinned }).then(replaceEnvironment, fail("Could not pin the environment"));
-    },
-    onDelete: (id) => setEnvWindow({ id, confirmDelete: true }),
-  };
-
-  const setSessionPinned = (sessionId: string, pinned: boolean) => {
-    control(sessionId, { action: "set_pinned", pinned }).then(
-      () =>
-        setSessions((all) =>
-          all[sessionId] ? { ...all, [sessionId]: { ...all[sessionId], summary: { ...all[sessionId].summary, pinned } } } : all,
-        ),
-      fail("Could not pin the session"),
-    );
-  };
-
-  /** Renames a session; `session.updated` brings the title it keeps (generated again when cleared). */
-  const renameSession = (sessionId: string, title: string) => {
-    if (title)
-      setSessions((all) =>
-        all[sessionId] ? { ...all, [sessionId]: { ...all[sessionId], summary: { ...all[sessionId].summary, title } } } : all,
-      );
-    control(sessionId, { action: "rename", title }).catch(fail("Could not rename the session"));
-  };
-
-  /** Archives a session, or resumes an archived one (which this window then follows afresh). */
-  const setSessionArchived = (sessionId: string, archived: boolean) => {
-    if (!archived) known.current.delete(sessionId);
-    control(sessionId, { action: archived ? "archive" : "unarchive" }).catch(fail("Could not change the session's archive state"));
-  };
-
-  /** Starts a session on a worktree's folder (the Worktrees panel's Open); `session.created` brings it into the list. */
-  const openWorktree = (row: WorktreeInfo) => {
-    if (!client) return;
-    callAsUser<SessionCreateResult>(client, "session.create", { project_dir: row.path })
-      .then((created) => window.setTimeout(() => setSelected(created.session_id), 1000))
-      .catch(fail("Could not open the worktree"));
-  };
-
-  /** Deletes the session being asked about: only the app's own shell may ask the daemon to (`session_erase`). */
-  const eraseAsked = async () => {
-    if (!deleting) return;
-    if (!isTauri()) throw new Error("A session is deleted only from the desktop app.");
-    await eraseSession(withAttachedDaemon(invoke), deleting);
-  };
-
-  /** Saves a session's transcript as Markdown or JSON through the save dialog (a download in a browser). */
-  const exportSessionTranscript = (sessionId: string, format: "markdown" | "json") => {
-    if (!client) return;
-    const confirmWarning = (warning: string) =>
-      confirm({ title: "Save the transcript anyway?", body: warning, confirmLabel: "Save anyway", tone: "danger" });
-    exportSession(client, sessionId, format, confirmWarning).catch(fail("Could not export the transcript"));
-  };
-
-  const showEnvironment = (id: string) => {
-    setEnvId(id);
-    setEnvView(true);
-  };
-
-  /** Whether the model `spec` (a table id or `<endpoint>:<model>`) can reason, from the model rows. */
-  const modelReasons = (spec: string): boolean =>
-    (modelTable?.models ?? []).some((row) => (row.spec === spec || row.id === spec) && row.reasoning) ||
-    (localModels?.models ?? []).some((row) => `${row.runtime}:${row.id}` === spec && row.reasoning);
-
-  /** Creates a session from the new-session composer and sends its first message; rejects with the daemon's reason. */
-  const createSession = async ({ environmentId, model, worktree, subfolder, readOnly, text }: NewSessionOptions) => {
-    const env = environmentById(environments, environmentId);
-    if (!client || !env) throw new Error("Not connected to imperium-core.");
-    const params: SessionCreateParams = {
-      environment_id: env.id,
-      ...(model ? { model } : {}),
-      ...(worktree ? { worktree: true } : {}),
-      ...(subfolder ? { subfolder } : {}),
-      ...(readOnly ? { read_only: true } : {}),
-    };
-    // A session in an environment whose own permissions allow more is the user's own call: the
-    // daemon answers it only on the app's own connection, which does not stay subscribed, so the
-    // webview subscribes itself afterwards.
-    const wide = widensRules(env.permissions);
-    const created = wide
-      ? await userCaller.call<SessionCreateResult>("session.create", params)
-      : await client.call<SessionCreateResult>("session.create", params);
-    if (wide) await client.call<SessionSubscribeResult>("session.subscribe", { session_id: created.session_id });
-    known.current.add(created.session_id);
-    // The rest of the summary arrives with the daemon's session.created notice.
-    const summary: SessionSummary = {
-      session_id: created.session_id,
-      project_dir: created.folders[0] ?? env.folders[0],
-      environment_id: created.environment_id,
-      folders: created.folders,
-      model: created.model,
-      isolation: created.isolation,
-      title: "",
-      status: "idle",
-      status_detail: null,
-      resume_policy: DEFAULT_RESUME_POLICY,
-      background: false,
-      hold: null,
-      persistent: false,
-      archived: false,
-      archived_at: null,
-      created_at: Date.now(),
-      worktrees: created.worktrees,
-      pinned: false,
-      read_only: readOnly,
-      // Until the daemon's summary arrives: what the environment's own permissions say.
-      reaches_further: wide,
-      // Until the daemon's summary arrives: what the model rows say about the model.
-      reasoning: created.model !== null && modelReasons(created.model),
-    };
-    setSessions((all) => ({ ...all, [created.session_id]: newSession(summary, Date.now()) }));
-    setSelected(created.session_id);
-    setEnvId(env.id);
-    if (text) {
-      // `typed`: the user wrote it, so a leading `/<skill>` is expanded.
-      const send: SessionSendParams = { session_id: created.session_id, text, mode: "queue", typed: true };
-      void sendWithBudget(client, send);
-    }
-  };
-
-  /**
-   * Follows a session the daemon made from another (a branch): subscribes to it and lists it at
-   * once, with the summary the source implies until the daemon's own arrives.
-   */
-  const adoptBranch = async (
-    daemon: DaemonClient,
-    sessionId: string,
-    from: SessionSummary,
-    at: number,
-    extra: Partial<SessionSummary> = {},
-  ) => {
-    known.current.add(sessionId);
-    const summary: SessionSummary = {
-      ...from,
-      session_id: sessionId,
-      title: `${from.title} (branch)`,
-      status: "idle",
-      status_detail: null,
-      hold: null,
-      pinned: false,
-      archived: false,
-      archived_at: null,
-      created_at: Date.now(),
-      branched_from: { session_id: from.session_id, at },
-      comparison_id: undefined,
-      ...extra,
-    };
-    const { history } = await daemon.call<SessionSubscribeResult>("session.subscribe", { session_id: sessionId });
-    setSessions((all) => ({
-      ...all,
-      [sessionId]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
-    }));
-  };
-
-  /** Branches the selected session at a history event and continues in the branch. */
-  const branchFrom = (at: number) => {
-    const source = selected ? sessionsRef.current[selected] : null;
-    if (!client || !source) return;
-    const params: SessionBranchParams = { session_id: source.summary.session_id, at, worktree: false };
-    void (async () => {
-      const made = await client.call<SessionBranchResult>("session.branch", params);
-      await adoptBranch(client, made.session_id, source.summary, at);
-      setCompareView(null);
-      setSelected(made.session_id);
-      // Branched at a message of the user's: it comes back to the composer to edit.
-      if (made.prompt) setPrefill({ sessionId: made.session_id, text: made.prompt, nonce: Date.now() });
-    })().catch(fail("Could not branch the session"));
-  };
-
-  /** Sends one message to a branch of the selected session on each model, and shows the replies side by side. */
-  const compareModels = async (models: string[], message: string) => {
-    const source = selected ? sessionsRef.current[selected] : null;
-    if (!client || !source) throw new Error("Not connected to imperium-core.");
-    // `typed`: the user wrote the message, so a leading `/<skill>` is expanded in each branch.
-    const params: SessionCompareParams = { session_id: source.summary.session_id, message, models, typed: true };
-    // Every branch copies the session's reach: the daemon answers only the user's own process then.
-    const made = await turnCaller(source.summary.session_id, client).call<SessionCompareResult>("session.compare", params);
-    const at = Math.max(0, source.eventCount - 1);
-    for (const branch of made.branches) {
-      await adoptBranch(client, branch.session_id, source.summary, at, {
-        model: branch.model,
-        comparison_id: made.comparison_id,
-        title: `${source.summary.title} · ${branch.model}`,
-      });
-    }
-    setCompareView(made.comparison_id);
-  };
-
-  /** Keeps one branch of a comparison and archives the others, then continues in it (and, with `merge`, offers to merge it back). */
-  const keepBranch = (comparisonId: string, sessionId: string, merge = false) => {
-    if (!client) return;
-    const params: SessionComparePickParams = { comparison_id: comparisonId, session_id: sessionId };
-    client
-      .call("session.compare_pick", params)
-      .then(() => {
-        setCompareView(null);
-        setSelected(sessionId);
-        if (merge) openMerge(sessionId);
-      })
-      .catch(fail("Could not keep the branch"));
-  };
-
-  /** The merge dialog's state: the branch, the daemon's dry run (then the merge's own result) and why it refused. */
-  const [merging, setMerging] = useState<{ branch: string; result: SessionMergeResult | null; error: string | null; busy: boolean } | null>(
-    null,
-  );
-
-  /** Asks the daemon what merging a branch into its source would do (`session.merge`, a dry run) and opens the dialog. */
-  const openMerge = (branch: string) => {
-    if (!client) return;
-    setMerging({ branch, result: null, error: null, busy: true });
-    const params: SessionMergeParams = { session_id: branch, dry_run: true, archive_branch: false };
-    // A branch of a session that reaches further is merged on the app's own connection (the daemon answers only the user's own process there).
-    turnCaller(branch, client)
-      .call<SessionMergeResult>("session.merge", params)
-      .then((result) => setMerging((now) => (now?.branch === branch ? { ...now, result, busy: false } : now)))
-      .catch((error: unknown) => setMerging((now) => (now?.branch === branch ? { ...now, error: message(error), busy: false } : now)));
-  };
-
-  /** Merges the branch the dialog shows, after the user confirmed the dry run. */
-  const runMerge = (archiveBranch: boolean) => {
-    const open = merging;
-    if (!client || !open) return;
-    setMerging({ ...open, busy: true, error: null });
-    const params: SessionMergeParams = { session_id: open.branch, dry_run: false, archive_branch: archiveBranch };
-    turnCaller(open.branch, client)
-      .call<SessionMergeResult>("session.merge", params)
-      .then((result) => setMerging((now) => (now?.branch === open.branch ? { ...now, result, busy: false } : now)))
-      .catch((error: unknown) => setMerging((now) => (now?.branch === open.branch ? { ...now, error: message(error), busy: false } : now)));
-  };
-
-  /** Opens the new-session composer in the middle panel. */
-  const newSessionView = () => setSelected(null);
-
-  /** Sends a message: it starts a turn, waits in the queue while one runs, or (steer) joins it. */
-  const send = (text: string, mode: SendMode, attachments: Attachment[] = []) => {
-    if (!client || !selected) return Promise.resolve(false);
-    const params: SessionSendParams = {
-      session_id: selected,
-      text,
-      mode,
-      typed: true,
-      ...(attachments.length > 0 ? { attachments } : {}),
-    };
-    return sendWithBudget(client, params);
-  };
-
-  /** A slash command (`/init`, `/code-review`, `/security-review`): the daemon sends its built-in prompt as a user turn. */
-  const runBuiltin = (command: BuiltinCommand, args: string) => {
-    if (!client || !selected) return;
-    const params = builtinParams(selected, command, args);
-    const caller = turnCaller(selected, client);
-    caller.call("session.builtin", params).catch((error: unknown) => {
-      const stop = budgetStop(error);
-      // A used-up budget that asks first: go ahead only when the user confirms.
-      if (stop?.action === "ask") {
-        void confirm({ title: "Run past the budget?", body: stop.message, confirmLabel: "Run anyway", cancelLabel: "Don't run" }).then(
-          (yes) => yes && caller.call("session.builtin", { ...params, confirm_budget: true }).catch(fail("Could not run the command")),
-        );
-      } else if (!stop || stop.action === "block") {
-        report(error, "Could not run the command");
-      }
-    });
-  };
-
-  /** Changes one session's state here, if it is listed. */
-  const changeSession = (id: string, change: (session: SessionState) => SessionState) =>
-    setSessions((all) => (all[id] ? { ...all, [id]: change(all[id]) } : all));
-
-  /**
-   * Sends a message. One that starts a turn gets a status line under it until the agent's
-   * first output (waits.ts); when a used-up budget asks first, that line asks instead and
-   * [`answerBudget`] sends it again confirmed or drops it. A blocking budget is reported.
-   */
-  /**
-   * The connection a turn in `sessionId` is started or steered on (`turnCallerFor`): the app's own
-   * (`userCaller`) when the daemon's summary says the session reaches further than a plain one,
-   * else the webview's.
-   */
-  const turnCaller = (sessionId: string, daemon: Pick<DaemonClient, "call">) =>
-    turnCallerFor(sessionsRef.current[sessionId]?.summary, userCaller, daemon);
-
-  const sendWithBudget = async (daemon: DaemonClient, params: SessionSendParams): Promise<boolean> => {
-    const id = params.session_id;
-    const current = sessionsRef.current[id];
-    // A message for a busy session waits in the queue, which shows it; a new session is idle.
-    const starts = params.mode !== "steer" && (!current || !current.busy);
-    if (starts) changeSession(id, (session) => markSent(session, params.text));
-    try {
-      await turnCaller(id, daemon).call("session.send", params);
-      return true;
-    } catch (error) {
-      const stop = budgetStop(error);
-      if (stop?.action === "ask") {
-        changeSession(id, (session) => updateSent(session.sent ? session : markSent(session, params.text), stop.message));
-        // The message waits for the user's answer; it is not lost.
-        return true;
-      }
-      changeSession(id, (session) => updateSent(session, undefined));
-      if (!stop || stop.action === "block") report(error, "Could not send the message");
-      return false;
-    }
-  };
-
-  /** Answers the selected session's budget question: send the waiting message anyway, or drop it. */
-  const answerBudget = (confirm: boolean) => {
-    const id = selected;
-    const sent = id ? sessions[id]?.sent : null;
-    if (!client || !id || !sent) return;
-    if (!confirm) {
-      changeSession(id, (session) => updateSent(session, undefined));
-      return;
-    }
-    changeSession(id, (session) => updateSent(session, null));
-    const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true, typed: true };
-    turnCaller(id, client).call("session.send", params).catch((error: unknown) => {
-      changeSession(id, (session) => updateSent(session, undefined));
-      report(error, "Could not send the message");
-    });
-  };
-
-  /**
-   * Edits, removes, or steers a queued message. Every window, detached panels included, follows
-   * the daemon's `queue_changed`, so the change shows in all of them; a refused change (editing a
-   * message that is steering, or one already delivered) is reported.
-   */
-  const changeQueued = (id: string, change: QueueChange) => {
-    if (!client || !selected) return;
-    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change)).catch(fail("Could not change the queued message"));
-  };
-
-  /** Opens a subagent's log in the main panel (`null`: back to the session's transcript). */
-  const showAgent = (agentId: string | null) =>
-    setAgentView(agentId && selected ? { sessionId: selected, agentId } : null);
-
-  /**
-   * Messages a subagent from its view. While it runs this is `session.send` with its
-   * `agent_id`: queued for its next turn, or steering its running turn, as for the root. A
-   * finished or paused subagent gets the message as a follow-up (`session.agent_resume`); so
-   * does one that finished between the click and the call.
-   */
-  const sendToAgent = (agentId: string, text: string, mode: SendMode, attachments: Attachment[]) => {
-    if (!client || !selected) return;
-    const task = sessionsRef.current[selected]?.tasks[agentId];
-    if (!task) return;
-    const followUp = () => resumeAgent(agentId, followUpText(text, attachments)).catch(() => {});
-    const delivery = agentDelivery(task.status, mode);
-    if (delivery.kind === "resume") {
-      void followUp();
-      return;
-    }
-    const params: SessionSendParams = {
-      session_id: selected,
-      text,
-      mode: delivery.mode,
-      agent_id: agentId,
-      typed: true,
-      ...(attachments.length > 0 ? { attachments } : {}),
-    };
-    turnCaller(selected, client).call("session.send", params).catch((error: unknown) => {
-      if (finishedMeanwhile(error)) void followUp();
-      else report(error, "Could not send the message to the agent");
-    });
-  };
-
-  /** Edits, removes, or steers a message waiting for a running subagent. */
-  const changeAgentQueued = (agentId: string, id: string, change: QueueChange) => {
-    if (!client || !selected) return;
-    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change, agentId)).catch(fail("Could not change the agent's queued message"));
-  };
-
-  /** Ends a paused subagent without resuming it; it reports through `task_finished`. */
-  const cancelAgent = (agentId: string): Promise<unknown> => {
-    if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
-    const params: SessionAgentCancelParams = { session_id: selected, agent_id: agentId };
-    return client.call("session.agent_cancel", params).catch((error: unknown) => {
-      report(error, "Could not cancel the agent");
-      throw error;
-    });
-  };
-
-  /** Gives a finished subagent a follow-up; it reports through `task_resumed` and `task_finished`. */
-  const resumeAgent = (agentId: string, text: string): Promise<unknown> => {
-    if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
-    const params: SessionAgentResumeParams = { session_id: selected, agent_id: agentId, text };
-    return turnCaller(params.session_id, client).call("session.agent_resume", params).catch((error: unknown) => {
-      report(error, "Could not resume the agent");
-      throw error;
-    });
-  };
-
-  /** Keeps a finished subagent as a knowledge agent, or (`topic` null) retires one. */
-  const keepAgent = (agentId: string, topic: string | null): Promise<unknown> => {
-    if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
-    const params: SessionAgentKnowledgeParams =
-      topic === null
-        ? { session_id: selected, agent_id: agentId, retire: true }
-        : { session_id: selected, agent_id: agentId, topic, retire: false };
-    return client.call("session.agent_knowledge", params).catch((error: unknown) => {
-      report(error, "Could not update the knowledge agent");
-      throw error;
-    });
-  };
-
-  /** Asks a knowledge agent a question as the user; the question and its answer arrive as events. */
-  const askAgent = (agentId: string, question: string): Promise<unknown> => {
-    if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
-    const params: SessionAgentAskParams = { session_id: selected, agent_id: agentId, question };
-    return turnCaller(params.session_id, client).call("session.agent_ask", params).catch((error: unknown) => {
-      report(error, "Could not ask the agent");
-      throw error;
-    });
-  };
-
-  const respond = (requestId: number, decision: PermissionDecision) => {
-    if (!client || !selected) return;
-    setSessions((all) => ({ ...all, [selected]: markAnswered(all[selected], requestId) }));
-    userCaller.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(fail("Could not send your answer"));
-  };
-
-  /** "Always allow": saves the suggested rule (in the session's environment), then allows the request. */
-  const alwaysAllow = (requestId: number, rule: PermissionRule) => {
-    if (!client || !selected) return;
-    const sessionId = selected;
-    userCaller
-      .call("permissions.add_rule", { session_id: sessionId, rule })
-      .then(() => {
-        setSessions((all) => ({ ...all, [sessionId]: markAnswered(all[sessionId], requestId) }));
-        return userCaller.call("session.respond", { session_id: sessionId, request_id: requestId, decision: "allow" });
-      })
-      .catch(fail("Could not save the permission rule"));
-  };
-
-  const answer = (requestId: number, answers: string[]) => {
-    if (!client || !selected) return;
-    setSessions((all) => ({ ...all, [selected]: markQuestionsAnswered(all[selected], requestId) }));
-    userCaller.call("session.answer", { session_id: selected, request_id: requestId, answers }).catch(fail("Could not send your answers"));
-  };
-
-  const control = (sessionId: string, params: Partial<Omit<SessionControlParams, "session_id">>) => {
-    if (!client) return Promise.reject(new Error("Not connected to imperium-core."));
-    const full: SessionControlParams = {
-      session_id: sessionId,
-      action: "set_resume_policy",
-      resume_policy: null,
-      repo: null,
-      pull_request: null,
-      model: null,
-      ...params,
-    };
-    // A permission mode change is the user's own call (the app's own connection), and so is
-    // resuming a session that reaches further than a plain one; the rest is not.
-    const resumes = full.action === "resume" || full.action === "resume_now" || full.action === "unarchive";
-    return full.action === "set_permission_mode"
-      ? userCaller.call<SessionControlResult>("session.control", full)
-      : resumes
-        ? turnCaller(sessionId, client).call<SessionControlResult>("session.control", full)
-        : client.call<SessionControlResult>("session.control", full);
-  };
-
-  const setResumePolicy = async (policy: ResumePolicy) => {
-    if (!selected) return;
-    const id = selected;
-    try {
-      await control(id, { action: "set_resume_policy", resume_policy: policy });
-      setSessions((all) =>
-        all[id] ? { ...all, [id]: { ...all[id], summary: { ...all[id].summary, resume_policy: policy } } } : all,
-      );
-    } catch (error) {
-      report(error, "Could not change when the session resumes");
-    }
-  };
-
-  const resumeNow = () => {
-    if (selected) control(selected, { action: "resume_now" }).catch(fail("Could not resume the session"));
-  };
-
-  /** Stops all of the selected session's work, or resumes it; the status follows `status_changed`. */
-  const stopSession = (stop: boolean) => {
-    if (selected) control(selected, { action: stop ? "stop" : "resume" }).catch(fail("Could not stop or resume the session"));
-  };
-
-  /** Switches the selected session's model without loading it; the next message loads it and
-   * compacts the conversation first if it does not fit.
-   * Rejects with the daemon's reason, which the model selector shows beside itself. */
-  const setModel = async (model: string): Promise<SessionControlResult> => {
-    if (!selected) throw new Error("No session is open.");
-    const id = selected;
-    const result = await control(id, { action: "set_model", model });
-    const now = result.model ?? model;
-    const reasoning = result.reasoning ?? false;
-    setSessions((all) => (all[id] ? { ...all, [id]: { ...all[id], summary: { ...all[id].summary, model: now, reasoning } } } : all));
-    return result;
-  };
-
-  /** Sets the selected session's reasoning effort from its agents' next model calls on.
-   * Rejects with the daemon's reason, which the effort selector shows beside itself. */
-  const setEffort = async (effort: Effort): Promise<SessionControlResult> => {
-    if (!selected) throw new Error("No session is open.");
-    const id = selected;
-    const result = await control(id, { action: "set_effort", effort });
-    const now = result.effort ?? effort;
-    setSessions((all) => (all[id] ? { ...all, [id]: { ...all[id], summary: { ...all[id].summary, effort: now } } } : all));
-    return result;
-  };
-
-  /** Sets the selected session's permission mode from its agents' next calls on.
-   * Rejects with the daemon's reason, which the mode selector shows beside itself. */
-  const setPermissionMode = async (mode: PermissionMode): Promise<SessionControlResult> => {
-    if (!selected) throw new Error("No session is open.");
-    const id = selected;
-    const result = await control(id, { action: "set_permission_mode", permission_mode: mode });
-    const now = result.permission_mode ?? mode;
-    setSessions((all) =>
-      all[id] ? { ...all, [id]: { ...all[id], summary: { ...all[id].summary, permission_mode: now } } } : all,
-    );
-    return result;
-  };
-
-  // The session search hit to scroll to, until another session is chosen.
-  const [searchFocus, setSearchFocus] = useState<{ sessionId: string; index: number; nonce: number } | null>(null);
-  const selectSession = (sessionId: string) => {
-    setSearchFocus(null);
-    setCompareView(null);
-    setSelected(sessionId);
-    // New sessions start in the environment the user is working in.
-    const picked = sessions[sessionId];
-    const env = picked ? environmentOf(picked, environments) : null;
-    if (env) setEnvId(env.id);
-  };
-
-  const openSearchHit = (sessionId: string, index: number) => {
-    selectSession(sessionId);
-    setSearchFocus({ sessionId, index, nonce: Date.now() });
-  };
+  const { respondToApproval, refreshModelTable, refreshModels, reloadMods, replaceEnvironment, envActions, showEnvironment } = workspaceActions(state);
+  const actions = useSessionActions({
+    client,
+    selected,
+    sessions,
+    sessionsRef,
+    known,
+    environments,
+    modelTable,
+    localModels,
+    deleting,
+    setSessions,
+    setSelected,
+    setAgentView,
+    setCompareView,
+    setPrefill,
+    setEnvId,
+    confirm,
+    report,
+    fail,
+  });
+  const { send, runBuiltin, answerBudget, changeQueued, respond, alwaysAllow, answer, showAgent, sendToAgent, changeAgentQueued, cancelAgent, resumeAgent, keepAgent, askAgent, control, setSessionPinned, renameSession, setSessionArchived, setResumePolicy, resumeNow, stopSession, setModel, setEffort, setPermissionMode, createSession, openWorktree, eraseAsked, exportSessionTranscript, selectSession, openSearchHit, newSessionView, branchFrom, compareModels, keepBranch, openMerge, runMerge, merging, setMerging, searchFocus } = actions;
 
   // An approval waiting is never held up by the tour (useTour).
   const approvalsWaiting = approvals.length > 0;
@@ -1429,7 +841,7 @@ export function App() {
           }}
           onStartTour={startTour}
           onModelsChanged={refreshModels}
-          onModsChanged={() => client?.call<ModListResult>("mods.list").then(setMods, fail("Could not reload the mods"))}
+          onModsChanged={reloadMods}
           onResetLayout={() => {
             // The layout that applies here goes back to the default: the global one, or this environment's own.
             const next = editShape(shapes, envId, { ...DEFAULT_SHAPE, hidden: [...DEFAULT_CLOSED] });
@@ -1510,7 +922,7 @@ export function App() {
           onListing={(next) => {
             setLocalModels(next);
             // The model table shows local rows as off or on with the switches.
-            client?.call<ModelListResult>("models.list").then(setModelTable, fail("Could not load the models"));
+            refreshModelTable();
           }}
           onOpenBrowser={() => {
             setModelDialog(null);
