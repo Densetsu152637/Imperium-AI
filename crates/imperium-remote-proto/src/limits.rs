@@ -36,10 +36,14 @@ pub const MAX_PUSH_SEALED: usize = 256;
 /// Largest credit grant in one `credit` frame (the proposed window is 64 KiB).
 pub const MAX_CREDIT_GRANT: u32 = 1024 * 1024;
 
-/// How long a pairing ticket may live. No clock skew is added: a relay refuses a pairing ticket
-/// whose `not_after` is more than this past its own clock, so a daemon should issue pairing
-/// tickets a little short of it.
+/// The longest a pairing ticket may live, as the relay checks it: a pairing ticket whose
+/// `not_after` is more than this past the relay's clock is refused. No clock skew is added
+/// (remote-relay plan 3.2 grants skew only to bound tickets).
 pub const PAIRING_TICKET_LIFETIME_SECS: u64 = 5 * 60;
+
+/// The lifetime [`crate::ticket::Ticket::pairing`] gives a ticket: the 5-minute cap less a
+/// 60-second margin, so a relay whose clock is up to a minute behind the daemon's still accepts it.
+pub const PAIRING_TICKET_ISSUE_SECS: u64 = PAIRING_TICKET_LIFETIME_SECS - 60;
 
 /// How long a bound ticket may live.
 pub const BOUND_TICKET_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;

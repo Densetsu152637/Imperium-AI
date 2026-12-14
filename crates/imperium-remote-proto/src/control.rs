@@ -13,6 +13,8 @@
 //! `relay_challenge || phone_nonce || relay_host || addr`. Account authentication happens
 //! before this exchange, in the WebSocket upgrade, and is not part of this crate.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use thiserror::Error;
 
 use crate::DecodeError;
@@ -48,8 +50,10 @@ const DEFAULT_PORT: u16 = 443;
 /// The relay's host as both ends sign it, in one canonical spelling so the relay and its clients
 /// always sign the same bytes: lowercase, no trailing dot, and a port only when it is not 443
 /// (`relay.example.com`, `relay.example.com:8443`, `[2001:db8::1]:8443`). The name is letters,
-/// digits, `-` and `.` (no empty label), or a bracketed IPv6 literal; the port is 1 to 65535
-/// with no leading zero. At most 253 bytes after canonicalisation.
+/// digits, `-` and `.` (no empty label); an all-numeric name must be a dotted-quad IPv4
+/// address with no leading zeros, kept as written; an IPv6 address is bracketed and written in
+/// its RFC 5952 form (compressed, lowercase). The port is 1 to 65535 with no leading zero. At
+/// most 253 bytes after canonicalisation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayHost(String);
 
@@ -65,15 +69,10 @@ impl RelayHost {
                 "" => None,
                 _ => Some(after.strip_prefix(':').ok_or(INVALID)?),
             };
-            if literal.is_empty()
-                || !literal.contains(':')
-                || !literal
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-            {
-                return Err(INVALID);
-            }
-            (format!("[{literal}]"), port)
+            // RFC 5952 form: compressed, lowercase (std's Display), so `[2001:DB8:0::1]` and
+            // `[2001:db8::1]` sign the same bytes. Zone ids are refused.
+            let ip: Ipv6Addr = literal.parse().map_err(|_| INVALID)?;
+            (format!("[{ip}]"), port)
         } else {
             let (name, port) = match host.split_once(':') {
                 Some((name, port)) => (name, Some(port)),
@@ -87,6 +86,14 @@ impl RelayHost {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
             {
                 return Err(INVALID);
+            }
+            // A name made only of digits and dots is an IPv4 address and must be a valid one in
+            // dotted-quad form (std refuses leading zeros, which some resolvers read as octal).
+            if name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                let ip: Ipv4Addr = name.parse().map_err(|_| INVALID)?;
+                if ip.to_string() != name {
+                    return Err(INVALID);
+                }
             }
             (name.to_owned(), port)
         };

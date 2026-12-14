@@ -9,7 +9,7 @@ use imperium_remote_proto::frame::{CloseReason, Frame, FrameKind, PeerKind, Rela
 use imperium_remote_proto::keys::{Addr, PairingSecret, RelaySigningKey};
 use imperium_remote_proto::limits::{
     BOUND_TICKET_LIFETIME_SECS, CLOCK_SKEW_SECS, MAX_FRAME_BODY, MAX_FRAME_LEN, MAX_PUSH_SEALED,
-    PAIRING_TICKET_LIFETIME_SECS,
+    PAIRING_TICKET_ISSUE_SECS, PAIRING_TICKET_LIFETIME_SECS,
 };
 use imperium_remote_proto::sign::{self, SignatureType};
 use imperium_remote_proto::ticket::{Ticket, TicketError};
@@ -74,7 +74,7 @@ fn every_control_message() -> Vec<Control> {
     let phone = RelaySigningKey::generate();
     let addr = Addr::of_daemon(&daemon.public());
     let (_, proof) = PairingSecret::generate().derive(&addr);
-    let pairing = Ticket::pairing(&daemon, &proof, NOW + 60);
+    let pairing = Ticket::pairing(&daemon, &proof, NOW);
     let bound = Ticket::bound(&daemon, phone.public(), NOW + 60);
     vec![
         Control::Challenge([4; 32]),
@@ -291,8 +291,16 @@ fn ticket_checks() {
     let phone = RelaySigningKey::generate();
     let (_, proof) = PairingSecret::generate().derive(&addr);
 
-    let pairing = Ticket::pairing(&daemon, &proof, NOW + PAIRING_TICKET_LIFETIME_SECS);
+    let pairing = Ticket::pairing(&daemon, &proof, NOW);
+    assert_eq!(pairing.not_after, NOW + PAIRING_TICKET_ISSUE_SECS);
     assert_eq!(pairing.verify(&daemon.public(), &addr, NOW), Ok(()));
+    // The issuer's minute of margin: a relay clock a minute behind the daemon's still accepts
+    // the ticket, and one further behind sees it as too long-lived.
+    assert_eq!(pairing.verify(&daemon.public(), &addr, NOW - 60), Ok(()));
+    assert_eq!(
+        pairing.verify(&daemon.public(), &addr, NOW - 61),
+        Err(TicketError::LifetimeTooLong)
+    );
     assert_eq!(Ticket::decode(&pairing.encode()).unwrap(), pairing);
     assert_eq!(
         pairing.verify(
@@ -314,7 +322,7 @@ fn ticket_checks() {
 
     // A ticket signed by another key but claiming this daemon's address.
     let forged = Ticket::decode(&{
-        let mut bytes = Ticket::pairing(&other, &proof, NOW + 60).encode();
+        let mut bytes = Ticket::pairing(&other, &proof, NOW).encode();
         bytes[1..17].copy_from_slice(&addr.0);
         bytes
     })
@@ -341,17 +349,24 @@ fn ticket_checks() {
         Err(TicketError::LifetimeTooLong)
     );
     // A pairing ticket gets its 5 minutes and no clock skew (plan 3.2): the boundary is exact.
-    let pairing_at_cap = Ticket::pairing(&daemon, &proof, NOW + PAIRING_TICKET_LIFETIME_SECS);
+    let pairing_at_cap =
+        Ticket::pairing_with_id(&daemon, &proof, NOW + PAIRING_TICKET_LIFETIME_SECS, [1; 16]);
     assert_eq!(pairing_at_cap.verify(&daemon.public(), &addr, NOW), Ok(()));
-    let pairing_past_cap = Ticket::pairing(&daemon, &proof, NOW + PAIRING_TICKET_LIFETIME_SECS + 1);
+    let pairing_past_cap = Ticket::pairing_with_id(
+        &daemon,
+        &proof,
+        NOW + PAIRING_TICKET_LIFETIME_SECS + 1,
+        [2; 16],
+    );
     assert_eq!(
         pairing_past_cap.verify(&daemon.public(), &addr, NOW),
         Err(TicketError::LifetimeTooLong)
     );
-    let pairing_with_skew = Ticket::pairing(
+    let pairing_with_skew = Ticket::pairing_with_id(
         &daemon,
         &proof,
         NOW + PAIRING_TICKET_LIFETIME_SECS + CLOCK_SKEW_SECS,
+        [3; 16],
     );
     assert_eq!(
         pairing_with_skew.verify(&daemon.public(), &addr, NOW),
@@ -363,7 +378,7 @@ fn ticket_checks() {
         NOW + BOUND_TICKET_LIFETIME_SECS + CLOCK_SKEW_SECS,
     );
     assert_eq!(bound_at_cap.verify(&daemon.public(), &addr, NOW), Ok(()));
-    let long_pairing = Ticket::pairing(&daemon, &proof, NOW + 3600);
+    let long_pairing = Ticket::pairing_with_id(&daemon, &proof, NOW + 3600, [4; 16]);
     assert_eq!(
         long_pairing.verify(&daemon.public(), &addr, NOW),
         Err(TicketError::LifetimeTooLong)
@@ -388,7 +403,7 @@ fn connect_checks_proof_and_phone_signature() {
     let challenge = [8; 32];
     let (_, proof) = PairingSecret::generate().derive(&addr);
     let (_, wrong_proof) = PairingSecret::generate().derive(&addr);
-    let pairing = Ticket::pairing(&daemon, &proof, NOW + 60);
+    let pairing = Ticket::pairing(&daemon, &proof, NOW);
     let bound = Ticket::bound(&daemon, phone.public(), NOW + 60);
 
     let ok = Connect::pairing(addr, pairing.clone(), proof);
@@ -464,7 +479,30 @@ fn relay_host_has_one_spelling() {
         RelayHost::new("[2001:db8::1]:8443").unwrap().as_str(),
         "[2001:db8::1]:8443"
     );
+    // IPv6 in its RFC 5952 form whatever the spelling; IPv4 as written.
+    for (spelling, canonical) in [
+        ("[2001:0DB8:0000:0000:0000:0000:0000:0001]", "[2001:db8::1]"),
+        ("[2001:db8:0:0:1:0:0:1]:8443", "[2001:db8::1:0:0:1]:8443"),
+        ("[0:0:0:0:0:0:0:1]:443", "[::1]"),
+        ("[::FFFF:192.0.2.1]", "[::ffff:192.0.2.1]"),
+        ("192.0.2.1", "192.0.2.1"),
+        ("192.0.2.1:443", "192.0.2.1"),
+        ("192.0.2.1:8443", "192.0.2.1:8443"),
+    ] {
+        assert_eq!(
+            RelayHost::new(spelling).unwrap().as_str(),
+            canonical,
+            "{spelling}"
+        );
+    }
     for bad in [
+        "[2001:db8::1%eth0]",
+        "[2001:db8:::1]",
+        "[1.2.3.4]",
+        "192.0.2",
+        "192.0.2.256",
+        "192.000.2.1",
+        "01.2.3.4",
         "relay.example.test:",
         "relay.example.test:0",
         "relay.example.test:0443",
@@ -504,8 +542,8 @@ fn ticket_ids_are_random() {
     let daemon = RelaySigningKey::generate();
     let phone = RelaySigningKey::generate();
     let (_, proof) = PairingSecret::generate().derive(&Addr::of_daemon(&daemon.public()));
-    let a = Ticket::pairing(&daemon, &proof, NOW + 60);
-    let b = Ticket::pairing(&daemon, &proof, NOW + 60);
+    let a = Ticket::pairing(&daemon, &proof, NOW);
+    let b = Ticket::pairing(&daemon, &proof, NOW);
     assert_ne!(a.ticket_id, b.ticket_id);
     let c = Ticket::bound(&daemon, phone.public(), NOW + 60);
     let d = Ticket::bound(&daemon, phone.public(), NOW + 60);

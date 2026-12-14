@@ -45,8 +45,9 @@ strict rules (`verify_strict`, weak public keys refused). `<type>` and its field
 
 All integers are big-endian; times are Unix seconds. The host is signed in one canonical
 spelling (`RelayHost::new` produces it from any other): lowercase, no trailing dot, letters,
-digits, `-` and `.` or a bracketed IPv6 literal, and a `:port` only when the port is not 443;
-at most 253 bytes. The relay and its clients therefore sign the same bytes for the same host.
+digits, `-` and `.`; an IPv4 address as a dotted quad with no leading zeros; an IPv6 address in
+brackets in its RFC 5952 form (compressed, lowercase); and a `:port` only when the port is not
+443; at most 253 bytes. The relay and its clients therefore sign the same bytes for the same host.
 Registration and connect nonces and ticket ids are drawn from the operating system's random
 source inside the crate; the `*_with_nonce` and `*_with_id` constructors exist for test vectors
 only.
@@ -90,8 +91,10 @@ A ticket is `kind (1: pairing, 2: bound) || fields || signature (64)`. `auth` is
 **Ticket checks** (`Ticket::verify`, `Connect::verify`): the ticket names the address the
 relay looked up, its signature verifies under the registered daemon key and its own type, it
 has not expired, and its `not_after` is no further away than its kind allows: 5 minutes for a
-pairing ticket (no clock skew, plan 3.2; a daemon issues them a little short of the cap) and
-30 days plus 5 minutes of clock skew for a bound ticket. The pairing proof is compared with the
+pairing ticket (no clock skew, plan 3.2) and 30 days plus 5 minutes of clock skew for a bound
+ticket. `Ticket::pairing` takes the issue time and sets `not_after = now + 240`: a minute
+inside the relay's cap, so a relay whose clock is up to a minute behind the daemon's still
+accepts it. The pairing proof is compared with the
 ticket's hash in constant time. Single use of pairing tickets, revocation and the account rule
 are relay state, not part of the crate.
 
@@ -135,9 +138,13 @@ timeout 120 s.
   direct), the four prologues, and every signed message as really encoded (registration, bound
   connect, both tickets, revocation, push): for each, the exact signed bytes, the signature and
   the full encoding, plus the pairing connect's encoding, from fixed inputs. The test rebuilds
-  the signed fields by hand from the layouts above. The file was also produced independently
-  from the layouts with Node's OpenSSL (Ed25519, BLAKE2s, HKDF, SHA-256). Another
-  implementation must reproduce every line.
+  the signed fields by hand from the layouts above. The file is written only by
+  `tests/vectors/gen.mjs`, an independent implementation of these layouts with Node's own
+  crypto (OpenSSL: Ed25519, BLAKE2s, HKDF, SHA-256); the Rust test compares and never writes,
+  so the crate and the generator must agree. Regenerate after a deliberate protocol change
+  (and bump `PROTOCOL_VERSION`) from the repository root with
+  `node crates/imperium-remote-proto/tests/vectors/gen.mjs > crates/imperium-remote-proto/tests/vectors/v1.txt`.
+  Another implementation must reproduce every line.
 - `fuzz/` holds a `cargo fuzz` target over every decoder (`cargo +nightly fuzz run decode`).
   CI runs it for 10 minutes (`scripts/ci/fuzz-remote-proto.sh`, job `remote-proto-fuzz`) on
   every change that touches this crate, the lockfile, the CI workflow or the script.

@@ -7,9 +7,11 @@
 //! The signed fields are rebuilt here by hand from the documented layouts and checked against
 //! the crate's signatures, so a change to an encoding fails this test even before the vectors.
 //!
-//! Regenerate after a deliberate protocol change with
-//! `IMPERIUM_WRITE_VECTORS=1 cargo test -p imperium-remote-proto --test vectors`, and bump
-//! `PROTOCOL_VERSION` with it.
+//! `v1.txt` is written only by `tests/vectors/gen.mjs`, an independent Node implementation of
+//! the layouts; this test never writes it, so the crate cannot publish vectors that only it
+//! agrees with. After a deliberate protocol change, update both, regenerate from the repository
+//! root with `node crates/imperium-remote-proto/tests/vectors/gen.mjs > crates/imperium-remote-proto/tests/vectors/v1.txt`,
+//! and bump `PROTOCOL_VERSION`.
 
 use imperium_remote_proto::control::{
     Connect, Control, PushKind, PushRequest, Register, RelayHost, Revoke,
@@ -242,9 +244,6 @@ fn vectors() -> String {
 fn published_vectors_match() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/v1.txt");
     let computed = vectors();
-    if std::env::var_os("IMPERIUM_WRITE_VECTORS").is_some() {
-        std::fs::write(path, &computed).unwrap();
-    }
     let published = std::fs::read_to_string(path).unwrap().replace("\r\n", "\n");
     assert_eq!(computed, published);
 }

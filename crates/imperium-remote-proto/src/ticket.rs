@@ -14,7 +14,10 @@ use crate::codec::Reader;
 use crate::keys::{
     ADDR_LEN, Addr, KEY_LEN, PairingProof, RelayPublicKey, RelaySigningKey, SIGNATURE_LEN,
 };
-use crate::limits::{BOUND_TICKET_LIFETIME_SECS, CLOCK_SKEW_SECS, PAIRING_TICKET_LIFETIME_SECS};
+use crate::limits::{
+    BOUND_TICKET_LIFETIME_SECS, CLOCK_SKEW_SECS, PAIRING_TICKET_ISSUE_SECS,
+    PAIRING_TICKET_LIFETIME_SECS,
+};
 use crate::sign::{self, SignatureType};
 use crate::{DecodeError, random_bytes};
 
@@ -76,10 +79,18 @@ pub enum TicketError {
 }
 
 impl Ticket {
-    /// Signs a pairing ticket with a fresh random `ticket_id`.
+    /// Signs a pairing ticket issued at `now` (Unix seconds, the daemon's clock), with a fresh
+    /// random `ticket_id` and `not_after = now +` [`PAIRING_TICKET_ISSUE_SECS`]: 4 minutes, a
+    /// minute inside the relay's 5-minute cap, so a relay clock up to a minute behind still
+    /// accepts it.
     #[must_use]
-    pub fn pairing(daemon: &RelaySigningKey, proof: &PairingProof, not_after: u64) -> Self {
-        Self::pairing_with_id(daemon, proof, not_after, random_bytes())
+    pub fn pairing(daemon: &RelaySigningKey, proof: &PairingProof, now: u64) -> Self {
+        Self::pairing_with_id(
+            daemon,
+            proof,
+            now.saturating_add(PAIRING_TICKET_ISSUE_SECS),
+            random_bytes(),
+        )
     }
 
     /// Signs a bound ticket for the phone holding `phone`, with a fresh random `ticket_id`.
@@ -88,7 +99,7 @@ impl Ticket {
         Self::bound_with_id(daemon, phone, not_after, random_bytes())
     }
 
-    /// [`Ticket::pairing`] with a caller-chosen `ticket_id`, for test vectors. The relay counts
+    /// A pairing ticket with a caller-chosen `not_after` and `ticket_id`, for test vectors. The relay counts
     /// single use by id, so production code uses [`Ticket::pairing`].
     #[must_use]
     pub fn pairing_with_id(

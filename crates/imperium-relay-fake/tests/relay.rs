@@ -177,11 +177,7 @@ struct Paired {
 fn pair(relay: &FakeRelay, daemon: &Daemon) -> Paired {
     let secret = PairingSecret::generate();
     let (psk, proof) = secret.derive(&daemon.addr);
-    let ticket = Ticket::pairing(
-        &daemon.relay_key,
-        &proof,
-        relay.now() + PAIRING_TICKET_LIFETIME_SECS,
-    );
+    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now());
 
     // The phone derives the same values from the QR code's secret.
     let (phone_psk, phone_proof) =
@@ -279,7 +275,7 @@ fn a_pairing_ticket_admits_one_connection() {
     let relay = relay();
     let daemon = register(&relay, "alice");
     let (_, proof) = PairingSecret::generate().derive(&daemon.addr);
-    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60);
+    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now());
     let first = connect_pairing(
         &relay,
         "alice",
@@ -297,7 +293,7 @@ fn a_pairing_ticket_needs_its_proof() {
     let daemon = register(&relay, "alice");
     let (_, proof) = PairingSecret::generate().derive(&daemon.addr);
     let (_, wrong) = PairingSecret::generate().derive(&daemon.addr);
-    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60);
+    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now());
     assert!(connect_pairing(&relay, "alice", daemon.addr, ticket.clone(), wrong).is_none());
     // A refused attempt does not consume the ticket.
     assert!(connect_pairing(&relay, "alice", daemon.addr, ticket, proof).is_some());
@@ -309,7 +305,7 @@ fn another_account_cannot_reach_the_daemon_even_with_a_ticket() {
     let relay = relay();
     let daemon = register(&relay, "alice");
     let (_, proof) = PairingSecret::generate().derive(&daemon.addr);
-    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now() + 60);
+    let ticket = Ticket::pairing(&daemon.relay_key, &proof, relay.now());
     assert!(connect_pairing(&relay, "mallory", daemon.addr, ticket, proof).is_none());
     assert!(daemon.link.recv().is_none(), "nothing reached the daemon");
 }
@@ -319,7 +315,11 @@ fn expired_and_forged_tickets_are_refused() {
     let relay = relay();
     let daemon = register(&relay, "alice");
     let (_, proof) = PairingSecret::generate().derive(&daemon.addr);
-    let expired = Ticket::pairing(&daemon.relay_key, &proof, relay.now() - 1);
+    let expired = Ticket::pairing(
+        &daemon.relay_key,
+        &proof,
+        relay.now() - PAIRING_TICKET_LIFETIME_SECS,
+    );
     assert!(
         connect_pairing(
             &relay,
