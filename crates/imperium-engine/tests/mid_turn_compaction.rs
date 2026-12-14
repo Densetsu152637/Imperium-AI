@@ -248,7 +248,9 @@ async fn nothing_compacts_with_the_threshold_off() {
     let url = serve(Arc::clone(&fake), true).await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "word ".repeat(1_500)).unwrap();
-    let session = start(&url, dir.path(), None);
+    // The window holds the whole turn: the model reads nine results, and the newest turn is
+    // never trimmed, so a smaller window would end the turn instead of leaving it alone.
+    let session = start_in(&url, dir.path(), None, None, 40_000);
 
     let events = turn(&session, "read a.txt until you are done").await;
 

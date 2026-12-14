@@ -1266,7 +1266,15 @@ async fn a_conversation_that_does_not_leave_room_for_answers_is_not_kept() {
         &url,
         dir.path(),
         Options {
-            window: Some(400),
+            window: Some(7_000),
+            // The window holds the conversation, but not the reserve an answer needs on top of it.
+            knowledge: KnowledgeConfig {
+                settings: imperium_config::KnowledgeSettings {
+                    answer_reserve: 0.9,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             ..Options::default()
         },
     );
