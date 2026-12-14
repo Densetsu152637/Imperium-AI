@@ -666,3 +666,21 @@ async fn a_message_from_the_owner_keeps_the_release_mark() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_record_that_cannot_be_read_keeps_the_temporary_environment() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let (session, env) = start_in_dir(&mut connection, &folder);
+    // A record that does not parse may belong to a session in this environment.
+    let sessions = Paths::under(home.path()).data_dir().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("broken.meta.json"), "{ not json").unwrap();
+    archive(&mut connection, &session);
+    assert!(
+        environment(&mut connection, &env).is_some(),
+        "an environment is never deleted under a session that may exist"
+    );
+}

@@ -461,7 +461,9 @@ async fn reattach(reconnect: &Reconnect, link: &Link) -> Option<Client> {
 
 /// The daemon released the sessions of the connection that dropped once they were idle, after a
 /// short grace; a connection opened again takes them over before that, so a task survives a
-/// reconnection. Best effort: a session the daemon no longer runs is not claimed.
+/// reconnection. Best effort: a session the daemon no longer runs is not claimed. Any other
+/// failure is logged and tried once more, since an unclaimed session is released with the
+/// connection that dropped.
 async fn claim_sessions(client: &mut Client, link: &Link) {
     let ids: Vec<String> = link
         .started
@@ -471,12 +473,30 @@ async fn claim_sessions(client: &mut Client, link: &Link) {
         .cloned()
         .collect();
     for id in ids {
-        let _ = client
-            .call_value(
-                "session.control",
-                json!({"session_id": id, "action": "release_on_idle"}),
-            )
-            .await;
+        for attempt in 1..=2 {
+            let result = client
+                .call_value(
+                    "session.control",
+                    json!({"session_id": id, "action": "release_on_idle"}),
+                )
+                .await;
+            match result {
+                Ok(_) => break,
+                // The daemon no longer runs it (`INVALID_PARAMS`, "no running session") or
+                // does not know it: there is nothing to claim.
+                Err(ClientError::Rpc(error))
+                    if error.code == imperium_protocol::jsonrpc::codes::INVALID_PARAMS
+                        || error.code == imperium_protocol::jsonrpc::codes::SESSION_NOT_FOUND =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "imperium mcp-serve: could not claim session {id} again                          (attempt {attempt} of 2): {error}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1816,7 +1836,9 @@ async fn end_session(hub: &Hub, args: &Value) -> Result<Value, String> {
 /// limit (`needs_attention`, `paused`), or has failed is left: the user may answer it in the
 /// app. The daemon archives it once its turn is over, as it does for every session started with
 /// `release_on_idle`, whether or not this process got this far (Claude Code may kill it first),
-/// so nothing here waits. Sessions in an environment the user made are never touched. Best
+/// so nothing here waits. This pass is a fast path, not the release itself: the statuses it
+/// archives must stay a subset of the daemon's `finished()` in `imperium-core`'s
+/// `state/release.rs`, or it would archive what the daemon would have kept. Sessions in an environment the user made are never touched. Best
 /// effort: a daemon that cannot be reached leaves everything as it is.
 async fn end_abandoned_tasks(hub: &Hub) {
     let ours: HashSet<String> = hub

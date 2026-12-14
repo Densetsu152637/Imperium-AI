@@ -100,10 +100,12 @@ impl DaemonState {
             {
                 return false;
             }
+            // A record that cannot be read or parsed may name this environment: it counts as
+            // live, so an environment is never deleted under a session that may exist.
             std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                .is_some_and(|meta| {
+                .is_none_or(|meta| {
                     meta["environment_id"].as_str() == Some(environment_id)
                         && meta["archived"] != true
                 })
