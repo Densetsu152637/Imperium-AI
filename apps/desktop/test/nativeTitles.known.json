@@ -139,10 +139,6 @@
     "count": 10,
     "stage": "UIX/5"
   },
-  "apps/desktop/src/panels/ReviewPanel.tsx": {
-    "count": 3,
-    "stage": "UIX/5"
-  },
   "apps/desktop/src/panels/SessionPanel.tsx": {
     "count": 16,
     "stage": "UIX/4"
@@ -194,5 +190,9 @@
   "apps/desktop/src/shared/UpdateControl.tsx": {
     "count": 3,
     "stage": "UIX/3"
+  },
+  "apps/desktop/src/panels/review/ReviewFiles.tsx": {
+    "count": 3,
+    "stage": "UIX/5"
   }
 }
