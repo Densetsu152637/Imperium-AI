@@ -34,7 +34,7 @@ type Placed = { position: number; setSize: number };
 
 /** The row kinds: a root, an entry of a folder, or a line that says how a folder's listing went. */
 export type Row = Placed & (
-  | { kind: "root"; key: string; level: 1; root: FileRoot; expanded: boolean; label: string; parent: null }
+  | { kind: "root"; key: string; level: 1; root: FileRoot; expanded: boolean; label: string; marked: boolean; parent: null }
   | {
       kind: "entry";
       key: string;
@@ -122,7 +122,8 @@ export function treeRows(roots: readonly FileRoot[], expanded: ReadonlySet<strin
   for (const root of roots) {
     const key = nodeKey(root.index, "");
     const open = expanded.has(key);
-    rows.push({ kind: "root", key, level: 1, root, expanded: open, label: visibleName(root.label), parent: null, ...place });
+    const label = visibleName(root.label);
+    rows.push({ kind: "root", key, level: 1, root, expanded: open, label, marked: label !== root.label, parent: null, ...place });
     if (open) children(root.index, "", 2, key);
   }
   // Each row's place among its siblings: those with the same parent.
@@ -134,6 +135,21 @@ export function treeRows(roots: readonly FileRoot[], expanded: ReadonlySet<strin
     seen.set(row.parent, position);
     return { ...row, position, setSize: sizes.get(row.parent) ?? 1 };
   });
+}
+
+/**
+ * The row the keyboard stays on when `focused` is no longer drawn (a relist or Show ignored took
+ * it away): the nearest row before it that is still there, else the first row.
+ */
+export function nearestRow(before: readonly Row[], rows: readonly Row[], focused: string | null): string | null {
+  if (focused !== null && rows.some((row) => row.key === focused)) return focused;
+  const shown = new Set(rows.map((row) => row.key));
+  const at = before.findIndex((row) => row.key === focused);
+  for (let index = at - 1; index >= 0; index -= 1) {
+    const key = before[index]!.key;
+    if (shown.has(key)) return key;
+  }
+  return rows[0]?.key ?? null;
 }
 
 /** What a key does on the focused row. */

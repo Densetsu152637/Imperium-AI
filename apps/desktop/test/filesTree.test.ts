@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 import type { FileEntry, FileRoot } from "@imperium/protocol";
 
-import { entryMarks, foldersToRelist, inside, keyAction, nodeKey, parentPath, sortEntries, treeRows, type Listing, type Row } from "../src/files/tree.ts";
+import { entryMarks, foldersToRelist, inside, keyAction, nearestRow, nodeKey, parentPath, sortEntries, treeRows, type Listing, type Row } from "../src/files/tree.ts";
 
 const ROOTS: FileRoot[] = [
   { index: 0, label: "demo", path: "/work/demo", kind: "folder" },
@@ -156,4 +156,27 @@ test("inside, parentPath, and which listed folders a finished edit lists again",
   assert.deepEqual(foldersToRelist(ROOTS, listings, ["C:\\wt\\one\\lib\\x.rs"]), ["1:lib"]);
   assert.deepEqual(foldersToRelist(ROOTS, listings, ["./top.txt"]), ["0:"]);
   assert.deepEqual(foldersToRelist(ROOTS, listings, ["/elsewhere/deep/x"]), [], "a folder not listed is listed when it is opened");
+});
+
+test("a root named with a hidden character is written out and marked", () => {
+  const [root] = treeRows([{ index: 0, label: "demo‮txt", path: "/w", kind: "folder" }], new Set(), new Map());
+  assert.ok(root?.kind === "root");
+  assert.equal(root.label, "demo‹U+202E›txt");
+  assert.equal(root.marked, true);
+  const [plain] = treeRows(ROOTS.slice(0, 1), new Set(), new Map());
+  assert.ok(plain?.kind === "root" && !plain.marked);
+});
+
+test("when the focused row goes away, the keyboard stays on the nearest row before it", () => {
+  const expanded = new Set([nodeKey(0, ""), nodeKey(0, "target")]);
+  const listings = new Map<string, Listing>([
+    [nodeKey(0, ""), ok([entry("src", "folder"), entry("target", "folder", { ignored: true }), entry("a.txt")])],
+    [nodeKey(0, "target"), ok([entry("debug", "folder")])],
+  ]);
+  const before = treeRows(ROOTS, expanded, listings);
+  const after = treeRows(ROOTS, expanded, new Map([[nodeKey(0, ""), ok([entry("src", "folder"), entry("a.txt")])]]));
+  assert.equal(nearestRow(before, after, "0:target/debug"), "0:src");
+  assert.equal(nearestRow(before, after, "0:a.txt"), "0:a.txt", "a row still drawn keeps the keyboard");
+  assert.equal(nearestRow(before, after, "gone"), "0:", "an unknown row falls back to the first");
+  assert.equal(nearestRow(before, [], "0:src"), null);
 });

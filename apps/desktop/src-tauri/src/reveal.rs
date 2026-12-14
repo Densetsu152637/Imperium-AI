@@ -13,10 +13,11 @@
 //!    root index the daemon did not return is refused;
 //! 4. the path is joined to that root and resolved on disk: a file that is missing, or that a link
 //!    takes outside the root, is refused;
-//! 5. the daemon must place the joined path in the same root (`files.locate`), so only a path the
-//!    daemon itself judges inside the session's folders is shown.
+//! 5. the daemon must place the resolved path in the same root (`files.locate`), so only a path
+//!    the daemon itself judges inside the session's folders is shown.
 //!
-//! Then the opener shows it. No file is ever handed to an opener as the thing to open, and no
+//! Then the opener shows that resolved path, the one that was checked (not the joined one, so a
+//! folder swapped for a link after the check changes nothing). No file is ever handed to an opener as the thing to open, and no
 //! command line goes through a shell:
 //!
 //! - Windows: `SHOpenFolderAndSelectItems` (`imperium_ipc::reveal`), else `explorer.exe` with the
@@ -143,7 +144,10 @@ pub(crate) async fn resolve<D: Daemon>(
     if !real.starts_with(&real_root) {
         return Err("the path leads outside the session's folder".into());
     }
-    let Some(text) = joined.to_str() else {
+    // From here on only the path that was checked is used: a folder swapped for a link after the
+    // check cannot send the daemon or the opener somewhere else.
+    let real = plain_path(real);
+    let Some(text) = real.to_str() else {
         return Err("the path is not Unicode".into());
     };
     let located = daemon.locate(session, text).await.map_err(|error| {
@@ -152,7 +156,21 @@ pub(crate) async fn resolve<D: Daemon>(
     if located.root != root {
         return Err("imperium-core places the file in another folder of the session".into());
     }
-    Ok(joined)
+    Ok(real)
+}
+
+/// A canonical path as the file manager takes it: on Windows without the `\\?\` prefix that
+/// `canonicalize` adds (`\\?\UNC\server\share` becomes `\\server\share`), which Explorer does not
+/// read.
+fn plain_path(path: PathBuf) -> PathBuf {
+    if !cfg!(windows) {
+        return path;
+    }
+    match path.to_str() {
+        Some(text) if text.starts_with(r"\\?\UNC\") => PathBuf::from(format!(r"\\{}", &text[8..])),
+        Some(text) if text.starts_with(r"\\?\") => PathBuf::from(&text[4..]),
+        _ => path,
+    }
 }
 
 /// `path` as a `file://` URI, every byte but unreserved ones and `/` percent-encoded (so a comma,
@@ -541,7 +559,7 @@ mod tests {
         #[cfg(windows)]
         let made = std::os::windows::fs::symlink_dir(&target, &link);
         if made.is_err() {
-            // Windows without the privilege to make links: nothing to check here.
+            // Windows without the privilege to make links: the junction test covers it.
             return;
         }
         let opener = Recording::default();
@@ -554,6 +572,46 @@ mod tests {
         assert!(daemon.located.is_empty());
     }
 
+    /// A directory junction needs no privilege, so the escape is checked on every Windows machine.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_junction_that_leaves_the_root_is_refused_before_the_opener() {
+        let scratch = Scratch::new();
+        let target = scratch.0.join("outside");
+        let link = scratch.0.join("root").join("escape");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(link.join("secret.txt").exists());
+        let opener = Recording::default();
+        let mut daemon = fake(&scratch);
+        let refused = reveal(&mut daemon, &opener, 0, "escape/secret.txt")
+            .await
+            .unwrap_err();
+        assert!(refused.contains("outside"), "{refused}");
+        assert!(opener.calls.borrow().is_empty());
+        assert!(daemon.located.is_empty());
+    }
+
+    #[test]
+    fn the_checked_path_loses_only_the_verbatim_prefix() {
+        let plain = |text: &str| plain_path(PathBuf::from(text)).display().to_string();
+        if cfg!(windows) {
+            assert_eq!(plain(r"\\?\C:\Work\a.txt"), r"C:\Work\a.txt");
+            assert_eq!(
+                plain(r"\\?\UNC\server\share\a.txt"),
+                r"\\server\share\a.txt"
+            );
+            assert_eq!(plain(r"C:\Work\a.txt"), r"C:\Work\a.txt");
+        } else {
+            assert_eq!(plain("/work/a.txt"), "/work/a.txt");
+        }
+    }
+
     #[tokio::test]
     async fn an_accepted_file_is_shown_selected_and_never_opened() {
         let scratch = Scratch::new();
@@ -562,7 +620,11 @@ mod tests {
         reveal(&mut daemon, &opener, 0, "src/main.rs")
             .await
             .unwrap();
-        let file = scratch.0.join("root").join("src").join("main.rs");
+        // The path that was checked: resolved, and on Windows without the `\\?\` prefix.
+        let file = plain_path(
+            std::fs::canonicalize(scratch.0.join("root").join("src").join("main.rs")).unwrap(),
+        );
+        assert!(!file.to_string_lossy().starts_with(r"\\?\"));
         assert_eq!(daemon.located, [file.to_str().unwrap()]);
         let calls = opener.calls.borrow();
         if cfg!(target_os = "linux") {
@@ -584,7 +646,7 @@ mod tests {
         reveal(&mut fake(&scratch), &opener, 0, "src/main.rs")
             .await
             .unwrap();
-        let folder = scratch.0.join("root/src");
+        let folder = std::fs::canonicalize(scratch.0.join("root/src")).unwrap();
         let calls = opener.calls.borrow();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1], ("open_folder", folder.display().to_string()));

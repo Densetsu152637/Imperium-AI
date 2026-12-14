@@ -29,11 +29,22 @@ export function TreeView({
 }) {
   const { rows, focused } = tree;
   const moved = useRef(false);
+  /** The tree holds the keyboard; kept when the focused row is removed from under it. */
+  const holds = useRef(false);
+  const list = useRef<HTMLUListElement | null>(null);
 
   // The focus follows the row the keyboard moved to (not on a render the keyboard did not cause).
   useEffect(() => {
     if (!moved.current || focused === null) return;
     moved.current = false;
+    document.getElementById(rowId(idBase, focused))?.focus();
+  }, [focused, idBase, rows]);
+
+  // A relist that removed the focused row: the keyboard moves to the row that took its place.
+  useEffect(() => {
+    if (!holds.current || focused === null) return;
+    const active = document.activeElement;
+    if (active !== null && active !== document.body) return;
     document.getElementById(rowId(idBase, focused))?.focus();
   }, [focused, idBase, rows]);
 
@@ -81,7 +92,26 @@ export function TreeView({
   };
 
   return (
-    <ul ref={treeRef} role="tree" aria-label="Folders of the session" className="files-tree" onKeyDown={onKeyDown}>
+    <ul
+      ref={(element) => {
+        list.current = element;
+        if (typeof treeRef === "function") treeRef(element);
+        else if (treeRef) treeRef.current = element;
+      }}
+      role="tree"
+      aria-label="Folders of the session"
+      className="files-tree"
+      onKeyDown={onKeyDown}
+      onFocus={() => void (holds.current = true)}
+      onBlur={(event) => {
+        const left = event.target;
+        // Focus that moved elsewhere lets go; a row removed under the focus (focus fell to the page) does not.
+        window.setTimeout(() => {
+          if (list.current?.contains(document.activeElement)) return;
+          if (left.isConnected || (document.activeElement !== null && document.activeElement !== document.body)) holds.current = false;
+        }, 0);
+      }}
+    >
       {rows.map((row) => (
         <TreeRow
           key={row.key}
@@ -113,7 +143,7 @@ function TreeRow({ row, id, focused, selected, onClick, onFocus }: { row: Row; i
     );
   }
   const folder = row.kind === "root" || row.expandable;
-  const marks = row.kind === "entry" ? entryMarks(row) : [];
+  const marks = row.kind === "entry" ? entryMarks(row) : row.marked ? ["name has hidden characters"] : [];
   const Icon = row.kind === "root" ? (row.expanded ? FolderOpen : Folder) : row.entry === "folder" ? (row.expanded ? FolderOpen : Folder) : row.linkOutside ? Link2Off : row.entry === "link" ? Link2 : row.entry === "other" ? FileQuestion : File;
   const Chevron = row.expanded ? ChevronDown : ChevronRight;
   const unavailable = row.kind === "entry" && !folder && !row.openable;

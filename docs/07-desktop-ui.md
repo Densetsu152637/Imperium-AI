@@ -377,7 +377,7 @@ is read again when the connection returns.
   panel takes the request. `root` is an index from `files.roots`.
 - **Tree.** The session's folders (`files.roots`) are a tree above the viewer, the first root
   open. A folder is listed with `files.list` when it is first expanded (folders first, then by
-  name; at most 2,000 entries, and a cut listing says so and points to the search). Names are text,
+  name; at most 2,000 entries, and a cut listing says so and points to the search). Names (the roots' too) are text,
   with direction and zero-width characters written out as `‹U+XXXX›` and the row marked *name has
   hidden characters*. Marks are words beside the name: *ignored*, *link*, *link to outside the
   folder* (never followed or opened) and *special file* (not opened). *Show ignored files* in the
@@ -386,18 +386,23 @@ is read again when the connection returns.
   again on *Refresh* and for the folder of a file a finished `write_file` or `edit_file` names. The
   tree is the WAI-ARIA tree pattern: Up and Down move, Right expands or moves into a folder, Left
   collapses or moves to the parent, Home and End, Enter opens a file and moves the keyboard to the
-  viewer, Space opens it and stays in the tree; Escape in the viewer's text returns to the tree. The
+  viewer, Space opens it and stays in the tree; Escape in the viewer's text returns to the tree. A relist that removes the row the keyboard is on moves it to the nearest row before it. The
   open file's row is drawn selected.
 - **Reveal in folder.** In the ⋯ menu, for the open file, in the desktop app only. The webview
   names the session, the root index and the relative path; the app's own `reveal_file` command
-  (`src-tauri/src/reveal.rs`, callable only from the app's own page in its own windows) refuses a
-  path with `..`, `.`, an empty part, a drive or stream, or a control character, a root the daemon
-  did not return for the session (`files.roots`, asked on the app's local socket), a missing file,
-  and a path a link takes outside the root, and asks the daemon to place the path (`files.locate`)
-  before anything is shown. Then: Windows `SHOpenFolderAndSelectItems` (`imperium_ipc::reveal`),
-  else `explorer.exe /select,"<path>"`; macOS `open -R`; Linux the FileManager1 `ShowItems` D-Bus
-  call through `dbus-send`, else the parent folder with `xdg-open`. No file is handed to an opener
-  to open and nothing goes through a shell; a refusal is said beside the file name.
+  (`src-tauri/src/reveal.rs`, callable only from the app's own page in its own windows) refuses
+  while the app's environment holds a loader or WebView2 override (the same guard as plugin
+  approvals; start Imperium without it), and refuses a path with `..`, `.`, an empty part, a drive
+  or stream, or a control character, a root the daemon did not return for the session
+  (`files.roots`, asked on the app's local socket), a missing file, and a path a link takes outside
+  the root, and asks the daemon to place the path (`files.locate`) before anything is shown. The
+  path the daemon and the opener get is the resolved one that was checked, not the joined one, so
+  a folder swapped for a link along the way cannot redirect them; the openers take paths, so a
+  swap of the resolved path itself in the moment before it is shown remains possible (it only
+  shows a folder). Then: Windows `SHOpenFolderAndSelectItems` (`imperium_ipc::reveal`), else
+  `explorer.exe /select,"<path>"`; macOS `open -R`; Linux the FileManager1 `ShowItems` D-Bus call
+  through `dbus-send`, else the parent folder with `xdg-open`. No file is handed to an opener to
+  open and nothing goes through a shell; a refusal is said beside the file name.
 - **Viewer.** CodeMirror 6, read-only (`EditorState.readOnly` and `EditorView.editable` false), with
   line numbers, search (Ctrl+F, or *Find in file*), go to line (*Go to line*), selection and a
   language loaded on demand from `@codemirror/language-data`. The text is a document of text

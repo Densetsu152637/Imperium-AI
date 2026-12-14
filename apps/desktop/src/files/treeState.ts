@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FileRoot, FilesListResult } from "@imperium/protocol";
 
-import { foldersToRelist, inside, nodeKey, treeRows, type Listing, type Row } from "./tree.ts";
+import { foldersToRelist, inside, nearestRow, nodeKey, treeRows, type Listing, type Row } from "./tree.ts";
 
 export type TreeModel = {
   rows: Row[];
@@ -123,7 +123,13 @@ export function useTree({
   const rows = useMemo(() => treeRows(roots ?? [], expanded, listings), [roots, expanded, listings]);
 
   // The row the keyboard is on stays a row on screen: a collapsed folder's child hands it to the folder.
-  const focusedRow = focused !== null && rows.some((row) => row.key === focused) ? focused : (rows[0]?.key ?? null);
+  // A row that went away hands the keyboard to the nearest one still drawn, and that row is kept.
+  const drawn = useRef<Row[]>([]);
+  const focusedRow = useMemo(() => nearestRow(drawn.current, rows, focused), [rows, focused]);
+  useEffect(() => {
+    drawn.current = rows;
+    if (focusedRow !== focused) setFocused(focusedRow);
+  }, [rows, focusedRow, focused]);
 
   return {
     rows,
