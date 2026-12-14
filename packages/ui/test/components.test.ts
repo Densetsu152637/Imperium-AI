@@ -45,6 +45,9 @@ test("a badge's title is in the page as hidden text and a tooltip, never a nativ
   assert.ok(!html.includes("title="));
   assert.match(html, /class="badge tone-neutral" tabindex="0">x<span class="visually-hidden"> \(More about it\)<\/span>/);
   assert.ok(!render(ui.Badge, { children: "x" }).includes("tabindex"));
+  // A title that repeats the badge's words ("Idle" on "Idle") is dropped: no "Idle (Idle)".
+  const same = render(ui.Badge, { title: "Idle", children: [createElement("span", { key: "m", "aria-hidden": "true" }, "○"), " Idle "] });
+  assert.ok(!same.includes("visually-hidden") && !same.includes("tabindex") && !same.includes("tooltip-anchor"));
   // Inside a button it is no second tab stop; its text joins the button's name.
   const inside = render(ui.Badge, { title: "More about it", focusable: false, children: "x" });
   assert.ok(!inside.includes("tabindex"));

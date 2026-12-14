@@ -1,8 +1,9 @@
 // The one place transient messages appear: a stack of toasts in the window's corner, for a failed
 // action that has no place of its own (a send refused, an export that failed, an automation that
 // broke) and for a confirmation that needs no answer. Each toast is a `Notice`. A failure is
-// `role="alert"` and stays until dismissed, as the browser alert it replaces did; the rest are
-// announced by the list, a polite live region that is in the page before anything arrives, and
+// `role="alert"` in a list of its own and stays until dismissed, as the browser alert it replaces
+// did; the rest are announced by their list, a polite live region in the page before anything
+// arrives, and
 // leave by themselves after their time, which stops while the pointer is on one or focus is in it
 // (WCAG 2.2.1). A toast may offer one action (Retry, Open settings). Text only, never markup.
 
@@ -49,10 +50,20 @@ export function ToastHost({
 }) {
   return (
     <section className={`toast-host${className ? ` ${className}` : ""}`} aria-label={label} style={style}>
+      {/* Failures announce themselves (role="alert"), so they sit outside the polite region. */}
+      <div className="toast-list toast-alerts">
+        {toasts
+          .filter((toast) => toast.tone === "danger")
+          .map((toast) => (
+            <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} />
+          ))}
+      </div>
       <div className="toast-list" aria-live="polite" aria-relevant="additions text">
-        {toasts.map((toast) => (
-          <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} />
-        ))}
+        {toasts
+          .filter((toast) => toast.tone !== "danger")
+          .map((toast) => (
+            <ToastItem key={toast.id} toast={toast} onDismiss={onDismiss} />
+          ))}
       </div>
       {children}
     </section>

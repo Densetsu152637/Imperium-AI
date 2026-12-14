@@ -5,11 +5,19 @@
 // and a tap. The badge joins the Tab order unless it sits in a control (`focusable={false}`).
 
 import type { LucideIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { Children, type ReactNode } from "react";
 
 import { Tooltip } from "./Tooltip.tsx";
 
 export type BadgeTone = "neutral" | "accent" | "ok" | "warn" | "danger";
+
+/** The badge's own words: its text children, without the icons and marks beside them. */
+export function badgeText(children: ReactNode): string {
+  return Children.toArray(children)
+    .filter((child) => typeof child === "string" || typeof child === "number")
+    .join("")
+    .trim();
+}
 
 export function Badge({
   tone = "neutral",
@@ -32,6 +40,8 @@ export function Badge({
   className?: string;
   children: ReactNode;
 }) {
+  // A title that only repeats the badge's words adds nothing: no hidden text, no tooltip.
+  if (title !== undefined && title.trim() === badgeText(children)) title = undefined;
   const badge = (
     <span
       className={`badge tone-${tone}${className ? ` ${className}` : ""}`}

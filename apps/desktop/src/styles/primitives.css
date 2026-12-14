@@ -911,9 +911,12 @@ input[type="checkbox"]:disabled {
   gap: var(--sp-2);
 }
 
-/* No toasts: take no room, so the downloads card sits at the corner without a gap above it. */
+/* No toasts: take no room, so the downloads card sits at the corner without a gap above it. The
+   list stays rendered (no display: none), so the polite live region exists before a toast arrives. */
 .toast-list:empty {
-  display: none;
+  height: 0;
+  margin-top: calc(-1 * var(--sp-2));
+  overflow: hidden;
 }
 
 .toast-list > .toast,

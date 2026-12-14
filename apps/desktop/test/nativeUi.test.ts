@@ -52,8 +52,9 @@ test("the scan finds the blocking dialogs, and not a hook named confirm", () => 
  * Native dialogs still called, each with the stage of the UI plan that replaces it; a file may only
  * lose them. A browser build has no native file picker, so it asks for a path with window.prompt.
  */
+// `daemon/` is in none of the plan's path sub-areas, so its exception falls to the close-out stage.
 const KNOWN_DIALOGS: Record<string, { count: number; stage: string; what: string }> = {
-  "apps/desktop/src/daemon/connection.ts": { count: 2, stage: "UIX/3", what: "pickFolder and pickFile ask for a path with window.prompt in a browser build" },
+  "apps/desktop/src/daemon/connection.ts": { count: 2, stage: "UIX/8", what: "pickFolder and pickFile ask for a path with window.prompt in a browser build" },
 };
 
 test("no source calls window.alert, window.confirm or window.prompt (the known ones only shrink)", () => {
