@@ -18,6 +18,9 @@ default labels). Anything else fails, including format(), toJSON, `vars` and `ne
 lists. Last, `self-hosted` or a local label anywhere else in the parsed workflow (env, outputs,
 inputs, an unused matrix axis, `with:` of a reusable workflow) fails.
 
+A job-level `uses:` must name a workflow of this repository (`./...`), whose own file is checked
+here too, and a duplicate mapping key anywhere fails the parse.
+
 Run by ci.yml's `workflows` job (needs PyYAML, which the hosted images have); tested by
 test-check-runner-routing.sh.
 
@@ -41,6 +44,19 @@ LOCAL_QUOTED = re.compile(r"'(?:imperium-local|imperium-local-linux)'")
 HOSTED_QUOTED = re.compile(r"'((?:ubuntu|windows|macos)-[A-Za-z0-9.-]+)'")
 MATRIX_REF = re.compile(r"matrix\.([A-Za-z_][A-Za-z0-9_-]*)")
 SELF_HOSTED = re.compile(r"self-hosted|^\s*imperium-local(?:-linux)?\s*$|[\"']\s*imperium-local(?:-linux)?\s*[\"']", re.I)
+
+
+class UniqueKeyLoader(yaml.SafeLoader):
+    """SafeLoader that rejects a duplicate mapping key anywhere (PyYAML would keep the last)."""
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if key in seen:
+                raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
+            seen.add(key)
+        return super().construct_mapping(node, deep)
 
 
 def matrix_values(job, axis):
@@ -116,12 +132,17 @@ def walk(node, path=()):
 def check(path):
     bad = []
     try:
-        doc = yaml.safe_load(open(path, encoding="utf-8"))
+        doc = yaml.load(open(path, encoding="utf-8"), Loader=UniqueKeyLoader)
     except Exception as e:  # unparsable: GitHub would reject it too, but do not guess
         return [f"{path}: cannot parse: {e}"]
     jobs = (doc or {}).get("jobs") or {}
     allowed = set()
     for name, job in jobs.items():
+        if isinstance(job, dict) and "uses" in job:
+            # A called workflow has its own runs-on, out of sight here: only this repository's.
+            if not (isinstance(job["uses"], str) and job["uses"].startswith("./")):
+                bad.append(f"{path}: job {name}: uses {job['uses']!r} is not a workflow of this repository (./...)")
+            continue
         if not isinstance(job, dict) or "runs-on" not in job:
             continue
         axes = classify(job, job["runs-on"])

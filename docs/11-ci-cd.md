@@ -200,7 +200,9 @@ local or hosted labels, which is how matrix jobs give their Windows leg `runner:
 and F is a quoted hosted label or a hosted `matrix.X`, with no other `||`, `&&` or function.
 Anything else fails: lists, default labels such as `windows` or `Linux`, `format()`, `toJSON`, and
 `vars` or `needs` outputs. It also fails when `self-hosted` or a local label appears anywhere else
-in a workflow (env, outputs, inputs, `with:` of a reusable workflow, an unused matrix axis). The
+in a workflow (env, outputs, inputs, `with:` of a reusable workflow, an unused matrix axis). A
+job-level `uses:` must name a workflow of this repository (`./...`), whose own file is checked too,
+and a duplicate mapping key anywhere fails the parse. The
 runners carry only the custom labels (they are registered without the default ones), so no label a
 job could name by accident reaches them. `scripts/ci/test-check-runner-routing.sh` runs each bypass
 found so far (weakened guards, a label in the fallback or an inner `||`, a quoted `#`, default and

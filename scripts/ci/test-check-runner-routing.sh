@@ -76,6 +76,47 @@ expect_fail "a matrix value that is an expression" '${{ matrix.os }}' "    strat
 expect_fail "a self-hosted label in env" "ubuntu-latest" "    env:" "      R: self-hosted"
 expect_fail "a local label in a reusable workflow input" "ubuntu-latest" "    with:" "      runner: imperium-local"
 
+# A reusable workflow of another repository has a runs-on this guard cannot see.
+printf 'jobs:
+  a:
+    uses: someone/else/.github/workflows/x.yml@main
+' > "$dir/w.yml"
+if python3 "$check" "$dir/w.yml" > /dev/null 2>&1; then
+  echo "FAILED: a remote reusable workflow was not caught" >&2
+  exit 1
+fi
+echo "ok: a remote reusable workflow is caught"
+printf 'jobs:
+  a:
+    uses: ./.github/workflows/x.yml
+' > "$dir/w.yml"
+python3 "$check" "$dir/w.yml" > /dev/null || { echo "FAILED: a local reusable workflow was rejected" >&2; exit 1; }
+echo "ok: a local reusable workflow passes"
+# A duplicate key would make PyYAML keep the last one.
+printf 'jobs:
+  a:
+    runs-on: %s
+    runs-on: ubuntu-latest
+    steps: []
+' "\${{ $guard && $local_json || 'ubuntu-latest' }}" > "$dir/w.yml"
+if python3 "$check" "$dir/w.yml" > /dev/null 2>&1; then
+  echo "FAILED: a duplicate runs-on was not caught" >&2
+  exit 1
+fi
+echo "ok: a duplicate runs-on is caught"
+printf 'jobs:
+  a:
+    runs-on: ubuntu-latest
+    env: {A: 1}
+    env: {B: 2}
+    steps: []
+' > "$dir/w.yml"
+if python3 "$check" "$dir/w.yml" > /dev/null 2>&1; then
+  echo "FAILED: a duplicate key was not caught" >&2
+  exit 1
+fi
+echo "ok: a duplicate key elsewhere is caught"
+
 # The .yaml extension is scanned by the default glob.
 mkdir -p "$dir/repo/.github/workflows"
 printf 'jobs:\n  a:\n    runs-on: [self-hosted]\n    steps: []\n' > "$dir/repo/.github/workflows/bad.yaml"
