@@ -36,12 +36,8 @@ fn is_subagent(body: &Value) -> bool {
         .is_some_and(|system| system.starts_with("You are an Imperium subagent"))
 }
 
-/// A subagent's final message: a valid block carrying one lesson.
-fn report() -> String {
-    report_of(1)
-}
-
-/// [`report`] carrying `count` lessons with distinct triggers.
+/// A subagent's final message: a valid block carrying `count` lessons (one keeps the plain
+/// trigger; more get distinct ones).
 fn report_of(count: usize) -> String {
     let lessons: Vec<Value> = (0..count)
         .map(|n| {
