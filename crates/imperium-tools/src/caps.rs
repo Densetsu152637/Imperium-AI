@@ -1441,14 +1441,22 @@ pub(crate) async fn run_with(
     container: Option<ContainerGuard>,
 ) -> Result<CappedOutput, ToolError> {
     let mut capped = Capped::spawn(command, spec, stdin.is_some(), container)?;
-    if let (Some(bytes), Some(mut pipe)) = (stdin, capped.stdin.take()) {
-        // A command that exits without reading its input is not an error.
-        let _ = pipe.write_all(bytes).await;
-        drop(pipe);
-    }
+    let input = capped.stdin.take();
+    // The readers run before anything is written: a command that answers while it still reads
+    // (`git hash-object --stdin-paths`) would otherwise fill its output pipe and stop reading.
     let out = Reader::start(capped.stdout.take());
     let err = Reader::start(capped.stderr.take());
-    let outcome = match tokio::time::timeout(timeout, capped.wait()).await {
+    let write = async {
+        if let (Some(bytes), Some(mut pipe)) = (stdin, input) {
+            // A command that exits without reading its input is not an error. The pipe is
+            // dropped after the write, so the command sees the end of its input.
+            let _ = pipe.write_all(bytes).await;
+            drop(pipe);
+        }
+    };
+    // Writing and waiting are both inside the timeout.
+    let waiting = async { tokio::join!(write, capped.wait()).1 };
+    let outcome = match tokio::time::timeout(timeout, waiting).await {
         Ok(outcome) => outcome,
         Err(_) => {
             // The whole tree, and a container's guard then removes the container.
@@ -1913,5 +1921,87 @@ mod tests {
         assert!(String::from_utf8_lossy(&output.stdout).contains("hi"));
         assert!(output.limited.is_none());
         assert!(output.leftovers.is_empty());
+    }
+
+    /// Not a test: the child of the tests below (this test binary run again). It copies its
+    /// input to its output as it reads (`IMPERIUM_TEST_ECHO=echo`), or never reads and sleeps
+    /// (`=sleep`).
+    #[test]
+    fn echo_child() {
+        use std::io::{Read as _, Write as _};
+        match std::env::var("IMPERIUM_TEST_ECHO").as_deref() {
+            Ok("echo") => {
+                let mut input = std::io::stdin().lock();
+                let mut output = std::io::stdout().lock();
+                let mut chunk = [0_u8; 8192];
+                while let Ok(read) = input.read(&mut chunk) {
+                    if read == 0 {
+                        break;
+                    }
+                    output.write_all(&chunk[..read]).unwrap();
+                    output.flush().unwrap();
+                }
+            }
+            Ok("sleep") => std::thread::sleep(Duration::from_secs(60)),
+            _ => {}
+        }
+    }
+
+    fn echo_command(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "caps::tests::echo_child", "--nocapture"])
+            .env("IMPERIUM_TEST_ECHO", mode);
+        command
+    }
+
+    #[tokio::test]
+    async fn a_command_that_answers_as_it_reads_does_not_stall_on_a_large_input() {
+        let scope = CapScope::default();
+        let spec = RunSpec::new(CapClass::Command, "echo", &scope, None);
+        let input = vec![b'x'; 1 << 20];
+        let output = tokio::time::timeout(
+            Duration::from_secs(60),
+            run_with(
+                echo_command("echo"),
+                spec,
+                Some(&input),
+                Duration::from_secs(60),
+                None,
+            ),
+        )
+        .await
+        .expect("the write and the reads proceed together")
+        .unwrap();
+        assert_eq!(output.code, Some(0));
+        assert!(
+            output.stdout.len() >= input.len(),
+            "{}",
+            output.stdout.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_timeout_holds_while_the_input_is_still_being_written() {
+        let scope = CapScope::default();
+        let spec = RunSpec::new(CapClass::Command, "sleep", &scope, None);
+        // More than a pipe holds, to a child that never reads.
+        let input = vec![b'x'; 8 << 20];
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            Duration::from_secs(30),
+            run_with(
+                echo_command("sleep"),
+                spec,
+                Some(&input),
+                Duration::from_secs(1),
+                None,
+            ),
+        )
+        .await
+        .expect("the timeout applies to the write too")
+        .unwrap_err();
+        assert!(matches!(error, ToolError::Timeout(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 }

@@ -2434,7 +2434,7 @@ reported, not applied.
   `.mcp.json` is never read and is reported as ignored. A call in flight when a cap stops the
   server fails with the cap's own text (taken from the process the call talked to, even when
   another call has started the server again meanwhile); the next call starts the server again,
-  at most three times in 10 minutes. The third stop inside the window is the last: the server
+  at most three times in 10 minutes. The stop after the third restart is the last: the server
   then stays failed, for good and not for another window, until the session starts it again. A
   start a cap stopped is reported as `failed: memory limit ...` in the failures of connecting;
   `mcp.list` does not show a running server's runtime status yet. A command hook runs in a unit

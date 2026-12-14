@@ -109,8 +109,15 @@ async fn run_unit(
     if let Some(text) = done.limited {
         return Err(io::Error::other(text));
     }
+    // No exit code and no cap: it was stopped (or ended by a signal). That is not an exit status:
+    // the caller reads status 1 as an answer ("conflicts"), never as "did not finish".
+    let Some(code) = done.code else {
+        return Err(io::Error::other(
+            "the helper was stopped before it finished",
+        ));
+    };
     Ok(Output {
-        status: exit_status(done.code),
+        status: exit_status(code),
         stdout: done.stdout,
         stderr: done.stderr,
     })
@@ -120,18 +127,18 @@ fn into_io(error: ToolError) -> io::Error {
     io::Error::other(error.to_string())
 }
 
-/// An exit status with `code` (`None`: it ended by a signal, reported as a failure).
-fn exit_status(code: Option<i32>) -> std::process::ExitStatus {
+/// An exit status with `code`.
+fn exit_status(code: i32) -> std::process::ExitStatus {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
-        // Normal exits are the code in the second byte; a signal is the low bits.
-        std::process::ExitStatus::from_raw(code.map_or(9, |code| (code & 0xff) << 8))
+        // Normal exits are the code in the second byte.
+        std::process::ExitStatus::from_raw((code & 0xff) << 8)
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::ExitStatusExt as _;
-        std::process::ExitStatus::from_raw(code.map_or(1, |code| code.cast_unsigned()))
+        std::process::ExitStatus::from_raw(code.cast_unsigned())
     }
 }
 
