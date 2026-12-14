@@ -312,7 +312,8 @@ test("main.rs seeds every first-paint key boot.js reads from the saved settings,
   const list = (name: string) => [...(new RegExp(`const ${name}: \\[&str; \\d+\\] = \\[([^\\]]*)\\]`).exec(mainRs)?.[1] ?? "").matchAll(/"([\w-]+)"/g)].map((match) => match[1]);
   assert.deepEqual(list("DARK_PALETTES"), Object.keys(DARK_PALETTES));
   assert.deepEqual(list("LIGHT_PALETTES"), Object.keys(LIGHT_PALETTES));
-  assert.ok(mainRs.includes("known_palette(\n                            &DARK_PALETTES,") && mainRs.includes("known_palette(\n                            &LIGHT_PALETTES,"));
+  assert.match(mainRs, /dark: known_palette\(\s*&DARK_PALETTES,/);
+  assert.match(mainRs, /light: known_palette\(\s*&LIGHT_PALETTES,/);
   // The window is created transparent so the effect can show, and painted solid before it is shown.
   const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
   assert.equal(config.app.windows[0].transparent, true);

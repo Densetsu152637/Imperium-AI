@@ -109,6 +109,64 @@ pub(crate) fn paint_background(window: &tauri::WebviewWindow) {
     let _ = window.set_background_color(Some(background(light, palette.as_deref())));
 }
 
+/// What the saved settings say the first paint should wear. Palettes are mapped to the names
+/// this version knows before they go anywhere.
+fn saved_first_paint() -> FirstPaint {
+    FirstPaint {
+        theme: store::saved_theme(),
+        dark: known_palette(
+            &DARK_PALETTES,
+            store::saved_palette("darkPalette").as_deref(),
+        ),
+        light: known_palette(
+            &LIGHT_PALETTES,
+            store::saved_palette("lightPalette").as_deref(),
+        ),
+        window: store::saved_fraction("windowTransparency"),
+        glass: store::saved_fraction("glassTransparency"),
+    }
+}
+
+/// Opens the configured windows. They are made here rather than from the configuration, so the
+/// login run never shows one.
+fn open_windows(app: &tauri::App) -> tauri::Result<()> {
+    for window in &app.config().app.windows {
+        // Built hidden and shown once its native background matches the theme, so
+        // the system's white never shows before the interface paints.
+        let mut builder =
+            tauri::WebviewWindowBuilder::from_config(app.handle(), window)?.visible(false);
+        // With nothing remembered in the webview (first launch after an upgrade,
+        // cleared data) the saved look is handed to boot.js before the first paint.
+        builder = builder.initialization_script(seed_script(&saved_first_paint()));
+        let built = builder.build()?;
+        paint_background(&built);
+        built.show()?;
+        // Once, after the first show: the OS then gives the window keyboard focus, so
+        // shortcuts (Ctrl+,) work without a click first. Best effort.
+        let _ = built.set_focus();
+    }
+    Ok(())
+}
+
+/// A window's events: closing detaches it from its terminals, and closing the main window quits.
+fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    // A window that closes detaches from its terminals.
+    if matches!(event, tauri::WindowEvent::Destroyed) {
+        terminal::window_closed(window.app_handle(), window.label());
+    }
+    // Closing the main window quits the app, taking any detached panel windows with it
+    // (they are not docked, so they reopen at the next start). Exiting here runs the
+    // `RunEvent::Exit` handling below.
+    if window.label() == "main"
+        && matches!(
+            event,
+            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+        )
+    {
+        window.app_handle().exit(0);
+    }
+}
+
 /// The app's configuration, capabilities and assets. The one place `generate_context!` is
 /// expanded: each expansion embeds the Info.plist on macOS, so a second one (a test's) would
 /// define its symbol twice and fail to link.
@@ -147,58 +205,13 @@ fn main() {
             mod_frames::serve(context.app_handle(), request)
         })
         .setup(move |app| {
-            // The window is made here rather than from the configuration, so the login run
-            // never shows one.
             if !background {
-                for window in &app.config().app.windows {
-                    // Built hidden and shown once its native background matches the theme, so
-                    // the system's white never shows before the interface paints.
-                    let mut builder =
-                        tauri::WebviewWindowBuilder::from_config(app.handle(), window)?
-                            .visible(false);
-                    // With nothing remembered in the webview (first launch after an upgrade,
-                    // cleared data) the saved look is handed to boot.js before the first paint.
-                    builder = builder.initialization_script(seed_script(&FirstPaint {
-                        theme: store::saved_theme(),
-                        dark: known_palette(
-                            &DARK_PALETTES,
-                            store::saved_palette("darkPalette").as_deref(),
-                        ),
-                        light: known_palette(
-                            &LIGHT_PALETTES,
-                            store::saved_palette("lightPalette").as_deref(),
-                        ),
-                        window: store::saved_fraction("windowTransparency"),
-                        glass: store::saved_fraction("glassTransparency"),
-                    }));
-                    let built = builder.build()?;
-                    paint_background(&built);
-                    built.show()?;
-                    // Once, after the first show: the OS then gives the window keyboard focus, so
-                    // shortcuts (Ctrl+,) work without a click first. Best effort.
-                    let _ = built.set_focus();
-                }
+                open_windows(app)?;
             }
             update::setup(app.handle());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // A window that closes detaches from its terminals.
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                terminal::window_closed(window.app_handle(), window.label());
-            }
-            // Closing the main window quits the app, taking any detached panel windows with it
-            // (they are not docked, so they reopen at the next start). Exiting here runs the
-            // `RunEvent::Exit` handling below.
-            if window.label() == "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-                )
-            {
-                window.app_handle().exit(0);
-            }
-        })
+        .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             browser::open_external,
             daemon::daemon_endpoint,
