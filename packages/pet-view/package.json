@@ -1,0 +1,20 @@
+{
+  "name": "@imperium/pet-view",
+  "version": "0.1.0",
+  "description": "Drawing and timing for the daemon's pet: the frame clock, strip cropping, a bounded strip cache and the reduced-motion rule, with no DOM, Tauri or daemon dependency",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "devDependencies": {
+    "@imperium/protocol": "workspace:*",
+    "@types/node": "26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
