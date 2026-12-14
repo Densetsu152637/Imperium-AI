@@ -386,6 +386,19 @@ Losing the key means installed apps can no longer update, so keep a copy outside
   An update over an existing install also replaces the bundled `mods`, `pets` and `policy` folders
   whole and removes the pre-rename `imperiumd.exe`, so nothing an older version shipped lingers;
   the user's settings and data are left alone.
+  Every shipped binary is replaced, including one a running process holds open: an MCP client
+  that started `imperium mcp-serve` from the install folder keeps the old `imperium.exe` open, so
+  over an existing install the hooks first rename all three sidecars aside (`<name>.exe.stale`, or
+  `.stale1` and so on) and the installer then writes the new ones. If any cannot be renamed the
+  ones already moved are put back and the install aborts with a message, so the app is never left
+  without its daemon. Stale copies are deleted once the files are freed, at the next install, at
+  uninstall or on reboot. After the copy the hooks verify that each sidecar exists; the check is
+  existence-based (the old file was moved aside before the copy, so a file there is the new
+  build, not a version comparison) and warns when a running process still holds an old copy.
+  **MCP clients must reconnect (restart their `imperium mcp-serve`) after an update** to get the
+  new tool set.
+  `scripts/ci/check-nsis-hooks.sh` (tested by `test-check-nsis-hooks.sh` in CI) fails when a
+  sidecar in `build-desktop.sh` is missing from the hooks.
   On Windows the CLI is in the install folder; on Linux the deb puts it on `PATH`.
 - Linux builds use Ubuntu 22.04 for an older glibc baseline.
 - The deb and rpm install polkit's action for plugin approvals' presence check

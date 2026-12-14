@@ -371,6 +371,10 @@ impl DaemonState {
         if let Some(environment) = &placement.environment_id {
             self.remove_session_scratch(environment, id);
         }
+        // Its Ratio key and its agents' store heads leave the secret store (only the root agent
+        // runs a harness so far), and the harness it pinned is forgotten.
+        crate::ratio_state::forget_session(self.secrets().as_ref(), id, &["root"]);
+        self.set_session_harness_info(id, None);
         // Its agents' kept state goes with it.
         let agents = imperium_engine::agents_dir(&sessions.join(format!("{id}.jsonl")));
         if agents.exists()
@@ -752,6 +756,10 @@ impl DaemonState {
                 .then_some(true),
             created_at: created_at(&self.journal_path(session.id())),
             reaches_further: self.session_reaches_further(session.id()),
+            harness: Some(
+                self.session_harness_info(session.id())
+                    .unwrap_or_else(imperium_protocol::methods::HarnessInfo::native),
+            ),
             title: placement
                 .title
                 .unwrap_or_else(|| titles::from_first_message(&session.title())),

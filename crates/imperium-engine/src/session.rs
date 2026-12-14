@@ -166,6 +166,12 @@ enum Command {
     },
     /// Compact the root agent's conversation now.
     Compact { reply: FitReply },
+    /// Run the root agent's next turns as this Ratio harness (`None`: the native loop).
+    /// Refused while a turn runs.
+    SetHarness {
+        harness: Option<Arc<crate::ratio::Harness>>,
+        reply: oneshot::Sender<Result<(), SwitchError>>,
+    },
     Answer {
         request_id: u64,
         answers: Vec<String>,
@@ -443,6 +449,23 @@ impl Session {
                 model: Box::new(model),
                 reply,
             })
+            .map_err(|_| SwitchError::Closed)?;
+        answer.await.map_err(|_| SwitchError::Closed)?
+    }
+
+    /// Runs the root agent's next turns as `harness` (`None`: the native loop). Refused with
+    /// [`SwitchError::Busy`] while a turn runs: a switch takes effect at a turn boundary.
+    ///
+    /// # Errors
+    ///
+    /// While a turn runs, or once the session has ended.
+    pub async fn set_harness(
+        &self,
+        harness: Option<Arc<crate::ratio::Harness>>,
+    ) -> Result<(), SwitchError> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::SetHarness { harness, reply })
             .map_err(|_| SwitchError::Closed)?;
         answer.await.map_err(|_| SwitchError::Closed)?
     }
@@ -1090,8 +1113,9 @@ pub(crate) struct Shared {
     pub knowledge: crate::knowledge::Knowledge,
     /// Answers subagents from recordings (an evaluation harness), when set.
     pub replay: Option<Arc<dyn crate::SubagentReplay>>,
-    /// The Ratio harness the root agent's turns run, when set.
-    pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    /// The Ratio harness the root agent's turns run, when set; replaced only between turns
+    /// (`Session::set_harness`).
+    pub ratio_harness: Mutex<Option<Arc<crate::ratio::Harness>>>,
     /// Starts the programs of `run_script`; `None` when code mode is not available.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     /// Held by every read of a parallel run before it reads (tests only).
@@ -1353,7 +1377,7 @@ async fn run(
         effort,
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
         replay,
-        ratio_harness,
+        ratio_harness: Mutex::new(ratio_harness),
         script,
         #[cfg(feature = "testing")]
         read_gate,
@@ -1370,7 +1394,7 @@ async fn run(
         .hook(
             HookEvent::SessionStart,
             None,
-            json!({"session_id": config.id, "project_dir": shared.workspace.root_display()}),
+            json!({"session_id": config.id, "project_dir": shared.workspace.root_display(), "harness": harness_name(&shared)}),
         )
         .await;
     let mut root = match config.model {
@@ -1486,6 +1510,11 @@ async fn run(
                 }
                 // Between turns: the switch applies from the next one, which loads the model
                 // and fits the conversation to it; nothing is loaded now.
+                Some(Command::SetHarness { harness, reply }) => {
+                    *lock(&shared.ratio_harness) = harness;
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
                 Some(Command::SetModel {
                     model: target,
                     reply,
@@ -1565,7 +1594,7 @@ async fn run(
             &shared.workspace,
             HookEvent::TurnStart,
             None,
-            json!({"session_id": config.id, "prompt": text}),
+            json!({"session_id": config.id, "prompt": text, "harness": harness_name(&shared)}),
         );
         if root.fit_pending() {
             // The first turn on a model switched to: measure the conversation with it (loading
@@ -1681,7 +1710,7 @@ async fn run(
             &shared.workspace,
             HookEvent::TurnEnd,
             None,
-            json!({"session_id": config.id}),
+            json!({"session_id": config.id, "harness": harness_name(&shared)}),
         );
         if !handles_open {
             return session_ended(&shared, &config.id, "closed");
@@ -1728,6 +1757,9 @@ fn serve_busy(
         // Never while busy: the conversation is in use. Answered at once, so a picker never
         // waits on a turn (or the model call before it) that is stuck.
         Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
+            let _ = reply.send(Err(SwitchError::Busy));
+        }
+        Some(Command::SetHarness { reply, .. }) => {
             let _ = reply.send(Err(SwitchError::Busy));
         }
         Some(Command::RunTool(run)) => bridge.finish(
@@ -1831,6 +1863,9 @@ async fn run_bridged_calls(
                         Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
                             let _ = reply.send(Err(SwitchError::Busy));
                         }
+                        Some(Command::SetHarness { reply, .. }) => {
+                            let _ = reply.send(Err(SwitchError::Busy));
+                        }
                         // Every handle is gone: nobody can answer, so deny what is pending.
                         None => {
                             open = false;
@@ -1847,6 +1882,14 @@ async fn run_bridged_calls(
     open
 }
 
+/// What the root agent runs, for hooks' `harness` field: `native` or the pinned package's
+/// qualified name.
+fn harness_name(shared: &Shared) -> String {
+    lock(&shared.ratio_harness)
+        .as_ref()
+        .map_or_else(|| "native".to_owned(), |h| h.program.name.clone())
+}
+
 /// Starts the `session.end` hooks as the session's task finishes: `reason` is `closed` (every
 /// handle was dropped) or `stopped`. They run detached, so ending never waits for them.
 fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
@@ -1855,7 +1898,7 @@ fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
         &shared.workspace,
         HookEvent::SessionEnd,
         None,
-        json!({"session_id": session_id, "reason": reason}),
+        json!({"session_id": session_id, "reason": reason, "harness": harness_name(shared)}),
     );
 }
 
@@ -1894,6 +1937,10 @@ async fn wait_for_model(
                 request_id,
                 answers,
             } => shared.questions.resolve(request_id, answers),
+            Command::SetHarness { harness, reply } => {
+                *lock(&shared.ratio_harness) = harness;
+                let _ = reply.send(Ok(()));
+            }
             Command::SetModel {
                 model: target,
                 reply,
