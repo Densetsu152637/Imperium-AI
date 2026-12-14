@@ -1,7 +1,7 @@
 // Display names of models. A model may have an alias (`alias` in its model-table row or local
 // model settings, set in the model editor) that the interface shows instead of its id, with the
 // id kept as secondary or hover text. Ids and specs are unchanged everywhere they are stored or
-// sent; only what is shown changes. App.tsx publishes the aliases from `models.list` and
+// sent; only what is shown changes. The root (app/useDaemonData.ts, app/connection/) publishes the aliases from `models.list` and
 // `models.local`; components read them with `useModelNames`.
 
 import { useSyncExternalStore } from "react";
