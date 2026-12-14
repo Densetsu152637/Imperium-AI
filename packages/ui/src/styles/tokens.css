@@ -33,7 +33,7 @@
   --fs-sm: calc(12 * var(--px)); /* secondary text, meta, table cells */
   --fs-md: calc(13 * var(--px)); /* controls, rows, labels: the UI default */
   --fs-base: calc(15 * var(--px)); /* transcript prose (times --prose-scale) */
-  --fs-lg: calc(17 * var(--px)); /* section and panel titles */
+  --fs-lg: calc(17 * var(--px)); /* section titles (panel header titles are --fs-md) */
   --fs-xl: calc(22 * var(--px)); /* dialog titles, empty-state headings */
   --fs-root: calc(15px * var(--ui-scale)); /* the root element: 1rem, so rem lengths follow the UI scale */
   --fs-prose: calc(var(--fs-base) * var(--prose-scale)); /* transcript prose: the reading size times the user's prose scale */

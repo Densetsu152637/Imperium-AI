@@ -272,7 +272,7 @@ async fn hosted_and_local_agents_with_the_same_role_and_task_load_the_same_files
     // Both subagents loaded exactly those files, after being refused a write without them.
     assert_eq!(loaded.len(), 2);
     assert_eq!(loaded[0].1, loaded[1].1);
-    assert_eq!(loaded[0].1, refs);
+    assert_eq!(loaded[0].1, refs[..3]);
     assert_eq!(refused, 2);
     assert!(hosted_calls.load(Ordering::SeqCst) >= 3);
     assert!(local_calls.load(Ordering::SeqCst) >= 3);

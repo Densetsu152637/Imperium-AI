@@ -977,6 +977,29 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   budget. Context ceilings stay sized against the memory measured at start (a pool that does
   not fit the live budget is cut, as beside other models), so a budget change never makes a
   loaded model stale.
+- **Rebalancing the GPU offload.** A server's `--n-gpu-layers` is fixed when it starts, so a
+  model that started while other programs held the VRAM would keep layers on the CPU for good.
+  Every 30 s, and whenever the loaded models or the free VRAM change, the controller asks the
+  supervisor to plan again (`Supervisor::rebalance_gpu`, `runtime.llamacpp.gpu_rebalance`, on by
+  default): for each running llama.cpp model it runs the same planner a load uses, beside the
+  other loaded models, on the current budget (free VRAM plus what the model already holds). If
+  that puts every layer on the GPU, or at least a quarter more layers than it runs with, and
+  the KV pool does not shrink, the model is upgraded: new calls wait (*making room*) while its
+  running calls drain, for at most 60 s (calls that outlive it end the attempt: new calls are
+  served again and the next one waits the 5 minute cooldown, doubled for each failed drain in a
+  row, up to 30 minutes); its saved slots are written as for any restart, the server restarts
+  with the new `--n-gpu-layers` and the same other arguments, and the slots are restored.
+  Callers wait during the drain and the restart (bounded by `max_wait_s`) rather than being
+  refused. The fit is checked again just before the restart, with the free VRAM then: if the
+  extra layers no longer fit (another model loaded, other programs took the memory) or a call
+  waits to load a model, the upgrade is called off, the model keeps running as it is, and the
+  attempt counts toward the cooldown. A start the server refuses (out of memory) goes back to
+  the old layer count. The vision projector (`--mmproj`) counts in the model's memory need.
+  At most one upgrade per model per 5 minutes; nothing is planned while a load or unload is in flight or
+  a call waits for a model to load; layers are never moved off the GPU by it (eviction, the
+  budget and the pool governor own that). Each upgrade is logged with the old and new layer
+  counts and the reason (`vram_freed`), reported as a `promote` move, and `LoadedStatus` shows
+  the new `gpu_layers`.
 - **Every move says why.** The supervisor reports each move (`Supervisor::moves`) and the daemon
   sends it to every client as `model.residency` (`ModelResidency`: `action`, `model_id`,
   `holder`, `reason`, `ok`, `detail`, `seconds`, `bytes`). Reasons: `call`, `resume`, `room`,
@@ -2309,11 +2332,12 @@ in the form its endpoint takes (`imperium-models`, `RequestSeam`):
 | Log probabilities | `logprobs` and `top_logprobs` where the endpoint gives them (OpenAI, OpenRouter, llama.cpp); the tokens come back with the reply |
 | Tool choice | `tool_choice` (auto, none, required or a named tool), only when the request offers tools |
 | Temperature | `temperature`, except to a reasoning model (OpenAI's o-series and `gpt-5`), which takes no temperature other than its default |
+| Sampling (`top_p`, `top_k`, `seed`, `min_p`, `frequency_penalty`) | Set per call by a Ratio program in `opts.sampling` (else the frame's `sampling` setting), validated first (`top_p` and `min_p` 0 to 1, `top_k` a count, `frequency_penalty` -2 to 2; out of range fails the call before anything is sent). `top_p`, `seed` and `frequency_penalty` go to every OpenAI-compatible endpoint and llama.cpp; `top_k` and `min_p` only to OpenRouter and llama.cpp (OpenAI refuses fields it does not know). A reasoning model takes none of them. Also written on the raw completions route |
 | Thinking cap | Reserved for a later Ratio slice: carried, never sent |
 | Raw completion | The `/completions` route of a llama.cpp server, with no chat template |
 
 A client reports what it applied (`SeamSupport`, and the way the schema was enforced with each
 reply, claimed only when the schema was written), so a caller never takes a dropped option for an
-applied one: a Ratio program that asked for a temperature or log probabilities a model's client
-does not apply is told so by a notice, once per session. A request that sets none of this is sent
+applied one: a Ratio program that asked for a temperature, another sampling field or log probabilities a
+model's client does not apply is told so by a notice, once per session. A request that sets none of this is sent
 exactly as before.

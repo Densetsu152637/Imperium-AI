@@ -29,8 +29,14 @@ export function exportMediaType(format: ExportFormat): string {
   return format === "json" ? "application/json" : "text/markdown";
 }
 
-/** Saves an export: the save dialog in the desktop app, a download otherwise. False when cancelled. */
-export async function saveExport(result: SessionExportResult): Promise<boolean> {
+/** Asks the user whether to go on despite an export's warning (the app's ConfirmDialog); true to save. */
+export type ConfirmWarning = (warning: string) => Promise<boolean>;
+
+/**
+ * Saves an export: the save dialog in the desktop app, a download otherwise. False when cancelled.
+ * In a browser a warning is put to `confirmWarning`; without one, an export with a warning is not saved.
+ */
+export async function saveExport(result: SessionExportResult, confirmWarning?: ConfirmWarning): Promise<boolean> {
   if (isTauri()) {
     // The shell opens the save dialog and writes only the file picked there.
     // A warning is confirmed by the shell before the dialog opens, where the page cannot skip it.
@@ -40,8 +46,8 @@ export async function saveExport(result: SessionExportResult): Promise<boolean> 
       warning: result.warning ?? null,
     });
   }
-  // A browser has no shell to ask for us, so the page asks.
-  if (result.warning && !window.confirm(result.warning + " Save it anyway?")) return false;
+  // A browser has no shell to ask for us, so the page asks, in its own dialog.
+  if (result.warning && !(await confirmWarning?.(result.warning))) return false;
   const url = URL.createObjectURL(new Blob([result.content], { type: exportMediaType(result.format) }));
   const link = document.createElement("a");
   link.href = url;
@@ -75,6 +81,7 @@ export async function exportSession(
   client: ExportClient,
   sessionId: string,
   format: ExportFormat,
+  confirmWarning?: ConfirmWarning,
 ): Promise<boolean> {
-  return saveExport(await requestExport(client, sessionId, format));
+  return saveExport(await requestExport(client, sessionId, format), confirmWarning);
 }

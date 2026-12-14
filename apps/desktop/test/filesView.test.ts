@@ -324,23 +324,34 @@ test("an openAt made with no session open is dropped, not kept for the next sess
 
 // ---- the menu and the shortcut ------------------------------------------------------------------
 
-test("the header menu needs an open file, and a text file for search and go to line", () => {
+test("the header menu needs an open file, and a text file for search and go to line; Refresh and Show ignored need only the daemon", () => {
   const noop = () => undefined;
-  const base = { find: noop, goToLine: noop, refresh: noop, copy: noop, connected: true };
+  let ignored: boolean | null = null;
+  const tree = { showIgnored: false, setShowIgnored: (show: boolean) => void (ignored = show) };
+  const base = { find: noop, goToLine: noop, refreshAll: noop, copy: noop, reveal: noop, canReveal: true, connected: true, tree };
   const items = (shown: Parameters<typeof filesMenu>[0]["shown"], file: Parameters<typeof filesMenu>[0]["file"], connected = true) =>
     Object.fromEntries(filesMenu({ ...base, shown, file, connected }).map((item) => [item.label, !item.disabled]));
-  assert.deepEqual(items({ kind: "none" }, null), { "Find in file": false, "Go to line": false, Refresh: false, "Copy path": false, "Copy relative path": false });
+  assert.deepEqual(items({ kind: "none" }, null), { "Find in file": false, "Go to line": false, Refresh: true, "Show ignored files": true, "Copy path": false, "Copy relative path": false, "Reveal in folder": false });
   const file = { root: ROOTS[0], path: "a.txt", name: "a.txt", folder: "" };
   const image = { kind: "file", view: { kind: "image", size: 1, mime: "image/png", src: "data:", note: null } } as const;
-  assert.deepEqual(items(image, file), { "Find in file": false, "Go to line": false, Refresh: true, "Copy path": true, "Copy relative path": true });
+  assert.deepEqual(items(image, file), { "Find in file": false, "Go to line": false, Refresh: true, "Show ignored files": true, "Copy path": true, "Copy relative path": true, "Reveal in folder": true });
   const plain = { kind: "file", view: viewOf(text("a")) } as const;
-  assert.deepEqual(items(plain, file), { "Find in file": true, "Go to line": true, Refresh: true, "Copy path": true, "Copy relative path": true });
+  assert.deepEqual(items(plain, file), { "Find in file": true, "Go to line": true, Refresh: true, "Show ignored files": true, "Copy path": true, "Copy relative path": true, "Reveal in folder": true });
+  // Outside the desktop app (a browser) the item is off and says why.
+  const browser = filesMenu({ ...base, canReveal: false, shown: plain, file }).find((item) => item.label === "Reveal in folder");
+  assert.equal(browser?.disabled, true);
+  assert.equal(browser?.reason, "Only in the desktop app.");
   assert.equal(items(plain, file, false).Refresh, false, "offline");
   // A disabled item says why in visible text, never only in a native title.
-  for (const item of filesMenu({ ...base, shown: { kind: "none" }, file: null, connected: true })) {
-    assert.ok(item.disabled && item.reason, item.label);
+  for (const item of filesMenu({ ...base, shown: { kind: "none" }, file: null, connected: false })) {
+    if (item.disabled) assert.ok(item.reason, item.label);
     assert.equal(item.title, undefined);
   }
+  // The ignored item turns the listing of ignored files on, and its label says how to turn it off.
+  filesMenu({ ...base, shown: { kind: "none" }, file: null }).find((item) => item.label === "Show ignored files")?.onSelect();
+  assert.equal(ignored, true);
+  const shown = filesMenu({ ...base, tree: { ...tree, showIgnored: true }, shown: { kind: "none" }, file: null });
+  assert.ok(shown.some((item) => item.label === "Hide ignored files"));
 });
 
 test("Toggle files is a rebindable shortcut for the Files panel", () => {

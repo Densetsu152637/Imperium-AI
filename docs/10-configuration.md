@@ -38,7 +38,12 @@ them.
   by the loader), and a file that is not valid TOML is ignored with a warning, so a bad
   `models.toml` never stops the daemon; saving from the app refuses such a file (naming it and
   the parse error) rather than overwrite it. A save applies only what `models.toml` changes:
-  edits made to `config.toml` while the daemon runs take effect when it restarts.
+  edits made to `config.toml` while the daemon runs take effect when it restarts. A hand edit of
+  `models.toml` applies without a restart: the daemon checks the file every few seconds and
+  applies a change as a save from the app would be (a file that is not valid TOML, or whose
+  settings do not load, changes nothing and is logged; a changed file is applied once two
+  polls read it the same, and an empty file is never applied, so an editor that truncates
+  before writing does not clear the live settings).
 - **Unknown keys are ignored**, so a config written for a newer version still loads; a known
   key with the wrong type is an error naming the problem.
 - `imperium config explain <key> [--project <dir>]` shows the effective value and the layer
@@ -48,6 +53,10 @@ them.
   project's files for the same reason (a repository cannot name workflow packs to trust).
 - `imperium config set <key> <value>...` and `imperium config unset <key>` change a setting from
   the same table the app uses (below), such as `imperium config set policy.personality luxion`.
+  A local model's own setting, `runtime.llamacpp.models."<id>".<setting>` (the id quoted when
+  it holds a dot), is written to `models.toml` instead, where it wins over `config.toml`, and
+  applies at once, as the model dialog's save does; a setting a local model does not have is
+  refused. `config explain` takes the same key.
   With a daemon running they go through `config.set`, so settings it applies at once take
   effect; otherwise they write the user file directly.
 
@@ -204,6 +213,7 @@ listed; edit them in the file.
 | `runtime.llamacpp.min_residency_s` | `30` | How long a model needing room waits for an agent mid-turn on a loaded model to finish or start waiting, and how long that model stays loaded before it may be swapped out; a model nobody is mid-turn on is swapped out at once |
 | `runtime.llamacpp.max_swaps_per_min` | `6` | Swaps allowed per minute; beyond it, a call for a model that does not fit beside the loaded ones waits for the minute to move on (within `max_wait_s`), and routing treats such models as unavailable; `0` turns swapping off, and such a call fails at once |
 | `runtime.llamacpp.swap_gain` | `2.0` | Idle models are swapped out for a model that fits beside them only when it gets more than this many times the GPU memory alone; `1.0` swaps whenever it gets more, so subagents run fully on the GPU; must be at least `1.0` |
+| `runtime.llamacpp.gpu_rebalance` | `true` | Re-plans how many layers of each running llama.cpp model sit on the GPU as VRAM frees up (another program or model released it): a model started with layers on the CPU restarts with more, or all, of them on the GPU once its calls have drained, every 30 s and whenever a model stops or the free VRAM changes. At most one upgrade per model per 5 minutes; layers are never moved off the GPU by it; a failed restart falls back to the previous layer count ([04](04-models-and-routing.md#residency-controller-implemented)) |
 | `runtime.llamacpp.max_wait_s` | `600` | Longest a call waits for a slot on a local model or for room to load it (behind models in use, or for the swap limit's minute) before it fails with an error naming this setting |
 | `runtime.llamacpp.extra_args` | none | Extra `llama-server` arguments, for example `["--flash-attn", "on"]` |
 | `runtime.ncm.custom_path` | none | The `ncm-server` you built for NCM (Princeps, `ncm:<id>`) models, as you named it. Set it with `imperium runtime ncm use <path>` at a terminal (no `--yes`), which shows the file's SHA-256 without running it and, once you confirm, copies it to `<data>/runtimes/ncm-server/user/<sha256>/` and records whether it has CUDA; that copy is what runs, re-hashed at every launch. Setting the key alone approves nothing, and no `ncm-server` is looked for on `PATH` ([04](04-models-and-routing.md#ncm-models-ncm-server-implemented-stage-1)). Must be absolute |
@@ -211,6 +221,7 @@ listed; edit them in the file.
 | `runtime.ncm.context` | `32768` | Most tokens one call to an NCM model may use: `auto` (the model's 1M ceiling, capped to what fits) or a number. The server gets one slot with this whole context |
 | `runtime.ncm.extra_args` | none | Extra `ncm-server` arguments. `--host` and `--port` (and their abbreviations and `=` forms) are refused: it always listens on `127.0.0.1` at a port Imperium picks |
 | `hardware.vram_mb`, `hardware.ram_mb` | probed | Override the hardware probe, which reads NVIDIA, AMD, Intel and Apple Silicon GPUs ([hardware awareness](04-models-and-routing.md#hardware-awareness)); the memory corrections measured by benchmark runs are kept under `<data>/calibration/`, one file per hardware fingerprint, and are not settings |
+| `gpu.enabled`, `gpu.backend`, `gpu.afterburner_path`, `gpu.compute_profile`, `gpu.restore_profile`, `gpu.max_clock_mhz` | off, `afterburner`, the usual install path, unset, unset, unset | Select the user's saved compute profile (MSI Afterburner `-ProfileN`) while a local model server uses the GPU, and the user's own when the last stops; both profiles (1 to 5) are needed to switch. User-only; Imperium never sets a clock ([plan](plans/gpu-clock-profiles.md)) |
 | `runtime.vllm.command` | none | The `vllm` executable for Hugging Face model folders (`vllm:<id>`; Linux, and Windows through WSL2). Unset: the managed environment from `imperium runtime vllm setup` when there is one, else `vllm` on `PATH`; set (to `vllm`, too), it is used as it is. On Windows a path starting with `/` or `\\wsl$\<distro>\...` is run inside WSL2 |
 | `runtime.vllm.wsl_distro` | WSL's default distro | On Windows, the WSL2 distribution `imperium runtime vllm setup --wsl` installs vLLM in and the daemon starts it in ([04](04-models-and-routing.md#vllm-in-wsl2-windows-implemented)); an installed WSL2 distro, never `docker-desktop`. Read by setup and, for a `runtime.vllm.command` inside WSL, by the daemon; the distro of an environment already set up is the one in its record |
 | `runtime.vllm.version`, `docker_image` | the pinned ones (`runtimes/vllm.env`) | The vLLM release and Docker image `imperium runtime vllm setup` installs (a `--version` flag overrides the release); read only by that command, so changing them does not touch an environment already set up. With no `runtime.vllm.command` set, the daemon starts the managed environment when there is one |
@@ -525,6 +536,14 @@ offered by `config.set`.
 On **Linux only**, where there is no usable keychain (headless without a Secret Service), the
 daemon and `imperium secret` keep secrets in `secrets.enc` in the data folder instead. Windows
 and macOS always use their keychain and never the file.
+
+On macOS every keychain call is time-limited (5 seconds), because the login keychain can wait
+forever for an unlock prompt nobody can answer (a daemon under launchd with no logged-in GUI
+session). A call that times out fails as an unavailable keychain, so Ratio keeps its state in
+memory for that session, as on headless Linux. After a timeout the daemon reports the keychain
+unavailable for 30 seconds without asking it again, then probes it afresh; only one keychain
+call is ever in flight, so a keychain that never answers holds one thread. A timed-out call is
+abandoned, not cancelled: a secret write or delete it was slow to start may still apply later.
 
 The daemon makes the choice **once**, when it starts, keeps it, and records it in
 `secrets.backend` in the data folder; `imperium secret` follows that record (and detects for
