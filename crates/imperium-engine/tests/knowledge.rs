@@ -2267,6 +2267,19 @@ async fn a_fork_whose_source_was_not_offered_run_script_cannot_run_a_program() {
     assert!(runner.started().is_empty());
 }
 
+/// A catalog holding the session's model, so a question can be answered after a restart.
+fn catalog_with_session_model(url: &str) -> Vec<CatalogModel> {
+    vec![CatalogModel {
+        id: "m".into(),
+        model: model(url, "fake:m", "m", None),
+        tier: imperium_config::Tier::Standard,
+        location: imperium_config::Location::Cloud,
+        tags: Vec::new(),
+        named_only: false,
+        cpu_lane: false,
+    }]
+}
+
 #[tokio::test]
 async fn a_frozen_list_with_run_script_does_not_let_a_fork_run_programs_once_code_mode_is_off() {
     let lab = Arc::new(Lab::default());
@@ -2292,6 +2305,7 @@ async fn a_frozen_list_with_run_script_does_not_let_a_fork_run_programs_once_cod
         dir.path(),
         Options {
             resume: true,
+            catalog: catalog_with_session_model(&url),
             script: Some(runner.clone()),
             code_mode: Some(imperium_config::HarnessMode::Off),
             ..Options::default()
@@ -2334,6 +2348,7 @@ async fn a_list_frozen_without_run_script_stays_without_it_when_code_mode_is_tur
         dir.path(),
         Options {
             resume: true,
+            catalog: catalog_with_session_model(&url),
             script: Some(runner.clone()),
             code_mode: Some(imperium_config::HarnessMode::On),
             ..Options::default()
