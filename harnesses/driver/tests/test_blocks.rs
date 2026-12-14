@@ -26,16 +26,18 @@ fn package(name: &str) -> ratio::PackageId {
 }
 
 const AMBIGUOUS: &str = "several different scripted replies match a call in the concurrent branch";
+const NO_TURN: &str = "this frame's `sees` lacks `turn`";
 const TOOL_CALLS: &str = "a scripted reply's `tool_calls` cannot be answered yet: the testing host does not script tool calls";
 
-/// What the test runner cannot do under Ratio v0.7.0, as (package, test, the host's message). The
+/// What the test runner cannot do under Ratio v0.7.0 (it also gives a test no `turn`, so a test that
+/// calls `session.turn()` is refused: the closed-book turn tests wait for that), as (package, test, the host's message). The
 /// testing host answers `tools.has` now, but it cannot tell apart the scripted replies of Consul's
 /// concurrent model-pass methods without a `when` on each (the scripted-host tests in `consul.rs`
 /// cover those behaviours), and it does not script tool calls (`HOST_API_VERSION` 5 carries them
 /// but `ratio test` has no way to script one), so a test that scripts one is refused. Every other
 /// failure is real, and a listed test that passes or fails otherwise fails the run, so this table
 /// shrinks as Ratio does.
-const SKIPPED: [(&str, &str, &str); 7] = [
+const SKIPPED: [(&str, &str, &str); 13] = [
     ("consul", "a clean plan is accepted with no findings and no failed method", AMBIGUOUS),
     ("consul", "a planted defect found by one method reaches the critique", AMBIGUOUS),
     ("consul", "a citation the model invents is dropped from its finding", AMBIGUOUS),
@@ -43,6 +45,12 @@ const SKIPPED: [(&str, &str, &str); 7] = [
     ("consul", "a delta review keeps standing findings and never reuses a resolved id", AMBIGUOUS),
     ("emperor", "a plan batched with a write holds the write until Consul has reviewed the plan", TOOL_CALLS),
     ("emperor", "a status-only update holds nothing", TOOL_CALLS),
+    ("emperor", "a reply after a tool call is not guarded", TOOL_CALLS),
+    ("emperor", "a reply under a plan is not guarded", TOOL_CALLS),
+    ("emperor", "a closed-book turn whose probe finds no lookup needed keeps its reply", NO_TURN),
+    ("emperor", "a closed-book turn that needs a lookup gives the cascade's answer, not the drafted reply", NO_TURN),
+    ("emperor", "a closed-book turn that needs a lookup and has no confident tier says unknown", NO_TURN),
+    ("emperor", "a closed-book turn whose probe fails keeps the drafted reply", NO_TURN),
 ];
 
 /// The tests that ran, and those that did not pass as `(package, test, message)`.
