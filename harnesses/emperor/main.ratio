@@ -4,35 +4,117 @@ meta {
   description: "Emperor, Imperium's root agent: the standard loop with stated goals, a Consul-gated plan and final diff, bounded briefs, checked results and an impasse rule",
 }
 
-// Emperor stays
-// close to `std:default` (Ratio spec chapter 08) so it remains predictable and comparable with the
-// stock loop in eval H1; it adds the seven steps of the design. Steps 1, 2, 3 and the stopping half
-// of 7 are the model's, taught by the role text; steps 4, 5, 6 and the impasse half of 7 are
-// enforced here.
+// Emperor stays close to `std:default` (Ratio spec chapter 08) so it remains predictable and
+// comparable with the stock loop in eval H1; it adds the seven steps of the design. Steps 1, 2, 3
+// and the stopping half of 7 are the model's, taught by the role text; steps 4, 5, 6 and the
+// impasse half of 7 are enforced here.
+//
+// The package is split by responsibility. This file holds the role text and the turn loop that
+// joins the rest:
+//   gate.ratio     the state and stop rules of one Consul-gated review loop
+//   plan.ratio     what a plan change is, and what to do with a tool call under review
+//   changes.ratio  the turn's changes and the diff window a review reads
+//   risks.ratio    the open risks a turn ends with, and the end-of-turn decision
+//   reviews.ratio  the reviews through Consul: plan, improvement, final diff, subagent report
+//   guard.ratio    the closed-book guard (E3)
+// Tests sit with the code they test, except those that run the whole turn: they sit here.
 
 import user:consul {
-  consul, improve, settled, repeats, review_budget, PRINCEPS, FALLBACK_WINDOW, Review, Kind,
-  CriticFinding, script_quiet
+  CriticFinding, FALLBACK_WINDOW, PRINCEPS, Review, script_quiet
+}
+import "./changes.ratio" as mod_changes {
+  EDIT_TOOLS, read_changes
+}
+import "./gate.ratio" as mod_gate {
+  stopped
+}
+import "./guard.ratio" {
+  LYON, LYON_REPLY, PARIS, UNKNOWN, guard_due, script_agreeing_probe, script_split_probe, script_tier, settle
+}
+import "./plan.ratio" as mod_plan {
+  Disposition, rejected
+}
+import "./reviews.ratio" {
+  OPEN_RISKS, diff_goals, review_diff, review_plan, review_report
+}
+import "./risks.ratio" as mod_risks {
+  Finish
 }
 
-/// Review rounds one gate may spend in a turn, improvement rounds included. A safety budget, not
-/// the stop rule: a gate stops when its reviews converge or stop making progress (the user's
-/// workflow, triage stops a and b), and only a runaway gate reaches this (stop c).
-pub const GATE_ROUND_BUDGET = 8
+// What the driver's scenarios (harnesses/driver) import from this package. Imports are not
+// re-exported, so this file defines each name over the module that holds it.
+/// `dispose` of `plan.ratio`, for the driver's scenarios.
+pub fn dispose(name: Untrusted<Str>, arguments: Json, plan_changing: Bool) -> Disposition { mod_plan.dispose(name, arguments, plan_changing) }
+/// `shape` of `plan.ratio`, for the driver's scenarios.
+pub fn shape(p: Untrusted<Plan>?) -> Str { mod_plan.shape(p) }
+/// `reply_changes_plan` of `plan.ratio`, for the driver's scenarios.
+pub fn reply_changes_plan(calls: [ToolCall], current: Str) -> Bool { mod_plan.reply_changes_plan(calls, current) }
+/// `gate_holds` of `gate.ratio`, for the driver's scenarios.
+pub fn gate_holds(g: Gate) -> Bool { mod_gate.gate_holds(g) }
+/// `MAX_BRIEF_CHARS` of `plan.ratio`, for the driver's scenarios.
+pub const MAX_BRIEF_CHARS = mod_plan.MAX_BRIEF_CHARS
+/// `GATE_ROUND_BUDGET` of `gate.ratio`, for the driver's scenarios.
+pub const GATE_ROUND_BUDGET = mod_gate.GATE_ROUND_BUDGET
+/// `Gate` of `gate.ratio`, for the driver's scenarios.
+pub type Gate = mod_gate.Gate
+/// `GateStop` of `gate.ratio`, for the driver's scenarios.
+pub type GateStop = mod_gate.GateStop
+/// `new_gate` of `gate.ratio`, for the driver's scenarios.
+pub fn new_gate() -> Gate { mod_gate.new_gate() }
+/// `gate_after` of `gate.ratio`, for the driver's scenarios.
+pub fn gate_after(g: Gate, c: Review) -> Gate { mod_gate.gate_after(g, c) }
+/// `gate_unreviewed` of `gate.ratio`, for the driver's scenarios.
+pub fn gate_unreviewed(g: Gate, c: Review?) -> Gate { mod_gate.gate_unreviewed(g, c) }
+/// `improves_now` of `gate.ratio`, for the driver's scenarios.
+pub fn improves_now(g: Gate) -> Bool { mod_gate.improves_now(g) }
+/// `after_improvement` of `gate.ratio`, for the driver's scenarios.
+pub fn after_improvement(g: Gate) -> Gate { mod_gate.after_improvement(g) }
+/// `open_findings` of `gate.ratio`, for the driver's scenarios.
+pub fn open_findings(g: Gate) -> [CriticFinding] { mod_gate.open_findings(g) }
+/// `progress_due` of `gate.ratio`, for the driver's scenarios.
+pub fn progress_due(g: Gate) -> Bool { mod_gate.progress_due(g) }
+/// `change_of` of `changes.ratio`, for the driver's scenarios.
+pub fn change_of(c: ToolCall) -> Untrusted<Str>? { mod_changes.change_of(c) }
+/// `diff_review_due` of `risks.ratio`, for the driver's scenarios.
+pub fn diff_review_due(g: Gate, pending: Int) -> Bool { mod_risks.diff_review_due(g, pending) }
+/// `diff_sends_back` of `risks.ratio`, for the driver's scenarios.
+pub fn diff_sends_back(g: Gate) -> Bool { mod_risks.diff_sends_back(g) }
+/// `exhausted` of `gate.ratio`, for the driver's scenarios.
+pub fn exhausted(g: Gate) -> Bool { mod_gate.exhausted(g) }
+/// `out_of_rounds` of `gate.ratio`, for the driver's scenarios.
+pub fn out_of_rounds(g: Gate) -> Gate { mod_gate.out_of_rounds(g) }
+/// `changes_unseen` of `changes.ratio`, for the driver's scenarios.
+pub fn changes_unseen(r: ToolResult) -> Bool { mod_changes.changes_unseen(r) }
+/// `diff_cut` of `changes.ratio`, for the driver's scenarios.
+pub fn diff_cut(edits: [Untrusted<Str>]) -> Bool { mod_changes.diff_cut(edits) }
+/// `diff_window` of `changes.ratio`, for the driver's scenarios.
+pub fn diff_window(edits: [Untrusted<Str>]) -> Untrusted<Str> { mod_changes.diff_window(edits) }
+/// `risk_lines` of `risks.ratio`, for the driver's scenarios.
+pub fn risk_lines(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [Untrusted<Str>]) -> [Untrusted<Str>] { mod_risks.risk_lines(plan, changes, pending, cut, unseen) }
+/// `with_risks` of `risks.ratio`, for the driver's scenarios.
+pub fn with_risks(reply: Untrusted<Str>, risks: [Untrusted<Str>]) -> Untrusted<Str> { mod_risks.with_risks(reply, risks) }
+/// `MAX_DIFF_CHARS` of `changes.ratio`, for the driver's scenarios.
+pub const MAX_DIFF_CHARS = mod_changes.MAX_DIFF_CHARS
+/// `whole_upto` of `changes.ratio`, for the driver's scenarios.
+pub fn whole_upto(edits: [Untrusted<Str>], upto: Int) -> Int { mod_changes.whole_upto(edits, upto) }
+/// `finish` of `risks.ratio`, for the driver's scenarios.
+pub fn finish(changes: Gate, pending: Int, risks: [Untrusted<Str>], told: Bool) -> Finish { mod_risks.finish(changes, pending, risks, told) }
+/// `parse_changes` of `changes.ratio`, for the driver's scenarios.
+pub fn parse_changes(raw: Untrusted<Str>) -> ChangeSet? { mod_changes.parse_changes(raw) }
+/// `pending_files` of `changes.ratio`, for the driver's scenarios.
+pub fn pending_files(set: ChangeSet?, others_ran: Bool) -> [FileChange] { mod_changes.pending_files(set, others_ran) }
+/// `all_risks` of `risks.ratio`, for the driver's scenarios.
+pub fn all_risks(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [Untrusted<Str>], set: ChangeSet?) -> [Untrusted<Str>] { mod_risks.all_risks(plan, changes, pending, cut, unseen, set) }
+/// `MAX_LISTED` of `changes.ratio`, for the driver's scenarios.
+pub const MAX_LISTED = mod_changes.MAX_LISTED
+/// `ChangeSet` of `changes.ratio`, for the driver's scenarios.
+pub type ChangeSet = mod_changes.ChangeSet
+/// `FileChange` of `changes.ratio`, for the driver's scenarios.
+pub type FileChange = mod_changes.FileChange
 
-/// Every this many rounds a gate logs its progress: rounds, findings, and what is still open.
-pub const PROGRESS_EVERY = 3
-
-/// The longest brief a subagent may be given, in characters (design.md, step 5). About a page:
-/// the goal, the check and the few facts the step needs, never Emperor's history.
-pub const MAX_BRIEF_CHARS = 2400
 
 /// Failed or refused tool results in a row before the impasse rule fires (design.md, step 7).
 pub const IMPASSE_AFTER = 3
-
-/// Tools whose calls run during a plan review: they only read (the read-only class of the
-/// parallel reads, and Ratio's `abort` cancellation class).
-pub const READ_ONLY = ["read_file", "grep", "glob", "list_dir", "web_search", "web_fetch", "tool_search"]
 
 /// Emperor's role text, frozen per version and handed to Princeps with its hash. The host appends
 /// it to the engine's own system prompt for the main conversation (`system_append`, Ratio
@@ -56,580 +138,26 @@ const HELD = "held for plan review; re-issue it after reading Consul's critique 
 const BRIEF_TOO_LONG = "the brief is longer than {MAX_BRIEF_CHARS} characters; give the subagent only its goal, its check and the facts it needs"
 const IMPASSE = "Several tool calls in a row have failed or been refused. Do not repeat them. Restate the goal, relax one assumption you hold, or park this step and report it."
 
-/// What to do with one tool call of a reply.
-pub enum Disposition { run, hold, refuse_brief }
-
-/// Tools that hand work to another agent, and the argument fields that carry the brief.
-const BRIEF_TOOLS = ["spawn_agent", "delegate_chunks", "queue_agent", "steer_agent"]
-const BRIEF_FIELDS = ["/brief", "/prompt", "/message", "/text", "/instructions"]
-
-/// A plan change holds every call that is not a read; a too-long brief is refused at any time.
-pub fn dispose(name: Untrusted<Str>, arguments: Json, plan_changing: Bool) -> Disposition {
-  if name == "update_plan" or list.any(READ_ONLY, name == _) {
-    Disposition.run
-  } else if plan_changing {
-    Disposition.hold
-  } else if list.any(BRIEF_TOOLS, name == _) and brief_chars(arguments) > MAX_BRIEF_CHARS {
-    Disposition.refuse_brief
-  } else {
-    Disposition.run
-  }
-}
-
-fn brief_chars(arguments: Json) -> Int {
-  list.fold(BRIEF_FIELDS, 0, |n, f| {
-    if let v = json.get(arguments, f) { n + text.len(json.stringify(v)) } else { n }
-  })
-}
-
-/// What a plan is, for the gate: its goal, assumptions, and its steps' titles, dependencies and
-/// checks. Step statuses are left out, so ticking a step off is not a plan change (critic finding
-/// F6). An update that drops the goal, a dependency or a check does change it.
-pub fn shape(p: Untrusted<Plan>?) -> Str {
-  if let plan = p {
-    let steps = [{ title: s.title, depends_on: s.depends_on, acceptance: s.acceptance } for s in plan.steps]
-    shape_of(plan.goal, steps, plan.assumptions)
-  } else {
-    hash.stable(none)
-  }
-}
-
-type StepShape = { title: Untrusted<Str>, depends_on: [Untrusted<Str>], acceptance: Untrusted<Str>? }
-
-fn shape_of(goal: Untrusted<Str>, steps: [StepShape], assumptions: [Untrusted<Str>]) -> Str {
-  hash.stable({ goal: goal, steps: steps, assumptions: assumptions })
-}
-
-/// `update_plan`'s arguments as Imperium's schema allows them: only `steps`, `title` and `status`
-/// are required.
-type PlanArgs = {
-  goal?: Str,
-  assumptions?: [Str],
-  open_questions?: [Str],
-  steps: [{ title: Str, status: Str, depends_on?: [Str], owner?: Str, acceptance?: Str }],
-}
-
-/// The shape of the plan an `update_plan` call would store. Imperium replaces the plan with the
-/// newest call's (docs/03-agent-engine.md), so a missing field is empty, not kept. Arguments that
-/// do not decode count as a change: the gate errs towards a review.
-fn call_shape(c: ToolCall) -> Str? {
-  match result(|| json.decode::<PlanArgs>(c.arguments)) {
-    Ok { value } => {
-      let steps = [{ title: s.title, depends_on: s.depends_on.unwrap_or([]), acceptance: s.acceptance } for s in value.steps]
-      shape_of(value.goal.unwrap_or(""), steps, value.assumptions.unwrap_or([]))
-    },
-    Err { .. } => none,
-  }
-}
-
-/// Whether a reply's plan updates change the plan's shape: the last `update_plan` call is the one
-/// that stays.
-pub fn reply_changes_plan(calls: [ToolCall], current: Str) -> Bool {
-  if let last = list.last([c for c in calls if c.name == "update_plan"]) {
-    if let h = call_shape(last) { h != current } else { true }
-  } else {
-    false
-  }
-}
-
-fn rejected(r: ToolResult) -> Bool {
-  match r.outcome {
-    ok => false,
-    _ => true,
-  }
-}
-
-/// Where a gate stands: still reviewing (findings open, or no review yet); converged (the latest
-/// review holds no acceptance-changing finding, and a later change is reviewed again); or stopped
-/// for the turn, on no progress or at the budget (workflow triage stops a, b and c).
-pub enum GateStop { reviewing, converged, no_progress, budget }
-
-/// The state of one gate in a turn, the plan gate or the final-diff gate. `open` is true while the
-/// latest review left acceptance-changing findings open, failed or was incomplete. `raised` counts
-/// the findings raised so far, `fixed` holds those a revision resolved (to spot one coming back),
-/// `improved` says whether the improvement round has run, and `complete` whether the latest review
-/// ran all its methods (true before any review: none is missing).
-pub type Gate = {
-  rounds: Int,
-  prior: Review?,
-  open: Bool,
-  stop: GateStop,
-  raised: Int,
-  fixed: [CriticFinding],
-  improved: Bool,
-  complete: Bool,
-}
-
-pub fn new_gate() -> Gate {
-  { rounds: 0, prior: none, open: false, stop: GateStop.reviewing, raised: 0, fixed: [], improved: false, complete: true }
-}
-
-/// A gate holds calls and reviews changes until it stops for the turn. A converged gate still
-/// reviews the next change; after a stop nothing is held, since no critique would follow.
-pub fn gate_holds(g: Gate) -> Bool {
-  (g.stop is reviewing or g.stop is converged) and g.rounds < GATE_ROUND_BUDGET
-}
-
-/// The gate after a complete review `c`. It converges when `c` holds no acceptance-changing
-/// finding; it stops on no progress when a delta round resolves nothing and adds no new
-/// acceptance-changing finding, or only brings back findings an earlier revision resolved; it stops
-/// at the budget; otherwise it keeps reviewing.
-pub fn gate_after(g: Gate, c: Review) -> Gate {
-  let rounds = g.rounds + 1
-  let earlier: [CriticFinding] = if let p = g.prior { p.findings } else { [] }
-  let added = [x for x in c.findings if not list.any(earlier, _.id == x.id)]
-  let fixed = list.concat(g.fixed, [x for x in earlier if list.contains(c.resolved, x.id)])
-  let stop = if settled(c) {
-    GateStop.converged
-  } else if g.prior != none and stalled(added, c.resolved, g.fixed) {
-    GateStop.no_progress
-  } else if rounds >= GATE_ROUND_BUDGET {
-    GateStop.budget
-  } else {
-    GateStop.reviewing
-  }
-  {
-    ..g,
-    rounds: rounds,
-    prior: c,
-    open: not settled(c),
-    stop: stop,
-    raised: g.raised + list.len(added),
-    fixed: fixed,
-    complete: true,
-  }
-}
-
-/// No progress (workflow triage stop b). Consul's delta review already drops a new finding that
-/// repeats a standing one, so what is left to catch is a round that resolves nothing and adds
-/// nothing that blocks, and findings that oscillate: every new blocking finding is one an earlier
-/// revision resolved.
-fn stalled(added: [CriticFinding], resolved: [Untrusted<Str>], fixed: [CriticFinding]) -> Bool {
-  let blocking = [x for x in added if x.severity is acceptance_changing]
-  if list.is_empty(blocking) {
-    list.is_empty(resolved)
-  } else {
-    list.all(blocking, |x| list.any(fixed, repeats(x, _)))
-  }
-}
-
-/// The gate after a review that failed (`c` is none) or was incomplete: it stays open, and no
-/// progress can be read from it.
-pub fn gate_unreviewed(g: Gate, c: Review?) -> Gate {
-  let rounds = g.rounds + 1
-  let prior: Review? = if c != none { c } else { g.prior }
-  {
-    ..g,
-    rounds: rounds,
-    prior: prior,
-    open: true,
-    stop: if rounds >= GATE_ROUND_BUDGET { GateStop.budget } else { GateStop.reviewing },
-    complete: false,
-  }
-}
-
-/// The improvement round runs once per turn, only after the gate converged, never after no
-/// progress or at the budget (workflow: improvement pass), and only while a round is left after it
-/// to review the revision that adopts the improvements.
-pub fn improves_now(g: Gate) -> Bool {
-  g.stop is converged and not g.improved and g.rounds < GATE_ROUND_BUDGET - 1
-}
-
-/// A converged gate whose rounds are spent: a later change cannot be reviewed.
-pub fn exhausted(g: Gate) -> Bool {
-  g.stop is converged and g.rounds >= GATE_ROUND_BUDGET
-}
-
-/// The gate when a change arrives after its rounds are spent: open, stopped at the budget, so the
-/// change is reported as unreviewed instead of passing silently.
-pub fn out_of_rounds(g: Gate) -> Gate {
-  { ..g, open: true, stop: GateStop.budget }
-}
-
-/// The gate after its improvement round, which counts as a round.
-pub fn after_improvement(g: Gate) -> Gate {
-  { ..g, rounds: g.rounds + 1, improved: true }
-}
-
-/// The acceptance-changing findings a gate leaves open: those of its latest review.
-pub fn open_findings(g: Gate) -> [CriticFinding] {
-  if not g.open {
-    []
-  } else if let p = g.prior {
-    [x for x in p.findings if x.severity is acceptance_changing]
-  } else {
-    []
-  }
-}
-
-/// Whether this round is one on which the gate logs its progress.
-pub fn progress_due(g: Gate) -> Bool {
-  g.rounds > 0 and g.rounds % PROGRESS_EVERY == 0
-}
-
-/// Every third round: the rounds, the findings raised and resolved, and where those still open are.
-fn progress(g: Gate, name: Str) -> Gate {
-  if progress_due(g) {
-    let open = open_findings(g)
-    log.info("emperor {name} gate: {g.rounds} rounds, {g.raised} findings raised, {list.len(g.fixed)} resolved, {list.len(open)} open", data: json.stringify([x.location for x in open]))
-    eval.metric("emperor_gate_progress", math.to_float(g.rounds), tags: { gate: name })
-  }
-  g
-}
-
-fn stopped(s: GateStop) -> Str {
-  match s {
-    no_progress => "Consul's reviews of the plan have stopped making progress: the last revision resolved nothing and raised nothing new, or brought back a finding an earlier one resolved.",
-    budget => "Consul has reviewed the plan {GATE_ROUND_BUDGET} times this turn, its budget.",
-    _ => "Consul's review of the plan has stopped.",
-  }
-}
-
-/// Tools whose calls change files and whose own arguments give the change (Imperium's `edit_file`
-/// and `write_file` schemas): their changes enter the final-diff gate as diffs. The files that
-/// commands, subagents and MCP tools changed come from the host's `turn.changes` (below), which
-/// lists them without a diff. Consul reads no file, so they are named in the open risks as not
-/// reviewed, as are the calls themselves (`changes_unseen`).
-pub const EDIT_TOOLS = ["edit_file", "write_file"]
-
-/// The host tool that answers with the turn's full change set: the session checkpoint's comparison
-/// of the files before the turn with the files now, so it holds the edits of commands, subagents
-/// and MCP tools too. Called through `tools.call_tool`.
-pub const CHANGES_TOOL = "turn.changes"
-
-/// The most changed files one risk line names; the line says how many more there are.
-pub const MAX_LISTED = 20
-
-/// How the host says a file changed, and who changed it: closed sets, decoded as enums, so what
-/// the gate branches on is never workspace text.
-pub enum ChangeStatus { added, modified, deleted }
-pub enum ChangeSource { edit, subagent, command, mcp, unknown }
-
-/// One entry of the host's change list. The host's record is closed, so every field it sends is
-/// named here (`before` and `after` are git blob ids; `possible` is sent for an unknown source).
-type WireChange = { path: Str, status: ChangeStatus, before: Str?, after: Str?, source: ChangeSource, large?: Bool, possible?: [Str] }
-
-/// A file the turn changed, as the host lists it. The path comes from the workspace: untrusted
-/// data. `large` marks a new file the host did not hash.
-pub type FileChange = { path: Untrusted<Str>, status: ChangeStatus, source: ChangeSource, large: Bool }
-
-/// The turn's change set. `complete` is false when the host left files out of the list (too many,
-/// or the scan stopped early) or watches no file in some folder (outside git).
-pub type ChangeSet = { files: [FileChange], complete: Bool }
-
-fn file_of(w: Untrusted<WireChange>) -> FileChange {
-  { path: w.path, status: w.status, source: w.source, large: w.large.unwrap_or(false) }
-}
-
-fn decode_changes(j: Json) -> ChangeSet? {
-  if let listed = json.get(j, "/changes") {
-    if let Ok { value } = result(|| json.decode::<[WireChange]>(listed)) {
-      // A report that does not say it is whole is not taken as whole.
-      let all_listed = json.get(j, "/truncated") == json.parse("false")
-      let all_watched = json.get(j, "/unwatched_folders") == json.parse("0")
-      let whole = all_listed and all_watched
-      return { files: [file_of(w) for w in value], complete: whole }
-    }
-  }
-  none
-}
-
-/// The host's `turn.changes` answer, read: none when it does not parse as a change list.
-pub fn parse_changes(raw: Untrusted<Str>) -> ChangeSet? {
-  if let Ok { value } = result(|| json.parse(raw)) {
-    return decode_changes(value)
-  }
-  none
-}
-
-/// The turn's change set from the host, or none when the host has none (no such tool, or it
-/// refused or failed): the gate then names the calls whose changes it cannot see.
-@allow(model_guard)
-fn read_changes() -> ChangeSet? {
-  if tools.has(CHANGES_TOOL) {
-    if let Ok { value } = result(|| tools.call_tool(CHANGES_TOOL, json.parse(r"{}"))) {
-      if let set = parse_changes(value.text) {
-        return set
-      }
-    }
-    log.warn("the host's change list could not be read; the final-diff gate reviews direct edits only")
-  }
-  none
-}
-
-/// The changed files whose content no review reads. Consul reads no file, so a file the root's
-/// edit tools did not write is listed by name only: an open risk, never reviewed. A file the
-/// host calls an edit is left to its diff, unless a command, subagent or MCP tool ran this turn
-/// (`others_ran`): the host names the root's edit tools as the source even when such a call wrote
-/// the file afterwards, so then every file is listed.
-pub fn pending_files(set: ChangeSet?, others_ran: Bool) -> [FileChange] {
-  if let s = set {
-    [f for f in s.files if others_ran or not (f.source is edit)]
-  } else {
-    []
-  }
-}
-
-fn status_name(s: ChangeStatus) -> Str {
-  match s {
-    added => "added",
-    modified => "modified",
-    deleted => "deleted",
-  }
-}
-
-fn source_name(s: ChangeSource) -> Str {
-  match s {
-    edit => "edit",
-    subagent => "subagent",
-    command => "command",
-    mcp => "mcp",
-    unknown => "unknown",
-  }
-}
-
-/// One file as a risk line names it: its path as a quoted JSON string (so a path with a newline or
-/// control character stays on one line and cannot pass as text), cut at 120 characters, then what
-/// happened to it and who did it.
-fn file_name(f: FileChange) -> Untrusted<Str> {
-  let quoted = json.stringify(text.truncate(f.path, 120))
-  let size = if f.large { ", too large to hash" } else { "" }
-  let what = status_name(f.status)
-  let who = source_name(f.source)
-  "{quoted} ({what} by {who}{size})"
-}
-
-/// The open risk the listed files make: named, never reviewed. At most MAX_LISTED are named.
-pub fn file_risks(files: [FileChange]) -> [Untrusted<Str>] {
-  if list.is_empty(files) {
-    []
-  } else {
-    let names = text.join([file_name(f) for f in list.take(files, MAX_LISTED)], ", ")
-    let more = list.len(files) - MAX_LISTED
-    let tail = if more > 0 { " and {more} more" } else { "" }
-    let count = list.len(files)
-    ["{count} files changed by commands, subagents or tools were listed by name only, and their content was not reviewed: {names}{tail}."]
-  }
-}
-
-/// Commands that can change files; with the brief tools and every MCP tool, their changes are not
-/// in the diff.
-const COMMAND_TOOLS = ["run_command"]
-
-type EditArgs = { path: Str, old_string: Str, new_string: Str, replace_all?: Json }
-type WriteArgs = { path: Str, content: Str }
-
-/// The most characters of a turn's changes one review reads; the newest are kept.
-pub const MAX_DIFF_CHARS = 12000
-
-/// The most characters of an undecoded call's raw arguments put in the diff.
-const MAX_RAW_CHARS = 2000
-
-const CUT_NOTE = "[Earlier changes were cut to fit the review: only the newest are shown, and the cut part is not reviewed.]"
-
-/// One file-changing call's change, as a unified diff built from the call's own arguments. A
-/// `write_file` shows the whole content as added, since the earlier content is not in the call.
-/// Arguments that do not decode still enter the diff, as the path (or "unknown") and the raw
-/// arguments, so an edit is never dropped. Other tools give none.
-pub fn change_of(c: ToolCall) -> Untrusted<Str>? {
-  if c.name == "edit_file" {
-    if let Ok { value } = result(|| json.decode::<EditArgs>(c.arguments)) {
-      let every = if flag(value.replace_all) { ", every occurrence" } else { "" }
-      let d = diff.unified(value.old_string, value.new_string)
-      return "File: {value.path} (edited{every})\n{d}"
-    }
-    return undecoded(c.arguments)
-  } else if c.name == "write_file" {
-    if let Ok { value } = result(|| json.decode::<WriteArgs>(c.arguments)) {
-      let d = diff.unified("", value.content)
-      return "File: {value.path} (written in full)\n{d}"
-    }
-    return undecoded(c.arguments)
-  }
-  none
-}
-
-/// Imperium's `lenient_flag`: true, or the text "true" in any case with spaces around it.
-fn flag(v: Json?) -> Bool {
-  if let j = v {
-    if let Ok { value } = result(|| json.decode::<Bool>(j)) {
-      return if value { true } else { false }
-    }
-    if let Ok { value } = result(|| json.decode::<Str>(j)) {
-      return if text.lower(text.trim(value)) == "true" { true } else { false }
-    }
-  }
-  false
-}
-
-fn undecoded(arguments: Json) -> Untrusted<Str> {
-  let raw = text.truncate(json.stringify(arguments), MAX_RAW_CHARS)
-  "File: {path_of(arguments)} (arguments not decoded)\n{raw}"
-}
-
-fn path_of(arguments: Json) -> Untrusted<Str> {
-  if let v = json.get(arguments, "/path") {
-    if let Ok { value } = result(|| json.decode::<Str>(v)) {
-      return value
-    }
-  }
-  "unknown"
-}
-
-/// A call that ran and can change files without its change being in the diff: a command, a
-/// subagent's brief tool, or any MCP tool.
-pub fn changes_unseen(r: ToolResult) -> Bool {
-  let ran = r.outcome is ok or r.outcome is failed
-  ran and (list.any(COMMAND_TOOLS, r.name == _) or list.any(BRIEF_TOOLS, r.name == _) or text.starts_with(r.name, "mcp__"))
-}
-
-/// Whether the turn's changes are longer than one review reads.
-pub fn diff_cut(edits: [Untrusted<Str>]) -> Bool {
-  text.len(text.join(edits, "\n")) > MAX_DIFF_CHARS
-}
-
-/// The first edit from which every later one fits in one review whole: the start of what the
-/// latest review read in full.
-fn first_whole(edits: [Untrusted<Str>]) -> Int {
-  list.find(list.range(0, list.len(edits)), |i: Int| not diff_cut(list.drop(edits, i))).unwrap_or(list.len(edits))
-}
-
-/// How many leading edits a review has read whole, after a review of `edits` when the first
-/// `upto` already had been. A review reads a suffix whole; it extends the count only when that
-/// suffix starts at or before `upto`. An edit below the count is never cut unseen; one at or above
-/// it among the reviewed edits was only ever read in part, which is an open risk.
-pub fn whole_upto(edits: [Untrusted<Str>], upto: Int) -> Int {
-  if first_whole(edits) <= upto { list.len(edits) } else { upto }
-}
-
-/// What one review reads of the turn's changes: all of them, or the newest MAX_DIFF_CHARS after a
-/// note that earlier ones were cut.
-pub fn diff_window(edits: [Untrusted<Str>]) -> Untrusted<Str> {
-  let all = text.join(edits, "\n")
-  if text.len(all) > MAX_DIFF_CHARS {
-    let tail = text.slice(all, -MAX_DIFF_CHARS)
-    "{CUT_NOTE}\n{tail}"
-  } else {
-    all
-  }
-}
-
-/// The open risks a turn ends with, one line each: every acceptance-changing finding a gate left
-/// open (id, location, short impact), a gate whose latest version was not fully reviewed, edits
-/// not reviewed, changes cut from the review, and changes made by tools the diff cannot see.
-pub fn risk_lines(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [Untrusted<Str>]) -> [Untrusted<Str>] {
-  var lines = list.concat(gate_risks(plan, "Plan"), gate_risks(changes, "Changes"))
-  if pending > 0 {
-    lines = list.push(lines, "{pending} edits not reviewed.")
-  }
-  if cut {
-    lines = list.push(lines, "Earlier changes were cut from the review, so they were not reviewed.")
-  }
-  if not list.is_empty(unseen) {
-    let names = text.join(list.unique(unseen), ", ")
-    lines = list.push(lines, "Changes made by {names} were not reviewed.")
-  }
-  lines
-}
-
-/// `risk_lines` with the host's change set known. The calls that can change files unseen stay
-/// named, since no review reads what they wrote. The files the host lists for them are named too,
-/// as not reviewed (Consul reads no file), and a generic risk says the list may be missing files
-/// the agent could not read. A list that is not whole is a risk of its own.
-pub fn all_risks(plan: Gate, changes: Gate, pending: Int, cut: Bool, unseen: [Untrusted<Str>], set: ChangeSet?) -> [Untrusted<Str>] {
-  let others_ran = not list.is_empty(unseen)
-  var lines = risk_lines(plan, changes, pending, cut, unseen)
-  lines = list.concat(lines, file_risks(pending_files(set, others_ran)))
-  if others_ran {
-    lines = list.push(lines, "Files changed outside what the agent can read may not be in any list of changed files.")
-  }
-  let partial = if let s = set { not s.complete } else { false }
-  if partial {
-    lines = list.push(lines, "The host's list of changed files was incomplete (too many files, or a folder outside git), so some changes were not named.")
-  }
-  lines
-}
-
-fn gate_risks(g: Gate, what: Str) -> [Untrusted<Str>] {
-  var lines: [Untrusted<Str>] = []
-  for f in open_findings(g) {
-    let impact = text.truncate(f.impact, 160)
-    lines = list.push(lines, "{what} {f.id} at {f.location}: {impact}")
-  }
-  if not g.complete {
-    lines = list.push(lines, "{what}: the latest review was incomplete.")
-  } else if g.open and list.is_empty(lines) {
-    lines = list.push(lines, "{what}: the latest version was not fully reviewed by Consul.")
-  }
-  lines
-}
-
-/// A reply with the harness's own list of open risks appended, so they reach the user whatever the
-/// model wrote.
-pub fn with_risks(reply: Untrusted<Str>, risks: [Untrusted<Str>]) -> Untrusted<Str> {
-  if list.is_empty(risks) {
-    reply
-  } else {
-    let items = text.join(risks, "\n- ")
-    "{reply}\n\nOpen risks:\n- {items}"
-  }
-}
-
-/// The final-diff gate reviews when the turn made changes it has not yet reviewed (`pending`: the edits no
-/// review has read).
-pub fn diff_review_due(g: Gate, pending: Int) -> Bool {
-  pending > 0 and gate_holds(g)
-}
-
-/// The final-diff gate sends the turn back to the model when its review found acceptance-changing
-/// problems and it still reviews.
-pub fn diff_sends_back(g: Gate) -> Bool {
-  g.stop is reviewing and not list.is_empty(open_findings(g))
-}
-
-/// What a reply with no tool calls leads to: a review of the turn's new changes; a converged
-/// diff gate with its rounds spent reopened at the budget (new edits cannot be reviewed); the
-/// open-risk notice before one more model call; or the end of the turn.
-pub enum Finish { review, spent, notify, done }
-
-/// The end-of-turn decision, asked again after each `review` and `spent` until it gives `notify`
-/// or `done`.
-pub fn finish(changes: Gate, pending: Int, risks: [Untrusted<Str>], told: Bool) -> Finish {
-  if diff_review_due(changes, pending) {
-    Finish.review
-  } else if exhausted(changes) and pending > 0 {
-    Finish.spent
-  } else if not told and not list.is_empty(risks) {
-    Finish.notify
-  } else {
-    Finish.done
-  }
-}
-
-/// What a turn's changes are reviewed against: the plan's goal and its steps' checks, else the
-/// user's message.
-fn diff_goals(plan: Untrusted<Plan>?, message: UserText) -> Untrusted<Str> {
-  if let p = plan {
-    var lines: [Untrusted<Str>] = ["Goal: {p.goal}"]
-    for s in p.steps {
-      if let a = s.acceptance {
-        lines = list.push(lines, "Check for {s.title}: {a}")
-      }
-    }
-    text.join(lines, "\n")
-  } else {
-    message
-  }
-}
-
-const IMPROVE = "Consul found nothing blocking in the plan and suggests the improvements below. Adopt those worth their cost by revising the plan with update_plan, decline the rest with a reason, and leave the out-of-scope ones for your final report to the user. None of them holds anything."
-const DIFF_REVISE = "Consul reviewed this turn's changes against the plan's goal and checks and found acceptance-changing problems. Fix or rebut each with evidence before you finish."
-const OPEN_RISKS = "Before you finish: the risks below are still open (findings Consul's reviews left open, or changes it did not review). In your final reply, give your position on each."
-
 /// The shortest subagent report Consul reviews. Shorter `await_tasks` texts are status lines
 /// ("still running", "timed out"), not results.
 const MIN_REPORT_CHARS = 200
 
+// The turn loop is one state machine, kept whole because its state is shared by every branch and
+// each branch ends by changing it: splitting it would pass that state around as a record, with the
+// same decisions in a less readable order. Its parts, in the order they run on each pass:
+//   1. Step limit: out of steps, the reply lists the open risks itself.
+//   2. Model call: `before` marks the conversation; the closed-book guard (E3) is `armed` when no
+//      plan and no tool call has happened this turn.
+//   3. A reply with no tool calls ends the turn: the guard settles the text, then the final-diff
+//      gate (`finish`) reviews the changes, tells the model of open risks once, or lets it end.
+//   4. A reply with tool calls: each call is disposed (run, held while the plan is under review,
+//      or refused as too long a brief) and dispatched in order.
+//   5. Bookkeeping on the results: edits kept for the final-diff gate, calls whose changes no
+//      review sees, and the impasse rule (failures in a row).
+//   6. A changed plan is reviewed through the plan gate (or noted as unreviewed past the budget).
+//   7. A subagent's report is reviewed against the briefs it was given.
+// `gate`, `diff_gate` and `change_set` are the review state; `edits`, `briefs`, `unseen` and
+// `whole` are what the turn has done, for the reviews and the risk list.
 /// The root agent: `std:default`'s loop with Emperor's steps. The loop dispatches the calls the
 /// model makes, as the native loop does: that decision is meant to be the model's.
 @turn @allow(model_guard)
@@ -826,358 +354,6 @@ pub harness turn(turn: Turn) -> Reply
   }
 }
 
-/// Reviews run when the plan changed, which the model decides; that is the point of the gate. A
-/// review that fails, or that is incomplete, leaves the gate open and says so (critic findings
-/// F3 and F7): Emperor never proceeds as if an unreviewed plan had been accepted. On convergence
-/// the turn's one improvement round follows.
-@allow(model_guard)
-fn review_plan(conv: Conversation, p: Untrusted<Plan>, gate: Gate, scope: UserText, window: Int) -> Gate {
-  eval.metric("emperor_plan_rounds", 1.0)
-  let artifact = text.show(p)
-  match result(|| consul(artifact, Kind.plan, p.goal, prior: gate.prior) with { budget: review_budget(window) }) {
-    Ok { value } => {
-      let c = value
-      if not list.is_empty(c.failed) {
-        context.notice(conv, "Consul's review of the plan is incomplete: some of its methods failed. Treat the plan as not yet reviewed: check it yourself before acting on it.", data: json.stringify(c))
-        progress(gate_unreviewed(gate, c), "plan")
-      } else {
-        let g = progress(gate_after(gate, c), "plan")
-        if g.stop is converged {
-          context.notice(conv, "Consul accepts the plan. Re-issue any held calls that are still wanted.")
-          if improves_now(g) { improve_plan(conv, artifact, p.goal, c, g, scope, window) } else { g }
-        } else if g.stop is reviewing {
-          context.notice(conv, "Consul reviewed the new plan before any held call ran. Fix or rebut each acceptance-changing finding with evidence, then revise the plan with update_plan or proceed.", data: json.stringify(c))
-          g
-        } else {
-          context.notice(conv, "{stopped(g.stop)} Nothing is held now. Proceed, and list each finding still open as an open risk in your final reply.", data: json.stringify(c))
-          g
-        }
-      }
-    },
-    Err { error } => {
-      context.notice(conv, "Consul's review of the plan failed. Treat the plan as not yet reviewed: check it yourself before acting on it.", data: text.show(error))
-      eval.metric("emperor_review_failed", 1.0)
-      progress(gate_unreviewed(gate, none), "plan")
-    },
-  }
-}
-
-/// The improvement round (workflow: improvement pass), once per turn after the plan gate converged.
-/// Consul's ideas go to the model to adopt or decline; they never hold or block anything, and a
-/// failed pass only logs.
-@allow(model_guard)
-fn improve_plan(conv: Conversation, artifact: Untrusted<Str>, goals: Untrusted<Str>, c: Review, g: Gate, scope: UserText, window: Int) -> Gate {
-  eval.metric("emperor_improvement_rounds", 1.0)
-  match result(|| improve(artifact, Kind.plan, goals, c, scope: scope) with { budget: review_budget(window) }) {
-    Ok { value } => {
-      eval.metric("emperor_improvements", math.to_float(list.len(value.improvements)))
-      if not (list.is_empty(value.improvements) and list.is_empty(value.out_of_scope)) {
-        context.notice(conv, IMPROVE, data: json.stringify({ improvements: value.improvements, out_of_scope: value.out_of_scope }))
-      }
-    },
-    Err { error } => {
-      log.warn("Consul's improvement pass failed; nothing waits on it", data: text.show(error))
-    },
-  }
-  progress(after_improvement(g), "plan")
-}
-
-/// The final-diff gate's review of the turn's changes, as a delta review from its second round.
-/// A failed or incomplete review leaves the gate open, and the open-risk notice says so.
-@allow(model_guard)
-fn review_diff(conv: Conversation, changes: Untrusted<Str>, goals: Untrusted<Str>, gate: Gate, window: Int) -> Gate {
-  eval.metric("emperor_diff_rounds", 1.0)
-  match result(|| consul(changes, Kind.diff, goals, prior: gate.prior) with { budget: review_budget(window) }) {
-    Ok { value } => {
-      let c = value
-      if not list.is_empty(c.failed) {
-        context.notice(conv, "Consul's review of this turn's changes is incomplete. Check them yourself before you finish.", data: json.stringify(c))
-        progress(gate_unreviewed(gate, c), "diff")
-      } else {
-        let g = progress(gate_after(gate, c), "diff")
-        if diff_sends_back(g) {
-          context.notice(conv, DIFF_REVISE, data: json.stringify(c))
-        }
-        g
-      }
-    },
-    Err { error } => {
-      context.notice(conv, "Consul's review of this turn's changes failed. Check them yourself before you finish.", data: text.show(error))
-      eval.metric("emperor_review_failed", 1.0)
-      progress(gate_unreviewed(gate, none), "diff")
-    },
-  }
-}
-
-/// Reports are reviewed when a subagent reports, which the tool result decides. The goals are the
-/// briefs Emperor gave this turn, else the plan's goal, else the user's message.
-@allow(model_guard)
-fn review_report(conv: Conversation, report: Untrusted<Str>, briefs: [Untrusted<Str>], plan: Untrusted<Plan>?, message: UserText, window: Int) {
-  let goals: Untrusted<Str> = if not list.is_empty(briefs) {
-    text.join(briefs, "\n")
-  } else if let p = plan {
-    p.goal
-  } else {
-    message
-  }
-  eval.metric("emperor_report_reviews", 1.0)
-  match result(|| consul(report, Kind.report, goals) with { budget: review_budget(window) }) {
-    Ok { value } => {
-      if not list.is_empty(value.failed) {
-        context.notice(conv, "Consul's review of the subagent's report is incomplete. Check the report yourself before building on it.", data: json.stringify(value))
-      } else if not (value.verdict is accept) {
-        context.notice(conv, "Consul reviewed the subagent's report and did not accept it. Check the findings before building on the report.", data: json.stringify(value))
-      }
-    },
-    Err { error } => {
-      context.notice(conv, "Consul's review of the subagent's report failed. Check the report yourself before building on it.", data: text.show(error))
-      eval.metric("emperor_review_failed", 1.0)
-    },
-  }
-}
-
-// ---- E3: the closed-book guard ----
-//
-// A turn with no plan and no tool call is a closed-book answer, and a small model states a wrong
-// one as confidently as a right one. Before such a reply stands, `think.needs_lookup` probes the
-// question closed-book (Ratio's defaults: 5 samples, spread above 0.5, or an abstention, needs a
-// lookup). When no lookup is needed the reply stands unchanged. Otherwise `model.cascade` asks the
-// session's model, then the environment's strong model, for an answer it can stand behind; if no
-// tier gives one, the reply is "unknown" with the reason, or E2's lookup when that exists
-// (`lookup_hook`). A model's own stated confidence never gates anything (lint W0201).
-
-/// The first line of every reply the guard refuses to stand behind.
-pub const UNKNOWN = "I can't answer that reliably without looking it up."
-
-/// The confidence a tier's answer needs, as `exp(mean logprob)` over its tokens (`model.cascade`'s
-/// `min_confidence`). The package's `closed_book_confidence` setting overrides it (a number from 0
-/// to 1). Ratio gives the cascade no default, so this one is Emperor's.
-pub const DEFAULT_MIN_CONFIDENCE = 0.7
-
-const CLOSED_BOOK = "Answer the question from what you know, in one or two plain sentences, and put the answer in the answer field. If you do not know, say so there."
-
-type Answer = { answer: Str }
-
-/// What one tier gave: the answer when it was accepted, and why it was or was not.
-type Tried = { accepted: Bool, answer: Untrusted<Str>, why: Untrusted<Str> }
-
-/// E2's hook: a lookup that replaces "unknown" once E2 lands. `none` means no lookup is available
-/// yet, so the guard answers "unknown". Not implemented here.
-fn lookup_hook(question: Str) -> Untrusted<Str>? {
-  none
-}
-
-/// The threshold the package's `closed_book_confidence` setting names, when it is a number from
-/// 0 to 1, else the default.
-pub fn min_confidence() -> Float {
-  if let s = meta.setting("closed_book_confidence") {
-    if let v = text.parse_float(s) {
-      if v >= 0.0 and v <= 1.0 {
-        return v
-      }
-    }
-  }
-  DEFAULT_MIN_CONFIDENCE
-}
-
-/// An answer compared with another: whitespace trimmed, lower-cased, one trailing full stop or
-/// exclamation mark dropped.
-fn same_answer(a: Untrusted<Str>, b: Untrusted<Str>) -> Bool {
-  re.replace(r"[.!]+$", text.lower(text.trim(a)), "") == re.replace(r"[.!]+$", text.lower(text.trim(b)), "")
-}
-
-/// One more sample of the answer from a tier, warm so that samples can differ; none when the tier
-/// fails for any reason.
-@allow(model_guard)
-fn sampled(question: Str, tier: ModelRef) -> Untrusted<Str>? {
-  if let Ok { value } = result(|| model.generate_as::<Answer>(prompt {
-    system CLOSED_BOOK
-    data question as "question"
-    format Answer
-  }, { model: tier, sampling: { temperature: 0.8 } })) {
-    return value.answer
-  }
-  none
-}
-
-/// Self-consistency, for a tier whose endpoint gives no logprobs: two samples must agree on the
-/// answer. `first` is a sample already taken. Two failed or differing samples are not accepted.
-@allow(model_guard)
-fn consistent(question: Str, tier: ModelRef, first: Untrusted<Str>?) -> Tried {
-  var a = first
-  if maybe.is_none(a) {
-    a = sampled(question, tier)
-  }
-  let b = sampled(question, tier)
-  if let x = a {
-    if let y = b {
-      if same_answer(x, y) {
-        return { accepted: true, answer: x, why: "two samples agreed" }
-      }
-      return { accepted: false, answer: "", why: "two samples disagreed" }
-    }
-  }
-  { accepted: false, answer: "", why: "no second sample" }
-}
-
-/// One tier of the cascade (`model.cascade` over one tier, so a tier that fails closed, such as a
-/// secrecy denial or an unavailable model, is one that is not accepted and the next tier is tried,
-/// where a longer cascade would raise). Accepted on logprob confidence at `threshold`; on an
-/// endpoint with no logprobs, on two agreeing samples; with neither possible, not accepted.
-@allow(model_guard)
-fn try_tier(question: Str, tier: ModelRef, threshold: Float) -> Tried {
-  match result(|| model.cascade::<Answer>(prompt {
-    system CLOSED_BOOK
-    data question as "question"
-    format Answer
-  }, [tier], min_confidence: threshold)) {
-    Ok { value } => {
-      let a = value.value.answer
-      if value.accepted {
-        { accepted: true, answer: a, why: "confident enough" }
-      } else if maybe.is_none(value.confidence) {
-        consistent(question, tier, a)
-      } else {
-        { accepted: false, answer: "", why: "its confidence {value.confidence ?? 0.0} was below {threshold}" }
-      }
-    },
-    Err { error } => {
-      if error.kind is Unsupported {
-        consistent(question, tier, none)
-      } else {
-        { accepted: false, answer: "", why: "it failed closed ({text.show(error.kind)})" }
-      }
-    },
-  }
-}
-
-/// Whether the loop arms the guard for a final reply: a turn with no tool call so far and no plan,
-/// whose guard has not run yet.
-pub fn guard_due(tool_free: Bool, guarded: Bool, has_plan: Bool) -> Bool {
-  tool_free and not guarded and not has_plan
-}
-
-/// Whether the package's `closed_book_guard` setting leaves the guard on: it does unless the
-/// setting is `false`, `0`, `off` or `no`.
-pub fn guard_enabled() -> Bool {
-  if let s = meta.setting("closed_book_guard") {
-    return not list.contains(["false", "0", "off", "no"], text.lower(text.trim(s)))
-  }
-  true
-}
-
-/// Replies that are only a greeting or thanks, matched whole, trimmed and case-insensitively (a
-/// terse factual answer such as "Lyon." is the main closed-book risk, so length never exempts).
-const SOCIAL = ["hi", "hello", "thanks", "thank you", "you're welcome"]
-
-/// A reply the guard leaves alone: a clarifying question (it ends with "?") or exactly a greeting
-/// or thanks from the `SOCIAL` list.
-pub fn skips_guard(drafted: Untrusted<Str>) -> Bool {
-  let t = text.trim(drafted)
-  text.ends_with(t, "?") or list.contains(SOCIAL, text.lower(t))
-}
-
-/// Runs the guard on a final reply the model call just appended to `conv` (after `before`), and
-/// when it changed the reply, replaces that message so the history holds the text the user is shown.
-@allow(model_guard)
-pub fn settle(conv: Conversation, before: Mark, question: Str, drafted: Untrusted<Str>) -> Untrusted<Str> {
-  let shown = closed_book(question, drafted)
-  if shown != drafted {
-    context.rollback(conv, before)
-    context.append_assistant(conv, shown)
-  }
-  shown
-}
-
-/// What the guard does once the probe has run: the reply stands unless a lookup is needed.
-@allow(model_guard)
-fn after_probe(question: Str, drafted: Untrusted<Str>, need: LookupNeed) -> Untrusted<Str> {
-  if not need.needed {
-    return drafted
-  }
-  eval.metric("emperor_lookups_needed", 1.0)
-  let threshold = min_confidence()
-  var reasons: [Untrusted<Str>] = ["the closed-book probe found {text.show(need.why)}"]
-  var n = 0
-  for tier in [ModelRef.session, model.route(tier: Tier.strong)] {
-    n += 1
-    if n > 1 {
-      eval.metric("emperor_cascade_escalations", 1.0)
-    }
-    let t = try_tier(question, tier, threshold)
-    if t.accepted {
-      return t.answer
-    }
-    reasons = list.push(reasons, "tier {n}: {t.why}")
-  }
-  if let found = lookup_hook(question) {
-    return found
-  }
-  eval.metric("emperor_unknowns", 1.0)
-  "{UNKNOWN} Reason: {text.join(reasons, "; ")}."
-}
-
-/// The closed-book guard: the reply the turn gives to a question it answered with no plan and no
-/// tool call. `drafted` is the model's own reply, which stands when the guard is off (setting
-/// `closed_book_guard`), when it is a clarifying question or a short remark, when the probe finds
-/// no lookup needed, and when the probe itself fails: a failed probe never aborts the turn.
-@allow(model_guard)
-pub fn closed_book(question: Str, drafted: Untrusted<Str>) -> Untrusted<Str> {
-  if not guard_enabled() {
-    return drafted
-  }
-  if skips_guard(drafted) {
-    eval.metric("emperor_closed_book_skipped", 1.0)
-    return drafted
-  }
-  eval.metric("emperor_closed_book_checks", 1.0)
-  match result(|| think.needs_lookup(question)) {
-    Ok { value } => after_probe(question, drafted, value),
-    Err { error } => {
-      eval.metric("emperor_probe_failures", 1.0)
-      drafted
-    },
-  }
-}
-
-test "a plan change holds writes and lets reads run" {
-  let args = json.encode({ path: "src/lib.rs" })
-  assert(dispose("update_plan", args, true) is run, "the plan itself runs")
-  assert(dispose("read_file", args, true) is run, "reads run during review")
-  assert(dispose("edit_file", args, true) is hold, "writes wait for the review")
-  assert(dispose("edit_file", args, false) is run, "without a plan change, writes run")
-}
-
-test "a long brief is refused" {
-  let long = json.encode({ brief: text.repeat("x", MAX_BRIEF_CHARS + 1) })
-  let short = json.encode({ brief: "Fix the failing test in parser.rs; check: cargo test parser passes." })
-  assert(dispose("spawn_agent", long, false) is refuse_brief, "a brief over the limit is refused")
-  assert(dispose("spawn_agent", short, false) is run, "a short brief runs")
-}
-
-test "ticking off a step is not a plan change" {
-  let a = json.decode::<Plan>(json.parse(r"""
-    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
-     "steps": [{"title": "Fix parse_int", "status": "pending", "depends_on": [], "acceptance": "cargo test parser passes"}]}
-    """))
-  let b = json.decode::<Plan>(json.parse(r"""
-    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
-     "steps": [{"title": "Fix parse_int", "status": "done", "depends_on": [], "acceptance": "cargo test parser passes"}]}
-    """))
-  let c = json.decode::<Plan>(json.parse(r"""
-    {"goal": "Fix the parser", "assumptions": [], "open_questions": [],
-     "steps": [{"title": "Rewrite the parser", "status": "pending", "depends_on": [], "acceptance": "cargo test parser passes"}]}
-    """))
-  assert_eq(shape(a), shape(b))
-  assert(shape(a) != shape(c), "a changed step is a plan change")
-}
-
-test "the gate stops holding at its budget" {
-  assert(gate_holds(new_gate()), "the first review holds")
-  assert(not gate_holds({ ..new_gate(), rounds: GATE_ROUND_BUDGET, open: true }), "at the budget nothing is held")
-  assert(not gate_holds({ ..new_gate(), rounds: 1, open: true, stop: GateStop.no_progress }), "after no progress nothing is held")
-}
-
 // Scripted-host tests of the plan gate: they run under `imperium harness test` once RatioHost
 // lands. Each final reply is chosen by a `when` that only one outcome can produce, so the test
 // fails if the wrong thing happened.
@@ -1233,133 +409,6 @@ test "a status-only update holds nothing" {
   eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
   let r = turn(session.turn())
   assert_eq(r.text, "THE-EDIT-RAN")
-}
-
-// E3, the closed-book guard. The testing host answers each model call with the next scripted
-// reply, so a test scripts the probe's five samples first, then each tier's call. Five different
-// answers are a spread above the probe's threshold whatever order they are taken in.
-
-const PARIS = r"""{"answer": "Paris"}"""
-const PARIS_DOT = r"""{"answer": "Paris."}"""
-const LYON = r"""{"answer": "Lyon"}"""
-
-const QUESTION = "What is the capital of France?"
-
-/// A drafted reply the guard looks at: long enough, and not a question.
-const LYON_REPLY = "I think Lyon is the capital of France."
-
-fn script_agreeing_probe() -> () {
-  eval.script_model([{ text: "Paris" }, { text: "paris." }, { text: "Paris" }, { text: "PARIS" }, { text: "Paris" }])
-}
-
-fn script_split_probe() -> () {
-  eval.script_model([{ text: "Paris" }, { text: "Lyon" }, { text: "Nice" }, { text: "Lille" }, { text: "Metz" }])
-}
-
-/// A tier's reply with every token at `logprob`, so its confidence is `exp(logprob)`.
-fn script_tier(body: Str, logprob: Float) -> () {
-  eval.script_model([{ text: body, tokens: [{ token: body, logprob: logprob, top: [] }] }])
-}
-
-test "a probe that finds no lookup needed leaves the reply unchanged" {
-  script_agreeing_probe()
-  let out = closed_book(QUESTION, "Paris is the capital of France.")
-  assert_eq(out, "Paris is the capital of France.")
-}
-
-test "a lookup is needed and the first tier is confident: its answer replaces the reply" {
-  script_split_probe()
-  script_tier(PARIS, 0.0)
-  assert_eq(closed_book(QUESTION, LYON_REPLY), "Paris")
-}
-
-test "a first tier that is not confident escalates to the strong tier" {
-  script_split_probe()
-  script_tier(LYON, -2.0)
-  script_tier(PARIS, 0.0)
-  assert_eq(closed_book(QUESTION, LYON_REPLY), "Paris")
-}
-
-test "every tier unconfident gives unknown with the reason" {
-  script_split_probe()
-  script_tier(LYON, -2.0)
-  script_tier(PARIS, -3.0)
-  let out = closed_book(QUESTION, LYON_REPLY)
-  assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
-  assert(text.contains(out, "tier 1: its confidence"), "and names tier 1's check")
-  assert(text.contains(out, "tier 2: its confidence"), "and tier 2's")
-}
-
-test "a tier that fails closed is not accepted and the next tier is tried" {
-  script_split_probe()
-  eval.script_model([{ error: ErrorKind.Denied { by: DeniedBy.secrecy } }])
-  script_tier(PARIS, 0.0)
-  assert_eq(closed_book(QUESTION, LYON_REPLY), "Paris")
-}
-
-test "every tier failing closed gives unknown, never an error" {
-  script_split_probe()
-  eval.script_model([{ error: ErrorKind.Denied { by: DeniedBy.secrecy } }, { error: ErrorKind.ModelFailed }])
-  let out = closed_book(QUESTION, LYON_REPLY)
-  assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
-  assert(text.contains(out, "it failed closed"), "and says the tiers failed closed")
-}
-
-test "with no logprobs, two agreeing samples are accepted" {
-  script_split_probe()
-  eval.script_model([{ text: PARIS }, { text: PARIS_DOT }])
-  assert_eq(closed_book(QUESTION, LYON_REPLY), "Paris")
-}
-
-test "with no logprobs, samples that differ are not accepted" {
-  script_split_probe()
-  eval.script_model([{ text: PARIS }, { text: LYON }, { text: PARIS }, { text: LYON }])
-  let out = closed_book(QUESTION, LYON_REPLY)
-  assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
-  assert(text.contains(out, "two samples disagreed"), "and gives the check that failed")
-}
-
-test "the confidence threshold is the default without a setting" {
-  assert_eq(min_confidence(), DEFAULT_MIN_CONFIDENCE)
-}
-
-test "the guard is due only before any tool call, any plan, or an earlier run" {
-  assert(guard_due(true, false, false), "a fresh closed-book turn")
-  assert(not guard_due(false, false, false), "after a tool call")
-  assert(not guard_due(true, false, true), "under a plan")
-  assert(not guard_due(true, true, false), "once it has run")
-}
-
-test "settle leaves the shown text in the history exactly once" {
-  let conv = context.new()
-  let before = context.mark(conv)
-  context.append_assistant(conv, LYON_REPLY)
-  script_split_probe()
-  script_tier(PARIS, 0.0)
-  assert_eq(settle(conv, before, QUESTION, LYON_REPLY), "Paris")
-  let said = text.show(context.messages(conv))
-  assert_eq(list.len(text.split(said, "Paris")), 2)
-  assert(not text.contains(said, "Lyon"), "the drafted reply is gone")
-}
-
-test "a short reply or a clarifying question is not guarded" {
-  // No probe is scripted: a probe call here would fail the test.
-  assert_eq(closed_book(QUESTION, "Thanks"), "Thanks")
-  assert_eq(closed_book(QUESTION, "Which file do you mean by the parser, the old one or the new one?"), "Which file do you mean by the parser, the old one or the new one?")
-  assert(skips_guard(" Thank you "), "thanks, trimmed")
-  assert(skips_guard("Hello"), "a greeting, any case")
-  assert(not skips_guard("Lyon."), "a terse factual answer is guarded")
-  assert(skips_guard("Do you want the long answer or the short one? "), "a question, even with trailing space")
-  assert(not skips_guard("Paris is the capital of France."), "a statement is guarded")
-}
-
-test "a probe that fails leaves the reply unchanged" {
-  // Five failed samples: the probe raises, and the turn goes on with the drafted reply.
-  eval.script_model([
-    { error: ErrorKind.ModelFailed }, { error: ErrorKind.ModelFailed }, { error: ErrorKind.ModelFailed },
-    { error: ErrorKind.ModelFailed }, { error: ErrorKind.ModelFailed },
-  ])
-  assert_eq(closed_book(QUESTION, LYON_REPLY), LYON_REPLY)
 }
 
 test "a closed-book turn whose probe finds no lookup needed keeps its reply" {
