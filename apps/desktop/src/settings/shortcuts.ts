@@ -14,7 +14,8 @@ export type ShortcutId =
   | "panel.sessions.toggle"
   | "panel.review.toggle"
   | "panel.models.toggle"
-  | "panel.usage.toggle";
+  | "panel.usage.toggle"
+  | "panel.files.toggle";
 
 /** The panel each panel-toggle shortcut opens or closes, by the panel's id. */
 export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
@@ -23,6 +24,7 @@ export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
   review: "panel.review.toggle",
   models: "panel.models.toggle",
   usage: "panel.usage.toggle",
+  files: "panel.files.toggle",
 };
 
 export type ShortcutAction = {
@@ -44,6 +46,7 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "panel.review.toggle", label: "Review panel", description: "Show or hide the Review panel.", default: "Mod+Shift+D" },
   { id: "panel.models.toggle", label: "Models panel", description: "Show or hide the Models panel.", default: "Mod+Shift+M" },
   { id: "panel.usage.toggle", label: "Usage panel", description: "Show or hide the Usage panel.", default: "Mod+Shift+U" },
+  { id: "panel.files.toggle", label: "Toggle files", description: "Show or hide the Files panel.", default: "Mod+Shift+F" },
 ];
 
 /** What the user changed, by action; an action without an entry uses its default. */

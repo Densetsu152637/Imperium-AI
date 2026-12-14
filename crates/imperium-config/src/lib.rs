@@ -79,7 +79,7 @@ pub use secret_owners::{
 };
 pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
-    SecretStore, Unguarded, delete_secret, load_secret, store_secret,
+    SecretStore, UnavailableSecrets, Unguarded, delete_secret, load_secret, store_secret,
 };
 pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{

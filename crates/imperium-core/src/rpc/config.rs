@@ -236,8 +236,15 @@ impl Connection {
                 // missing scope.
                 // The terminal settings were admitted above by their own user's-process gate,
                 // which makes the same may-grant check this one would repeat.
+                // The task-scope settings are the user's too, except that an agent may narrow
+                // them (`HarnessSettings::narrows`: turn task scopes down, never up).
                 if imperium_policy::settings::user_only(&params.key)
                     && !is_terminal_setting(&params.key)
+                    && !self
+                        .state
+                        .settings()
+                        .harness
+                        .narrows(&params.key, &params.value)
                 {
                     self.user_only_setting_gate(&format!("change {}", params.key))?;
                 }
