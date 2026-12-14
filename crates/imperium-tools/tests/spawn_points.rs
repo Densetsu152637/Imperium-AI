@@ -103,6 +103,15 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "internal.rs",
+        "Command::new(",
+        1,
+        "output_blocking, which rebuilds a blocking helper's command with its program once the \
+         unit has taken it over (the program is the caller's own, and nothing new is started by \
+         it): no tool call reaches it, only the daemon's callers, which are not made for a \
+         workspace",
+    ),
+    (
+        "internal.rs",
         ".output()",
         1,
         "the daemon's own helpers (git, gh, extension installs) when no cap unit is available: \

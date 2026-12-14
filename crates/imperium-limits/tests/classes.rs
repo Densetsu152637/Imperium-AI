@@ -119,6 +119,8 @@ fn bomb_spec() -> ServerSpec {
 async fn an_mcp_server_past_its_cap_fails_its_call_and_is_restarted_at_most_three_times() {
     let _serial = SERIAL.lock().await;
     let Some(source) = source() else { return };
+    // The notices are the process's, kept across tests: only this test's are counted.
+    let before = notices(source).len();
     let (servers, failed) = McpServers::connect(vec![bomb_spec()]).await;
     assert!(failed.is_empty(), "{failed:?}");
     assert!(
@@ -159,6 +161,7 @@ async fn an_mcp_server_past_its_cap_fails_its_call_and_is_restarted_at_most_thre
     assert!(again.contains("stays failed"), "{again}");
     let stops: Vec<_> = notices(source)
         .into_iter()
+        .skip(before)
         .filter(|n| n.class == "mcp" && n.action == "stopped")
         .collect();
     assert_eq!(stops.len(), 4, "{stops:?}");
