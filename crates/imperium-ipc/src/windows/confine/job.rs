@@ -182,4 +182,19 @@ impl Job {
         }
         Ok(())
     }
+
+    /// Assigns an already running process to the job, as the confine tests start a probe
+    /// outside an AppContainer. Test support only.
+    #[cfg(feature = "test-support")]
+    pub fn assign_process(
+        &self,
+        process: &impl std::os::windows::io::AsRawHandle,
+    ) -> io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: both handles are valid for the whole call.
+        if unsafe { AssignProcessToJobObject(self.raw(), process.as_raw_handle()) } == 0 {
+            return Err(os_error("AssignProcessToJobObject"));
+        }
+        Ok(())
+    }
 }

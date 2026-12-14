@@ -683,3 +683,85 @@ fn broker_a_worker_cannot_create_a_desktop() {
     live.send("desktop");
     assert_eq!(live.line(), "desktop denied");
 }
+
+/// What `CreateDesktopW` did in a probe started outside any AppContainer (which would deny it on
+/// its own), put in `jobs` in order once it is running (it waits on its standard input). An
+/// assignment error is returned as the verdict.
+fn desktop_verdict_without_container(jobs: &[&Job]) -> String {
+    let mut child = std::process::Command::new(PROBE)
+        .arg("worker")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("the probe starts");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    out.read_line(&mut ready).unwrap();
+    assert!(ready.starts_with("ready "), "{ready:?}");
+    let verdict = (|| {
+        for job in jobs {
+            job.assign_process(&child)
+                .map_err(|error| error.to_string())?;
+        }
+        writeln!(stdin, "desktop").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        Ok::<String, String>(line.trim().to_owned())
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    verdict.unwrap_or_else(|error| format!("assign failed: {error}"))
+}
+
+fn ui_restricted() -> Job {
+    Job::create(JobLimits::default()).unwrap()
+}
+
+fn nested() -> Job {
+    Job::create(JobLimits {
+        nested: true,
+        ..JobLimits::default()
+    })
+    .unwrap()
+}
+
+#[test]
+fn confine_the_desktop_probe_is_allowed_without_a_job() {
+    // The control: outside a container and any job the call works, so the denials below are the
+    // jobs' doing. If the machine refuses it anyway (a service session, no window station), the
+    // job tests below prove nothing, and this says so.
+    assert_eq!(
+        desktop_verdict_without_container(&[]),
+        "desktop allowed",
+        "this session cannot create a desktop even without a job; the job-only tests prove nothing"
+    );
+}
+
+#[test]
+fn confine_the_server_jobs_ui_restrictions_bind_a_worker_job_nested_in_it() {
+    let (server, worker) = (ui_restricted(), nested());
+    assert_eq!(
+        desktop_verdict_without_container(&[&server, &worker]),
+        "desktop denied"
+    );
+}
+
+#[test]
+fn confine_a_worker_job_alone_keeps_its_own_ui_restrictions() {
+    assert_eq!(
+        desktop_verdict_without_container(&[&ui_restricted()]),
+        "desktop denied"
+    );
+}
+
+#[test]
+fn confine_a_job_with_ui_restrictions_cannot_nest_in_another_that_has_them() {
+    // Why the worker's job is `nested`: this is the refusal (`ERROR_NOT_SUPPORTED`).
+    let verdict = desktop_verdict_without_container(&[&ui_restricted(), &ui_restricted()]);
+    assert!(
+        verdict.starts_with("assign failed") && verdict.contains("os error 50"),
+        "{verdict}"
+    );
+}
