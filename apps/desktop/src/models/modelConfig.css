@@ -114,12 +114,12 @@
 
 .model-setting-value input:disabled,
 .model-setting-value button.select:disabled {
-  opacity: 0.5;
+  opacity: var(--opacity-disabled);
 }
 
 .model-setting-row.unavailable th,
 .model-setting-row.unavailable td {
-  opacity: 0.6;
+  opacity: var(--opacity-disabled);
 }
 
 .model-setting-row.warn output {
@@ -150,7 +150,7 @@
 }
 
 .model-memory.updating output {
-  opacity: 0.5;
+  opacity: var(--opacity-disabled);
 }
 
 .badge.estimate {
@@ -216,11 +216,11 @@
 
 /* ---- "Use this model" off: the model's tables are greyed, the switch row stays readable ---- */
 .model-off .model-table:not(:has(.switch)) {
-  opacity: 0.55;
+  opacity: var(--opacity-disabled);
 }
 
 .model-off .model-table:has(.switch) tr:not(:has(.switch)) {
-  opacity: 0.55;
+  opacity: var(--opacity-disabled);
 }
 
 .model-default-choice {

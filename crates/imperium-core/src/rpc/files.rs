@@ -9,8 +9,8 @@
 //! offered to agents as a tool.
 
 use imperium_protocol::methods::{
-    FileContent, FilesList, FilesListParams, FilesListResult, FilesRead, FilesReadParams,
-    FilesRoots, FilesRootsParams, FilesRootsResult,
+    FileContent, FilesList, FilesListParams, FilesListResult, FilesLocate, FilesLocateParams,
+    FilesLocateResult, FilesRead, FilesReadParams, FilesRoots, FilesRootsParams, FilesRootsResult,
 };
 
 use super::*;
@@ -77,6 +77,20 @@ impl Connection {
                     }
                 })
             }
+            FilesLocate::NAME => call_later::<FilesLocate, _>(
+                c.params.take(),
+                c.later,
+                |params: FilesLocateParams| {
+                    let admitted = self.user_only_widening(false, GATE);
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        let located: FilesLocateResult =
+                            state.files_locate(params).await.map_err(files_error)?;
+                        Ok(located)
+                    }
+                },
+            ),
             _ => return None,
         })
     }

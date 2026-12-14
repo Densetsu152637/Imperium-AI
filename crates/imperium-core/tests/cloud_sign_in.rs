@@ -11,7 +11,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::routing::post;
-use imperium_cloud_api::routes;
+use imperium_cloud_client::routes;
 use imperium_cloud_fake::{AuthorizeOutcome, DeviceOutcome, FakeCloud};
 use imperium_config::{CloudSecret, CloudSecrets, MemorySecrets, Paths, SecretStore};
 use imperium_core::{Connection, DaemonState, OpenUrl};
@@ -182,9 +182,9 @@ fn redirect_port(url: &str) -> u16 {
                 .find_map(|pair| pair.strip_prefix("redirect_uri="))
         })
         .unwrap();
-    let uri = imperium_cloud_api::oauth::percent_decode(encoded).unwrap();
+    let uri = imperium_cloud_client::oauth::percent_decode(encoded).unwrap();
     assert!(
-        imperium_cloud_api::oauth::is_loopback_redirect(&uri),
+        imperium_cloud_client::oauth::is_loopback_redirect(&uri),
         "{uri}"
     );
     assert!(
@@ -501,7 +501,7 @@ async fn sign_out_revokes_then_deletes_the_key_and_the_endpoint() {
         json!({"sign_in_id": id, "confirm": true}),
     )
     .await;
-    let key = imperium_cloud_api::key::ApiKey::parse(&daemon.stored_key().unwrap()).unwrap();
+    let key = imperium_cloud_client::key::ApiKey::parse(&daemon.stored_key().unwrap()).unwrap();
     assert!(fake.key_is_active(&key));
     let out = ok(&mut app, "cloud.sign_out", json!({})).await;
     assert_eq!(out["was_signed_in"], true);
@@ -769,7 +769,7 @@ async fn a_new_security_notice_is_announced() {
     )
     .await;
     fake.push_notice(
-        imperium_cloud_api::account::NoticeKind::NewDevice,
+        imperium_cloud_client::account::NoticeKind::NewDevice,
         "A new device signed in.",
     );
     let mut messages = Vec::new();
@@ -909,10 +909,13 @@ async fn an_mcp_server_naming_the_imperium_key_is_refused() {
 const KEY_BODY: &str = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345";
 
 fn test_key() -> String {
-    imperium_cloud_api::key::ApiKey::from_body(imperium_cloud_api::key::KeyKind::Test, KEY_BODY)
-        .unwrap()
-        .expose_secret()
-        .to_string()
+    imperium_cloud_client::key::ApiKey::from_body(
+        imperium_cloud_client::key::KeyKind::Test,
+        KEY_BODY,
+    )
+    .unwrap()
+    .expose_secret()
+    .to_string()
 }
 
 /// No 16 characters of the test key's body in a row show in `text` (a key cut to fewer is not

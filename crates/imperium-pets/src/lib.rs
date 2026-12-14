@@ -5,6 +5,7 @@
 
 pub mod arbiter;
 pub mod package;
+pub mod term;
 
 pub use arbiter::{Arbiter, PetEvent, Shown};
 pub use package::{Animation, Pet, PetError, discover};

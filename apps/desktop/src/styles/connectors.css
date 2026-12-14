@@ -207,7 +207,7 @@
 
 .connector-row[data-enabled="false"] .connector-icon,
 .connector-row[data-enabled="false"] .connector-row-title {
-  opacity: 0.6;
+  opacity: var(--opacity-disabled);
 }
 
 .connector-row-title {

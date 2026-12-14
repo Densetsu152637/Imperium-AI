@@ -13,6 +13,7 @@ pub mod elastic;
 pub mod gguf;
 pub mod gpu;
 pub mod gpu_fdinfo;
+pub mod gpu_profile;
 pub mod gpu_windows;
 pub mod hardware;
 pub mod hf;

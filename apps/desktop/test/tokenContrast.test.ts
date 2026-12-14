@@ -1,6 +1,10 @@
 // Contrast guards for packages/ui/src/styles/tokens.css (docs/07-desktop-ui.md, Theming): for both themes and
-// all twelve accents, text meets 4.5:1 on every surface and on the accent wash that draws selected
-// rows, accent ink meets 4.5:1 on the accent, and the focus ring and control edges meet 3:1.
+// all thirteen accents, on every opaque surface and on the worst-case composite of every glass tier,
+// text meets 4.5:1 bare and under each layer a row can paint (the selected wash, hover, focus,
+// press, selected-hover, selected-press), accent ink meets 4.5:1 on the accent, and the focus ring
+// and control edges meet 3:1; status colours meet 4.5:1 bare and on their own soft fills. The glass worst cases follow where a tier may sit (glass.css):
+// tiers 0 and 1 over the worst stop of the backdrop, tier 2 over those two composites (and over
+// tier 3, for a card in a dialog), tier 3 over pure white (dark) or pure black (light).
 // Run with `pnpm test` (node's test runner).
 
 import assert from "node:assert/strict";
@@ -8,27 +12,61 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 type Rgb = [number, number, number];
+type Colour = { rgb: Rgb; alpha: number };
 type Rule = { selectors: string[]; order: number; vars: Map<string, string> };
+type State = { theme: string; accent: string; transparency: string };
 
 const css = readFileSync(new URL("../../../packages/ui/src/styles/tokens.css", import.meta.url), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 
-const rules: Rule[] = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match, order) => ({
-  selectors: match[1].split(",").map((selector) => selector.trim()),
-  order,
-  vars: new Map([...match[2].matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((decl) => [decl[1], decl[2].trim()])),
-}));
+/** The stylesheet with its at-rule blocks taken out, and those blocks by their prelude (`@media (…)`). */
+function splitAtRules(text: string): { top: string; blocks: { prelude: string; body: string }[] } {
+  const blocks: { prelude: string; body: string }[] = [];
+  let top = "";
+  let index = 0;
+  while (index < text.length) {
+    const at = text.indexOf("@", index);
+    if (at < 0) break;
+    const open = text.indexOf("{", at);
+    const semicolon = text.indexOf(";", at);
+    if (open < 0 || (semicolon >= 0 && semicolon < open)) {
+      // A statement at-rule (`@import …;`): nothing to take out.
+      top += text.slice(index, at + 1);
+      index = at + 1;
+      continue;
+    }
+    let depth = 1;
+    let close = open + 1;
+    for (; close < text.length && depth > 0; close++) depth += text[close] === "{" ? 1 : text[close] === "}" ? -1 : 0;
+    top += text.slice(index, at);
+    blocks.push({ prelude: text.slice(at, open).trim(), body: text.slice(open + 1, close - 1) });
+    index = close;
+  }
+  return { top: top + text.slice(index), blocks };
+}
 
-/** `:root`, `:root[data-theme="light"]`, `:root[data-accent="x"]`, or both attributes: matches a state? Its specificity is the attribute count. */
-function specificity(selector: string, state: { theme: string; accent: string }): number | null {
-  const attributes = [...selector.matchAll(/\[data-(theme|accent)="([\w-]+)"\]/g)];
-  if (!selector.startsWith(":root") || selector.replace(/\[data-(theme|accent)="[\w-]+"\]/g, "") !== ":root") return null;
-  for (const [, name, value] of attributes) if ((name === "theme" ? state.theme : state.accent) !== value) return null;
+const parseRules = (text: string): Rule[] =>
+  [...text.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match, order) => ({
+    selectors: match[1].split(",").map((selector) => selector.trim()),
+    order,
+    vars: new Map([...match[2].matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((decl) => [decl[1], decl[2].trim().replace(/\s+/g, " ")])),
+  }));
+
+const sheet = splitAtRules(css);
+const rules = parseRules(sheet.top);
+
+const ATTRIBUTE = /\[data-(theme|accent|transparency)="([\w-]+)"\]/g;
+
+/** `:root` with any of data-theme, data-accent and data-transparency: matches a state? Its specificity is the attribute count. */
+function specificity(selector: string, state: State): number | null {
+  const attributes = [...selector.matchAll(ATTRIBUTE)];
+  if (selector.replace(ATTRIBUTE, "") !== ":root") return null;
+  for (const [, name, value] of attributes) if (state[name as keyof State] !== value) return null;
   return attributes.length;
 }
 
-/** The custom properties in force for a theme and accent, by specificity then source order. */
-function resolve(theme: string, accent: string): Map<string, string> {
-  const state = { theme, accent };
+/** The custom properties in force for a state, by specificity then source order. */
+function resolve(theme: string, accent: string, transparency = "glass"): Map<string, string> {
+  const state = { theme, accent, transparency };
   const matched = rules
     .flatMap((rule) => {
       const found = rule.selectors.map((selector) => specificity(selector, state)).filter((value): value is number => value !== null);
@@ -40,29 +78,51 @@ function resolve(theme: string, accent: string): Map<string, string> {
   return vars;
 }
 
-function colour(value: string | undefined, name: string): { rgb: Rgb; alpha: number } {
-  assert.ok(value, `${name} is not defined`);
-  const hex = /^#([0-9a-f]{6})$/i.exec(value);
+/** A token's value with `var(--other)` followed to the end. */
+function value(vars: Map<string, string>, name: string): string {
+  let found = vars.get(name);
+  for (let hops = 0; found !== undefined && hops < 8; hops++) {
+    const alias = /^var\(\s*(--[\w-]+)\s*\)$/.exec(found);
+    if (!alias) return found;
+    found = vars.get(alias[1]);
+  }
+  assert.ok(found, `${name} is not defined`);
+  return found;
+}
+
+function parseColour(text: string, name: string): Colour {
+  const hex = /^#([0-9a-f]{6})$/i.exec(text);
   if (hex) {
     const n = Number.parseInt(hex[1], 16);
     return { rgb: [(n >> 16) & 255, (n >> 8) & 255, n & 255], alpha: 1 };
   }
-  const fn = /^rgb\(\s*(\d+)\s+(\d+)\s+(\d+)(?:\s*\/\s*([\d.]+))?\s*\)$/.exec(value);
-  assert.ok(fn, `${name}: cannot read ${value}`);
+  const fn = /^rgb\(\s*(\d+)\s+(\d+)\s+(\d+)(?:\s*\/\s*([\d.]+))?\s*\)$/.exec(text);
+  assert.ok(fn, `${name}: cannot read ${text}`);
   return { rgb: [Number(fn[1]), Number(fn[2]), Number(fn[3])], alpha: fn[4] === undefined ? 1 : Number(fn[4]) };
 }
 
-const over = (top: { rgb: Rgb; alpha: number }, under: Rgb): Rgb => top.rgb.map((c, i) => c * top.alpha + under[i] * (1 - top.alpha)) as Rgb;
+/** `top` painted over an opaque colour. Not rounded, so a composite of composites carries no rounding error. */
+const over = (top: Colour, under: Rgb): Rgb => top.rgb.map((c, i) => c * top.alpha + under[i] * (1 - top.alpha)) as Rgb;
 const channel = (c: number) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
 const luminance = ([r, g, b]: Rgb) => 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
 function ratio(a: Rgb, b: Rgb): number {
   const [x, y] = [luminance(a), luminance(b)];
   return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
 }
+const hexOf = (rgb: Rgb) => `#${rgb.map((c) => Math.round(c).toString(16).padStart(2, "0")).join("")}`;
 
 test("the contrast helpers match known ratios", () => {
   assert.equal(ratio([255, 255, 255], [0, 0, 0]).toFixed(1), "21.0");
   assert.equal(ratio([119, 119, 119], [255, 255, 255]).toFixed(2), "4.48");
+  assert.deepEqual(over({ rgb: [255, 255, 255], alpha: 0.5 }, [0, 0, 0]), [127.5, 127.5, 127.5]);
+  assert.equal(hexOf([127.5, 0, 255]), "#8000ff");
+});
+
+test("at-rule blocks are read apart from the root rules", () => {
+  const split = splitAtRules(`:root { --a: 1; } @media (x) { :root { --a: 2; } .b { c: d; } } :root[data-theme="light"] { --a: 3; }`);
+  assert.deepEqual(split.blocks.map((block) => block.prelude), ["@media (x)"]);
+  assert.deepEqual(parseRules(split.top).map((rule) => rule.vars.get("--a")), ["1", "3"]);
+  assert.equal(parseRules(split.blocks[0].body)[0].vars.get("--a"), "2");
 });
 
 /** Every accent of settings.ts, each defined for both themes in tokens.css. */
@@ -74,40 +134,271 @@ const ACCENTS = (() => {
   return [...table[1].matchAll(/^\s{2}([a-z][\w]*):\s*\{/gm)].map((match) => match[1]);
 })();
 
-test("tokens.css defines exactly the accents of settings.ts, each for both themes", () => {
+test("tokens.css defines exactly the accents of settings.ts, each for both themes; white is the default", () => {
   const dark = new Set([...css.matchAll(/(?<!\])\[data-accent="([\w-]+)"\]\s*[{,]/g)].map((match) => match[1]));
   assert.deepEqual([...dark].sort(), [...ACCENTS].sort());
+  assert.equal(ACCENTS.length, 13);
   for (const accent of ACCENTS) assert.ok(css.includes(`:root[data-theme="light"][data-accent="${accent}"]`), accent);
+  // No data-accent on the root yet (before settings.ts runs): the white accent's values.
+  for (const theme of ["dark", "light"]) {
+    for (const name of ["--accent", "--accent-hover", "--accent-soft", "--selected-hover", "--selected-press", "--accent-ink", "--accent-text", "--focus"]) {
+      assert.equal(resolve(theme, "").get(name), resolve(theme, "white").get(name), `${theme} ${name}`);
+    }
+  }
+  assert.equal(resolve("dark", "white").get("--accent"), "#ffffff");
+  assert.equal(resolve("light", "white").get("--accent"), "#12245a");
 });
 
-const SURFACES = ["--bg", "--surface", "--surface-raised", "--surface-sunken"];
+// ---- the backdrop and the glass composites ---------------------------------------------------------
+
+/** Every colour stop of the backdrop's gradients; `transparent` stops paint nothing. */
+function backdropStops(vars: Map<string, string>, label: string): Rgb[] {
+  const backdrop = value(vars, "--backdrop");
+  return [...backdrop.matchAll(/#[0-9a-f]{6}\b|rgb\([^)]*\)/gi)].map((match) => parseColour(match[0], `${label} --backdrop stop`).rgb);
+}
+
+/**
+ * The colour no pixel of the backdrop can be brighter than (dark) or darker than (light): the
+ * extreme of each channel over every stop, each stop taken as opaque. Gradients and their layers
+ * only ever mix stops, so every pixel lies between the stops channel by channel.
+ */
+function worstBackdrop(stops: Rgb[], theme: string): Rgb {
+  const pick = theme === "dark" ? Math.max : Math.min;
+  return [0, 1, 2].map((i) => pick(...stops.map((stop) => stop[i]))) as Rgb;
+}
+
+type Row = { name: string; rgb: Rgb };
+
+/** The opaque surfaces text sits on, and the worst composite of each glass tier where it may sit. */
+function rows(vars: Map<string, string>, theme: string, label: string): Row[] {
+  const get = (name: string) => parseColour(value(vars, name), `${label} ${name}`);
+  const opaque = ["--bg", "--surface", "--surface-raised", "--surface-sunken", "--surface-overlay", "--code-bg"].map((name) => {
+    const colour = get(name);
+    assert.equal(colour.alpha, 1, `${label} ${name} must be opaque`);
+    return { name, rgb: colour.rgb };
+  });
+  const stops = backdropStops(vars, label);
+  // A flat backdrop (reduced transparency) is --bg.
+  const behind = stops.length ? worstBackdrop(stops, theme) : get("--bg").rgb;
+  const far: Rgb = theme === "dark" ? [255, 255, 255] : [0, 0, 0];
+  const glass0 = over(get("--glass-0"), behind);
+  const glass1 = over(get("--glass-1"), behind);
+  const glass3 = over(get("--glass-3"), far);
+  return [
+    ...opaque,
+    { name: "glass 0 over the backdrop's worst stop", rgb: glass0 },
+    { name: "glass 1 over the backdrop's worst stop", rgb: glass1 },
+    { name: "glass 2 on glass 0", rgb: over(get("--glass-2"), glass0) },
+    { name: "glass 2 on glass 1", rgb: over(get("--glass-2"), glass1) },
+    { name: "glass 3 over anything", rgb: glass3 },
+    { name: "glass 2 on glass 3 (a card in a dialog)", rgb: over(get("--glass-2"), glass3) },
+  ];
+}
+
+for (const theme of ["dark", "light"]) {
+  test(`${theme} theme: no backdrop stop is outside --backdrop-lo and --backdrop-hi`, () => {
+    const vars = resolve(theme, "white");
+    const lo = parseColour(value(vars, "--backdrop-lo"), "--backdrop-lo").rgb;
+    const hi = parseColour(value(vars, "--backdrop-hi"), "--backdrop-hi").rgb;
+    const stops = backdropStops(vars, theme);
+    assert.ok(stops.length >= 4, "the backdrop's stops were not read");
+    for (const stop of stops) {
+      for (const i of [0, 1, 2]) assert.ok(stop[i] >= lo[i] && stop[i] <= hi[i], `${hexOf(stop)} is outside ${hexOf(lo)} to ${hexOf(hi)}`);
+    }
+    // The bound the composites are computed from is the one the tokens declare.
+    assert.deepEqual(worstBackdrop(stops, theme), theme === "dark" ? hi : lo);
+  });
+}
+
+test("the glass composites are the plan's worst cases", () => {
+  const composites = (theme: string) => Object.fromEntries(rows(resolve(theme, "white"), theme, theme).slice(6, 11).map((row) => [row.name, hexOf(row.rgb)]));
+  assert.deepEqual(Object.values(composites("dark")), ["#0c1737", "#112251", "#14234e", "#162656", "#18223c"]);
+  assert.deepEqual(Object.values(composites("light")), ["#f7f9fd", "#edf1fa", "#fdfefe", "#fafbfe", "#f0f0f0"]);
+});
+
+// ---- text, focus and edges on every row -------------------------------------------------------------
+
+const TEXTS = ["--text", "--text-muted", "--text-subtle"];
+/** What a row paints over its surface: the selected wash, the state layers, and the layers that replace the wash. */
+const LAYERS = ["--accent-soft", "--state-hover", "--state-focus", "--state-press", "--selected-hover", "--selected-press"];
+/** The layers a selected row paints; accent-coloured text sits on these. */
+const SELECTED_LAYERS = ["--accent-soft", "--selected-hover", "--selected-press"];
+
+/** Every contrast requirement that fails in a state, described. */
+function failures(theme: string, accent: string, transparency: string): string[] {
+  const label = `${theme}/${accent}/${transparency}`;
+  const vars = resolve(theme, accent, transparency);
+  const get = (name: string) => parseColour(value(vars, name), `${label} ${name}`);
+  const found: string[] = [];
+  const need = (what: string, actual: number, minimum: number) => {
+    if (actual < minimum) found.push(`${what} is ${actual.toFixed(2)}:1, under ${minimum}:1`);
+  };
+  for (const row of rows(vars, theme, label)) {
+    for (const text of TEXTS) {
+      need(`${text} on ${row.name}`, ratio(get(text).rgb, row.rgb), 4.5);
+      for (const layer of LAYERS) need(`${text} on ${layer} over ${row.name}`, ratio(get(text).rgb, over(get(layer), row.rgb)), 4.5);
+    }
+    need(`--accent-text on ${row.name}`, ratio(get("--accent-text").rgb, row.rgb), 4.5);
+    for (const layer of SELECTED_LAYERS) need(`--accent-text on ${layer} over ${row.name}`, ratio(get("--accent-text").rgb, over(get(layer), row.rgb)), 4.5);
+    for (const status of ["--danger", "--ok", "--warn", "--link"]) need(`${status} on ${row.name}`, ratio(get(status).rgb, row.rgb), 4.5);
+    // A notice or badge writes its status colour on that colour's own soft fill.
+    for (const status of ["--danger", "--ok", "--warn"]) {
+      need(`${status} on ${status}-soft over ${row.name}`, ratio(get(status).rgb, over(get(`${status}-soft`), row.rgb)), 4.5);
+    }
+    need(`--focus on ${row.name}`, ratio(get("--focus").rgb, row.rgb), 3);
+    need(`--border-control on ${row.name}`, ratio(get("--border-control").rgb, row.rgb), 3);
+  }
+  need("--accent-ink on --accent", ratio(get("--accent-ink").rgb, get("--accent").rgb), 4.5);
+  need("--accent-ink on --accent-hover", ratio(get("--accent-ink").rgb, get("--accent-hover").rgb), 4.5);
+  return found;
+}
 
 for (const theme of ["dark", "light"]) {
   for (const accent of ACCENTS) {
-    test(`${theme} theme, ${accent} accent: text, accent text, ink, focus and control edges are readable`, () => {
-      const vars = resolve(theme, accent);
-      const get = (name: string) => colour(vars.get(name), `${theme}/${accent} ${name}`);
-      const surfaces = SURFACES.map((name) => ({ name, rgb: get(name).rgb }));
-      const wash = get("--accent-soft");
-      const failures: string[] = [];
-      const need = (label: string, actual: number, minimum: number) => {
-        if (actual < minimum) failures.push(`${label} is ${actual.toFixed(2)}:1, under ${minimum}:1`);
-      };
-      for (const surface of surfaces) {
-        for (const text of ["--text", "--text-muted", "--text-subtle"]) {
-          need(`${text} on ${surface.name}`, ratio(get(text).rgb, surface.rgb), 4.5);
-          need(`${text} on the accent wash over ${surface.name}`, ratio(get(text).rgb, over(wash, surface.rgb)), 4.5);
-        }
-        need(`--accent-text on the accent wash over ${surface.name}`, ratio(get("--accent-text").rgb, over(wash, surface.rgb)), 4.5);
-        need(`--focus on ${surface.name}`, ratio(get("--focus").rgb, surface.rgb), 3);
-        need(`--border-control on ${surface.name}`, ratio(get("--border-control").rgb, surface.rgb), 3);
+    for (const transparency of ["glass", "reduced"]) {
+      test(`${theme} theme, ${accent} accent, ${transparency}: text, accent text, ink, status, focus and control edges are readable`, () => {
+        assert.deepEqual(failures(theme, accent, transparency), []);
+      });
+    }
+  }
+}
+
+test("the weakest cells are the plan's: subtle text on a selected, pressed row", () => {
+  const cell = (theme: string, rowName: string) => {
+    const vars = resolve(theme, "white");
+    const row = rows(vars, theme, theme).find((candidate) => candidate.name === rowName);
+    assert.ok(row, rowName);
+    const subtle = parseColour(value(vars, "--text-subtle"), "--text-subtle").rgb;
+    return ratio(subtle, over(parseColour(value(vars, "--selected-press"), "--selected-press"), row.rgb)).toFixed(2);
+  };
+  assert.equal(cell("dark", "glass 2 on glass 1"), "4.97");
+  assert.equal(cell("light", "--surface-sunken"), "4.97");
+});
+
+// A secondary mark at rest (a hover-revealed tool, a placeholder) is drawn at --opacity-rest and
+// must still be found: 3:1, as a meaningful icon. The other two opacities are for things that need
+// not be read (disabled, a drag source).
+for (const theme of ["dark", "light"]) {
+  for (const transparency of ["glass", "reduced"]) {
+    test(`${theme} theme, ${transparency}: the weakest text colour at --opacity-rest keeps 3:1 on every row`, () => {
+      const vars = resolve(theme, "white", transparency);
+      const rest = Number(value(vars, "--opacity-rest"));
+      assert.ok(rest > 0 && rest < 1, "--opacity-rest is a fraction");
+      assert.ok(Number(value(vars, "--opacity-disabled")) < rest && Number(value(vars, "--opacity-faint")) < Number(value(vars, "--opacity-disabled")));
+      const subtle = parseColour(value(vars, "--text-subtle"), "--text-subtle").rgb;
+      const problems: string[] = [];
+      for (const row of rows(vars, theme, theme)) {
+        const actual = ratio(over({ rgb: subtle, alpha: rest }, row.rgb), row.rgb);
+        if (actual < 3) problems.push(`--text-subtle at --opacity-rest on ${row.name} is ${actual.toFixed(2)}:1, under 3:1`);
       }
-      need("--accent-ink on --accent", ratio(get("--accent-ink").rgb, get("--accent").rgb), 4.5);
-      need("--accent-text on --bg", ratio(get("--accent-text").rgb, get("--bg").rgb), 4.5);
-      assert.deepEqual(failures, []);
+      assert.deepEqual(problems, []);
     });
   }
 }
+
+test("a check that finds nothing would prove nothing: a dimmed subtle text is reported", () => {
+  const original = rules[0].vars.get("--text-subtle");
+  assert.ok(original);
+  rules[0].vars.set("--text-subtle", "#7f89a6");
+  try {
+    assert.ok(failures("dark", "white", "glass").some((failure) => failure.startsWith("--text-subtle on")));
+  } finally {
+    rules[0].vars.set("--text-subtle", original);
+  }
+  assert.deepEqual(failures("dark", "white", "glass"), []);
+});
+
+// ---- reduced transparency and forced colours -----------------------------------------------------------
+
+const GLASS = ["--glass-0", "--glass-1", "--glass-2", "--glass-3"];
+/** Each glass token's opaque partner in reduced mode. */
+const PARTNER: Record<string, string> = { "--glass-0": "--surface", "--glass-1": "--surface", "--glass-2": "--surface-raised", "--glass-3": "--surface-overlay" };
+
+for (const theme of ["dark", "light"]) {
+  test(`${theme} theme: glass is translucent, and reduced transparency makes every tier its opaque surface`, () => {
+    const glass = resolve(theme, "white", "glass");
+    const reduced = resolve(theme, "white", "reduced");
+    for (const token of GLASS) {
+      const tint = parseColour(value(glass, token), token);
+      assert.ok(tint.alpha < 1, `${token} is a tint in glass mode`);
+      const flat = parseColour(value(reduced, token), token);
+      assert.equal(flat.alpha, 1, `${token} is opaque in reduced mode`);
+      assert.deepEqual(flat.rgb, parseColour(value(reduced, PARTNER[token]), PARTNER[token]).rgb, `${token} is ${PARTNER[token]} in reduced mode`);
+    }
+    // Only tier 3 may have anything behind it, so only it is near-opaque.
+    assert.ok(parseColour(value(glass, "--glass-3"), "--glass-3").alpha >= 0.94);
+    assert.equal(value(reduced, "--backdrop"), "none");
+    assert.equal(value(reduced, "--glass-blur-3"), "0px");
+    assert.equal(value(reduced, "--glass-edge"), value(reduced, "--border-strong"));
+  });
+}
+
+test("forced colours set what reduced transparency sets, for any theme", () => {
+  const reduced = rules.find((rule) => rule.selectors.includes(`:root[data-transparency="reduced"]`));
+  assert.ok(reduced, "no reduced-transparency rule");
+  const block = sheet.blocks.find((candidate) => /forced-colors:\s*active/.test(candidate.prelude));
+  assert.ok(block, "no forced-colours block");
+  const forced = parseRules(block.body);
+  assert.equal(forced.length, 1);
+  // `:root[data-theme]` outranks the light theme's own glass tokens.
+  assert.deepEqual(forced[0].selectors, [":root", ":root[data-theme]"]);
+  assert.deepEqual([...forced[0].vars], [...reduced.vars]);
+  assert.deepEqual([...reduced.vars.keys()].filter((name) => name.startsWith("--glass-") || name === "--backdrop").sort(), ["--backdrop", ...GLASS, "--glass-blur-3", "--glass-edge", "--glass-shine"].sort());
+});
+
+test("the composer is docked, so no floating tier 2 token exists", () => {
+  assert.ok(!css.includes("--glass-2-float"));
+  assert.ok(!css.includes("--glass-blur-2"));
+});
+
+// ---- the context breakdown's data colours ------------------------------------------------------------------
+
+test("dark theme: each context-breakdown colour stands 3:1 off every surface it can be drawn on", () => {
+  const vars = resolve("dark", "white");
+  const problems: string[] = [];
+  for (const [name, text] of vars) {
+    if (!name.startsWith("--ctx-") || text.startsWith("var(")) continue;
+    const colour = parseColour(text, name).rgb;
+    for (const row of rows(vars, "dark", "dark")) {
+      const actual = ratio(colour, row.rgb);
+      if (actual < 3) problems.push(`${name} on ${row.name} is ${actual.toFixed(2)}:1, under 3:1`);
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+// ---- the tokens a mod frame is built with ------------------------------------------------------------------
+
+test("a mod frame's tokens are opaque in every theme, accent and transparency, and never a glass tint", () => {
+  // ModFrame.tsx is a browser module: read the token list from its source.
+  const source = readFileSync(new URL("../src/mods/ModFrame.tsx", import.meta.url), "utf8");
+  const list = /const THEME_TOKENS = \[([^\]]*)\]/.exec(source);
+  assert.ok(list, "ModFrame.tsx no longer lists THEME_TOKENS");
+  const tokens = [...list[1].matchAll(/"(--[\w-]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(tokens, ["--bg", "--panel", "--fg", "--muted", "--border", "--accent", "--ok", "--danger", "--space", "--radius"]);
+  /** Every token a value reads, followed through. */
+  const reads = (vars: Map<string, string>, name: string, seen = new Set<string>()): Set<string> => {
+    for (const match of (vars.get(name) ?? "").matchAll(/var\(\s*(--[\w-]+)/g)) {
+      if (!seen.has(match[1])) reads(vars, match[1], seen.add(match[1]));
+    }
+    return seen;
+  };
+  for (const theme of ["dark", "light"]) {
+    for (const accent of ACCENTS) {
+      for (const transparency of ["glass", "reduced"]) {
+        const vars = resolve(theme, accent, transparency);
+        for (const token of tokens) {
+          const label = `${theme}/${accent}/${transparency} ${token}`;
+          assert.ok(vars.has(token), `${label} is not defined`);
+          for (const read of reads(vars, token)) assert.ok(!/^--(glass|backdrop)/.test(read), `${label} reads ${read}`);
+          // Lengths are not colours; the border is a hairline with alpha by design (it draws on the frame's own opaque panel).
+          if (token === "--space" || token === "--radius" || token === "--border") continue;
+          assert.equal(parseColour(value(vars, token), label).alpha, 1, `${label} must be opaque`);
+        }
+      }
+    }
+  }
+});
 
 // The Files viewer (panels.css, `.files-viewer`): syntax colours sit on the sunken surface, on the
 // active-surface wash that marks the requested line, and under a search match; every text colour
@@ -116,7 +407,7 @@ for (const theme of ["dark", "light"]) {
   for (const accent of ACCENTS) {
     test(`${theme} theme, ${accent} accent: the file viewer's syntax colours and markers are readable`, () => {
       const vars = resolve(theme, accent);
-      const get = (name: string) => colour(vars.get(name), `${theme}/${accent} ${name}`);
+      const get = (name: string) => parseColour(value(vars, name), `${theme}/${accent} ${name}`);
       const sunken = get("--surface-sunken").rgb;
       const lineWash = over(get("--surface-active"), sunken);
       const matchWash = over(get("--warn-soft"), sunken);

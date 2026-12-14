@@ -46,14 +46,19 @@ pub struct GhAuthToken;
 impl TokenSource for GhAuthToken {
     fn token(&self) -> TokenFuture<'_> {
         Box::pin(async {
-            let output = tokio::process::Command::new("gh")
+            let mut command = tokio::process::Command::new("gh");
+            command
                 .args(["auth", "token", "--hostname", "github.com"])
                 .env_remove("GH_HOST")
                 .env_remove("GH_TOKEN")
-                .env_remove("GITHUB_TOKEN")
-                .output()
-                .await
-                .map_err(|error| format!("could not run gh: {error}"))?;
+                .env_remove("GITHUB_TOKEN");
+            let output = imperium_tools::internal::output(
+                imperium_tools::CapClass::Internal,
+                command,
+                "gh auth token",
+            )
+            .await
+            .map_err(|error| format!("could not run gh: {error}"))?;
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !output.status.success() || text.is_empty() {
                 // `gh`'s stderr is not echoed: nothing it prints is needed to say "sign in".

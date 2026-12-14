@@ -30,6 +30,7 @@ jobs:
       python_cas: ${{ steps.detect.outputs.python_cas }}
       presence: ${{ steps.detect.outputs.presence }}
       server: ${{ steps.detect.outputs.server }}
+      remote_proto: ${{ steps.detect.outputs.remote_proto }}
       harnesses: ${{ steps.detect.outputs.harnesses }}
       docs_only: ${{ steps.detect.outputs.docs_only }}
       base_green: ${{ steps.detect.outputs.base_green }}
@@ -335,6 +336,40 @@ jobs:
         with:
           command: check
 
+  # The relay wire protocol's decoders under cargo fuzz for 10 minutes (remote relay plan, stage
+  # R0), on a change that touches the crate, the lockfile, the script or this workflow (detect.sh).
+  remote-proto-fuzz:
+    needs: detect
+    if: needs.detect.outputs.remote_proto == 'true' && needs.detect.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # libFuzzer's sanitizer flags need nightly; the workspace's own toolchain stays stable.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/imperium-remote-proto/fuzz -> target
+      - name: Install cargo-fuzz
+        timeout-minutes: 10
+        run: cargo +nightly install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz the decoders for 10 minutes
+        timeout-minutes: 20
+        env:
+          FUZZ_SECONDS: '600'
+        run: bash scripts/ci/fuzz-remote-proto.sh
+      # The input that crashed, for reproducing with `cargo +nightly fuzz run decode <file>`.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: remote-proto-fuzz-artifacts
+          path: crates/imperium-remote-proto/fuzz/artifacts/
+          if-no-files-found: ignore
+
   # The script worker and its driver on every OS CI has, including Linux on aarch64 (the seccomp
   # allowlist differs per architecture). The `rust` job runs the same tests with the workspace; this
   # job names them, adds the arm runner, and records the cold start and size measurements.
@@ -573,7 +608,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [detect, docs, workflows, rust, deny, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, server, source]
+    needs: [detect, docs, workflows, rust, deny, remote-proto-fuzz, script-worker, limits, limits-dbus, confine-24, sandbox-noble, web, python, python-cas, presence-e2e, harnesses, server, source]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
