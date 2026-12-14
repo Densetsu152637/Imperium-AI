@@ -30,6 +30,7 @@ async fn start_daemon(daemon: Arc<DaemonState>) -> DaemonEndpoint {
         pid: std::process::id(),
         socket: None,
         protocol: PROTOCOL_VERSION,
+        pin: None,
     };
     tokio::spawn(imperium_core::serve(
         listener,
@@ -238,6 +239,7 @@ async fn start_socket_daemon(data: &std::path::Path) -> DaemonEndpoint {
         pid: std::process::id(),
         socket: Some(listener.address()),
         protocol: PROTOCOL_VERSION,
+        pin: None,
     };
     tokio::spawn(imperium_core::serve_ipc(
         listener,

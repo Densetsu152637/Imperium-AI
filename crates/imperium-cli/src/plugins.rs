@@ -1191,6 +1191,7 @@ mod tests {
             pid: std::process::id(),
             socket: None,
             protocol: PROTOCOL_VERSION,
+            pin: None,
         };
         tokio::spawn(imperium_core::serve(
             listener,

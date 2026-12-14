@@ -82,6 +82,7 @@ async fn start_daemon(daemon: Arc<DaemonState>) -> DaemonEndpoint {
         pid: std::process::id(),
         socket: None,
         protocol: PROTOCOL_VERSION,
+        pin: None,
     };
     // These tests drive the daemon as the user would: answers, rules, profiles and modes are
     // the user's own calls now, so every caller here stands in for the user's own process.

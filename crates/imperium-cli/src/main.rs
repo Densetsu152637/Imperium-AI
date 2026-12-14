@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use imperium_cli::client::launch::{Launch, LeaseRequest, attach, find_daemon};
+use imperium_cli::client::launch::{Launch, LeaseRequest, attach, attach_to, find_daemon};
 use imperium_cli::client::{Client, ClientError, read_endpoint};
 use imperium_cli::mcp_bridge::BridgeOptions;
 use imperium_config::{Paths, SecretName, SecretStore};
@@ -159,7 +159,7 @@ enum Command {
         #[command(subcommand)]
         command: CloudCommand,
     },
-    /// Remote hosts over SSH.
+    /// Remote hosts: over SSH, or a server's TLS listener.
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
@@ -546,6 +546,29 @@ enum RemoteCommand {
         /// host and `imperium` need not be installed there. Needs --socket.
         #[arg(long, requires = "socket")]
         server_dir: Option<String>,
+    },
+    /// Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to
+    /// it directly. The remote token is read from standard input (or prompted for), never taken as
+    /// an argument, and kept in this machine's secret store as `remote.<name>.token`.
+    Add {
+        /// Name used with --remote: lower case letters, digits, - and _.
+        name: String,
+        /// The listener's address, `wss://host:port` (`imperium server info` on the server prints
+        /// it). There is no plain-text remote.
+        url: String,
+        /// The server certificate's pin, `sha256/<base64>`, as `imperium server info` prints it.
+        /// Required for a self-signed certificate (the default one): the connection is then
+        /// trusted only if the server's key matches. Without it, the certificate must be one this
+        /// machine's certificate roots trust. A pin is never learned on first use.
+        #[arg(long)]
+        pin: Option<String>,
+    },
+    /// List the recorded remotes: name, kind, address and what is trusted. Never shows a token.
+    List,
+    /// Forget a TLS remote and its stored token.
+    Remove {
+        /// The remote's name.
+        name: String,
     },
 }
 
@@ -1407,6 +1430,15 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                     server_dir,
                 },
         } => remote::connect(&destination, name, local_port, socket, server_dir),
+        Command::Remote {
+            command: RemoteCommand::Add { name, url, pin },
+        } => remote::add(&name, &url, pin.as_deref()),
+        Command::Remote {
+            command: RemoteCommand::List,
+        } => remote::list(),
+        Command::Remote {
+            command: RemoteCommand::Remove { name },
+        } => remote::remove(&name),
         Command::Server {
             command: ServerCommand::Info,
         } => {
@@ -1667,6 +1699,11 @@ async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, Str
     // descendant of the daemon: it takes no lease, which would keep the daemon up for as long
     // as the agent waits on it, and starts no daemon.
     let spawned_by_daemon = std::env::var_os(SPAWNED_MARK).is_some();
+    if let Some(name) = remote
+        && let Some(record) = remote::tls_record(&paths, name)?
+    {
+        return connect_tls_remote(name, record, kind, spawned_by_daemon).await;
+    }
     let launch = if remote.is_none() && start && !spawned_by_daemon {
         daemon_launch(&paths)
     } else {
@@ -1688,6 +1725,38 @@ async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, Str
         Err(error @ ClientError::Connect(_)) => Err(anyhow::Error::new(error).context(format!(
             "imperium-core did not answer; it may have stopped without removing {}",
             file.display()
+        ))),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Connects to the recorded TLS remote `name`: its token comes from this machine's secret store,
+/// and the server is verified against the recorded pin (or the platform's roots) before anything
+/// is sent. Nothing is started, retried or downgraded.
+async fn connect_tls_remote(
+    name: &str,
+    record: imperium_protocol::discovery::DaemonEndpoint,
+    kind: LeaseKind,
+    spawned_by_daemon: bool,
+) -> anyhow::Result<(Client, String)> {
+    let endpoint = remote::with_token(record, name, &open_secrets()?)?;
+    let me = Peer {
+        name: "imperium-cli".into(),
+        version: BUILD_VERSION.into(),
+    };
+    // The remote daemon is on another machine, where this process id means nothing.
+    let lease = (!spawned_by_daemon).then(|| LeaseRequest {
+        kind,
+        label: lease_label(),
+        pid: None,
+    });
+    let url = endpoint.url.clone();
+    match attach_to(endpoint, me, lease).await {
+        Ok((client, endpoint)) => Ok((client, endpoint.url)),
+        Err(error @ ClientError::Tls(_)) => Err(anyhow::Error::new(error)
+            .context(format!("the remote {name} ({url}) was not trusted"))),
+        Err(error @ ClientError::Connect(_)) => Err(anyhow::Error::new(error).context(format!(
+            "could not reach the remote {name} at {url}: the server may be down, the address wrong, or the token refused"
         ))),
         Err(error) => Err(error.into()),
     }
@@ -1806,6 +1875,25 @@ fn delete_secret(name: &SecretName) -> anyhow::Result<()> {
         println!("{name} was not stored");
     }
     Ok(())
+}
+
+/// `imperium remote add` takes the remote's token from standard input only: no argument carries
+/// one, so it is never in the process list.
+#[cfg(test)]
+mod remote_token_input {
+    use clap::Parser;
+
+    use super::Cli;
+
+    #[test]
+    fn remote_add_has_no_argument_for_the_token() {
+        let base = ["imperium", "remote", "add", "box", "wss://h:7443"];
+        assert!(Cli::try_parse_from(base).is_ok());
+        for extra in [["--token", "x"], ["--password", "x"], ["--secret", "x"]] {
+            let error = Cli::try_parse_from(base.into_iter().chain(extra)).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument, "{extra:?}");
+        }
+    }
 }
 
 /// `imperium secret set|delete` writes the keychain itself, not through the daemon, so the

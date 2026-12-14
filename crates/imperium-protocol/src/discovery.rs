@@ -15,7 +15,9 @@ use crate::ProtocolVersion;
 pub struct DaemonEndpoint {
     /// WebSocket URL, for example `ws://127.0.0.1:52011/rpc`.
     pub url: String,
-    /// Per-launch bearer token for the `Authorization` header.
+    /// Per-launch bearer token for the `Authorization` header. A recorded TLS remote (`wss://`)
+    /// has none here: its token is a secret in the client's secret store, never in this file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token: String,
     pub pid: u32,
     pub protocol: ProtocolVersion,
@@ -23,6 +25,11 @@ pub struct DaemonEndpoint {
     /// a Unix socket's path, or a Windows named pipe's name. The token is the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+    /// For a `wss://` remote, the pin of its certificate's key, `sha256/<base64>` of the
+    /// SubjectPublicKeyInfo (what `imperium server info` prints). Without one the platform's
+    /// certificate roots decide. A file format, not a wire change; never a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 impl std::fmt::Debug for DaemonEndpoint {
@@ -33,6 +40,7 @@ impl std::fmt::Debug for DaemonEndpoint {
             .field("pid", &self.pid)
             .field("protocol", &self.protocol)
             .field("socket", &self.socket)
+            .field("pin", &self.pin)
             .finish()
     }
 }
@@ -90,7 +98,38 @@ mod tests {
             pid: 1,
             protocol: crate::PROTOCOL_VERSION,
             socket: None,
+            pin: None,
         };
         assert!(!format!("{endpoint:?}").contains("s3cret-token"));
+    }
+
+    #[test]
+    fn a_recorded_tls_remote_carries_a_pin_and_no_token() {
+        let endpoint = DaemonEndpoint {
+            url: "wss://box.example:7443/rpc".into(),
+            token: String::new(),
+            pid: 0,
+            protocol: crate::PROTOCOL_VERSION,
+            socket: None,
+            pin: Some("sha256/AAAA".into()),
+        };
+        let text = serde_json::to_string(&endpoint).unwrap();
+        assert!(!text.contains("token"), "{text}");
+        assert_eq!(serde_json::from_str::<DaemonEndpoint>(&text).unwrap(), endpoint);
+    }
+
+    #[test]
+    fn a_daemon_file_without_a_pin_still_reads() {
+        let endpoint = DaemonEndpoint {
+            url: "ws://127.0.0.1:1/rpc".into(),
+            token: "t".into(),
+            pid: 1,
+            protocol: crate::PROTOCOL_VERSION,
+            socket: None,
+            pin: None,
+        };
+        let text = serde_json::to_string(&endpoint).unwrap();
+        assert!(!text.contains("pin"), "{text}");
+        assert_eq!(serde_json::from_str::<DaemonEndpoint>(&text).unwrap(), endpoint);
     }
 }

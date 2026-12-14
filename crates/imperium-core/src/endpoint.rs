@@ -91,6 +91,7 @@ mod tests {
             pid: 42,
             socket: None,
             protocol: imperium_protocol::PROTOCOL_VERSION,
+            pin: None,
         };
 
         let file = EndpointFile::write(&path, &endpoint).unwrap();
@@ -131,6 +132,7 @@ mod tests {
             pid: 42,
             socket: None,
             protocol: imperium_protocol::PROTOCOL_VERSION,
+            pin: None,
         };
         let file = EndpointFile::write(&path, &endpoint).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"untouched");

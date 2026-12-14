@@ -148,6 +148,7 @@ async fn run() -> anyhow::Result<()> {
             pid: std::process::id(),
             protocol: PROTOCOL_VERSION,
             socket: ipc.as_ref().map(imperium_ipc::Listener::address),
+            pin: None,
         },
     )
     .context("could not write the endpoint file")?;
@@ -164,6 +165,7 @@ async fn run() -> anyhow::Result<()> {
                     pid: std::process::id(),
                     protocol: PROTOCOL_VERSION,
                     socket: Some(imperium_config::SOCKET_FILE.to_string()),
+                    pin: None,
                 },
             )
             .context("could not write endpoint.json in the socket folder")?,
