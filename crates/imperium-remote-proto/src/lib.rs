@@ -15,8 +15,9 @@
 //!   HKDF outputs (the Noise PSK and the relay proof);
 //! - [`noise`]: the `Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s` (pairing) and
 //!   `Noise_IK_25519_ChaChaPoly_BLAKE2s` (bound) handshakes, the prologue that binds a session
-//!   to one daemon, kind and protocol version, and the transport channel with chunking and a
-//!   bounded reassembly buffer.
+//!   to one daemon (through the relay) or to the direct path (LAN or overlay, with no relay
+//!   address), a kind and a protocol version, and the transport channel with chunking, a bounded
+//!   reassembly buffer and key confirmation.
 //!
 //! Every decoder bounds every length field before it allocates, rejects trailing bytes, and
 //! returns an error rather than panicking on any input. Secret material (private keys, the

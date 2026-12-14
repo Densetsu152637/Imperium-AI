@@ -158,7 +158,7 @@ fn vectors() -> String {
     );
 
     // Bound connect: the phone signs the challenge for the daemon's address.
-    let connect = Connect::bound_with_nonce(&phone, addr, bound.clone(), &CHALLENGE, &host, NONCE);
+    let connect = Connect::bound_with_nonce(&phone, addr, bound, &CHALLENGE, &host, NONCE);
     let imperium_remote_proto::control::ConnectAuth::Bound { signature, .. } = &connect.auth else {
         unreachable!("a bound connect")
     };
@@ -173,7 +173,7 @@ fn vectors() -> String {
     );
 
     // Pairing connect: no signature, the proof instead.
-    let connect_pairing = Connect::pairing(addr, pairing.clone(), proof);
+    let connect_pairing = Connect::pairing(addr, pairing, proof);
     lines.push((
         "connect_pairing_encoding".to_owned(),
         hex(&Control::Connect(connect_pairing).encode()),
