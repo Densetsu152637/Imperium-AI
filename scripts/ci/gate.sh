@@ -40,9 +40,10 @@ case "$code" in
 esac
 
 # Each build or test job, and the detect output that says whether its code exists (presence: the
-# change touches the plugin approval paths).
+# change touches the plugin approval paths; server: deploy/server exists and the change touches what
+# the image is built from).
 heavy='rust:rust deny:rust script-worker:rust limits:rust limits-dbus:rust confine-24:rust sandbox-noble:rust web:web python:python
-python-cas:python_cas harnesses:harnesses presence-e2e:presence'
+python-cas:python_cas harnesses:harnesses presence-e2e:presence server:server'
 known='detect docs workflows source'
 for pair in $heavy; do
   job="${pair%%:*}"

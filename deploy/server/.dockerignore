@@ -1,0 +1,7 @@
+# The Dockerfile copies only entrypoint.sh and prepare-volumes from this folder.
+secrets/
+run/
+test_*.py
+conftest.py
+__pycache__/
+*.pyc
