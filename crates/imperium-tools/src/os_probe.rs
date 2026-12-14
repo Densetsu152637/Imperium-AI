@@ -2,23 +2,26 @@
 //! `isolation.tier` is unset the daemon probes once at start and uses `os` where the probe
 //! passes, `policy` with a visible notice where it does not (docs/05-tools-and-isolation.md#isolation-tiers).
 //!
-//! On Linux the probe runs `bwrap --ro-bind / / true` (bubblewrap present and able to create its
-//! namespaces); on macOS `sandbox-exec` with a trivial profile. Windows has no OS tier yet.
+//! On Linux the probe runs bubblewrap with the same namespaces, binds and mounts a command gets
+//! (`--unshare-pid`, `--unshare-net`, a fresh `/proc` and `/dev`, an empty `/tmp`), running
+//! `true`; on macOS `sandbox-exec` with a trivial profile. Windows has no OS tier yet. The
+//! program is found only at fixed absolute paths ([`sandbox_program`]), never through `PATH` or
+//! any environment, and the commands of the OS tier run that same program.
 
-use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 
 /// Why the OS tier is not available here: the reason the notice names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OsTierUnavailable {
     /// Windows has no OS tier yet.
     Windows,
-    /// Linux: no `bwrap` on `PATH`.
+    /// Linux: no `bwrap` at `/usr/bin/bwrap` or `/bin/bwrap`.
     BubblewrapMissing,
     /// Linux: bubblewrap could not create its namespaces (unprivileged user namespaces refused,
     /// by a sysctl or an AppArmor rule).
     NamespacesRefused,
-    /// macOS: no `sandbox-exec` on `PATH`.
+    /// macOS: no `/usr/bin/sandbox-exec`.
     SandboxExecMissing,
     /// The probe ran and failed otherwise, with its error.
     ProbeFailed(String),
@@ -46,22 +49,45 @@ impl fmt::Display for OsTierUnavailable {
     }
 }
 
-/// Probes the OS tier with the daemon's own `PATH`.
-pub fn probe_os_tier() -> Result<(), OsTierUnavailable> {
-    probe_os_tier_in(std::env::var_os("PATH"))
+/// The OS sandbox program by its fixed absolute path, where it exists: on Linux the first of
+/// `/usr/bin/bwrap` and `/bin/bwrap`, on macOS `/usr/bin/sandbox-exec`. Never looked up through
+/// `PATH`: a writable folder early in it would replace the sandbox with a program that confines
+/// nothing. The probe and the commands of the OS tier both use it.
+pub(crate) fn sandbox_program() -> Option<PathBuf> {
+    sandbox_program_with(|path| path.is_file())
 }
 
-/// Probes the OS tier, looking for the sandbox program on `path` (a `PATH` value) rather than the
-/// daemon's: the seam a test uses to take bubblewrap away.
-pub fn probe_os_tier_in(path: Option<OsString>) -> Result<(), OsTierUnavailable> {
-    probe(path)
+/// [`sandbox_program`] with the file check replaceable (tests).
+fn sandbox_program_with(is_file: impl Fn(&std::path::Path) -> bool) -> Option<PathBuf> {
+    if cfg!(target_os = "linux") {
+        crate::confine::locate_bwrap(is_file)
+    } else if cfg!(target_os = "macos") {
+        Some(PathBuf::from(crate::confine::SANDBOX_EXEC)).filter(|path| is_file(path))
+    } else {
+        None
+    }
+}
+
+/// Probes the OS tier with the sandbox program at its fixed path ([`sandbox_program`]).
+pub fn probe_os_tier() -> Result<(), OsTierUnavailable> {
+    probe_os_tier_at(sandbox_program())
+}
+
+/// Probes the OS tier with `program` as the sandbox program (`None`: not installed): the seam a
+/// test uses to take bubblewrap away. Production passes [`sandbox_program`].
+pub fn probe_os_tier_at(program: Option<PathBuf>) -> Result<(), OsTierUnavailable> {
+    probe(program)
 }
 
 #[cfg(target_os = "linux")]
-fn probe(path: Option<OsString>) -> Result<(), OsTierUnavailable> {
-    let bwrap = find_program(path, "bwrap").ok_or(OsTierUnavailable::BubblewrapMissing)?;
+fn probe(program: Option<PathBuf>) -> Result<(), OsTierUnavailable> {
+    let bwrap = program.ok_or(OsTierUnavailable::BubblewrapMissing)?;
     let output = std::process::Command::new(bwrap)
-        .args(["--ro-bind", "/", "/", "true"])
+        .args(crate::sandbox::probe_bwrap_args())
+        .arg("true")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir("/")
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| OsTierUnavailable::ProbeFailed(error.to_string()))?;
@@ -73,11 +99,12 @@ fn probe(path: Option<OsString>) -> Result<(), OsTierUnavailable> {
 }
 
 #[cfg(target_os = "macos")]
-fn probe(path: Option<OsString>) -> Result<(), OsTierUnavailable> {
-    let sandbox_exec =
-        find_program(path, "sandbox-exec").ok_or(OsTierUnavailable::SandboxExecMissing)?;
+fn probe(program: Option<PathBuf>) -> Result<(), OsTierUnavailable> {
+    let sandbox_exec = program.ok_or(OsTierUnavailable::SandboxExecMissing)?;
     let output = std::process::Command::new(sandbox_exec)
         .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .env_clear()
+        .current_dir("/")
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|error| OsTierUnavailable::ProbeFailed(error.to_string()))?;
@@ -93,29 +120,15 @@ fn probe(path: Option<OsString>) -> Result<(), OsTierUnavailable> {
 }
 
 #[cfg(windows)]
-fn probe(_path: Option<OsString>) -> Result<(), OsTierUnavailable> {
+fn probe(_program: Option<PathBuf>) -> Result<(), OsTierUnavailable> {
     Err(OsTierUnavailable::Windows)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn probe(_path: Option<OsString>) -> Result<(), OsTierUnavailable> {
+fn probe(_program: Option<PathBuf>) -> Result<(), OsTierUnavailable> {
     Err(OsTierUnavailable::Unsupported(
         std::env::consts::OS.to_string(),
     ))
-}
-
-/// The first executable file called `name` in the folders of `path`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn find_program(path: Option<OsString>, name: &str) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = path?;
-    std::env::split_paths(&path)
-        .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(name))
-        .find(|candidate| {
-            std::fs::metadata(candidate)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
 }
 
 /// What bubblewrap's error says: namespaces refused (its messages for a kernel or AppArmor that
@@ -183,26 +196,43 @@ mod tests {
         assert_eq!(probe_os_tier(), Err(OsTierUnavailable::Windows));
     }
 
+    /// The sandbox program is found only at its fixed absolute paths: a `bwrap` or
+    /// `sandbox-exec` anywhere else (an early, user-writable `PATH` folder) is never taken.
+    #[test]
+    fn the_sandbox_program_is_never_looked_up_through_path() {
+        let folder = tempfile::tempdir().unwrap();
+        let stubs = [
+            folder.path().join("bwrap"),
+            folder.path().join("sandbox-exec"),
+        ];
+        assert_eq!(
+            sandbox_program_with(|path| stubs.iter().any(|stub| stub == path)),
+            None
+        );
+        let found = sandbox_program_with(|_| true);
+        if cfg!(target_os = "linux") {
+            assert_eq!(found, Some(PathBuf::from("/usr/bin/bwrap")));
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(found, Some(PathBuf::from("/usr/bin/sandbox-exec")));
+        } else {
+            assert_eq!(found, None);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn without_bubblewrap_on_path_the_probe_says_so() {
-        let empty = tempfile::tempdir().unwrap();
+    fn without_bubblewrap_the_probe_says_so() {
         assert_eq!(
-            probe_os_tier_in(Some(empty.path().as_os_str().to_owned())),
-            Err(OsTierUnavailable::BubblewrapMissing)
-        );
-        assert_eq!(
-            probe_os_tier_in(None),
+            probe_os_tier_at(None),
             Err(OsTierUnavailable::BubblewrapMissing)
         );
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn without_sandbox_exec_on_path_the_probe_says_so() {
-        let empty = tempfile::tempdir().unwrap();
+    fn without_sandbox_exec_the_probe_says_so() {
         assert_eq!(
-            probe_os_tier_in(Some(empty.path().as_os_str().to_owned())),
+            probe_os_tier_at(None),
             Err(OsTierUnavailable::SandboxExecMissing)
         );
     }

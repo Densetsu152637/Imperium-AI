@@ -370,7 +370,7 @@ pub struct SessionSummary {
     /// Set when the session's commands run with the user's own rights because the default tier
     /// fell back to `policy` (`isolation.tier` unset and the OS sandbox not available here): the
     /// notice to show in the session's header, which names the reason. Absent when the user
-    /// chose the tier, and from daemons that predate it. Added in 0.104.
+    /// chose the tier, and from daemons that predate it. Added in 0.114.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub isolation_notice: Option<String>,

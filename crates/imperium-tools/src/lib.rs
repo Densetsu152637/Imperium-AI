@@ -32,7 +32,7 @@ pub use invocation::{Access, Invocation, ToolError, specs};
 pub use mentions::{
     FileMatch, FileSearch, MAX_MATCHES, find_files, fuzzy_score, mention_withheld, read_remote_file,
 };
-pub use os_probe::{OsTierUnavailable, probe_os_tier, probe_os_tier_in};
+pub use os_probe::{OsTierUnavailable, probe_os_tier, probe_os_tier_at};
 pub use processes::{Finished, Processes};
 pub use runtime::{ProcessRunner, ProcessSpec, Remote, RunOutput, Runner};
 #[cfg(feature = "test-support")]

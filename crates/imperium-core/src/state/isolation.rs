@@ -12,7 +12,13 @@ use super::DaemonState;
 
 /// How the daemon finds out whether the OS tier runs here ([`imperium_tools::probe_os_tier`]
 /// in the daemon; a stand-in in tests).
-pub(crate) type OsTierProbe = Arc<dyn Fn() -> Result<(), OsTierUnavailable> + Send + Sync>;
+pub(crate) struct OsTierProbe(Arc<dyn Fn() -> Result<(), OsTierUnavailable> + Send + Sync>);
+
+impl std::fmt::Debug for OsTierProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OsTierProbe")
+    }
+}
 
 impl DaemonState {
     /// Resolves an unset `isolation.tier` with `probe`, which runs at most once, and only when
@@ -23,7 +29,7 @@ impl DaemonState {
         &self,
         probe: impl Fn() -> Result<(), OsTierUnavailable> + Send + Sync + 'static,
     ) {
-        let _ = self.isolation_probe.set(Arc::new(probe));
+        let _ = self.isolation_probe.set(OsTierProbe(Arc::new(probe)));
         let mut lock = self
             .settings
             .write()
@@ -39,7 +45,7 @@ impl DaemonState {
         let fallback = match self.isolation_probe.get() {
             Some(probe) if settings.isolation.tier_unset => {
                 let result = self.isolation_probed.get_or_init(|| {
-                    let result = probe();
+                    let result = (probe.0)();
                     match &result {
                         Ok(()) => tracing::info!(
                             "isolation.tier is not set: commands run in the OS sandbox (os)"

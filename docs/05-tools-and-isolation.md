@@ -2010,8 +2010,13 @@ The file tools stay tier 0 (they run in the daemon, confined to the workspace).
 
 <a id="the-default-tier"></a>**The default tier (implemented).** With `isolation.tier` unset in
 every configuration layer, the daemon probes the OS tier once when it starts and uses `os` where
-the probe passes: on Linux, `bwrap` on the daemon's `PATH` and able to create its namespaces (a
-`bwrap --ro-bind / / true` run); on macOS, `sandbox-exec` on `PATH` accepting a trivial profile.
+the probe passes: on Linux, bubblewrap at `/usr/bin/bwrap` or `/bin/bwrap` running `true` with
+the namespaces and mounts a command gets (its own process and network namespaces, a fresh
+`/proc` and `/dev`, an empty `/tmp`), so a container that refuses one of them fails the probe
+rather than every command; on macOS, `/usr/bin/sandbox-exec` accepting a trivial profile. The
+sandbox program is looked for only at those fixed paths, never through `PATH` or any
+environment (a writable folder early in `PATH` could otherwise put a program that confines
+nothing in its place), and the OS tier's commands run the same program the probe ran.
 Windows has no OS tier yet and resolves to `policy`. A tier set anywhere (the user's
 `config.toml`, the app's settings file, `IMPERIUM_ISOLATION__TIER`) is kept as written, with no
 probe. A session whose commands run in `policy` because the OS tier is not available shows a

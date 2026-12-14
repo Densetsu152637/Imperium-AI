@@ -2110,9 +2110,7 @@ mod tests {
             "Commands run with your own rights: the OS sandbox is not available here (Windows)";
         assert_eq!(
             isolation_warning(&created(Some(notice))).as_deref(),
-            Some(
-                "warning: Commands run with your own rights: the OS sandbox is not available                  here (Windows)"
-            )
+            Some(format!("warning: {notice}").as_str())
         );
         // A tier the user chose, or the OS sandbox: no warning.
         assert_eq!(isolation_warning(&created(None)), None);

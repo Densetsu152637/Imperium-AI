@@ -139,17 +139,15 @@ async fn a_fresh_configuration_resolves_to_the_os_tier() {
     assert!(sandbox_notices(&state, id, 0).await.is_empty());
 }
 
-/// Linux: with bubblewrap taken off `PATH` the default resolves to `policy`, and the notice
+/// Linux: with bubblewrap not installed (the probe given no program) the default resolves to `policy`, and the notice
 /// event names `bubblewrap missing`.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn without_bubblewrap_the_default_is_policy_with_a_notice() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let empty = tempfile::tempdir().unwrap();
-    let path = empty.path().as_os_str().to_owned();
     let state = daemon(home.path(), "");
-    state.resolve_isolation_default(move || imperium_tools::probe_os_tier_in(Some(path.clone())));
+    state.resolve_isolation_default(|| imperium_tools::probe_os_tier_at(None));
     assert_eq!(state.settings().isolation.tier, "policy");
     assert_eq!(
         state.isolation_fallback(),

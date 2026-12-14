@@ -892,7 +892,13 @@ fn os_command(
     network: bool,
     extra_hidden: Vec<Mask>,
 ) -> Result<Command, ToolError> {
-    let mut process = Command::new("bwrap");
+    let bwrap = crate::os_probe::sandbox_program().ok_or_else(|| {
+        ToolError::Io(
+            "bubblewrap was not found at /usr/bin/bwrap or /bin/bwrap; install the bubblewrap package"
+                .into(),
+        )
+    })?;
+    let mut process = Command::new(bwrap);
     let mut hidden = hidden_masks();
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
@@ -909,6 +915,14 @@ fn os_command(
         .args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
+}
+
+/// The bubblewrap arguments the OS tier's probe runs `true` with ([`crate::probe_os_tier`]): a
+/// command's own ([`bwrap_args`]) with no writable, protected, guarded or hidden path, in `/`,
+/// with the network off, so the probe needs every namespace, bind and mount a command needs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn probe_bwrap_args() -> Vec<String> {
+    bwrap_args(&[], &[], &Guards::default(), &[], "/", false)
 }
 
 /// bubblewrap: the whole filesystem read-only, the `writable` paths and a private /tmp
@@ -1002,7 +1016,9 @@ fn os_command(
     network: bool,
     extra_hidden: Vec<Mask>,
 ) -> Result<Command, ToolError> {
-    let mut process = Command::new("sandbox-exec");
+    let sandbox_exec = crate::os_probe::sandbox_program()
+        .ok_or_else(|| ToolError::Io("/usr/bin/sandbox-exec was not found".into()))?;
+    let mut process = Command::new(sandbox_exec);
     let mut hidden = hidden_masks();
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
@@ -1272,6 +1288,35 @@ mod tests {
             args.contains("-v /home/me/.cargo:/home/me/.cargo -w"),
             "{args}"
         );
+    }
+
+    /// The default tier's probe needs every namespace and mount a command needs, so a host where
+    /// the probe passes (a container refusing `/proc`, say, fails it) runs the commands too.
+    #[test]
+    fn the_probe_runs_bubblewrap_with_every_option_a_command_gets() {
+        let probe = probe_bwrap_args();
+        let command = bwrap_args(
+            &["/home/me/project".to_string()],
+            &["/home/me/project/.git".to_string()],
+            &Guards::default(),
+            &[],
+            "/home/me/project",
+            false,
+        );
+        for option in command.iter().filter(|arg| arg.starts_with("--")) {
+            if option != "--bind" {
+                assert!(probe.contains(option), "{option} missing from {probe:?}");
+            }
+        }
+        for option in [
+            "--proc",
+            "--dev",
+            "--tmpfs",
+            "--unshare-pid",
+            "--unshare-net",
+        ] {
+            assert!(probe.iter().any(|arg| arg == option), "{option}");
+        }
     }
 
     #[test]
