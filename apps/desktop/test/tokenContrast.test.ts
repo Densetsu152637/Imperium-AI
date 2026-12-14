@@ -407,7 +407,7 @@ for (const theme of ["dark", "light"]) {
   for (const accent of ACCENTS) {
     test(`${theme} theme, ${accent} accent: the file viewer's syntax colours and markers are readable`, () => {
       const vars = resolve(theme, accent);
-      const get = (name: string) => colour(vars.get(name), `${theme}/${accent} ${name}`);
+      const get = (name: string) => parseColour(value(vars, name), `${theme}/${accent} ${name}`);
       const sunken = get("--surface-sunken").rgb;
       const lineWash = over(get("--surface-active"), sunken);
       const matchWash = over(get("--warn-soft"), sunken);
