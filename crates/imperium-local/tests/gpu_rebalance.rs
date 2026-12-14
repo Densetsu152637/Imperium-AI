@@ -542,7 +542,7 @@ async fn an_upgrade_is_called_off_when_a_call_waits_to_load_another_model() {
         size_bytes: 63 * GIB,
         ..model("b")
     };
-    let (supervisor, log, before) =
+    let (supervisor, log, _before) =
         started_partly(start_with(vec![model("a"), big], 4, true, false, 600)).await;
     let running = supervisor.acquire("a", "s/one").await.unwrap();
     free_vram(&supervisor, 8).await;
