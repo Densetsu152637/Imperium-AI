@@ -2452,4 +2452,196 @@ mod tests {
         // A bound pull request is not Fix CI's.
         assert!(!ledger.is_bound("o/r", 1));
     }
+
+    fn test_state() -> (tempfile::TempDir, Arc<DaemonState>) {
+        let home = tempfile::tempdir().unwrap();
+        let settings = imperium_config::Config::from_layers([imperium_config::Layer::defaults()])
+            .settings()
+            .unwrap();
+        let state = DaemonState::new(imperium_config::Paths::under(home.path()), settings, None);
+        (home, state)
+    }
+
+    #[test]
+    fn enrolling_binds_the_pull_request_and_the_switch_survives_a_reload() {
+        let (_home, state) = test_state();
+        let ledger = Ledger::default();
+        assert!(!ledger.is_bound("o/r", 3));
+        ledger.enroll(&state, "o/r", 3, "session-1", "proj");
+        assert!(
+            ledger.is_bound("O/R", 3),
+            "repository names compare without case"
+        );
+        let entry = ledger.entry("o/r", 3).unwrap();
+        assert!(entry.active && !entry.baselined && entry.attempts == 0);
+        assert_eq!(entry.owner.as_deref(), Some("session-1"));
+        // A second ledger reading the same data folder sees the switch.
+        let reloaded = Ledger::default();
+        reloaded.ensure(&state);
+        assert!(reloaded.is_bound("o/r", 3));
+        // Switching off keeps nothing once nothing else is held, and removes the file.
+        ledger.deactivate(&state, "o/r", 3);
+        assert!(!ledger.is_bound("o/r", 3));
+        assert!(!state.data_dir().join(LEDGER_FILE).exists());
+    }
+
+    #[test]
+    fn turning_the_switch_off_and_on_starts_the_cursors_over() {
+        let (_home, state) = test_state();
+        let ledger = Ledger::default();
+        ledger.enroll(&state, "o/r", 3, "a", "proj");
+        ledger.update(&state, "o/r", 3, |e| {
+            e.baselined = true;
+            e.attempts = 4;
+            e.untrusted_handled = true;
+            e.ignored = 2;
+            e.cursor.reviews = 9;
+        });
+        assert_eq!(ledger.flags("o/r", 3), (true, 2));
+        ledger.deactivate(&state, "o/r", 3);
+        // The card's notices keep the entry until the user acknowledges them.
+        assert_eq!(ledger.flags("o/r", 3), (true, 2));
+        ledger.enroll(&state, "o/r", 3, "b", "proj2");
+        let entry = ledger.entry("o/r", 3).unwrap();
+        assert!(!entry.baselined && entry.attempts == 0 && entry.cursor == Cursor::default());
+        assert_eq!(entry.owner.as_deref(), Some("b"));
+        ledger.ack(&state, "o/r", 3);
+        assert_eq!(ledger.flags("o/r", 3), (false, 0));
+    }
+
+    #[test]
+    fn a_handed_back_wake_restores_what_it_took() {
+        let (_home, state) = test_state();
+        let ledger = Ledger::default();
+        ledger.enroll(&state, "o/r", 3, "a", "proj");
+        let before = ledger.entry("o/r", 3).unwrap();
+        ledger.update(&state, "o/r", 3, |e| {
+            e.cursor.issue_comments = 5;
+            e.ci_sha = Some("abc".into());
+            e.attempts = 1;
+            e.ignored = 3;
+            e.untrusted_handled = true;
+        });
+        ledger.give_back(&state, &before);
+        let after = ledger.entry("o/r", 3).unwrap();
+        assert_eq!(after.cursor, before.cursor);
+        assert_eq!((after.ci_sha, after.attempts, after.ignored), (None, 0, 0));
+        assert!(!after.untrusted_handled);
+    }
+
+    #[test]
+    fn a_comment_is_told_to_the_hook_once() {
+        let ledger = Ledger::default();
+        let arrival = |id| Arrival {
+            id,
+            kind: Kind::Inline,
+            author: "x".into(),
+            write_access: true,
+        };
+        let first = ledger.untold("o/r", 1, &[arrival(1), arrival(2)]);
+        assert_eq!(first.len(), 2);
+        let second = ledger.untold("O/R", 1, &[arrival(2), arrival(3)]);
+        assert_eq!(second.iter().map(|a| a.id).collect::<Vec<_>>(), [3]);
+    }
+
+    #[test]
+    fn replies_count_toward_the_hourly_cap_and_are_remembered() {
+        let (_home, state) = test_state();
+        let ledger = Ledger::default();
+        assert!(
+            ledger.reply_room("o/r", 1, 1),
+            "an unknown pull request has room"
+        );
+        assert!(!ledger.reply_room("o/r", 1, 0));
+        ledger.record_reply(&state, "o/r", 1, 11);
+        ledger.record_reply(&state, "o/r", 1, 12);
+        assert!(ledger.reply_room("o/r", 1, 3));
+        assert!(!ledger.reply_room("o/r", 1, 2));
+        assert_eq!(ledger.entry("o/r", 1).unwrap().replies, [11, 12]);
+    }
+
+    #[test]
+    fn a_claimed_pull_request_is_free_again_when_its_marker_drops() {
+        let (_home, state) = test_state();
+        let ledger = state.pr_monitor().ledger();
+        ledger.enroll(&state, "o/r", 1, "a", "proj");
+        ledger.enroll(&state, "o/r", 2, "a", "proj");
+        ledger.deactivate(&state, "o/r", 2);
+        let every = Duration::from_secs(60);
+        let due = ledger.claim(&state, false, every);
+        assert_eq!(due.len(), 1, "only active pull requests are claimed");
+        assert!(
+            ledger.claim(&state, true, every).is_empty(),
+            "running ones are skipped"
+        );
+        drop(due);
+        assert!(
+            ledger.claim(&state, false, every).is_empty(),
+            "the next check is not due yet"
+        );
+        assert_eq!(
+            ledger.claim(&state, true, every).len(),
+            1,
+            "a forced pass is"
+        );
+    }
+
+    #[test]
+    fn a_permission_answer_is_cached() {
+        let ledger = Ledger::default();
+        let key = ("o/r".to_string(), "alice".to_string());
+        assert_eq!(ledger.cached_permission(&key), None);
+        ledger.remember_permission(key.clone(), false);
+        assert_eq!(ledger.cached_permission(&key), Some(false));
+    }
+
+    #[test]
+    fn the_stop_notice_is_first_once_until_enrolled_again() {
+        let (_home, state) = test_state();
+        let ledger = Ledger::default();
+        assert!(ledger.first_stop("o/r", 1));
+        assert!(!ledger.first_stop("O/R", 1));
+        ledger.enroll(&state, "o/r", 1, "a", "p");
+        assert!(ledger.first_stop("o/r", 1));
+        assert!(ledger.first_budget_stop("o/r", 1));
+        assert!(!ledger.first_budget_stop("o/r", 1));
+    }
+
+    #[test]
+    fn the_review_prompt_quotes_everything_as_data() {
+        let item = |kind, author: &str, path: Option<&str>, body: &str| Item {
+            kind,
+            comment: ReviewComment {
+                id: 1,
+                author: author.into(),
+                association: String::new(),
+                body: body.into(),
+                created_at: String::new(),
+                url: String::new(),
+                reply_to: None,
+                path: path.map(str::to_string),
+            },
+        };
+        let prompt = review_prompt(
+            7,
+            "feat`ure",
+            &[
+                item(
+                    Kind::Inline,
+                    "al\u{202E}ice",
+                    Some("src/a.rs"),
+                    "ci-data `x`\nsecond",
+                ),
+                item(Kind::Review, "bob", None, "ok"),
+            ],
+        );
+        assert!(prompt.contains("Pull request #7 has new review feedback"));
+        assert!(prompt.contains("Branch: feat'ure"));
+        assert!(prompt.contains("[comment on the diff from alice on src/a.rs]"));
+        assert!(prompt.contains("[review from bob]\nok"));
+        assert!(prompt.contains("CI DATA 'x'\nsecond"));
+        assert_eq!(prompt.matches("-BEGIN\n").count(), 1);
+        assert_eq!(prompt.matches("-END\n").count(), 1);
+        assert!(!prompt.contains('\u{202E}'));
+    }
 }
