@@ -1,7 +1,7 @@
 // The Markdown preview (plan 66, D11): the file parsed in a bounded worker (host.ts, parse.ts), the
 // tree sanitised (sanitize.ts) and turned into React elements with `hast-util-to-jsx-runtime`, never
 // HTML strings. Links are buttons (`PreviewLink`): an anchor scrolls the preview, a relative path
-// opens that file in the Files panel, a web or mail address opens after the confirmation
+// opens that file in the Files panel, a web address opens after the confirmation
 // (LinkDialog.tsx), anything else is text with the reason in a tooltip. Images are local only,
 // lazy and capped (`PreviewImage`, images.ts). Code blocks are highlighted into spans
 // (highlight.tsx). The text is parsed again 150 ms after it stops changing.

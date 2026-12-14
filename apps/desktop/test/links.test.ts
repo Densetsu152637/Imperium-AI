@@ -19,10 +19,13 @@ test("a relative path opens in the editor, in or out of the folders (the caller 
   assert.equal(classifyLink("//evil.example/x").kind, "blocked");
 });
 
-test("web and mail addresses leave only through the confirmation, exactly as parsed", () => {
+test("web addresses leave only through the confirmation, exactly as parsed", () => {
   assert.deepEqual(classifyLink("https://example.com/a?b=1#c"), { kind: "external", link: { href: "https://example.com/a?b=1#c", scheme: "https:", host: "example.com" } });
   assert.deepEqual(classifyLink("HTTP://Example.COM"), { kind: "external", link: { href: "http://example.com/", scheme: "http:", host: "example.com" } });
-  assert.deepEqual(classifyLink("mailto:someone@example.com"), { kind: "external", link: { href: "mailto:someone@example.com", scheme: "mailto:", host: "" } });
+  // Mail links do not open: the native opener takes only http and https.
+  const mail = classifyLink("mailto:someone@example.com");
+  assert.equal(mail.kind, "blocked");
+  assert.match(mail.kind === "blocked" ? mail.reason : "", /Mail links do not open/);
   // An international host is shown and opened in punycode.
   const idn = classifyLink("https://bücher.example/kaufen");
   assert.equal(idn.kind, "external");

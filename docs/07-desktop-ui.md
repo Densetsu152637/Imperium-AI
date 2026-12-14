@@ -410,9 +410,10 @@ is read again when the connection returns.
   - Links are buttons, never anchors. An address passes react-markdown's `defaultUrlTransform` and
     the classifier in `src/shared/links.ts`: `#anchor` scrolls the preview, a relative path opens
     that file in the panel (one outside the file's folder only when `files.locate` places it in
-    another folder of the session), and `http`, `https` and `mailto` open only after a
-    confirmation that shows the full address, the host in punycode and the link's text. Any other
-    address is text, with the reason in a tooltip.
+    another folder of the session), and `http` and `https` open only after a confirmation that
+    shows the full address, the host in punycode and the link's text. Any other address, `mailto`
+    included, is text, with the reason in a tooltip: the native opener hands only http and https
+    addresses to the system, the narrow choice kept on purpose.
   - Images are local only: a relative path inside the file's root, read with `files.read` and
     shown only when Imperium Core found image magic bytes. They load when within a screen of the
     view, at most 50 per file and 40 MiB in all. A remote image is never fetched (a placeholder
@@ -420,6 +421,8 @@ is read again when the connection returns.
   - Code blocks are highlighted into spans with the viewer's languages. The preview is parsed again
     150 ms after the text changes; the source and preview scroll together, and a click on a block
     brings the source to its line.
+  - Not yet: the preview following typing, which waits for the editable buffer (plan 66 stage
+    E3a); today it follows the file when it is read again.
 - The panel is built in: mods cannot wrap or replace it, and it takes no modules.
 
 ## Shell

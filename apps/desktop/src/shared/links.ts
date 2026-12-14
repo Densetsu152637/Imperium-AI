@@ -1,18 +1,19 @@
 // What a link in content the app did not write (a Markdown file, an agent's text) may do. Every
 // address passes react-markdown's `defaultUrlTransform` (which empties `javascript:`, `vbscript:`,
 // `data:` and any scheme it does not know), then `classifyLink` sorts it: an anchor in the same
-// document, a path relative to the document, a web or mail address that opens only after the user
+// document, a path relative to the document, a web address that opens only after the user
 // confirms it (`ExternalLink`, shown in full with the host in punycode), or a link that does not
-// open, with the reason. Nothing here navigates; the caller acts on the result.
+// open, with the reason. Mail links do not open: the native opener hands only http and https
+// addresses to the system. Nothing here navigates; the caller acts on the result.
 
 import { defaultUrlTransform } from "react-markdown";
 
 export type ExternalLink = {
   /** The exact address handed to the opener: the parsed URL, its host in punycode. */
   href: string;
-  /** `https:`, `http:` or `mailto:`. */
-  scheme: "http:" | "https:" | "mailto:";
-  /** The host as the opener will see it (punycode for an international name); empty for mail. */
+  /** `https:` or `http:`. */
+  scheme: "http:" | "https:";
+  /** The host as the opener will see it (punycode for an international name). */
   host: string;
 };
 
@@ -23,7 +24,7 @@ export type LinkTarget =
   | { kind: "blocked"; reason: string };
 
 /** The schemes that may leave the app, after a confirmation. */
-const EXTERNAL = new Set(["http:", "https:", "mailto:"]);
+const EXTERNAL = new Set(["http:", "https:"]);
 const SCHEME = /^([a-z][a-z0-9+.-]*):/i;
 
 /**
@@ -48,6 +49,7 @@ export function classifyLink(raw: string): LinkTarget {
   const scheme = SCHEME.exec(safe);
   if (scheme) {
     const name = `${scheme[1].toLowerCase()}:`;
+    if (name === "mailto:") return { kind: "blocked", reason: "Mail links do not open from Imperium. Copy the address from the source instead." };
     if (!EXTERNAL.has(name)) return { kind: "blocked", reason: `Links of this kind (${name}) do not open from a preview.` };
     let url: URL;
     try {
@@ -55,8 +57,8 @@ export function classifyLink(raw: string): LinkTarget {
     } catch {
       return { kind: "blocked", reason: "This address is not valid." };
     }
-    if (url.protocol !== "mailto:" && url.hostname === "") return { kind: "blocked", reason: "This address has no host." };
-    return { kind: "external", link: { href: url.href, scheme: url.protocol as ExternalLink["scheme"], host: url.protocol === "mailto:" ? "" : url.host } };
+    if (url.hostname === "") return { kind: "blocked", reason: "This address has no host." };
+    return { kind: "external", link: { href: url.href, scheme: url.protocol as ExternalLink["scheme"], host: url.host } };
   }
   if (safe.startsWith("//") || safe.startsWith("\\\\")) return { kind: "blocked", reason: "Addresses without a scheme do not open from a preview." };
   const hash = safe.indexOf("#");

@@ -109,6 +109,7 @@ test("an image is local inside the root, never remote, never SVG", () => {
   assert.equal(planImage("docs/a.md", "data:image/png;base64,AAAA").kind, "refused");
   assert.equal(planImage("docs/a.md", "javascript:alert(1)").kind, "refused");
   assert.equal(planImage("docs/a.md", "file:///etc/x.png").kind, "refused");
+  assert.equal(planImage("docs/a.md", "mailto:a@example.com").kind, "refused");
 });
 
 test("an image shows only when Imperium Core found an image, within the caps", () => {

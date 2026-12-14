@@ -22,7 +22,6 @@ export type ImagePlan =
 export function planImage(file: string, src: string): ImagePlan {
   const target = classifyLink(src);
   if (target.kind === "external") {
-    if (target.link.scheme === "mailto:") return { kind: "refused", reason: "Not an image address." };
     return { kind: "remote", host: target.link.host, href: target.link.href };
   }
   if (target.kind !== "relative") return { kind: "refused", reason: target.kind === "blocked" ? target.reason : "Not an image address." };
