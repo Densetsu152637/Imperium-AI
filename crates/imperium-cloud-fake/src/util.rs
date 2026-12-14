@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use imperium_cloud_api::error::{ErrorBody, RETRY_AFTER_HEADER};
-use imperium_cloud_api::oauth::OAuthError;
+use imperium_cloud_client::error::{ErrorBody, RETRY_AFTER_HEADER};
+use imperium_cloud_client::oauth::OAuthError;
 use serde::Serialize;
 
 const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";

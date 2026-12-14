@@ -54,6 +54,13 @@ pub struct AgentDef {
     /// A model id or spec, or `inherit` (the delegating agent's model); `None`: the delegation's
     /// ordinary routing.
     pub model: Option<String>,
+    /// Skills the agent starts with, as the file lists them under `skills` (a full name such as
+    /// `doctrine:coding`, or a bare one). The engine loads each through the skill loader when
+    /// the agent starts, so its text is in the agent's first request.
+    pub skills: Vec<String>,
+    /// The namespace of a pack's agents (the pack's `skills_prefix`): the agent is
+    /// `<namespace>:<name>`. `None` for every other source, whose agents are bare.
+    pub namespace: Option<String>,
     /// The agent's instructions: the file's body.
     pub prompt: String,
     /// `harness`: the loop the agent runs, `native` or `ratio:<package>` (a harness profile,
@@ -68,11 +75,62 @@ pub struct AgentDef {
     pub path: PathBuf,
 }
 
+impl AgentDef {
+    /// `<namespace>:<name>` for a pack's agent, else the bare name.
+    pub fn full_name(&self) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{namespace}:{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+impl AgentDef {
+    /// Appends the text of each skill the file lists to the agent's instructions, loaded with
+    /// `load` (the skill loader: a skill's name to its text), so the agent starts with them. A
+    /// skill that cannot be loaded is left out and reported in the returned notes.
+    pub fn preload_skills(&mut self, load: &dyn Fn(&str) -> Result<String, String>) -> Vec<String> {
+        let mut notes = Vec::new();
+        for skill in self.skills.clone() {
+            match load(&skill) {
+                Ok(text) => self
+                    .prompt
+                    .push_str(&format!("
+
+## Preloaded skill: {skill}
+
+{text}")),
+                Err(error) => notes.push(format!(
+                    "the agent {}: the skill {skill} could not be preloaded ({error}), so it was                      left out",
+                    self.full_name()
+                )),
+            }
+        }
+        notes
+    }
+}
+
+/// The agent `name` names among `agents`: the full name first (so a user's `critic` and a
+/// pack's `doctrine:critic` are each reached by their own), then a bare name that exactly one
+/// agent has. A bare name several namespaced agents share finds none: use a full name.
+pub fn find<'a>(agents: &'a [AgentDef], name: &str) -> Option<&'a AgentDef> {
+    if let Some(agent) = agents.iter().find(|agent| agent.full_name() == name) {
+        return Some(agent);
+    }
+    let mut bare = agents.iter().filter(|agent| agent.name == name);
+    match (bare.next(), bare.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 /// An `agents/` folder to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentFolder {
     pub dir: PathBuf,
     pub origin: String,
+    /// The namespace of its agents (a pack's `skills_prefix`).
+    pub namespace: Option<String>,
 }
 
 impl AgentFolder {
@@ -80,6 +138,20 @@ impl AgentFolder {
         AgentFolder {
             dir,
             origin: origin.into(),
+            namespace: None,
+        }
+    }
+
+    /// A pack's `agents/` folder (origin `pack:<name>`): its agents are `<prefix>:<name>` when
+    /// the pack has a prefix, as its skills are.
+    pub fn pack(dir: PathBuf, pack_name: &str, prefix: Option<&str>) -> Self {
+        AgentFolder {
+            dir,
+            origin: format!("pack:{pack_name}"),
+            namespace: prefix
+                .map(str::trim)
+                .filter(|prefix| !prefix.is_empty())
+                .map(str::to_string),
         }
     }
 }
@@ -96,8 +168,8 @@ enum Value {
 /// The fields of a front matter, in file order.
 type Fields = Vec<(String, Value)>;
 
-/// Reads agent files from `folders`, lowest precedence first: an agent of the same name in a
-/// later folder replaces an earlier one. Returns the agents by name, and what to tell the user
+/// Reads agent files from `folders`, lowest precedence first: an agent of the same full name in
+/// a later folder replaces an earlier one. Returns the agents by name, and what to tell the user
 /// (a file that could not be used, and the keys it has that are ignored).
 pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
     let mut agents: BTreeMap<String, AgentDef> = BTreeMap::new();
@@ -111,20 +183,22 @@ pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
         for file in files {
             let (agent, mut found) = read_file(&file, &folder.origin);
             notices.append(&mut found);
-            let Some(agent) = agent else {
+            let Some(mut agent) = agent else {
                 continue;
             };
-            if let Some(first) = here.get(&agent.name) {
+            agent.namespace = folder.namespace.clone();
+            let full = agent.full_name();
+            if let Some(first) = here.get(&full) {
                 notices.push(format!(
                     "{}: the agent {} is already defined by {}, so this file was ignored",
                     file.display(),
-                    agent.name,
+                    full,
                     first.display()
                 ));
                 continue;
             }
-            here.insert(agent.name.clone(), file);
-            agents.insert(agent.name.clone(), agent);
+            here.insert(full.clone(), file);
+            agents.insert(full, agent);
         }
     }
     (agents.into_values().collect(), notices)
@@ -231,6 +305,7 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
     let mut description = None;
     let mut tools = None;
     let mut model = None;
+    let mut skills = Vec::new();
     let mut harness = None;
     let mut harness_settings = BTreeMap::new();
     for (key, value) in fields {
@@ -238,6 +313,19 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
             "name" => name = Some(scalar(&key, value)?),
             "description" => description = Some(scalar(&key, value)?),
             "model" => model = Some(scalar(&key, value)?),
+            "skills" => {
+                let items: Vec<String> = match value {
+                    Value::Text(text) => text.split(',').map(str::to_string).collect(),
+                    Value::List(items) => items,
+                    Value::Map(_) => return Err("skills must be text or a list".into()),
+                };
+                for item in items {
+                    let item = item.trim().to_string();
+                    if !item.is_empty() && !skills.contains(&item) {
+                        skills.push(item);
+                    }
+                }
+            }
             "harness" => harness = Some(harness_field(scalar(&key, value)?)?),
             "harness_settings" => harness_settings = settings_field(value)?,
             "tools" => {
@@ -285,6 +373,8 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
         no_tools: tools.as_ref().is_some_and(Vec::is_empty),
         tools: tools.filter(|tools| !tools.is_empty()),
         model,
+        skills,
+        namespace: None,
         prompt,
         harness,
         harness_settings,
@@ -356,6 +446,8 @@ pub fn builtin_profiles(packages: &[&str]) -> Vec<AgentDef> {
             tools: None,
             no_tools: false,
             model: None,
+            skills: Vec::new(),
+            namespace: None,
             prompt: String::new(),
             harness: Some(format!("ratio:user:{name}")),
             harness_settings: BTreeMap::new(),
@@ -425,7 +517,7 @@ pub(crate) fn index_lines(agents: &[AgentDef]) -> String {
         if first.chars().count() > INDEX_CHARS {
             shown.push_str("...");
         }
-        text.push_str(&format!("- {}: {shown}\n", agent.name));
+        text.push_str(&format!("- {}: {shown}\n", agent.full_name()));
     }
     if agents.len() > INDEX_LIMIT {
         text.push_str(&format!("- ... and {} more\n", agents.len() - INDEX_LIMIT));
@@ -876,13 +968,15 @@ mod tests {
     #[test]
     fn unknown_keys_are_ignored_and_reported() {
         let (agent, ignored) = parse(
-            "---\nname: a\ndescription: d\ncolor: blue\nskills:\n  - x\n---\nBody",
+            "---\nname: a\ndescription: d\ncolor: blue\nhooks:\n  - x\nskills:\n  - x\n---\nBody",
             "user",
             Path::new("a.md"),
         )
         .unwrap();
         assert_eq!(agent.name, "a");
-        assert_eq!(ignored, vec!["color".to_string(), "skills".to_string()]);
+        // `skills` is honoured (preloaded at start), so it is not among the ignored keys.
+        assert_eq!(ignored, vec!["color".to_string(), "hooks".to_string()]);
+        assert_eq!(agent.skills, ["x"]);
     }
 
     #[test]

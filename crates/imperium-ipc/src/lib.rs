@@ -40,7 +40,7 @@ pub use windows::confine;
 pub use windows::{
     ClientProcess, Listener, Stream, client_process, connect, current_user_sid, file_acl,
     harden_dll_search, hello_check, link_count, peer_pid, restrict_folder_to_current_user,
-    restrict_to_current_user,
+    restrict_to_current_user, reveal,
 };
 
 #[cfg(all(test, any(unix, windows)))]

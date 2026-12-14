@@ -10,11 +10,13 @@ mod dll;
 mod hello;
 mod links;
 mod process;
+mod reveal;
 
 pub use dll::harden_dll_search;
 pub use hello::hello_check;
 pub use links::link_count;
 pub use process::{ClientProcess, client_process};
+pub use reveal::reveal;
 
 use std::ffi::c_void;
 use std::io;
