@@ -190,9 +190,15 @@ is `(owner's own pull request) && local runner || hosted label`.
 `IMPERIUM_LOCAL_RUNNERS` not to be `off`. To send every job back to the hosted runners at once,
 with no commit: `gh variable set IMPERIUM_LOCAL_RUNNERS --body off` (and `gh variable delete
 IMPERIUM_LOCAL_RUNNERS`, or set it to any other value, to turn the local runners back on). The
-`workflows` job runs `scripts/ci/check-runner-routing.py`, which fails when a `runs-on` that can
-resolve to a self-hosted runner lacks the exact owner-pull-request condition and the kill switch;
-`scripts/ci/test-check-runner-routing.sh` shows it catching weakened copies.
+`workflows` job runs `scripts/ci/check-runner-routing.py` over every `.github/workflows/*.y*ml`. It
+fails when (1) a `runs-on` that mentions `self-hosted` or `imperium-local` is not, on one line,
+exactly `${{ (owner-pull-request condition && kill switch) && <labels> || <'hosted' literal or
+matrix.os> }}`, or (2) `self-hosted` or a quoted `imperium-local` label appears anywhere else outside
+comments (a matrix, `env`, outputs, `fromJSON` or a fallback branch). It does not follow a
+`runs-on` that gets its label from something else without naming one; rule 2 is what catches a
+label smuggled in through a matrix or output defined in the same file.
+`scripts/ci/test-check-runner-routing.sh` shows it catching weakened copies, a label in the
+fallback branch or a matrix, and a `.yaml` file.
 
 | Job | Local runner for an owner pull request | Stays hosted because |
 | --- | --- | --- |
