@@ -10,7 +10,7 @@
 #      request into BASE_REF was merged as this commit, and that pull request's `CI gate` on its
 #      head completed with success. Every commit on experimental is a pull request merged after
 #      its gate passed.
-# Only `CI gate` counts, so an informational check cannot force a full run. A gate that completed
+# Only `CI gate` and `CI gate (experimental)` count, so an informational check cannot force a full run. A gate that completed
 # with any other conclusion than success or cancelled answers `false`, even beside a passed one.
 # Anything else, including an API error, a missing token or input, a pull request gate that was
 # cancelled or still runs, or no single matching pull request, prints `false`, so the full checks
@@ -23,10 +23,13 @@ gh_bin="${GH:-gh}"
 sha_re='^[0-9a-f]{40}$'
 repo=''
 
-# The status and conclusion of each `CI gate` check run (the latest attempt) on a commit.
+# The status and conclusion of each gate check run (the latest attempt) on a commit: `CI gate`, and
+# `CI gate (experimental)`, the gate of a pull request into experimental (ci.yml's gate-any-os).
 gates() {
-  "$gh_bin" api --paginate "repos/$repo/commits/$1/check-runs?check_name=CI%20gate&per_page=100" \
-    --jq '.check_runs[] | "\(.status) \(.conclusion)"'
+  local name
+  for name in 'CI%20gate' 'CI%20gate%20%28experimental%29'; do
+    "$gh_bin" api --paginate "repos/$repo/commits/$1/check-runs?check_name=$name&per_page=100"       --jq '.check_runs[] | "\(.status) \(.conclusion)"' || return 1
+  done
 }
 
 # What a commit's gate runs say: `none` (pending) when any has not completed, else `failed` when

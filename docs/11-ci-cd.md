@@ -86,22 +86,31 @@ families are `rust`, `script-worker`, `limits`, `python-cas` and `presence-e2e`;
 pass on every event.
 
 `needs:` waits for every leg of a matrix job, so a stuck macOS runner would hold a gate that needs
-`rust`. Two jobs therefore carry the check name `CI gate`, exclusive by their `if:`:
+`rust`. Two gate jobs therefore exist, exclusive by their `if:`, and **they have different names**:
 
-| Event | `gate` | `gate-any-os` |
-| ----- | ------ | ------------- |
+| Event | `CI gate` (`gate`) | `CI gate (experimental)` (`gate-any-os`) |
+| ----- | ------------------ | ---------------------------------------- |
 | Pull request into `experimental` | skipped | runs |
-| Everything else | runs: needs every job, every leg (`scripts/ci/gate.sh`) | skipped |
+| Everything else (pull request into `main`, push, merge queue) | runs: needs every job, every leg (`scripts/ci/gate.sh`) | skipped |
+
+The names differ on purpose. Branch protection on `main` requires `CI gate`; GitHub counts a skipped
+job as success, so a skipped twin of the same name would satisfy the requirement before the real
+gate (which waits for every leg, macOS included) has a check run at all. The only check called
+`CI gate` is the full gate, which is never skipped on `main`-base events. `experimental` has no
+protection, and nothing requires `CI gate (experimental)`; tooling that watches an
+experimental-base pull request reads that name (and ignores the skipped `CI gate`). `base-green.sh`
+reads both names and ignores skipped runs.
 
 `gate-any-os` needs only the OS-independent jobs (checked by `gate.sh` with `OS_FAMILIES` naming the
 families to leave out) and then runs `scripts/ci/gate-any-os.sh`, which polls this run's job list
 through the API (`actions: read`, the workflow's own read-only `GITHUB_TOKEN`) every 30 seconds. A
 family passes the moment one of its legs succeeds, and the slower or stuck legs are not waited for:
 they keep running and report as information. A family fails when all its legs have finished and none
-succeeded; the job's 130-minute timeout bounds a family that never gets a green leg. The skipped
-twin `CI gate` check counts as passing for branch protection, and `base-green.sh` ignores a skipped
-gate as it ignores a cancelled one. `scripts/ci/test-gate-any-os.sh` (no network, no `jq`) and the
-`OS_FAMILIES` cases of `test-gate.sh` check both halves.
+succeeded; the job's 130-minute timeout bounds a family that never gets a green leg. Only like-for-like
+legs (the same test on different OSes) form a family: `rust`, `script-worker`, `limits`, `python-cas`
+and the presence headless probes. The Linux-only presence end-to-end test (`presence e2e (linux)`, 120
+minutes) is not a leg of that family but a required job that must succeed. `scripts/ci/test-gate-any-os.sh`
+(no network, no `jq`) and the `OS_FAMILIES` cases of `test-gate.sh` check both halves.
 
 ### Stability markers (`stable-markers` job)
 
@@ -109,7 +118,7 @@ After a push to `experimental` (never a pull request, never a fork, always a Git
 `stable-markers` job of `ci.yml` runs `scripts/ci/stable-markers.sh`. For each OS (`windows`, `linux`,
 `macos`) whose legs all passed for that commit it moves the lightweight tag
 `experimental-stable-<os>` to the commit (a forced `PATCH` of `git/refs/tags/...`, a `POST` when the
-tag is missing). An OS that failed or did not run keeps its tag on the last commit that passed, and
+tag is missing), and only forward: the commit a marker holds must be an ancestor of the new one (the compare API says `ahead` or `identical`), so rerunning an old run cannot move it back. An OS that failed or did not run keeps its tag on the last commit that passed, and
 nothing moves while an OS-independent job failed. The run summary has a table per platform: passed,
 failed, not run or not finished, with the commit each tag points at. Only this job holds
 `contents: write`; it is `continue-on-error`, so a tag ruleset that refuses the move shows as an error

@@ -56,6 +56,7 @@ check_runs() {
   [ "${#pages[@]}" -gt 0 ] || pages+=('{"total_count":0,"check_runs":[]}')
 }
 case "$path" in
+  *"check_name=CI%20gate%20%28experimental%29"*) pages+=('{"total_count":0,"check_runs":[]}') ;;
   *"/compare/"*) pages+=("{\"merge_base_commit\":{\"sha\":\"$mb\"}}") ;;
   *"/commits/$mb/check-runs"*) check_runs "${STUB_OWN:-none}" ;;
   *"/commits/$pr/check-runs"*) check_runs "${STUB_PR:-completed:success}" ;;

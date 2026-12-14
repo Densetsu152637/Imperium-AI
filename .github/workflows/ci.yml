@@ -607,8 +607,10 @@ jobs:
         shell: bash
         run: RATIO="$RUNNER_TEMP/ratio/bin/ratio" bash harnesses/scripts/check.sh
 
-  # A pull request into `experimental` has its own gate below (`gate-any-os`), named the same: this
-  # one is skipped there, and gate-any-os is skipped everywhere else, so one `CI gate` check runs.
+  # A pull request into `experimental` has its own gate below (`gate-any-os`, named `CI gate
+  # (experimental)`): this one is skipped there. The names differ so that the only check called
+  # `CI gate` (the one branch protection on main requires) is this gate: a skipped twin of the same
+  # name would read as success before this gate, which waits for every leg, has a check run at all.
   gate:
     name: CI gate
     if: ${{ always() && !(github.event_name == 'pull_request' && github.base_ref == 'experimental') }}
@@ -628,14 +630,14 @@ jobs:
 
   # The `CI gate` of a pull request into `experimental` (experimental PRs iterate faster): an
   # OS-independent job (docs, web, deny, lint, ...) must pass as in `gate`, but each family of OS
-  # legs (rust, limits, script-worker, python-cas, presence-e2e) needs only ONE green leg, and the
+  # legs (rust, limits, script-worker, python-cas, the presence headless probes) needs only ONE green leg, and the
   # gate does not wait for the others once it has one, so a stuck macOS runner cannot hold it. The
   # families are therefore not in `needs` (that waits for every leg): scripts/ci/gate-any-os.sh reads
   # this run's job list through the API (actions: read) until each family has a green leg, or has
   # finished with none. The other legs still run and report. Merging experimental into main, pushes
   # and merge groups use `gate`, which needs every leg of every family.
   gate-any-os:
-    name: CI gate
+    name: CI gate (experimental)
     if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'experimental' }}
     needs: [detect, docs, workflows, deny, remote-proto-fuzz, limits-dbus, confine-24, sandbox-noble, web, python, harnesses, server, source]
     runs-on: ubuntu-latest
@@ -658,7 +660,10 @@ jobs:
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
           # The families whose code exists and that detect did not skip (the documentation fast path).
-          FAMILIES: ${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.rust == 'true' && 'rust script-worker limits' || '' }} ${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.python_cas == 'true' && 'python-cas' || '' }} ${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.presence == 'true' && 'presence-e2e' || '' }}
+          FAMILIES: ${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.rust == 'true' && 'rust;script-worker;limits;' || '' }}${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.python_cas == 'true' && 'python-cas;' || '' }}${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.presence == 'true' && 'presence-e2e / presence check on a headless runner;' || '' }}
+          # The presence end-to-end test runs on Linux only (120 minutes) and the headless probes are a
+          # different, short test per OS: a green probe must not stand in for the end-to-end test.
+          REQUIRED_JOBS: ${{ needs.detect.outputs.code == 'true' && needs.detect.outputs.presence == 'true' && 'presence-e2e / presence e2e (linux)' || '' }}
         run: bash scripts/ci/gate-any-os.sh
 
   # Per-platform stability markers (scripts/ci/stable-markers.sh): after a push to experimental
