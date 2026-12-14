@@ -516,6 +516,7 @@ You review code. Report only problems you can point to ...
     methods: "warrant,defeater"
   ---
   ```
+
 - **Fields.** `name` (required, kebab-case) and `description` (required: when to use it) must be
   set, and the body must not be empty, or the file is skipped with a notice. `tools` is a comma
   list or a YAML list; `model` is a model id or spec, or `inherit`. Any other key (`color`,
