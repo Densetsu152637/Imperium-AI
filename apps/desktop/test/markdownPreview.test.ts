@@ -13,7 +13,7 @@ import type { FileContent } from "@imperium/protocol";
 import { createParseHost, type WorkerLike } from "../src/editor/preview/host.ts";
 import { ImageBudget, imageFromRead, MAX_IMAGE_BYTES, MAX_IMAGES, planImage } from "../src/editor/preview/images.ts";
 import { MAX_DEPTH, measure, parseMarkdown, prefixDepth, type ParseResult } from "../src/editor/preview/parse.ts";
-import { crossRootTarget, isMarkdownName, previewLink, resolveInRoot, splitRoot } from "../src/editor/preview/paths.ts";
+import { crossRootTarget, isMarkdownName, previewLink, resolveInRoot, splitRoot, windowsRoot } from "../src/editor/preview/paths.ts";
 import { ALLOWED, blockLines, HIGHLIGHT_TOTAL_CHARS, sanitizeTree, slug } from "../src/editor/preview/sanitize.ts";
 
 const PREFIX = "md-1-";
@@ -114,6 +114,22 @@ test("a link outside the file's root is text and never reaches Imperium Core", (
     if (!odd.endsWith(" ")) assert.equal(previewLink(at("docs/a.md"), odd, UNC_ROOTS).kind, "blocked", odd);
   }
   assert.equal(resolveInRoot("docs/a.md", "../x.md").ok, true);
+  // Under a POSIX root `a.` and `a ` are plain names; dots and spaces alone stay refused.
+  const posix = [{ index: 0, path: "/work/demo" }];
+  assert.deepEqual(resolveInRoot("docs/a.md", "x.md.", false), { ok: true, path: "docs/x.md." });
+  assert.deepEqual(resolveInRoot("docs/a.md", "dir./x.md", false), { ok: true, path: "docs/dir./x.md" });
+  assert.deepEqual(previewLink(at("docs/a.md"), "x.md.", posix), { kind: "file", path: "docs/x.md." });
+  assert.equal(planImage("docs/a.md", "shot.png.", false).kind, "local");
+  for (const odd of [".. /x.md", "... /x.md", ". /x.md", "..."]) {
+    assert.equal(resolveInRoot("docs/a.md", odd, false).ok, false, odd);
+    assert.equal(previewLink(at("docs/a.md"), odd, posix).kind, "blocked", odd);
+  }
+  // A drive or share root, or one not known yet, is held to Windows' rule.
+  assert.equal(windowsRoot(posix, 0), false);
+  assert.equal(windowsRoot(UNC_ROOTS, 0), true);
+  assert.equal(windowsRoot([{ index: 0, path: "C:\\work" }], 0), true);
+  assert.equal(windowsRoot([], 0), true);
+  assert.equal(previewLink(at("docs/a.md"), "x.md.", []).kind, "blocked");
   // Inside the root it opens the file; anchors and web addresses keep their kinds.
   assert.deepEqual(previewLink(at("docs/a.md"), "../README.md#top"), { kind: "file", path: "README.md" });
   assert.deepEqual(previewLink(at("docs/a.md"), "#setup"), { kind: "anchor", fragment: "setup" });

@@ -19,14 +19,15 @@ export type ImagePlan =
   | { kind: "refused"; reason: string };
 
 /** Sorts an image's address; `file` is the Markdown file's root-relative path. */
-export function planImage(file: string, src: string): ImagePlan {
+/** `windows`: the root is a drive or a share (paths.ts `windowsRoot`). */
+export function planImage(file: string, src: string, windows = true): ImagePlan {
   const target = classifyLink(src);
   if (target.kind === "external") {
     return { kind: "remote", host: target.link.host, href: target.link.href };
   }
   if (target.kind !== "relative") return { kind: "refused", reason: target.kind === "blocked" ? target.reason : "Not an image address." };
   if (/\.svgz?$/i.test(target.path)) return { kind: "refused", reason: "SVG images are not shown in a preview." };
-  const resolved = resolveInRoot(file, target.path);
+  const resolved = resolveInRoot(file, target.path, windows);
   if (!resolved.ok) return { kind: "refused", reason: resolved.reason };
   return { kind: "local", path: resolved.path };
 }

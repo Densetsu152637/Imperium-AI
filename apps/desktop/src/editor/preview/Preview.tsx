@@ -23,7 +23,7 @@ import { browserWorker, createParseHost, type ParseHost } from "./host.ts";
 import { ImageBudget, imageFromRead, planImage, MAX_IMAGES, type ImageResult } from "./images.ts";
 import { LinkDialog } from "./LinkDialog.tsx";
 import { TOO_COMPLEX, type ParseResult } from "./parse.ts";
-import { previewLink, type SessionRoot } from "./paths.ts";
+import { previewLink, windowsRoot, type SessionRoot } from "./paths.ts";
 import { sanitizeTree } from "./sanitize.ts";
 
 /** How long the text rests before it is parsed again. */
@@ -137,7 +137,8 @@ function Placeholder({ text, children }: { text: string; children?: ReactNode })
 
 function PreviewImage({ src, alt }: { src?: string; alt?: string }) {
   const context = usePreview();
-  const plan = useMemo(() => planImage(context.file.path, src ?? ""), [context.file.path, src]);
+  const windows = windowsRoot(context.roots, context.file.root);
+  const plan = useMemo(() => planImage(context.file.path, src ?? "", windows), [context.file.path, src, windows]);
   const [result, setResult] = useState<ImageResult | null>(null);
   const holder = useRef<HTMLSpanElement>(null);
   const name = alt?.trim() || "image";

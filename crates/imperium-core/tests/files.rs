@@ -1122,15 +1122,24 @@ async fn locate_refuses_names_of_dots_and_spaces() {
         .join("a.rs")
         .display()
         .to_string();
-    for crafted in [
+    let mut crafted_paths = vec![
         "src/.. /a.rs",
         "src/... /a.rs",
         "src/./. /a.rs",
-        "src./a.rs",
-        "src/a.rs ",
-        "src/a.rs.",
         absolute.as_str(),
-    ] {
+    ];
+    // Only Windows rewrites a name that ends in a dot or a space; elsewhere it is a plain name.
+    if cfg!(windows) {
+        crafted_paths.extend(["src./a.rs", "src/a.rs ", "src/a.rs."]);
+    } else {
+        assert!(
+            daemon
+                .files_locate(locate(&session, "src/a.rs."))
+                .await
+                .is_ok()
+        );
+    }
+    for crafted in crafted_paths {
         let message = daemon
             .files_locate(locate(&session, crafted))
             .await
