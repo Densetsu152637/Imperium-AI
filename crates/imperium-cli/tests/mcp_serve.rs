@@ -102,7 +102,14 @@ fn daemon_with(config: &str, data: &std::path::Path) -> Arc<DaemonState> {
     ])
     .settings()
     .unwrap();
-    DaemonState::new(Paths::under(data), settings, None)
+    // An in-memory secret store: a session in a Ratio harness keeps a key in the store, and the
+    // real OS keychain blocks on a headless macOS runner.
+    DaemonState::with_secrets(
+        Paths::under(data),
+        settings,
+        None,
+        Arc::new(imperium_config::MemorySecrets::new()),
+    )
 }
 
 /// A harness connected to a daemon, spoken to as Claude Code would over stdio.
