@@ -666,10 +666,10 @@ fn snapshots_are_blessed_only_when_the_variable_is_exactly_1() {
 
 #[test]
 fn kitty_chunks_split_exactly_at_multiples_of_4096() {
-    // Find one-row images whose base64 payload is exactly 1 and 2 chunks long.
+    // Find small images whose base64 payload is exactly 1 and 2 chunks long.
     let mut found = [false; 2];
-    for width in 1..=2000u32 {
-        let image = Rgba::new(width, 1, vec![7; width as usize * 4]).unwrap();
+    for (width, height) in (1..=2000u32).flat_map(|w| (1..=3u32).map(move |h| (w, h))) {
+        let image = Rgba::new(width, height, vec![7; (width * height) as usize * 4]).unwrap();
         let out = kitty(&image).unwrap();
         let chunks: Vec<(&str, &str)> = out
             .split("\x1b\\")
@@ -677,7 +677,7 @@ fn kitty_chunks_split_exactly_at_multiples_of_4096() {
             .map(|c| c.split_once(';').unwrap())
             .collect();
         let total: usize = chunks.iter().map(|(_, body)| body.len()).sum();
-        if total % KITTY_CHUNK != 0 {
+        if !total.is_multiple_of(KITTY_CHUNK) {
             continue;
         }
         let n = total / KITTY_CHUNK;
