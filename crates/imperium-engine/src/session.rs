@@ -2839,8 +2839,17 @@ mod tests {
             broker.resolve(9_999, PermissionDecision::Deny),
             Resolved::Unknown
         );
+        // Only the latest withdrawals are kept.
+        for _ in 0..WITHDRAWN_KEPT {
+            let (id, _answer) = broker.request();
+            assert!(broker.cancel(id));
+        }
+        assert!(!broker.expired(first));
+        assert_eq!(lock(&broker.withdrawn).len(), WITHDRAWN_KEPT);
         // A denial nobody gave (the broker's own, as the session stops or loses its clients) is
-        // no answer: it is told apart from a person's decline.
+        // no answer: it is told apart from a person's decline. `deny_all` stops the broker taking
+        // requests, so this runs on a broker of its own, after the checks above.
+        let broker = PermissionBroker::default();
         let (pending, mut waiting) = broker.request();
         broker.deny_pending();
         assert_eq!(waiting.try_recv(), Ok(Reply::Unanswered));
@@ -2854,12 +2863,5 @@ mod tests {
         assert_eq!(later.try_recv(), Ok(Reply::Unanswered));
         let (_, mut after) = broker.request();
         assert_eq!(after.try_recv(), Ok(Reply::Unanswered));
-        // Only the latest withdrawals are kept.
-        for _ in 0..WITHDRAWN_KEPT {
-            let (id, _answer) = broker.request();
-            assert!(broker.cancel(id));
-        }
-        assert!(!broker.expired(first));
-        assert_eq!(lock(&broker.withdrawn).len(), WITHDRAWN_KEPT);
     }
 }
