@@ -3,11 +3,13 @@
 // opens a file; `openAt` (files/openAt.ts) opens one at a line. The states are drawn in the
 // panel's own frame: no session, nothing open yet, reading, a read that failed, the daemon away,
 // and the file kinds (text, binary, image, an image too large to show). The panel's actions
-// (find, go to line, refresh, copy path) are its header's menu (files/menu.ts).
+// (find, go to line, refresh, copy path) are its header's menu (files/menu.ts). A Markdown file
+// shows its preview beside the source (editor/preview/, plan 66 stage E5).
 
 import { File, FileImage, FileText, FolderOpen, Search } from "lucide-react";
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import type { SessionFile } from "@imperium/protocol";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import type { DaemonClient } from "@imperium/client";
+import type { FileContent, FilesLocateResult, SessionFile } from "@imperium/protocol";
 
 import { EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
@@ -15,12 +17,16 @@ import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
 import { cutNotice, formatBytes, markerNotice, parseQuickOpen, visibleName, type FileView } from "../files/content.ts";
 import type { FilesModel } from "../files/useFiles.ts";
 import { Viewer } from "../files/viewer.tsx";
+import { MarkdownSplit } from "../editor/preview/MarkdownSplit.tsx";
+import { isMarkdownName } from "../editor/preview/paths.ts";
+import type { PreviewActions } from "../editor/preview/Preview.tsx";
 
 /** The most matches quick open lists. */
 const QUICK_LIMIT = 50;
 
-export function FilesPanel({ model, onNewSession }: { model: FilesModel; onNewSession?: () => void }) {
+export function FilesPanel({ model, client, onNewSession }: { model: FilesModel; client?: DaemonClient | null; onNewSession?: () => void }) {
   const input = useRef<HTMLInputElement>(null);
+  const preview = usePreviewActions(model, client ?? null);
   if (model.sessionId === null) {
     return (
       <div className="files">
@@ -47,12 +53,30 @@ export function FilesPanel({ model, onNewSession }: { model: FilesModel; onNewSe
           {model.rootsError}
         </Notice>
       )}
-      <Body model={model} focusSearch={() => input.current?.focus()} />
+      <Body model={model} preview={preview} focusSearch={() => input.current?.focus()} />
     </div>
   );
 }
 
-function Body({ model, focusSearch }: { model: FilesModel; focusSearch: () => void }) {
+/** What a Markdown preview asks of the session: reads, locating a path, opening a file, moving to a line. */
+function usePreviewActions(model: FilesModel, client: DaemonClient | null): PreviewActions {
+  const { sessionId, open, file } = model;
+  const root = file?.root.index;
+  const path = file?.path;
+  return useMemo<PreviewActions>(
+    () => ({
+      read: (fileRoot, filePath) =>
+        client && sessionId ? client.call<FileContent>("files.read", { session_id: sessionId, root: fileRoot, path: filePath }) : Promise.reject(new Error("Imperium Core is not connected.")),
+      locate: (absolute) =>
+        client && sessionId ? client.call<FilesLocateResult>("files.locate", { session_id: sessionId, path: absolute }) : Promise.reject(new Error("Imperium Core is not connected.")),
+      openFile: (fileRoot, filePath) => open(fileRoot, filePath),
+      onLine: (line) => root !== undefined && path !== undefined && open(root, path, line),
+    }),
+    [client, sessionId, open, root, path],
+  );
+}
+
+function Body({ model, preview, focusSearch }: { model: FilesModel; preview: PreviewActions; focusSearch: () => void }) {
   const { shown, file } = model;
   if (shown.kind === "none") {
     return (
@@ -96,20 +120,17 @@ function Body({ model, focusSearch }: { model: FilesModel; focusSearch: () => vo
           {model.refreshError} The content below is from the last read.
         </Notice>
       )}
-      <Content view={shown.view} model={model} name={name} />
+      <Content view={shown.view} model={model} name={name} preview={preview} />
     </>
   );
 }
 
-function Content({ view, model, name }: { view: FileView; model: FilesModel; name: string }) {
+function Content({ view, model, name, preview }: { view: FileView; model: FilesModel; name: string; preview: PreviewActions }) {
   const file = model.file;
+  const [previewShown, setPreviewShown] = useState(true);
   if (view.kind === "text") {
     const markers = markerNotice(view.markers);
-    return (
-      <>
-        {markers && <Notice tone="warn">{markers}</Notice>}
-        {view.cut && <Notice tone="info">{cutNotice(view.cut)}</Notice>}
-        {view.note && <Notice tone="info">{view.note}</Notice>}
+    const viewer = (
         <Viewer
           key={`${file?.root.index ?? 0}:${file?.path ?? ""}`}
           text={view.text}
@@ -119,6 +140,27 @@ function Content({ view, model, name }: { view: FileView; model: FilesModel; nam
           target={model.viewerTarget}
           onReady={model.setViewerApi}
         />
+    );
+    return (
+      <>
+        {markers && <Notice tone="warn">{markers}</Notice>}
+        {view.cut && <Notice tone="info">{cutNotice(view.cut)}</Notice>}
+        {view.note && <Notice tone="info">{view.note}</Notice>}
+        {file && isMarkdownName(file.name) ? (
+          <MarkdownSplit
+            size={view.size}
+            text={view.text}
+            name={name}
+            file={{ root: file.root.index, rootPath: file.root.path, path: file.path }}
+            actions={preview}
+            shown={previewShown}
+            onToggle={() => setPreviewShown((on) => !on)}
+          >
+            {viewer}
+          </MarkdownSplit>
+        ) : (
+          viewer
+        )}
         <p className="files-status muted">
           {view.lines} {view.lines === 1 ? "line" : "lines"} · {formatBytes(view.size)} · {view.encoding}
           {!view.highlight && " · highlighting off"}
