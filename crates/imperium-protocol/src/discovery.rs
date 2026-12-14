@@ -115,7 +115,10 @@ mod tests {
         };
         let text = serde_json::to_string(&endpoint).unwrap();
         assert!(!text.contains("token"), "{text}");
-        assert_eq!(serde_json::from_str::<DaemonEndpoint>(&text).unwrap(), endpoint);
+        assert_eq!(
+            serde_json::from_str::<DaemonEndpoint>(&text).unwrap(),
+            endpoint
+        );
     }
 
     #[test]
@@ -130,6 +133,9 @@ mod tests {
         };
         let text = serde_json::to_string(&endpoint).unwrap();
         assert!(!text.contains("pin"), "{text}");
-        assert_eq!(serde_json::from_str::<DaemonEndpoint>(&text).unwrap(), endpoint);
+        assert_eq!(
+            serde_json::from_str::<DaemonEndpoint>(&text).unwrap(),
+            endpoint
+        );
     }
 }

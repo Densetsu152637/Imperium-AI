@@ -92,8 +92,8 @@ async fn serve(versions: &'static [&'static rustls::SupportedProtocolVersion]) -
                     }
                     Ok(response)
                 };
-                let Ok(mut socket) = tokio_tungstenite::accept_hdr_async(&mut stream, callback)
-                    .await
+                let Ok(mut socket) =
+                    tokio_tungstenite::accept_hdr_async(&mut stream, callback).await
                 else {
                     return;
                 };
@@ -107,7 +107,8 @@ async fn serve(versions: &'static [&'static rustls::SupportedProtocolVersion]) -
                     server: true,
                 })
                 .unwrap();
-                let reply = serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                let reply =
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
                 let _ = socket.send(Message::Text(reply.to_string().into())).await;
                 // Keep the connection until the client is done.
                 let _ = socket.next().await;
@@ -211,8 +212,8 @@ async fn a_tls_remote_is_never_tried_in_plain_text() {
             record.lock().unwrap().extend_from_slice(&buffer[..read]);
         }
         // Then answer like a plain HTTP server would, to tempt a fallback.
-        let _ = tokio::io::AsyncWriteExt::write_all(&mut tcp, b"HTTP/1.1 101 Switching\r\n\r\n")
-            .await;
+        let _ =
+            tokio::io::AsyncWriteExt::write_all(&mut tcp, b"HTTP/1.1 101 Switching\r\n\r\n").await;
     });
     let endpoint = DaemonEndpoint {
         url: format!("wss://127.0.0.1:{port}/rpc"),
@@ -226,7 +227,11 @@ async fn a_tls_remote_is_never_tried_in_plain_text() {
     assert_no_token(&error);
     settle().await;
     let bytes = received.lock().unwrap().clone();
-    assert_eq!(bytes.first(), Some(&0x16), "the first byte is a TLS handshake record");
+    assert_eq!(
+        bytes.first(),
+        Some(&0x16),
+        "the first byte is a TLS handshake record"
+    );
     assert!(
         !bytes.windows(3).any(|window| window == b"GET"),
         "a plain HTTP request was sent"
@@ -245,7 +250,11 @@ async fn no_request_is_made_without_a_token_or_with_a_pin_on_plain_ws() {
         .unwrap_err();
     assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
     settle().await;
-    assert_eq!(server.seen.lock().unwrap().handshakes, 0, "it did not even connect");
+    assert_eq!(
+        server.seen.lock().unwrap().handshakes,
+        0,
+        "it did not even connect"
+    );
 
     let plain = DaemonEndpoint {
         url: "ws://127.0.0.1:1/rpc".into(),

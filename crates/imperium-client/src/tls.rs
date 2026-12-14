@@ -223,7 +223,10 @@ pub(crate) async fn connect(
         )));
     };
     let tcp = TcpStream::connect((host, port)).await?;
-    match TlsConnector::from(Arc::new(config)).connect(name, tcp).await {
+    match TlsConnector::from(Arc::new(config))
+        .connect(name, tcp)
+        .await
+    {
         Ok(stream) => Ok(Ok(stream)),
         Err(error) => match failure_of(&error) {
             Some(failure) => Ok(Err(failure)),
@@ -348,7 +351,10 @@ mod tests {
     #[test]
     fn a_pin_of_something_that_is_not_a_certificate_is_none() {
         assert_eq!(SpkiPin::of_certificate(b""), None);
-        assert_eq!(SpkiPin::of_certificate(&[0x30, 0x03, 0x01, 0x01, 0xff]), None);
+        assert_eq!(
+            SpkiPin::of_certificate(&[0x30, 0x03, 0x01, 0x01, 0xff]),
+            None
+        );
         assert_eq!(SpkiPin::of_certificate(&[0xff; 64]), None);
     }
 }

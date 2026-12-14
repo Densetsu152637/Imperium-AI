@@ -1891,7 +1891,11 @@ mod remote_token_input {
         assert!(Cli::try_parse_from(base).is_ok());
         for extra in [["--token", "x"], ["--password", "x"], ["--secret", "x"]] {
             let error = Cli::try_parse_from(base.into_iter().chain(extra)).unwrap_err();
-            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument, "{extra:?}");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{extra:?}"
+            );
         }
     }
 }

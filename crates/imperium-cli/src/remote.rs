@@ -367,9 +367,7 @@ fn normalize_url(url: &str) -> anyhow::Result<String> {
             .chars()
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '?' | '#' | '\\'))
     {
-        bail!(
-            "the address is wss://host[:port][/rpc], with no user name, query or fragment"
-        );
+        bail!("the address is wss://host[:port][/rpc], with no user name, query or fragment");
     }
     let bracketed = authority.starts_with('[');
     let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
@@ -466,7 +464,12 @@ pub fn add_with(
     // The record first, and only if none exists (one atomic step), so a racing writer's record
     // and token are never replaced.
     write_private_with(&file, &serde_json::to_string_pretty(&endpoint)?, true).with_context(
-        || format!("could not record the remote in {} (is one already there?)", file.display()),
+        || {
+            format!(
+                "could not record the remote in {} (is one already there?)",
+                file.display()
+            )
+        },
     )?;
     if let Err(error) = secrets.store(&secret, token) {
         let _ = std::fs::remove_file(&file);
@@ -513,7 +516,9 @@ pub fn remove_with(paths: &Paths, secrets: &dyn SecretStore, name: &str) -> anyh
         .with_context(|| format!("could not remove the record of {name}"))?;
     let secret = token_secret(name)?;
     secrets.delete(&secret).with_context(|| {
-        format!("the record of {name} is gone, but its token (the secret {secret}) could not be removed")
+        format!(
+            "the record of {name} is gone, but its token (the secret {secret}) could not be removed"
+        )
     })?;
     Ok(())
 }
@@ -538,10 +543,10 @@ pub fn list_lines(paths: &Paths) -> Vec<String> {
             format!(
                 "{name}\ttls\t{}\t{}",
                 endpoint.url,
-                endpoint
-                    .pin
-                    .as_deref()
-                    .map_or_else(|| "platform roots (no pin)".to_string(), |pin| format!("pinned {pin}"))
+                endpoint.pin.as_deref().map_or_else(
+                    || "platform roots (no pin)".to_string(),
+                    |pin| format!("pinned {pin}")
+                )
             )
         } else if endpoint.url.is_empty() {
             format!("{name}\tssh\tsocket forward\tSSH host key")
@@ -662,7 +667,10 @@ mod tls_tests {
             None,
             Arc::new(DirectorySecrets::new(secrets)),
         );
-        let listener = remote_tls::start(&daemon).await.unwrap().expect("listen is set");
+        let listener = remote_tls::start(&daemon)
+            .await
+            .unwrap()
+            .expect("listen is set");
         (daemon, listener)
     }
 
@@ -724,9 +732,15 @@ mod tls_tests {
         assert!(record.contains(&pin));
         let lines = list_lines(&paths).join("\n");
         assert!(!lines.contains(TOKEN));
-        assert!(lines.contains("box\ttls\twss://box.example:7443/rpc\tpinned sha256/"), "{lines}");
+        assert!(
+            lines.contains("box\ttls\twss://box.example:7443/rpc\tpinned sha256/"),
+            "{lines}"
+        );
         assert!(format!("{endpoint:?}").contains("pin"));
-        assert!(refuse_tls_name(&paths, "box").is_err(), "connect must not take a TLS name");
+        assert!(
+            refuse_tls_name(&paths, "box").is_err(),
+            "connect must not take a TLS name"
+        );
 
         // The token joins the record only in memory, when connecting, and Debug hides it.
         let record = tls_record(&paths, "box").unwrap().unwrap();
@@ -735,7 +749,15 @@ mod tls_tests {
         assert!(!format!("{full:?}").contains(TOKEN));
 
         // A second add does not replace it, and a bad one stores nothing.
-        let error = add_with(&paths, &secrets, "box", "wss://other:1", None, "other-token").unwrap_err();
+        let error = add_with(
+            &paths,
+            &secrets,
+            "box",
+            "wss://other:1",
+            None,
+            "other-token",
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("already recorded"), "{error:#}");
         assert_eq!(secrets.load(&secret).unwrap().as_deref(), Some(TOKEN));
         for (name, url, pin, token) in [
@@ -748,7 +770,12 @@ mod tls_tests {
             let error = add_with(&paths, &secrets, name, url, pin, token).unwrap_err();
             assert!(!format!("{error:#}").contains(TOKEN));
         }
-        assert!(secrets.load(&"remote.two.token".parse().unwrap()).unwrap().is_none());
+        assert!(
+            secrets
+                .load(&"remote.two.token".parse().unwrap())
+                .unwrap()
+                .is_none()
+        );
         assert!(!endpoint_file(&paths, "two").exists());
 
         remove_with(&paths, &secrets, "box").unwrap();
@@ -779,8 +806,14 @@ mod tls_tests {
         assert!(refuse_tls_name(&paths, "fwd").is_ok());
         assert!(tls_record(&paths, "missing").unwrap().is_none());
         assert!(remove_with(&paths, &MemorySecrets::new(), "fwd").is_err());
-        assert!(endpoint_file(&paths, "fwd").exists(), "an SSH forward is left alone");
-        assert_eq!(list_lines(&paths), ["fwd\tssh\tws://127.0.0.1:5000/rpc\tSSH host key"]);
+        assert!(
+            endpoint_file(&paths, "fwd").exists(),
+            "an SSH forward is left alone"
+        );
+        assert_eq!(
+            list_lines(&paths),
+            ["fwd\tssh\tws://127.0.0.1:5000/rpc\tSSH host key"]
+        );
         // A missing token is an error that names the secret, never a value.
         let record = DaemonEndpoint {
             url: "wss://h:1/rpc".into(),
@@ -798,7 +831,15 @@ mod tls_tests {
         let client_home = tempfile::tempdir().unwrap();
         let paths = Paths::under(client_home.path());
         let secrets = MemorySecrets::new();
-        add_with(&paths, &secrets, "box", &url(&listener), Some(listener.pin()), TOKEN).unwrap();
+        add_with(
+            &paths,
+            &secrets,
+            "box",
+            &url(&listener),
+            Some(listener.pin()),
+            TOKEN,
+        )
+        .unwrap();
 
         let record = tls_record(&paths, "box").unwrap().unwrap();
         let endpoint = with_token(record, "box", &secrets).unwrap();
@@ -819,12 +860,23 @@ mod tls_tests {
         let secrets = MemorySecrets::new();
 
         // A pin that is another server's.
-        add_with(&paths, &secrets, "wrong", &url(&listener), Some(other_listener.pin()), TOKEN).unwrap();
+        add_with(
+            &paths,
+            &secrets,
+            "wrong",
+            &url(&listener),
+            Some(other_listener.pin()),
+            TOKEN,
+        )
+        .unwrap();
         let record = tls_record(&paths, "wrong").unwrap().unwrap();
         let error = attach_to(with_token(record, "wrong", &secrets).unwrap(), me(), None)
             .await
             .unwrap_err();
-        assert!(matches!(error, ClientError::Tls(TlsFailure::PinMismatch)), "{error:?}");
+        assert!(
+            matches!(error, ClientError::Tls(TlsFailure::PinMismatch)),
+            "{error:?}"
+        );
         assert!(!format!("{error} {error:?}").contains(TOKEN));
 
         // No pin: the self-signed certificate is not one the platform trusts.
@@ -833,15 +885,30 @@ mod tls_tests {
         let error = attach_to(with_token(record, "bare", &secrets).unwrap(), me(), None)
             .await
             .unwrap_err();
-        assert!(matches!(error, ClientError::Tls(TlsFailure::Handshake(_))), "{error:?}");
+        assert!(
+            matches!(error, ClientError::Tls(TlsFailure::Handshake(_))),
+            "{error:?}"
+        );
         assert!(!format!("{error} {error:?}").contains(TOKEN));
 
         // The right pin and a wrong token: refused by the server, whose 401 text has no token.
-        add_with(&paths, &secrets, "badtoken", &url(&listener), Some(listener.pin()), "x".repeat(40).as_str()).unwrap();
+        add_with(
+            &paths,
+            &secrets,
+            "badtoken",
+            &url(&listener),
+            Some(listener.pin()),
+            "x".repeat(40).as_str(),
+        )
+        .unwrap();
         let record = tls_record(&paths, "badtoken").unwrap().unwrap();
-        let error = attach_to(with_token(record, "badtoken", &secrets).unwrap(), me(), None)
-            .await
-            .unwrap_err();
+        let error = attach_to(
+            with_token(record, "badtoken", &secrets).unwrap(),
+            me(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, ClientError::Connect(_)), "{error:?}");
         assert!(!format!("{error} {error:?}").contains(TOKEN));
     }
