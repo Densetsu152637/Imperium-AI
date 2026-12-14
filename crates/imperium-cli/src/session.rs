@@ -78,6 +78,7 @@ pub fn set_archived(session_id: String, archived: bool) -> anyhow::Result<()> {
                 permission_mode: None,
                 pinned: None,
                 title: None,
+                harness: None,
             })
             .await?;
         println!(

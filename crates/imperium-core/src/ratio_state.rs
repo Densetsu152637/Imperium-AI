@@ -45,23 +45,104 @@ fn head_name(session: &str, agent: &str) -> Result<SecretName, String> {
     ))
 }
 
+/// Why the secret store gave no Ratio key.
+#[derive(Debug)]
+pub struct KeyError {
+    message: String,
+    unavailable: bool,
+}
+
+impl KeyError {
+    fn other(message: impl Into<String>) -> KeyError {
+        KeyError {
+            message: message.into(),
+            unavailable: false,
+        }
+    }
+
+    /// Whether the store itself is unusable here (no Secret Service on headless Linux, a
+    /// locked keychain), as opposed to holding a malformed key.
+    pub fn is_store_unavailable(&self) -> bool {
+        self.unavailable
+    }
+}
+
+impl From<imperium_config::SecretError> for KeyError {
+    fn from(error: imperium_config::SecretError) -> KeyError {
+        KeyError {
+            unavailable: error.is_keychain_unavailable(),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for KeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<KeyError> for String {
+    fn from(error: KeyError) -> String {
+        error.message
+    }
+}
+
 /// The session's keys: its secret key from the secret store, made (from the operating system's
 /// generator) and stored there on first use.
 ///
 /// # Errors
 ///
 /// When the secret store cannot be read or written, or holds a malformed key.
-pub fn session_keys(secrets: &dyn SecretStore, session: &str) -> Result<Keys, String> {
-    let name = key_name(session)?;
-    if let Some(stored) = secrets.load(&name).map_err(|e| e.to_string())? {
-        let bytes = decode_hex(&stored).ok_or("the session's Ratio key is malformed")?;
-        return Ok(Keys::derive(&bytes));
+pub fn session_keys(secrets: &dyn SecretStore, session: &str) -> Result<Keys, KeyError> {
+    let name = key_name(session).map_err(KeyError::other)?;
+    if let Some(stored) = secrets.load(&name)? {
+        let bytes = decode_hex(&stored)
+            .ok_or_else(|| KeyError::other("the session's Ratio key is malformed"))?;
+        return Ok(Keys::derive(&bytes).with_user_tape(&user_tape_key(secrets)?));
     }
-    let (key, keys) = Keys::fresh()?;
-    secrets
-        .store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))
-        .map_err(|e| e.to_string())?;
-    Ok(keys)
+    let (key, keys) = Keys::fresh().map_err(KeyError::other)?;
+    secrets.store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))?;
+    Ok(keys.with_user_tape(&user_tape_key(secrets)?))
+}
+
+/// The secret name of the user's tape key.
+const TAPE_KEY: &str = "imperium.ratio.tape-key";
+
+/// The user's tape key: one secret key per user (in the daemon's secret store, made from the
+/// operating system's generator on first use, never sent to a client), under which every run's
+/// and session's tape names a labelled value, so the same value has the same digest in every
+/// tape and a tape replays in another run. A session's other purpose keys stay its own.
+///
+/// # Errors
+///
+/// When the secret store cannot be read or written, or holds a malformed key.
+pub fn user_tape_key(secrets: &dyn SecretStore) -> Result<[u8; 32], KeyError> {
+    // The first use creates the key: one creator at a time in this process, and the key read
+    // back after it is stored, so a creator in another process that stored first wins and every
+    // tape digests under the one key that stayed.
+    static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let name = secret(TAPE_KEY.to_owned()).map_err(KeyError::other)?;
+    let read = || -> Result<Option<[u8; 32]>, KeyError> {
+        match secrets.load(&name)? {
+            Some(stored) => decode_hex(&stored)
+                .map(Some)
+                .ok_or_else(|| KeyError::other("the Ratio tape key is malformed")),
+            None => Ok(None),
+        }
+    };
+    if let Some(key) = read()? {
+        return Ok(key);
+    }
+    let _creating = CREATING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(key) = read()? {
+        return Ok(key);
+    }
+    let (key, _) = Keys::fresh().map_err(KeyError::other)?;
+    secrets.store(&name, &::imperium_engine::ratio::lang::tape::hex(&key))?;
+    Ok(read()?.unwrap_or(key))
 }
 
 /// Removes what the secret store holds for a session's Ratio state (when it is deleted).
@@ -166,19 +247,82 @@ mod tests {
         assert!(part("a-b").starts_with('_'));
     }
 
+    /// A host with no Secret Service (headless Linux) is reported as an unavailable store, so a
+    /// session start falls back to in-memory Ratio state; a malformed key is not.
+    #[test]
+    fn an_unavailable_store_is_told_from_a_bad_key() {
+        let none = imperium_config::UnavailableSecrets;
+        assert!(
+            session_keys(&none, "s1")
+                .unwrap_err()
+                .is_store_unavailable()
+        );
+        assert!(user_tape_key(&none).unwrap_err().is_store_unavailable());
+        let secrets = MemorySecrets::new();
+        secrets
+            .store(&key_name("s1").unwrap(), "not a key")
+            .unwrap();
+        assert!(
+            !session_keys(&secrets, "s1")
+                .unwrap_err()
+                .is_store_unavailable()
+        );
+    }
+
     #[test]
     fn a_session_key_is_made_once_and_read_back() {
         let secrets = MemorySecrets::new();
         let first = session_keys(&secrets, "s1-abc").unwrap();
         let again = session_keys(&secrets, "s1-abc").unwrap();
-        assert_eq!(first.tape(), again.tape());
+        assert_eq!(first.redact(), again.redact());
         let other = session_keys(&secrets, "s2").unwrap();
-        assert_ne!(first.tape(), other.tape());
+        assert_ne!(first.redact(), other.redact());
         forget_session(&secrets, "s1-abc", &["root"]);
         assert_ne!(
-            session_keys(&secrets, "s1-abc").unwrap().tape(),
-            first.tape()
+            session_keys(&secrets, "s1-abc").unwrap().redact(),
+            first.redact()
         );
+    }
+
+    /// Sessions that start together on a fresh store make the user's tape key once.
+    #[test]
+    fn the_users_tape_key_is_made_once_when_sessions_start_together() {
+        let secrets = Arc::new(MemorySecrets::new());
+        let keys: Vec<[u8; 32]> = (0..8)
+            .map(|_| {
+                let secrets = Arc::clone(&secrets);
+                std::thread::spawn(move || user_tape_key(secrets.as_ref()).unwrap())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(keys.iter().all(|key| *key == keys[0]), "one key: {keys:?}");
+        assert_eq!(user_tape_key(secrets.as_ref()).unwrap(), keys[0]);
+    }
+
+    /// RatioHost stage 4 (carried from 1c): tapes name a labelled value under the user's key,
+    /// so the digest is the same in every session and run of that user, and differs for
+    /// another user (another secret store).
+    #[test]
+    fn tapes_digest_under_the_users_key_across_sessions_and_runs() {
+        let secrets = MemorySecrets::new();
+        let one = session_keys(&secrets, "s1").unwrap();
+        let two = session_keys(&secrets, "s2").unwrap();
+        assert_eq!(one.tape(), two.tape(), "the same user's sessions");
+        let user = user_tape_key(&secrets).unwrap();
+        assert_eq!(user_tape_key(&secrets).unwrap(), user, "made once");
+        let run = Keys::fresh().unwrap().1.with_user_tape(&user);
+        assert_eq!(run.tape(), one.tape(), "a run's tape and a session's");
+        assert_ne!(
+            run.redact(),
+            one.redact(),
+            "the other purposes stay per session"
+        );
+        forget_session(&secrets, "s1", &["root"]);
+        assert_eq!(session_keys(&secrets, "s1").unwrap().tape(), one.tape());
+        let elsewhere = MemorySecrets::new();
+        assert_ne!(session_keys(&elsewhere, "s1").unwrap().tape(), one.tape());
     }
 
     /// The batches go to a file beside the journal and the head to the secret store; a store

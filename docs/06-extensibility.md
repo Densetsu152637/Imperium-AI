@@ -493,6 +493,30 @@ model: inherit              # or a model id or <endpoint>:<model>; left out: nor
 You review code. Report only problems you can point to ...
 ```
 
+- **Harness profiles.** A file may also set `harness`: `native`, or `ratio:` and a package
+  (`ratio:user:consul`, `ratio:std:default`) or a `.ratio` file, which makes it a harness
+  profile `--harness <name>`, `session.create`'s `harness` and `set_harness` can name (RatioHost
+  stage 4). `harness_settings` is a table of short text values (identifier keys, each value at
+  most 4 KiB, a file over that is skipped when it loads) merged into
+  `[harness.settings."<package>"]` for that agent only, and only for a profile of your own
+  `<config>/agents/` or a built-in one; a plugin's or project's is ignored with a notice. The
+  built-in profiles are named after the packages Imperium ships (`emperor`, `consul`, `aedile`,
+  `apparitor`, `quaestor`), each `harness: ratio:user:<name>`; a file of yours of the same name
+  that sets a `harness` replaces one, and one that does not (a plain subagent) cannot: those names
+  are reserved, so it never turns `--harness consul` into a native run. A selected profile's
+  `model`, `tools` and body apply to the session's root as they do to a subagent
+  ([03](03-agent-engine.md#ratio-harness-selection-implemented)). For example:
+
+  ```markdown
+  ---
+  name: careful-consul
+  description: Consul with two methods.
+  harness: ratio:user:consul
+  harness_settings:
+    methods: "warrant,defeater"
+  ---
+  ```
+
 - **Fields.** `name` (required, kebab-case) and `description` (required: when to use it) must be
   set, and the body must not be empty, or the file is skipped with a notice. `tools` is a comma
   list or a YAML list; `model` is a model id or spec, or `inherit`. Any other key (`color`,
@@ -998,17 +1022,19 @@ headers = { Authorization = "Bearer ${secret:hook-token}" }
 
 ### Hook payloads
 
-Every hook gets a JSON object with `hook_event` (the Imperium name) and the fields below;
+Every hook gets a JSON object with `hook_event` (the Imperium name) and the fields below.
+`harness` is what the root agent runs: `native`, or the qualified name of the pinned Ratio
+package (`user:consul`); the tool events do not carry it yet;
 tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 `permission.requested` by tool.
 
 | Event | Fields |
 | --- | --- |
-| `session.start` | `session_id`, `project_dir` |
-| `session.end` | `session_id`, `reason` (`closed`: every handle was dropped, or `stopped`) |
+| `session.start` | `session_id`, `project_dir`, `harness` |
+| `session.end` | `session_id`, `reason` (`closed`: every handle was dropped, or `stopped`), `harness` |
 | `prompt.submit` | `prompt` (can block) |
-| `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks) |
-| `turn.end` | `session_id` (after the turn's messages are saved) |
+| `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks), `harness` |
+| `turn.end` | `session_id` (after the turn's messages are saved), `harness` |
 | `tool.before` | `tool_input` (can block); `agent_id` and `agent_type` when a subagent makes the call, neither for the main agent, as in Claude Code |
 | `tool.after` | `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result); `agent_id` and `agent_type` as for `tool.before` |
 | `permission.requested` | `tool`, `summary` (the request is shown to the user at the same time); `agent_id` and `agent_type` as for `tool.before` |
