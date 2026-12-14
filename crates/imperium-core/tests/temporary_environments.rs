@@ -40,8 +40,17 @@ fn call(connection: &mut Connection, method: &str, params: Value) -> Value {
 fn try_call(connection: &mut Connection, method: &str, params: Value) -> Result<Value, String> {
     let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
     let handled = connection.handle_text(&frame.to_string());
-    let Some(Response { outcome, .. }) = handled.response else {
-        panic!("no immediate reply to {method}");
+    let Response { outcome, .. } = match (handled.response, handled.deferred) {
+        (Some(response), _) => response,
+        // A deferred reply (archiving waits on git and the disk): waited for here.
+        (None, Some(deferred)) => tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                deferred,
+            ))
+        })
+        .expect("the reply arrives within 30 s"),
+        (None, None) => panic!("no reply to {method}"),
     };
     match outcome {
         Outcome::Result(value) => Ok(value),
@@ -104,7 +113,7 @@ fn archive(connection: &mut Connection, session: &str) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_project_dir_start_makes_a_temporary_environment_that_ends_with_its_session() {
     let home = tempfile::tempdir().unwrap();
     let folder = project();
@@ -119,23 +128,20 @@ async fn a_project_dir_start_makes_a_temporary_environment_that_ends_with_its_se
     untouched(&folder);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn deleting_the_last_session_removes_the_temporary_environment_too() {
     let home = tempfile::tempdir().unwrap();
     let folder = project();
     let state = daemon(home.path());
     let mut connection = connect(&state);
     let (session, env) = start_in_dir(&mut connection, &folder);
-    call(
-        &mut connection,
-        "session.delete",
-        json!({"session_id": session, "remove_worktrees": false}),
-    );
+    // The RPC is the user's own process only; the daemon's own deletion is what is tested.
+    state.delete_session(&session, false).unwrap();
     assert!(environment(&mut connection, &env).is_none());
     untouched(&folder);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_environment_another_live_session_uses_survives_until_the_last_ends() {
     let home = tempfile::tempdir().unwrap();
     let folder = project();
@@ -153,7 +159,7 @@ async fn an_environment_another_live_session_uses_survives_until_the_last_ends()
     untouched(&folder);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_users_environment_is_never_removed() {
     let home = tempfile::tempdir().unwrap();
     let folder = project();
@@ -194,7 +200,7 @@ async fn a_users_environment_is_never_removed() {
     untouched(&folder);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_temporary_environment_the_user_keeps_stays() {
     let home = tempfile::tempdir().unwrap();
     let folder = project();
@@ -211,7 +217,7 @@ async fn a_temporary_environment_the_user_keeps_stays() {
     assert!(environment(&mut connection, &env).is_some());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn the_start_sweep_removes_orphaned_temporary_environments_only() {
     let home = tempfile::tempdir().unwrap();
     let (orphan_folder, busy_folder, mine_folder) = (project(), project(), project());
@@ -258,7 +264,7 @@ async fn the_start_sweep_removes_orphaned_temporary_environments_only() {
     assert!(environment(&mut connection, &busy).is_some());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_failed_to_start_leaves_no_temporary_environment() {
     let home = tempfile::tempdir().unwrap();
     let state = daemon(home.path());
