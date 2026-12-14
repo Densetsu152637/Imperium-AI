@@ -62,5 +62,8 @@ fn no_shipped_harness_calls_a_builtin_ratios_guard_cannot_route() {
 #[test]
 fn the_scan_finds_a_call_and_skips_a_comment() {
     let source = "// context.safe_point(conv)\nlet a = 1\n  context.safe_point(conv)\n";
-    assert_eq!(unroutable_calls(source), vec!["3: context.safe_point(conv)"]);
+    assert_eq!(
+        unroutable_calls(source),
+        vec!["3: context.safe_point(conv)"]
+    );
 }
