@@ -1551,6 +1551,7 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).
   `imperium harness list | check | test` call them. None installs, edits or deletes a package.
+  They, and the prompt preview, pass no project, so a `project:` harness reports "not trusted" there.
 - **`--print-prompt --harness`** prints, without calling a model, the main conversation's system
   prompt as the entry sees it (the engine's assembled prompt followed by the entry's
   `system_append`, or its `system` for a `std` or `user` package), the offered tools, and under

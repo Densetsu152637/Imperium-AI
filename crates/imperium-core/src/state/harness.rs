@@ -127,8 +127,14 @@ impl DaemonState {
         environment_id: Option<&str>,
     ) -> crate::harnesses::Sources {
         let user = self.settings();
-        let (user_list, repository, environment) =
-            self.plugin_lists(&settings.extensions.disabled_plugins, &[], environment_id);
+        let repo_disabled = self
+            .environment_settings(environment_id)
+            .repo_disabled_plugins;
+        let (user_list, repository, environment) = self.plugin_lists(
+            &settings.extensions.disabled_plugins,
+            &repo_disabled,
+            environment_id,
+        );
         let gate =
             crate::plugin_records::gate(&self.paths, crate::plugin_records::production_verifier());
         let folders = gate

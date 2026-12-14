@@ -949,8 +949,13 @@ impl DaemonState {
         let ratio_harness = match eval.as_ref() {
             Some(eval) => match &eval.harness {
                 Some(spec) => {
-                    let (harness, agent) =
-                        self.ratio_harness(eval, spec, settings, Path::new(project_dir))?;
+                    let (harness, agent) = self.ratio_harness(
+                        eval,
+                        spec,
+                        settings,
+                        Path::new(project_dir),
+                        options.environment_id.as_deref(),
+                    )?;
                     // A run's model is its `--model`: a profile's own is not applied, and the
                     // run says so.
                     if let Some(agent) = &agent
@@ -975,7 +980,11 @@ impl DaemonState {
                             &self.harness_profiles(),
                             &settings.harness.settings,
                             self.paths.config_dir(),
-                            &self.harness_sources(Some(Path::new(project_dir)), settings, None),
+                            &self.harness_sources(
+                                Some(Path::new(project_dir)),
+                                settings,
+                                options.environment_id.as_deref(),
+                            ),
                             &self.settings().harness.offered,
                         )
                         .map_err(|error| {
@@ -1543,6 +1552,7 @@ impl DaemonState {
         spec: &str,
         settings: &imperium_config::Settings,
         project: &Path,
+        environment_id: Option<&str>,
     ) -> Result<
         (
             Option<Arc<imperium_engine::ratio::Harness>>,
@@ -1555,7 +1565,7 @@ impl DaemonState {
             &self.harness_profiles(),
             &settings.harness.settings,
             self.paths.config_dir(),
-            &self.harness_sources(Some(project), settings, None),
+            &self.harness_sources(Some(project), settings, environment_id),
             &self.settings().harness.offered,
         )
         .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
