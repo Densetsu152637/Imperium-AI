@@ -430,4 +430,20 @@ mod tests {
         std::fs::write(dir.path().join("README.md"), "# My models\n\nAll sorts.\n").unwrap();
         assert!(!metadata_card(&writer).contains("All sorts"));
     }
+
+    #[test]
+    fn repeated_tags_are_listed_once_in_the_order_first_seen() {
+        let tags = ["b".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(unique(tags.iter()), ["b", "a"]);
+        assert_eq!(list_line("Tags", &["b", "a"]).as_deref(), Some("Tags: b, a."));
+        assert_eq!(list_line("Tags", &[]), None);
+    }
+
+    #[test]
+    fn cue_words_split_on_punctuation_and_keep_the_hyphenated_word() {
+        assert_eq!(
+            cue_words_of("Qwen2.5-Coder"),
+            ["qwen2", "qwen2", "5", "coder", "5-coder"]
+        );
+    }
 }

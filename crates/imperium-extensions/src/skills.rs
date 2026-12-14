@@ -1180,4 +1180,22 @@ description: Second",
             .unwrap();
         assert!(load(&skill, None).is_err());
     }
+
+    #[test]
+    fn a_flag_reads_true_and_false_and_reports_anything_else() {
+        let fields = |value: &str| {
+            std::collections::BTreeMap::from([("flag".to_string(), value.to_string())])
+        };
+        let file = Path::new("SKILL.md");
+        assert_eq!(read_flag(&fields("TRUE"), "flag", false, file), (true, None));
+        assert_eq!(read_flag(&fields(" false "), "flag", true, file), (false, None));
+        assert_eq!(read_flag(&fields(""), "flag", true, file), (true, None));
+        assert_eq!(read_flag(&fields("x"), "other", true, file), (true, None));
+        let (value, problem) = read_flag(&fields("maybe"), "flag", true, file);
+        assert!(value);
+        assert_eq!(
+            problem.as_deref(),
+            Some("SKILL.md: flag is \"maybe\", not true or false; true is used")
+        );
+    }
 }

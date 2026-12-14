@@ -1794,4 +1794,44 @@ mod tests {
         let (stored, _) = git(&top, &["cat-file", "-e", &id]);
         assert!(!stored, "the outside file was not stored");
     }
+
+    #[test]
+    fn nul_records_skip_empty_and_non_utf8_records() {
+        let out = b"a\0\0b c\0\xff\xfe\0d";
+        assert_eq!(nul_records(out).collect::<Vec<_>>(), ["a", "b c", "d"]);
+    }
+
+    #[test]
+    fn file_outcomes_are_split_into_paths_and_errors_in_order() {
+        let results = vec![
+            Ok(PathBuf::from("one")),
+            Err("first".to_string()),
+            Ok(PathBuf::from("two")),
+            Err("second".to_string()),
+        ];
+        let (done, errors) = shown_paths(results.into_iter());
+        assert_eq!(done, ["one", "two"]);
+        assert_eq!(errors, ["first", "second"]);
+    }
+
+    #[test]
+    fn differing_lists_each_changed_path_once_and_skips_submodules() {
+        let entry = |mode: &str, sha: &str| Entry {
+            mode: mode.into(),
+            sha: sha.into(),
+        };
+        let before = Files::from([
+            ("same".to_string(), entry("100644", "1")),
+            ("edited".to_string(), entry("100644", "1")),
+            ("gone".to_string(), entry("100644", "1")),
+            ("module".to_string(), entry("160000", "1")),
+        ]);
+        let after = Files::from([
+            ("same".to_string(), entry("100644", "1")),
+            ("edited".to_string(), entry("100644", "2")),
+            ("new".to_string(), entry("100644", "3")),
+            ("module".to_string(), entry("160000", "2")),
+        ]);
+        assert_eq!(differing(&before, &after), ["edited", "gone", "new"]);
+    }
 }

@@ -1153,4 +1153,37 @@ mod tests {
         assert_eq!(expand_braces("{a,b}/{c,d}").len(), 4);
         assert_eq!(expand_braces("plain"), ["plain"]);
     }
+
+    #[test]
+    fn local_grep_hits_page_by_offset_and_limit_and_print_with_context() {
+        let regex = regex::Regex::new("hit").unwrap();
+        let lines = ["a", "hit 1", "b", "c", "d", "hit 2", "e"];
+        let scope = Scope {
+            path: ".".into(),
+            include_ignored: false,
+            offset: 0,
+            max_results: 1,
+        };
+        let mut page = Page::default();
+        let hits = page_hits(&lines, &regex, &scope, &mut page);
+        assert_eq!(hits, [1]);
+        assert!(page.more);
+        assert_eq!((page.seen, page.shown), (2, 1));
+
+        let mut out = String::new();
+        assert!(!print_hits(&mut out, "f.txt", &lines, &[1, 5], 1));
+        assert_eq!(
+            out,
+            "f.txt-1-a\nf.txt:2:hit 1\nf.txt-3-b\n--\nf.txt-5-d\nf.txt:6:hit 2\nf.txt-7-e\n--\n"
+        );
+    }
+
+    #[test]
+    fn notes_say_what_a_search_left_out() {
+        assert_eq!(notes_text(0, false, false), "");
+        let all = notes_text(2, true, true);
+        assert!(all.starts_with("\n[2 matching file(s) left out"));
+        assert!(all.contains("[stopped after"));
+        assert!(all.ends_with("search everything]"));
+    }
 }

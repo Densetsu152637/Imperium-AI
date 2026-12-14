@@ -1164,4 +1164,59 @@ mod tests {
         assert!(!text.contains("SECRET"));
         assert_eq!(text.lines().count(), 1);
     }
+
+    #[test]
+    fn a_list_field_is_trimmed_without_blanks_and_without_repeats() {
+        let text = Value::Text(" read_file, grep ,, read_file ,grep".into());
+        assert_eq!(list_field("tools", text).unwrap(), ["read_file", "grep"]);
+        let list = Value::List(vec!["a".into(), " ".into(), "b".into(), "a".into()]);
+        assert_eq!(list_field("skills", list).unwrap(), ["a", "b"]);
+        let table = Value::Map(vec![("k".into(), "v".into())]);
+        assert_eq!(
+            list_field("skills", table).unwrap_err(),
+            "skills must be text or a list"
+        );
+    }
+
+    #[test]
+    fn the_index_shortens_a_long_description_and_counts_the_agents_it_leaves_out() {
+        let agent = |name: String, description: String| AgentDef {
+            name,
+            description,
+            tools: None,
+            no_tools: false,
+            model: None,
+            skills: Vec::new(),
+            namespace: None,
+            prompt: "p".into(),
+            harness: None,
+            harness_settings: BTreeMap::new(),
+            origin: "user".into(),
+            path: PathBuf::new(),
+        };
+        let long = "x".repeat(INDEX_CHARS + 5);
+        let agents: Vec<AgentDef> = (0..INDEX_LIMIT + 2)
+            .map(|n| agent(format!("a{n}"), format!("\n  {long}\nsecond line")))
+            .collect();
+        let text = index_lines(&agents);
+        let expected_first = format!("- a0: {}...", "x".repeat(INDEX_CHARS));
+        assert_eq!(text.lines().next(), Some(expected_first.as_str()));
+        assert_eq!(text.lines().count(), INDEX_LIMIT + 1);
+        assert_eq!(text.lines().last(), Some("- ... and 2 more"));
+    }
+
+    #[test]
+    fn markdown_files_are_collected_down_to_the_depth_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for level in 0..=MAX_DEPTH + 1 {
+            deep = deep.join(format!("d{level}"));
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("a.md"), "x").unwrap();
+        }
+        std::fs::write(dir.path().join("note.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("top.md"), "x").unwrap();
+        // The top folder's file, and the `a.md` of each of the MAX_DEPTH folders below it.
+        assert_eq!(count_files(dir.path()), 1 + MAX_DEPTH);
+    }
 }
