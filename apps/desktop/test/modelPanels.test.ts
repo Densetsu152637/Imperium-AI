@@ -4,12 +4,15 @@
 // the two stylesheets (styleTokens.test.ts holds every stylesheet to zero literals).
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
 
+const CONFIG_FILES = readdirSync(new URL("../src/models/config/", import.meta.url)).map((name) => `models/config/${name}`);
+
 const SOURCES = [
+  ...CONFIG_FILES,
   "models/ConfigParts.tsx",
   "models/LocalForm.tsx",
   "models/ModelConfigDialog.tsx",
