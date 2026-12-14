@@ -843,6 +843,9 @@ impl Environments {
                 .find(|env| env.id == id)
                 .ok_or_else(|| EnvironmentError::NotFound(id.to_string()))?;
             edit(env)?;
+            // A user's edit (a name, a folder, a plugin) makes the environment theirs: it is no
+            // longer deleted with its last session. The MCP harness never goes through here.
+            env.temporary = false;
             normalize(env);
             changed = Some(env.clone());
             Ok(())

@@ -63,7 +63,8 @@ worktree are never touched, as with `environments.delete`. The built-in Home env
 environment the user made, and one with a persistent agent are never deleted automatically.
 Using an existing environment, by id, name or its folder, does not make it temporary, and
 `environments.update` cannot make an environment temporary after the fact; `temporary: false`
-keeps one for good. An archived session's record stays, naming an environment that is gone.
+keeps one for good. Any edit of a temporary environment (a rename, a folder, a plugin) clears the
+flag, so what the user customised is kept. An archived session's record stays, naming an environment that is gone.
 
 ### Runtimes (implemented)
 

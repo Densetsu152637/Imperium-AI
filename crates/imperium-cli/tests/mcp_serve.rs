@@ -118,6 +118,8 @@ struct Harness {
     lines: tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
     next_id: u64,
     token: String,
+    /// The server task, which ends when the harness's input does.
+    server: tokio::task::JoinHandle<()>,
 }
 
 impl Harness {
@@ -142,7 +144,7 @@ impl Harness {
         .unwrap();
         let (mine, theirs) = tokio::io::duplex(1 << 20);
         let (theirs_read, theirs_write) = tokio::io::split(theirs);
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             let input = BufReader::new(theirs_read);
             match options {
                 Some(options) => serve_tools(client, input, theirs_write, options).await,
@@ -156,7 +158,17 @@ impl Harness {
             lines: BufReader::new(read).lines(),
             next_id: 1,
             token: endpoint.token.clone(),
+            server,
         }
+    }
+
+    /// The client goes away: its input ends, and the server finishes what it does on the way out.
+    async fn disconnect(mut self) {
+        self.writer.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), self.server)
+            .await
+            .expect("the server ends within 30 s of its input ending")
+            .unwrap();
     }
 
     async fn send(&mut self, message: Value) {
@@ -1563,7 +1575,7 @@ async fn reconnecting_harness_scripted(
     let reconnect = opener(&relay);
     let (mine, theirs) = tokio::io::duplex(1 << 20);
     let (theirs_read, theirs_write) = tokio::io::split(theirs);
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         serve_reconnecting_with(
             client,
             reconnect,
@@ -1580,6 +1592,7 @@ async fn reconnecting_harness_scripted(
         lines: BufReader::new(read).lines(),
         next_id: 1,
         token: daemon.token.clone(),
+        server,
     };
     (initialized(harness).await, relay, data)
 }
@@ -2059,7 +2072,7 @@ async fn model_harness(
     let client = Client::connect(&endpoint, this_peer()).await.unwrap();
     let (mine, theirs) = tokio::io::duplex(1 << 20);
     let (theirs_read, theirs_write) = tokio::io::split(theirs);
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         imperium_cli::mcp_serve::serve_harness(
             client,
             None,
@@ -2077,6 +2090,7 @@ async fn model_harness(
         lines: BufReader::new(read).lines(),
         next_id: 1,
         token: endpoint.token.clone(),
+        server,
     };
     (initialized(harness).await, data)
 }
@@ -2687,4 +2701,88 @@ async fn only_the_connection_that_started_a_session_ends_it() {
     assert_eq!(ended["ended"], true);
     // Home is the user's and stays.
     assert_eq!(ended["environment_removed"], false, "{ended}");
+}
+
+#[tokio::test]
+async fn a_client_that_disconnects_without_ending_its_task_has_it_ended_for_it() {
+    let project = folder_with_a_file();
+    let mine = folder_with_a_file();
+    let (endpoint, _data) = idle_daemon().await;
+    let mut watcher = initialized(Harness::start(&endpoint).await).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy()}),
+        )
+        .await;
+    let environment = started["environment_id"].as_str().unwrap().to_string();
+    // A session in an environment the user made is not this harness's to archive.
+    let created = harness
+        .ok(
+            "create_environment",
+            json!({"name": "Task", "folders": [mine.path().to_string_lossy()]}),
+        )
+        .await;
+    let second = harness
+        .ok("start_session", json!({"environment": "Task"}))
+        .await;
+    assert!(environment_ids(&mut watcher).await.contains(&environment));
+
+    harness.disconnect().await;
+
+    let ids = environment_ids(&mut watcher).await;
+    assert!(
+        !ids.contains(&environment),
+        "the project_dir task's environment is gone"
+    );
+    assert!(
+        !ids.contains(&created["id"].as_str().unwrap().to_string()),
+        "so is the one create_environment made, with its last session"
+    );
+    let sessions = watcher
+        .ok("list_sessions", json!({"include_archived": true}))
+        .await;
+    for id in [&started["session_id"], &second["session_id"]] {
+        let row = sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["session_id"] == *id)
+            .expect("the history stays");
+        assert_eq!(row["archived"], true, "{row}");
+    }
+    folder_untouched(&project);
+    folder_untouched(&mine);
+}
+
+#[tokio::test]
+async fn a_disconnect_leaves_a_session_in_the_users_environment_alone() {
+    use imperium_protocol::methods::{EnvironmentCreate, EnvironmentCreateParams};
+    let project = folder_with_a_file();
+    let (endpoint, _data) = idle_daemon().await;
+    let mut user = user_client(&endpoint).await;
+    let mine = user
+        .call::<EnvironmentCreate>(EnvironmentCreateParams {
+            name: "Mine".into(),
+            folders: vec![project.path().to_string_lossy().into_owned()],
+            ..EnvironmentCreateParams::default()
+        })
+        .await
+        .unwrap();
+    let mut watcher = initialized(Harness::start(&endpoint).await).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let started = harness
+        .ok("start_session", json!({"environment": "Mine"}))
+        .await;
+    harness.disconnect().await;
+    assert!(environment_ids(&mut watcher).await.contains(&mine.id));
+    let sessions = watcher.ok("list_sessions", json!({})).await;
+    let row = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == started["session_id"])
+        .expect("still listed as live");
+    assert_eq!(row["archived"], false, "{row}");
 }

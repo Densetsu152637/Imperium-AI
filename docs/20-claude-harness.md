@@ -200,9 +200,16 @@ apply. Reading tools are always offered. The two that spend bandwidth or disk:
 that exist, `temporary: true`). `start_session` with `project_dir` likewise makes a temporary
 environment unless one already has the folder. A task's environment is not a permanent entry in
 the user's list: call `end_session` when the agent is done, and the daemon deletes the
-environment with its last session (and at its next start, when the harness never got to; see
-[temporary environments](14-projects-and-automation.md#temporary-environments)). Only the record
-goes: folders and files stay. An environment the user made, found by name, id or folder, is used
+environment with its last session (see
+[temporary environments](14-projects-and-automation.md#temporary-environments)). When the
+client disconnects without having called `end_session` (end of input), the harness ends the
+tasks it left: it archives the sessions this connection started in a temporary environment, so
+the daemon removes the environment with the last of them. An idle session is archived at once;
+one whose turn is running is archived when the turn ends, which the harness waits for up to two
+minutes. A session in an environment the user made is never archived this way. A client that
+kills the process before that, or a turn that outlasts the wait, leaves the session and its
+environment in place for the user to archive; the daemon's start sweep does not remove an
+environment that still has a live session. Only the record goes: folders and files stay. An environment the user made, found by name, id or folder, is used
 as it is and never deleted. Environments keep no model of their own: a `model` given here is remembered by this
 connection and used by `start_session` in that environment when no model is given.
 

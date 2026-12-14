@@ -279,3 +279,103 @@ async fn a_session_that_failed_to_start_leaves_no_temporary_environment() {
     let listed = call(&mut connection, "environments.list", json!({}));
     assert_eq!(listed["environments"].as_array().unwrap().len(), 1, "Home");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_temporary_environment_is_the_users_and_stays() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let (session, env) = start_in_dir(&mut connection, &folder);
+    let renamed = call(
+        &mut connection,
+        "environments.update",
+        json!({"id": env, "name": "My renamed task"}),
+    );
+    assert_eq!(renamed["temporary"], false, "an edit keeps it: {renamed}");
+    archive(&mut connection, &session);
+    let kept = environment(&mut connection, &env).expect("the user's edit kept it");
+    assert_eq!(kept["name"], "My renamed task");
+    untouched(&folder);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_unarchived_after_its_environment_was_deleted_resumes_on_its_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let (session, env) = start_in_dir(&mut connection, &folder);
+    archive(&mut connection, &session);
+    assert!(environment(&mut connection, &env).is_none(), "deleted");
+
+    call(
+        &mut connection,
+        "session.control",
+        json!({"session_id": session, "action": "unarchive"}),
+    );
+    let listed = call(&mut connection, "session.list", json!({}));
+    let row = listed["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == session.as_str())
+        .expect("the session is back");
+    assert_eq!(row["archived"], false, "{row}");
+    untouched(&folder);
+}
+
+/// A session starting in a temporary environment while the sweep of its last other session
+/// runs: either the session is registered and the environment stays, or the start is refused
+/// because the environment was already gone. Never a session without its environment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_racing_the_sweep_never_leaves_a_session_without_its_environment() {
+    use imperium_core::SessionOptions;
+    let options = || SessionOptions {
+        may_wait_for_model: true,
+        ..SessionOptions::default()
+    };
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    for round in 0..25 {
+        let env = state
+            .environments()
+            .create(imperium_protocol::methods::EnvironmentCreateParams {
+                name: format!("race {round}"),
+                folders: vec![folder.path().to_string_lossy().into_owned()],
+                temporary: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        let (first, _events) = state.create_in_environment(&env, None, options()).unwrap();
+        let first = first.id().to_string();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let starter = {
+            let (state, env, barrier) = (Arc::clone(&state), env.clone(), Arc::clone(&barrier));
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                state
+                    .create_in_environment(&env, None, options())
+                    .map(|(session, _)| session.id().to_string())
+            })
+        };
+        tokio::task::block_in_place(|| {
+            barrier.wait();
+            state.archive(&first).unwrap();
+        });
+        match starter.await.unwrap() {
+            Ok(second) => {
+                assert!(
+                    state.environments().get(&env).is_some(),
+                    "round {round}: session {second} lost its environment"
+                );
+                state.archive(&second).unwrap();
+                assert!(state.environments().get(&env).is_none(), "round {round}");
+            }
+            Err(_) => assert!(state.environments().get(&env).is_none(), "round {round}"),
+        }
+    }
+    untouched(&folder);
+}

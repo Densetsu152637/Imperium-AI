@@ -1263,6 +1263,18 @@ impl DaemonState {
         model: Option<&str>,
         options: SessionOptions,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+        // For a temporary environment the lookup and the session's registration are one step
+        // against its sweep ([`Self::sweep_temporary_environment`]). The hold covers only this
+        // synchronous start, never a wait on a model.
+        let _temporary_guard = self
+            .environments
+            .get(environment_id)
+            .is_some_and(|env| env.temporary)
+            .then(|| {
+                self.temporary_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
         let env = self
             .environments
             .get(environment_id)

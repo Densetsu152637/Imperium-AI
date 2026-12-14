@@ -132,6 +132,7 @@ export function fakeEnvironment(id: string, name: string, folder: string): Envir
     worktree_dir: null,
     builtin: false,
     plugins: { enabled: [], disabled: [], dismissed_suggestions: [], muted_suggestion_sources: [] },
+    temporary: false,
   };
 }
 

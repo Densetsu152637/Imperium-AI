@@ -312,7 +312,7 @@ impl DaemonState {
         id: &str,
         remove_worktrees: bool,
     ) -> Result<SessionDeleteResult, String> {
-        let _workspaces = self
+        let workspaces = self
             .workspaces_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -438,7 +438,9 @@ impl DaemonState {
                 remove_worktrees,
             },
         );
-        // A temporary environment goes with its last session.
+        // A temporary environment goes with its last session. After the working-folders lock is
+        // let go: a session start takes the temporary-environment lock before that one.
+        drop(workspaces);
         if let Some(environment) = &placement.environment_id {
             self.sweep_temporary_environment(environment);
         }

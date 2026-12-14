@@ -112,9 +112,15 @@ impl DaemonState {
 
     /// Deletes environment `environment_id` when it is temporary and no live session is in it
     /// any more, after its last session was archived or deleted. Only the environment's record
-    /// goes (and its scratch folders in the data folder): the folders and files it names, and
-    /// any worktree, are never touched. True when it was deleted.
+    /// goes: the folders and files it names, any worktree and any scratch folder are kept. True
+    /// when it was deleted. The check and the delete run under `temporary_lock`, which a session
+    /// started in a temporary environment holds from its environment lookup until it is
+    /// registered, so a session cannot start in an environment this deletes.
     pub fn sweep_temporary_environment(&self, environment_id: &str) -> bool {
+        let _guard = self
+            .temporary_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let temporary = self
             .environments
             .get(environment_id)

@@ -747,6 +747,8 @@ where
     if let Some(bridge) = &hub.bridge {
         bridge.close(&hub).await;
     }
+    // The client has gone: a task it never ended is ended for it.
+    end_abandoned_tasks(&hub, ABANDONED_GRACE).await;
     drop(out);
     let _ = writer.await;
     pump.abort();
@@ -1771,6 +1773,87 @@ async fn end_session(hub: &Hub, args: &Value) -> Result<Value, String> {
         result["environment_removed"] = json!(!kept);
     }
     Ok(result)
+}
+
+/// How long, after the client disconnected, a session whose turn is still running is waited for
+/// before it is left to the user.
+const ABANDONED_GRACE: Duration = Duration::from_secs(120);
+
+/// When the MCP client goes away (end of input) without having called `end_session`, ends the
+/// tasks it left: archives the sessions this connection started in a temporary environment, so
+/// the daemon removes the environment's record with the last of them. An idle session (or one
+/// nobody can answer: waiting on a permission, a model or a usage limit) is archived at once; a
+/// session whose turn is running is archived when that turn ends, polled for up to `grace`
+/// (the process is the only thing left to do it; a turn that outlasts it, or a process the
+/// client kills first, leaves the session and its environment for the user to archive).
+/// Sessions in an environment the user made are never touched. Best effort: a daemon that
+/// cannot be reached leaves everything as it is.
+async fn end_abandoned_tasks(hub: &Hub, grace: Duration) {
+    let mut ours: HashSet<String> = hub
+        .started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if ours.is_empty() {
+        return;
+    }
+    let deadline = Instant::now() + grace;
+    let work = async {
+        loop {
+            let (Ok(sessions), Ok(environments)) = (
+                hub.call("session.list", json!({})).await,
+                hub.call("environments.list", json!({})).await,
+            ) else {
+                return;
+            };
+            let temporary: HashSet<&str> = environments["environments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|env| env["temporary"] == true)
+                .filter_map(|env| env["id"].as_str())
+                .collect();
+            let mut working = false;
+            for session in sessions["sessions"].as_array().into_iter().flatten() {
+                let Some(id) = session["session_id"].as_str() else {
+                    continue;
+                };
+                if !ours.contains(id) {
+                    continue;
+                }
+                let in_temporary = session["environment_id"]
+                    .as_str()
+                    .is_some_and(|env| temporary.contains(env));
+                if session["archived"] == true || !in_temporary {
+                    ours.remove(id);
+                } else if session["status"] == "working" {
+                    working = true;
+                } else if hub
+                    .call(
+                        "session.control",
+                        json!({"session_id": id, "action": "archive"}),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    ours.remove(id);
+                }
+            }
+            // A session that is gone from the daemon is not waited for.
+            let listed: HashSet<&str> = sessions["sessions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|session| session["session_id"].as_str())
+                .collect();
+            ours.retain(|id| listed.contains(id.as_str()));
+            if !working || ours.is_empty() || Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    let _ = tokio::time::timeout(grace + SAFETY, work).await;
 }
 
 async fn stop_session(hub: &Hub, args: &Value) -> Result<Value, String> {
