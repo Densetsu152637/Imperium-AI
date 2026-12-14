@@ -1335,7 +1335,6 @@ async fn run(
         local: config.local,
         root_model: Mutex::new(config.model.clone()),
         max_steps: config.max_steps,
-        loop_guard: Default::default(),
         loop_guard: config.loop_guard,
         auto_compact_at: config.auto_compact_at,
         harness: config.harness,

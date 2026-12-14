@@ -29,8 +29,9 @@
 **Implemented (phase 1):** a single agent per session with steps 2–4: streaming model calls
 with the built-in tools, sequential tool execution with permission prompts, and, when
 `agents.max_steps` is above 0, a stop after that many model calls per turn (0, the default, is
-no cap: token, cost and time budgets and the [loop guard](#loop-guard-implemented) end a turn
-that does not). The system prompt is a fixed instruction naming the
+no cap: the [loop guard](#loop-guard-implemented) ends a turn that goes round in circles, and a
+run that does not repeat is bounded only by the budgets the user has configured, if any, and the
+user's stop). The system prompt is a fixed instruction naming the
 project folder; policy layers, memory, hooks, and concurrent tool calls come later. Each turn
 emits `turn_started`, `text_delta`, `permission_requested`, `tool_started` (with the call's
 arguments), `tool_finished` (tool name, result, and run time; arguments and result cut to
@@ -958,14 +959,21 @@ default). After every round of tool calls it checks, with `agents.loop_repeat_li
 count:
 
 - the same call (tool name and arguments, keys sorted and whitespace ignored) with the same
-  result (compared by hash) that many times within the last `agents.loop_window` (12) calls;
-- a cycle of 2 to 4 calls, calls and results alike, that came round that many times;
+  result (compared by hash) that many times one right after the other, within the last
+  `agents.loop_window` (12) calls;
+- a cycle of 2 to 4 calls, calls and results alike, that came round that many times with
+  nothing between;
 - the same reply text in that many rounds in a row, none of which brought a result not seen before.
 
 The same call with a different result is progress, not a loop (polling a build, re-reading a
-file that changed). The first detection in a turn puts a `<loop-notice>` in the agent's context,
+file that changed). A call that changes things (anything but the reading and searching tools)
+and differs from the one before starts the count again, so edit, test, edit, test is never a
+loop; `await_tasks` and `command_output` are never counted. A result that carries a changing
+value (a timestamp, an elapsed time) is a new result each time, so such a loop is not seen. The first detection in a turn puts a `<loop-notice>` in the agent's context,
 naming what repeated and telling it to change approach or finish, and shows the user a `notice`
-event. The counting starts again, and a second detection in the same turn ends it: `turn_failed`
+event. The counting starts again, and a second detection in the same turn ends it, unless
+`agents.loop_window` calls that did not repeat came in between (then the next is a first
+detection again): `turn_failed`
 with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
 attention and `wait_for_turn` reports it. Evaluation runs do not use the guard. The protocol has
 no new field or value.

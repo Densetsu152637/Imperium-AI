@@ -4,13 +4,17 @@
 //! A turn has no step cap by default (`agents.max_steps = 0`), so this is what ends a turn that
 //! makes no progress. Three patterns count, each `repeat_limit` times:
 //!
-//! - the same call (tool name and canonical arguments) with the same result, within the last
-//!   `window` calls;
-//! - a cycle of 2 to 4 calls, calls and results alike, that comes round again and again;
+//! - the same call (tool name and canonical arguments) with the same result, one right after
+//!   the other, within the last `window` calls;
+//! - a cycle of 2 to 4 calls, calls and results alike, that comes round again and again with
+//!   nothing between;
 //! - the same reply text, round after round, with no call that came back with anything new.
 //!
 //! A call whose result differs from the last one with the same arguments is progress, not a
-//! loop: polling a running build, or reading a file that changed.
+//! loop: polling a running build, or reading a file that changed. A call that changes things
+//! (anything but the observing tools in `OBSERVING`) that differs from the one before it
+//! starts the count again, so edit, test, edit, test is never a loop however the test fails.
+//! `await_tasks` and `command_output` wait on something else and are never counted.
 //!
 //! The first detection in a turn is a [`Detection::Nudge`] (the engine tells the model); the
 //! second is a [`Detection::Stop`] (the engine ends the turn).
@@ -22,6 +26,23 @@ use serde_json::Value;
 
 /// Longest cycle looked for.
 const MAX_PERIOD: usize = 4;
+/// Tools that only look: a different call to one of them does not start the count again.
+const OBSERVING: &[&str] = &[
+    "read_file",
+    "grep",
+    "glob",
+    "list_dir",
+    "list_agents",
+    "list_knowledge_agents",
+    "list_models",
+    "search_sessions",
+    "tool_search",
+    "web_search",
+    "web_fetch",
+];
+/// Tools that wait on work running elsewhere (a command, subagents): repeating one with an
+/// unchanged result is waiting, not looping, so the guard ignores them.
+const WAITING: &[&str] = &["await_tasks", "command_output"];
 /// Longest a call's arguments run in a description of what repeated.
 const LABEL_CHARS: usize = 100;
 
@@ -58,7 +79,7 @@ impl LoopGuardConfig {
 
 /// What the guard found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Detection {
+pub(crate) enum Detection {
     /// First detection in the turn: tell the model, with this description of what repeated.
     Nudge(String),
     /// A second detection in the same turn: end it, with this description.
@@ -76,7 +97,7 @@ struct Call {
 }
 
 /// One turn's loop watch. Make a new one at the start of each turn.
-pub struct LoopGuard {
+pub(crate) struct LoopGuard {
     config: LoopGuardConfig,
     calls: VecDeque<Call>,
     /// Calls of the round being recorded that were not seen before.
@@ -84,10 +105,13 @@ pub struct LoopGuard {
     last_text: String,
     text_streak: u32,
     nudged: bool,
+    /// Calls since the last one that repeated the one before it; enough of them end the
+    /// warning, so a loop that starts again much later is warned about again.
+    quiet: usize,
 }
 
 impl LoopGuard {
-    pub fn new(config: LoopGuardConfig) -> Self {
+    pub(crate) fn new(config: LoopGuardConfig) -> Self {
         Self {
             config: LoopGuardConfig {
                 // One repeat is no loop, and the window must hold the repeats.
@@ -100,12 +124,13 @@ impl LoopGuard {
             last_text: String::new(),
             text_streak: 0,
             nudged: false,
+            quiet: 0,
         }
     }
 
     /// Notes a finished tool call: its name, its arguments as sent, and what it returned.
-    pub fn record_call(&mut self, name: &str, arguments: &str, result: &str) {
-        if !self.config.enabled {
+    pub(crate) fn record_call(&mut self, name: &str, arguments: &str, result: &str) {
+        if !self.config.enabled || WAITING.contains(&name) {
             return;
         }
         let canonical = canonical_arguments(arguments);
@@ -114,10 +139,23 @@ impl LoopGuard {
             result: hash(&result),
             label: label(name, &canonical),
         };
-        if !self.calls.contains(&call) {
+        let repeats_last = self.calls.back() == Some(&call);
+        if !OBSERVING.contains(&name) && !repeats_last {
+            // A call that changes things is progress, and what came before it no longer counts.
+            self.calls.clear();
+            self.fresh_this_round = true;
+        } else if !self.calls.contains(&call) {
             self.fresh_this_round = true;
         }
         self.calls.push_back(call);
+        if repeats_last {
+            self.quiet = 0;
+        } else {
+            self.quiet += 1;
+            if self.quiet >= self.window() {
+                self.nudged = false;
+            }
+        }
         let keep = self
             .window()
             .max(MAX_PERIOD * self.config.repeat_limit as usize);
@@ -128,7 +166,7 @@ impl LoopGuard {
 
     /// Ends a round (one model reply and its tool calls) and says whether the turn is looping.
     /// `text` is what the model said in that reply.
-    pub fn end_round(&mut self, text: &str) -> Option<Detection> {
+    pub(crate) fn end_round(&mut self, text: &str) -> Option<Detection> {
         if !self.config.enabled {
             return None;
         }
@@ -148,6 +186,7 @@ impl LoopGuard {
         // Counting starts again after a detection, so a stop needs fresh repeats.
         self.calls.clear();
         self.text_streak = 0;
+        self.quiet = 0;
         Some(if std::mem::replace(&mut self.nudged, true) {
             Detection::Stop(what)
         } else {
@@ -164,14 +203,18 @@ impl LoopGuard {
     }
 
     fn same_call(&self) -> Option<String> {
-        let recent = self.calls.iter().rev().take(self.window());
         let latest = self.calls.back()?;
-        let count = recent.filter(|call| *call == latest).count();
+        let count = self
+            .calls
+            .iter()
+            .rev()
+            .take(self.window())
+            .take_while(|call| *call == latest)
+            .count();
         (count >= self.limit()).then(|| {
             format!(
-                "{} returned the same result {count} times in the last {} calls",
-                latest.label,
-                self.calls.len().min(self.window())
+                "{} returned the same result {count} times in a row",
+                latest.label
             )
         })
     }
@@ -210,7 +253,7 @@ impl LoopGuard {
 }
 
 /// The tell-the-model notice for a first detection.
-pub fn nudge_text(what: &str) -> String {
+pub(crate) fn nudge_text(what: &str) -> String {
     format!(
         "<loop-notice>Loop guard: {what}. You are repeating yourself without making progress. \
          Change your approach, or finish and report what you have.</loop-notice>"
@@ -218,7 +261,7 @@ pub fn nudge_text(what: &str) -> String {
 }
 
 /// The outcome of a turn ended by a second detection.
-pub fn stop_message(what: &str) -> String {
+pub(crate) fn stop_message(what: &str) -> String {
     format!("stopped: loop detected ({what})")
 }
 
@@ -335,8 +378,8 @@ mod tests {
         });
         let mut found = None;
         for _ in 0..3 {
-            found = round(&mut guard, "edit", "{}", "failed").or(found);
-            found = round(&mut guard, "read", "{}", "text").or(found);
+            found = round(&mut guard, "read_file", "{}", "failed").or(found);
+            found = round(&mut guard, "grep", "{}", "text").or(found);
         }
         let Some(Detection::Nudge(what)) = found else {
             panic!("expected a nudge");
@@ -371,7 +414,14 @@ mod tests {
         // Six different calls twice over: no call check fires (a cycle is 4 calls at most),
         // but the model says the same thing each round.
         let mut found = None;
-        let calls = ["a", "b", "c", "d", "e", "f"];
+        let calls = [
+            "read_file",
+            "grep",
+            "glob",
+            "list_dir",
+            "web_search",
+            "web_fetch",
+        ];
         for name in calls {
             guard.record_call(name, "{}", "r");
             guard.end_round("Trying again");
@@ -384,6 +434,71 @@ mod tests {
             panic!("expected a nudge");
         };
         assert!(what.contains("same reply"), "{what}");
+    }
+
+    #[test]
+    fn polling_a_command_or_subagents_is_never_a_loop() {
+        let mut guard = guard();
+        for _ in 0..40 {
+            assert_eq!(round(&mut guard, "command_output", "{}", "running"), None);
+            assert_eq!(round(&mut guard, "await_tasks", "{}", "pending"), None);
+        }
+    }
+
+    #[test]
+    fn edit_and_test_with_the_same_failure_is_never_a_loop() {
+        let mut guard = guard();
+        for _ in 0..20 {
+            assert_eq!(round(&mut guard, "edit_file", r#"{"p":1}"#, "ok"), None);
+            assert_eq!(
+                round(&mut guard, "run_command", r#"{"c":"t"}"#, "FAILED"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_repeated_with_the_same_output_is_a_loop() {
+        let mut guard = guard();
+        round(&mut guard, "run_command", r#"{"c":"ls"}"#, "x");
+        round(&mut guard, "run_command", r#"{"c":"ls"}"#, "x");
+        assert!(matches!(
+            round(&mut guard, "run_command", r#"{"c":"ls"}"#, "x"),
+            Some(Detection::Nudge(_))
+        ));
+    }
+
+    #[test]
+    fn calls_with_something_between_are_not_in_a_row() {
+        let mut guard = guard();
+        for index in 0..30 {
+            assert_eq!(round(&mut guard, "read_file", r#"{"p":"a"}"#, "x"), None);
+            let args = format!(r#"{{"p":{index}}}"#);
+            assert_eq!(round(&mut guard, "grep", &args, "y"), None);
+        }
+    }
+
+    #[test]
+    fn a_loop_long_after_the_warning_is_warned_about_again() {
+        let mut guard = guard();
+        let stuck = |guard: &mut LoopGuard| {
+            round(guard, "read_file", r#"{"p":"a"}"#, "x");
+            round(guard, "read_file", r#"{"p":"a"}"#, "x");
+            round(guard, "read_file", r#"{"p":"a"}"#, "x")
+        };
+        assert!(matches!(stuck(&mut guard), Some(Detection::Nudge(_))));
+        for index in 0..12 {
+            let args = format!(r#"{{"p":"f{index}"}}"#);
+            assert_eq!(round(&mut guard, "read_file", &args, "y"), None);
+        }
+        assert!(matches!(stuck(&mut guard), Some(Detection::Nudge(_))));
+        // A loop that goes on right after the warning is stopped.
+        round(&mut guard, "read_file", r#"{"p":"a"}"#, "x");
+        round(&mut guard, "read_file", r#"{"p":"a"}"#, "x");
+        assert!(matches!(
+            round(&mut guard, "read_file", r#"{"p":"a"}"#, "x"),
+            Some(Detection::Stop(_))
+        ));
     }
 
     #[test]

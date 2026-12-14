@@ -188,7 +188,6 @@ fn spawn(
     escalation_attempts: u32,
     tools: Vec<Arc<dyn ToolProvider>>,
     max_steps: u32,
-    loop_guard: Default::default(),
     gate: Option<Arc<dyn imperium_engine::BudgetGate>>,
 ) -> Session {
     Session::spawn(SessionConfig {
@@ -215,6 +214,7 @@ fn spawn(
         instructions: None,
         personality: None,
         max_steps,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: gate,
