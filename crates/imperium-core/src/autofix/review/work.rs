@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use super::entry::Entry;
-use super::feedback::Item;
+use super::feedback::{Item, Kind};
 use super::ledger::RACED_LIMIT;
+use super::prompt::review_prompt;
 use crate::DaemonState;
-use crate::autofix::announce_with;
+use crate::autofix::{announce_with, ci_prompt, conflict, fix_ci_options, neutralise};
+use crate::budgets::SOURCE_AUTOFIX;
 
 /// What a wake answers.
 pub(super) enum Work {
@@ -22,6 +24,14 @@ pub(super) enum Work {
     Conflict { base: String },
 }
 
+/// What the session is asked, how its work is reported, and the commit's title.
+pub(super) struct Brief {
+    pub(super) prompt: String,
+    /// What the `started` event says is being done.
+    pub(super) doing: String,
+    pub(super) title: String,
+}
+
 impl Work {
     pub(super) fn trigger(&self) -> &'static str {
         match self {
@@ -29,6 +39,128 @@ impl Work {
             Work::Ci { .. } => "ci",
             Work::Conflict { .. } => "conflict",
         }
+    }
+
+    /// The base branch to merge, for a conflict.
+    pub(super) fn merge_base(&self) -> Option<&str> {
+        match self {
+            Work::Conflict { base } => Some(base.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The prompt for the session, what is said to be done, and the commit's title.
+    pub(super) fn brief(&self, number: u64, branch: &str) -> Brief {
+        match self {
+            Work::Review(items) => Brief {
+                prompt: review_prompt(number, branch, items),
+                doing: "answering new review comments".to_string(),
+                title: format!("fix: address review comments on #{number}"),
+            },
+            Work::Ci { checks, url, log } => Brief {
+                prompt: ci_prompt(number, branch, checks, url, log),
+                doing: format!("fixing {}", neutralise(&checks.join(", "), false)),
+                title: format!(
+                    "fix: {} on #{number}",
+                    neutralise(&checks.join(", "), false)
+                ),
+            },
+            Work::Conflict { base } => Brief {
+                prompt: conflict::prompt(number, branch, base),
+                doing: format!(
+                    "merging {} to resolve a conflict",
+                    neutralise(&format!("origin/{base}"), false)
+                ),
+                title: format!(
+                    "merge: bring {} into {} to resolve conflicts on #{number}",
+                    neutralise(&format!("origin/{base}"), false),
+                    neutralise(branch, false)
+                ),
+            },
+        }
+    }
+
+    /// The local branch of the replacement session's worktree.
+    pub(super) fn local_branch(&self, number: u64) -> String {
+        match self {
+            Work::Review(_) => format!("imperium/review-pr-{number}"),
+            Work::Ci { .. } => format!("imperium/fix-pr-{number}"),
+            Work::Conflict { .. } => format!("imperium/merge-pr-{number}"),
+        }
+    }
+
+    /// How a replacement session runs.
+    pub(super) fn session_options(&self) -> crate::SessionOptions {
+        match self {
+            // A failing commit in the daemon's own worktree runs as Fix CI does.
+            Work::Ci { .. } => fix_ci_options(),
+            Work::Review(_) | Work::Conflict { .. } => crate::SessionOptions {
+                // `ask` ignores allow rules and session approvals; nothing is pre-approved, so
+                // every edit and command waits for the user.
+                permission_mode: Some(imperium_api::PermissionMode::Ask),
+                unattended: true,
+                // Every call that is not a read asks, for the session's whole life.
+                capped: true,
+                budget_source: Some(SOURCE_AUTOFIX.to_string()),
+                ..crate::SessionOptions::default()
+            },
+        }
+    }
+
+    /// The warning the push approval starts with: what the change answers.
+    pub(super) fn push_note(&self, ids: &[u64]) -> String {
+        match self {
+            Work::Review(_) => format!(
+                "this change answers review comments written by other people (untrusted text; ids {});                  a push for review comments always asks, whatever push is set to",
+                ids.iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Work::Ci { .. } => "this change answers a failing CI log (untrusted text) in a woken                                 session; the push always asks, whatever push is set to"
+                .to_string(),
+            Work::Conflict { base } => format!(
+                "this change merges origin/{} into the pull request's branch to resolve a conflict,                  in a woken session; the files it brings in from the base branch are listed with the                  session's own, and the push always asks, whatever push is set to",
+                neutralise(base, false)
+            ),
+        }
+    }
+
+    /// The ids of the review comments on the diff, whose threads get a reply.
+    pub(super) fn inline_ids(&self) -> Vec<u64> {
+        match self {
+            Work::Review(items) => items
+                .iter()
+                .filter(|item| item.kind == Kind::Inline)
+                .map(|item| item.comment.id)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Sends the events of one wake, naming what woke it.
+pub(super) struct Voice<'a> {
+    pub(super) state: &'a Arc<DaemonState>,
+    pub(super) repo: &'a str,
+    pub(super) number: u64,
+    pub(super) trigger: &'static str,
+    pub(super) ids: &'a [u64],
+}
+
+impl Voice<'_> {
+    /// Announces `status` with `text`, for the session when there is one.
+    pub(super) fn say(&self, status: &str, session: Option<String>, text: String) {
+        announce_with(
+            self.state,
+            self.repo,
+            self.number,
+            status,
+            session,
+            text,
+            self.trigger,
+            self.ids.to_vec(),
+        );
     }
 }
 

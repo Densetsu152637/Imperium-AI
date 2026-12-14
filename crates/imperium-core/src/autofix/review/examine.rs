@@ -4,10 +4,10 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use imperium_github::GitHub;
+use imperium_github::{Check, GitHub, PrStatus};
 
-use super::entry::Entry;
-use super::feedback::{raise_review_hook, read_feedback};
+use super::entry::{Cursor, Entry};
+use super::feedback::{Item, raise_review_hook, read_feedback};
 use super::ledger::{Running, budget_spent};
 use super::owner::{checkout_problem, owns, ready};
 use super::wake::wake;
@@ -18,8 +18,264 @@ use crate::autofix::{announce_with, conflict, tail};
 /// The longest failure log a CI wake hands the session.
 const LOG_CHARS: usize = 6000;
 
-/// Examines one claimed pull request and, when work is due and allowed, takes it and starts
-/// its wake in the background.
+/// What a pass found due on a pull request, in the order the answers take precedence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Due {
+    /// A merge conflict with the base branch.
+    Conflict,
+    /// A new failing head commit.
+    Ci,
+    /// New review feedback from people with write access.
+    Review,
+}
+
+impl Due {
+    /// The trigger the events name.
+    fn trigger(self) -> &'static str {
+        match self {
+            Due::Conflict => "conflict",
+            Due::Ci => "ci",
+            Due::Review => "review",
+        }
+    }
+
+    /// What is waiting, for the notice that the attempts are used up.
+    fn waiting(self) -> &'static str {
+        match self {
+            Due::Conflict => "a merge conflict is",
+            Due::Ci => "failing checks are",
+            Due::Review => "review comments are",
+        }
+    }
+}
+
+/// The notices of one examination: each is sent once per run, naming the work that was due.
+struct Notice<'a> {
+    state: &'a DaemonState,
+    repo: &'a str,
+    number: u64,
+    trigger: &'static str,
+    ids: &'a [u64],
+}
+
+impl Notice<'_> {
+    fn announce(&self, text: String) {
+        announce_with(
+            self.state,
+            self.repo,
+            self.number,
+            "stopped",
+            None,
+            text,
+            self.trigger,
+            self.ids.to_vec(),
+        );
+    }
+
+    /// Tells the user that work stops, the first time in this run.
+    fn stop(&self, text: String) {
+        if self
+            .state
+            .pr_monitor()
+            .ledger()
+            .first_stop(self.repo, self.number)
+        {
+            self.announce(text);
+        }
+    }
+
+    /// Tells the user that today's budget stops the work, the first time today.
+    fn budget_stop(&self, reason: String) {
+        if self
+            .state
+            .pr_monitor()
+            .ledger()
+            .first_budget_stop(self.repo, self.number)
+        {
+            self.announce(reason);
+        }
+    }
+}
+
+/// The failing checks of the head commit.
+fn failed_checks(pr: &PrStatus) -> Vec<&Check> {
+    pr.checks.iter().filter(|check| check.is_failed()).collect()
+}
+
+/// Which work is due. A merge conflict with the base branch comes when there is no review
+/// feedback to answer first. GitHub works `mergeable` out lazily and says `UNKNOWN` until it
+/// has: that decides nothing either way, so only a reported `CONFLICTING` on a head not taken
+/// before counts. It goes before the checks, which GitHub does not run on a pull request that
+/// conflicts. A new failing head commit comes when there is nothing else to answer first.
+fn due_work(
+    entry: &Entry,
+    pr: &PrStatus,
+    on: &dyn Fn(&str) -> bool,
+    has_feedback: bool,
+) -> Option<Due> {
+    if has_feedback {
+        return Some(Due::Review);
+    }
+    let head = Some(pr.head_sha.as_str());
+    if on("resolve_conflicts")
+        && pr.mergeable == "CONFLICTING"
+        && entry.conflict_sha.as_deref() != head
+    {
+        return Some(Due::Conflict);
+    }
+    let ci_due = on("fix_ci") && !failed_checks(pr).is_empty() && entry.ci_sha.as_deref() != head;
+    ci_due.then_some(Due::Ci)
+}
+
+/// Whether the work may go on: the attempts are not used up, today's budget is not spent and the
+/// branch is in this repository (a pull request from a fork, or whose fork is gone, has its
+/// branch somewhere the daemon does not push to). Tells the user once when it may not.
+async fn may_wake(
+    state: &Arc<DaemonState>,
+    github: &Arc<dyn GitHub>,
+    entry: &Entry,
+    due: Due,
+    max: u32,
+    notice: &Notice<'_>,
+) -> bool {
+    let (repo, number) = (entry.repo.as_str(), entry.number);
+    if entry.attempts >= max {
+        notice.stop(format!(
+            "new {} waiting, but {max} wakes did not end in a push you accepted; leaving it to you (turn auto-fix off and on to start over)",
+            due.waiting()
+        ));
+        return false;
+    }
+    if let Some(reason) = budget_spent(state) {
+        notice.budget_stop(reason);
+        return false;
+    }
+    match github.pr_head_repo(repo, number).await {
+        Ok(Some(head)) if head.eq_ignore_ascii_case(repo) => true,
+        Ok(_) => {
+            notice.stop("this pull request comes from a fork, whose branch auto-fix cannot push to; leaving it to you".to_string());
+            false
+        }
+        Err(error) if imperium_github::is_unsupported(&error) => true,
+        Err(error) => {
+            tracing::warn!(%repo, pr = number, %error, "could not tell where the pull request's branch is");
+            false
+        }
+    }
+}
+
+/// Where the wake runs. The ledger names an owner, but the daemon takes the session only if it
+/// is bound to this pull request now and its folder is this repository's checkout: a changed or
+/// forged file cannot aim a wake at another session. `None` when the session is busy, and the
+/// user hears when that goes on.
+async fn choose_place(
+    state: &Arc<DaemonState>,
+    entry: &Entry,
+    pr: &PrStatus,
+    notice: &Notice<'_>,
+) -> Option<Place> {
+    let (repo, number) = (entry.repo.as_str(), entry.number);
+    let owner = entry
+        .owner
+        .as_deref()
+        .and_then(|id| state.load_session(id))
+        .filter(|session| owns(state, session, repo, number));
+    let Some(session) = owner else {
+        return Some(Place::Replacement(
+            "the session that owned this pull request was deleted or archived, or is no longer bound to it"
+                .to_string(),
+        ));
+    };
+    if !ready(&session) {
+        // Busy with the user's own turn, or with subagents (working or paused): the work is
+        // looked at again on the next pass.
+        not_woken(
+            state,
+            repo,
+            number,
+            session.id(),
+            notice.trigger,
+            notice.ids,
+        );
+        return None;
+    }
+    match checkout_problem(
+        Path::new(session.project_dir()),
+        repo,
+        &pr.head_ref,
+        &pr.head_sha,
+    )
+    .await
+    {
+        Some(problem) => Some(Place::Replacement(problem)),
+        None => Some(Place::Owner(session)),
+    }
+}
+
+/// What the wake answers. A conflict needs a base branch name that can be used, or the work is
+/// left to the user; a failing commit hands over the first failed check's log.
+async fn build_work(
+    github: &Arc<dyn GitHub>,
+    due: Due,
+    pr: &PrStatus,
+    items: Vec<Item>,
+    notice: &Notice<'_>,
+) -> Option<Work> {
+    match due {
+        Due::Conflict if !conflict::usable_branch(&pr.base_ref) => {
+            notice.stop(
+                "the pull request's base branch name cannot be used; leaving it to you".to_string(),
+            );
+            None
+        }
+        Due::Conflict => Some(Work::Conflict {
+            base: pr.base_ref.clone(),
+        }),
+        Due::Ci => {
+            let failed = failed_checks(pr);
+            let url = failed.first()?.details_url.clone();
+            let log = match github.failure_log(notice.repo, &url).await {
+                Ok(log) => tail(&log, LOG_CHARS),
+                Err(error) => format!("(the log could not be read: {error})"),
+            };
+            Some(Work::Ci {
+                checks: failed.iter().map(|check| check.name.clone()).collect(),
+                url,
+                log,
+            })
+        }
+        Due::Review => Some(Work::Review(items)),
+    }
+}
+
+/// From here the work is taken: the cursor passes the comments (or the failing commit is
+/// recorded) and the attempt counts, so a restart or a failed wake does not handle it twice.
+fn take_work(
+    state: &Arc<DaemonState>,
+    entry: &Entry,
+    due: Due,
+    head: &str,
+    (cursor, ignored): (Cursor, u32),
+) {
+    let head = head.to_string();
+    state
+        .pr_monitor()
+        .ledger()
+        .update(state, &entry.repo, entry.number, |e| {
+            e.cursor = cursor;
+            match due {
+                Due::Ci => e.ci_sha = Some(head),
+                Due::Conflict => e.conflict_sha = Some(head),
+                Due::Review => {}
+            }
+            e.attempts += 1;
+            e.untrusted_handled = true;
+            e.ignored = e.ignored.saturating_add(ignored);
+        });
+}
+
+/// Examines one claimed pull request and, when work is due and allowed, takes it and starts its
+/// wake in the background.
 pub(super) async fn examine(
     state: &Arc<DaemonState>,
     github: &Arc<dyn GitHub>,
@@ -56,23 +312,7 @@ pub(super) async fn examine(
     } else {
         (Vec::new(), entry.cursor.clone(), 0, Vec::new())
     };
-    // A merge conflict with the base branch, when there is no review feedback to answer first.
-    // GitHub works `mergeable` out lazily and says `UNKNOWN` until it has: that decides
-    // nothing either way, so only a reported `CONFLICTING` on a head not taken before counts.
-    // It goes before the checks, which GitHub does not run on a pull request that conflicts.
-    let conflict_due = items.is_empty()
-        && on("resolve_conflicts")
-        && pr.mergeable == "CONFLICTING"
-        && entry.conflict_sha.as_deref() != Some(pr.head_sha.as_str());
-    // A new failing head commit, when there is nothing else to answer first.
-    let failed: Vec<&imperium_github::Check> =
-        pr.checks.iter().filter(|check| check.is_failed()).collect();
-    let ci_due = items.is_empty()
-        && !conflict_due
-        && on("fix_ci")
-        && !failed.is_empty()
-        && entry.ci_sha.as_deref() != Some(pr.head_sha.as_str());
-    if items.is_empty() && !ci_due && !conflict_due {
+    let Some(due) = due_work(&entry, &pr, &on, !items.is_empty()) else {
         if cursor != entry.cursor {
             ledger.update(state, &repo, number, |e| {
                 e.cursor = cursor;
@@ -82,154 +322,43 @@ pub(super) async fn examine(
             raise_review_hook(state, &entry, &arrived);
         }
         return;
-    }
-    let trigger = if conflict_due {
-        "conflict"
-    } else if ci_due {
-        "ci"
-    } else {
-        "review"
     };
     let ids: Vec<u64> = items.iter().map(|item| item.comment.id).collect();
-    let stop = |text: String| {
-        if ledger.first_stop(&repo, number) {
-            announce_with(
-                state,
-                &repo,
-                number,
-                "stopped",
-                None,
-                text,
-                trigger,
-                ids.clone(),
-            );
-        }
+    let notice = Notice {
+        state,
+        repo: &repo,
+        number,
+        trigger: due.trigger(),
+        ids: &ids,
     };
-    let max = settings.github.autofix.max_attempts_per_pr;
-    if entry.attempts >= max {
-        stop(format!(
-            "new {} waiting, but {max} wakes did not end in a push you accepted; leaving it to you (turn auto-fix off and on to start over)",
-            if conflict_due {
-                "a merge conflict is"
-            } else if ci_due {
-                "failing checks are"
-            } else {
-                "review comments are"
-            }
-        ));
+    if !may_wake(
+        state,
+        github,
+        &entry,
+        due,
+        settings.github.autofix.max_attempts_per_pr,
+        &notice,
+    )
+    .await
+    {
         return;
     }
-    if let Some(reason) = budget_spent(state) {
-        if ledger.first_budget_stop(&repo, number) {
-            announce_with(
-                state,
-                &repo,
-                number,
-                "stopped",
-                None,
-                reason,
-                trigger,
-                ids.clone(),
-            );
-        }
+    let Some(place) = choose_place(state, &entry, &pr, &notice).await else {
         return;
-    }
-    // A pull request from a fork (or whose fork is gone) has its branch somewhere the daemon
-    // does not push to.
-    match github.pr_head_repo(&repo, number).await {
-        Ok(Some(head)) if head.eq_ignore_ascii_case(&repo) => {}
-        Ok(_) => {
-            stop("this pull request comes from a fork, whose branch auto-fix cannot push to; leaving it to you".to_string());
-            return;
-        }
-        Err(error) if imperium_github::is_unsupported(&error) => {}
-        Err(error) => {
-            tracing::warn!(%repo, pr = number, %error, "could not tell where the pull request's branch is");
-            return;
-        }
-    }
-    // The ledger names an owner, but the daemon takes the session only if it is bound to this
-    // pull request now and its folder is this repository's checkout: a changed or forged file
-    // cannot aim a wake at another session.
-    let owner = entry
-        .owner
-        .as_deref()
-        .and_then(|id| state.load_session(id))
-        .filter(|session| owns(state, session, &repo, number));
-    let place = match owner {
-        None => Place::Replacement(
-            "the session that owned this pull request was deleted or archived, or is no longer bound to it"
-                .to_string(),
-        ),
-        Some(session) => {
-            if !ready(&session) {
-                // Busy with the user's own turn, or with subagents (working or paused): the work
-                // is looked at again on the next pass, and the user hears when that goes on.
-                not_woken(state, &repo, number, session.id(), trigger, &ids);
-                return;
-            }
-            match checkout_problem(
-                Path::new(session.project_dir()),
-                &repo,
-                &pr.head_ref,
-                &pr.head_sha,
-            )
-            .await
-            {
-                Some(problem) => Place::Replacement(problem),
-                None => Place::Owner(session),
-            }
-        }
     };
-    let work = if conflict_due {
-        if !conflict::usable_branch(&pr.base_ref) {
-            stop(
-                "the pull request's base branch name cannot be used; leaving it to you".to_string(),
-            );
-            return;
-        }
-        Work::Conflict {
-            base: pr.base_ref.clone(),
-        }
-    } else if ci_due {
-        let url = failed[0].details_url.clone();
-        let log = match github.failure_log(&repo, &url).await {
-            Ok(log) => tail(&log, LOG_CHARS),
-            Err(error) => format!("(the log could not be read: {error})"),
-        };
-        Work::Ci {
-            checks: failed.iter().map(|check| check.name.clone()).collect(),
-            url,
-            log,
-        }
-    } else {
-        Work::Review(items)
+    let Some(work) = build_work(github, due, &pr, items, &notice).await else {
+        return;
     };
-    // From here the work is taken: the cursor passes the comments (or the failing commit is
-    // recorded) and the attempt counts, so a restart or a failed wake does not handle it twice.
-    let head = pr.head_sha.clone();
-    ledger.update(state, &repo, number, |e| {
-        e.cursor = cursor;
-        if ci_due {
-            e.ci_sha = Some(head);
-        } else if conflict_due {
-            e.conflict_sha = Some(head);
-        }
-        e.attempts += 1;
-        e.untrusted_handled = true;
-        e.ignored = e.ignored.saturating_add(ignored);
-    });
+    take_work(state, &entry, due, &pr.head_sha, (cursor, ignored));
     state.pr_monitor().announce_flags(state, &repo, number);
     raise_review_hook(state, &entry, &arrived);
     let before = entry;
     let entry = ledger
         .entry(&repo, number)
         .unwrap_or_else(|| before.clone());
-    let state = Arc::clone(state);
-    let github = Arc::clone(github);
     tokio::spawn(wake(
-        state,
-        github,
+        Arc::clone(state),
+        Arc::clone(github),
         Wake {
             entry,
             before,
