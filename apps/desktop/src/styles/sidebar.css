@@ -373,7 +373,7 @@ button.select.sessions-sort {
 }
 
 .archived-sessions .row-main {
-  opacity: 0.75;
+  opacity: var(--opacity-rest);
 }
 
 /* An archived session's transcript: what it is, and the way back. */

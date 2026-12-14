@@ -13,8 +13,8 @@
 //!   bookkeeping).
 //!
 //! Failures and flow outcomes are scripted two ways: from a test, with the `script_*` methods of
-//! [`FakeCloud`], or per request with the `Imperium-Test-Scenario` header that the contract suite
-//! sends with a test key (see `imperium_cloud_api::scenario`). The fake records every request
+//! [`FakeCloud`], or per request with the `Imperium-Test-Scenario` header that the cloud contract suite
+//! sends with a test key (see `imperium_cloud_client::scenario`). The fake records every request
 //! (method, path, query, headers with the `Authorization` value redacted, body, status) so tests
 //! can assert on them.
 //!
@@ -36,14 +36,14 @@ use axum::http::HeaderMap;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
-use imperium_cloud_api::account::{Notice, NoticeKind};
-use imperium_cloud_api::catalogue::ModelEntry;
-use imperium_cloud_api::currency::Currency;
-use imperium_cloud_api::error::Charge;
-use imperium_cloud_api::key::{ApiKey, KeyKind};
-use imperium_cloud_api::oauth::{IdentityProvider, SLOW_DOWN_STEP_SECS};
-use imperium_cloud_api::policy::DataPolicy;
-use imperium_cloud_api::routes;
+use imperium_cloud_client::account::{Notice, NoticeKind};
+use imperium_cloud_client::catalogue::ModelEntry;
+use imperium_cloud_client::currency::Currency;
+use imperium_cloud_client::error::Charge;
+use imperium_cloud_client::key::{ApiKey, KeyKind};
+use imperium_cloud_client::oauth::{IdentityProvider, SLOW_DOWN_STEP_SECS};
+use imperium_cloud_client::policy::DataPolicy;
+use imperium_cloud_client::routes;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 

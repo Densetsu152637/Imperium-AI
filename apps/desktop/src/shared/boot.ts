@@ -3,7 +3,7 @@
 // settings are read.
 
 /** `--bg` of each theme (packages/ui styles/tokens.css); also the native window backgrounds (main.rs). */
-export const BOOT_BACKGROUND = { dark: "#0b0c0e", light: "#f4f5f7" } as const;
+export const BOOT_BACKGROUND = { dark: "#070d1c", light: "#edf1f8" } as const;
 
 /** localStorage key holding the last theme, read by public/boot.js (linked from index.html). */
 export const THEME_KEY = "imperium.theme";

@@ -81,6 +81,11 @@ pub struct FilesListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub path: Option<String>,
+    /// List the entries the folder's `.gitignore` files hide (and `.git`), marked `ignored`;
+    /// hidden by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub show_ignored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -117,6 +122,45 @@ pub struct FileEntry {
     /// When it was last changed, in Unix milliseconds (0 when unknown).
     #[ts(type = "number")]
     pub modified_ms: u64,
+    /// A `.gitignore` file hides it (only listed when `show_ignored` is set).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub ignored: bool,
+    /// A link whose target is outside the root (or cannot be resolved inside it). The target is
+    /// never listed or read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub link_outside: bool,
+}
+
+/// `files.locate`: maps an absolute path, or one relative to the session's working folder, to
+/// the `{root, path}` pair the other `files.*` methods take. Links are resolved first, so a path
+/// that leads outside the session's roots (another session's worktree included) is refused with
+/// the reason. The path need not exist.
+#[derive(Debug)]
+pub struct FilesLocate;
+
+impl Method for FilesLocate {
+    const NAME: &'static str = "files.locate";
+    type Params = FilesLocateParams;
+    type Result = FilesLocateResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesLocateParams {
+    pub session_id: String,
+    /// Absolute, or relative to the session's working folder (its first folder).
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct FilesLocateResult {
+    /// An index from `files.roots`.
+    pub root: u32,
+    /// Relative to the root, with `/` between folders; empty for the root itself.
+    pub path: String,
 }
 
 /// `files.read`: a file inside one of the session's roots, as text, an image or a note that it

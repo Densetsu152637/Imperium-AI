@@ -16,21 +16,28 @@
 //! digest, labels), `chat` on them, the main system prompt an entry sets (`system` replaces,
 //! `system_append` appends to the engine's assembled prompt; a `Replace` only from the `std`
 //! and `user` sources), deadlines as request timeouts, and the model request seam (a schema as
-//! `response_format` or a grammar, log probabilities, the temperature, the completions route).
+//! `response_format` or a grammar, log probabilities, the temperature and the other sampling
+//! fields, the completions route).
 //! A prompt Imperium would have to render itself (`context.append_user`, the `instructions` of
 //! `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render function is in
 //! the pin.
+//!
+//! Stage 3 dispatches tool calls through the agent's own path (`gate.rs`): a program's own
+//! (`tools.call_tool`, `tools.mcp_call`) and, on host API 5, a model's on a conversation
+//! (`model.chat` offers the agent's tools and returns the model's calls; `tools.dispatch`,
+//! `tools.dispatch_all` and `tools.refuse` answer them, each result paired with its call).
 //!
 //! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
 //! every asynchronous call runs as a task on Imperium's runtime and the returned future only
 //! awaits it.
 
 // The host this module is written for (Ratio chapter 10, "Versions").
-const _: () = assert!(::ratio::HOST_API_VERSION == 4);
+const _: () = assert!(::ratio::HOST_API_VERSION == 5);
 
 mod approvals;
 mod conv;
 mod frames;
+mod gate;
 mod harness;
 mod models;
 mod observe;
@@ -40,6 +47,7 @@ mod store;
 mod turn;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -62,7 +70,12 @@ use crate::{BudgetGate, BudgetVerdict};
 pub use ::ratio as lang;
 
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
-pub use conv::{ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
+pub use conv::{ConvCall, ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
+pub(crate) use gate::{AgentDispatch, DispatchJob};
+pub use gate::{
+    BROWSER_BOUND, CallGate, CallOutcome, ClassTable, DispatchCall, DispatchFuture, Dispatched,
+    Dispatcher, call_scope, check_secrecy, check_tools, is_sink,
+};
 pub(crate) use harness::{AgentSide, run as run_harness_turn};
 pub use harness::{Harness, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL};
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
@@ -117,10 +130,36 @@ pub struct HostConfig {
     pub observer: Option<Arc<dyn Observer>>,
     /// What waits for the next safe point (steering, background notices).
     pub safe_points: Option<Arc<dyn SafePoints>>,
+    /// Runs the program's tool calls through the engine's dispatch (the agent whose turn the
+    /// harness runs). Without one, a tool call is checked and then answered `Unsupported`.
+    pub dispatcher: Option<Arc<dyn Dispatcher>>,
+    /// The class table's entries from the user's configuration (read-only MCP tools, MCP
+    /// timeouts).
+    pub classes: ClassTable,
     /// The session's `k_redact`: a labelled value the host shows (an approval's summary, an
     /// event's argument) is `[secret: <digest>]` under it. `None`: a key of the host's own,
     /// drawn when it is made.
     pub redact_key: Option<[u8; 32]>,
+    /// The specs of the tools the agent has (its universe after its profile and the variant's
+    /// edits): what a `model.chat` offers, met with the frame's tool set and the request's.
+    pub tool_specs: Vec<imperium_api::ToolSpec>,
+    /// What `session.info` answers.
+    pub info: SessionFacts,
+    /// The agent's latest plan (`session.plan`).
+    pub plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
+}
+
+/// What `session.info` answers about the session the harness runs in.
+#[derive(Debug, Clone, Default)]
+pub struct SessionFacts {
+    pub id: String,
+    pub title: String,
+    pub environment: String,
+    pub folders: Vec<String>,
+    pub model: String,
+    pub turn_index: i64,
+    /// `agents.max_steps`: the model calls a turn may make.
+    pub max_steps: u32,
 }
 
 impl HostConfig {
@@ -144,7 +183,12 @@ impl HostConfig {
             text: None,
             observer: None,
             safe_points: None,
+            dispatcher: None,
+            classes: ClassTable::default(),
             redact_key: None,
+            tool_specs: Vec::new(),
+            info: SessionFacts::default(),
+            plan: None,
         }
     }
 }
@@ -161,7 +205,7 @@ pub struct RatioHost {
     usage: Option<Arc<dyn UsageSink>>,
     headless: bool,
     settings: ops::Settings,
-    desk: ApprovalDesk,
+    desk: Arc<ApprovalDesk>,
     seed: Mutex<[u8; 32]>,
     events: Mutex<Vec<String>>,
     notices: Mutex<Vec<String>>,
@@ -181,7 +225,16 @@ pub struct RatioHost {
     announced: Mutex<std::collections::BTreeSet<i64>>,
     prepared: Mutex<Option<Arc<Prepared>>>,
     changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
+    dispatcher: Option<Arc<dyn Dispatcher>>,
+    classes: ClassTable,
+    /// Set by `session.control stop`: every call in flight then drains.
+    stopped: Arc<AtomicBool>,
+    /// Numbers a program's own calls (`ratio-<n>`).
+    calls: AtomicU64,
     redact_key: [u8; 32],
+    tool_specs: Vec<imperium_api::ToolSpec>,
+    info: SessionFacts,
+    plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -232,11 +285,10 @@ fn labelled_args(args: &[(Arc<str>, Value)]) -> bool {
     args.iter().any(|(_, v)| !v.scan().is_empty())
 }
 
-/// What stage 1 answers for a tool call: tools run only with dispatch.
+/// What a host without a dispatcher answers for a tool call: nothing could run it.
 fn no_tools(tool: &str) -> HostError {
     HostError::unsupported(format!(
-        "`{tool}`: a Ratio program's tool calls run only with dispatch (RatioHost stage 3); no \
-         tool runs before then"
+        "`{tool}`: this session runs no Ratio program's tool calls (it has no dispatcher)"
     ))
 }
 
@@ -244,14 +296,8 @@ impl RatioHost {
     /// `turn.changes`: the files the turn has changed, from the session's checkpoint. Read
     /// only; the frame's scope must allow the tool, and the source leaves out what the agent
     /// could not read through its tools.
-    fn turn_changes(&self, frame: &FrameCtx) -> HostFuture<Result<ToolOutcome, HostError>> {
+    fn turn_changes(&self) -> HostFuture<Result<ToolOutcome, HostError>> {
         let tool = crate::turn_changes::TOOL;
-        if !frame.scope.tools.allows(tool) {
-            return ready(Err(HostError::Denied {
-                by: DeniedBy::Attenuation,
-                message: format!("`{tool}` is outside the frame's tools"),
-            }));
-        }
         let Some(source) = self.changes.clone() else {
             return ready(Err(HostError::NotFound {
                 message: format!("no tool `{tool}`: this session has no change set"),
@@ -294,7 +340,7 @@ impl RatioHost {
             usage: config.usage,
             headless: config.headless,
             settings: Arc::new(config.harness_settings),
-            desk: ApprovalDesk::default(),
+            desk: Arc::new(ApprovalDesk::default()),
             seed: Mutex::new(fresh_seed()),
             events: Mutex::new(Vec::new()),
             notices: Mutex::new(Vec::new()),
@@ -311,8 +357,25 @@ impl RatioHost {
             announced: Mutex::new(std::collections::BTreeSet::new()),
             prepared: Mutex::new(None),
             changes: config.changes,
+            dispatcher: config.dispatcher,
+            classes: config.classes,
+            stopped: Arc::new(AtomicBool::new(false)),
+            calls: AtomicU64::new(0),
             redact_key: config.redact_key.unwrap_or_else(fresh_seed),
+            tool_specs: config.tool_specs,
+            info: config.info,
+            plan: config.plan,
         })
+    }
+
+    /// `session.control stop`: every call in flight drains, whatever its class.
+    pub fn stop_session(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// The class table this host answers `tool_class` from.
+    pub fn classes(&self) -> &ClassTable {
+        &self.classes
     }
 
     /// The session's scope, as the host was made with it.
@@ -517,7 +580,7 @@ impl RatioHost {
             )));
         }
         let opts = options_of(&req.options);
-        let (mut seam, temperature_dropped) =
+        let (mut seam, sampling_dropped) =
             self.seam_for(frame, &entry, opts.as_ref(), req.temperature)?;
         if req.require_schema && req.schema.is_none() {
             return Err(HostError::Invalid {
@@ -566,8 +629,8 @@ impl RatioHost {
         };
         self.admit(frame, &entry)?;
         self.notice_dropped(frame, req);
-        if temperature_dropped {
-            self.notice_unapplied("a temperature", &entry);
+        for what in sampling_dropped {
+            self.notice_unapplied(what, &entry);
         }
         if logprobs_dropped {
             self.notice_unapplied("log probabilities", &entry);
@@ -584,6 +647,7 @@ impl RatioHost {
             StreamRequest {
                 entry,
                 messages,
+                tools: Vec::new(),
                 max_tokens: req.max_tokens,
                 input_estimate,
                 labels,
@@ -618,22 +682,34 @@ impl RatioHost {
     }
 
     /// The seam a request sets from the program's sampling (the call's `opts`, else the
-    /// frame's): the temperature (`temperature`, then the built-in's own default). The schema
-    /// and log probabilities are added by the caller, which knows what the call asked for.
+    /// frame's): the temperature (`temperature`, then the built-in's own default), `top_p`,
+    /// `top_k`, `seed`, `min_p` and `frequency_penalty`. The schema and log probabilities are
+    /// added by the caller, which knows what the call asked for.
     ///
-    /// A temperature goes only where the client sends one and the model takes it (never to a
-    /// reasoning model); otherwise it is left out and the second value says it was dropped, for
-    /// the caller's notice.
+    /// A sampling field goes only where the client sends it and the model takes it (never to a
+    /// reasoning model); otherwise it is left out and named in the second value, for the
+    /// caller's notice. A value out of its range fails the call.
     fn seam_for(
         &self,
         frame: &FrameCtx,
         entry: &ModelEntry,
         opts: Option<&Value>,
         default_temperature: Option<f64>,
-    ) -> Result<(RequestSeam, bool), HostError> {
-        let temperature = sampling_value(frame, opts, "temperature")
-            .and_then(|v| v.as_float().or_else(|| v.as_int().map(|i| i as f64)))
-            .or(default_temperature);
+    ) -> Result<(RequestSeam, Vec<&'static str>), HostError> {
+        let float = |name: &str| {
+            sampling_value(frame, opts, name)
+                .and_then(|v| v.as_float().or_else(|| v.as_int().map(|i| i as f64)))
+        };
+        let ranged = |name: &str, what: &str, lo: f64, hi: f64| {
+            let value = float(name);
+            match value {
+                Some(v) if !(lo..=hi).contains(&v) => Err(HostError::Invalid {
+                    message: format!("{what} of {v} is outside {lo} to {hi}"),
+                }),
+                _ => Ok(value),
+            }
+        };
+        let temperature = ranged("temperature", "a temperature", 0.0, 2.0)?.or(default_temperature);
         if let Some(t) = temperature
             && !(0.0..=2.0).contains(&t)
         {
@@ -641,14 +717,49 @@ impl RatioHost {
                 message: format!("a temperature of {t} is outside 0 to 2"),
             });
         }
-        let takes = entry.client.seam_support().temperature
-            && imperium_models::takes_temperature(&entry.model_id);
+        let top_p = ranged("top_p", "a top-p", 0.0, 1.0)?;
+        let min_p = ranged("min_p", "a min-p", 0.0, 1.0)?;
+        let frequency_penalty = ranged("frequency_penalty", "a frequency penalty", -2.0, 2.0)?;
+        let top_k = match sampling_value(frame, opts, "top_k").and_then(|v| v.as_int()) {
+            Some(k) => Some(u32::try_from(k).map_err(|_| HostError::Invalid {
+                message: format!("a top-k of {k} is not a count"),
+            })?),
+            None => None,
+        };
+        let seed = sampling_value(frame, opts, "seed").and_then(|v| v.as_int());
+
+        let support = entry.client.seam_support();
+        let reasoning = !imperium_models::takes_temperature(&entry.model_id);
+        let takes = support.temperature && !reasoning;
+        let on = |sends: bool| sends && !reasoning;
+        let mut dropped = Vec::new();
+        let mut keep = |set: bool, sends: bool, what: &'static str| {
+            if set && !sends {
+                dropped.push(what);
+            }
+            set && sends
+        };
+        let keep_temperature = keep(temperature.is_some(), takes, "a temperature");
+        let keep_top_p = keep(top_p.is_some(), on(support.sampling.top_p), "a top-p");
+        let keep_top_k = keep(top_k.is_some(), on(support.sampling.top_k), "a top-k");
+        let keep_seed = keep(seed.is_some(), on(support.sampling.seed), "a seed");
+        let keep_min_p = keep(min_p.is_some(), on(support.sampling.min_p), "a min-p");
+        let keep_penalty = keep(
+            frequency_penalty.is_some(),
+            on(support.sampling.frequency_penalty),
+            "a frequency penalty",
+        );
         Ok((
             RequestSeam {
-                temperature: temperature.filter(|_| takes),
+                temperature: temperature.filter(|_| keep_temperature),
+                top_p: top_p.filter(|_| keep_top_p),
+                top_k: top_k.filter(|_| keep_top_k),
+                seed: seed.filter(|_| keep_seed),
+                min_p: min_p.filter(|_| keep_min_p),
+                frequency_penalty: frequency_penalty.filter(|_| keep_penalty),
                 ..RequestSeam::default()
             },
-            temperature.is_some() && !takes,
+            dropped,
         ))
     }
 
@@ -665,8 +776,7 @@ impl RatioHost {
     }
 
     /// A notice, once per session and kind, for what a program asked of a model call that
-    /// Imperium does not send yet: the reasoning effort and thinking, and the sampling fields
-    /// other than the temperature and log probabilities.
+    /// Imperium does not send yet: the reasoning effort and thinking.
     fn notice_dropped(&self, frame: &FrameCtx, req: &ModelRequest) {
         let opts = options_of(&req.options);
         // A field present with no value (`none`) asks for nothing.
@@ -676,11 +786,7 @@ impl RatioHost {
                 .is_some_and(|v| !v.is_none())
         };
         let set = |value: &Option<Value>| value.as_ref().is_some_and(|v| !v.is_none());
-        let other_sampling = ["top_p", "top_k", "seed", "min_p", "frequency_penalty"]
-            .iter()
-            .any(|f| sampling_value(frame, opts.as_ref(), f).is_some());
         let asked = [
-            ("sampling other than the temperature", other_sampling),
             ("effort", set(&frame.settings.effort) || in_opts("effort")),
             (
                 "thinking",
@@ -924,17 +1030,19 @@ impl Host for RatioHost {
     fn call_tool(
         self: Arc<Self>,
         frame: FrameCtx,
-        _cx: EffectCtx,
+        cx: EffectCtx,
         call: ToolInvocation,
     ) -> HostFuture<Result<ToolOutcome, HostError>> {
-        if &*call.tool == crate::turn_changes::TOOL {
-            return self.turn_changes(&frame);
+        match self.begin_call(&frame, &call) {
+            Ok(gate::Begun::Changes) => self.turn_changes(),
+            Ok(gate::Begun::Dispatch(dispatch)) => self.dispatch_call(dispatch, cx, call.in_defer),
+            Ok(gate::Begun::Model(calls)) => self.dispatch_model_calls(calls, cx, call.in_defer),
+            Err(e) => ready(Err(e)),
         }
-        ready(Err(no_tools(&call.tool)))
     }
 
-    fn tool_class(&self, _frame: &FrameCtx, _tool: &str) -> ToolClass {
-        ToolClass::UNLISTED
+    fn tool_class(&self, _frame: &FrameCtx, tool: &str) -> ToolClass {
+        self.classes.class(tool)
     }
 
     fn is_secret_path(&self, _frame: &FrameCtx, _path: &str) -> bool {
@@ -982,10 +1090,22 @@ impl Host for RatioHost {
                 // a call dropped or cancelled before then adds nothing.
                 Box::pin(async move {
                     let got = collected.await?;
-                    // Labelled as the conversation is: the model read it.
-                    let labels = host
-                        .convs
-                        .append_reply(&owner, id, got.text.clone(), labels)?;
+                    // A reply Ratio would refuse joins nothing: checked before it is appended.
+                    check_tool_calls(&got.tool_calls)?;
+                    let calls = got
+                        .tool_calls
+                        .iter()
+                        .map(|c| ConvCall {
+                            id: c.id.clone(),
+                            name: c.function.name.clone(),
+                            arguments: c.function.arguments.clone(),
+                        })
+                        .collect();
+                    // Labelled as the conversation is: the model read it. Its calls join it
+                    // with it, pending until each is dispatched or refused.
+                    let labels =
+                        host.convs
+                            .append_reply(&owner, id, got.text.clone(), calls, labels)?;
                     host.note_labelled(id);
                     Ok(got.into_response(labels, false))
                 })
@@ -1151,12 +1271,75 @@ impl Host for RatioHost {
     }
 }
 
+/// A conversation's message as the chat request sends it: an assistant message with its calls,
+/// a tool result paired with its call by id.
+fn chat_message(m: &ConvMessage) -> ChatMessage {
+    match m.role {
+        "assistant" => ChatMessage::Assistant {
+            content: (!m.text.is_empty() || m.calls.is_empty()).then(|| m.text.clone()),
+            tool_calls: m
+                .calls
+                .iter()
+                .map(|c| imperium_api::ToolCall {
+                    id: c.id.clone(),
+                    kind: "function".to_owned(),
+                    function: imperium_api::FunctionCall {
+                        name: c.name.clone(),
+                        arguments: c.arguments.clone(),
+                    },
+                })
+                .collect(),
+        },
+        "tool" => ChatMessage::Tool {
+            tool_call_id: m.answers.clone().unwrap_or_default(),
+            content: m.text.clone(),
+        },
+        "system" => ChatMessage::System {
+            content: m.text.clone(),
+        },
+        _ => ChatMessage::user(m.text.clone()),
+    }
+}
+
 /// What a collected reply holds.
 struct Collected {
     text: String,
     end: ::ratio::host::StreamEnd,
     tokens: Option<Vec<TokenLogprob>>,
     enforced: Option<Enforced>,
+    tool_calls: Vec<imperium_api::ToolCall>,
+}
+
+/// The checks Ratio makes of a reply's tool calls (`HOST_API_VERSION` 5), made before the reply
+/// joins its conversation: at most [`MAX_TOOL_CALLS`](::ratio::host::MAX_TOOL_CALLS), ids
+/// non-empty and distinct, arguments JSON text.
+fn check_tool_calls(calls: &[imperium_api::ToolCall]) -> Result<(), HostError> {
+    let failed = |message: String| HostError::ModelFailed {
+        message: Labelled::plain(message),
+    };
+    if calls.len() > ::ratio::host::MAX_TOOL_CALLS {
+        return Err(failed(format!(
+            "the model made {} tool calls in one reply, more than {}",
+            calls.len(),
+            ::ratio::host::MAX_TOOL_CALLS
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for c in calls {
+        if c.id.is_empty() || !seen.insert(c.id.as_str()) {
+            return Err(failed(format!(
+                "the model's call to `{}` has an empty or repeated id",
+                c.function.name
+            )));
+        }
+        if serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err() {
+            return Err(failed(format!(
+                "the model's call `{}` to `{}` has arguments that are not JSON",
+                c.id, c.function.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Collected {
@@ -1175,6 +1358,18 @@ impl Collected {
                     .collect()
             }),
             finish: self.end.finish,
+            // Each call is labelled as the reply is: the model wrote it.
+            tool_calls: self
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    ::ratio::host::ToolCall::new(
+                        &c.id,
+                        &c.function.name,
+                        Labelled::new(c.function.arguments.clone(), labels),
+                    )
+                })
+                .collect(),
             // Claimed only for a request with a schema, and only as the client reported it.
             constrained: self.enforced.filter(|_| schema_asked).map(|e| match e {
                 Enforced::Native => ::ratio::host::Mechanism::Native,
@@ -1207,6 +1402,18 @@ async fn collect(
                     end,
                     tokens: extras.tokens.clone(),
                     enforced: extras.enforced,
+                    // A call with no arguments is sent as `{}`, as the native loop reads it.
+                    tool_calls: extras
+                        .tool_calls
+                        .iter()
+                        .cloned()
+                        .map(|mut c| {
+                            if c.function.arguments.trim().is_empty() {
+                                c.function.arguments = "{}".to_owned();
+                            }
+                            c
+                        })
+                        .collect(),
                 });
             }
             StreamItem::Failed(e, _) => return Err(e),
@@ -1296,6 +1503,17 @@ impl RatioHost {
             })?;
         let entry = self.model(&name)?.clone();
         let view = self.convs.view(&owner, id)?;
+        let pending = self.convs.pending_calls(id)?;
+        if let Some(call) = pending.first() {
+            return Err(HostError::Invalid {
+                message: format!(
+                    "conversation {id} has unanswered tool calls (`{}` to `{}` first): dispatch \
+                     or refuse each before the next model call",
+                    call.id, call.name
+                ),
+            });
+        }
+        let tools = self.offered_specs(frame, req.tools.as_ref());
         let labels = view.labels
             | req
                 .options
@@ -1307,10 +1525,10 @@ impl RatioHost {
             )));
         }
         let opts = options_of(&req.options);
-        let (seam, temperature_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
+        let (seam, sampling_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
         self.admit(frame, &entry)?;
-        if temperature_dropped {
-            self.notice_unapplied("a temperature", &entry);
+        for what in sampling_dropped {
+            self.notice_unapplied(what, &entry);
         }
         // The safe point only once every check passed: a refused call takes nothing in. What
         // it takes in is unlabelled, so the labels checked above still hold.
@@ -1326,22 +1544,15 @@ impl RatioHost {
                 content: view.system.clone(),
             });
         }
-        for m in &view.messages {
-            messages.push(match m.role {
-                "assistant" => ChatMessage::Assistant {
-                    content: Some(m.text.clone()),
-                    tool_calls: Vec::new(),
-                },
-                "system" => ChatMessage::System {
-                    content: m.text.clone(),
-                },
-                _ => ChatMessage::user(m.text.clone()),
-            });
-        }
+        messages.extend(view.messages.iter().map(chat_message));
         let input_estimate = messages
             .iter()
             .map(|m| estimate_tokens(&m.to_wire().to_string()))
-            .sum();
+            .sum::<u64>()
+            + tools
+                .iter()
+                .map(|t| estimate_tokens(&t.to_wire().to_string()))
+                .sum::<u64>();
         let remote = entry.location != Location::Local;
         let stream = self.start_stream(
             frame,
@@ -1349,6 +1560,7 @@ impl RatioHost {
             StreamRequest {
                 entry,
                 messages,
+                tools,
                 max_tokens: req.max_tokens,
                 input_estimate,
                 labels,
@@ -1369,6 +1581,29 @@ impl RatioHost {
             main,
             remote,
         })
+    }
+
+    /// The specs a `model.chat` offers: the agent's tools that the frame's set (from Imperium's
+    /// record of the frame) allows, and the request's set too when it names one (`None`: the
+    /// frame's offered set). Never a tool outside the frame's scope.
+    fn offered_specs(
+        &self,
+        frame: &FrameCtx,
+        asked: Option<&::ratio::frame::ToolSet>,
+    ) -> Vec<imperium_api::ToolSpec> {
+        let Some(scope) = self.frames.scope_of(&frame.path) else {
+            return Vec::new();
+        };
+        if self.dispatcher.is_none() {
+            // Nothing could run a call the model made.
+            return Vec::new();
+        }
+        self.tool_specs
+            .iter()
+            .filter(|t| scope.tools.allows(&t.name))
+            .filter(|t| asked.is_none_or(|set| set.allows(&t.name)))
+            .cloned()
+            .collect()
     }
 
     /// The safe point before a model call on the main conversation: what waited is taken in,

@@ -11,6 +11,14 @@ use imperium_protocol::jsonrpc::{Outcome, Response};
 use serde_json::{Value, json};
 
 fn daemon(home: &Path, extra: &str) -> Arc<DaemonState> {
+    daemon_with_secrets(home, extra, Arc::new(imperium_config::MemorySecrets::new()))
+}
+
+fn daemon_with_secrets(
+    home: &Path,
+    extra: &str,
+    secrets: Arc<dyn imperium_config::SecretStore>,
+) -> Arc<DaemonState> {
     let config = format!(
         "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"http://127.0.0.1:9/v1\"\n\
          [workflow]\nenabled = false\n[memory]\nenabled = false\n{extra}"
@@ -21,12 +29,7 @@ fn daemon(home: &Path, extra: &str) -> Arc<DaemonState> {
     let loaded =
         imperium_config::load(&paths, None, std::iter::empty::<(String, String)>()).unwrap();
     // An in-memory secret store: the real OS keychain blocks on a headless macOS runner.
-    let state = DaemonState::with_secrets(
-        paths,
-        loaded.settings().unwrap(),
-        None,
-        Arc::new(imperium_config::MemorySecrets::new()),
-    );
+    let state = DaemonState::with_secrets(paths, loaded.settings().unwrap(), None, secrets);
     state.remember_config(&loaded);
     state
 }
@@ -651,4 +654,80 @@ async fn a_harness_turn_reports_each_model_call() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].0, "fake:m");
     assert!(calls[0].1.prompt_tokens > 0, "{calls:?}");
+}
+
+/// The session's notices that say its Ratio state or tapes are kept in memory only.
+///
+/// The notices are emitted by the session's own task, so one turn runs first (it may fail: the
+/// endpoint is unreachable) and the history is read after it ends.
+async fn memory_notices(state: &Arc<DaemonState>, id: &str) -> Vec<String> {
+    use imperium_protocol::session::SessionEvent;
+    let session = state.session(id).unwrap();
+    let mut events = session.subscribe();
+    session.send("hi".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.agent_id == "root"
+                && matches!(
+                    event.event,
+                    SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+                )
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the turn ends");
+    let (history, _) = session.subscribe_with_history();
+    history
+        .iter()
+        .filter_map(|event| match &event.event {
+            SessionEvent::Notice { message } if message.contains("kept in memory only") => {
+                Some(message.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_harness_session_without_a_secret_store_says_it_cannot_be_resumed() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon_with_secrets(
+        home.path(),
+        "[ratio]\nenabled = true",
+        Arc::new(imperium_config::UnavailableSecrets),
+    );
+    let project = tempfile::tempdir().unwrap();
+    let mut user = connect(&state);
+    let created = rpc(
+        &mut user,
+        "session.create",
+        json!({"project_dir": project.path().to_string_lossy(), "harness": "consul"}),
+    )
+    .await
+    .expect("a missing store never fails a start");
+    let id = created["session_id"].as_str().unwrap().to_owned();
+    let notices = memory_notices(&state, &id).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("cannot be resumed"), "{notices:?}");
+}
+
+#[tokio::test]
+async fn a_harness_session_with_a_secret_store_has_no_memory_only_notice() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "[ratio]\nenabled = true");
+    let project = tempfile::tempdir().unwrap();
+    let mut user = connect(&state);
+    let created = rpc(
+        &mut user,
+        "session.create",
+        json!({"project_dir": project.path().to_string_lossy(), "harness": "consul"}),
+    )
+    .await
+    .unwrap();
+    let id = created["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(memory_notices(&state, &id).await, Vec::<String>::new());
 }

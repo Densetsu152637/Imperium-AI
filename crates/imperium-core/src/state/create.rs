@@ -730,6 +730,9 @@ impl DaemonState {
                 self.personality(&settings.policy.personality, &mut notices),
             )
         };
+        if let Some(index) = &context {
+            super::extensions::with_pack_agents(&mut extensions, index);
+        }
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {
@@ -1519,7 +1522,7 @@ impl DaemonState {
                 }
                 notices.extend(selection.notices.iter().cloned());
                 let harness = self
-                    .session_harness(id, journal, &selection, settings, local)
+                    .session_harness(notices, id, journal, &selection, settings, local)
                     .map_err(CreateError::Harness)?;
                 Ok(Some((
                     Some(Arc::new(harness)),
