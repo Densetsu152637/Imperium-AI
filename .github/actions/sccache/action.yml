@@ -12,4 +12,6 @@ runs:
           echo "SCCACHE_GHA_ENABLED=true"
           echo "RUSTC_WRAPPER=sccache"
           echo "CARGO_INCREMENTAL=0"
+          # A cache backend outage must fall back to plain compilation, not fail the build.
+          echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
         } >> "$GITHUB_ENV"

@@ -29,7 +29,7 @@ jobs:
   live:
     name: github live check
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-22.04
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || 'ubuntu-22.04' }}
     timeout-minutes: 30
     # Informational until it has passed twice (docs/11-ci-cd.md); then remove this line.
     continue-on-error: true

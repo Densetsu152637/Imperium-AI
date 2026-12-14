@@ -66,10 +66,29 @@ grep -qF 'imperium-web feature "test-support"' <<<"$tree" || {
   exit 1
 }
 cargo clippy "${scope[@]}" --all-targets --locked -- -D warnings
-# nextest does not run doctests, so they run on their own.
+# nextest does not run doctests, so they run on their own. A package with no library target (the
+# desktop app is a binary) has none, and `cargo test --doc -p` on it is an error, so narrowed runs
+# doctest only the packages that have a library; a narrowing with none skips the doctests.
 if cargo nextest --version > /dev/null 2>&1; then
-  cargo nextest run "${scope[@]}" --locked --no-fail-fast
-  cargo test "${scope[@]}" --doc --locked
+  cargo nextest run "${scope[@]}" --locked --no-fail-fast --no-tests=warn
+  doc_scope=("${scope[@]}")
+  if [ -n "${IMPERIUM_RUST_PACKAGES:-}" ]; then
+    doc_scope=()
+    python="$(command -v python3 || command -v python)"
+    libs="$(cargo metadata --locked --no-deps --format-version 1 | "$python" -c '
+import json, sys
+wanted = set(sys.argv[1:])
+for p in json.load(sys.stdin)["packages"]:
+    if p["name"] in wanted and any(k in ("lib", "rlib", "proc-macro") for t in p["targets"] for k in t["kind"]):
+        print(p["name"])
+' $IMPERIUM_RUST_PACKAGES)"
+    for crate in $libs; do doc_scope+=(-p "$crate"); done
+  fi
+  if [ "${#doc_scope[@]}" -gt 0 ]; then
+    cargo test "${doc_scope[@]}" --doc --locked
+  else
+    echo "No affected package has a library target: skipping the doctests."
+  fi
 else
   cargo test "${scope[@]}" --locked
 fi

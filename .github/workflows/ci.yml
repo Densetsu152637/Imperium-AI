@@ -14,10 +14,20 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Runner routing. Every `runs-on` below has the same shape, `(OWNER_PR) && LOCAL || HOSTED`:
+# OWNER_PR is a pull request from this repository by its owner (never a fork, a bot, a push, a
+# train or a merge group, which always run on GitHub-hosted runners), LOCAL the self-hosted
+# runner for that job's OS (`[self-hosted, Windows, imperium-local]`, or
+# `[self-hosted, Linux, imperium-local-linux]`), HOSTED the usual hosted label. Matrix jobs pick
+# the local runner per leg and leave the other legs hosted. docs/11-ci-cd.md has the job table.
+
 jobs:
   detect:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
     # checks and pull-requests: base-green.sh reads the CI gate of the commit a docs-only change
     # branched from, or of the pull request that produced it (read only).
     permissions:
@@ -74,11 +84,28 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           DIFF_BASE: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/affected.py
+        # On a pull request the BASE commit's copy of the script classifies the change, so a pull
+        # request cannot alter its own classification; a base without a copy runs everything.
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            git cat-file -e "$DIFF_BASE^{commit}" 2> /dev/null || git fetch -q --no-tags --depth=1 origin "$DIFF_BASE"
+            if git show "$DIFF_BASE:scripts/ci/affected.py" > "$RUNNER_TEMP/affected-base.py" 2> /dev/null; then
+              python3 "$RUNNER_TEMP/affected-base.py"
+            else
+              echo "The base commit has no scripts/ci/affected.py: running everything." >&2
+              printf '%s\n' rust_scope=full rust_affected=true rust_packages= rust_script_worker=true \
+                rust_limits=true rust_confine=true rust_sandbox=true rust_dbus=true >> "$GITHUB_OUTPUT"
+            fi
+          else
+            python3 scripts/ci/affected.py
+          fi
 
   docs:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,7 +134,7 @@ jobs:
   lint:
     needs: detect
     if: github.event_name == 'pull_request' && needs.detect.outputs.rust_affected == 'true' && needs.detect.outputs.code != 'false'
-    runs-on: ubuntu-22.04
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || 'ubuntu-22.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,12 +158,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (matrix.os == 'windows-latest' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && github.actor == 'Densetsu152637'))) && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os == 'ubuntu-22.04' && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || matrix.os) || matrix.os }}
     timeout-minutes: 70
     steps:
       # The hosted Linux runner's disk fills during the workspace build ("No space left on
       # device"). Drop preinstalled SDKs this job never uses; Docker and Chrome stay.
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           df -h /
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup             /usr/share/swift /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
@@ -156,7 +183,7 @@ jobs:
       # falls back to `cargo test` without it and always runs the doctests with `cargo test --doc`.
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152
       # The server image confines commands with Landlock inside a container: Docker's default
       # seccomp profile must let its calls through (see scripts/ci/landlock-docker-probe.sh).
       - if: runner.os == 'Linux'
@@ -180,8 +207,11 @@ jobs:
   web:
     needs: detect
     if: needs.detect.outputs.web == 'true' && needs.detect.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -230,8 +260,11 @@ jobs:
   python:
     needs: detect
     if: needs.detect.outputs.python == 'true' && needs.detect.outputs.code == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -247,7 +280,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ (matrix.os == 'windows-latest' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && github.actor == 'Densetsu152637'))) && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os == 'ubuntu-latest' && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || matrix.os) || matrix.os }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -310,7 +343,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
-    runs-on: ${{ (matrix.os == 'windows-latest' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && github.actor == 'Densetsu152637'))) && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os == 'ubuntu-22.04' && fromJSON('["self-hosted","Linux","imperium-local-linux"]') || matrix.os) || matrix.os }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -344,7 +377,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest, macos-latest]
-    runs-on: ${{ (matrix.os == 'windows-latest' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') || (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') && github.actor == 'Densetsu152637'))) && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os }}
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && (matrix.os == 'windows-latest' && fromJSON('["self-hosted","Windows","imperium-local"]') || matrix.os) || matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -477,8 +510,11 @@ jobs:
   # Work lands on experimental; main only takes experimental, once it has been released there.
   source:
     name: source branch
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'Densetsu152637') && fromJSON('["self-hosted","Windows","imperium-local"]') || 'ubuntu-latest' }}
     timeout-minutes: 2
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Only experimental merges into main
         env:

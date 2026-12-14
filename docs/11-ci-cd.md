@@ -148,26 +148,62 @@ Four things keep CI time down without lowering what a merge needs to pass.
   `limits-dbus`) run only when one of their crates is in the set. A skipped job reports as skipped,
   which `CI gate` accepts exactly when `detect` says nothing affected it (`gate.sh`). Everything
   runs when the change touches `Cargo.lock`, a root `Cargo.toml`, the toolchain files, `.github/`,
-  `scripts/`, the protocol crate, or any path outside a package that is not known to be Rust-free
-  (`docs/**/*.md`, the desktop's TypeScript, `packages/`). Pushes to `main`, `experimental` and
-  `train/**`, merge groups and any error in the script run everything.
+  `scripts/`, `.config/`, the protocol crate, or any path outside a package that is not known to
+  be Rust-free (`docs/**/*.md`, the desktop's TypeScript, `packages/`). Tests that read files
+  across a package boundary are covered by a table in the script (`EXTRA_READERS`: for example the
+  top-level `docs/*.md` also affect `imperium-core`, and the desktop's TypeScript affects
+  `imperium-desktop`), and the packages whose tests scan the whole workspace (`imperium-tools`,
+  `imperium-github-fake`, `imperium-cloud-fake`) run whenever anything is affected.
+  `scripts/ci/test-affected.sh` fails when a new `include_str!`, `include_bytes!` or
+  `CARGO_MANIFEST_DIR` `..` read is not covered. On a pull request `detect` runs the script from
+  the base commit, not the change's own copy, so a change cannot alter its own classification; a
+  base without the script runs everything. Pushes to `main`, `experimental` and `train/**`, merge
+  groups and any error in the script run everything.
 - **Lint first.** On a pull request the `lint` job (formatting and clippy on the affected packages,
   one Linux runner) runs before the `rust`, `script-worker` and `limits` matrices, which `need` it.
   `CI gate` accepts `lint` as success or skipped (it is skipped on pushes).
 - **Caches.** Hosted runners compile through sccache (`.github/actions/sccache`, the GitHub cache
-  backend) on top of `Swatinem/rust-cache`; the self-hosted runner skips sccache. The workspace
-  tests run under `cargo nextest` (installed with `taiki-e/install-action`) plus a separate
-  `cargo test --doc`, because nextest does not run doctests; without nextest `check-rust.sh`
-  falls back to `cargo test`. The jobs with `--test-threads` settings keep `cargo test`.
+  backend, with `SCCACHE_IGNORE_SERVER_IO_ERROR=1` so a cache outage falls back to plain
+  compilation) on top of `Swatinem/rust-cache`; the self-hosted runner skips sccache. The workspace
+  tests run under `cargo nextest` (pinned in `ci.yml`; limits for the tests that share a browser,
+  Landlock or Docker are in `.config/nextest.toml`) plus a separate `cargo test --doc` for the
+  packages that have a library, because nextest does not run doctests; without nextest
+  `check-rust.sh` falls back to `cargo test`. The `terminal` test binary has its own harness and
+  follows nextest's custom-harness contract (`--list --ignored` lists nothing). The jobs with `--test-threads` settings keep `cargo test`.
 - **Merge train.** `experimental` has no branch protection and GitHub's merge queue is not
   available on this account, so ready pull requests land through a train: the `merge-train` script
   of the Imperium Doctrine plugin merges their heads with `--no-ff` into a `train/<timestamp>`
   branch, pushes it, waits for CI, then squash-merges the pull requests in order (bisecting a red
   train) and deletes the branch. See that plugin's documentation for its use. This repository
   provides the other half: `ci.yml` runs on every push to `train/**` with the **full** matrix (no
-  narrowing, all three operating systems and every specialised job), and a train push by
-  `Densetsu152637` sends the Windows legs to the `imperium-local` runner like the owner's same-repository
-  pull requests. Forks cannot push branches here, so no fork code reaches that runner through a train.
+  narrowing, all three operating systems and every specialised job), on GitHub-hosted runners only.
+  A train push never reaches the `imperium-local` runner: a push by the owner proves who pushed,
+  not whose code the branch holds, and a train can contain the heads of fork or Dependabot pull
+  requests. Only the owner's own same-repository pull requests use the local runners.
+
+**Which runner runs what.** For a pull request from this repository by its owner, `ci.yml` routes
+each job to a self-hosted runner where it can run; every other event (forks and bots, pushes to
+`main`, `experimental` and `train/**`, merge groups) runs the whole workflow hosted. Each `runs-on`
+is `(owner's own pull request) && local runner || hosted label`.
+
+| Job | Local runner for an owner pull request | Stays hosted because |
+| --- | --- | --- |
+| `detect`, `docs`, `web`, `python`, `source` | `imperium-local` (Windows; the jobs set `shell: bash`) | |
+| `lint` | `imperium-local-linux` | |
+| `rust`: Windows leg | `imperium-local` | |
+| `rust`: Linux leg (ubuntu-22.04) | `imperium-local-linux` | the macOS leg: no macOS runner |
+| `script-worker`: Windows and ubuntu-22.04 legs | `imperium-local`, `imperium-local-linux` | the arm and macOS legs |
+| `limits`: Windows leg | `imperium-local` | the Linux leg needs a delegated cgroup subtree (sudo, systemd) and Docker; the macOS leg |
+| `python-cas`: Windows and Linux legs | `imperium-local`, `imperium-local-linux` | the macOS leg |
+| `workflows`, `deny`, `harnesses` | none | they run Docker-based actions (actionlint, cargo-deny) |
+| `confine (ubuntu-24.04)`, `sandbox-noble`, `limits-dbus` | none | a specific Ubuntu image, AppArmor, systemd and D-Bus |
+| `presence-e2e`, `CI gate` | none | the OS presence check on all three systems; the required gate stays hosted |
+| `lookup-packs`, `skill-corpus`, `github-live`, `searxng-live` (lock) | `imperium-local-linux` | the OS matrices of `searxng-live` and the other workflows (`advisories`, `build`, `presence-live`) |
+
+The local runners need what the hosted images have: Git Bash first on the Windows PATH with
+`python3` (or `python`), `jq`, `gh` and `pnpm`; on the Linux runner passwordless `sudo` (the
+Linux dependency script uses apt), Docker, bubblewrap, Chrome and Landlock for the `rust` Linux leg,
+which requires them rather than skipping.
 
 ### Presence end-to-end (`presence-e2e.yml`)
 
