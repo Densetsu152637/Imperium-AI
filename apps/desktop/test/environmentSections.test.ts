@@ -171,7 +171,7 @@ test("the worktrees folder is trimmed, and a change is only what differs from th
 
 test("the update path sends the override only for a local runtime, as the notice says", () => {
   const window = read("environments/EnvironmentWindow.tsx");
-  assert.match(window, /worktreeDirDraft\(environment!\.worktree_dir, worktreeDir, isRemote\(runtime\)\)\.changed/);
+  assert.match(window, /worktreeDirDraft\(environment\.worktree_dir, worktreeDir, isRemote\(runtime\)\)\.changed/);
   assert.match(window, /worktreeDirDraft\(environment\?\.worktree_dir, worktreeDir, isRemote\(runtime\)\)\.changed/);
   assert.match(window, /worktreeDir\.trim\(\) && !isRemote\(runtime\)/);
 });
