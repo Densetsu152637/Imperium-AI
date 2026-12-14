@@ -265,26 +265,40 @@ function applyTheme(theme: Theme): void {
 /** Stops following the operating system's transparency and contrast preferences. */
 let stopFollowingTransparency: (() => void) | null = null;
 
-/** Whether the shell last said this window is native glass. Starts from what boot.js remembered. */
-let nativeGlass = typeof document !== "undefined" && document.documentElement.dataset.native === "on";
-/** What the shell was last asked for, so it is asked only when the answer could change. */
-let askedForNativeGlass: boolean | null = null;
+/** What the sliders are to show: the two fractions, and whether reduced transparency overrides them. */
+type GlassWanted = { sliders: Sliders; reduced: boolean };
+
+/**
+ * What this window knows about its glass, in one place: whether the shell last said the window
+ * is native glass (it starts from what boot.js remembered), what the shell was last asked for
+ * (so it is asked only when the answer could change), and what is wanted now. The shell answers
+ * later, and the answer is applied to what is wanted then, never to what was wanted when it was asked.
+ */
+const glass: { native: boolean; asked: boolean | null; wanted: GlassWanted | null } = {
+  native: typeof document !== "undefined" && document.documentElement.dataset.native === "on",
+  asked: null,
+  wanted: null,
+};
+
+/** A detached panel's window (`?panel=`): always solid, and it shares local storage with the main window. */
+const isPanelWindow = (): boolean => typeof window !== "undefined" && new URLSearchParams(window.location.search).has("panel");
 
 /**
  * Writes the two sliders, as they are in effect, where tokens.css reads them: `--glass-t` and
  * `--window-t` on the root's own style, and `data-native` while the window is native glass.
- * Remembered for the next first paint (boot.js).
+ * The main window remembers them for its next first paint (boot.js); a panel's window does not,
+ * or it would overwrite the main window's keys with its own solid state.
  */
-function paintGlass(sliders: Sliders, reduced: boolean): void {
+function paintGlass({ sliders, reduced }: GlassWanted): void {
   const root = document.documentElement;
-  const native = nativeGlass && wantsNativeGlass(sliders, reduced);
+  const native = glass.native && wantsNativeGlass(sliders, reduced);
   const inEffect = slidersInEffect(sliders, reduced, native);
-  const glass = fractionText(inEffect.glassTransparency);
+  const glassText = fractionText(inEffect.glassTransparency);
   const through = fractionText(inEffect.windowTransparency);
-  root.style.setProperty("--glass-t", glass);
+  root.style.setProperty("--glass-t", glassText);
   root.style.setProperty("--window-t", through);
   root.dataset.native = native ? "on" : "off";
-  rememberGlass({ glass, window: through, native });
+  if (!isPanelWindow()) rememberGlass({ glass: glassText, window: through, native });
 }
 
 /**
@@ -293,14 +307,16 @@ function paintGlass(sliders: Sliders, reduced: boolean): void {
  * the shell says the effect is on, so a window without it stays solid.
  */
 function showGlass(sliders: Sliders, reduced: boolean): void {
+  const wanted = { sliders, reduced };
+  glass.wanted = wanted;
+  paintGlass(wanted);
   const want = wantsNativeGlass(sliders, reduced);
-  paintGlass(sliders, reduced);
-  if (askedForNativeGlass === want) return;
-  askedForNativeGlass = want;
+  if (glass.asked === want) return;
+  glass.asked = want;
   void requestWindowGlass(want).then((on) => {
-    nativeGlass = on;
-    // A newer request has its own answer coming.
-    if (askedForNativeGlass === want) paintGlass(sliders, reduced);
+    glass.native = on;
+    // Whatever is wanted by now: a slider moved while the shell was answering keeps its new value.
+    if (glass.wanted) paintGlass(glass.wanted);
   });
 }
 

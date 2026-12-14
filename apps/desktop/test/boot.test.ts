@@ -131,8 +131,11 @@ test("every palette's background agrees across the CSS, TypeScript, and Rust cop
   assert.deepEqual(BOOT_BACKGROUND, { dark: DARK_PALETTES[DEFAULT_PALETTES.darkPalette].bg, light: LIGHT_PALETTES[DEFAULT_PALETTES.lightPalette].bg });
   assert.equal(token(":root", "--bg"), BOOT_BACKGROUND.dark);
   assert.equal(token(`:root[data-theme="light"]`, "--bg"), BOOT_BACKGROUND.light);
-  // The window's first colour, before main.rs has read the settings, is the default dark one.
-  assert.ok(config.includes(`"backgroundcolor": "${BOOT_BACKGROUND.dark}"`));
+  // The window is built with no colour of its own. The shell repaints a transparent window's
+  // surface with its build-time colour on every redraw, under the page, and a run-time change
+  // never reaches that; a colour here would tint the native glass of every palette. Solid is
+  // main.rs's doing (paint_background), before the hidden window is shown.
+  assert.ok(!config.includes('"backgroundcolor"'));
 
   for (const [name, { bg }] of Object.entries(DARK_PALETTES)) {
     const fallback = name === DEFAULT_PALETTES.darkPalette;

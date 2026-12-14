@@ -90,11 +90,13 @@ fn background(light: bool, palette: Option<&str>) -> tauri::window::Color {
 }
 
 /// Makes the window solid: colours its native background to the saved theme (the system's under
-/// "system") and that theme's saved palette, matching `--bg` in packages/ui styles/tokens.css.
-/// Every window opens this way, so the first frame is never white and never bare glass; the main
-/// window becomes native glass afterwards, when the interface asks (`window_glass`), and comes
-/// back here whenever the effect is turned off. The configuration's dark colour covers the gap
-/// before this runs.
+/// "system") and that theme's saved palette, matching `--bg` in packages/ui styles/tokens.css, and
+/// gives the webview the same opaque colour. Every window opens this way, while it is still
+/// hidden, so the first frame shown is never white and never bare glass; the main window becomes
+/// native glass afterwards, when the interface asks (`window_glass`), and comes back here
+/// whenever the effect is turned off. The configuration gives the window no colour of its own:
+/// the shell repaints a transparent window's surface with that build-time colour on every
+/// redraw, where no later change reaches it, and it would tint the glass.
 pub(crate) fn paint_background(window: &tauri::WebviewWindow) {
     let light = match store::saved_theme() {
         Some("light") => true,
