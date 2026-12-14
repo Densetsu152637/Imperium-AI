@@ -246,7 +246,29 @@ impl Agent {
                 _ => None,
             })
             .collect();
+        // The program's tool calls come back here and run through this agent's own path,
+        // between the harness's steps.
+        let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
+        let tools = self.tool_universe().0;
+        let info = crate::ratio::SessionFacts {
+            id: self.shared.session_id.clone(),
+            title: String::new(),
+            environment: String::new(),
+            folders: self
+                .workspace
+                .roots()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            model: model.spec.clone(),
+            turn_index: i64::try_from(index).unwrap_or(0),
+            max_steps: self.shared.max_steps,
+        };
         let side = crate::ratio::AgentSide {
+            tools,
+            info,
+            plan: Some(Arc::clone(&self.plan)),
+            dispatcher: Some(Arc::new(crate::ratio::AgentDispatch(calls))),
             system,
             history,
             text: Some(Arc::clone(&bridge) as Arc<dyn crate::ratio::TextSink>),
@@ -264,9 +286,21 @@ impl Agent {
                 self.workspace.clone(),
             ))),
         };
-        let (turn, usage) =
-            crate::ratio::run_harness_turn(harness, side, &text, i64::try_from(index).unwrap_or(0))
-                .await;
+        let (turn, usage) = {
+            let turn = crate::ratio::run_harness_turn(
+                harness,
+                side,
+                &text,
+                i64::try_from(index).unwrap_or(0),
+            );
+            let mut turn = std::pin::pin!(turn);
+            loop {
+                tokio::select! {
+                    done = &mut turn => break done,
+                    Some(job) = jobs.recv() => self.serve_dispatch(job).await,
+                }
+            }
+        };
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }

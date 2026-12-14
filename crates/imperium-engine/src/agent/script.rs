@@ -362,7 +362,9 @@ impl Agent {
                 return String::new();
             }
         }
-        let started = self.tool_started(call, name, summary);
+        let Some(started) = self.tool_started(call, name, summary) else {
+            return self.tool_finished(call, name, false, super::tools::WITHDRAWN.into(), None);
+        };
         let (ok, output) = self.drive_program(call, &args.code, runner).await;
         let output = self.after_tool(name, arguments, ok, output).await;
         self.tool_finished(call, name, ok, output, Some(started))

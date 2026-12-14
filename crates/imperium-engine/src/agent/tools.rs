@@ -1,4 +1,6 @@
 use super::*;
+use ::ratio::host::DeniedBy;
+use imperium_policy::scope::{ScopeRefusal, ScopeVerdict, decide_scope};
 
 impl Agent {
     /// Who this agent is for the permission floor: the root agent, or a subagent, whose `git
@@ -677,6 +679,23 @@ impl Agent {
             suggested_rule: suggested.map(wire_rule),
             user_only: user_only.then_some(true),
         });
+        // A harness call withdrawn while it waits (cancelled, or past its deadline or bound)
+        // takes its request back, and the client is told so: a later answer is refused as
+        // expired, and the call never runs. Registered once the request is shown, so a call
+        // already withdrawn takes it back at once, after it was shown.
+        if let Some(gate) = lock(&self.dispatch_gate).clone() {
+            let withdrawn = SessionEvent::PermissionWithdrawn {
+                request_id,
+                reason: "the harness call was withdrawn before it ran".into(),
+            };
+            let shown = self.fork.is_none() || fork::forwarded(&withdrawn);
+            let (shared, id) = (Arc::clone(&self.shared), self.id.clone());
+            gate.on_withdraw(move || {
+                if shared.broker.cancel(request_id) && shown {
+                    shared.emitter.emit(&id, withdrawn);
+                }
+            });
+        }
         // Observers only, started detached: a hook cannot answer the request, so it cannot widen
         // what is allowed, and it never delays the prompt.
         self.shared.observe_in(
@@ -773,14 +792,14 @@ impl Agent {
             floor_override,
         );
         if let Decision::Refuse(why) = decision {
-            return finish(false, refused(why, &summary));
+            return finish(false, self.refusal(why, refused(why, &summary)));
         }
         if matches!(decision, Decision::Ask { .. }) && self.fork.is_some() {
             return finish(false, fork::ask_refusal(&summary));
         }
         match self.before_tool(name, arguments).await {
             Hooked::Run => {}
-            Hooked::Blocked(blocked) => return finish(false, blocked),
+            Hooked::Blocked(blocked) => return finish(false, self.blocked(blocked)),
             Hooked::Rewrite(new) => {
                 *lock(&self.pending_rewrite) = Some(new);
                 return String::new();
@@ -824,10 +843,15 @@ impl Agent {
                     )
                     .await
             {
-                return finish(false, "The user denied this action.".into());
+                return finish(
+                    false,
+                    self.denied(DeniedBy::User, "The user denied this action.".into()),
+                );
             }
         }
-        let started = self.tool_started(call, name, summary);
+        let Some(started) = self.tool_started(call, name, summary) else {
+            return finish(false, WITHDRAWN.into());
+        };
         let emit = |event: ToolEvent| {
             if let Some(event) = tool_event(event) {
                 self.emit(event);
@@ -853,8 +877,19 @@ impl Agent {
         self.tool_finished(call, name, ok, output, Some(started))
     }
 
-    /// Announces a tool call that is about to run; returns when it started.
-    pub(super) fn tool_started(&self, call: &ToolCall, tool: &str, summary: String) -> Instant {
+    /// Announces a tool call that is about to run; returns when it started. `None` when the
+    /// harness call it runs for was withdrawn (cancelled while it waited): it must not run.
+    pub(super) fn tool_started(
+        &self,
+        call: &ToolCall,
+        tool: &str,
+        summary: String,
+    ) -> Option<Instant> {
+        if let Some(gate) = lock(&self.dispatch_gate).as_ref()
+            && !gate.start()
+        {
+            return None;
+        }
         self.call_started.store(true, Ordering::SeqCst);
         self.emit(SessionEvent::ToolStarted {
             call_id: call.id.clone(),
@@ -863,7 +898,166 @@ impl Agent {
             arguments: Some(truncate(&call.function.arguments, EVENT_TOOL_CHARS)),
             parent_call_id: self.program_parent(),
         });
-        Instant::now()
+        Some(Instant::now())
+    }
+
+    /// The frame's verdict on a harness call (its `CallScope`), before every other check: the
+    /// frame's mode, deny and ask rules and folders, on the call's kind and target as the
+    /// native loop reads them. A tool outside the file tools and commands has no target a frame
+    /// can check (`Target::Other`): in a frame narrower than the session it is refused, since
+    /// what it does in turn (a script's or a subagent's calls, an MCP server's) never passes
+    /// through the frame.
+    fn scope_verdict(&self, call: &crate::ratio::DispatchCall) -> ScopeVerdict {
+        // A frame whose tool set is narrower than the session's cannot hold a tool that runs
+        // other tools to it: their calls would never be checked against its set.
+        if call.tools_narrowed && FAN_OUT.contains(&call.name.as_str()) {
+            return ScopeVerdict::Refused(ScopeRefusal::Unchecked);
+        }
+        let mut scope = crate::ratio::call_scope(&call.scope);
+        // A frame in the session's own mode adds nothing to it: the session's judge decides
+        // that mode's calls, with its own wording.
+        if scope.mode == self.workspace.permissions().mode() {
+            scope.mode = PermissionMode::Full;
+        }
+        let (kind, target) = match Invocation::parse(&call.name, &call.arguments) {
+            Ok(invocation) => {
+                let kind = match invocation.access() {
+                    Access::Read => CallKind::Read,
+                    Access::Write => CallKind::Edit,
+                    Access::Execute => CallKind::Execute,
+                };
+                let target = match (&invocation, invocation.path()) {
+                    (Invocation::RunCommand { command, .. }, _) => Target::Command(command.clone()),
+                    (_, Some(path)) => self.workspace.rule_target(path),
+                    (_, None) => Target::Other,
+                };
+                (kind, target)
+            }
+            // Any other tool asks unless it only reads or plans, here.
+            Err(_) => (
+                CallKind::Other {
+                    asks: !HARNESS_READS.contains(&call.name.as_str()),
+                },
+                Target::Other,
+            ),
+        };
+        decide_scope(&scope, &call.name, kind, &target)
+    }
+
+    /// Runs a call of the session's Ratio harness exactly as the native loop runs a model's:
+    /// the frame's `CallScope` first, then `run_tool` (the agent's tool limits and profile, the
+    /// tool's validation, the session's rules and mode, the safety floor, hooks, approvals and
+    /// events). The call starts through its gate; when the host drops the reply (an abort, a
+    /// deadline, a withdrawal) the call is dropped where it is.
+    pub(super) async fn serve_dispatch(&mut self, job: crate::ratio::DispatchJob) {
+        let crate::ratio::DispatchJob { call, mut reply } = job;
+        // The host already gave up on it (an abort, a deadline, a withdrawal) before it was
+        // picked up: nothing of it starts.
+        if reply.is_closed() {
+            return;
+        }
+        *lock(&self.refused_by) = None;
+        let denied = |by: DeniedBy, text: String| crate::ratio::Dispatched {
+            text,
+            outcome: crate::ratio::CallOutcome::Denied(by),
+        };
+        let name = call.name.clone();
+        let tool_call = ToolCall {
+            id: call.id.clone(),
+            kind: "function".to_owned(),
+            function: imperium_api::FunctionCall {
+                name: name.clone(),
+                arguments: call.arguments.clone(),
+            },
+        };
+        let verdict = self.scope_verdict(&call);
+        *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
+        let done = match verdict {
+            ScopeVerdict::Refused(why) => {
+                let (by, what) = match why {
+                    ScopeRefusal::Rule => (DeniedBy::Rule, "a deny rule of the harness's frame"),
+                    ScopeRefusal::Mode => (DeniedBy::Mode, "the harness frame's permission mode"),
+                    ScopeRefusal::Paths => (DeniedBy::Attenuation, "the harness frame's folders"),
+                    ScopeRefusal::Unchecked => (
+                        DeniedBy::Attenuation,
+                        "the harness's frame, which narrows the session (its mode, rules or \
+                         folders) and can check only a file tool's path or a command, so no \
+                         other tool runs inside it",
+                    ),
+                };
+                let text = format!("{name} was refused by {what}; it did not run.");
+                let text = self.tool_finished(&tool_call, &name, false, text, None);
+                Some(denied(by, text))
+            }
+            ScopeVerdict::Ask { .. } => {
+                // The frame is stricter than the session (its own mode or an ask rule): asked
+                // here, every time, before the session's own checks.
+                let question = format!("{name} (the harness's frame asks before it runs)");
+                let asked = tokio::select! {
+                    biased;
+                    () = reply.closed() => false,
+                    approved = self.approve_with(&name, &question, None, false, false) => approved,
+                };
+                (!asked).then(|| {
+                    let text = "The user denied this action.".to_owned();
+                    denied(
+                        DeniedBy::User,
+                        self.tool_finished(&tool_call, &name, false, text, None),
+                    )
+                })
+            }
+            ScopeVerdict::Within => None,
+        };
+        let done = match done {
+            Some(done) => Some(done),
+            None => {
+                // The host's withdrawal is looked at first: a call it gave up on (its approval
+                // taken back) is dropped, not reported as the user's denial.
+                tokio::select! {
+                    biased;
+                    () = reply.closed() => None,
+                    text = self.run_tool(&tool_call) => {
+                        let outcome = lock(&self.refused_by).take().unwrap_or(
+                            if self.call_started.load(Ordering::SeqCst)
+                                && self.last_tool_ok.load(Ordering::SeqCst)
+                            {
+                                crate::ratio::CallOutcome::Ok
+                            } else {
+                                crate::ratio::CallOutcome::Failed
+                            },
+                        );
+                        Some(crate::ratio::Dispatched { text, outcome })
+                    }
+                }
+            }
+        };
+        *lock(&self.dispatch_gate) = None;
+        if let Some(done) = done {
+            let _ = reply.send(done);
+        }
+    }
+
+    /// Notes what refused the running call before it ran (for a harness call's outcome), and
+    /// passes the model's text through.
+    pub(super) fn denied(&self, by: DeniedBy, text: String) -> String {
+        *lock(&self.refused_by) = Some(crate::ratio::CallOutcome::Denied(by));
+        text
+    }
+
+    /// [`Self::denied`] for a refusal of the permission judge.
+    pub(super) fn refusal(&self, why: Refusal, text: String) -> String {
+        let by = match why {
+            Refusal::Rule => DeniedBy::Rule,
+            Refusal::Plan => DeniedBy::Mode,
+            Refusal::Protected | Refusal::Configuration | Refusal::SubagentPush => DeniedBy::Floor,
+        };
+        self.denied(by, text)
+    }
+
+    /// Notes that a `tool.before` hook blocked the running call.
+    pub(super) fn blocked(&self, text: String) -> String {
+        *lock(&self.refused_by) = Some(crate::ratio::CallOutcome::Blocked(text.clone()));
+        text
     }
 
     /// Announces a tool call's end and passes its output through; `started` is absent for a
@@ -1080,7 +1274,10 @@ impl Agent {
         // `tool_search` only reads the agent's own tool list, so neither a question's fork nor
         // an initiative review limits it (the tools it leads to are limited when they run).
         if name == TOOL_SEARCH && self.reactive() {
-            let started = self.tool_started(call, name, "search for tools".to_string());
+            let Some(started) = self.tool_started(call, name, "search for tools".to_string())
+            else {
+                return self.tool_finished(call, name, false, WITHDRAWN.into(), None);
+            };
             let (ok, output) = match self.tool_search(arguments) {
                 Ok(output) => (true, output),
                 Err(error) => (false, format!("error: {error}")),
@@ -1088,6 +1285,7 @@ impl Agent {
             return self.tool_finished(call, name, ok, output, Some(started));
         }
         if let Some(refusal) = self.early_refusal(name, true) {
+            let refusal = self.denied(DeniedBy::Profile, refusal);
             return self.tool_finished(call, name, false, refusal, None);
         }
         if name == script::RUN_SCRIPT {
@@ -1186,7 +1384,8 @@ impl Agent {
         ) && !start_allowed
             && self.workspace.permissions().mode() == PermissionMode::Plan
         {
-            return self.tool_finished(call, name, false, refused(Refusal::Plan, summary), None);
+            let text = self.refusal(Refusal::Plan, refused(Refusal::Plan, summary));
+            return self.tool_finished(call, name, false, text, None);
         }
         // A turn the daemon woke from text other people wrote asks before anything that changes
         // state outside the conversation (starting agents and sessions, saving or editing
@@ -1235,12 +1434,14 @@ impl Agent {
                     call,
                     name,
                     false,
-                    "The user denied this action.".into(),
+                    self.denied(DeniedBy::User, "The user denied this action.".into()),
                     None,
                 );
             }
         }
-        let started = self.tool_started(call, name, summary.to_string());
+        let Some(started) = self.tool_started(call, name, summary.to_string()) else {
+            return self.tool_finished(call, name, false, WITHDRAWN.into(), None);
+        };
         let result = match tool {
             AgentTool::UpdatePlan => self.update_plan(arguments),
             AgentTool::SpawnAgent => self.spawn_agent(arguments).await,
@@ -1334,14 +1535,14 @@ impl Agent {
             .permissions()
             .judge(self.caller(), tool, &target, kind, None);
         if let Decision::Refuse(why) = decision {
-            return finish(false, refused(why, &summary));
+            return finish(false, self.refusal(why, refused(why, &summary)));
         }
         if matches!(decision, Decision::Ask { .. }) && self.fork.is_some() {
             return finish(false, fork::ask_refusal(&summary));
         }
         match self.before_tool(tool, &hook_arguments).await {
             Hooked::Run => {}
-            Hooked::Blocked(blocked) => return finish(false, blocked),
+            Hooked::Blocked(blocked) => return finish(false, self.blocked(blocked)),
             Hooked::Rewrite(new) => {
                 *lock(&self.pending_rewrite) = Some(new);
                 return String::new();
@@ -1392,13 +1593,18 @@ impl Agent {
                     )
                     .await
             {
-                return finish(false, "The user denied this action.".into());
+                return finish(
+                    false,
+                    self.denied(DeniedBy::User, "The user denied this action.".into()),
+                );
             }
         }
         if invocation.access() == Access::Execute {
             self.shared.activity.note_command();
         }
-        let started = self.tool_started(call, tool, summary);
+        let Some(started) = self.tool_started(call, tool, summary) else {
+            return finish(false, WITHDRAWN.into());
+        };
         // A read that ran with the others of its step already has its output.
         let (result, started) = self.read_result(call, &invocation, started).await;
         let (ok, output) = match result {
@@ -1523,6 +1729,44 @@ pub(super) fn manifest_event(manifest: &LoadManifest) -> SessionEvent {
 }
 
 /// What a call that auto mode did not get to decide reports when the session was stopped.
+/// The tools outside the file and command tools that only read or plan and run no other
+/// tool: a frame's mode lets them run, and a narrowed frame does not refuse them as unchecked.
+/// `context_load` is not one: it reads project files, which a frame's folders could not
+/// confine. None of them may be in [`FAN_OUT`].
+const HARNESS_READS: &[&str] = &[
+    "update_plan",
+    "list_agents",
+    "await_tasks",
+    "load_skill",
+    "tool_search",
+    "memory_search",
+    "memory_read",
+    crate::turn_changes::TOOL,
+];
+
+/// The tools that run other tools (a program's calls, a subagent's, the wrapped call), or
+/// start agents that do: a frame narrower than the session in its tool set refuses them, as
+/// their calls would not be checked against it.
+const FAN_OUT: &[&str] = &[
+    script::RUN_SCRIPT,
+    crate::agent::catalog::CALL_TOOL,
+    "spawn_agent",
+    "steer_agent",
+    "queue_agent",
+    "resume_agent",
+    "delegate_chunks",
+    "ask_agent",
+    "keep_as_knowledge",
+    "start_session",
+    ACTIVATE_PLUGIN,
+    // They add or remove MCP servers, whose tools the frame never listed.
+    "install_extension",
+    "uninstall_extension",
+];
+
+/// What a harness call is told when it was withdrawn before it ran.
+pub(super) const WITHDRAWN: &str = "The call was withdrawn before it ran, so it did not run.";
+
 pub(super) const STOPPED_BEFORE_RUNNING: &str =
     "The session was stopped before this call ran, so it did not run.";
 
@@ -1663,6 +1907,19 @@ fn stop_payload(
             .or_insert_with(|| id.to_string().into());
     }
     payload
+}
+
+#[cfg(test)]
+mod scope_lists_tests {
+    use super::{FAN_OUT, HARNESS_READS};
+
+    /// A tool a narrowed frame lets through as read-only never runs other tools.
+    #[test]
+    fn no_harness_read_fans_out() {
+        for tool in HARNESS_READS {
+            assert!(!FAN_OUT.contains(tool), "{tool}");
+        }
+    }
 }
 
 #[cfg(test)]
