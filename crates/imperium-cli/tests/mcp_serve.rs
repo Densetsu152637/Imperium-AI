@@ -2464,3 +2464,35 @@ async fn a_removal_deletes_the_confirmed_repositorys_files_only() {
     assert!(!models.join("acme/tiny-GGUF/tiny-Q4_K_M.gguf").exists());
     assert!(models.join("acme/twin-GGUF/tiny-Q4_K_M.gguf").is_file());
 }
+
+/// On a daemon in server mode the harness is given no caller key, and is not refused for that:
+/// a server answers every token holder's allow, so the harness leaves it to the daemon.
+#[tokio::test]
+async fn on_a_server_the_harness_allows_without_a_caller_key() {
+    let url = scripted_model(vec![(
+        "write the report",
+        "write_file",
+        json!({"path": "report.txt", "content": "written by the agent"}),
+    )])
+    .await;
+    let data = tempfile::tempdir().unwrap();
+    let config = format!("{}[daemon]\nserver = true\n", CONFIG.replace("{URL}", &url));
+    let endpoint = start_daemon(daemon_with(&config, data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let project = tempfile::tempdir().unwrap();
+    let (session_id, request_id, cursor) = asking_to_write(&mut harness, project.path()).await;
+    harness
+        .ok(
+            "respond_permission",
+            json!({"session_id": session_id, "request_id": request_id, "decision": "allow"}),
+        )
+        .await;
+    let waited = harness
+        .ok(
+            "wait_for_turn",
+            json!({"session_id": session_id, "since": cursor, "timeout_s": 30}),
+        )
+        .await;
+    assert_eq!(waited["outcome"], "completed", "{waited}");
+    assert!(project.path().join("report.txt").exists());
+}

@@ -34,7 +34,7 @@ use super::DaemonState;
 pub(super) const META_FIELD: &str = "caller_key_sha256";
 
 /// The SHA-256 of each session's caller key, by session id: those minted since the daemon
-/// started, and those read back from a session's `.meta.json`.
+/// started, and those a resume read back from a session's `.meta.json`.
 #[derive(Debug, Default)]
 pub(crate) struct CallerKeys(Mutex<HashMap<String, [u8; 32]>>);
 
@@ -103,30 +103,39 @@ impl DaemonState {
         });
     }
 
-    /// Whether `key` is session `id`'s caller key. A session that never had one (or whose
-    /// record cannot be read) matches nothing.
+    /// Whether `key` is session `id`'s caller key. Only the map is consulted: every running
+    /// session got its digest there when it was created or resumed
+    /// ([`restore_caller_key`](Self::restore_caller_key)), so a session missing from it never
+    /// had a key (or is not running) and matches nothing.
     pub(crate) fn caller_key_matches(&self, id: &str, key: &str) -> bool {
         let presented = digest(key);
-        let mut keys = self
+        let stored = self
             .caller_keys
             .0
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let stored = match keys.get(id) {
-            Some(stored) => Some(*stored),
-            None => {
-                // Minted before the daemon last started: read back from the session's record.
-                let recorded = std::fs::read_to_string(self.meta_path(id))
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                    .and_then(|meta| meta[META_FIELD].as_str().and_then(unhex));
-                if let Some(recorded) = recorded {
-                    keys.insert(id.to_string(), recorded);
-                }
-                recorded
-            }
-        };
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .copied();
         stored.is_some_and(|stored| same(&stored, &presented))
+    }
+
+    /// Forgets session `id`'s caller-key digest, once the session is deleted.
+    pub(super) fn forget_caller_key(&self, id: &str) {
+        self.caller_keys
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+    }
+
+    /// Whether the daemon holds a caller-key digest for session `id` in memory.
+    #[cfg(test)]
+    pub(crate) fn holds_caller_key(&self, id: &str) -> bool {
+        self.caller_keys
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(id)
     }
 }
 

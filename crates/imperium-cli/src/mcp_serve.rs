@@ -187,6 +187,9 @@ pub(crate) struct Hub {
     /// (never in a tool result), so it outlives a dropped daemon connection and a daemon
     /// restart, and dies with the MCP client that started the session.
     caller_keys: Arc<Mutex<HashMap<String, String>>>,
+    /// The daemon runs as a server (its handshake said so): it gives no caller keys and answers
+    /// every token holder's allow, so a session without a key is not refused here.
+    server: bool,
     /// The model `create_environment` was given, per environment id, for `start_session`.
     env_models: Arc<Mutex<HashMap<String, String>>>,
 }
@@ -219,6 +222,7 @@ impl Hub {
         options: HarnessOptions,
     ) -> (Hub, tokio::task::JoinHandle<()>) {
         let (calls, receiver) = mpsc::unbounded_channel();
+        let server = client.daemon().server;
         let link = Link {
             changed: Arc::new(Notify::new()),
             dirty: Arc::new(Mutex::new(HashSet::new())),
@@ -240,6 +244,7 @@ impl Hub {
             download: Arc::new(Mutex::new(None)),
             started: Arc::new(Mutex::new(HashSet::new())),
             caller_keys: Arc::new(Mutex::new(HashMap::new())),
+            server,
             env_models: Arc::new(Mutex::new(HashMap::new())),
         };
         let pump = tokio::spawn(pump(client, receiver, link, reconnect));
@@ -1602,6 +1607,22 @@ fn user_only_request(event: &Value) -> Option<&'static str> {
 const NOT_OURS: &str = "only the user can allow its permission requests, in the desktop app or \
      the imperium CLI";
 
+/// Refuses, before the daemon is asked, an allow for a session this server started without a
+/// caller key (the daemon gives one only to a process of the user's own on its local socket, so
+/// not to one that connected over loopback TCP or that an agent ran): the daemon would refuse it
+/// too, and still does when asked. A server gives no keys and answers every token holder, so
+/// there the daemon decides.
+fn keyless_refusal(session_id: &str, has_key: bool, server: bool) -> Result<(), String> {
+    if has_key || server {
+        return Ok(());
+    }
+    Err(format!(
+        "session {session_id} was not started with a caller key (the daemon gives one only to a \
+         process of the user's own on its local socket), so its permission requests are answered \
+         in the Imperium app or with the `imperium` command from the user's own terminal"
+    ))
+}
+
 async fn respond_permission(hub: &Hub, args: &Value) -> Result<Value, String> {
     let session_id = required(args, "session_id")?;
     let request_id = number_arg(args, "request_id").ok_or("request_id is required")?;
@@ -1669,6 +1690,7 @@ async fn respond_permission(hub: &Hub, args: &Value) -> Result<Value, String> {
             .unwrap_or_else(|e| e.into_inner())
             .get(session_id)
             .cloned();
+        keyless_refusal(session_id, key.is_some(), hub.server)?;
         if let Some(key) = key {
             params["caller_key"] = json!(key);
         }
@@ -2088,6 +2110,22 @@ fn tools() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session started without a caller key is refused here, before the daemon is asked,
+    /// unless the daemon is a server (which answers every token holder); one with a key goes on.
+    #[test]
+    fn an_allow_without_a_caller_key_is_refused_locally_off_a_server() {
+        let refused = keyless_refusal("s1", false, false).unwrap_err();
+        assert!(
+            refused.contains("not started with a caller key"),
+            "{refused}"
+        );
+        assert!(refused.contains("Imperium app"), "{refused}");
+        assert!(refused.contains("`imperium` command"), "{refused}");
+        assert!(!refused.contains("  "), "{refused}");
+        assert_eq!(keyless_refusal("s1", true, false), Ok(()));
+        assert_eq!(keyless_refusal("s1", false, true), Ok(()));
+    }
 
     fn event(agent: &str, body: Value) -> Value {
         json!({"agent_id": agent, "event": body})

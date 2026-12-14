@@ -156,13 +156,16 @@ async fn the_creator_answers_its_own_sessions_request_from_a_new_connection() {
     ));
     assert_eq!(outcome(&for_session), Ok(json!({})));
 
-    // A daemon started again reads the key's digest back from the session's record.
+    // A daemon started again reads the key's digest back from the session's record when it
+    // resumes the session, and not before.
     let again = DaemonState::with_secrets(
         Paths::under(daemon.home.path()),
         Config::from_layers([Layer::defaults()]).settings().unwrap(),
         None,
         Arc::new(MemorySecrets::new()),
     );
+    assert!(!again.caller_key_matches(&id, &key));
+    again.resume_sessions();
     assert!(again.caller_key_matches(&id, &key));
     assert!(!again.caller_key_matches(&id, &"0".repeat(64)));
 }
@@ -322,6 +325,14 @@ async fn the_creators_key_answers_the_session_after_a_daemon_restart() {
     assert!(third.resume_sessions() >= 1);
     assert_eq!(recorded_digest(&daemon, &id), Some(digest));
     assert!(third.caller_key_matches(&id, &key));
+
+    // Deleting the session forgets the digest in memory too.
+    assert!(third.holds_caller_key(&id));
+    third
+        .delete_session(&id, false)
+        .expect("the session is deleted");
+    assert!(!third.holds_caller_key(&id));
+    assert!(!third.caller_key_matches(&id, &key));
 }
 
 /// A branch of the session is a session of its own: its record carries no digest, so the

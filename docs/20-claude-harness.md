@@ -44,7 +44,8 @@ What it does not do:
   every allowing answer, so the right survives the harness connecting to the daemon again, even
   over loopback TCP, and a daemon restart. It ends with the harness process. When the daemon gives
   no key, `start_session` returns its reason in `warnings`, and only the user can allow that
-  session's requests (except on a server, which answers every token holder as before).
+  session's requests: `respond_permission` refuses an allow for it before asking the daemon,
+  which refuses it too (except on a server, which answers every token holder as before).
 - **It never shows the token.** The token stays in the harness process; no tool result or error
   includes it (the integration test checks every reply for it). The harness is as trusted as
   the user who can read the endpoint file: anything that can run it can drive the daemon, so
