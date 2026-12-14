@@ -20,18 +20,15 @@ pub struct SlashCommand {
 pub fn discover(folders: &[(PathBuf, String, Option<String>)]) -> Vec<SlashCommand> {
     let mut commands: Vec<SlashCommand> = Vec::new();
     for (folder, origin, namespace) in folders {
-        let mut found = Vec::new();
-        collect(folder, "", &mut found);
+        let mut found = collect(folder, "");
         found.sort();
         for (name, path) in found {
             let description = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|text| front_matter(&text).0.get("description").cloned())
                 .unwrap_or_default();
-            let mut names = vec![name.clone()];
-            if let Some(namespace) = namespace {
-                names.push(format!("{namespace}:{name}"));
-            }
+            let names = std::iter::once(name.clone())
+                .chain(namespace.as_ref().map(|namespace| format!("{namespace}:{name}")));
             for name in names {
                 if !commands.iter().any(|command| command.name == name) {
                     commands.push(SlashCommand {
@@ -47,22 +44,29 @@ pub fn discover(folders: &[(PathBuf, String, Option<String>)]) -> Vec<SlashComma
     commands
 }
 
-fn collect(dir: &Path, prefix: &str, found: &mut Vec<(String, PathBuf)>) {
+/// The `*.md` files under `dir`, each with its command name (`prefix`, then the sub-folders and
+/// the file name joined with `:`).
+fn collect(dir: &Path, prefix: &str) -> Vec<(String, PathBuf)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let stem = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if path.is_dir() {
-            collect(&path, &format!("{prefix}{stem}:"), found);
-        } else if path.extension().is_some_and(|ext| ext == "md") {
-            found.push((format!("{prefix}{stem}"), path));
-        }
-    }
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            let stem = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if path.is_dir() {
+                collect(&path, &format!("{prefix}{stem}:"))
+            } else if path.extension().is_some_and(|ext| ext == "md") {
+                vec![(format!("{prefix}{stem}"), path)]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
 }
 
 /// Expands `message` when it invokes a known command; `None` otherwise (the message is sent

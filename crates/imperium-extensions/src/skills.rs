@@ -332,6 +332,28 @@ fn refuse_links(dir: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A true/false front matter field: its value (`default` when it is absent, empty or neither
+/// `true` nor `false`) and, for the last case, the problem to report.
+fn read_flag(
+    fields: &std::collections::BTreeMap<String, String>,
+    key: &str,
+    default: bool,
+    file: &Path,
+) -> (bool, Option<String>) {
+    match fields.get(key).map(|v| v.trim()) {
+        None | Some("") => (default, None),
+        Some(value) if value.eq_ignore_ascii_case("true") => (true, None),
+        Some(value) if value.eq_ignore_ascii_case("false") => (false, None),
+        Some(value) => (
+            default,
+            Some(format!(
+                "{}: {key} is {value:?}, not true or false; {default} is used",
+                file.display()
+            )),
+        ),
+    }
+}
+
 /// Reads the skill in `dir` into `skills`, unless its name is taken.
 fn read_skill(
     dir: PathBuf,
@@ -371,21 +393,14 @@ fn read_skill(
         return;
     }
     // Reported only for a skill that is loaded, after the name check below.
-    let mut flag_problems = Vec::new();
-    let mut flag = |key: &str, default: bool| match fields.get(key).map(|v| v.trim()) {
-        None | Some("") => default,
-        Some(value) if value.eq_ignore_ascii_case("true") => true,
-        Some(value) if value.eq_ignore_ascii_case("false") => false,
-        Some(value) => {
-            flag_problems.push(format!(
-                "{}: {key} is {value:?}, not true or false; {default} is used",
-                file.display()
-            ));
-            default
-        }
-    };
-    let model_invocable = !flag("disable-model-invocation", false);
-    let user_invocable = flag("user-invocable", true);
+    let (disabled, disabled_problem) =
+        read_flag(&fields, "disable-model-invocation", false, &file);
+    let (user_invocable, invocable_problem) = read_flag(&fields, "user-invocable", true, &file);
+    let model_invocable = !disabled;
+    let flag_problems: Vec<String> = [disabled_problem, invocable_problem]
+        .into_iter()
+        .flatten()
+        .collect();
     let allowed_tools = fields
         .get("allowed-tools")
         .map(String::as_str)
@@ -436,7 +451,7 @@ fn read_skill(
         }
         return;
     }
-    problems.append(&mut flag_problems);
+    problems.extend(flag_problems);
     let unsupported: Vec<&str> = fields
         .keys()
         .map(String::as_str)
@@ -487,18 +502,18 @@ fn expand(skill: &Skill, text: &str) -> String {
 /// only the user may invoke (`disable-model-invocation`) is left out, as Claude Code keeps its
 /// description out of the model's context.
 pub(crate) fn index_lines(skills: &[Skill]) -> String {
-    let mut text = String::new();
-    for skill in skills
+    skills
         .iter()
         .filter(|skill| !skill.eager && skill.model_invocable)
-    {
-        text.push_str(&format!("- {}: {}", skill.full_name(), skill.description));
-        if let Some(hint) = &skill.hint {
-            text.push_str(&format!(" (use when: {hint})"));
-        }
-        text.push('\n');
-    }
-    text
+        .map(|skill| {
+            let hint = skill
+                .hint
+                .as_ref()
+                .map(|hint| format!(" (use when: {hint})"))
+                .unwrap_or_default();
+            format!("- {}: {}{hint}\n", skill.full_name(), skill.description)
+        })
+        .collect()
 }
 
 /// The eager skills' instructions, for the prompt; `None` when no skill is eager. A skill only
