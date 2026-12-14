@@ -1013,7 +1013,7 @@ input[type="checkbox"]:disabled {
 .meter-fill {
   display: block;
   height: 100%;
-  inline-size: calc(var(--meter-fill, 0) * 100%);
+  inline-size: calc(var(--meter-fill) * 100%);
   background: var(--text-muted);
   border-radius: var(--radius-full);
   transition: inline-size var(--dur-base) var(--ease-standard);

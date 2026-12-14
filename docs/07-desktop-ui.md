@@ -964,12 +964,17 @@ with a dialog open over the streaming transcript (the one blurred layer). The bu
 Not measured: an integrated GPU, and WebKitGTK on Linux, where it is also unverified that
 `backdrop-filter` renders.
 
-**Shared components (implemented):** plain React and CSS, in `components/` with their rules in
-`styles/primitives.css` (the dialog, menu and popover rules in `styles/dialog.css`). A component
-takes `className` for layout only, never colour or size.
+**Shared components (implemented):** plain React and CSS. The components live in `@imperium/ui`
+(`packages/ui/src/components`, exported from `packages/ui/src/index.ts`) so the phone can use them;
+the desktop's `components/` keeps one-line re-exports so its imports did not change. Their rules
+are in `styles/primitives.css` (the dialog, menu, popover and info tip rules in
+`styles/dialog.css`). A component takes `className` for layout only, never colour or size, and has
+a render test in `packages/ui/test/components.test.ts`.
 
 - **Button:** a native `<button>` styled by element and class: `primary`, `ghost`, `danger`, the
-  default (secondary), and `small`. **IconButton** (`<IconButton icon label tooltip?>`) is the
+  default (secondary), and `small`. The variants and a plain `<button>` are pills
+  (`--radius-full`); the bare ones paint the state layers (`--state-hover`, `--state-focus` on
+  keyboard focus, `--state-press`), a raised one lightens its own surface. **IconButton** (`<IconButton icon label tooltip?>`) is the
   only way to draw an icon-only button: `label` is required by its type and becomes the
   `aria-label` and the **Tooltip**, which shows after 400 ms of hover and at once on keyboard focus
   (`role="tooltip"`, `aria-describedby`).
@@ -978,25 +983,65 @@ takes `className` for layout only, never colour or size.
   combobox and switch patterns. The checkbox is a drawn native checkbox (a `--border-control`
   edge, an accent fill and a masked check); the chip is a pill toggle (`aria-pressed`).
 - **Tabs** follow the WAI-ARIA tabs pattern (arrows, Home and End); **Menu** is a trigger plus
-  items with an icon, a label, a shortcut, separators and danger items, and follows the menu
-  button pattern. `shared/keyNav.ts` holds the roving-focus rules both share.
+  items with an icon, a label, an explanation drawn under the label, a shortcut, separators and
+  danger items, and follows the menu button pattern. `keyNav.ts` in `@imperium/ui` holds the
+  roving-focus rules both share. **SegmentedControl** is a small set of exclusive choices drawn as
+  one pill (theme, density, transparency) and follows the radio group pattern: one tab stop, the
+  arrows move and select.
 - **Dialog** (header, body, footer, an optional `DialogNav` column) traps focus, closes on Esc and
   on a click on the scrim, returns focus to its trigger and is a full-screen sheet below 600 px.
   Settings, the environment window, the model configuration dialog, Connectors and the command
-  palette use it; the tour keeps its own card because it is not modal.
+  palette use it; the tour keeps its own card because it is not modal. Only the topmost dialog
+  closes on Esc. **ConfirmDialog** is the dialog as a WAI-ARIA alert dialog for a question that
+  must be answered before an action goes on: a title, the message that describes it, Cancel
+  (focused first) and a verb that names the outcome (*Rotate token*, *Save anyway*), a danger
+  button for an action that destroys or exposes something. `useConfirm()` gives a handler a
+  promise of the answer. The app never uses the browser's `window.alert` or `window.confirm`
+  (`test/nativeUi.test.ts` scans for them).
+- **ToastHost** is the stack of toasts in the window's bottom-right corner, with the model
+  downloads card under it (`shared/FailureToasts.tsx` places it over the composer's send button
+  when that would be covered). A failed action with no place of its own (a send, a rename, an
+  export, a subagent call) is a danger toast titled with what failed (*Could not send the
+  message*) and the error's own words; so are GitHub automation failures. A failure is
+  `role="alert"`, anything else `role="status"`; each has *Dismiss* and at most one action, and
+  leaves after 15 s, a time that stops while the pointer is on it or focus is in it.
+- **InfoTip** is a small ⓘ button that opens a floating note beside it, for an explanation that
+  used to live in a native `title`: a disclosure (`aria-expanded`) whose note is a non-modal
+  dialog that takes focus, stays until dismissed and closes on Esc (focus returns to the button),
+  a press outside or Tab moving away. **Meter** is a measurement in a range (`role="meter"` with
+  its value text): a label and the reading in words over a track whose fill takes the warning
+  tone past `high` and the danger tone past `danger`.
+- **ApprovalCard** is the one card for a decision the user is asked for, in a transcript, the
+  Approvals panel and the phone: who asks, what (the exact command or text in a code well), its
+  scope, *Details*, then *Allow* and *Deny*, with the "always" choices one step away under
+  *Always…*, each with its effect in words. An answered card names the decision (*Allowed once*,
+  *Always allowed*, *Denied*). The Approvals panel uses it today; the transcript's permission
+  prompt adopts it with the session column's restyle (UIX/4).
 - **Table** (`.table`, with a compact variant) and **Card** (`.card`, `.card.interactive`) are CSS
   classes. **Badge** has the tones neutral, accent, ok, warn and danger; **EmptyState**,
   **LoadingState** (a spinner shown after 300 ms, so fast loads do not flash) and **Notice**
   (`info`, `ok`, `warn`, `danger`, with an icon; failures are `role="alert"`) replace bare
-  paragraphs; **Kbd** draws a key chord.
+  paragraphs; **Kbd** draws a key chord. A Badge's `title` is a **Tooltip**, not a native title:
+  a badge with one joins the Tab order so the keyboard reaches it. The waiting status line's
+  model and its *Stop* explanation are tooltips too.
+- **Names (the copy table, `COPY` in `packages/ui/src/copy.ts`):** the background service is
+  *Imperium Core* (not imperium-core, imperiumd or daemon); a permission or approval decision is
+  *Allow* / *Deny* (not Approve / Decline); the themes are *Dark* and *Light*; the panel with id
+  `projects` is *Environments*. Ids do not change. A view that names one of these reads it from
+  the table; views still using an older word change with their stage of the UI plan.
+- **Row tools and the ⋯ button:** a row's edit and remove tools (`.row-tool`) are hidden until the
+  row is hovered or holds focus. A row's single ⋯ button (`.row-more`) and a panel header's ⋯
+  menu rest at `--opacity-rest` instead, so they can be found without hovering. Under a coarse
+  pointer every control is always shown.
 
 **Motion (implemented):** menus and popovers enter over `--dur-base` with a fade, and a 3 px rise
 when they open downward (one that opens above its trigger only fades); tooltips and scrims fade
 over `--dur-fast`; sheets slide in over `--dur-base` and dialogs rise in over `--dur-slow`; folding
 a panel and the chevron that turns with it use `--dur-base`; hover and press colour changes use
-`--dur-fast` with `--ease-standard`. Things appear with an animation and leave without one: an
-exit animation would need the component to stay mounted after it closes, which is a behaviour
-change. With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
+`--dur-fast` with `--ease-standard`; dialogs, toasts and info tips enter with `--ease-enter`.
+Things appear with an animation and leave without one: an exit animation would need the
+component to stay mounted after it closes, which docs/22 rules out (a component is never kept
+mounted just to animate out). With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
 motion, which sets `.reduce-motion` on the root; a mod frame gets the same class on its root,
 so the nursery stops roaming for either; the class is applied when the frame is built, like the tokens) `base.css` turns off every animation and
 transition and smooth scrolling, so nothing moves and elements settle in their final state at
@@ -1587,7 +1632,8 @@ meter in the session footer, a small gauge mark shows when a budget over the ses
 its environment, or its model's endpoint or model) is past an alert threshold: amber with the
 share, red once used up; its tooltip lists each such budget, its usage, when it resets, and
 whether new turns ask or are blocked. Sending a message while a budget that asks is used up opens
-a confirmation; *OK* sends it anyway (`confirm_budget`). A blocked turn says which budget blocks
+a confirmation; *Send anyway* sends it (`confirm_budget`), and a / command run past such a budget
+asks in a ConfirmDialog (*Run anyway* or *Don't run*). A blocked turn says which budget blocks
 it and when it resets.
 
 ## Environments and sessions (implemented)
@@ -1954,7 +2000,8 @@ writes only the file picked there (`save_export`; the page cannot name a path, o
 `.json` file name to suggest, and transcripts over 64 MiB are refused). Exports are verbatim,
 so they can hold anything an agent read or ran, secrets included: when one looks like it
 holds a credential (a known key prefix, a private key, a JWT; git hashes do not count) the
-shell asks before opening the save dialog, and the CLI prints a warning. No warning does not
+shell asks before opening the save dialog (in a browser build the page asks in its own
+ConfirmDialog, *Save anyway*), and the CLI prints a warning. No warning does not
 mean no secrets: read an export before sharing it. The transcript holds every message, each tool call with its arguments and result, the
 subagent task tree with each subagent's own log under the task that started it, compaction
 notices, and the files attached to messages or created by agents. Subagents of an archived
