@@ -215,6 +215,12 @@ async fn run() -> anyhow::Result<()> {
         // The API is optional: the daemon runs without it, and `api.get` says why.
         Err(error) => tracing::error!(%error, "the OpenAI-compatible API did not start"),
     }
+    // Off unless `remote.tls.listen` is set; a refusal is logged with its reason and the daemon
+    // runs on without it. Held until the daemon stops.
+    let _remote_tls = imperium_core::remote_tls::start(&daemon)
+        .await
+        .ok()
+        .flatten();
     daemon.start_load_monitor();
     daemon.start_project_agents();
     daemon.start_initiative();
