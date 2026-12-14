@@ -138,9 +138,12 @@ impl BoundedSecrets {
         let spawned = std::thread::Builder::new()
             .name("keychain-call".into())
             .spawn(move || {
-                let _guard = guard;
+                // Clear the in-flight flag before answering, so the caller's next call cannot
+                // find it still set. A panic in `call` drops the guard on the way out.
+                let result = call(inner.as_ref());
+                drop(guard);
                 // The receiver is gone when the caller gave up; the late answer is dropped.
-                let _ = send.send(call(inner.as_ref()));
+                let _ = send.send(result);
             });
         if spawned.is_err() {
             // The closure, and the guard in it, was dropped, which cleared the flag.
@@ -301,6 +304,16 @@ mod tests {
         assert!(bounded.load(&name()).unwrap_err().is_keychain_unavailable());
         assert_eq!(store.calls.load(Ordering::SeqCst), 1);
         drop(release);
+    }
+
+    #[test]
+    fn back_to_back_calls_on_a_healthy_store_never_see_a_stale_in_flight_flag() {
+        let bounded = BoundedSecrets::new(Arc::new(MemorySecrets::default()));
+        for round in 0..10_000 {
+            bounded.store(&name(), "value").unwrap_or_else(|e| panic!("store {round}: {e}"));
+            let loaded = bounded.load(&name()).unwrap_or_else(|e| panic!("load {round}: {e}"));
+            assert_eq!(loaded.as_deref(), Some("value"));
+        }
     }
 
     #[test]
