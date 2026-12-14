@@ -730,6 +730,9 @@ impl DaemonState {
                 self.personality(&settings.policy.personality, &mut notices),
             )
         };
+        if let Some(index) = &context {
+            super::extensions::with_pack_agents(&mut extensions, index);
+        }
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {

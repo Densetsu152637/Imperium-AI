@@ -61,6 +61,8 @@ impl RootProfile {
             description: String::new(),
             tools: self.tools.clone(),
             no_tools: self.no_tools,
+            skills: Vec::new(),
+            namespace: None,
             model: None,
             prompt: self.prompt.clone(),
             harness: None,
