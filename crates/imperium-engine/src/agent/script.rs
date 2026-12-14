@@ -160,8 +160,11 @@ impl Agent {
             && self.shared.workspace.host_processes_allowed()
             && match &self.fork {
                 // A question's fork answers with its source's frozen tool list: it runs programs
-                // only if the source was offered `run_script`.
-                Some(fork) => fork.program,
+                // only if the source was offered `run_script` and the setting is still on for
+                // the model (a list frozen before the setting was turned off does not count).
+                Some(fork) => {
+                    fork.program && mode_on(self.shared.harness.code_mode, self.model.local)
+                }
                 None => mode_on(self.shared.harness.code_mode, self.model.local),
             }
     }

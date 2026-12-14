@@ -1239,4 +1239,5 @@ async fn a_background_command_a_program_started_outlives_it_and_can_be_read() {
         .find(|(id, _, _)| id == "call1")
         .expect("command_output finished");
     assert!(read.1, "{read:?}");
+    assert!(read.2.contains("from-program"), "{read:?}");
 }

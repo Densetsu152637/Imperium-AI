@@ -353,6 +353,8 @@ struct Options {
     loading: Option<imperium_config::HarnessMode>,
     /// The runner of `run_script` programs; code mode is on when it is set.
     script: Option<imperium_script::FakeRunner>,
+    /// `harness.code_mode`; unset is on with a runner and off without one.
+    code_mode: Option<imperium_config::HarnessMode>,
 }
 
 fn model(url: &str, spec: &str, name: &str, window: Option<u64>) -> ResolvedModel {
@@ -2236,8 +2238,21 @@ async fn a_fork_whose_source_was_not_offered_run_script_cannot_run_a_program() {
     let url = serve(Arc::clone(&lab)).await;
     let dir = tempfile::tempdir().unwrap();
     files(dir.path());
-    // No runner: the source has no run_script, so neither has its fork.
-    let session = start(&url, dir.path(), Options::default());
+    // A runner exists, but `auto` is off for the hosted model: the source was not offered
+    // run_script, so its fork has none.
+    let runner = imperium_script::FakeRunner::new().script(vec![program_call(
+        "read_file",
+        &[("path", "a.txt")],
+    )]);
+    let session = start(
+        &url,
+        dir.path(),
+        Options {
+            script: Some(runner.clone()),
+            code_mode: Some(imperium_config::HarnessMode::Auto),
+            ..Options::default()
+        },
+    );
     let mut events = session.subscribe();
     research(&session, &mut events, "research the alpha module").await;
     say(
@@ -2251,4 +2266,52 @@ async fn a_fork_whose_source_was_not_offered_run_script_cannot_run_a_program() {
         answer.contains("run_script is not one of your tools"),
         "{answer}"
     );
+    assert!(runner.started().is_empty());
+}
+
+#[tokio::test]
+async fn a_frozen_list_with_run_script_does_not_let_a_fork_run_programs_once_code_mode_is_off() {
+    let lab = Arc::new(Lab::default());
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    {
+        let session = start(
+            &url,
+            dir.path(),
+            Options {
+                script: Some(imperium_script::FakeRunner::new()),
+                ..Options::default()
+            },
+        );
+        let mut events = session.subscribe();
+        research(&session, &mut events, "research the alpha module").await;
+    }
+    // After a restart with code mode off, the kept list still names run_script.
+    let runner = imperium_script::FakeRunner::new();
+    let resumed = start(
+        &url,
+        dir.path(),
+        Options {
+            resume: true,
+            script: Some(runner.clone()),
+            code_mode: Some(imperium_config::HarnessMode::Off),
+            ..Options::default()
+        },
+    );
+    let mut events = resumed.subscribe();
+    say(
+        &resumed,
+        &mut events,
+        &ask("t1", r#"tool run_script {"code": "print(1)"}"#),
+    )
+    .await;
+    let fork = lab.forks().pop().expect("the fork ran");
+    assert!(fork["tools"].to_string().contains("\"run_script\""));
+    let answer = tool_output(&resumed, "root", "ask_agent").unwrap();
+    assert!(
+        answer.contains("run_script is not one of your tools"),
+        "{answer}"
+    );
+    assert!(runner.started().is_empty());
 }
