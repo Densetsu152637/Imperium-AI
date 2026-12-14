@@ -135,7 +135,7 @@ fn component_key(component: std::path::Component<'_>) -> Option<String> {
         Component::Normal(name) => {
             let name = name.to_str()?;
             Some(if cfg!(windows) {
-                name.to_lowercase()
+                name.to_ascii_lowercase()
             } else {
                 name.to_owned()
             })
@@ -336,5 +336,15 @@ mod tests {
         assert_eq!(below_root(root, root), Some(std::path::PathBuf::new()));
         assert_eq!(below_root(root, Path::new(beside)), None);
         assert_eq!(below_root(root, Path::new(climbing)), None);
+    }
+
+    /// NTFS keeps U+212A (Kelvin) apart from `k`, so a fold that merged them would let a name
+    /// that is not the root's pass for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_non_ascii_look_alike_is_not_below_the_root() {
+        let root = Path::new(r"\\?\C:\Work\kp");
+        let target = Path::new("C:\\Work\\\u{212A}p\\a");
+        assert_eq!(below_root(root, target), None);
     }
 }
