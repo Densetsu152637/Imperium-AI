@@ -2148,8 +2148,12 @@ echo 'version: 6000 (abc)'
         let shared = tempfile::tempdir().unwrap();
         let user = tempfile::tempdir().unwrap();
         let machine = gpu_machine();
-        let packs = packs_for("auto", &machine);
-        assert!(packs.len() > 1, "{packs:?}");
+        // Two explicit packs: `auto` yields a single one on macOS, and the claim is about a
+        // machine-wide build of a later pack winning over the user's own.
+        let packs = vec![
+            format!("{}-cuda", platform()),
+            format!("{}-cpu", platform()),
+        ];
         let roots = Roots {
             shared: Some(shared.path().to_path_buf()),
             shared_trusted: true,
