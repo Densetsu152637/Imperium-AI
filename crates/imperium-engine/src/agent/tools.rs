@@ -774,7 +774,6 @@ impl Agent {
                     request_id,
                     reason: "the session was stopped; the call is asked again on resume".into(),
                 });
-                self.shared.emitter.resolve_asking(&self.id);
                 return None;
             }
         };

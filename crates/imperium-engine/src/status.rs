@@ -163,6 +163,16 @@ impl Controls {
             SessionEvent::PermissionRequested { .. } | SessionEvent::QuestionsAsked { .. } => {
                 *tracker.asking.entry(event.agent_id.clone()).or_default() += 1;
             }
+            // A withdrawn request ends one wait without the agent moving on. Counting it here, not
+            // at the call site, keeps a history replayed on resume from leaving it asking.
+            SessionEvent::PermissionWithdrawn { .. } => {
+                if let Some(count) = tracker.asking.get_mut(&event.agent_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        tracker.asking.remove(&event.agent_id);
+                    }
+                }
+            }
             // An agent moving on means its question was answered.
             SessionEvent::ToolStarted { .. } | SessionEvent::ToolFinished { .. } => {
                 tracker.asking.remove(&event.agent_id);
