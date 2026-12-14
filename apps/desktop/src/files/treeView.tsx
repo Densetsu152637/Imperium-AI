@@ -83,17 +83,25 @@ export function TreeView({
   return (
     <ul ref={treeRef} role="tree" aria-label="Folders of the session" className="files-tree" onKeyDown={onKeyDown}>
       {rows.map((row) => (
-        <TreeRow key={row.key} row={row} id={rowId(idBase, row.key)} focused={row.key === focused} selected={row.key === openKey} onClick={() => click(row)} />
+        <TreeRow
+          key={row.key}
+          row={row}
+          id={rowId(idBase, row.key)}
+          focused={row.key === focused}
+          selected={row.key === openKey}
+          onClick={() => click(row)}
+          onFocus={() => row.key !== focused && tree.setFocused(row.key)}
+        />
       ))}
     </ul>
   );
 }
 
-function TreeRow({ row, id, focused, selected, onClick }: { row: Row; id: string; focused: boolean; selected: boolean; onClick(): void }) {
+function TreeRow({ row, id, focused, selected, onClick, onFocus }: { row: Row; id: string; focused: boolean; selected: boolean; onClick(): void; onFocus(): void }) {
   const indent = { "--tree-level": row.level } as CSSProperties;
   if (row.kind === "status") {
     return (
-      <li id={id} role="treeitem" aria-level={row.level} aria-setsize={row.setSize} aria-posinset={row.position} tabIndex={focused ? 0 : -1} aria-disabled={row.status !== "error"} className={`files-tree-row files-tree-status files-tree-${row.status}`} style={indent} onClick={onClick}>
+      <li id={id} role="treeitem" aria-level={row.level} aria-setsize={row.setSize} aria-posinset={row.position} tabIndex={focused ? 0 : -1} aria-disabled={row.status !== "error"} className={`files-tree-row files-tree-status files-tree-${row.status}`} style={indent} onClick={onClick} onFocus={onFocus}>
         {row.status === "error" ? (
           <span role="alert">
             {row.text} <span className="files-tree-retry">Try again</span>
@@ -123,6 +131,7 @@ function TreeRow({ row, id, focused, selected, onClick }: { row: Row; id: string
       className={`files-tree-row${row.kind === "root" ? " files-tree-root" : ""}${row.kind === "entry" && row.ignored ? " files-tree-ignored" : ""}`}
       style={indent}
       onClick={onClick}
+      onFocus={onFocus}
     >
       <span className="files-tree-twisty" aria-hidden="true">
         {folder && <Chevron />}

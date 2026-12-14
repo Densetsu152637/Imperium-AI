@@ -26,6 +26,12 @@ export function FilesPanel({ model, onNewSession }: { model: FilesModel; onNewSe
   const input = useRef<HTMLInputElement>(null);
   const tree = useRef<HTMLUListElement>(null);
   const treeId = useId();
+  /** Escape in the viewer's text: the keyboard goes back to the tree's current row. */
+  const toTree = () => {
+    const row = tree.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]');
+    row?.focus();
+    return row != null;
+  };
   if (model.sessionId === null) {
     return (
       <div className="files">
@@ -53,25 +59,14 @@ export function FilesPanel({ model, onNewSession }: { model: FilesModel; onNewSe
         </Notice>
       )}
       {model.tree.rows.length > 0 && <TreeView tree={model.tree} openKey={model.openKey} onOpen={model.openFromTree} treeRef={tree} idBase={treeId} />}
-      <div
-        className="files-open"
-        onKeyDown={(event) => {
-          // Escape in the file's text (not in its search or go-to-line field) returns to the tree.
-          if (event.key !== "Escape" || event.defaultPrevented || !(event.target instanceof Element) || !event.target.closest(".cm-content")) return;
-          const row = tree.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]');
-          if (!row) return;
-          event.preventDefault();
-          event.stopPropagation();
-          row.focus();
-        }}
-      >
-        <Body model={model} focusSearch={() => input.current?.focus()} />
+      <div className="files-open">
+        <Body model={model} focusSearch={() => input.current?.focus()} toTree={toTree} />
       </div>
     </div>
   );
 }
 
-function Body({ model, focusSearch }: { model: FilesModel; focusSearch: () => void }) {
+function Body({ model, focusSearch, toTree }: { model: FilesModel; focusSearch: () => void; toTree: () => boolean }) {
   const { shown, file } = model;
   if (shown.kind === "none") {
     return (
@@ -115,12 +110,12 @@ function Body({ model, focusSearch }: { model: FilesModel; focusSearch: () => vo
           {model.refreshError} The content below is from the last read.
         </Notice>
       )}
-      <Content view={shown.view} model={model} name={name} />
+      <Content view={shown.view} model={model} name={name} toTree={toTree} />
     </>
   );
 }
 
-function Content({ view, model, name }: { view: FileView; model: FilesModel; name: string }) {
+function Content({ view, model, name, toTree }: { view: FileView; model: FilesModel; name: string; toTree: () => boolean }) {
   const file = model.file;
   if (view.kind === "text") {
     const markers = markerNotice(view.markers);
@@ -137,6 +132,7 @@ function Content({ view, model, name }: { view: FileView; model: FilesModel; nam
           label={`Contents of ${name}`}
           target={model.viewerTarget}
           onReady={model.setViewerApi}
+          onEscape={toTree}
         />
         <p className="files-status muted">
           {view.lines} {view.lines === 1 ? "line" : "lines"} · {formatBytes(view.size)} · {view.encoding}

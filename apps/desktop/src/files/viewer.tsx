@@ -47,7 +47,7 @@ function marker(code: number): HTMLElement {
 }
 
 /** The extensions that do not depend on the file. */
-function baseExtensions(label: string, language: Compartment): Extension[] {
+function baseExtensions(label: string, language: Compartment, escape: () => boolean): Extension[] {
   return [
     EditorState.readOnly.of(true),
     EditorView.editable.of(false),
@@ -58,6 +58,8 @@ function baseExtensions(label: string, language: Compartment): Extension[] {
     syntaxHighlighting(classHighlighter),
     search({ top: true }),
     keymap.of(searchKeymap),
+    // After the search keymap, so Escape closes an open search first; then it leaves the editor.
+    keymap.of([{ key: "Escape", run: escape }]),
     targetLine,
     language.of([]),
   ];
@@ -70,6 +72,7 @@ export function Viewer({
   label,
   target,
   onReady,
+  onEscape,
 }: {
   text: string;
   /** The file's name, which picks the language. */
@@ -81,6 +84,8 @@ export function Viewer({
   target: ViewerTarget | null;
   /** Called with the editor's actions when it exists, and with null when it goes. */
   onReady?: (api: ViewerApi | null) => void;
+  /** Escape in the text (no search open): true when it moved the keyboard elsewhere. */
+  onEscape?: () => boolean;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
@@ -88,11 +93,13 @@ export function Viewer({
   const first = useRef({ text, label, target });
   const ready = useRef(onReady);
   ready.current = onReady;
+  const escape = useRef(onEscape);
+  escape.current = onEscape;
 
   // The editor lives as long as the file does: the panel keys this component by path.
   useEffect(() => {
     if (!host.current) return;
-    const created = new EditorView({ parent: host.current, state: EditorState.create({ doc: first.current.text, extensions: baseExtensions(first.current.label, language.current) }) });
+    const created = new EditorView({ parent: host.current, state: EditorState.create({ doc: first.current.text, extensions: baseExtensions(first.current.label, language.current, () => escape.current?.() ?? false) }) });
     view.current = created;
     ready.current?.({ find: () => void openSearchPanel(created), goToLine: () => void gotoLine(created), focus: () => created.focus() });
     return () => {

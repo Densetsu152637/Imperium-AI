@@ -243,9 +243,15 @@ export function useFiles({ session, client, active }: { session: SessionState | 
     [open],
   );
 
-  // A file that has no text view takes no focus: the request is dropped.
+  // Enter in the tree: once the file asked for is on screen, the keyboard moves to its text. A file
+  // with no text view, or a read that failed, drops the request.
   useEffect(() => {
-    if (shown.kind === "error" || (shown.kind === "file" && shown.view.kind !== "text")) focusViewer.current = false;
+    if (!focusViewer.current || shown.kind === "none" || shown.kind === "loading") return;
+    const screen = onScreen.current;
+    const wanted = targetRef.current;
+    if (shown.kind === "file" && !(screen && wanted && screen.root === wanted.root && screen.path === wanted.path)) return;
+    focusViewer.current = false;
+    if (shown.kind === "file" && shown.view.kind === "text") viewer.current?.focus();
   }, [shown]);
 
   const search = useCallback(
@@ -324,13 +330,7 @@ export function useFiles({ session, client, active }: { session: SessionState | 
       refresh();
       tree.relist();
     }, [refresh, tree.relist]),
-    setViewerApi: useCallback((api: ViewerApi | null) => {
-      viewer.current = api;
-      if (api && focusViewer.current) {
-        focusViewer.current = false;
-        api.focus();
-      }
-    }, []),
+    setViewerApi: useCallback((api: ViewerApi | null) => void (viewer.current = api), []),
     find: useCallback(() => viewer.current?.find(), []),
     goToLine: useCallback(() => viewer.current?.goToLine(), []),
   };
