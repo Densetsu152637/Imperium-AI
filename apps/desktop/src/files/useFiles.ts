@@ -6,6 +6,7 @@
 // stays, and is read again when the connection returns.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { DaemonClient, SessionState } from "@imperium/client";
 import type { FileRoot, FilesListResult, FilesRootsResult, SessionFile, SessionFilesResult } from "@imperium/protocol";
 
@@ -18,6 +19,7 @@ import {
   splitPath,
   type FileView,
 } from "./content.ts";
+import { withAttachedDaemon } from "../daemon/userCall";
 import { hasOpenRequest, takeOpenRequest, onOpenRequest } from "./openAt.ts";
 import { nodeKey } from "./tree.ts";
 import { useTree, type TreeModel } from "./treeState.ts";
@@ -47,7 +49,7 @@ export type FilesModel = {
   /** Reading the open file again failed; the last content stays on screen. */
   refreshError: string | null;
   refreshing: boolean;
-  /** What the last copy did, said once: `Copied the path.` or a failure. */
+  /** What the last copy or reveal did, said once: `Copied the path.` or a failure. */
   copied: { ok: boolean; text: string } | null;
   /** The editor's target for a line request. */
   viewerTarget: ViewerTarget | null;
@@ -64,6 +66,10 @@ export type FilesModel = {
   refresh(): void;
   retry(): void;
   copy(kind: CopyKind): void;
+  /** Whether *Reveal in folder* can run: only in the desktop app, through its own `reveal_file`. */
+  canReveal: boolean;
+  /** Shows the open file selected in the system file manager. */
+  reveal(): void;
   /** Reads the open file and the listed folders again. */
   refreshAll(): void;
   setViewerApi(api: ViewerApi | null): void;
@@ -293,6 +299,16 @@ export function useFiles({ session, client, active }: { session: SessionState | 
     },
     [file],
   );
+  const canReveal = isTauri();
+  const reveal = useCallback(() => {
+    if (!file || !sessionId || !canReveal) return;
+    // The app checks the path against the session's folders itself (src-tauri/src/reveal.rs).
+    withAttachedDaemon(invoke)("reveal_file", { sessionId, root: file.root.index, path: file.path }).then(
+      () => setCopied(null),
+      (failure: unknown) => setCopied({ ok: false, text: `Could not reveal the file: ${failureText(failure)}` }),
+    );
+  }, [file, sessionId, canReveal]);
+
   // What a copy said is gone after a few seconds.
   useEffect(() => {
     if (!copied) return;
@@ -326,6 +342,8 @@ export function useFiles({ session, client, active }: { session: SessionState | 
     refresh,
     retry: refresh,
     copy,
+    canReveal,
+    reveal,
     refreshAll: useCallback(() => {
       refresh();
       tree.relist();

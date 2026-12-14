@@ -111,7 +111,7 @@ test("Files: closed by default, opened from the palette, read-only and highlight
   await expectAccessible(page, "files");
 });
 
-test("Files: the tree lists, expands and opens files; marks names, links and special files; Show ignored; the keyboard moves between tree and viewer", async ({ page, daemon }) => {
+test("Files: the tree lists, expands and opens files; marks names, links and special files; Show ignored; the keyboard moves between tree and viewer; Reveal in folder", async ({ page, daemon, native }) => {
   const fake = seed(daemon)
     .set("src/evil‮txt.js", { kind: "text", text: "// evil\n" })
     .set("target/debug/app.d", { kind: "text", text: "built\n" })
@@ -137,6 +137,17 @@ test("Files: the tree lists, expands and opens files; marks names, links and spe
   await item(/^main\.rs/).click();
   await expect(contents(files, "main.rs")).toContainText("let answer = 42;");
   await expect(item(/^main\.rs/)).toHaveAttribute("aria-selected", "true");
+
+  // Reveal in folder asks the app's own command for the open file by root and relative path; a refusal is said.
+  const revealed: unknown[] = [];
+  native.on("reveal_file", (args) => {
+    revealed.push(args);
+    throw new Error("the path leads outside the session's folder");
+  });
+  await files.getByRole("button", { name: "Files options" }).click();
+  await page.getByRole("menuitem", { name: "Reveal in folder" }).click();
+  await expect(files.getByRole("alert").filter({ hasText: "Could not reveal the file: the path leads outside the session's folder" })).toBeVisible();
+  expect(revealed).toEqual([expect.objectContaining({ sessionId: "s1", root: 0, path: "src/main.rs" })]);
 
   // A name with a right-to-left override shows the marker, never the reordered text.
   const evil = item(/^evil/);

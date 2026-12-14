@@ -387,8 +387,17 @@ is read again when the connection returns.
   tree is the WAI-ARIA tree pattern: Up and Down move, Right expands or moves into a folder, Left
   collapses or moves to the parent, Home and End, Enter opens a file and moves the keyboard to the
   viewer, Space opens it and stays in the tree; Escape in the viewer's text returns to the tree. The
-  open file's row is drawn selected. *Reveal in folder* (the native `reveal_file` command of the
-  plan's stage 7b) is not built yet.
+  open file's row is drawn selected.
+- **Reveal in folder.** In the ⋯ menu, for the open file, in the desktop app only. The webview
+  names the session, the root index and the relative path; the app's own `reveal_file` command
+  (`src-tauri/src/reveal.rs`, callable only from the app's own page in its own windows) refuses a
+  path with `..`, `.`, an empty part, a drive or stream, or a control character, a root the daemon
+  did not return for the session (`files.roots`, asked on the app's local socket), a missing file,
+  and a path a link takes outside the root, and asks the daemon to place the path (`files.locate`)
+  before anything is shown. Then: Windows `SHOpenFolderAndSelectItems` (`imperium_ipc::reveal`),
+  else `explorer.exe /select,"<path>"`; macOS `open -R`; Linux the FileManager1 `ShowItems` D-Bus
+  call through `dbus-send`, else the parent folder with `xdg-open`. No file is handed to an opener
+  to open and nothing goes through a shell; a refusal is said beside the file name.
 - **Viewer.** CodeMirror 6, read-only (`EditorState.readOnly` and `EditorView.editable` false), with
   line numbers, search (Ctrl+F, or *Find in file*), go to line (*Go to line*), selection and a
   language loaded on demand from `@codemirror/language-data`. The text is a document of text
@@ -409,8 +418,8 @@ is read again when the connection returns.
   finishes, when the window gains focus, and on *Refresh*; a read whose `etag` is the one on
   screen changes nothing.
 - **Menu.** The panel's ⋯ menu holds *Find in file*, *Go to line*, *Refresh* (the open file and
-  the listed folders), *Show ignored files* or *Hide ignored files*, *Copy path* and *Copy relative
-  path*; what a copy did is said beside the file name.
+  the listed folders), *Show ignored files* or *Hide ignored files*, *Copy path*, *Copy relative
+  path* and *Reveal in folder*; what a copy did is said beside the file name.
 - The panel is built in: mods cannot wrap or replace it, and it takes no modules.
 
 ## Shell

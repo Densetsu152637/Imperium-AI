@@ -1,14 +1,14 @@
 // The Files panel's header menu: what the user does with the open file and the tree. Pure, so the
 // rules (an item needs a text file, or any file) are tested without a window (test/filesView.test.ts).
 
-import { Copy, CopyCheck, Eye, EyeOff, Hash, RefreshCw, Search } from "lucide-react";
+import { Copy, CopyCheck, Eye, EyeOff, FolderSearch, Hash, RefreshCw, Search } from "lucide-react";
 
 import type { MenuItem } from "../components/Menu";
 import type { FilesModel } from "./useFiles.ts";
 
 /** The items of the panel's ⋯ menu, for the state `model` holds. */
 export function filesMenu(
-  model: Pick<FilesModel, "shown" | "file" | "connected" | "find" | "goToLine" | "refreshAll" | "copy"> & { tree: Pick<FilesModel["tree"], "showIgnored" | "setShowIgnored"> },
+  model: Pick<FilesModel, "shown" | "file" | "connected" | "find" | "goToLine" | "refreshAll" | "copy" | "canReveal" | "reveal"> & { tree: Pick<FilesModel["tree"], "showIgnored" | "setShowIgnored"> },
 ): MenuItem[] {
   const text = model.shown.kind === "file" && model.shown.view.kind === "text";
   const open = model.file !== null;
@@ -24,5 +24,12 @@ export function filesMenu(
     },
     { label: "Copy path", icon: Copy, onSelect: () => model.copy("absolute"), disabled: !open, reason: open ? undefined : "Open a file first.", separatorBefore: true },
     { label: "Copy relative path", icon: CopyCheck, onSelect: () => model.copy("relative"), disabled: !open, reason: open ? undefined : "Open a file first." },
+    {
+      label: "Reveal in folder",
+      icon: FolderSearch,
+      onSelect: model.reveal,
+      disabled: !open || !model.canReveal || !model.connected,
+      reason: !model.canReveal ? "Only in the desktop app." : !open ? "Open a file first." : model.connected ? undefined : "The daemon is away.",
+    },
   ];
 }
