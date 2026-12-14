@@ -379,7 +379,10 @@ async fn calls_that_do_not_drain_put_the_upgrade_off_for_the_cooldown_and_then_l
 
     // Not tried again after a minute, nor before the whole cooldown has passed.
     tokio::time::advance(Duration::from_secs(4 * 60)).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty(), "inside the cooldown");
+    assert!(
+        supervisor.rebalance_gpu().await.is_empty(),
+        "inside the cooldown"
+    );
     tokio::time::advance(Duration::from_secs(61)).await;
     assert_eq!(supervisor.rebalance_gpu().await.len(), 1, "after it");
 
@@ -387,7 +390,10 @@ async fn calls_that_do_not_drain_put_the_upgrade_off_for_the_cooldown_and_then_l
     tokio::time::advance(Duration::from_secs(61)).await;
     assert!(supervisor.rebalance_gpu().await.is_empty());
     tokio::time::advance(Duration::from_secs(9 * 60)).await;
-    assert!(supervisor.rebalance_gpu().await.is_empty(), "inside the doubled cooldown");
+    assert!(
+        supervisor.rebalance_gpu().await.is_empty(),
+        "inside the doubled cooldown"
+    );
     tokio::time::advance(Duration::from_secs(61)).await;
     assert_eq!(supervisor.rebalance_gpu().await.len(), 1, "after it");
     assert_eq!(log.layers(), vec![before], "the model never restarted");
@@ -472,7 +478,11 @@ async fn saved_slots_come_back_after_an_upgrade() {
     let ops = lock(&log.slot_ops).clone();
     assert_eq!(ops.len(), 2, "{ops:?}");
     assert!(ops[1].starts_with("restore a "), "{ops:?}");
-    assert_eq!(ops[0].split(' ').nth(2), ops[1].split(' ').nth(2), "the same file");
+    assert_eq!(
+        ops[0].split(' ').nth(2),
+        ops[1].split(' ').nth(2),
+        "the same file"
+    );
 }
 
 #[tokio::test]

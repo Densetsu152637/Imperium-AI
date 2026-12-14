@@ -1812,7 +1812,8 @@ impl Supervisor {
                 if let Some(entry) = state.loaded.get_mut(&id) {
                     // A model waiting to grow or to move to the GPU stays flagged: its
                     // restart picks the new settings up too.
-                    entry.stale = entry.launch.restarts_for(&now) || entry.growing || entry.promoting;
+                    entry.stale =
+                        entry.launch.restarts_for(&now) || entry.growing || entry.promoting;
                     entry.retune(&now);
                 }
             }
@@ -4375,15 +4376,16 @@ impl Supervisor {
                 .iter()
                 .filter_map(|(id, upgrade)| {
                     let entry = state.loaded.get(id)?;
-                    (entry.loaded_at == upgrade.loaded_at && entry.promoting && !entry.busy())
-                        .then(|| {
+                    (entry.loaded_at == upgrade.loaded_at && entry.promoting && !entry.busy()).then(
+                        || {
                             (
                                 id.clone(),
                                 entry.loaded_at,
                                 entry.placement,
                                 entry.pool.pool_tokens,
                             )
-                        })
+                        },
+                    )
                 })
                 .collect()
         };
@@ -4419,10 +4421,9 @@ impl Supervisor {
             let mut rebalance = lock(&self.rebalance);
             rebalance.draining.remove(&id);
             rebalance.fallback.remove(&id);
-            rebalance.not_before.insert(
-                id,
-                tokio::time::Instant::now() + REBALANCE_COOLDOWN,
-            );
+            rebalance
+                .not_before
+                .insert(id, tokio::time::Instant::now() + REBALANCE_COOLDOWN);
             cancelled = true;
         }
         if cancelled {
