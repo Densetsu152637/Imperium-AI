@@ -493,16 +493,53 @@ model: inherit              # or a model id or <endpoint>:<model>; left out: nor
 You review code. Report only problems you can point to ...
 ```
 
+- **Harness profiles.** A file may also set `harness`: `native`, or `ratio:` and a package
+  (`ratio:user:consul`, `ratio:std:default`) or a `.ratio` file, which makes it a harness
+  profile `--harness <name>`, `session.create`'s `harness` and `set_harness` can name (RatioHost
+  stage 4). `harness_settings` is a table of short text values (identifier keys, each value at
+  most 4 KiB, a file over that is skipped when it loads) merged into
+  `[harness.settings."<package>"]` for that agent only, and only for a profile of your own
+  `<config>/agents/` or a built-in one; a plugin's or project's is ignored with a notice. The
+  built-in profiles are named after the packages Imperium ships (`emperor`, `consul`, `aedile`,
+  `apparitor`, `quaestor`), each `harness: ratio:user:<name>`; a file of yours of the same name
+  that sets a `harness` replaces one, and one that does not (a plain subagent) cannot: those names
+  are reserved, so it never turns `--harness consul` into a native run. A selected profile's
+  `model`, `tools` and body apply to the session's root as they do to a subagent
+  ([03](03-agent-engine.md#ratio-harness-selection-implemented)). For example:
+
+  ```markdown
+  ---
+  name: careful-consul
+  description: Consul with two methods.
+  harness: ratio:user:consul
+  harness_settings:
+    methods: "warrant,defeater"
+  ---
+  ```
+
 - **Fields.** `name` (required, kebab-case) and `description` (required: when to use it) must be
   set, and the body must not be empty, or the file is skipped with a notice. `tools` is a comma
-  list or a YAML list; `model` is a model id or spec, or `inherit`. Any other key (`color`,
-  `skills`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
+  list or a YAML list; `model` is a model id or spec, or `inherit`; `skills` is a comma list or a
+  YAML list of skill names, each loaded through the skill loader when the agent starts (see
+  below). Any other key (`color`, `hooks`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
   these files use (plain, quoted and block scalars, block and inline lists); malformed YAML skips
   the file with a notice.
 - **Sources, lowest precedence first, by name:** plugins' `agents/`, the user's
   `<config>/agents/`, the project's `.claude/agents/`, the project's `.imperium/agents/` (a
   later source replaces an earlier agent of the same name; two files of one folder with one name
   keep the first by path). Files are found up to three folders deep, `.md` only, at most 64 KiB.
+- **Workflow packs' agents are namespaced.** A pack's `agents/` folder (origin `pack:<name>`,
+  lowest precedence of all) is an agent source whose agents are named like its skills: with the
+  manifest's `skills_prefix` they are `<prefix>:<name>` (Imperium Doctrine's 14 agents:
+  `doctrine:critic`, `doctrine:implementer`, ...). `spawn_agent` accepts the full name, and the
+  bare name while exactly one agent has it: a user's or project's `critic` wins `critic` and
+  leaves `doctrine:critic` reachable by its full name; a bare name shared by several namespaced
+  agents finds none. The root's index lists full names. A pack without a prefix has bare names.
+- **`skills` are preloaded.** Each skill an agent file lists is loaded when the session loads
+  the agent (a pack's skills through the pack's skill loader, served as the `leaf` role is
+  served, so what is for the root agent only is refused) and its text follows the file's body
+  under `## Preloaded skill: <name>`, so it is in the agent's first request. A skill that cannot
+  be loaded is left out with a notice.
 - **Project files are repository content.** A project's agent files are read only when the
   project is in `mcp.trusted_projects`, the same trust that starts a project's `.mcp.json`
   servers ([10](10-configuration.md)); otherwise one notice per folder says how many files
@@ -998,17 +1035,19 @@ headers = { Authorization = "Bearer ${secret:hook-token}" }
 
 ### Hook payloads
 
-Every hook gets a JSON object with `hook_event` (the Imperium name) and the fields below;
+Every hook gets a JSON object with `hook_event` (the Imperium name) and the fields below.
+`harness` is what the root agent runs: `native`, or the qualified name of the pinned Ratio
+package (`user:consul`); the tool events do not carry it yet;
 tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 `permission.requested` by tool.
 
 | Event | Fields |
 | --- | --- |
-| `session.start` | `session_id`, `project_dir` |
-| `session.end` | `session_id`, `reason` (`closed`: every handle was dropped, or `stopped`) |
+| `session.start` | `session_id`, `project_dir`, `harness` |
+| `session.end` | `session_id`, `reason` (`closed`: every handle was dropped, or `stopped`), `harness` |
 | `prompt.submit` | `prompt` (can block) |
-| `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks) |
-| `turn.end` | `session_id` (after the turn's messages are saved) |
+| `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks), `harness` |
+| `turn.end` | `session_id` (after the turn's messages are saved), `harness` |
 | `tool.before` | `tool_input` (can block); `agent_id` and `agent_type` when a subagent makes the call, neither for the main agent, as in Claude Code |
 | `tool.after` | `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result); `agent_id` and `agent_type` as for `tool.before` |
 | `permission.requested` | `tool`, `summary` (the request is shown to the user at the same time); `agent_id` and `agent_type` as for `tool.before` |

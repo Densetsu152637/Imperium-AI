@@ -126,6 +126,47 @@ expect "an edit of a watched file" true "$(presence "$(git rev-parse HEAD~1)")"
 expect "an unreadable base" true "$(presence deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
 expect "no base" true "$(presence "")"
 
+# The server image job: it needs deploy/server/Dockerfile, and a change must touch what the image is
+# built from.
+server() {
+  local out
+  out="$(mktemp)"
+  DIFF_BASE="$1" GITHUB_OUTPUT="$out" bash "$detect"
+  sed -n 's/^server=//p' "$out"
+  rm -f "$out"
+}
+expect "no server image files" false "$(server "")"
+mkdir -p deploy/server
+printf 'FROM scratch
+' > deploy/server/Dockerfile
+git add -A
+git commit -qm "server image"
+expect "the server image files, no base" true "$(server "")"
+expect "the server image files added" true "$(server "$(git rev-parse HEAD~1)")"
+before="$(git rev-parse HEAD)"
+printf 'more
+' >> docs/notes.md
+git commit -qam "docs again"
+expect "an unrelated edit skips the server job" false "$(server "$before")"
+before="$(git rev-parse HEAD)"
+printf 'x
+' >> deploy/server/Dockerfile
+git commit -qam "dockerfile"
+expect "an edit in deploy/server" true "$(server "$before")"
+before="$(git rev-parse HEAD)"
+printf 'pub fn more() {}
+' >> crates/imperium-core/src/moved.rs
+git commit -qam "crate"
+expect "a crate edit" true "$(server "$before")"
+before="$(git rev-parse HEAD)"
+mkdir -p runtimes
+printf 'LLAMA_CPP_REF=b2
+' > runtimes/llama-cpp.env
+git add -A
+git commit -qm "pin"
+expect "a llama.cpp pin edit" true "$(server "$before")"
+expect "an unreadable base runs the server job" true "$(server deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
+
 # The sidecar outputs: each job runs only when its own sidecar exists.
 output() {
   local out

@@ -240,4 +240,17 @@
     background: Highlight;
     opacity: 1;
   }
+
+  /* ---- Files: the line a request named and the markers keep an edge and keep their shape ---- */
+  .files-viewer .files-target-line {
+    box-shadow: none;
+    border-inline-start: calc(3 * var(--px)) solid Highlight;
+  }
+
+  .files-viewer .files-marker {
+    forced-color-adjust: none;
+    color: CanvasText;
+    background: Canvas;
+    border-color: CanvasText;
+  }
 }

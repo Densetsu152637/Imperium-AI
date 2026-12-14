@@ -63,6 +63,12 @@
   text-overflow: ellipsis;
 }
 
+.row-menu-reason {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}
+
 .row-menu-item .lucide,
 .row-menu-spacer {
   width: var(--icon);
@@ -98,7 +104,7 @@
 
 .row-menu-item[aria-disabled="true"],
 .select-option[aria-disabled="true"] {
-  opacity: 0.45;
+  opacity: var(--opacity-disabled);
   cursor: default;
 }
 
@@ -112,7 +118,7 @@
 }
 
 .select-option.dimmed {
-  opacity: 0.6;
+  opacity: var(--opacity-rest);
 }
 
 .select-group {
@@ -388,7 +394,7 @@
 }
 
 .settings-nav-item.dimmed {
-  opacity: 0.55;
+  opacity: var(--opacity-disabled);
 }
 
 .settings-nav-empty {

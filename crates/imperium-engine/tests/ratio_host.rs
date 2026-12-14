@@ -1568,7 +1568,7 @@ fn the_store_journal_restores_what_it_held_and_nothing_once_tampered() {
     assert_eq!(notice.as_deref(), Some(DISCARDED));
 }
 
-// ---- token counts and tapes (Ratio v0.6.0, HOST_API 4) ----
+// ---- token counts and tapes (Ratio v0.7.0, HOST_API 5) ----
 
 /// A model endpoint with a tokenizer that counts words.
 struct Counting;
@@ -1665,7 +1665,7 @@ fn a_count_for_another_model_is_only_an_estimate() {
     assert_eq!(unknown.method, CountMethod::Estimated);
 }
 
-/// Ratio v0.6.0 reads tape version 6 only: a version 3 tape is refused, with the versions named.
+/// Ratio v0.7.0 reads tape versions 8 and 9 only: a version 3 tape is refused, with the versions named.
 #[test]
 fn a_tape_of_an_older_version_is_refused() {
     let rt = runtime();
@@ -1701,7 +1701,43 @@ fn a_tape_of_an_older_version_is_refused() {
     ))
     .expect_err("the old tape is refused");
     assert!(refused.contains("the tape was refused"), "{refused}");
-    assert!(refused.contains("reads version 6"), "{refused}");
+    assert!(refused.contains("reads versions [8, 9]"), "{refused}");
+}
+
+/// RatioHost stage 4: a labelled value the host shows (an event's argument) leaves it only as
+/// `[secret: <digest>]` under the session's `k_redact`, the same digest for the same value
+/// and another under another session's key; an unlabelled one is shown as it is.
+#[test]
+fn a_labelled_event_argument_is_shown_by_its_k_redact_digest() {
+    let rt = runtime();
+    let shown = |key: [u8; 32]| {
+        let mut config = HostConfig::new(rt.handle().clone(), Scope::session());
+        config.redact_key = Some(key);
+        let host = RatioHost::new(config);
+        let secret = Value::text("hunter2").with_labels(Labels::source(0));
+        let event = ratio::host::RatioEvent {
+            builtin: Arc::from("log.info"),
+            key: effect(&CancelToken::new()).key,
+            args: vec![
+                (Arc::from("plain"), Value::text("visible")),
+                (Arc::from("pw"), secret),
+            ],
+            secret: true,
+        };
+        host.emit(&root_frame(&Scope::session()), event)
+            .expect("a log takes a labelled value, redacted");
+        host.events().join("\n")
+    };
+    let key = Keys::derive(&[3; 32]).redact();
+    let first = shown(key);
+    assert!(!first.contains("hunter2"), "{first}");
+    assert!(first.contains("plain=visible"), "{first}");
+    let digest = imperium_engine::ratio::redacted(&key, "hunter2");
+    assert!(digest.starts_with("[secret: ") && digest.len() == "[secret: ]".len() + 64);
+    assert!(first.contains(&format!("pw={digest}")), "{first}");
+    assert_eq!(shown(key), first, "the same value, the same digest");
+    let other = shown(Keys::derive(&[4; 32]).redact());
+    assert_ne!(other, first, "another session's key, another digest");
 }
 
 // ---- dispatch ----

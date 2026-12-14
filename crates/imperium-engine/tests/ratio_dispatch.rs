@@ -176,6 +176,7 @@ async fn run(case: &Case, harness: bool) -> Seen {
                 journal: Arc::new(MemoryJournal::default()),
                 tape: None,
                 store: Arc::default(),
+                limits: ratio::Limits::default(),
             })
         }),
         ..SessionOptions::default()

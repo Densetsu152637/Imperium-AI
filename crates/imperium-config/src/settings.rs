@@ -37,6 +37,21 @@ store = "auto"
 # The folder `store = "directory"` reads: the secret named `x` is the file `<directory>/x`.
 directory = "/run/secrets"
 
+[remote.tls]
+# The remote TLS listener (docs/02-architecture.md#remote-tls-listener): serves JSON-RPC on
+# `/rpc` over TLS 1.3 to clients holding the remote token. Off unless `listen` is set, such as
+# "127.0.0.1:7443". Every key here is read only from your own config.toml and the environment.
+# listen = "127.0.0.1:7443"
+# Allows a `listen` address other computers can reach (the server image's compose override
+# sets it, because the container's own interface is not the host's).
+allow_non_loopback = false
+# The secret holding the token clients present: at least 32 bytes, or the listener stays off.
+token_secret = "imperium-remote-token"
+# The secrets holding an operator's PEM certificate (chain) and key. Without both, the daemon
+# makes a P-256 key and a self-signed certificate under `<data>/tls/` and keeps them.
+cert_secret = "imperium-tls-cert"
+key_secret = "imperium-tls-key"
+
 [api.openai_compatible]
 # Serve the local models (and the hosted ones listed in `expose`) to other tools as an
 # OpenAI-compatible API on `bind`:`port`. Off by default.
@@ -186,6 +201,9 @@ pub struct Settings {
     pub voice: VoiceSettings,
     #[serde(default)]
     pub phone: PhoneSettings,
+    /// `[remote.tls]`: the remote TLS listener (see docs/02).
+    #[serde(default)]
+    pub remote: RemoteSettings,
     /// `[api.openai_compatible]`: the local API server for other tools (see docs/04).
     #[serde(default)]
     pub api: ApiSettings,
@@ -872,8 +890,24 @@ pub struct HarnessSettings {
     pub tool_loading: HarnessMode,
     /// Tag the material each unit of work (a plan step, a finished subagent task) loads, so it
     /// can leave the conversation when the unit ends. `auto` is on for an agent whose own model
-    /// runs on this machine. Off by default; with it off the conversation is unchanged.
+    /// runs on this machine, never for a knowledge agent. Off by default; with it off the
+    /// conversation is unchanged. A project's files cannot set it (they ignore every
+    /// `[harness]` key); an agent may only lower it (see [`HarnessSettings::narrows`]).
     pub task_scope: HarnessMode,
+    /// Most tokens a scope's summary may take once the scope is ejected. A project's files
+    /// cannot set it (they ignore every `[harness]` key); an agent may only lower it.
+    pub task_scope_summary_tokens: u32,
+    /// A scope whose results are smaller than this many tokens is not ejected: a summary would
+    /// save little. A project's files cannot set it; an agent may only raise it (fewer scopes
+    /// leave).
+    pub task_scope_min_tokens: u32,
+    /// Most MiB the scope store may take in all, for one session: it bounds what leaves the
+    /// session. A project's files cannot set it; an agent may only lower it.
+    pub task_scope_store_mib: u32,
+    /// Most MiB one scope may take in the store; a scope past it is not ejected.
+    /// [`HarnessSettings::task_scope_per_scope_bytes`] never reports more than the whole store.
+    /// A project's files cannot set it; an agent may only lower it.
+    pub task_scope_max_mib: u32,
     /// Save a tool result too large for the conversation to a file in the session's results
     /// folder and show the agent a preview and the path (docs/03-agent-engine.md#large-tool-results).
     pub result_spill: bool,
@@ -926,9 +960,13 @@ pub struct HarnessSettings {
     pub script_code_chars: u32,
     /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
     /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
-    /// configuration only. The rest of `[harness]` is the
-    /// aids above; `select` and `offered` join them when harness selection lands.
+    /// configuration only.
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// The harness new sessions run: `native` (or unset), a harness profile, a package name or
+    /// the absolute path of a `.ratio` file. Needs `ratio.enabled`; the user's own to set.
+    pub select: Option<String>,
+    /// The packages a model may name (patterns such as `std:*`), the user's own to set.
+    pub offered: Vec<String>,
 }
 
 impl Default for HarnessSettings {
@@ -946,6 +984,10 @@ impl Default for HarnessSettings {
             clarify_below: 0.7,
             tool_loading: HarnessMode::Off,
             task_scope: HarnessMode::Off,
+            task_scope_summary_tokens: 300,
+            task_scope_min_tokens: 1_500,
+            task_scope_store_mib: 512,
+            task_scope_max_mib: 64,
             result_spill: true,
             result_spill_min_chars: 4000,
             adaptive_effort: false,
@@ -963,7 +1005,70 @@ impl Default for HarnessSettings {
             script_output_chars: 6000,
             script_code_chars: 20_000,
             settings: BTreeMap::new(),
+            select: None,
+            offered: vec!["std:*".into()],
         }
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+impl HarnessSettings {
+    /// Whether setting `key` to `value` (null: back to the default) only narrows what the
+    /// task-scope settings let leave the session, so an agent may do it: `task_scope` no higher
+    /// than now (`off` < `auto` < `on`), the summary size and the two store sizes no higher,
+    /// the smallest scope to eject no lower. Any other key, or a value of another kind, is
+    /// not a narrowing.
+    pub fn narrows(&self, key: &str, value: &serde_json::Value) -> bool {
+        let defaults = HarnessSettings::default();
+        let number = |default: u32| -> Option<u32> {
+            match value {
+                serde_json::Value::Null => Some(default),
+                other => other.as_u64().and_then(|n| u32::try_from(n).ok()),
+            }
+        };
+        let rank = |mode: HarnessMode| match mode {
+            HarnessMode::Off => 0,
+            HarnessMode::Auto => 1,
+            HarnessMode::On => 2,
+        };
+        match key {
+            "harness.task_scope" => {
+                let new = match value {
+                    serde_json::Value::Null => Some(defaults.task_scope),
+                    serde_json::Value::String(text) => match text.as_str() {
+                        "off" => Some(HarnessMode::Off),
+                        "auto" => Some(HarnessMode::Auto),
+                        "on" => Some(HarnessMode::On),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                new.is_some_and(|new| rank(new) <= rank(self.task_scope))
+            }
+            "harness.task_scope_summary_tokens" => number(defaults.task_scope_summary_tokens)
+                .is_some_and(|new| new <= self.task_scope_summary_tokens),
+            "harness.task_scope_store_mib" => number(defaults.task_scope_store_mib)
+                .is_some_and(|new| new <= self.task_scope_store_mib),
+            "harness.task_scope_max_mib" => number(defaults.task_scope_max_mib)
+                .is_some_and(|new| new <= self.task_scope_max_mib),
+            "harness.task_scope_min_tokens" => number(defaults.task_scope_min_tokens)
+                .is_some_and(|new| new >= self.task_scope_min_tokens),
+            _ => false,
+        }
+    }
+
+    /// Most bytes the scope store may take for one session.
+    pub fn task_scope_store_bytes(&self) -> u64 {
+        u64::from(self.task_scope_store_mib) * MIB
+    }
+
+    /// Most bytes one scope may take in the store: `task_scope_max_mib`, never above the whole
+    /// store.
+    pub fn task_scope_per_scope_bytes(&self) -> u64 {
+        u64::from(self.task_scope_max_mib)
+            .min(u64::from(self.task_scope_store_mib))
+            .saturating_mul(MIB)
     }
 }
 
@@ -1008,12 +1113,163 @@ impl Default for AttachmentSettings {
 
 /// `[ratio]`: Ratio harnesses. Every key is the user's to set:
 /// an environment's `.imperium/config.toml` can only narrow it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RatioSettings {
     /// Whether a non-native harness may run at all, headless runs included. Off by default
     /// until RatioHost's security review.
     pub enabled: bool,
+    /// What happens at a package's trust sites (Ratio chapter 03): `allow`, `ask` or `deny`.
+    pub trust: RatioTrust,
+    /// Project folders whose `.imperium/harnesses/` are loaded (project packages arrive in a
+    /// later RatioHost stage; the list is read now so an environment cannot set it).
+    pub trusted_projects: Vec<PathBuf>,
+    /// Secrecy labels (Ratio chapter 03), opt-in.
+    pub secrets: RatioSecrets,
+    /// Path globs whose contents are secret.
+    pub secret_paths: Vec<String>,
+    /// Command prefixes whose output is secret.
+    pub secret_commands: Vec<String>,
+    /// `debug`, `info`, `warn` or `error`.
+    pub log_level: String,
+    /// The interpreter's limits for one turn of a harness.
+    pub limits: RatioLimits,
+    /// Packages a model writes during a session (Ratio chapter 07).
+    pub authored: RatioAuthored,
+    /// Most live harness positions streamed to a client per second (at most 60).
+    pub live_view_rate: u32,
+}
+
+impl Default for RatioSettings {
+    fn default() -> Self {
+        RatioSettings {
+            enabled: false,
+            trust: RatioTrust::Ask,
+            trusted_projects: Vec::new(),
+            secrets: RatioSecrets::default(),
+            secret_paths: Vec::new(),
+            secret_commands: Vec::new(),
+            log_level: "info".into(),
+            limits: RatioLimits::default(),
+            authored: RatioAuthored::default(),
+            live_view_rate: 10,
+        }
+    }
+}
+
+/// `ratio.trust`: what a trust site does, from the loosest to the strictest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RatioTrust {
+    Allow,
+    #[default]
+    Ask,
+    Deny,
+}
+
+impl RatioTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RatioTrust::Allow => "allow",
+            RatioTrust::Ask => "ask",
+            RatioTrust::Deny => "deny",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<RatioTrust> {
+        match text {
+            "allow" => Some(RatioTrust::Allow),
+            "ask" => Some(RatioTrust::Ask),
+            "deny" => Some(RatioTrust::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// `ratio.secrets`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioSecrets {
+    pub enabled: bool,
+}
+
+/// `ratio.limits`: an interpreter's limits for one turn (Ratio chapter 08). An environment can
+/// only lower each one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioLimits {
+    pub steps: u64,
+    pub heap_mb: u64,
+    pub call_depth: u64,
+    pub depth: u64,
+    pub width: u64,
+    pub tool_calls: u64,
+    pub min_reply_tokens: u64,
+}
+
+impl Default for RatioLimits {
+    fn default() -> Self {
+        RatioLimits {
+            steps: 5_000_000,
+            heap_mb: 64,
+            call_depth: 512,
+            depth: 8,
+            width: 16,
+            tool_calls: 500,
+            min_reply_tokens: 256,
+        }
+    }
+}
+
+impl RatioLimits {
+    /// Every limit by its key, for narrowing leaf by leaf.
+    pub fn entries_mut(&mut self) -> [(&'static str, &mut u64); 7] {
+        [
+            ("steps", &mut self.steps),
+            ("heap_mb", &mut self.heap_mb),
+            ("call_depth", &mut self.call_depth),
+            ("depth", &mut self.depth),
+            ("width", &mut self.width),
+            ("tool_calls", &mut self.tool_calls),
+            ("min_reply_tokens", &mut self.min_reply_tokens),
+        ]
+    }
+}
+
+/// `ratio.authored`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioAuthored {
+    pub enabled: bool,
+    pub contained_budget: RatioContainedBudget,
+}
+
+impl Default for RatioAuthored {
+    fn default() -> Self {
+        RatioAuthored {
+            enabled: true,
+            contained_budget: RatioContainedBudget::default(),
+        }
+    }
+}
+
+/// `ratio.authored.contained_budget`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioContainedBudget {
+    pub tokens: u64,
+    pub model_calls: u64,
+    pub wall_s: u64,
+}
+
+impl Default for RatioContainedBudget {
+    fn default() -> Self {
+        RatioContainedBudget {
+            tokens: 50_000,
+            model_calls: 20,
+            wall_s: 120,
+        }
+    }
 }
 
 /// `[sessions]`: how sessions are started, and when they are archived on their own (see
@@ -1506,6 +1762,65 @@ pub struct PhoneSettings {
     /// fingerprint first.
     #[serde(default)]
     pub allow_lan: bool,
+}
+
+/// `[remote]`: how clients on other computers reach the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub tls: RemoteTlsSettings,
+}
+
+/// `[remote.tls]`: the remote TLS listener (docs/02-architecture.md#remote-tls-listener). Off
+/// unless `listen` is set. Read only from the user's own `config.toml` and the environment.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RemoteTlsSettings {
+    /// The address to listen on (`ip:port`); unset, the listener is off. Refused unless it is a
+    /// loopback address or `allow_non_loopback` is set.
+    pub listen: Option<String>,
+    /// Allows a `listen` address that is not loopback.
+    pub allow_non_loopback: bool,
+    /// The secret holding the token a client presents; one shorter than 32 bytes is refused.
+    pub token_secret: SecretName,
+    /// The secret holding the operator's PEM certificate (with its chain).
+    pub cert_secret: SecretName,
+    /// The secret holding the operator's PEM private key.
+    pub key_secret: SecretName,
+}
+
+/// What the daemon records when it starts the remote TLS listener, for `imperium server info`:
+/// where it listens and the pin clients are given. Nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteTlsInfo {
+    pub address: String,
+    /// `sha256/<base64>` of the certificate's SubjectPublicKeyInfo.
+    pub pin: String,
+    /// The daemon that wrote it.
+    pub pid: u32,
+}
+
+impl RemoteTlsInfo {
+    /// The file it is kept in under the data folder, beside a generated certificate.
+    pub fn file(data_dir: &Path) -> PathBuf {
+        data_dir.join("tls").join("listener.json")
+    }
+}
+
+/// The default name of the remote listener's token secret.
+pub const REMOTE_TOKEN_SECRET: &str = "imperium-remote-token";
+
+impl Default for RemoteTlsSettings {
+    fn default() -> Self {
+        let name = |name: &str| name.parse().expect("a valid, unreserved secret name");
+        RemoteTlsSettings {
+            listen: None,
+            allow_non_loopback: false,
+            token_secret: name(REMOTE_TOKEN_SECRET),
+            cert_secret: name("imperium-tls-cert"),
+            key_secret: name("imperium-tls-key"),
+        }
+    }
 }
 
 /// Servers the daemon offers to other programs, beside its JSON-RPC socket.
@@ -3410,4 +3725,74 @@ fn default_endpoint_kind() -> String {
 pub struct SecretRef {
     #[serde(deserialize_with = "crate::secrets::deserialize_stored")]
     pub secret: SecretName,
+}
+
+#[cfg(test)]
+mod task_scope_tests {
+    use super::*;
+
+    #[test]
+    fn task_scope_sizes_default_to_the_engine_constants() {
+        let harness = HarnessSettings::default();
+        assert_eq!(harness.task_scope, HarnessMode::Off);
+        assert_eq!(harness.task_scope_summary_tokens, 300);
+        assert_eq!(harness.task_scope_min_tokens, 1_500);
+        assert_eq!(harness.task_scope_store_bytes(), 512 * MIB);
+        assert_eq!(harness.task_scope_per_scope_bytes(), 64 * MIB);
+    }
+
+    #[test]
+    fn a_file_without_the_new_keys_loads_with_their_defaults() {
+        let harness: HarnessSettings = toml::from_str(
+            "task_scope = \"auto\"
+clarify = \"off\"
+unknown_key = 1",
+        )
+        .unwrap();
+        assert_eq!(harness.task_scope, HarnessMode::Auto);
+        assert_eq!(harness.clarify, HarnessMode::Off);
+        assert_eq!(harness.task_scope_summary_tokens, 300);
+        assert_eq!(harness.task_scope_store_mib, 512);
+    }
+
+    #[test]
+    fn the_sizes_round_trip_and_a_scope_never_outgrows_the_store() {
+        let harness: HarnessSettings = toml::from_str(
+            "task_scope_summary_tokens = 150
+task_scope_min_tokens = 800
+             task_scope_store_mib = 32
+task_scope_max_mib = 128",
+        )
+        .unwrap();
+        assert_eq!(harness.task_scope_summary_tokens, 150);
+        assert_eq!(harness.task_scope_min_tokens, 800);
+        assert_eq!(harness.task_scope_per_scope_bytes(), 32 * MIB);
+        let again: HarnessSettings = toml::from_str(&toml::to_string(&harness).unwrap()).unwrap();
+        assert_eq!(again, harness);
+    }
+
+    #[test]
+    fn an_agent_may_only_narrow_what_task_scopes_let_leave() {
+        use serde_json::json;
+        let mut harness = HarnessSettings {
+            task_scope: HarnessMode::Auto,
+            ..HarnessSettings::default()
+        };
+        assert!(harness.narrows("harness.task_scope", &json!("off")));
+        assert!(harness.narrows("harness.task_scope", &json!("auto")));
+        assert!(!harness.narrows("harness.task_scope", &json!("on")));
+        assert!(!harness.narrows("harness.task_scope", &json!(true)));
+        assert!(harness.narrows("harness.task_scope", &json!(null)));
+        harness.task_scope = HarnessMode::Off;
+        assert!(!harness.narrows("harness.task_scope", &json!("auto")));
+        assert!(harness.narrows("harness.task_scope_summary_tokens", &json!(100)));
+        assert!(!harness.narrows("harness.task_scope_summary_tokens", &json!(301)));
+        assert!(harness.narrows("harness.task_scope_store_mib", &json!(512)));
+        assert!(!harness.narrows("harness.task_scope_store_mib", &json!(513)));
+        assert!(!harness.narrows("harness.task_scope_max_mib", &json!(65)));
+        assert!(harness.narrows("harness.task_scope_min_tokens", &json!(3000)));
+        assert!(!harness.narrows("harness.task_scope_min_tokens", &json!(100)));
+        assert!(!harness.narrows("harness.task_scope_min_tokens", &json!("x")));
+        assert!(!harness.narrows("harness.clarify", &json!("off")));
+    }
 }

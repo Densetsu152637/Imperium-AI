@@ -33,6 +33,10 @@ const INDEX_CHARS: usize = 200;
 const INDEX_LIMIT: usize = 40;
 /// How deep below an `agents/` folder files are looked for.
 const MAX_DEPTH: usize = 3;
+/// Longest `harness_settings` value: what `meta.setting` answers at most (RatioHost D8).
+pub const MAX_HARNESS_SETTING_BYTES: usize = 4096;
+/// Where the built-in profiles come from ([`builtin_profiles`]).
+pub const BUILTIN_ORIGIN: &str = "builtin";
 
 /// One named subagent, as its file defines it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,12 +54,74 @@ pub struct AgentDef {
     /// A model id or spec, or `inherit` (the delegating agent's model); `None`: the delegation's
     /// ordinary routing.
     pub model: Option<String>,
+    /// Skills the agent starts with, as the file lists them under `skills` (a full name such as
+    /// `doctrine:coding`, or a bare one). The engine loads each through the skill loader when
+    /// the agent starts, so its text is in the agent's first request.
+    pub skills: Vec<String>,
+    /// The namespace of a pack's agents (the pack's `skills_prefix`): the agent is
+    /// `<namespace>:<name>`. `None` for every other source, whose agents are bare.
+    pub namespace: Option<String>,
     /// The agent's instructions: the file's body.
     pub prompt: String,
-    /// Where it came from: `plugin:<name>`, `user`, or `project`.
+    /// `harness`: the loop the agent runs, `native` or `ratio:<package>` (a harness profile,
+    /// RatioHost D8); `None`: native.
+    pub harness: Option<String>,
+    /// `harness_settings`: short text values merged into `[harness.settings."<package>"]` for
+    /// this agent, and only when the profile is the user's own or built in.
+    pub harness_settings: BTreeMap<String, String>,
+    /// Where it came from: `plugin:<name>`, `user`, `project` or `builtin`.
     pub origin: String,
     /// The file.
     pub path: PathBuf,
+}
+
+impl AgentDef {
+    /// `<namespace>:<name>` for a pack's agent, else the bare name.
+    pub fn full_name(&self) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{namespace}:{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+impl AgentDef {
+    /// Appends the text of each skill the file lists to the agent's instructions, loaded with
+    /// `load` (the skill loader: a skill's name to its text), so the agent starts with them. A
+    /// skill that cannot be loaded is left out and reported in the returned notes.
+    pub fn preload_skills(&mut self, load: &dyn Fn(&str) -> Result<String, String>) -> Vec<String> {
+        let mut notes = Vec::new();
+        for skill in self.skills.clone() {
+            match load(&skill) {
+                Ok(text) => self
+                    .prompt
+                    .push_str(&format!("
+
+## Preloaded skill: {skill}
+
+{text}")),
+                Err(error) => notes.push(format!(
+                    "the agent {}: the skill {skill} could not be preloaded ({error}), so it was                      left out",
+                    self.full_name()
+                )),
+            }
+        }
+        notes
+    }
+}
+
+/// The agent `name` names among `agents`: the full name first (so a user's `critic` and a
+/// pack's `doctrine:critic` are each reached by their own), then a bare name that exactly one
+/// agent has. A bare name several namespaced agents share finds none: use a full name.
+pub fn find<'a>(agents: &'a [AgentDef], name: &str) -> Option<&'a AgentDef> {
+    if let Some(agent) = agents.iter().find(|agent| agent.full_name() == name) {
+        return Some(agent);
+    }
+    let mut bare = agents.iter().filter(|agent| agent.name == name);
+    match (bare.next(), bare.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
 }
 
 /// An `agents/` folder to read.
@@ -63,6 +129,8 @@ pub struct AgentDef {
 pub struct AgentFolder {
     pub dir: PathBuf,
     pub origin: String,
+    /// The namespace of its agents (a pack's `skills_prefix`).
+    pub namespace: Option<String>,
 }
 
 impl AgentFolder {
@@ -70,22 +138,38 @@ impl AgentFolder {
         AgentFolder {
             dir,
             origin: origin.into(),
+            namespace: None,
+        }
+    }
+
+    /// A pack's `agents/` folder (origin `pack:<name>`): its agents are `<prefix>:<name>` when
+    /// the pack has a prefix, as its skills are.
+    pub fn pack(dir: PathBuf, pack_name: &str, prefix: Option<&str>) -> Self {
+        AgentFolder {
+            dir,
+            origin: format!("pack:{pack_name}"),
+            namespace: prefix
+                .map(str::trim)
+                .filter(|prefix| !prefix.is_empty())
+                .map(str::to_string),
         }
     }
 }
 
-/// A front matter value: text, or a list of text.
+/// A front matter value: text, a list of text, or (for `harness_settings` only) a table of
+/// text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
     Text(String),
     List(Vec<String>),
+    Map(Vec<(String, String)>),
 }
 
 /// The fields of a front matter, in file order.
 type Fields = Vec<(String, Value)>;
 
-/// Reads agent files from `folders`, lowest precedence first: an agent of the same name in a
-/// later folder replaces an earlier one. Returns the agents by name, and what to tell the user
+/// Reads agent files from `folders`, lowest precedence first: an agent of the same full name in
+/// a later folder replaces an earlier one. Returns the agents by name, and what to tell the user
 /// (a file that could not be used, and the keys it has that are ignored).
 pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
     let mut agents: BTreeMap<String, AgentDef> = BTreeMap::new();
@@ -99,20 +183,22 @@ pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
         for file in files {
             let (agent, mut found) = read_file(&file, &folder.origin);
             notices.append(&mut found);
-            let Some(agent) = agent else {
+            let Some(mut agent) = agent else {
                 continue;
             };
-            if let Some(first) = here.get(&agent.name) {
+            agent.namespace = folder.namespace.clone();
+            let full = agent.full_name();
+            if let Some(first) = here.get(&full) {
                 notices.push(format!(
                     "{}: the agent {} is already defined by {}, so this file was ignored",
                     file.display(),
-                    agent.name,
+                    full,
                     first.display()
                 ));
                 continue;
             }
-            here.insert(agent.name.clone(), file);
-            agents.insert(agent.name.clone(), agent);
+            here.insert(full.clone(), file);
+            agents.insert(full, agent);
         }
     }
     (agents.into_values().collect(), notices)
@@ -219,15 +305,34 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
     let mut description = None;
     let mut tools = None;
     let mut model = None;
+    let mut skills = Vec::new();
+    let mut harness = None;
+    let mut harness_settings = BTreeMap::new();
     for (key, value) in fields {
         match key.as_str() {
             "name" => name = Some(scalar(&key, value)?),
             "description" => description = Some(scalar(&key, value)?),
             "model" => model = Some(scalar(&key, value)?),
+            "skills" => {
+                let items: Vec<String> = match value {
+                    Value::Text(text) => text.split(',').map(str::to_string).collect(),
+                    Value::List(items) => items,
+                    Value::Map(_) => return Err("skills must be text or a list".into()),
+                };
+                for item in items {
+                    let item = item.trim().to_string();
+                    if !item.is_empty() && !skills.contains(&item) {
+                        skills.push(item);
+                    }
+                }
+            }
+            "harness" => harness = Some(harness_field(scalar(&key, value)?)?),
+            "harness_settings" => harness_settings = settings_field(value)?,
             "tools" => {
                 let items: Vec<String> = match value {
                     Value::Text(text) => text.split(',').map(str::to_string).collect(),
                     Value::List(items) => items,
+                    Value::Map(_) => return Err("tools must be text or a list".into()),
                 };
                 let mut listed: Vec<String> = Vec::new();
                 for item in items {
@@ -268,7 +373,11 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
         no_tools: tools.as_ref().is_some_and(Vec::is_empty),
         tools: tools.filter(|tools| !tools.is_empty()),
         model,
+        skills,
+        namespace: None,
         prompt,
+        harness,
+        harness_settings,
         origin: origin.to_string(),
         path: path.to_path_buf(),
     };
@@ -279,7 +388,73 @@ fn scalar(key: &str, value: Value) -> Result<String, String> {
     match value {
         Value::Text(text) => Ok(text),
         Value::List(_) => Err(format!("{key} must be text, not a list")),
+        Value::Map(_) => Err(format!("{key} must be text, not a table")),
     }
+}
+
+/// `harness`: `native`, or `ratio:` and a package name (qualified or bare) or the absolute path
+/// of a `.ratio` file. The package is resolved when the agent runs, never here.
+fn harness_field(text: String) -> Result<String, String> {
+    let text = text.trim();
+    if text == "native" {
+        return Ok(text.to_owned());
+    }
+    match text.strip_prefix("ratio:") {
+        Some(package) if !package.trim().is_empty() => Ok(format!("ratio:{}", package.trim())),
+        _ => Err(format!(
+            "harness {text:?} is neither `native` nor `ratio:<package>`"
+        )),
+    }
+}
+
+/// `harness_settings`: a table of short text values, each key an identifier (ASCII letters,
+/// digits and `_`, 1 to 64 characters) and each value at most
+/// [`MAX_HARNESS_SETTING_BYTES`]. A file breaking either is refused when it loads.
+fn settings_field(value: Value) -> Result<BTreeMap<String, String>, String> {
+    let Value::Map(entries) = value else {
+        return Err("harness_settings must be a table of `key: value` lines".into());
+    };
+    let mut out = BTreeMap::new();
+    for (key, text) in entries {
+        if key.is_empty()
+            || key.len() > 64
+            || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!("harness_settings key {key:?} is not an identifier"));
+        }
+        if text.len() > MAX_HARNESS_SETTING_BYTES {
+            return Err(format!(
+                "harness_settings.{key} is over {} KiB",
+                MAX_HARNESS_SETTING_BYTES / 1024
+            ));
+        }
+        out.insert(key, text);
+    }
+    Ok(out)
+}
+
+/// The built-in harness profiles: one per package Imperium ships (`emperor`, `consul`, ...),
+/// named after it, whose `harness` is `ratio:user:<name>`. Their bodies are empty: a Ratio entry
+/// reads the engine's own instructions through `context.system_default`.
+pub fn builtin_profiles(packages: &[&str]) -> Vec<AgentDef> {
+    packages
+        .iter()
+        .filter(|name| is_kebab_case(name))
+        .map(|name| AgentDef {
+            name: (*name).to_owned(),
+            description: format!("Runs the {name} Ratio harness that Imperium ships."),
+            tools: None,
+            no_tools: false,
+            model: None,
+            skills: Vec::new(),
+            namespace: None,
+            prompt: String::new(),
+            harness: Some(format!("ratio:user:{name}")),
+            harness_settings: BTreeMap::new(),
+            origin: BUILTIN_ORIGIN.to_owned(),
+            path: PathBuf::new(),
+        })
+        .collect()
 }
 
 fn is_kebab_case(name: &str) -> bool {
@@ -342,7 +517,7 @@ pub(crate) fn index_lines(agents: &[AgentDef]) -> String {
         if first.chars().count() > INDEX_CHARS {
             shown.push_str("...");
         }
-        text.push_str(&format!("- {}: {shown}\n", agent.name));
+        text.push_str(&format!("- {}: {shown}\n", agent.full_name()));
     }
     if agents.len() > INDEX_LIMIT {
         text.push_str(&format!("- ... and {} more\n", agents.len() - INDEX_LIMIT));
@@ -388,6 +563,14 @@ pub(crate) fn text_front_matter(text: &str) -> Result<(BTreeMap<String, String>,
         .map(|(key, value)| match value {
             Value::Text(text) => (key, text.trim().to_string()),
             Value::List(items) => (key, items.join(", ")),
+            Value::Map(entries) => (
+                key,
+                entries
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {v}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
         })
         .collect();
     Ok((fields, body.trim_start_matches(['\r', '\n'])))
@@ -423,7 +606,14 @@ fn parse_yaml(yaml: &str) -> Result<Fields, String> {
             return Err(format!("front matter line {number}: {key:?} is not a key"));
         }
         let rest = rest.trim();
-        let value = if rest.is_empty() {
+        let value = if key == "harness_settings" {
+            if !rest.is_empty() && rest != "{}" {
+                return Err(format!(
+                    "front matter line {number}: harness_settings takes indented `key: value` lines"
+                ));
+            }
+            Value::Map(block_map(&lines, &mut index)?)
+        } else if rest.is_empty() {
             block_value(&lines, &mut index)
         } else if rest.starts_with(['|', '>']) {
             Value::Text(block_scalar(&lines, &mut index, rest.starts_with('>')))
@@ -450,6 +640,25 @@ fn parse_yaml(yaml: &str) -> Result<Fields, String> {
 
 fn is_indented(line: &str) -> bool {
     line.starts_with([' ', '\t'])
+}
+
+/// The indented `key: value` lines after a key with nothing on its line; each value plain or
+/// quoted text on its line.
+fn block_map(lines: &[&str], index: &mut usize) -> Result<Vec<(String, String)>, String> {
+    let mut entries = Vec::new();
+    while *index < lines.len() && (is_indented(lines[*index]) || lines[*index].trim().is_empty()) {
+        let number = *index + 1;
+        let line = lines[*index].trim();
+        *index += 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(format!("front matter line {number}: expected `key: value`"));
+        };
+        entries.push((key.trim().to_owned(), unquote(value.trim())));
+    }
+    Ok(entries)
 }
 
 /// The value after `key:` with nothing on the line: a list (indented or not), or an indented
@@ -624,6 +833,55 @@ fn unquote(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A harness profile: `harness` names a Ratio package, and `harness_settings` is a table of
+    /// short text values; a value over 4 KiB or a key that is not an identifier refuses the file.
+    #[test]
+    fn a_profile_names_its_harness_and_settings() {
+        let text = [
+            "---",
+            "name: careful",
+            "description: d",
+            "harness: ratio:user:consul",
+            "harness_settings:",
+            "  methods: \"warrant,defeater\"",
+            "  depth: 2",
+            "---",
+            "Body",
+        ]
+        .join("\n");
+        let agent = parse_ok(&text);
+        assert_eq!(agent.harness.as_deref(), Some("ratio:user:consul"));
+        assert_eq!(
+            agent.harness_settings.get("methods").map(String::as_str),
+            Some("warrant,defeater")
+        );
+        assert_eq!(
+            agent.harness_settings.get("depth").map(String::as_str),
+            Some("2")
+        );
+        let file = |front: &str| format!("---\nname: a\ndescription: d\n{front}\n---\nB");
+        let native = parse_ok(&file("harness: native"));
+        assert_eq!(native.harness.as_deref(), Some("native"));
+        let big = "x".repeat(MAX_HARNESS_SETTING_BYTES + 1);
+        let error = parse_err(&file(&format!(
+            "harness: ratio:consul\nharness_settings:\n  methods: {big}"
+        )));
+        assert!(error.contains("over 4 KiB"), "{error}");
+        let error = parse_err(&file("harness: consul"));
+        assert!(error.contains("ratio:<package>"), "{error}");
+        let error = parse_err(&file("harness_settings:\n  bad-key: x"));
+        assert!(error.contains("not an identifier"), "{error}");
+    }
+
+    #[test]
+    fn the_builtin_profiles_name_the_shipped_packages() {
+        let profiles = builtin_profiles(&["emperor", "consul"]);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[1].name, "consul");
+        assert_eq!(profiles[1].harness.as_deref(), Some("ratio:user:consul"));
+        assert_eq!(profiles[1].origin, BUILTIN_ORIGIN);
+    }
+
     fn parse_ok(text: &str) -> AgentDef {
         parse(text, "user", Path::new("a.md")).unwrap().0
     }
@@ -710,13 +968,15 @@ mod tests {
     #[test]
     fn unknown_keys_are_ignored_and_reported() {
         let (agent, ignored) = parse(
-            "---\nname: a\ndescription: d\ncolor: blue\nskills:\n  - x\n---\nBody",
+            "---\nname: a\ndescription: d\ncolor: blue\nhooks:\n  - x\nskills:\n  - x\n---\nBody",
             "user",
             Path::new("a.md"),
         )
         .unwrap();
         assert_eq!(agent.name, "a");
-        assert_eq!(ignored, vec!["color".to_string(), "skills".to_string()]);
+        // `skills` is honoured (preloaded at start), so it is not among the ignored keys.
+        assert_eq!(ignored, vec!["color".to_string(), "hooks".to_string()]);
+        assert_eq!(agent.skills, ["x"]);
     }
 
     #[test]

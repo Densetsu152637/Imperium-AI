@@ -36,6 +36,12 @@ export type Shapes = {
   repo?: Overrides;
 };
 
+/**
+ * Built-in panels that start closed: the Files panel is opened from Settings → Panels, the
+ * palette or its shortcut. A saved layout meets each once (`introduceClosed`, state.ts).
+ */
+export const DEFAULT_CLOSED: readonly string[] = ["files"];
+
 export const DEFAULT_SHAPE: LayoutShape = { arrangement: null, hidden: [], modules: {} };
 
 /** Ids that must never become object keys: they would reach the prototype. */

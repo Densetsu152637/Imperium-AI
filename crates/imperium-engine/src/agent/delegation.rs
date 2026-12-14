@@ -460,6 +460,7 @@ impl Agent {
         // it has them (it only decides what a later compaction lists).
         agent.inherit_loaded(&self.loaded_names());
         if let Some(topic) = knowledge {
+            agent.leave_task_scopes();
             self.shared.knowledge.expect(&task_id, topic.to_string());
         }
         self.launch_subagent(agent.pausable(), args.brief, &task_id, retry);
@@ -1711,6 +1712,7 @@ pub(crate) fn resume_subagent(
     agent.kind = shared.agents.kind(agent_id);
     if before.knowledge.is_some() {
         agent.can_ask = false;
+        agent.leave_task_scopes();
         crate::knowledge::resumed(shared, agent_id);
     }
     let agent = agent.pausable();

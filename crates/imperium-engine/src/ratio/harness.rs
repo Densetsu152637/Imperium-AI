@@ -57,6 +57,8 @@ pub struct Harness {
     pub tape: Option<HarnessTape>,
     /// The root agent's store, opened (and restored) on its first turn.
     pub store: Arc<Mutex<Option<AgentStore>>>,
+    /// The interpreter's limits for a turn (`ratio.limits`).
+    pub limits: Limits,
 }
 
 /// A run's tape (`imperium run --ratio-tape`).
@@ -116,16 +118,37 @@ pub(crate) struct AgentSide {
     pub(crate) dispatcher: Option<Arc<dyn super::Dispatcher>>,
 }
 
-/// The turn's usage, as the stream charged it.
-#[derive(Debug, Default)]
-struct Spent(Mutex<RatioUsage>);
+/// The turn's usage, as the stream charged it, each call told to the observer.
+#[derive(Default)]
+struct Spent {
+    total: Mutex<RatioUsage>,
+    observer: Option<Arc<dyn Observer>>,
+}
 
 impl UsageSink for Spent {
     fn charge(&self, _spec: &str, usage: &RatioUsage) {
-        let mut total = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut total = self.total.lock().unwrap_or_else(PoisonError::into_inner);
         total.input_tokens += usage.input_tokens;
         total.output_tokens += usage.output_tokens;
         total.cost += usage.cost;
+    }
+
+    fn charge_model_call(
+        &self,
+        spec: &str,
+        model_id: &str,
+        usage: &RatioUsage,
+        duration: std::time::Duration,
+    ) {
+        self.charge(spec, usage);
+        if let Some(observer) = &self.observer {
+            observer.model_call_completed(
+                spec,
+                model_id,
+                usage,
+                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            );
+        }
     }
 }
 
@@ -165,7 +188,10 @@ pub(crate) async fn run(
     text: &str,
     index: i64,
 ) -> (HarnessTurn, Usage) {
-    let spent = Arc::new(Spent::default());
+    let spent = Arc::new(Spent {
+        total: Mutex::default(),
+        observer: side.observer.clone(),
+    });
     let mut config = HostConfig::new(side.runtime.clone(), scope(harness, &side));
     let location = if side.local {
         Location::Local
@@ -210,7 +236,14 @@ pub(crate) async fn run(
                         spec: side.spec.clone(),
                         client: Arc::clone(&side.client),
                         location,
-                        card,
+                        // Its own card: the run's prices and window are its own model's, which
+                        // this one is not.
+                        card: Card {
+                            max_output: None,
+                            window: None,
+                            prices: None,
+                            ..card
+                        },
                     });
                 }
                 aliases.insert(name.clone(), id.clone());
@@ -232,6 +265,7 @@ pub(crate) async fn run(
     config.text = side.text.clone();
     config.observer = side.observer.clone();
     config.dispatcher = side.dispatcher.clone();
+    config.redact_key = Some(harness.keys.redact());
     let host = RatioHost::new(config);
     let input = TurnInput {
         message: text.to_owned(),
@@ -265,7 +299,7 @@ pub(crate) async fn run(
         &host,
         &harness.program,
         &input,
-        Limits::default(),
+        harness.limits,
         CancelToken::new(),
         TurnExtras { store, tape },
     )
@@ -305,7 +339,7 @@ pub(crate) async fn run(
     if let Some(watch) = &harness.watch {
         watch.turn(&turn);
     }
-    let spent = *spent.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let spent = *spent.total.lock().unwrap_or_else(PoisonError::into_inner);
     let usage = Usage {
         prompt_tokens: spent.input_tokens,
         completion_tokens: spent.output_tokens,

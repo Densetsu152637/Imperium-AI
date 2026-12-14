@@ -35,15 +35,23 @@ export const FIELDS: Field[] = [
     key: "theme",
     section: "appearance",
     label: "Theme",
-    description: "Light or dark surfaces; System follows the operating system.",
+    description: "Dark is Imperium Navy and Light is Imperium Ice; System follows the operating system.",
     control: { type: "select", options: choices([["system", "System"], ["light", "Light"], ["dark", "Dark"]]) },
   },
   {
     key: "accent",
     section: "appearance",
     label: "Accent colour",
-    description: "Buttons, highlights, and the connection light.",
+    description: "Buttons, highlights, and the connection light. White is the default; an accent left on the old default, cyan, moved to it once, and cyan is still here.",
     control: { type: "swatches", options: Object.entries(ACCENTS).map(([value, { label, base }]) => ({ value, label, color: base })) },
+  },
+  {
+    key: "transparency",
+    section: "appearance",
+    label: "Transparency",
+    description:
+      "Glass draws panes as translucent sheets over the backdrop; Reduced makes every surface opaque and turns blur off. System follows the operating system's reduced-transparency and contrast settings. High-contrast (forced) colours are always reduced.",
+    control: { type: "select", options: choices([["system", "System"], ["glass", "Glass"], ["reduced", "Reduced"]]) },
   },
   {
     key: "uiScale",

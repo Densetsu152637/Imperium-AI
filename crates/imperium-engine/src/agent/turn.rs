@@ -216,6 +216,8 @@ impl Agent {
         let bridge = Arc::new(RatioEvents {
             shared: Arc::clone(&self.shared),
             agent: self.id.clone(),
+            pricing: model.pricing,
+            model: model.model.clone(),
         });
         let system = match self.messages.first() {
             Some(ChatMessage::System { content }) => content.clone(),
@@ -316,7 +318,15 @@ impl Agent {
                     cost_usd: self.cost(&usage),
                     steps: 1,
                 });
-                self.outcome(reply.text, true, usage)
+                // A labelled reply stays whole in the conversation (a later turn on a local
+                // model reads it) but leaves the daemon only as its `k_redact` digest: its
+                // deltas were never streamed, and the turn's text is the placeholder.
+                let text = if reply.labels.is_empty() {
+                    reply.text
+                } else {
+                    crate::ratio::redacted(&harness.keys.redact(), &reply.text)
+                };
+                self.outcome(text, true, usage)
             }
             Err((kind, message)) => {
                 if labelled {
@@ -410,9 +420,16 @@ impl Agent {
         if self.labelled != 0 && !self.model.local {
             return self.refuse_labelled(text, attachments);
         }
+        // The harness is read once, at the turn's start: a switch takes effect at the next one.
+        let ratio_harness = self
+            .shared
+            .ratio_harness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if self.can_delegate
             && self.id == ROOT_AGENT
-            && let Some(harness) = self.shared.ratio_harness.clone()
+            && let Some(harness) = ratio_harness
         {
             return self
                 .run_ratio_turn(&harness, text, attachments, context.is_some())
@@ -1547,6 +1564,10 @@ pub(super) fn millis(duration: std::time::Duration) -> u64 {
 struct RatioEvents {
     shared: Arc<Shared>,
     agent: String,
+    /// The prices of the turn's model, which every call of the harness reaches.
+    pricing: Option<imperium_api::Pricing>,
+    /// The id of the turn's model: only a call to it is priced with `pricing`.
+    model: String,
 }
 
 impl crate::ratio::TextSink for RatioEvents {
@@ -1586,6 +1607,35 @@ impl crate::ratio::Observer for RatioEvents {
                 },
                 finish: done.finish.to_owned(),
                 duration_ms: done.duration_ms,
+            },
+        );
+    }
+
+    fn model_call_completed(
+        &self,
+        spec: &str,
+        model_id: &str,
+        usage: &::ratio::host::Usage,
+        duration_ms: u64,
+    ) {
+        let usage = Usage {
+            prompt_tokens: usage.input_tokens,
+            completion_tokens: usage.output_tokens,
+            cached_tokens: 0,
+            charged: None,
+            cost_unknown: false,
+        };
+        self.shared.emitter.emit(
+            &self.agent,
+            SessionEvent::ModelCallCompleted {
+                model: spec.to_owned(),
+                usage: token_usage(&usage),
+                duration_ms,
+                queue_wait_ms: None,
+                time_to_first_token_ms: None,
+                tokens_per_sec: None,
+                cost_usd: usage.cost(self.pricing.as_ref().filter(|_| model_id == self.model)),
+                cost_currency: None,
             },
         );
     }
