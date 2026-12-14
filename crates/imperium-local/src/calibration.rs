@@ -44,6 +44,10 @@ pub const ACCEPT_MAX_PERMILLE: u32 = 2000;
 /// Entries kept per hardware fingerprint; the least recently measured go first.
 const MAX_ENTRIES: usize = 256;
 const VERSION: u32 = 1;
+/// What the static estimate a factor was measured against counted. 0 (no tag): weights and
+/// runtime overhead only, so a vision projector's memory is inside the factor; 1: the estimate
+/// counts the projector ([`crate::planner::Footprint::of`]).
+pub const ESTIMATE_VERSION: u32 = 1;
 
 /// Where a model ran, as far as memory estimates are concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +89,18 @@ pub struct Entry {
     pub samples: u32,
     /// Seconds since the epoch of the latest measurement; orders entries for pruning.
     pub updated_at: u64,
+    /// The [`ESTIMATE_VERSION`] the measurement was made against; entries saved before it
+    /// existed read as 0.
+    #[serde(default)]
+    pub estimate: u32,
+}
+
+impl Entry {
+    /// Whether the factor can be applied to a model with (`projector`) or without a vision
+    /// projector: one measured before the estimate counted the projector would count it twice.
+    fn applies(&self, projector: bool) -> bool {
+        !projector || self.estimate >= ESTIMATE_VERSION
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -157,18 +173,28 @@ impl Calibration {
 
     /// The factor to plan `model_id` with, in thousandths: 1000 when nothing was measured.
     pub fn factor_permille(&self, model_id: &str, cpu: bool) -> u32 {
+        self.factor_permille_for(model_id, cpu, false)
+    }
+
+    /// [`Calibration::factor_permille`] for a model that launches with a vision projector
+    /// (`projector`): a factor measured before the estimate counted the projector is ignored
+    /// until a new measurement replaces it.
+    pub fn factor_permille_for(&self, model_id: &str, cpu: bool, projector: bool) -> u32 {
         let lane = if cpu { Lane::Cpu } else { Lane::Gpu };
-        lock(&self.entries)
-            .get(&key(model_id, lane))
-            .map_or(NEUTRAL_PERMILLE, |entry| {
-                clamp_factor(entry.factor_permille)
-            })
+        self.factor_in_for(model_id, lane, projector)
+            .unwrap_or(NEUTRAL_PERMILLE)
     }
 
     /// The factor measured for `model_id` in `lane`, when there is one.
     pub fn factor_in(&self, model_id: &str, lane: Lane) -> Option<u32> {
+        self.factor_in_for(model_id, lane, false)
+    }
+
+    /// [`Calibration::factor_in`] for a model with (`projector`) or without a vision projector.
+    pub fn factor_in_for(&self, model_id: &str, lane: Lane, projector: bool) -> Option<u32> {
         lock(&self.entries)
             .get(&key(model_id, lane))
+            .filter(|entry| entry.applies(projector))
             .map(|entry| clamp_factor(entry.factor_permille))
     }
 
@@ -210,7 +236,19 @@ impl Calibration {
                 measured_bytes,
                 samples: 0,
                 updated_at: now,
+                estimate: ESTIMATE_VERSION,
             });
+            // Measured against an older estimate: it starts over, it is not smoothed in.
+            if entry.estimate < ESTIMATE_VERSION {
+                *entry = Entry {
+                    factor_permille: ratio,
+                    planned_bytes,
+                    measured_bytes,
+                    samples: 0,
+                    updated_at: now,
+                    estimate: ESTIMATE_VERSION,
+                };
+            }
             // Smoothed, but a higher reading counts in full: a model that needed more than was
             // planned must not be planned for less next time because one run was quiet.
             entry.factor_permille = if entry.samples == 0 {
@@ -361,6 +399,69 @@ mod tests {
         );
     }
 
+    /// A file as saved before entries carried the estimate version: weights and overhead only.
+    fn old_file(dir: &Path, factor_permille: u32) {
+        let text = serde_json::json!({
+            "version": VERSION,
+            "fingerprint": "fp1",
+            "entries": {
+                key("m", Lane::Gpu): {
+                    "factor_permille": factor_permille,
+                    "planned_bytes": 1,
+                    "measured_bytes": 1,
+                    "samples": 2,
+                    "updated_at": 5
+                }
+            }
+        });
+        fs::write(dir.join("fp1.json"), text.to_string()).expect("write");
+    }
+
+    #[test]
+    fn a_factor_measured_before_the_estimate_counted_the_projector_is_not_counted_twice() {
+        use crate::planner::Footprint;
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A vision model: the old estimate left the 1 GiB projector out, so the measured ratio
+        // carries it.
+        let old = Footprint::estimate(10 * GIB);
+        let projector = GIB;
+        let base = old.weights_bytes + old.overhead_bytes;
+        let factor = u32::try_from(u128::from(base + projector) * 1000 / u128::from(base)).unwrap();
+        old_file(dir.path(), factor);
+        let calibration = Calibration::open(dir.path(), "fp1");
+        assert_eq!(calibration.factor_permille("m", false), factor);
+
+        let before = old.calibrated(factor);
+        let counting = Footprint {
+            overhead_bytes: old.overhead_bytes + projector,
+            ..old
+        };
+        let after = counting.calibrated(calibration.factor_permille_for("m", false, true));
+        // The same plan as before, give or take the rounding of the ratio.
+        let (a, b) = (before.overhead_bytes, after.overhead_bytes);
+        assert!(a.abs_diff(b) <= base / 1000, "{a} vs {b}");
+        // Without a projector the old factor still applies.
+        assert_eq!(calibration.factor_permille_for("m", false, false), factor);
+        assert_eq!(calibration.factor_in_for("m", Lane::Gpu, true), None);
+    }
+
+    #[test]
+    fn a_new_measurement_replaces_an_old_factor_instead_of_averaging_with_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        old_file(dir.path(), 1400);
+        let calibration = Calibration::open(dir.path(), "fp1");
+        assert_eq!(
+            calibration.record("m", Lane::Gpu, 10 * GIB, 11 * GIB, 9),
+            Some(1100)
+        );
+        assert_eq!(calibration.factor_permille_for("m", false, true), 1100);
+        let entry = calibration.entry("m", Lane::Gpu).unwrap();
+        assert_eq!((entry.samples, entry.estimate), (1, ESTIMATE_VERSION));
+        // And it survives a restart as a current one.
+        let reopened = Calibration::open(dir.path(), "fp1");
+        assert_eq!(reopened.factor_permille_for("m", false, true), 1100);
+    }
+
     #[test]
     fn corrections_survive_a_restart_and_belong_to_one_fingerprint() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -389,6 +490,7 @@ mod tests {
             measured_bytes: 1,
             samples: 1,
             updated_at: 1,
+            estimate: ESTIMATE_VERSION,
         };
         let wide = File {
             version: VERSION,

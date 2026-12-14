@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use imperium_engine::ratio::{
-    AgentStore, Answer, Batch, DISCARDED, Head, HostConfig, Keys, LastUsage, MAX_SETTING_BYTES,
-    MemoryJournal, ModelEntry, Program, RatioHost, StoreJournal, TapeMode, TurnExtras, TurnInput,
-    UsageSink, compile, run_turn, run_turn_with,
+    AgentStore, Answer, Batch, CallOutcome, ClassTable, DISCARDED, DispatchCall, DispatchFuture,
+    Dispatched, Dispatcher, Head, HostConfig, Keys, LastUsage, MAX_SETTING_BYTES, MemoryJournal,
+    ModelEntry, Program, RatioHost, StoreJournal, TapeMode, TurnExtras, TurnInput, UsageSink,
+    compile, run_turn, run_turn_with,
 };
 use imperium_models::{ChatClient, ChatFuture, ChatRequest, Completion, TokenFuture, Tokenizer};
 use ratio::frame::{
@@ -445,8 +446,9 @@ fn every_engine_operation_of_consuls_program_is_answered() {
                 effect(&cancel),
                 op(builtin, Vec::new()),
             ));
+            // Ratio's contract: only its testing host answers the script operations.
             assert!(
-                matches!(refused, Err(HostError::Unsupported { .. })),
+                matches!(refused, Err(HostError::Invalid { .. })),
                 "{builtin}"
             );
             continue;
@@ -744,9 +746,84 @@ fn call(tool: &str, builtin: &str) -> ToolInvocation {
     }
 }
 
+/// The fixture's tools, run as a dispatcher runs a session's: `slow_read` and `slow_remote`
+/// take five seconds, `never_drain` never ends, `needs_approval` waits for the desk's answer
+/// (its pending request registered with the call's gate), and every other tool answers at once.
+/// Each marks its gate started right before it runs, and runs nothing when that fails.
+#[derive(Debug)]
+struct FixtureTools;
+
+impl Dispatcher for FixtureTools {
+    fn dispatch(&self, call: DispatchCall) -> DispatchFuture {
+        // The request is queued when the call is made, before its future is polled.
+        let pending = (call.name == "needs_approval").then(|| {
+            let (id, answer) = call.desk.ask("tool", "needs_approval".to_owned());
+            let desk = Arc::clone(&call.desk);
+            call.gate.on_withdraw(move || {
+                desk.take_back(id);
+            });
+            answer
+        });
+        Box::pin(async move {
+            let ran = |text: &str| Dispatched {
+                text: text.to_owned(),
+                outcome: CallOutcome::Ok,
+            };
+            if let Some(answer) = pending {
+                let approved = answer.await.is_ok_and(|a| a.approve);
+                if !approved {
+                    return Dispatched {
+                        text: "The user denied this action.".to_owned(),
+                        outcome: CallOutcome::Denied(DeniedBy::User),
+                    };
+                }
+            }
+            if !call.gate.start() {
+                return Dispatched {
+                    text: "withdrawn".to_owned(),
+                    outcome: CallOutcome::Failed,
+                };
+            }
+            match call.name.as_str() {
+                "slow_read" | "slow_remote" => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    ran("slow")
+                }
+                "never_drain" => std::future::pending().await,
+                _ => ran("done"),
+            }
+        })
+    }
+}
+
+/// The fixture's class table: the user's configuration classes its tools.
+fn fixture_classes() -> ClassTable {
+    ClassTable::default()
+        .with("slow_read", ratio::host::ToolClass::abort(false))
+        .read_only_mcp("slow_remote")
+        .with(
+            "never_drain",
+            ratio::host::ToolClass::drain(Duration::from_secs(2)),
+        )
+}
+
 impl Fixture for ImperiumFixture {
     fn host(&self, scope: &Scope) -> Arc<dyn Host> {
-        let concrete = host_with(&self.runtime, scope.clone(), Vec::new());
+        let (client, _) = scripted(|_| "hello".to_owned());
+        let hosted = Card {
+            prices: Some(Prices {
+                input: 0,
+                output: 0,
+            }),
+            local: false,
+            ..local_card()
+        };
+        let mut config = HostConfig::new(self.runtime.handle().clone(), scope.clone());
+        config.models = vec![entry("hosted", client, Location::Cloud, hosted)];
+        config.headless = true;
+        config.dispatcher = Some(Arc::new(FixtureTools));
+        config.classes = fixture_classes();
+        let concrete = RatioHost::new(config);
         let host: Arc<dyn Host> = concrete.clone();
         lock(&self.made).push((Arc::clone(&host), concrete));
         host
@@ -766,8 +843,8 @@ impl Fixture for ImperiumFixture {
         }
     }
 
-    fn tool_table(&self, _host: &Arc<dyn Host>) -> Vec<String> {
-        Vec::new()
+    fn tool_table(&self, host: &Arc<dyn Host>) -> Vec<String> {
+        self.concrete(host).classes().names()
     }
 
     fn answer_approval(&self, host: &Arc<dyn Host>, approve: bool, for_session: bool) -> bool {
@@ -782,7 +859,9 @@ impl Fixture for ImperiumFixture {
         (false, false)
     }
 
-    fn stop_session(&self, _host: &Arc<dyn Host>) {}
+    fn stop_session(&self, host: &Arc<dyn Host>) {
+        self.concrete(host).stop_session();
+    }
 
     fn hosted_model(&self) -> ModelRef {
         ModelRef(Arc::from("hosted"))
@@ -816,12 +895,16 @@ impl Fixture for ImperiumFixture {
     }
 }
 
-/// Ratio's frame cases (`ratio::host_tests::frames`): a child wider than Imperium's record of
-/// its parent in any dimension is refused, also when the parent context was forged wider, and a
-/// forged kind is refused. The sink and cancellation cases come with dispatch in stage 3.
+/// Ratio's whole contract suite (`ratio::host_tests::run_all`) against `RatioHost`: the frame
+/// cases (a child wider than Imperium's record of its parent in any dimension is refused, also
+/// when the parent context was forged wider, and a forged kind is refused), every secrecy sink
+/// through the raw trait, the cancellation cases (the class table bounded, abort acknowledged,
+/// a remote abort abandoned, a drain failed at its bound, deadlines, withdrawal and a late
+/// answer discarded, an answer that starts the call, a session stop draining), the script
+/// operations and the decoding cases.
 #[test]
-fn contract_frames() {
-    ratio::host_tests::frames(&ImperiumFixture {
+fn contract_all() {
+    ratio::host_tests::run_all(&ImperiumFixture {
         runtime: runtime(),
         made: Mutex::new(Vec::new()),
     });
@@ -1655,4 +1738,120 @@ fn a_labelled_event_argument_is_shown_by_its_k_redact_digest() {
     assert_eq!(shown(key), first, "the same value, the same digest");
     let other = shown(Keys::derive(&[4; 32]).redact());
     assert_ne!(other, first, "another session's key, another digest");
+}
+
+// ---- dispatch ----
+
+/// Dispatch reads the frame's `CallScope` from Imperium's own record: a frame forged wider than
+/// what was opened (its tool set widened to every tool) is refused at dispatch as at
+/// `open_frame`; and a labelled argument is refused at a sink from the value itself, with the
+/// per-call flag unset (Ratio's guard bypassed).
+#[test]
+fn dispatch_refuses_a_forged_frame_and_a_labelled_argument_without_the_guard() {
+    let rt = runtime();
+    let mut scope = session_scope();
+    scope.tools = ratio::frame::ToolSet::of(ratio::frame::ToolPat::parse("read_file"));
+    let mut config = HostConfig::new(rt.handle().clone(), scope.clone());
+    config.dispatcher = Some(Arc::new(FixtureTools));
+    let host = RatioHost::new(config);
+    let mut forged = scope.clone();
+    forged.tools = ratio::frame::ToolSet::all();
+    let frame = root_frame(&forged);
+    let cancel = CancelToken::new();
+    let refused = ratio::block_on(Arc::clone(&host).call_tool(
+        frame.clone(),
+        effect(&cancel),
+        call("write_file", "tools.call_tool"),
+    ));
+    assert!(
+        matches!(
+            refused,
+            Err(HostError::Denied {
+                by: DeniedBy::Attenuation,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    let ran = ratio::block_on(Arc::clone(&host).call_tool(
+        frame.clone(),
+        effect(&cancel),
+        call("read_file", "tools.call_tool"),
+    ));
+    assert!(ran.is_ok(), "a call within the record runs: {ran:?}");
+
+    let mut labelled = call("read_file", "tools.call_tool");
+    labelled.args = vec![(
+        Arc::from("arguments"),
+        Value::text("{}").with_labels(Labels::source(0)),
+    )];
+    assert!(
+        !labelled.secret,
+        "the flag is unset: the guard was bypassed"
+    );
+    let refused = ratio::block_on(Arc::clone(&host).call_tool(frame, effect(&cancel), labelled));
+    assert!(
+        matches!(
+            refused,
+            Err(HostError::Denied {
+                by: DeniedBy::Secrecy,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+}
+
+/// A model's calls on a conversation (`tools.dispatch`, `tools.dispatch_all`, `tools.refuse`)
+/// answer only calls pending on it: one the conversation does not hold is `Invalid`, and
+/// nothing runs.
+#[test]
+fn dispatch_answers_only_calls_pending_on_the_conversation() {
+    let rt = runtime();
+    let scope = session_scope();
+    let mut config = HostConfig::new(rt.handle().clone(), scope.clone());
+    config.dispatcher = Some(Arc::new(FixtureTools));
+    let host = RatioHost::new(config);
+    let cancel = CancelToken::new();
+    let tool_call = || {
+        Value::record(vec![
+            ("id", Value::text("c1")),
+            ("name", Value::text("read_file")),
+            ("arguments", Value::none()),
+        ])
+        .unwrap()
+    };
+    for (builtin, name, value) in [
+        ("tools.dispatch", "call", tool_call()),
+        (
+            "tools.dispatch_all",
+            "calls",
+            Value::list(vec![tool_call()]).unwrap(),
+        ),
+    ] {
+        let mut invocation = call("dispatch", builtin);
+        invocation.args = vec![(Arc::from("conv"), Value::int(1)), (Arc::from(name), value)];
+        let r = ratio::block_on(Arc::clone(&host).call_tool(
+            root_frame(&scope),
+            effect(&cancel),
+            invocation,
+        ));
+        assert!(
+            matches!(r, Err(HostError::Invalid { .. })),
+            "{builtin}: {r:?}"
+        );
+    }
+    let r = ratio::block_on(Arc::clone(&host).operate(
+        root_frame(&scope),
+        effect(&cancel),
+        op(
+            "tools.refuse",
+            vec![
+                ("conv", Value::int(1)),
+                ("call", tool_call()),
+                ("reason", Value::text("no")),
+            ],
+        ),
+    ));
+    assert!(matches!(r, Err(HostError::Invalid { .. })), "{r:?}");
 }

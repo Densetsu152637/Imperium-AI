@@ -660,10 +660,17 @@ async fn git(dir: Option<&Path>, args: &[&str]) -> Result<String, String> {
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
-    let output = tokio::time::timeout(GIT_TIMEOUT, command.output())
-        .await
-        .map_err(|_| "git took longer than 5 minutes".to_string())?
-        .map_err(|error| format!("could not run git: {error}"))?;
+    let output = tokio::time::timeout(
+        GIT_TIMEOUT,
+        imperium_tools::internal::output(
+            imperium_tools::CapClass::Command,
+            command,
+            "git (extension install)",
+        ),
+    )
+    .await
+    .map_err(|_| "git took longer than 5 minutes".to_string())?
+    .map_err(|error| format!("could not run git: {error}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("git {} failed: {}", args[0], stderr.trim()));
