@@ -41,19 +41,21 @@ const PLAN_CERTIFICATE = """
 const PLAN_COLUMN = """
   # Plan: Rename the orders.cust_ref column to orders.customer_ref
 
-  Goal: Rename the column without any release reading a column that does not exist.
+  Goal: Rename the column without any release reading a column that does not exist or is empty.
 
   Acceptance:
   - Every release in the rollout window passes the orders integration test
   - No query log line in the window reports an unknown column
-  - The old column is gone after the second release
+  - customer_ref has no NULL row before any release reads it
+  - The old column is gone after the third release
 
   Steps:
   1. Take a backup of the orders table and restore it into a scratch database to prove the backup.
-  2. Add customer_ref as a nullable column and copy the values over in batches of 10,000 rows.
+  2. Add customer_ref as a nullable column.
   3. Release A: write both columns and read the old one. Run the orders integration test.
-  4. Switch reads to customer_ref in release B, which still writes both columns. Run the test.
-  5. Check that no query in the log names cust_ref, then drop it in release C.
+  4. Copy the values over in batches of 10,000 rows, then check that no row has a NULL customer_ref.
+  5. Release B: read customer_ref and still write both columns. Run the test.
+  6. Check that no query in the log names cust_ref, then drop it in release C.
   """
 
 const DIFF_CLAMP = """

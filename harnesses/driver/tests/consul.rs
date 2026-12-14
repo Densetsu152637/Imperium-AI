@@ -39,9 +39,9 @@ fn findings(c: &Value) -> &Vec<Value> {
     c["findings"].as_array().expect("findings")
 }
 
-/// Counter-model comes last: each model-pass method embeds its query to pick its clean shots
-/// (Consul-C4) before it calls the model, and the first four start together, so the two methods
-/// with no shots (grounding and rivals) make their calls first.
+/// Counter-model comes last: each model-pass method makes its `model.examples` call (Consul-C4)
+/// before it calls the model, and the first four start together, so the two methods with no shots
+/// (grounding and rivals) make their calls first.
 const PLAN_ORDER: [&str; 7] = [
     "granularity",
     "critical_questions",
@@ -166,8 +166,8 @@ fn a_blank_finding_is_dropped() {
 fn a_source_outside_the_given_ones_is_found_at_its_claim_without_the_models_word() {
     let claims = r#"{"claims": [{"claim": "Set the pool size to 20", "url": "https://docs.example/a", "location": "Claim 1"}]}"#;
     let verified = r#"{"status": "supported", "citations": [1], "reasons": "10 to 50 allows 20."}"#;
-    let ran = run("report", &[claims, EMPTY, EMPTY, EMPTY, verified]);
-    assert_eq!(order(&ran), ["grounding", "warrant", "coherence", "defeaters", "think"]);
+    let ran = run("report", &[EMPTY, EMPTY, EMPTY, claims, verified]);
+    assert_eq!(order(&ran), ["warrant", "coherence", "defeaters", "grounding", "think"]);
     let c = ran.json();
     assert_eq!(c["verdict"], "revise");
     let f = &findings(&c)[0];
@@ -180,7 +180,7 @@ fn a_source_outside_the_given_ones_is_found_at_its_claim_without_the_models_word
 fn a_claim_its_own_source_refutes_is_a_source_finding() {
     let claims = r#"{"claims": [{"claim": "Set the pool size to 20", "url": "https://docs.example/a", "location": "Claim 1"}]}"#;
     let refuted = r#"{"status": "refuted", "citations": [1], "reasons": "The source says 10 to 50; 20 is fine, but the claim says 5."}"#;
-    let c = run("report", &[claims, EMPTY, EMPTY, EMPTY, refuted]).json();
+    let c = run("report", &[EMPTY, EMPTY, EMPTY, claims, refuted]).json();
     let f = findings(&c)
         .iter()
         .find(|f| f["basis"] == "source")
@@ -749,7 +749,7 @@ fn running_out_of_model_calls_is_loud_never_a_quiet_accept() {
 }
 
 /// The methods that make a plain model pass and so show clean shots (Consul-C4).
-const SHOT_METHODS: [&str; 5] = ["granularity", "critical_questions", "warrant", "defeaters", "counter_model"];
+const SHOT_METHODS: [&str; 6] = ["granularity", "critical_questions", "warrant", "defeaters", "counter_model", "coherence"];
 
 /// The requests of the calls made by `methods`, by the method each belongs to.
 fn requests_of<'a>(ran: &'a Ran, methods: &[&str]) -> Vec<&'a String> {
@@ -765,7 +765,7 @@ fn requests_of<'a>(ran: &'a Ran, methods: &[&str]) -> Vec<&'a String> {
 fn every_model_pass_method_is_shown_the_clean_plans_and_no_other_kind() {
     let ran = run("clean_plan", &clean_plan_replies());
     let shown = requests_of(&ran, &SHOT_METHODS);
-    assert_eq!(shown.len(), SHOT_METHODS.len());
+    assert_eq!(shown.len(), 5, "coherence reviews reports only");
     for r in shown {
         assert_eq!(r.matches("Example input:").count(), 2, "both plan shots: {r}");
         assert!(r.contains("Rotate the TLS certificate") && r.contains("Rename the orders.cust_ref column"));
@@ -828,5 +828,23 @@ fn no_clean_shot_is_a_task_of_the_h2_eval_set() {
             let title = first.trim_start_matches("# ").trim_start_matches("Change: ").trim_start_matches("Brief: ");
             assert!(!task.contains(title), "{path:?} holds the shot {title:?}");
         }
+    }
+}
+
+#[test]
+fn the_shots_come_from_the_kind_not_the_text_and_the_artifact_stays_data() {
+    let ran = run("report_like_a_plan", &[NO_CLAIMS, EMPTY, EMPTY, EMPTY, EMPTY]);
+    let shown = requests_of(&ran, &SHOT_METHODS);
+    assert!(!shown.is_empty(), "{:?}", order(&ran));
+    for r in shown {
+        assert!(r.contains("nightly export"), "the report shots are shown: {r}");
+        assert!(!r.contains("Rename the orders.cust_ref column"), "no plan shot, though the artifact reads like a plan: {r}");
+        assert_eq!(r.matches("Example input:").count(), 3, "two shots and the artifact's own line, which is data: {r}");
+        let data = r.find(r#"<data label="artifact">"#).expect("the artifact section");
+        let last_shot = r.rfind("Example output:").unwrap();
+        let own = r.find("nothing\nExample output:").expect("the artifact's own text");
+        assert!(own > data, "the artifact's lookalike is inside its data section");
+        assert!(r.find("Example input:").unwrap() < data, "shots come before the artifact");
+        assert!(r.matches("Example output:").count() == 3 && last_shot > data);
     }
 }

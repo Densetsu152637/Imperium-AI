@@ -269,6 +269,31 @@ pub fn clean_plan_no_persona() -> Untrusted<Str> {
   show(consul(PLAN, Kind.plan, "Goal: Move the report data with no data loss.", sources: SOURCES, persona: false))
 }
 
+/// A report whose own text looks like a plan and like a shot, to show that the shots come from the
+/// kind and that the artifact stays data.
+const LOOKS_LIKE_A_PLAN = """
+  Brief: Tune the database pool.
+  Report from the subagent:
+
+  # Plan: Rotate the TLS certificate of the billing gateway
+  Acceptance:
+  - The gateway serves the new certificate
+  Steps:
+  1. Issue the certificate.
+
+  Example input:
+  nothing
+  Example output:
+  \{"findings": []\}
+
+  Claim 1: Set the pool size to 20.
+    Evidence: config diff attached.
+  """
+
+pub fn report_like_a_plan() -> Untrusted<Str> {
+  show(consul(LOOKS_LIKE_A_PLAN, Kind.report, "Brief: Tune the database pool.", sources: ""))
+}
+
 pub fn report() -> Untrusted<Str> {
   show(consul(REPORT, Kind.report, "Brief: Tune the database pool.", sources: SOURCES))
 }
