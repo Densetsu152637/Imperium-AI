@@ -610,7 +610,7 @@ mod tests {
         assert!(shape.exact);
         assert_eq!(shape.full_elements, 10 * 8 * 2 * (4096 / 32));
         assert_eq!(
-            shape.bytes_per_token(CacheType::Q8_0).0 * 2 / 17,
+            shape.bytes_per_token(CacheType::Q8_0).0 * 16 / 17,
             shape.full_elements
         );
         assert!(KvShape::from_gguf(&crate::gguf::GgufInfo::default()).is_err());
