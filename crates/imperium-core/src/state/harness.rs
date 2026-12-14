@@ -137,6 +137,21 @@ impl DaemonState {
         Ok(choice)
     }
 
+    /// Keys for Ratio state that is kept in memory: fresh, with tapes under the user's tape key
+    /// when the secret store holds it, else under a key of their own (the tape then replays
+    /// only in this session), so an unavailable store never fails a start.
+    fn ephemeral_ratio_keys(&self) -> Result<imperium_engine::ratio::Keys, String> {
+        let keys = imperium_engine::ratio::Keys::fresh()?.1;
+        match crate::ratio_state::user_tape_key(self.secrets().as_ref()) {
+            Ok(user) => Ok(keys.with_user_tape(&user)),
+            Err(error) if error.is_store_unavailable() => {
+                tracing::warn!(%error, "the session's tape uses a key of its own");
+                Ok(keys)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// The engine's harness for an interactive session: its key and store journal in the
     /// secret store and beside its journal (`crate::ratio_state`), the root model under the
     /// names a package uses for it, no caps beyond the session's budgets.
@@ -152,20 +167,32 @@ impl DaemonState {
         settings: &imperium_config::Settings,
         local: bool,
     ) -> Result<Harness, String> {
-        let (keys, store_journal): (_, Arc<dyn StoreJournal>) = match journal {
-            Some(journal) => (
-                crate::ratio_state::session_keys(self.secrets().as_ref(), id)?,
-                Arc::new(crate::ratio_state::SessionJournal::new(
-                    id,
-                    journal,
-                    Arc::clone(self.secrets()),
+        let remembered = match journal {
+            Some(journal) => match crate::ratio_state::session_keys(self.secrets().as_ref(), id) {
+                Ok(keys) => Some((
+                    keys,
+                    Arc::new(crate::ratio_state::SessionJournal::new(
+                        id,
+                        journal,
+                        Arc::clone(self.secrets()),
+                    )) as Arc<dyn StoreJournal>,
                 )),
-            ),
+                // No usable secret store (no Secret Service on a headless Linux host): the
+                // session keeps its Ratio state in memory, as an unremembered one does, and
+                // cannot resume it after a restart. Any other failure still refuses the start.
+                Err(error) if error.is_store_unavailable() => {
+                    tracing::warn!(%error, session = id, "the session's Ratio state is kept in memory");
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            },
             // A session that is not remembered keeps its Ratio state in memory.
+            None => None,
+        };
+        let (keys, store_journal): (_, Arc<dyn StoreJournal>) = match remembered {
+            Some(pair) => pair,
             None => (
-                imperium_engine::ratio::Keys::fresh()?
-                    .1
-                    .with_user_tape(&crate::ratio_state::user_tape_key(self.secrets().as_ref())?),
+                self.ephemeral_ratio_keys()?,
                 Arc::new(MemoryJournal::default()),
             ),
         };
