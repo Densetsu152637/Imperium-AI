@@ -197,7 +197,12 @@ fn write_private_with(path: &std::path::Path, text: &str, exclusive: bool) -> an
         options.mode(0o600);
     }
     use std::io::Write;
-    options.open(path)?.write_all(text.as_bytes())?;
+    let result = options.open(path)?.write_all(text.as_bytes());
+    if exclusive && result.is_err() {
+        // If exclusive is true and writing failed, delete the file to avoid leaving a partial or empty file
+        let _ = std::fs::remove_file(path);
+    }
+    result?;
     Ok(())
 }
 
@@ -917,6 +922,7 @@ mod tls_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn forwards_target_the_remote_loopback() {
@@ -1000,5 +1006,31 @@ mod tests {
              -o StreamLocalBindMask=0177 -o StreamLocalBindUnlink=yes \
              -L /home/me/remotes/gpu-box.sock:/home/me/.local/share/imperium/ipc/daemon.sock -- gpu-box"
         );
+    }
+
+    #[test]
+    fn exclusive_write_error_leaves_existing_file_unchanged() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("imperium_test_exclusive_{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let test_file = temp_dir.join("test_file.txt");
+
+        // Create an initial file with some content
+        fs::write(&test_file, "original content").unwrap();
+
+        // Try to write with exclusive=true to a file that already exists
+        // This should fail and not modify the existing file
+        let result = write_private_with(&test_file, "new content", true);
+
+        // The operation should fail
+        assert!(result.is_err());
+
+        // The existing file should still have its original content
+        let content = fs::read_to_string(&test_file).unwrap();
+        assert_eq!(content, "original content");
+
+        // Clean up
+        std::fs::remove_dir_all(&temp_dir).unwrap();
     }
 }
