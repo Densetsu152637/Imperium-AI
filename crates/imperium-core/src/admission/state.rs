@@ -19,8 +19,10 @@ pub(super) struct Ticket {
     pub(super) origin: String,
     pub(super) session_id: String,
     pub(super) lane: Lane,
-    /// The message time: ordering and the `max_defer` clock count from here.
+    /// The message time: used for ordering only.
     pub(super) enqueued_ms: u64,
+    /// When the gate queued this ticket: the `max_defer` and starvation clocks count from here.
+    pub(super) queued_ms: u64,
     pub(super) resuming: bool,
     /// A person asked for it to run now: the load check is waived.
     pub(super) promoted: bool,
@@ -181,6 +183,7 @@ impl GateState {
                 session_id: request.session_id,
                 lane: request.lane,
                 enqueued_ms: request.enqueued_ms.unwrap_or(now_ms),
+                queued_ms: now_ms,
                 resuming: request.resuming,
                 promoted: false,
                 max_defer_ms: request.max_defer_ms.unwrap_or(policy.max_defer_ms),

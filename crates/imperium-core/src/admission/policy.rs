@@ -308,7 +308,7 @@ impl<'a> View<'a> {
     }
 
     fn starved(&self, ticket: &Ticket) -> bool {
-        self.env.now_ms.saturating_sub(ticket.enqueued_ms) >= self.policy.swap_starvation_ms
+        self.env.now_ms.saturating_sub(ticket.queued_ms) >= self.policy.swap_starvation_ms
     }
 
     /// The load check does not hold this ticket back: it already started, a person promoted it,
@@ -316,11 +316,12 @@ impl<'a> View<'a> {
     fn load_exempt(&self, ticket: &Ticket) -> bool {
         ticket.resuming
             || ticket.promoted
-            || self.env.now_ms.saturating_sub(ticket.enqueued_ms) >= ticket.max_defer_ms
+            || self.env.now_ms.saturating_sub(ticket.queued_ms) >= ticket.max_defer_ms
     }
 
     fn past_load(&self, ticket: &Ticket) -> bool {
-        !ticket.resuming && self.env.load != Load::Quiet && self.load_exempt(ticket)
+        !ticket.resuming
+            && (ticket.promoted || (self.env.load != Load::Quiet && self.load_exempt(ticket)))
     }
 
     fn lane_free(&self, lane: &Lane) -> bool {

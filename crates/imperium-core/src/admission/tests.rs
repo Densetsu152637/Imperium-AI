@@ -409,6 +409,39 @@ fn a_promotion_skips_the_load_check_but_not_lane_capacity() {
 }
 
 #[test]
+fn an_old_message_time_does_not_shorten_the_defer_or_starvation_clocks() {
+    let rig = Rig::new();
+    let lane = model("m");
+    rig.lane(&lane, 2);
+    rig.advance(1_000_000);
+    rig.env(|env| env.load = Load::Busy);
+    let mut old = rig.submit_request(TurnRequest::new("a", "s1", lane.clone()).enqueued_at(1));
+    assert!(
+        !old.runs(),
+        "queued now, so it still yields to a busy machine"
+    );
+    rig.advance(899_999);
+    assert!(!old.runs());
+    rig.advance(1);
+    assert!(old.runs(), "max_defer counts from when the gate queued it");
+}
+
+#[test]
+fn a_promotion_under_a_quiet_machine_still_gets_a_grace() {
+    let rig = Rig::new();
+    let lane = model("m");
+    rig.lane(&lane, 1);
+    let mut a = rig.submit("a", "s1", &lane);
+    let mut b = rig.submit("a", "s2", &lane);
+    assert!(a.runs());
+    assert_eq!(rig.gate.promote("s2"), 1);
+    assert!(!b.runs(), "the lane is full");
+    a.finish();
+    assert!(b.runs());
+    assert!(b.permit.as_ref().unwrap().yield_grace_until_ms().is_some());
+}
+
+#[test]
 fn a_running_turn_can_be_given_a_grace_by_session() {
     let rig = Rig::new();
     let lane = model("m");

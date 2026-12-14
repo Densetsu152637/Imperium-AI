@@ -52,6 +52,8 @@ impl Clock for SystemClock {
 /// What the machine looks like. The daemon implements it from the load view, the local runtime's
 /// slots and placements and the user's sessions; tests supply a fake.
 pub trait Machine: Send + Sync + std::fmt::Debug {
+    /// Must not block or take daemon locks: the gate calls it outside its own lock, but permit
+    /// drops call it from arbitrary contexts.
     fn env(&self, now_ms: u64) -> Env;
 }
 
@@ -307,6 +309,8 @@ impl TurnGate for Gate {
 
     fn cancel(&self, session_id: &str, ticket: Option<TicketId>) -> usize {
         let inner = &self.inner;
+        // Read the machine before taking the gate lock: it may take daemon locks.
+        let env = inner.machine.env(inner.clock.now_ms());
         let mut state = inner.lock();
         let doomed: Vec<TicketId> = state
             .queued
@@ -320,7 +324,6 @@ impl TurnGate for Gate {
         }
         if !doomed.is_empty() {
             // A removed ticket may have been the one a drain or a fair turn waited behind.
-            let env = inner.machine.env(inner.clock.now_ms());
             inner.dispatch(&mut state, &env);
         }
         doomed.len()
@@ -328,6 +331,7 @@ impl TurnGate for Gate {
 
     fn promote(&self, session_id: &str) -> usize {
         let inner = &self.inner;
+        let env = inner.machine.env(inner.clock.now_ms());
         let mut state = inner.lock();
         let mut promoted = 0;
         for ticket in state
@@ -339,7 +343,6 @@ impl TurnGate for Gate {
             promoted += 1;
         }
         if promoted > 0 {
-            let env = inner.machine.env(inner.clock.now_ms());
             inner.dispatch(&mut state, &env);
         }
         promoted
