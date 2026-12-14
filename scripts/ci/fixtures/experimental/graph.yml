@@ -15,3 +15,5 @@ jobs:
     needs: [gate-any-os]
   late:
     needs: [detect, rust]
+  gateway-x:
+    needs: [detect, rust]

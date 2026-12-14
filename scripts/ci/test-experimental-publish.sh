@@ -113,17 +113,19 @@ check "verdict: a job list without detect allows no early pass" "linux wait;wind
 # The early pass holds only while no CI job other than the aggregates needs a job besides
 # `detect`, including the jobs of a called workflow (presence-e2e.yml).
 # needs_beyond_detect <workflow...>: jobs that need more than `detect`, except the aggregates the
-# verdict leaves out (job keys gate* for every `CI gate*` job, and stable-markers*).
+# verdict leaves out (the `CI gate*` jobs, keys gate and gate-any-os, and stable-markers*).
 needs_beyond_detect() {
   awk '
     /^jobs:/ { in_jobs = 1; next }
     in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { key = $1; sub(/:$/, "", key) }
-    in_jobs && /^    needs:/ && $0 !~ /needs:[[:space:]]*detect[[:space:]]*$/ && key !~ /^gate/ && key !~ /^stable-markers/ {
+    in_jobs && /^    needs:/ && $0 !~ /needs:[[:space:]]*detect[[:space:]]*$/ && key != "gate" && key != "gate-any-os" && key !~ /^stable-markers/ {
       print FILENAME ": " key
     }
   ' "$@"
 }
-check "early pass: the aggregates are exempt, other jobs with more needs are not"   "$fixtures/graph.yml: late" "$(needs_beyond_detect "$fixtures/graph.yml")"
+check "early pass: only the aggregates are exempt (late and gateway-x are reported)" \
+  "$fixtures/graph.yml: late;$fixtures/graph.yml: gateway-x;" \
+  "$(needs_beyond_detect "$fixtures/graph.yml" | tr '\n' ';')"
 graph="$(needs_beyond_detect .github/workflows/ci.yml .github/workflows/presence-e2e.yml)"
 check "early pass: no CI job needs more than detect" "" "$graph"
 
