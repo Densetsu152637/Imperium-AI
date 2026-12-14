@@ -1759,6 +1759,9 @@ const FAN_OUT: &[&str] = &[
     "keep_as_knowledge",
     "start_session",
     ACTIVATE_PLUGIN,
+    // They add or remove MCP servers, whose tools the frame never listed.
+    "install_extension",
+    "uninstall_extension",
 ];
 
 /// What a harness call is told when it was withdrawn before it ran.
