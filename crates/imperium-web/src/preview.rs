@@ -144,7 +144,8 @@ impl PreviewTools {
             | Sandbox::OsLandlock { network: true } => None,
             sandbox @ (Sandbox::Os { network: false }
             | Sandbox::OsLandlock { network: false }
-            | Sandbox::Container { .. }) => Some(format!(
+            | Sandbox::Container { .. }
+            | Sandbox::Throwaway(_)) => Some(format!(
                 "the session's isolation ({}) keeps a server's port from being reached by the \
                  app; use the policy tier or allow the OS sandbox network",
                 sandbox.label()
