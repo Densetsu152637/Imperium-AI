@@ -1,12 +1,25 @@
 // Motion started from script (docs/22, Motion). The one helper is `viewTransition`: a change of
-// view (another session, a dialog's page, a tab, a folded panel, a dialog or sheet going away)
-// cross-fades through the View Transitions API instead of cutting. The browser animates two
+// view (another session, a dialog's page, a tab, a dialog or sheet going away)
+// cross-fades through the View Transitions API instead of cutting. It is for swaps that keep their
+// layout: where content moves (a folded panel, a reordered list) the two pictures would show it
+// twice, so those use an animation of their own. The browser animates two
 // pictures of the page, so only opacity moves: no layout property is animated, nothing stays
 // mounted to animate out, and the new view is live and takes input from its first frame.
 
 import { flushSync } from "react-dom";
 
-type TransitionDocument = Document & { startViewTransition?: (update: () => void) => unknown };
+/** What `startViewTransition` gives back, as far as this file reads it. */
+type Started = { ready?: PromiseLike<unknown> } | undefined;
+type TransitionDocument = Document & { startViewTransition?: (update: () => void) => Started };
+
+/**
+ * A transition that a newer one overtakes is skipped, and its `ready` promise rejects with an
+ * AbortError: expected, and not worth an unhandled rejection in the console. Only `ready` is
+ * quieted, so an `update` that throws is still reported through the transition's other promises.
+ */
+const quietWhenSkipped = (started: Started): void => {
+  started?.ready?.then(undefined, () => undefined);
+};
 
 /** Whether motion is reduced: the app's setting (the root's `reduce-motion` class) or the operating system's preference. */
 export function motionReduced(): boolean {
@@ -29,5 +42,5 @@ export function viewTransition(update: () => void): void {
     update();
     return;
   }
-  (document as TransitionDocument).startViewTransition?.(() => flushSync(update));
+  quietWhenSkipped((document as TransitionDocument).startViewTransition?.(() => flushSync(update)));
 }

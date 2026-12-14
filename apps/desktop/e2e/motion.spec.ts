@@ -64,3 +64,40 @@ test("with reduced motion no view transition starts and the view still changes",
   test.skip(count === null, "this browser has no View Transitions API");
   expect(count).toBe(0);
 });
+
+test("two changes of view in one task overlap without an error", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+  await openApp(page);
+  await page.getByRole("banner").getByRole("button", { name: "Settings" }).press("Enter");
+  const settings = page.getByRole("dialog", { name: "Settings" });
+  const sections = settings.getByRole("navigation", { name: "Settings sections" });
+  await expect(sections.getByRole("button", { name: "Appearance" })).toBeVisible();
+  // Both clicks land before the first transition is ready, so the browser skips it for the second.
+  await sections.evaluate((nav) => {
+    const byName = (name: string) => [...nav.querySelectorAll("button")].find((button) => button.textContent?.trim() === name);
+    byName("Appearance")?.click();
+    byName("Chat")?.click();
+  });
+  await expect(settings.getByRole("heading", { name: "Chat" })).toBeVisible();
+  // An unhandled rejection is reported a task or two later.
+  await page.waitForTimeout(300);
+  expect(errors).toEqual([]);
+});
+
+test("a sheet closed with Esc leaves through a view transition, like its close button and scrim", async ({ page }) => {
+  await page.setViewportSize({ width: 560, height: 800 });
+  await countTransitions(page);
+  await openApp(page);
+  await page.getByRole("banner").getByRole("button", { name: "Sidebar" }).click();
+  const sheet = page.locator("[data-sheet]");
+  await expect(sheet).toBeVisible();
+  const before = await started(page);
+  await page.keyboard.press("Escape");
+  await expect(sheet).toHaveCount(0);
+  test.skip(before === null, "this browser has no View Transitions API");
+  expect(await started(page)).toBe((before ?? 0) + 1);
+});

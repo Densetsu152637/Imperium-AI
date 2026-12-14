@@ -71,3 +71,37 @@ test("a hidden page starts no transition: there is nothing to see, and the updat
   viewTransition(() => (ran += 1));
   assert.deepEqual([ran, fake.started()], [1, 0]);
 });
+
+test("a transition skipped by a newer one rejects its ready promise, and that rejection is handled", async () => {
+  const rejections: unknown[] = [];
+  const onRejection = (reason: unknown) => void rejections.push(reason);
+  process.on("unhandledRejection", onRejection);
+  try {
+    let ran = 0;
+    // As the browser does for the first of two transitions started in one task.
+    globals.document = {
+      documentElement: { classList: { contains: () => false } },
+      visibilityState: "visible",
+      startViewTransition: (update: () => void) => {
+        update();
+        return { ready: Promise.reject(new DOMException("Transition was skipped", "AbortError")) };
+      },
+    };
+    globals.matchMedia = () => ({ matches: false });
+    viewTransition(() => (ran += 1));
+    viewTransition(() => (ran += 1));
+    // Long enough for Node to report a rejection nobody handled.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(ran, 2);
+    assert.deepEqual(rejections, []);
+  } finally {
+    process.off("unhandledRejection", onRejection);
+  }
+});
+
+test("a web view whose startViewTransition returns nothing is still served", () => {
+  const fake = page({});
+  let ran = 0;
+  assert.doesNotThrow(() => viewTransition(() => (ran += 1)));
+  assert.deepEqual([ran, fake.started()], [1, 1]);
+});

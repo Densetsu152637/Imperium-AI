@@ -337,24 +337,31 @@ Also:
 | Token | Value | Use |
 | --- | --- | --- |
 | `--dur-fast` | 120 ms | hover, press, colour, tooltips, scrims |
-| `--dur-base` | 200 ms | menus, popovers, sheets, folding |
-| `--dur-slow` | 300 ms | dialogs |
-| `--ease-standard` | | state and position changes |
-| `--ease-enter` | emphasized decelerate | dialogs and sheets entering |
-| `--ease-exit` | | anything leaving |
+| `--dur-base` | 200 ms | menus, popovers, sheets entering, an unfolded panel's body, a row or message arriving, a change of view (the cross-fade), a dialog or sheet leaving |
+| `--dur-slow` | 300 ms | dialogs entering |
+| `--ease-standard` | | state and position changes; the cross-fade of a change of view, a dialog or sheet leaving included |
+| `--ease-enter` | emphasized decelerate | dialogs, sheets, toasts, rows and messages entering |
+| `--ease-exit` | | an element's own exit transition (none today: what leaves, leaves through the cross-fade or at once) |
 
 - Things enter and leave with a transition. Exit uses `@starting-style` and
   `transition-behavior: allow-discrete` as progressive enhancement: where unsupported the element
   simply disappears, and a component is never kept mounted just to animate out. `[P X8]`
-- **A change of view cross-fades.** Choosing another session, a dialog's page, a tab, folding a
-  panel, and closing a dialog or sheet go through `viewTransition` (`@imperium/ui`), which uses
-  the View Transitions API: the old picture fades into the new one over `--dur-base`. A feature
-  that swaps a whole view calls it; it never writes its own cross-fade, never names a
-  `view-transition-name` (a named part paints above a dialog that is fading out) and never calls
-  it from a timer or a stream, only from the user's own action. Under reduced motion it starts
-  no transition. `[new]` (owner feedback, 2026-12-15) `[C packages/ui/src/motion.ts]`
-- **Entering uses `--ease-enter`, a state change `--ease-standard`.** A row that joins a list
-  fades in; a transcript entry, a queued message and a toast rise in. `[new]`
+- **A change of view cross-fades.** Choosing another session, a dialog's page, a tab, and
+  closing a dialog or sheet (Esc, its close button or its scrim) go through `viewTransition`
+  (`@imperium/ui`), which uses the View Transitions API: the old picture fades into the new one
+  over `--dur-base`. A feature that swaps a whole view calls it; it never writes its own
+  cross-fade, never names a `view-transition-name` (a named part paints above a dialog that is
+  fading out) and never calls it from a timer or a stream, only from the user's own action.
+  Under reduced motion it starts no transition. `[new]` (proposed after owner feedback,
+  2026-12-15; awaits owner sign-off) `[C packages/ui/src/motion.ts]`
+- **Only a swap that keeps its layout cross-fades.** Where content moves (folding a panel, a
+  reorder, a resize) the two pictures would show it twice, so it is never routed through
+  `viewTransition`: the content moves at once and what appeared animates by itself (an unfolded
+  panel's body fades in). `[new]` (review finding, 2026-12-15; awaits owner sign-off)
+- **Entering uses `--ease-enter`, a state change `--ease-standard`.** A transcript entry, a
+  queued message and a toast rise in. A row fades in only when it joins a list that is already
+  showing (`useJoined`): the rows a list starts with, and those of a list that mounts again,
+  appear at once. `[new]` (awaits owner sign-off)
 - Animate `opacity` and `transform` only. Never animate a blur radius, the size of a blurred
   surface, or a layout property on a list that can be long. `[new]` (from the blur budget)
 - Motion explains a change (where a sheet came from); it never delays input. No animation longer
@@ -484,6 +491,12 @@ tagged; the 2.2 floor itself is `[new]` (the plan says WCAG AA, and its checks r
   1024 × 700 and 560 × 800. `[P Usability journeys]` `[C apps/desktop/e2e/matrix.ts]`
 - **Light is a first-class theme**, not an inversion: it has its own values for every token and
   its own contrast table. A colour that only works in dark is a defect. `[P Design tokens]`
+- **A palette is one token set.** It replaces the surfaces, the backdrop and its glows, the glass
+  tints, the link and (in light) the inks, and nothing else; it is never a second stylesheet or a
+  branch in a component. A new palette is added to `tokens.css` under `:where([data-dark="…"])`
+  or `:where([data-light="…"])`, to `settings/palettes.ts`, `boot.css`, `boot.js` and `main.rs`;
+  the contrast test then runs on it without another edit, and `boot.test.ts` fails until the
+  copies agree. `[new]` (owner request, 2026-12-15) `[C apps/desktop/src/settings/palettes.ts]`
 - **A new token** is added in the token file with a dark value, a light value and, if it is
   translucent, a reduced-transparency value; with a comment naming its role; and with its
   contrast pairings in `tokenContrast.test.ts`. `[P D2, UIX/1]`
@@ -491,12 +504,6 @@ tagged; the 2.2 floor itself is `[new]` (the plan says WCAG AA, and its checks r
   screen (`boot.css`, `boot.js`), `palettes.ts`, `main.rs` and `tauri.conf.json` repeat each
   palette's `--bg` and are held together by `boot.test.ts`. A change to a `--bg` changes all of them. `[07 Loading screen and no white flash]`
 - **Mod frames** are built with opaque token values and the resolved `color-scheme`. `[P D2]`
-- **A palette is one token set.** It replaces the surfaces, the backdrop and its glows, the glass
-  tints, the link and (in light) the inks, and nothing else; it is never a second stylesheet or a
-  branch in a component. A new palette is added to `tokens.css` under `:where([data-dark="…"])`
-  or `:where([data-light="…"])`, to `settings/palettes.ts`, `boot.css`, `boot.js` and `main.rs`;
-  the contrast test then runs on it without another edit, and `boot.test.ts` fails until the
-  copies agree. `[new]` (owner request, 2026-12-15) `[C apps/desktop/src/settings/palettes.ts]`
   `[07 Theming]`
 
 ## Performance budget for blur

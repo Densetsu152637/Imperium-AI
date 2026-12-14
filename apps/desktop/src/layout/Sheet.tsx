@@ -82,7 +82,8 @@ export function useSheet(open: boolean, onClose: () => void, returnFocus?: RefOb
       // A dialog above the sheet (Settings, opened from a panel's menu) closes first.
       if (document.querySelector(MODAL_SELECTOR)) return;
       event.preventDefault();
-      close.current();
+      // The same way out as the close button and the scrim: the sheet fades.
+      viewTransition(close.current);
     };
     window.addEventListener("keydown", onKey);
     return () => {

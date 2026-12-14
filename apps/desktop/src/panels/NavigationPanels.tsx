@@ -20,6 +20,7 @@ import { ProjectIcon, environmentIcon, projectName, sameFolder } from "../enviro
 import type { SearchClient } from "../sessions/sessionSearch";
 import { agentOfSession, agentTitle, startedByNote } from "../sessions/agents";
 import { formatAgo } from "../shared/ago";
+import { useJoined } from "../shared/joined.ts";
 import { branchNote, nestBranches } from "../sessions/branches";
 import { deleteItem } from "../sessions/deleteSession";
 import { formatCost, sessionTitle, totals, type SessionState } from "@imperium/client";
@@ -66,6 +67,8 @@ export function EnvironmentsPanel({
   onSelect: (id: string) => void;
   actions: EnvironmentActions;
 }) {
+  // Only an environment added while the list is showing fades in (docs/22, Motion).
+  const joined = useJoined(environments.map((env) => env.id));
   if (environments.length === 0) {
     return (
       <div className="environments">
@@ -83,7 +86,7 @@ export function EnvironmentsPanel({
         {sortEnvironments(environments).map((env) => {
           const isSelected = env.id === selected;
           return (
-            <li key={env.id}>
+            <li key={env.id} className={joined.has(env.id) ? "joined" : undefined}>
               <div className="row nav-row">
                 <button
                   className={`row-main nav-row-main${isSelected ? " selected" : ""}`}
@@ -237,6 +240,8 @@ export function SessionsPanel({
   const [searchActive, setSearching] = useState(false);
   // The session whose title is being edited in place.
   const [renaming, setRenaming] = useState<string | null>(null);
+  // Only a session that arrives while the list is showing fades in (docs/22, Motion).
+  const joined = useJoined(sessions.map((session) => session.summary.session_id));
   // While a query is entered, its results stand in for the list.
   const searching = searchActive && !!client && !!onOpenHit;
   const inScope = scope ? sessions.filter((s) => environmentOf(s, environments)?.id === scope.id) : sessions;
@@ -289,7 +294,7 @@ export function SessionsPanel({
       if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur();
     };
     return (
-      <li key={id} className={depth > 0 ? "branch-row" : undefined} style={depth > 0 ? { ["--branch-depth" as string]: depth } : undefined}>
+      <li key={id} className={[depth > 0 && "branch-row", joined.has(id) && "joined"].filter(Boolean).join(" ") || undefined} style={depth > 0 ? { ["--branch-depth" as string]: depth } : undefined}>
         <div className="row nav-row session-row">
           {renaming === id ? (
             <input

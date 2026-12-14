@@ -1102,15 +1102,20 @@ when they open downward (one that opens above its trigger only fades); tooltips 
 over `--dur-fast`; sheets slide in over `--dur-base` and dialogs rise in over `--dur-slow`; folding
 a panel and the chevron that turns with it use `--dur-base`; hover and press colour changes use
 `--dur-fast` with `--ease-standard`; dialogs, sheets, toasts and info tips enter with `--ease-enter`.
-A row that joins a list (`.list > li`) fades in and a queued message rises in, as a transcript
-entry does.
+A queued message rises in, as a transcript entry does. An environment or session row fades in only
+when it joins a list that is already showing (`shared/joined.ts`, the `joined` class); the rows a
+list starts with, and those of a list that mounts again, appear at once.
 
 A change of view is a view transition: `viewTransition` (`@imperium/ui`, `motion.ts`) runs the
 state change inside `document.startViewTransition`, and the old picture of the page fades into the
 new one over `--dur-base` (`base.css`, `::view-transition-old(root)` and `-new(root)`). It is used
 for choosing a session or the new-session view, a dialog's navigation (Settings, the model and
-environment windows), `Tabs`, folding a panel, and a dialog or sheet closed with Esc, its close
-button or its scrim, which is how those leave without staying mounted. Only opacity moves; the
+environment windows), `Tabs`, and a dialog or sheet closed with Esc, its close button or its
+scrim, which is how those leave without staying mounted. It is only for swaps that keep their
+layout: folding a panel moves the panels below it, and a cross-fade would show them twice, so the
+fold happens at once and a body the user just unfolded fades in over `--dur-base`
+(`.panel.unfolded`). A transition overtaken by a newer one is skipped by the browser, and its
+rejected `ready` promise is handled. Only opacity moves; the
 state change waits one frame for the browser to take the old picture, the new view is live from
 its first frame, and the pictures never take the pointer. Where the web view has no View
 Transitions API, the page is hidden or motion is reduced, the change simply happens. Anything
