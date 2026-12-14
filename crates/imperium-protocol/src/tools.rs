@@ -97,6 +97,7 @@ pub fn spawn_agent() -> ToolDefinition {
             "access": {"type": "string", "enum": ["read", "write"], "description": "Set \"write\" for a subagent that will edit files while other writers run at the same time: it gets a git worktree of its own on its own branch (made from the project's last commit), its file tools and commands work there, and when it finishes its changes are committed on that branch and its report says whether the branch merges cleanly; merge it yourself. Outside a repository it shares your folders. Leave it out for a lone writer that should edit your folders directly, and for subagents that only read (they always share your folders). Default read."},
             "agent": {"type": "string", "description": "The name of a named agent from the list in your instructions: the subagent works under that agent's own instructions, with the tools its file lists (never more than yours), and on its model unless you pass model. The brief is still what it is asked to do."},
             "harness": {"type": "string", "description": "A Ratio harness package the subagent runs instead of the native loop, such as std:default; only one harness.offered lists. Its permissions are never wider than yours. Not with single_call or knowledge."},
+            "budget": {"type": "object", "description": "With harness: its spend cap from your budget: tokens, cost_usd, model_calls."},
         }, "required": ["brief"]}),
         status: ToolStatus::Available,
     }

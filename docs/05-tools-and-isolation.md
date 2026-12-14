@@ -1618,9 +1618,14 @@ calls.
 no wider than its parent's: the meet, in every dimension (tools, mode, rules, folders,
 location, `sees`, caps, depth, width, heap, attended), of its own authority and the parent's,
 where the parent's is Imperium's record of the frame whose `spawn_agent` call started it, or the
-delegating agent's own authority. Its tokens, cost and model calls are carved from what that
-frame has left and charged back to it, so a frame's children together never spend more than its
-cap. Its frame is one deeper than the parent's (a parent at the depth limit starts none) and
+delegating agent's own authority. Each turn's tokens, cost and model calls are carved from what
+that frame has left (its `spawn_agent` `budget`, else a 1 / width share), held on the frame's
+ledger while it runs and charged back what it spent, so a frame's children together never spend
+more than its cap. Residual risk: Ratio v0.7.0 offers a host no checked reservation of
+arbitrary amounts, so a turn reads what is left and then holds it under two locks; a model
+call a parallel branch of the same frame admits between the two can overcommit the frame by
+that one call. It needs a Ratio follow-up: a checked `try_hold` of arbitrary amounts under the
+ledger lock. Its frame is one deeper than the parent's (a parent at the depth limit starts none) and
 never writes memory. Its calls then pass the four steps above on
 its own agent, so the session's rules, floor and approvals apply as for any call. Which package
 it may run is decided before it starts: only with `ratio.enabled`, only an offered package when

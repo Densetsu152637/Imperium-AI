@@ -563,6 +563,7 @@ impl super::RatioHost {
         }
         let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         let tools_narrowed = scope.tools != self.scope.tools;
+        let width = scope.width;
         Ok(Begun::Dispatch(DispatchCall {
             id: format!("ratio-{n}"),
             name: tool.to_owned(),
@@ -571,6 +572,7 @@ impl super::RatioHost {
             ledger: super::FrameLedger {
                 ledgers: frame.ledgers.clone(),
                 node: frame.node,
+                width,
             },
             gate: Arc::new(CallGate::default()),
             desk: Arc::clone(&self.desk),
@@ -678,6 +680,7 @@ impl super::RatioHost {
                     ledger: super::FrameLedger {
                         ledgers: frame.ledgers.clone(),
                         node: frame.node,
+                        width: scope.width,
                     },
                     gate: Arc::new(CallGate::default()),
                     desk: Arc::clone(&self.desk),

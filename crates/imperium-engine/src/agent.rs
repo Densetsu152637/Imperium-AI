@@ -342,6 +342,9 @@ pub(crate) struct Agent {
     /// For a harness subagent: the cancellation of its whole run (every turn it takes before it
     /// reports), registered while the run lasts so a cancel before or between turns stops it.
     ratio_cancel: Option<::ratio::CancelToken>,
+    /// For a harness subagent: the frame its run is charged to (that of the call that started or
+    /// resumed it; none for a native or the user's).
+    run_frame: Option<crate::ratio::RunFrame>,
 }
 
 /// A subagent's Ratio harness (RatioHost stage 6): the package it runs instead of the native
@@ -354,8 +357,8 @@ pub(crate) struct SubagentRatio {
     pub(crate) profile: Option<String>,
     /// The task's title (`TaskInput.title`).
     pub(crate) title: String,
-    /// Its budget, carved from the harness frame that started it (none for a native parent).
-    pub(crate) carve: Option<Arc<crate::ratio::Carve>>,
+    /// Its budget (`spawn_agent`'s `budget`, and what it has spent of it).
+    pub(crate) carve: Arc<crate::ratio::Carve>,
 }
 
 /// The labels the journal says the main conversations of `agents` hold: every
@@ -626,6 +629,7 @@ impl Agent {
             dispatch_ledger: None,
             cancelled: false,
             ratio_cancel: None,
+            run_frame: None,
         }
     }
 

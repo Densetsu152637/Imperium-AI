@@ -306,7 +306,10 @@ impl Agent {
             parent: sub.map(|sub| Arc::clone(&sub.parent)),
             task,
             cancel: cancel.clone(),
-            carve: sub.and_then(|sub| sub.carve.clone()),
+            carve: sub.map(|sub| crate::ratio::TurnCarve {
+                carve: Arc::clone(&sub.carve),
+                frame: self.run_frame.clone(),
+            }),
             tools,
             info,
             plan: Some(Arc::clone(&self.plan)),

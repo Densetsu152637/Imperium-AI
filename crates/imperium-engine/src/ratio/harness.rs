@@ -136,126 +136,216 @@ impl Drop for CancelEntry<'_> {
 /// what its model calls spend, which its turn counts.
 const CARVED: [BudgetKind; 3] = [BudgetKind::Tokens, BudgetKind::Cost, BudgetKind::ModelCalls];
 
+/// How many shares of what a frame has left one turn of a subagent takes when the frame's
+/// width gives no bound.
+const DEFAULT_SHARES: u64 = 4;
+
 /// The budget ledger of the harness frame a tool call was made in (Ratio's own, for the
 /// evaluation that made it), so a subagent the call starts is charged to that frame.
 #[derive(Debug, Clone)]
 pub struct FrameLedger {
     pub ledgers: Ledgers,
     pub node: NodeId,
+    /// The frame's width limit: by default a subagent's turn takes this share of what the
+    /// frame has left.
+    pub width: u32,
 }
 
-/// A harness subagent's budget, carved from what the frame that started it has left: each turn
-/// holds the frame's remaining tokens, cost and model calls on the frame's ledger (and its
-/// ancestors') as a reservation, runs with that as its cap, and is charged back what it spent,
-/// the unspent rest given back. A frame's children together never spend more than its cap,
-/// and a sibling started while a child holds the frame's budget gets only what is left.
-#[derive(Debug)]
+/// The frame a harness subagent's run (its turns until it reports) is charged to: the frame of
+/// the call that started or resumed it, and whether a carved kind was capped on that frame's
+/// path when the call was made (a frame that closed since keeps the answer).
+#[derive(Debug, Clone)]
+pub struct RunFrame {
+    ledger: FrameLedger,
+    capped: bool,
+}
+
+impl RunFrame {
+    #[must_use]
+    pub fn new(ledger: FrameLedger) -> RunFrame {
+        let left = ledger.ledgers.remaining(ledger.node);
+        let capped = CARVED.iter().any(|&kind| left.get(kind).is_some());
+        RunFrame { ledger, capped }
+    }
+}
+
+/// The amount of `kind` in `amounts`.
+fn amount(amounts: &Amounts, kind: BudgetKind) -> u64 {
+    match kind {
+        BudgetKind::Tokens => amounts.tokens,
+        BudgetKind::Cost => amounts.cost,
+        BudgetKind::ModelCalls => amounts.model_calls,
+        BudgetKind::Steps => amounts.steps,
+        BudgetKind::ToolCalls => amounts.tool_calls,
+        BudgetKind::Wall => 0,
+    }
+}
+
+/// A harness subagent's budget: what `spawn_agent`'s `budget` gave it for its whole life, and
+/// what it has spent of that. Each turn runs capped at the least of what it has left of that
+/// budget and its share of what the frame charged for the turn has left (by default
+/// `1 / width` of it), holds that on the frame's ledger (and its ancestors') while it runs,
+/// and is charged what it spent when it ends, the rest given back. A frame's children
+/// together never spend more than its cap, several can run at once, and the frame keeps budget
+/// for its own calls. Nothing is held when no carved kind is capped on the frame's path.
+#[derive(Debug, Default)]
 pub struct Carve {
-    frame: FrameLedger,
-    /// What was held when the subagent was started, for its first turn.
-    first: Mutex<Option<(Reservation, Caps)>>,
+    given: Caps,
+    spent: Mutex<Amounts>,
 }
 
 impl Carve {
-    /// Holds what `frame` has left for a subagent it starts now.
+    /// A carve of `given` (only its tokens, cost and model calls count; `Caps::NONE`: no budget
+    /// of its own, only a share of each frame it runs under).
+    #[must_use]
+    pub fn new(given: Caps) -> Carve {
+        Carve {
+            given,
+            spent: Mutex::default(),
+        }
+    }
+
+    /// Whether a subagent started now from `frame` gets a budget it can run on.
     ///
     /// # Errors
     ///
-    /// When the frame has closed, or has none left of a kind it caps.
-    pub fn at_spawn(frame: FrameLedger) -> Result<Carve, String> {
-        let held = hold_remaining(&frame)?;
-        Ok(Carve {
-            frame,
-            first: Mutex::new(Some(held)),
-        })
-    }
-
-    /// The budget for one turn: what was held at the start for the first, what the frame has
-    /// left then for each later one.
-    fn begin(&self) -> Result<CarveHold, String> {
-        let first = self
-            .first
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let (reservation, caps) = match first {
-            Some(held) => held,
-            None => hold_remaining(&self.frame)?,
-        };
-        Ok(CarveHold {
-            ledgers: self.frame.ledgers.clone(),
-            reservation: Some(reservation),
-            caps,
-        })
-    }
-}
-
-impl Drop for Carve {
-    fn drop(&mut self) {
-        // Held at the start for a turn that never ran: given back uncharged.
-        if let Some((reservation, _)) = self
-            .first
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let _ = self.frame.ledgers.cancel(&reservation);
+    /// The budget asks for more than the frame has left, or the frame has too little left for
+    /// a share.
+    pub fn check(&self, frame: Option<&RunFrame>) -> Result<(), String> {
+        if let Some(frame) = frame.filter(|frame| frame.capped) {
+            let left = frame.ledger.ledgers.remaining(frame.ledger.node);
+            for kind in CARVED {
+                if let (Some(given), Some(left)) = (self.given.get(kind), left.get(kind))
+                    && given > left
+                {
+                    return Err(format!(
+                        "its budget asks for {given} {} and the frame has {left} left",
+                        kind.name()
+                    ));
+                }
+            }
         }
+        self.plan(frame).map(|_| ())
     }
-}
 
-/// Holds on `frame`'s ledger what it has left of each carved kind.
-fn hold_remaining(frame: &FrameLedger) -> Result<(Reservation, Caps), String> {
-    let left = frame.ledgers.remaining(frame.node);
-    let mut caps = Caps::NONE;
-    for kind in CARVED {
-        if let Some(n) = left.get(kind) {
-            if n == 0 {
+    /// The caps one turn charged to `frame` runs with.
+    fn plan(&self, frame: Option<&RunFrame>) -> Result<Caps, String> {
+        let spent = *self.spent.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = frame
+            .filter(|frame| frame.capped)
+            .map(|frame| frame.ledger.ledgers.remaining(frame.ledger.node));
+        let shares = frame.map_or(DEFAULT_SHARES, |frame| match frame.ledger.width {
+            0 => DEFAULT_SHARES,
+            width => u64::from(width),
+        });
+        let mut caps = Caps::NONE;
+        for kind in CARVED {
+            let own = self
+                .given
+                .get(kind)
+                .map(|given| given.saturating_sub(amount(&spent, kind)));
+            if own == Some(0) {
+                return Err(format!("it has spent its budget of {}", kind.name()));
+            }
+            let share = left.and_then(|left| left.get(kind)).map(|left| match own {
+                // A budget of its own is taken whole, within what the frame has left.
+                Some(own) => own.min(left),
+                None => left / shares,
+            });
+            if share == Some(0) {
                 return Err(format!(
-                    "the harness frame that starts it has no {} left (a subagent it started \
-                     before may hold it until it ends)",
+                    "the harness frame it is charged to has too little {} left for a subagent's \
+                     share",
                     kind.name()
                 ));
             }
-            caps.set(kind, Some(n));
+            caps.set(kind, share.or(own));
         }
+        Ok(caps)
     }
-    let held = Amounts {
-        tokens: caps.tokens.unwrap_or(0),
-        cost: caps.cost.unwrap_or(0),
-        model_calls: caps.model_calls.unwrap_or(0),
-        ..Amounts::default()
-    };
-    let reservation = frame
-        .ledgers
-        .hold(frame.node, held, None)
-        .ok_or("the harness frame that starts it has closed")?;
-    Ok((reservation, caps))
+
+    /// The budget for one turn charged to `frame`: held on the frame's ledger when a carved
+    /// kind is capped there.
+    fn begin(self: &Arc<Self>, frame: Option<&RunFrame>) -> Result<CarveHold, String> {
+        let caps = self.plan(frame)?;
+        let held = match frame.filter(|frame| frame.capped) {
+            Some(frame) => {
+                let amounts = Amounts {
+                    tokens: caps.tokens.unwrap_or(0),
+                    cost: caps.cost.unwrap_or(0),
+                    model_calls: caps.model_calls.unwrap_or(0),
+                    ..Amounts::default()
+                };
+                let reservation = frame
+                    .ledger
+                    .ledgers
+                    .hold(frame.ledger.node, amounts, None)
+                    .ok_or(
+                        "the harness frame it is charged to has closed; resume it from a frame \
+                         that is running",
+                    )?;
+                Some((frame.ledger.ledgers.clone(), reservation))
+            }
+            None => None,
+        };
+        Ok(CarveHold {
+            carve: Arc::clone(self),
+            held,
+            caps,
+            done: false,
+        })
+    }
+}
+
+/// A turn's charge, as its own run and the carve count it.
+fn add(spent: &mut Amounts, more: &Amounts) {
+    spent.tokens = spent.tokens.saturating_add(more.tokens);
+    spent.cost = spent.cost.saturating_add(more.cost);
+    spent.model_calls = spent.model_calls.saturating_add(more.model_calls);
 }
 
 /// One turn's carve: its cap, and the reservation it is charged against.
 struct CarveHold {
-    ledgers: Ledgers,
-    reservation: Option<Reservation>,
+    carve: Arc<Carve>,
+    held: Option<(Ledgers, Reservation)>,
     caps: Caps,
+    /// Charged already.
+    done: bool,
 }
 
 impl CarveHold {
-    /// Charges the frame what the turn spent and gives the rest back.
+    /// Charges what the turn spent (to the frame and to the subagent's own budget) and gives
+    /// the rest back.
     fn complete(mut self, spent: Amounts) {
-        if let Some(reservation) = self.reservation.take() {
-            let _ = self.ledgers.complete(&reservation, spent);
+        self.charge(Some(spent));
+    }
+
+    /// `None`: what the turn spent is not known, so all it held is charged.
+    fn charge(&mut self, spent: Option<Amounts>) {
+        let held = self.held.take();
+        let spent =
+            spent.unwrap_or_else(|| held.as_ref().map_or_else(Amounts::default, |(_, r)| r.held));
+        if let Some((ledgers, reservation)) = held {
+            let _ = ledgers.complete(&reservation, spent);
         }
+        add(
+            &mut self
+                .carve
+                .spent
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            &spent,
+        );
+        self.done = true;
     }
 }
 
 impl Drop for CarveHold {
     fn drop(&mut self) {
-        // A turn dropped before it completed: what it spent is not known, so all it held is
-        // charged (towards "spent more", as Ratio's own ledgers lean).
-        if let Some(reservation) = self.reservation.take() {
-            let held = reservation.held;
-            let _ = self.ledgers.complete(&reservation, held);
+        // A turn dropped before it completed (towards "spent more", as Ratio's own ledgers
+        // lean).
+        if !self.done {
+            self.charge(None);
         }
     }
 }
@@ -396,9 +486,14 @@ pub(crate) struct AgentSide {
     pub(crate) task: Option<super::TaskStart>,
     /// Cancels the turn's evaluation (a cancelled subagent).
     pub(crate) cancel: CancelToken,
-    /// For a subagent started from a harness frame: its budget, carved from what that frame
-    /// has left, and charged back to it.
-    pub(crate) carve: Option<Arc<Carve>>,
+    /// For a harness subagent: its budget, and the frame its turn is charged to.
+    pub(crate) carve: Option<TurnCarve>,
+}
+
+/// A harness subagent's budget for one turn: its own carve, and the frame of its run.
+pub(crate) struct TurnCarve {
+    pub(crate) carve: Arc<Carve>,
+    pub(crate) frame: Option<RunFrame>,
 }
 
 /// The turn's usage, as the stream charged it, each call told to the observer.
@@ -509,7 +604,11 @@ pub(crate) async fn run(
         observer: side.observer.clone(),
     });
     // A subagent started from a harness frame runs on what that frame has left.
-    let carved = side.carve.as_ref().map(|carve| carve.begin()).transpose();
+    let carved = side
+        .carve
+        .as_ref()
+        .map(|turn| turn.carve.begin(turn.frame.as_ref()))
+        .transpose();
     let scope = carved.and_then(|carved| match scope(harness, &side) {
         Ok(mut scope) => {
             if let Some(carved) = &carved {
@@ -855,107 +954,161 @@ mod tests {
         assert!(refused.contains("depth limit"), "{refused}");
     }
 
-    /// A frame's ledger with `tokens` as its cap, and a child frame under it (where the
-    /// `spawn_agent` call is made).
-    fn frame(tokens: u64) -> (FrameLedger, NodeId) {
+    /// A frame's ledger with `tokens` as its cap and this width, and a child frame under it
+    /// (where the `spawn_agent` call is made).
+    fn frame(tokens: Option<u64>, width: u32) -> (RunFrame, NodeId) {
         let caps = Caps {
-            tokens: Some(tokens),
+            tokens,
             ..Caps::NONE
         };
         let (ledgers, root) = Ledgers::new(caps, 4);
         let node = ledgers.open(root, Caps::NONE, 4).unwrap();
-        (FrameLedger { ledgers, node }, root)
+        let ledger = FrameLedger {
+            ledgers,
+            node,
+            width,
+        };
+        (RunFrame::new(ledger), root)
     }
 
-    /// What a child spends, as a turn charges it.
-    fn spend(carve: &Carve, tokens: u64) -> Caps {
-        let hold = carve.begin().unwrap();
-        let caps = hold.caps;
-        hold.complete(Amounts {
-            tokens,
+    fn tokens(n: u64) -> Amounts {
+        Amounts {
+            tokens: n,
             ..Amounts::default()
-        });
-        caps
+        }
     }
 
-    /// Two children of a frame capped at C together spend at most C: the first holds what the
-    /// frame has left while it runs, so the second is refused then, and after the first is
-    /// charged what it spent the second gets only the rest.
+    /// A model call the frame makes itself (a local model, so it is priced).
+    fn model_call() -> ::ratio::frame::ModelCall {
+        ::ratio::frame::ModelCall {
+            input: 10,
+            max_tokens: Some(10),
+            card: Card {
+                max_output: Some(10),
+                window: None,
+                prices: None,
+                local: true,
+                structured: Structured::None,
+                logprobs: false,
+            },
+            min_reply: 1,
+        }
+    }
+
+    /// Two children of a frame capped at C run at once, each holding its share of what is left
+    /// (C / width, then half the rest), and together spend at most C even when each spends all
+    /// it holds; the frame keeps budget for its own model call while they run.
     #[test]
-    fn two_children_of_a_capped_frame_together_spend_at_most_its_cap() {
-        let (frame, root) = frame(50);
-        let first = Carve::at_spawn(frame.clone()).unwrap();
-        let refused = Carve::at_spawn(frame.clone()).unwrap_err();
-        assert!(refused.contains("no tokens left"), "{refused}");
-        assert_eq!(spend(&first, 30).tokens, Some(50));
-        let second = Carve::at_spawn(frame.clone()).unwrap();
-        // Each child spends all of its carve.
-        assert_eq!(spend(&second, 20).tokens, Some(20));
-        assert_eq!(frame.ledgers.spent(root).tokens, 50);
-        // A later turn of either gets nothing: the frame is spent.
-        assert!(first.begin().is_err());
+    fn parallel_children_of_a_capped_frame_together_spend_at_most_its_cap() {
+        let (frame, root) = frame(Some(400), 2);
+        let (a, b) = (Arc::new(Carve::default()), Arc::new(Carve::default()));
+        a.check(Some(&frame)).unwrap();
+        b.check(Some(&frame)).unwrap();
+        let first = a.begin(Some(&frame)).unwrap();
+        let second = b.begin(Some(&frame)).unwrap();
+        assert_eq!(first.caps.tokens, Some(200));
+        assert_eq!(second.caps.tokens, Some(100));
+        // The parent's own call is admitted while both hold their carves.
+        match frame
+            .ledger
+            .ledgers
+            .admit_model(frame.ledger.node, &model_call())
+        {
+            ::ratio::frame::Admission::Admitted(r) => {
+                frame.ledger.ledgers.cancel(&r).unwrap();
+            }
+            other => panic!("the parent's call was not admitted: {other:?}"),
+        }
+        first.complete(tokens(200));
+        second.complete(tokens(100));
+        assert!(frame.ledger.ledgers.spent(root).tokens <= 400);
+        assert_eq!(a.spent.lock().unwrap().tokens, 200);
     }
 
-    /// A frame that has spent 49 of its 50 tokens gives a child at most 1.
+    /// A frame that has spent 49 of its 50 tokens gives a child at most 1, and one with
+    /// nothing left for a share refuses the spawn.
     #[test]
     fn a_frame_that_spent_49_of_50_gives_a_child_at_most_1() {
-        let (frame, root) = frame(50);
+        let (frame, root) = frame(Some(50), 1);
         let used = frame
+            .ledger
             .ledgers
-            .hold(
-                frame.node,
-                Amounts {
-                    tokens: 49,
-                    ..Amounts::default()
-                },
-                None,
-            )
+            .hold(frame.ledger.node, tokens(49), None)
             .unwrap();
-        frame
-            .ledgers
-            .complete(
-                &used,
-                Amounts {
-                    tokens: 49,
-                    ..Amounts::default()
-                },
-            )
-            .unwrap();
-        let carve = Carve::at_spawn(frame.clone()).unwrap();
-        assert_eq!(spend(&carve, 1).tokens, Some(1));
-        assert_eq!(frame.ledgers.spent(root).tokens, 50);
+        frame.ledger.ledgers.complete(&used, tokens(49)).unwrap();
+        let carve = Arc::new(Carve::default());
+        let hold = carve.begin(Some(&frame)).unwrap();
+        assert_eq!(hold.caps.tokens, Some(1));
+        hold.complete(tokens(1));
+        assert_eq!(frame.ledger.ledgers.spent(root).tokens, 50);
+        let refused = Carve::default().check(Some(&frame)).unwrap_err();
+        assert!(refused.contains("too little tokens left"), "{refused}");
     }
 
-    /// A subagent refused or ended before its first turn holds nothing; a turn dropped before
-    /// it completed is charged all it held.
+    /// `spawn_agent`'s `budget` caps the child for its whole life, within what the frame has
+    /// left: one asking for more than that is refused, and each turn runs on what is left of it.
     #[test]
-    fn an_unused_carve_is_given_back_and_a_dropped_turn_charged_in_full() {
-        let (frame, root) = frame(50);
-        drop(Carve::at_spawn(frame.clone()).unwrap());
-        assert_eq!(frame.ledgers.reserved(root).tokens, 0);
-        assert_eq!(frame.ledgers.spent(root).tokens, 0);
-        let carve = Carve::at_spawn(frame.clone()).unwrap();
-        drop(carve.begin().unwrap());
-        assert_eq!(frame.ledgers.spent(root).tokens, 50);
+    fn a_given_budget_caps_the_child_for_its_life() {
+        let (frame, _) = frame(Some(1_000), 16);
+        let asks = |n| {
+            Arc::new(Carve::new(Caps {
+                tokens: Some(n),
+                ..Caps::NONE
+            }))
+        };
+        let refused = asks(2_000).check(Some(&frame)).unwrap_err();
+        assert!(refused.contains("asks for 2000 tokens"), "{refused}");
+        let carve = asks(300);
+        carve.check(Some(&frame)).unwrap();
+        let hold = carve.begin(Some(&frame)).unwrap();
+        assert_eq!(hold.caps.tokens, Some(300));
+        hold.complete(tokens(250));
+        // A later turn, resumed by the user (no frame): what is left of its own budget.
+        let hold = carve.begin(None).unwrap();
+        assert_eq!(hold.caps.tokens, Some(50));
+        hold.complete(tokens(50));
+        let spent = carve.begin(None).err().unwrap();
+        assert!(spent.contains("spent its budget"), "{spent}");
+    }
+
+    /// Nothing is held for a frame whose path caps no carved kind, even once it has closed (a
+    /// harness root's turn that ended); a capped frame that closed refuses a further turn.
+    #[test]
+    fn an_uncapped_frame_holds_nothing_and_a_closed_capped_one_refuses() {
+        let (open, _) = frame(None, 16);
+        open.ledger.ledgers.close(open.ledger.node);
+        let carve = Arc::new(Carve::default());
+        let hold = carve.begin(Some(&open)).unwrap();
+        assert!(hold.held.is_none());
+        assert_eq!(hold.caps, Caps::NONE);
+        hold.complete(tokens(5));
+        let (capped, _) = frame(Some(100), 2);
+        capped.ledger.ledgers.close(capped.ledger.node);
+        let refused = carve.begin(Some(&capped)).err().unwrap();
+        assert!(refused.contains("has closed"), "{refused}");
+    }
+
+    /// A turn dropped before it completed is charged all it held; nothing else is held.
+    #[test]
+    fn a_dropped_turn_is_charged_in_full() {
+        let (frame, root) = frame(Some(400), 4);
+        let carve = Arc::new(Carve::default());
+        drop(carve.begin(Some(&frame)).unwrap());
+        assert_eq!(frame.ledger.ledgers.spent(root).tokens, 100);
+        assert_eq!(frame.ledger.ledgers.reserved(root).tokens, 0);
     }
 
     /// A child's session scope is capped at its carve, below the frame's own cap.
     #[test]
     fn a_childs_budget_is_its_carve() {
-        let (frame, _) = frame(50);
+        let (frame, _) = frame(Some(400), 2);
         let mut parent = Scope::session();
-        parent.budget.tokens = Some(50);
-        let carve = Carve::at_spawn(frame).unwrap();
-        let hold = carve.begin().unwrap();
+        parent.budget.tokens = Some(400);
+        let carve = Arc::new(Carve::default());
+        let hold = carve.begin(Some(&frame)).unwrap();
         let mut child = subagent_scope(&parent, &Scope::session()).unwrap();
         child.budget = child.budget.meet(&hold.caps);
-        assert_eq!(child.budget.tokens, Some(50));
-        hold.complete(Amounts {
-            tokens: 10,
-            ..Amounts::default()
-        });
-        let hold = carve.begin().unwrap();
-        assert_eq!(hold.caps.tokens, Some(40));
+        assert_eq!(child.budget.tokens, Some(200));
         hold.complete(Amounts::default());
     }
 

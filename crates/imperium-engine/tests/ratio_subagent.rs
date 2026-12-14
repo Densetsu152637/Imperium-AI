@@ -150,7 +150,8 @@ pub harness task(task: TaskInput) -> Report
 "#;
 
 /// A session harness whose turn starts subagents from a child frame that is unattended and
-/// capped at 400 tokens (narrower than the session in its budget and attendance only): it
+/// capped at 400 tokens with a width of 2 (narrower than the session in its budget, attendance
+/// and width only): it
 /// starts `user:limits`, collects its report, starts it again and collects that, and replies
 /// with what each `await_tasks` gave it.
 const BOSS: &str = r#"meta { name: "boss", version: "0.1.0", description: "RatioHost test root: delegates from a narrowed frame" }
@@ -163,7 +164,7 @@ fn said(r: Result<Untrusted<ToolResult>>) -> Untrusted<Str> {
 }
 
 harness framed() -> Untrusted<Str>
-  with { attended: false, budget: { tokens: 400 } }
+  with { attended: false, budget: { tokens: 400 }, limits: { width: 2 } }
 {
   let a = said(result(|| tools.call_tool("spawn_agent", json.parse(r"""{"brief": "report your limits", "harness": "user:limits"}"""))))
   let first = said(result(|| tools.call_tool("await_tasks", json.encode({}))))
@@ -579,11 +580,11 @@ async fn a_cancelled_harness_subagent_stops_and_reports_it() {
     assert!(last_root_text(&run.bodies).contains("Cancelled"));
 }
 
-/// A harness root delegates from a frame narrowed only in its budget and attendance: the
-/// subagent's frame has that frame's cap (what it had left, all of it, as nothing was spent
-/// yet) and is unattended as it is, not the session's attended frame or its larger cap. The
-/// second subagent, started after the first reported, gets the whole cap again: the first
-/// spent none of what it held, and that was given back.
+/// A harness root delegates from a frame narrowed only in its budget, attendance and width:
+/// the subagent's cap is its share of what that frame has left (400 / width 2) and it is
+/// unattended as the frame is, not the session's attended frame or its larger cap. The second
+/// subagent, started after the first reported, gets the same share: the first spent none of
+/// what it held, and that was given back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_harness_frames_subagent_gets_that_frames_cap_and_attendance() {
     let mut run = start_with(
@@ -603,7 +604,7 @@ async fn a_harness_frames_subagent_gets_that_frames_cap_and_attendance() {
     assert_eq!(seen.finished.len(), 2, "{seen:?}");
     for (_, ok, report) in &seen.finished {
         assert!(ok, "{seen:?}");
-        assert_eq!(report, "tokens 400; unattended", "{seen:?}");
+        assert_eq!(report, "tokens 200; unattended", "{seen:?}");
     }
 }
 
@@ -752,5 +753,155 @@ async fn a_harness_subagent_is_not_resumed_after_a_restart() {
             "{id} ran the Ratio harness user:worker, which is not kept across a restart, so it \
              cannot be resumed; start a new subagent instead"
         )
+    );
+}
+
+/// A capped harness root that starts `user:limits` with a budget of its own from a frame
+/// capped at 100k tokens (turn 0), then resumes it with `resume_agent` in its next turn, after
+/// the frame that started it has closed.
+const RESUMER: &str = r#"meta { name: "resumer", version: "0.1.0", description: "RatioHost test root: resumes its subagent in a later turn" }
+
+fn said(r: Result<Untrusted<ToolResult>>) -> Untrusted<Str> {
+  match r {
+    Ok { value } => value.text,
+    Err { error } => "err: {text.show(error)}",
+  }
+}
+
+harness framed(first: Bool) -> Untrusted<Str>
+  with { budget: { tokens: 100k }, limits: { width: 2 } }
+{
+  let started = if first {
+    said(result(|| tools.call_tool("spawn_agent", json.parse(r"""{"brief": "report your limits", "harness": "user:limits", "budget": {"tokens": 30000}}"""))))
+  } else {
+    said(result(|| tools.call_tool("resume_agent", json.parse(r"""{"agent_id": "t1", "text": "report again"}"""))))
+  }
+  let report = said(result(|| tools.call_tool("await_tasks", json.encode({}))))
+  "{started} / {report}"
+}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  { text: framed(turn.index == 0), status: ReplyStatus.done }
+}
+"#;
+
+/// A harness root's subagent outlives the turn (and frame) that started it: the root's next
+/// turn resumes it with `resume_agent`, charged to that turn's frame, and the user resumes it
+/// after that, charged to no frame. Each run is capped at what is left of the budget it was
+/// given (30k tokens, within the frame's 100k), and attended as the session is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_harness_roots_subagent_is_resumed_after_the_frame_that_started_it_closed() {
+    let mut run = start_with(
+        json!({}),
+        Setup {
+            registry: true,
+            root: Some(harness(compile_one("resumer", RESUMER), Some(1_000_000))),
+            hooks: Vec::new(),
+            resume: None,
+            send: true,
+        },
+    )
+    .await;
+    let first = until_root_ends(&mut run, false).await;
+    assert_eq!(first.root_ok, Some(true), "{first:?}");
+    run.session.send("again".into()).unwrap();
+    let second = until_root_ends(&mut run, false).await;
+    assert_eq!(second.root_ok, Some(true), "{second:?}");
+    let id = subagent(&run);
+    run.session.resume_agent(&id, "once more".into()).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let third = loop {
+        let event = tokio::time::timeout_at(deadline, run.events.recv())
+            .await
+            .expect("the user's resumed run reports within 30 s")
+            .unwrap();
+        if let SessionEvent::TaskFinished { ok, report, .. } = event.event {
+            break (ok, report);
+        }
+    };
+    run.session.stop();
+    assert_eq!(
+        first.finished.len() + second.finished.len(),
+        2,
+        "{first:?} {second:?}"
+    );
+    for (ok, report) in first
+        .finished
+        .iter()
+        .chain(&second.finished)
+        .map(|(_, ok, report)| (*ok, report.clone()))
+        .chain([third])
+    {
+        assert!(ok, "{report}");
+        assert_eq!(report, "tokens 30000; attended");
+    }
+}
+
+/// A capped harness root whose frame (width 1: a child's turn would hold all it has left)
+/// starts a subagent, which is cancelled before its first turn, then calls its model.
+const CANCELLER: &str = r#"meta { name: "canceller", version: "0.1.0", description: "RatioHost test root: calls its model after its subagent was cancelled" }
+
+fn said(r: Result<Untrusted<ToolResult>>) -> Untrusted<Str> {
+  match r {
+    Ok { value } => value.text,
+    Err { error } => "err: {text.show(error)}",
+  }
+}
+
+harness framed() -> Untrusted<Str>
+  with { context: fork, budget: { tokens: 100k }, limits: { width: 1 } }
+{
+  let started = said(result(|| tools.call_tool("spawn_agent", json.parse(r"""{"brief": "count the files", "harness": "user:worker"}"""))))
+  let report = said(result(|| tools.call_tool("await_tasks", json.encode({}))))
+  let reply = model.chat(context.current())
+  "{started} / {report} / the model answered: {reply.text}"
+}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  context.append_turn(context.main(), turn)
+  { text: framed(), status: ReplyStatus.done }
+}
+"#;
+
+/// A subagent cancelled before its first turn leaves nothing held on the frame that started
+/// it: the frame's own model call afterwards is admitted and the root's turn completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subagent_cancelled_before_its_first_turn_leaves_its_frame_budget_free() {
+    let (hook, hit, release) = held_hook().await;
+    let mut run = start_with(
+        json!({}),
+        Setup {
+            registry: true,
+            root: Some(harness(
+                compile_one("canceller", CANCELLER),
+                Some(1_000_000),
+            )),
+            hooks: vec![hook],
+            resume: None,
+            send: true,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(30), hit.notified())
+        .await
+        .expect("the agent.spawn hook is called");
+    let id = subagent(&run);
+    assert_eq!(run.session.cancel_agent(&id), Ok(()));
+    release.notify_one();
+    let seen = until_root_ends(&mut run, false).await;
+    run.session.stop();
+    let (_, ok, report) = &seen.finished[0];
+    assert!(!ok, "{seen:?}");
+    assert_eq!(report, "Cancelled before the harness user:worker ran.");
+    assert_eq!(
+        seen.root_ok,
+        Some(true),
+        "the frame's own model call ran: {seen:?}"
     );
 }

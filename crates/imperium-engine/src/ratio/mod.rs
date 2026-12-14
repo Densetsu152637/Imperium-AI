@@ -75,11 +75,11 @@ pub use gate::{
     BROWSER_BOUND, CallGate, CallOutcome, ClassTable, DispatchCall, DispatchFuture, Dispatched,
     Dispatcher, call_scope, check_secrecy, check_tools, is_sink,
 };
-pub(crate) use harness::CancelEntry;
 pub(crate) use harness::{AgentSide, ROOT as HARNESS_ROOT, authority, run as run_harness_turn};
+pub(crate) use harness::{CancelEntry, TurnCarve};
 pub use harness::{
     Carve, FrameLedger, Harness, HarnessNamer, HarnessTape, HarnessTurn, HarnessWatch, ROOT_MODEL,
-    SubagentHarness, SubagentHarnesses, subagent_scope,
+    RunFrame, SubagentHarness, SubagentHarnesses, subagent_scope,
 };
 pub use models::{LastUsage, ModelEntry, UsageSink, chat_messages, estimate_tokens};
 pub use observe::{CallDone, Observer, SafePoints, TextSink};

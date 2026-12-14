@@ -886,7 +886,8 @@ impl Session {
             .get()
             .ok_or("the session is still starting; try again in a moment")?;
         // Nobody awaits a subagent the user resumed: its report is its `task_finished`.
-        let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text)?;
+        // The user's follow-up is charged to no harness frame (only to the subagent's budget).
+        let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text, None)?;
         Ok(model)
     }
 
