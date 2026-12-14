@@ -156,12 +156,12 @@ pub fn decode_strip(png: &[u8]) -> Result<Rgba, TermError> {
         match info.color_type {
             png::ColorType::Rgba => data.extend_from_slice(&row[..width as usize * 4]),
             png::ColorType::Rgb => {
-                for p in row[..width as usize * 3].chunks_exact(3) {
+                for p in row[..width as usize * 3].as_chunks::<3>().0 {
                     data.extend_from_slice(&[p[0], p[1], p[2], 255]);
                 }
             }
             png::ColorType::GrayscaleAlpha => {
-                for p in row[..width as usize * 2].chunks_exact(2) {
+                for p in row[..width as usize * 2].as_chunks::<2>().0 {
                     data.extend_from_slice(&[p[0], p[0], p[0], p[1]]);
                 }
             }

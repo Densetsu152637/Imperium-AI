@@ -311,7 +311,7 @@ fn sixel_runs_use_the_repeat_introducer_and_bands_are_six_rows() {
 
 #[test]
 fn half_blocks_in_256_colours_use_38_5_and_48_5() {
-    let image = Rgba::new(1, 2, [255, 0, 0, 255, 0, 0, 255, 255].concat()).unwrap();
+    let image = Rgba::new(1, 2, vec![255, 0, 0, 255, 0, 0, 255, 255]).unwrap();
     assert_eq!(
         half_blocks(&image, Colour::Palette256),
         "\x1b[38;5;196m\x1b[48;5;21m▀\x1b[0m\n"
@@ -408,7 +408,7 @@ fn scaling_repeats_pixels_and_never_smooths() {
     assert_eq!(scale(&image, 1).unwrap(), image);
     assert_eq!(scale(&image, 0), Err(TermError::Scale(0)));
     assert_eq!(scale(&image, 33), Err(TermError::Scale(33)));
-    let wide = Rgba::new(2048, 1, vec![0; 2048 * 4]).unwrap();
+    let wide = Rgba::new(4100, 1, vec![0; 4100 * 4]).unwrap();
     assert!(matches!(scale(&wide, 32), Err(TermError::TooLarge { .. })));
 }
 
@@ -622,7 +622,7 @@ fn encoders_emit_only_their_own_escape_sequences() {
     for colour in [Colour::True, Colour::Palette256] {
         let out = half_blocks(&image, colour);
         assert!(esc_followers(&out).iter().all(|&c| c == '['));
-        assert_eq!(controls(&out.replace('\u{1b}', "").replace('\n', "")), 0);
+        assert_eq!(controls(&out.replace(['\u{1b}', '\n'], "")), 0);
     }
     // Kitty: APC introducers and string terminators, in pairs.
     let out = kitty(&image).unwrap();
