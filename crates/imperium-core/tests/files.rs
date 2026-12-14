@@ -838,7 +838,7 @@ async fn a_link_to_a_network_share_is_marked_outside() {
     let daemon = daemon(home.path());
     let session = start(&daemon, &project);
     if !link_dir(
-        Path::new(r"\imperium-test-host.invalid\share"),
+        Path::new(r"\\imperium-test-host.invalid\share"),
         &project.join("unc"),
     ) {
         eprintln!("skipped: no link could be made on this runner");
