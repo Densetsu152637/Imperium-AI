@@ -1076,9 +1076,9 @@ async fn locate_refuses_a_path_outside_the_roots_before_touching_the_file_system
     let session = session.id().to_string();
     let climb = format!("{}/../../../../x.md", first.display());
     for crafted in [
-        r"\attacker.invalid\share\x.md",
+        r"\\attacker.invalid\share\x.md",
         "//attacker.invalid/share/x.md",
-        r"\?\UNC\attacker.invalid\share\x.md",
+        r"\\?\UNC\attacker.invalid\share\x.md",
         climb.as_str(),
     ] {
         let started = std::time::Instant::now();

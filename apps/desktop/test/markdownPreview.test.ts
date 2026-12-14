@@ -13,10 +13,18 @@ import type { FileContent } from "@imperium/protocol";
 import { createParseHost, type WorkerLike } from "../src/editor/preview/host.ts";
 import { ImageBudget, imageFromRead, MAX_IMAGE_BYTES, MAX_IMAGES, planImage } from "../src/editor/preview/images.ts";
 import { MAX_DEPTH, measure, parseMarkdown, prefixDepth, type ParseResult } from "../src/editor/preview/parse.ts";
-import { isMarkdownName, previewLink, resolveInRoot } from "../src/editor/preview/paths.ts";
+import { crossRootTarget, isMarkdownName, previewLink, resolveInRoot, splitRoot } from "../src/editor/preview/paths.ts";
 import { ALLOWED, blockLines, HIGHLIGHT_TOTAL_CHARS, sanitizeTree, slug } from "../src/editor/preview/sanitize.ts";
 
 const PREFIX = "md-1-";
+
+/** A Markdown file in the first root. */
+const at = (path: string) => ({ root: 0, path });
+/** A session whose folder is a UNC share, with a second folder on another share of the host. */
+const UNC_ROOTS = [
+  { index: 0, path: "\\\\srv\\share\\proj" },
+  { index: 1, path: "\\\\srv\\other\\proj" },
+];
 
 /** A worker thread running the preview's parse, shaped as the host expects. */
 function nodeWorker(): WorkerLike {
@@ -81,23 +89,57 @@ test("image and link paths resolve inside the file's root and nowhere else", () 
 });
 
 test("a link outside the file's root is text and never reaches Imperium Core", () => {
-  // In a root that is itself a UNC share, climbing out would name another host: refused here.
-  assert.equal(previewLink("a.md", "../../../evil/s/x.md").kind, "blocked");
-  assert.equal(previewLink("docs/a.md", "../../../../attacker.example/share/x.md").kind, "blocked");
-  assert.equal(previewLink("a.md", "../attacker@SSL@443/DavWWWRoot/x.md").kind, "blocked");
+  // In a root that is itself a UNC share, climbing out would name another host: refused here,
+  // with the session's folders known and with none.
+  for (const roots of [UNC_ROOTS, []]) {
+    assert.equal(previewLink(at("a.md"), "../../../evil/s/x.md", roots).kind, "blocked");
+    assert.equal(previewLink(at("docs/a.md"), "../../../../attacker.example/share/x.md", roots).kind, "blocked");
+    assert.equal(previewLink(at("a.md"), "../attacker@SSL@443/DavWWWRoot/x.md", roots).kind, "blocked");
+    assert.equal(previewLink(at("a.md"), "../../other/share/x.md", roots).kind, "blocked");
+  }
+  assert.equal(crossRootTarget(UNC_ROOTS, 0, "a.md", "../../../../evil/share/x.md"), null);
   // UNC, file and network-path spellings.
   for (const href of ["\\\\evil\\share\\x.md","//evil/share/x.md", "file://evil/share/x.md", "file:///C:/Windows/win.ini"]) {
-    assert.equal(previewLink("docs/a.md", href).kind, "blocked", href);
+    assert.equal(previewLink(at("docs/a.md"), href).kind, "blocked", href);
   }
   // A drive in the middle of a path.
-  const drive = previewLink("docs/a.md", "x/../C:/Windows/win.ini");
+  const drive = previewLink(at("docs/a.md"), "x/../C:/Windows/win.ini");
   assert.equal(drive.kind, "blocked");
   assert.match(drive.kind === "blocked" ? drive.reason : "", /drive/);
   assert.equal(resolveInRoot("docs/a.md", "notes.md:stream").ok, false);
   // Inside the root it opens the file; anchors and web addresses keep their kinds.
-  assert.deepEqual(previewLink("docs/a.md", "../README.md#top"), { kind: "file", path: "README.md" });
-  assert.deepEqual(previewLink("docs/a.md", "#setup"), { kind: "anchor", fragment: "setup" });
-  assert.equal(previewLink("docs/a.md", "https://example.com/").kind, "external");
+  assert.deepEqual(previewLink(at("docs/a.md"), "../README.md#top"), { kind: "file", path: "README.md" });
+  assert.deepEqual(previewLink(at("docs/a.md"), "#setup"), { kind: "anchor", fragment: "setup" });
+  assert.equal(previewLink(at("docs/a.md"), "https://example.com/").kind, "external");
+});
+
+test("a link into another folder of the session asks files.locate; one into no folder stays text", () => {
+  const roots = [
+    { index: 0, path: "/work/demo" },
+    { index: 1, path: "/work/shared" },
+  ];
+  assert.deepEqual(previewLink({ root: 0, path: "docs/a.md" }, "../../shared/notes.md", roots), { kind: "locate", absolute: "/work/shared/notes.md" });
+  assert.equal(previewLink({ root: 0, path: "docs/a.md" }, "../../shared/notes.md").kind, "blocked");
+  assert.equal(previewLink({ root: 0, path: "docs/a.md" }, "../../elsewhere/notes.md", roots).kind, "blocked");
+  assert.equal(previewLink({ root: 0, path: "docs/a.md" }, "../../shared", roots).kind, "blocked");
+  assert.equal(previewLink({ root: 0, path: "a.md" }, "../../../etc/passwd", roots).kind, "blocked");
+  assert.equal(previewLink({ root: 0, path: "a.md" }, "../%2e%2e/shared/x.md", roots).kind, "blocked");
+  assert.equal(previewLink({ root: 0, path: "a.md" }, "../sharedx/x.md", roots).kind, "blocked");
+
+  // Windows drives and shares: case folded, never past the drive or share.
+  const windows = [
+    { index: 0, path: "C:\\Work\\Demo" },
+    { index: 1, path: "c:\\work\\Shared" },
+    { index: 2, path: "\\\\srv\\share\\proj" },
+    { index: 3, path: "\\\\srv\\share\\lib" },
+  ];
+  assert.equal(crossRootTarget(windows, 0, "a.md", "../shared/b.md"), "C:\\Work\\shared\\b.md");
+  assert.equal(crossRootTarget(windows, 2, "a.md", "../lib/b.md"), "\\\\srv\\share\\lib\\b.md");
+  assert.equal(crossRootTarget(windows, 2, "a.md", "../../share/lib/b.md"), null);
+  assert.equal(crossRootTarget(windows, 0, "a.md", "../../../srv/share/lib/b.md"), null);
+  // A verbatim root is not followed out of.
+  assert.equal(crossRootTarget([{ index: 0, path: "\\\\?\\C:\\a" }, { index: 1, path: "\\\\?\\C:\\b" }], 0, "x.md", "../b/y.md"), null);
+  assert.deepEqual(splitRoot("\\\\srv\\share\\proj"), { prefix: "\\\\srv\\share", separator: "\\", folded: true, parts: ["proj"] });
 });
 
 test("only .md and .markdown files are previewed", () => {

@@ -23,7 +23,7 @@ import { browserWorker, createParseHost, type ParseHost } from "./host.ts";
 import { ImageBudget, imageFromRead, planImage, MAX_IMAGES, type ImageResult } from "./images.ts";
 import { LinkDialog } from "./LinkDialog.tsx";
 import { TOO_COMPLEX, type ParseResult } from "./parse.ts";
-import { previewLink } from "./paths.ts";
+import { previewLink, type SessionRoot } from "./paths.ts";
 import { sanitizeTree } from "./sanitize.ts";
 
 /** How long the text rests before it is parsed again. */
@@ -33,6 +33,10 @@ export const REPARSE_MS = 150;
 export type PreviewFile = { root: number; path: string };
 
 export type PreviewActions = {
+  /** The session's folders (`files.roots`); empty until read. */
+  roots: readonly SessionRoot[];
+  /** Where an absolute path lies among the session's folders (`files.locate`). */
+  locate(path: string): Promise<{ root: number; path: string }>;
   /** Reads a file of the session (`files.read`). */
   read(root: number, path: string): Promise<FileContent>;
   /** Opens a file of the session in the Files panel. */
@@ -85,7 +89,7 @@ function jumpTo(context: Context, fragment: string): boolean {
 
 function PreviewLink({ href, id, children, "aria-label": ariaLabel, "data-footnote-ref": footnoteRef }: { href?: string; id?: string; children?: ReactNode; "aria-label"?: string; "data-footnote-ref"?: boolean }) {
   const context = usePreview();
-  const target = previewLink(context.file.path, href ?? "");
+  const target = previewLink(context.file, href ?? "", context.roots);
   if (target.kind === "blocked") {
     return (
       <Tooltip text={target.reason}>
@@ -103,6 +107,13 @@ function PreviewLink({ href, id, children, "aria-label": ariaLabel, "data-footno
     }
     if (target.kind === "external") {
       context.confirm(target.link, textOf(children));
+      return;
+    }
+    if (target.kind === "locate") {
+      context
+        .locate(target.absolute)
+        .then((found) => (found.path === "" ? context.say("This link names a folder, not a file.") : context.openFile(found.root, found.path)))
+        .catch(() => context.say("This link leads outside the session's folders, so it does not open."));
       return;
     }
     context.openFile(context.file.root, target.path);

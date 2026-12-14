@@ -180,10 +180,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_unc_climb_is_not_under_a_unc_root() {
-        assert!(under(r"\srv\share\proj\a.md", r"\srv\share\proj"));
+        assert!(under(r"\\srv\share\proj\a.md", r"\\srv\share\proj"));
         assert!(under(r"C:\Work\Demo\a.md", r"c:\work\demo"));
-        assert!(!under(r"\evil\share\x.md", r"\srv\share\proj"));
-        assert!(!under(r"\srv\share\proj\..\..\x.md", r"\srv\share\proj"));
+        assert!(!under(r"\\evil\share\x.md", r"\\srv\share\proj"));
+        assert!(!under(r"\\srv\share\proj\..\..\x.md", r"\\srv\share\proj"));
+        assert!(!under(r"\\srv\other\proj\a.md", r"\\srv\share\proj"));
+        assert!(!under(r"\\?\UNC\evil\share\x.md", r"\\srv\share\proj"));
         assert!(!under(r"C:\Windows\win.ini", r"C:\work\demo"));
     }
 }

@@ -7,9 +7,9 @@
 // shows its preview beside the source (editor/preview/, plan 66 stage E5).
 
 import { File, FileImage, FileText, FolderOpen, Search } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { DaemonClient } from "@imperium/client";
-import type { FileContent, SessionFile } from "@imperium/protocol";
+import type { SessionFile } from "@imperium/protocol";
 
 import { EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
@@ -20,6 +20,7 @@ import { Viewer } from "../files/viewer.tsx";
 import { MarkdownSplit } from "../editor/preview/MarkdownSplit.tsx";
 import { isMarkdownName } from "../editor/preview/paths.ts";
 import type { PreviewActions } from "../editor/preview/Preview.tsx";
+import { usePreviewActions } from "../editor/preview/actions.ts";
 
 /** The most matches quick open lists. */
 const QUICK_LIMIT = 50;
@@ -55,22 +56,6 @@ export function FilesPanel({ model, client, onNewSession }: { model: FilesModel;
       )}
       <Body model={model} preview={preview} focusSearch={() => input.current?.focus()} />
     </div>
-  );
-}
-
-/** What a Markdown preview asks of the session: reads, opening a file, moving to a line. */
-function usePreviewActions(model: FilesModel, client: DaemonClient | null): PreviewActions {
-  const { sessionId, open, file } = model;
-  const root = file?.root.index;
-  const path = file?.path;
-  return useMemo<PreviewActions>(
-    () => ({
-      read: (fileRoot, filePath) =>
-        client && sessionId ? client.call<FileContent>("files.read", { session_id: sessionId, root: fileRoot, path: filePath }) : Promise.reject(new Error("Imperium Core is not connected.")),
-      openFile: (fileRoot, filePath) => open(fileRoot, filePath),
-      onLine: (line) => root !== undefined && path !== undefined && open(root, path, line),
-    }),
-    [client, sessionId, open, root, path],
   );
 }
 

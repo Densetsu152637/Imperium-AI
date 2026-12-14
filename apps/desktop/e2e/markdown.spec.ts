@@ -204,6 +204,30 @@ test("Markdown preview: a hostile file renders inert, images and links follow th
   await expect(files.getByRole("textbox", { name: "Contents of other.md" })).toBeVisible();
 });
 
+test("Markdown preview: a link into another folder of the session opens through files.locate; one into no folder stays text", async ({ page, daemon }) => {
+  const fake = seed(daemon);
+  fake.roots.push({ index: 1, label: "shared", path: "/work/shared", kind: "folder" });
+  fake.set("notes.md", { kind: "text", text: "# Shared notes\n" });
+  fake.set("docs/links.md", { kind: "text", text: "[shared notes](../../shared/notes.md) and [nowhere](../../elsewhere/x.md)\n" });
+  const located: string[] = [];
+  daemon.on("files.locate", (params) => {
+    const path = (params as { path: string }).path;
+    located.push(path);
+    if (path === "/work/shared/notes.md") return { root: 1, path: "notes.md" };
+    throw new Error("not inside any folder of this session");
+  });
+  await openApp(page);
+  const files = await openFiles(page);
+  await quickOpen(page, files, "links", /links\.md/);
+  const shown = preview(files, "links.md");
+  // Into no folder of the session: text, and nothing is asked.
+  await expect(shown.getByRole("button", { name: "nowhere" })).toHaveCount(0);
+  await expect(shown.getByText("nowhere", { exact: true })).toBeVisible();
+  await shown.getByRole("button", { name: "shared notes" }).click();
+  await expect(preview(files, "notes.md").getByRole("heading", { name: "Shared notes" })).toBeVisible();
+  expect(located).toEqual(["/work/shared/notes.md"]);
+});
+
 test("Markdown preview: follows changes, moves the source to a clicked line, scrolls with it, and toggles", async ({ page, daemon }) => {
   const fake = seed(daemon);
   await openApp(page);

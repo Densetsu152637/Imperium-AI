@@ -409,10 +409,13 @@ is read again when the connection returns.
     attribute, and every id (heading anchors, footnotes) starts with the preview's own prefix.
   - Links are buttons, never anchors. An address passes react-markdown's `defaultUrlTransform` and
     the classifier in `src/shared/links.ts`: `#anchor` scrolls the preview, a relative path opens
-    that file in the panel when it stays inside the file's root (a path that climbs out of the
-    root, names a drive or a share, or is escaped is text and is never sent to Imperium Core, so
-    a crafted link cannot make it reach a network share; `files.locate` itself refuses, by
-    spelling and before any file system call, a path under none of the session's folders), and `http` and `https` open only after a confirmation that
+    that file in the panel when it stays inside the file's root. One that climbs out of the root
+    is followed only when, by its spelling alone, it lands inside another of the session's
+    folders (`files.roots`), never past its own root's drive or share: `files.locate` then places
+    it, and itself refuses by spelling, before any file system call, a path under none of the
+    session's folders. Any other relative path (out of every folder, naming a drive or a share,
+    or escaped) is text and is never sent to Imperium Core, so a crafted link cannot make it
+    reach a network share. `http` and `https` open only after a confirmation that
     shows the full address, the host in punycode and the link's text. Any other address, `mailto`
     included, is text, with the reason in a tooltip: the native opener hands only http and https
     addresses to the system, the narrow choice kept on purpose.
