@@ -379,3 +379,213 @@ async fn a_start_racing_the_sweep_never_leaves_a_session_without_its_environment
     }
     untouched(&folder);
 }
+
+// Release on idle: a task whose caller is gone ends when its session has nothing left to do ---
+
+/// A model that answers `slow` after a second and anything else at once.
+async fn slow_model() -> String {
+    use axum::Router;
+    use axum::routing::post;
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            let said = body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            if said == "slow" {
+                tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+            }
+            let chunk = json!({"choices": [{"delta": {"content": "ok"}}]});
+            (
+                [("content-type", "text/event-stream")],
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+fn daemon_with_model(home: &Path, url: &str) -> Arc<DaemonState> {
+    let config = format!(
+        "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{url}\"\n\
+         [workflow]\nenabled = false"
+    );
+    let settings = Config::from_layers([
+        Layer::defaults(),
+        Layer::new(
+            imperium_config::Source::User("test".into()),
+            config.parse().unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap();
+    let state = DaemonState::with_secrets(
+        Paths::under(home),
+        settings,
+        None,
+        Arc::new(MemorySecrets::new()),
+    );
+    state.set_release_grace(std::time::Duration::from_millis(100));
+    state
+}
+
+fn start_released(connection: &mut Connection, folder: &tempfile::TempDir) -> (String, String) {
+    let created = call(
+        connection,
+        "session.create",
+        json!({
+            "project_dir": folder.path(),
+            "temporary_environment": true,
+            "release_on_idle": true
+        }),
+    );
+    (
+        created["session_id"].as_str().unwrap().to_string(),
+        created["environment_id"].as_str().unwrap().to_string(),
+    )
+}
+
+fn is_archived(connection: &mut Connection, session: &str) -> bool {
+    call(connection, "session.list", json!({}))["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == session)
+        .is_some_and(|row| row["archived"] == true)
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_working_session_is_archived_when_its_turn_ends_after_its_caller_is_gone() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let url = slow_model().await;
+    let state = daemon_with_model(home.path(), &url);
+    let mut watcher = connect(&state);
+    let mut caller = connect(&state);
+    let (session, env) = start_released(&mut caller, &folder);
+    call(
+        &mut caller,
+        "session.send",
+        json!({"session_id": session, "text": "slow"}),
+    );
+    let live = state.session(&session).unwrap();
+    until("the turn to start", || {
+        live.status().0 == imperium_protocol::session::SessionStatus::Working
+    })
+    .await;
+
+    // The caller goes away (killed, say) with the turn still running.
+    drop(caller);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !is_archived(&mut watcher, &session),
+        "a running turn is not cut short"
+    );
+    assert!(environment(&mut watcher, &env).is_some());
+
+    // The turn ends: the daemon archives the session, and the environment record goes with it.
+    until("the session to be archived", || {
+        is_archived(&mut watcher, &session)
+    })
+    .await;
+    until("the environment record to go", || {
+        environment(&mut watcher, &env).is_none()
+    })
+    .await;
+    untouched(&folder);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_session_is_archived_after_its_caller_is_gone_but_not_while_another_holds_it() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let other_folder = project();
+    let url = slow_model().await;
+    let state = daemon_with_model(home.path(), &url);
+    let mut watcher = connect(&state);
+
+    // One whose caller is gone.
+    let mut caller = connect(&state);
+    let (gone, gone_env) = start_released(&mut caller, &folder);
+    // One a connection that connected again claimed before the grace ran out.
+    let mut first = connect(&state);
+    let (claimed, claimed_env) = start_released(&mut first, &other_folder);
+    let mut second = connect(&state);
+    call(
+        &mut second,
+        "session.control",
+        json!({"session_id": claimed, "action": "release_on_idle"}),
+    );
+    drop(caller);
+    drop(first);
+
+    until("the orphaned session to be archived", || {
+        is_archived(&mut watcher, &gone)
+    })
+    .await;
+    until("the environment record to go", || {
+        environment(&mut watcher, &gone_env).is_none()
+    })
+    .await;
+    assert!(!is_archived(&mut watcher, &claimed), "claimed again");
+    assert!(environment(&mut watcher, &claimed_env).is_some());
+
+    // The claiming connection ends too: now it is released.
+    drop(second);
+    until("the claimed session to be archived", || {
+        is_archived(&mut watcher, &claimed)
+    })
+    .await;
+    until("the environment record to go", || {
+        environment(&mut watcher, &claimed_env).is_none()
+    })
+    .await;
+    untouched(&folder);
+    untouched(&other_folder);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_in_the_users_environment_is_not_released() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let url = slow_model().await;
+    let state = daemon_with_model(home.path(), &url);
+    let mut watcher = connect(&state);
+    let mut caller = connect(&state);
+    let mine = call(
+        &mut caller,
+        "environments.create",
+        json!({"name": "mine", "folders": [folder.path()]}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let session = call(
+        &mut caller,
+        "session.create",
+        json!({"environment_id": mine, "release_on_idle": true}),
+    )["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(caller);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!is_archived(&mut watcher, &session));
+    assert!(environment(&mut watcher, &mine).is_some());
+}

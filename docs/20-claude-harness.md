@@ -201,15 +201,24 @@ that exist, `temporary: true`). `start_session` with `project_dir` likewise make
 environment unless one already has the folder. A task's environment is not a permanent entry in
 the user's list: call `end_session` when the agent is done, and the daemon deletes the
 environment with its last session (see
-[temporary environments](14-projects-and-automation.md#temporary-environments)). When the
-client disconnects without having called `end_session` (end of input), the harness ends the
-tasks it left: it archives the sessions this connection started in a temporary environment, so
-the daemon removes the environment with the last of them. An idle session is archived at once;
-one whose turn is running is archived when the turn ends, which the harness waits for up to two
-minutes. A session in an environment the user made is never archived this way. A client that
-kills the process before that, or a turn that outlasts the wait, leaves the session and its
-environment in place for the user to archive; the daemon's start sweep does not remove an
-environment that still has a live session. Only the record goes: folders and files stay. An environment the user made, found by name, id or folder, is used
+[temporary environments](14-projects-and-automation.md#temporary-environments)).
+
+The harness cannot be counted on to say it is done: Claude Code may kill it the moment the agent
+stops, with a turn still running. So the daemon does the ending. `start_session` sends
+`session.create` `release_on_idle`, which ties the session to the harness's daemon connection.
+When that connection ends (end of input, a killed process, anything), the daemon archives the
+session as soon as it has nothing left to do and its environment is temporary: at once if it is
+idle, or when its turn ends if one is running, which survives the process dying. A session that is
+`needs_attention` (a permission or a question the user can answer in the app), `paused` (a usage
+limit) or still working is not archived while it is; it is left for the user, and archived by the
+daemon only when it finishes. A short grace after the connection ends lets a harness that lost its
+connection and opened it again take its sessions back (`session.control` `release_on_idle`, which
+it sends for every session it started). A session in an environment the user made is never
+archived this way. At end of input the harness also archives, at once and without waiting, the
+sessions it started in a temporary environment that are idle, watching a pull request or merged;
+everything else is the daemon's to release. A daemon that cannot be reached leaves the sessions
+as they are, and the daemon's start sweep does not remove an environment that still has a live
+session. Only the record goes: folders and files stay. An environment the user made, found by name, id or folder, is used
 as it is and never deleted. Environments keep no model of their own: a `model` given here is remembered by this
 connection and used by `start_session` in that environment when no model is given.
 

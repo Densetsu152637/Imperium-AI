@@ -64,7 +64,10 @@ environment the user made, and one with a persistent agent are never deleted aut
 Using an existing environment, by id, name or its folder, does not make it temporary, and
 `environments.update` cannot make an environment temporary after the fact; `temporary: false`
 keeps one for good. Any edit of a temporary environment (a rename, a folder, a plugin) clears the
-flag, so what the user customised is kept. An archived session's record stays, naming an environment that is gone.
+flag, so what the user customised is kept. A session started with `session.create`
+`release_on_idle` (the harness sets it) is archived by the daemon, once nothing is left for it to do, after the
+connection that created it has ended, so a task ends when its agent does even if the harness was killed; see
+[the harness](20-claude-harness.md#environments-and-session-files). An archived session's record stays, naming an environment that is gone.
 
 ### Runtimes (implemented)
 

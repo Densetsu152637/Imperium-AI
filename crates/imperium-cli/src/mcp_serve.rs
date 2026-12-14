@@ -60,6 +60,8 @@ const DEFAULT_WAIT_S: u64 = 60;
 const POLL: Duration = Duration::from_millis(500);
 /// How long a wait goes without reading when no event arrives, as a safety net.
 const SAFETY: Duration = Duration::from_secs(2);
+/// The most the cleanup at the end of input may take.
+const CLEANUP_LIMIT: Duration = Duration::from_secs(10);
 /// Characters of one tool output kept in a result.
 const OUTPUT_LIMIT: usize = 800;
 /// Characters of a pending request's summary, suggested rule, or a question's text, options
@@ -208,6 +210,9 @@ struct Link {
     policy: ReconnectPolicy,
     /// When the connection was last opened again, for each time inside the window.
     attached: Arc<Mutex<Vec<Instant>>>,
+    /// The sessions this server started, which a connection opened again claims back from the
+    /// daemon (see [`claim_sessions`]).
+    started: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Per session, the requests answered through the harness.
@@ -230,6 +235,7 @@ impl Hub {
             restarts: Arc::new(AtomicU64::new(0)),
             policy,
             attached: Arc::new(Mutex::new(Vec::new())),
+            started: Arc::new(Mutex::new(HashSet::new())),
         };
         let hub = Hub {
             calls,
@@ -242,7 +248,7 @@ impl Hub {
             progress_messages: Arc::new(AtomicBool::new(false)),
             options,
             download: Arc::new(Mutex::new(None)),
-            started: Arc::new(Mutex::new(HashSet::new())),
+            started: Arc::clone(&link.started),
             caller_keys: Arc::new(Mutex::new(HashMap::new())),
             server,
             env_models: Arc::new(Mutex::new(HashMap::new())),
@@ -437,7 +443,10 @@ fn repeatable(method: &str) -> bool {
 /// the window ends. `None` when it did not connect, or when the connection was already opened
 /// again [`ReconnectPolicy::max_attaches`] times inside the window.
 async fn reattach(reconnect: &Reconnect, link: &Link) -> Option<Client> {
-    let attached = reattach_inner(reconnect, link).await;
+    let mut attached = reattach_inner(reconnect, link).await;
+    if let Some(client) = &mut attached {
+        claim_sessions(client, link).await;
+    }
     let count = link.restarts.load(Ordering::SeqCst);
     match &attached {
         Some(_) => {
@@ -448,6 +457,27 @@ async fn reattach(reconnect: &Reconnect, link: &Link) -> Option<Client> {
         ),
     }
     attached
+}
+
+/// The daemon released the sessions of the connection that dropped once they were idle, after a
+/// short grace; a connection opened again takes them over before that, so a task survives a
+/// reconnection. Best effort: a session the daemon no longer runs is not claimed.
+async fn claim_sessions(client: &mut Client, link: &Link) {
+    let ids: Vec<String> = link
+        .started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    for id in ids {
+        let _ = client
+            .call_value(
+                "session.control",
+                json!({"session_id": id, "action": "release_on_idle"}),
+            )
+            .await;
+    }
 }
 
 async fn reattach_inner(reconnect: &Reconnect, link: &Link) -> Option<Client> {
@@ -748,7 +778,7 @@ where
         bridge.close(&hub).await;
     }
     // The client has gone: a task it never ended is ended for it.
-    end_abandoned_tasks(&hub, ABANDONED_GRACE).await;
+    end_abandoned_tasks(&hub).await;
     drop(out);
     let _ = writer.await;
     pump.abort();
@@ -1151,6 +1181,10 @@ async fn start_session(
     // The right to allow this session's permission requests ourselves: the daemon gives it only
     // to a process of the user's own on its local socket, never to one an agent ran.
     params.insert("caller_key".into(), json!(true));
+    // Whatever becomes of this process, the daemon archives the session once it is idle and this
+    // connection is gone, if it is in a temporary environment (a session in the user's own
+    // environment is never touched).
+    params.insert("release_on_idle".into(), json!(true));
     let created = hub.call("session.create", Value::Object(params)).await?;
     let session_id = created["session_id"]
         .as_str()
@@ -1775,21 +1809,17 @@ async fn end_session(hub: &Hub, args: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
-/// How long, after the client disconnected, a session whose turn is still running is waited for
-/// before it is left to the user.
-const ABANDONED_GRACE: Duration = Duration::from_secs(120);
-
-/// When the MCP client goes away (end of input) without having called `end_session`, ends the
-/// tasks it left: archives the sessions this connection started in a temporary environment, so
-/// the daemon removes the environment's record with the last of them. An idle session (or one
-/// nobody can answer: waiting on a permission, a model or a usage limit) is archived at once; a
-/// session whose turn is running is archived when that turn ends, polled for up to `grace`
-/// (the process is the only thing left to do it; a turn that outlasts it, or a process the
-/// client kills first, leaves the session and its environment for the user to archive).
-/// Sessions in an environment the user made are never touched. Best effort: a daemon that
-/// cannot be reached leaves everything as it is.
-async fn end_abandoned_tasks(hub: &Hub, grace: Duration) {
-    let mut ours: HashSet<String> = hub
+/// When the MCP client goes away (end of input) without having called `end_session`: archives
+/// the sessions this connection started in a temporary environment that are finished (idle,
+/// watching a pull request, or merged), so the daemon removes the environment's record with the
+/// last of them. A session that is working, waiting on a permission, a question or a usage
+/// limit (`needs_attention`, `paused`), or has failed is left: the user may answer it in the
+/// app. The daemon archives it once its turn is over, as it does for every session started with
+/// `release_on_idle`, whether or not this process got this far (Claude Code may kill it first),
+/// so nothing here waits. Sessions in an environment the user made are never touched. Best
+/// effort: a daemon that cannot be reached leaves everything as it is.
+async fn end_abandoned_tasks(hub: &Hub) {
+    let ours: HashSet<String> = hub
         .started
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1797,63 +1827,42 @@ async fn end_abandoned_tasks(hub: &Hub, grace: Duration) {
     if ours.is_empty() {
         return;
     }
-    let deadline = Instant::now() + grace;
     let work = async {
-        loop {
-            let (Ok(sessions), Ok(environments)) = (
-                hub.call("session.list", json!({})).await,
-                hub.call("environments.list", json!({})).await,
-            ) else {
-                return;
+        let (Ok(sessions), Ok(environments)) = (
+            hub.call("session.list", json!({})).await,
+            hub.call("environments.list", json!({})).await,
+        ) else {
+            return;
+        };
+        let temporary: HashSet<&str> = environments["environments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|env| env["temporary"] == true)
+            .filter_map(|env| env["id"].as_str())
+            .collect();
+        for session in sessions["sessions"].as_array().into_iter().flatten() {
+            let Some(id) = session["session_id"].as_str() else {
+                continue;
             };
-            let temporary: HashSet<&str> = environments["environments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|env| env["temporary"] == true)
-                .filter_map(|env| env["id"].as_str())
-                .collect();
-            let mut working = false;
-            for session in sessions["sessions"].as_array().into_iter().flatten() {
-                let Some(id) = session["session_id"].as_str() else {
-                    continue;
-                };
-                if !ours.contains(id) {
-                    continue;
-                }
-                let in_temporary = session["environment_id"]
-                    .as_str()
-                    .is_some_and(|env| temporary.contains(env));
-                if session["archived"] == true || !in_temporary {
-                    ours.remove(id);
-                } else if session["status"] == "working" {
-                    working = true;
-                } else if hub
+            let in_temporary = session["environment_id"]
+                .as_str()
+                .is_some_and(|env| temporary.contains(env));
+            let finished = matches!(
+                session["status"].as_str(),
+                Some("idle" | "watching" | "merged")
+            );
+            if ours.contains(id) && session["archived"] != true && in_temporary && finished {
+                let _ = hub
                     .call(
                         "session.control",
                         json!({"session_id": id, "action": "archive"}),
                     )
-                    .await
-                    .is_ok()
-                {
-                    ours.remove(id);
-                }
+                    .await;
             }
-            // A session that is gone from the daemon is not waited for.
-            let listed: HashSet<&str> = sessions["sessions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|session| session["session_id"].as_str())
-                .collect();
-            ours.retain(|id| listed.contains(id.as_str()));
-            if !working || ours.is_empty() || Instant::now() >= deadline {
-                return;
-            }
-            tokio::time::sleep(POLL).await;
         }
     };
-    let _ = tokio::time::timeout(grace + SAFETY, work).await;
+    let _ = tokio::time::timeout(CLEANUP_LIMIT, work).await;
 }
 
 async fn stop_session(hub: &Hub, args: &Value) -> Result<Value, String> {
@@ -2616,6 +2625,7 @@ mod tests {
             restarts: Arc::new(AtomicU64::new(0)),
             policy,
             attached: Arc::new(Mutex::new(Vec::new())),
+            started: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 

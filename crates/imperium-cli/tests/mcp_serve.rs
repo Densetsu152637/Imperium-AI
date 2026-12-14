@@ -2786,3 +2786,108 @@ async fn a_disconnect_leaves_a_session_in_the_users_environment_alone() {
         .expect("still listed as live");
     assert_eq!(row["archived"], false, "{row}");
 }
+
+/// A daemon whose model is `url`, quick to give up on a caller that is gone.
+async fn daemon_that_releases(url: &str) -> (DaemonEndpoint, tempfile::TempDir) {
+    let data = tempfile::tempdir().unwrap();
+    let daemon = daemon_with(&CONFIG.replace("{URL}", url), data.path());
+    daemon.set_release_grace(Duration::from_millis(100));
+    (start_daemon(daemon).await, data)
+}
+
+async fn session_row(harness: &mut Harness, id: &Value) -> Value {
+    let sessions = harness
+        .ok("list_sessions", json!({"include_archived": true}))
+        .await;
+    sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == *id)
+        .cloned()
+        .expect("listed")
+}
+
+/// A session whose turn is running when the client goes away is not cut short: the daemon
+/// archives it when the turn ends, and the temporary environment's record goes with it.
+#[tokio::test]
+async fn a_working_session_is_archived_by_the_daemon_when_its_turn_ends_after_a_disconnect() {
+    let url = scripted_model(Vec::new()).await;
+    let project = folder_with_a_file();
+    let (endpoint, _data) = daemon_that_releases(&url).await;
+    let mut watcher = initialized(Harness::start(&endpoint).await).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let started = harness
+        .ok(
+            "start_session",
+            json!({"project_dir": project.path().to_string_lossy(), "prompt": "work slowly"}),
+        )
+        .await;
+    let environment = started["environment_id"].as_str().unwrap().to_string();
+    let mut working = false;
+    for _ in 0..50 {
+        if session_row(&mut watcher, &started["session_id"]).await["status"] == "working" {
+            working = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(working, "the turn is running");
+
+    harness.disconnect().await;
+    // The turn is still running: nothing was cut short.
+    let row = session_row(&mut watcher, &started["session_id"]).await;
+    assert_eq!(row["archived"], false, "{row}");
+    assert!(environment_ids(&mut watcher).await.contains(&environment));
+
+    let mut archived = false;
+    for _ in 0..200 {
+        let row = session_row(&mut watcher, &started["session_id"]).await;
+        if row["archived"] == true {
+            archived = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(archived, "archived once its turn ended");
+    // The record goes just after the archive.
+    for _ in 0..100 {
+        if !environment_ids(&mut watcher).await.contains(&environment) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!environment_ids(&mut watcher).await.contains(&environment));
+    folder_untouched(&project);
+}
+
+/// A session waiting on a permission is for the user to answer: the end of input leaves it, and
+/// so does the daemon.
+#[tokio::test]
+async fn a_disconnect_leaves_a_session_that_needs_attention_alone() {
+    let url = scripted_model(vec![(
+        "write the report",
+        "write_file",
+        json!({"path": "report.txt", "content": "written by the agent"}),
+    )])
+    .await;
+    let (endpoint, _data) = daemon_that_releases(&url).await;
+    let mut watcher = initialized(Harness::start(&endpoint).await).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let project = tempfile::tempdir().unwrap();
+    let (session_id, _, _) = asking_to_write(&mut harness, project.path()).await;
+    let id = json!(session_id);
+    harness.disconnect().await;
+
+    // Past the daemon's grace, and then some.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let row = session_row(&mut watcher, &id).await;
+    assert_eq!(row["archived"], false, "{row}");
+    assert_eq!(row["status"], "needs_attention", "{row}");
+    assert!(
+        environment_ids(&mut watcher)
+            .await
+            .contains(&row["environment_id"].as_str().unwrap().to_string()),
+        "its temporary environment stays with it"
+    );
+}

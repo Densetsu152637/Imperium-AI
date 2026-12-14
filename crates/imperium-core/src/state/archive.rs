@@ -286,6 +286,9 @@ impl DaemonState {
         let (summary, idle) = self.archive_locked(id, now, retired_agent)?;
         // After the working-folders lock is let go: removing a worktree runs git, which must not
         // hold up every other change to the working folders.
+        if idle.is_some() {
+            self.forget_release(id);
+        }
         if let Some(idle) = idle {
             self.clean_worktrees_after_archive(id, idle);
             // Its last session archived, a temporary environment has served its task.

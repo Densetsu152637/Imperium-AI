@@ -117,15 +117,22 @@ impl DaemonState {
     /// started in a temporary environment holds from its environment lookup until it is
     /// registered, so a session cannot start in an environment this deletes.
     pub fn sweep_temporary_environment(&self, environment_id: &str) -> bool {
+        // Most environments are the user's: they are left without taking the lock a session
+        // start holds.
+        let is_temporary = || {
+            self.environments
+                .get(environment_id)
+                .is_some_and(|env| env.temporary)
+        };
+        if !is_temporary() {
+            return false;
+        }
         let _guard = self
             .temporary_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let temporary = self
-            .environments
-            .get(environment_id)
-            .is_some_and(|env| env.temporary);
-        if !temporary || self.environment_has_live_session(environment_id) {
+        // Again under the lock: it may have been kept, or deleted, since.
+        if !is_temporary() || self.environment_has_live_session(environment_id) {
             return false;
         }
         match self.environments.delete_temporary(environment_id) {

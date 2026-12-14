@@ -193,6 +193,17 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub temporary_environment: Option<bool>,
+    /// The session is this connection's task: when the connection ends, the daemon archives
+    /// the session once it has nothing left to do (idle, or its turn failed with nobody to
+    /// answer; a session waiting on a permission, a question or a usage limit waits until its
+    /// turn is over), after a short grace in which a client that connected again may claim it
+    /// back with `session.control` `release_on_idle`. Only a session in a temporary
+    /// environment is archived this way, which deletes the environment's record with the last
+    /// of them; a session in the user's own environment is never touched. Survives the client
+    /// being killed, which no end-of-input handling can. Added in 0.110.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub release_on_idle: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -59,4 +59,15 @@ caller_key?: boolean,
  * directory) is temporary (`EnvironmentInfo.temporary`). An environment that already
  * had the folder is used as it is and stays the user's. Added in 0.110.
  */
-temporary_environment?: boolean, };
+temporary_environment?: boolean, 
+/**
+ * The session is this connection's task: when the connection ends, the daemon archives
+ * the session once it has nothing left to do (idle, or its turn failed with nobody to
+ * answer; a session waiting on a permission, a question or a usage limit waits until its
+ * turn is over), after a short grace in which a client that connected again may claim it
+ * back with `session.control` `release_on_idle`. Only a session in a temporary
+ * environment is archived this way, which deletes the environment's record with the last
+ * of them; a session in the user's own environment is never touched. Survives the client
+ * being killed, which no end-of-input handling can. Added in 0.110.
+ */
+release_on_idle?: boolean, };

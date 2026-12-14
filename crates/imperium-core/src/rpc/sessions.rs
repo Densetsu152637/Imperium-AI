@@ -800,6 +800,9 @@ impl Connection {
             };
             ErrorObject::new(code, error.to_string())
         })?;
+        if params.release_on_idle == Some(true) {
+            self.state.claim_release(session.id(), self.release_id);
+        }
         let summary = self.state.summary(&session);
         // A request the settings overrule is answered, not silently dropped.
         let mut warnings = Vec::new();
@@ -861,9 +864,20 @@ impl Connection {
         params: SessionControlParams,
     ) -> impl Future<Output = Result<SessionControlResult, ErrorObject>> + Send + 'static {
         let state = Arc::clone(&self.state);
+        let release_id = self.release_id;
         async move {
             // Archiving works on archived sessions too (which are not running).
             match params.action.as_str() {
+                "release_on_idle" => {
+                    if state.session(&params.session_id).is_none() {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            format!("no running session {}", params.session_id),
+                        ));
+                    }
+                    state.claim_release(&params.session_id, release_id);
+                    return Ok(SessionControlResult::default());
+                }
                 "archive" => {
                     state.archive(&params.session_id).map_err(archive_error)?;
                     return Ok(SessionControlResult::default());

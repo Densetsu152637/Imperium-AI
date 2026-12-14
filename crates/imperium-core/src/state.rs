@@ -129,6 +129,7 @@ mod lifetime;
 mod memory_migration;
 mod merge;
 mod model_awareness;
+mod release;
 mod session_search;
 mod sessions;
 mod titles;
@@ -429,6 +430,8 @@ pub struct DaemonState {
     harness_infos: Mutex<HashMap<String, imperium_protocol::methods::HarnessInfo>>,
     /// The digests of the sessions' caller keys ([`caller_keys`]).
     caller_keys: caller_keys::CallerKeys,
+    /// The sessions released when idle once their connection is gone ([`release`]).
+    releases: release::Releases,
     /// What the evaluation sessions recorded, by session id.
     evals: Mutex<HashMap<String, Arc<crate::eval::EvalRun>>>,
     /// Evaluation sessions may be made over loopback TCP, not only on the local socket.
@@ -616,6 +619,7 @@ impl DaemonState {
             placements: Mutex::new(HashMap::new()),
             harness_infos: Mutex::new(HashMap::new()),
             caller_keys: caller_keys::CallerKeys::default(),
+            releases: release::Releases::default(),
             evals: Mutex::new(HashMap::new()),
             eval_tcp: std::sync::atomic::AtomicBool::new(false),
             environments,
