@@ -1080,7 +1080,8 @@ mod tests {
         let step = 16 * MIB as usize;
         let mut kept: Vec<Vec<u8>> = Vec::new();
         let mut total = 0;
-        let end = std::time::Instant::now() + Duration::from_secs(60);
+        // Longer than the deadline of `until`, so the child is still there when it is checked.
+        let end = std::time::Instant::now() + Duration::from_secs(180);
         while std::time::Instant::now() < end {
             if total < ceiling {
                 let mut chunk = Vec::new();
@@ -1095,6 +1096,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn hogging(setup: &mut Setup, mib: u64) {
         setup
             .command()
@@ -1110,6 +1112,7 @@ mod tests {
             .stderr(Stdio::null());
     }
 
+    #[cfg(not(target_os = "linux"))]
     async fn until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
@@ -1121,6 +1124,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn small(mode: LimitMode) -> Arc<Fixed> {
         // An estimate of 64 MiB with no margin caps the server at 96 MiB.
         let source = source(mode, Some(units()));
