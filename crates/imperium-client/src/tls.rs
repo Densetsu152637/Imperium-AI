@@ -28,6 +28,7 @@ use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error as RustlsError, OtherError,
     SignatureScheme,
 };
+use rustls_platform_verifier::BuilderVerifierExt as _;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;

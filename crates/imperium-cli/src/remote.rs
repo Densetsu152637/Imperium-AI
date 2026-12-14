@@ -37,6 +37,17 @@ fn port_of(url: &str) -> Option<u16> {
         .ok()
 }
 
+/// `connect` writes (and later deletes) `remotes/<name>.json`: it must not take the name of a TLS
+/// remote, whose record and token are the user's to remove.
+fn refuse_tls_name(paths: &Paths, name: &str) -> anyhow::Result<()> {
+    if tls_record(paths, name)?.is_some() {
+        bail!(
+            "{name} is a TLS remote; choose another --name, or `imperium remote remove {name}` first"
+        );
+    }
+    Ok(())
+}
+
 /// `ssh` arguments that forward `local` on this machine to `remote` on the host's loopback.
 pub fn forward_args(destination: &str, local: u16, remote: u16) -> Vec<String> {
     vec![
@@ -164,11 +175,22 @@ fn free_port() -> anyhow::Result<u16> {
 }
 
 fn write_private(path: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    write_private_with(path, text, false)
+}
+
+/// Like [`write_private`], but with `exclusive` it fails when the file already exists (the
+/// check and the create are one step, so nothing is replaced in between).
+fn write_private_with(path: &std::path::Path, text: &str, exclusive: bool) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true);
+    if exclusive {
+        options.create_new(true);
+    } else {
+        options.create(true).truncate(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -194,11 +216,12 @@ pub fn connect(
     if server_dir.is_some() && !over_socket {
         bail!("--server-dir forwards the server's socket; add --socket");
     }
+    let paths = Paths::from_env()?;
+    refuse_tls_name(&paths, &name)?;
     let remote = match &server_dir {
         Some(dir) => server_endpoint(destination, dir)?,
         None => remote_endpoint(destination)?,
     };
-    let paths = Paths::from_env()?;
     let file = endpoint_file(&paths, &name);
     let (forwarded, args) = if over_socket {
         let remote_socket = match (&server_dir, remote.socket.clone()) {
@@ -431,7 +454,6 @@ pub fn add_with(
         );
     }
     let secret = token_secret(name)?;
-    secrets.store(&secret, token)?;
     let endpoint = DaemonEndpoint {
         url,
         // The token is the secret, not part of the record.
@@ -441,9 +463,14 @@ pub fn add_with(
         socket: None,
         pin,
     };
-    if let Err(error) = write_private(&file, &serde_json::to_string_pretty(&endpoint)?) {
-        let _ = secrets.delete(&secret);
-        return Err(error.context(format!("could not record the remote in {}", file.display())));
+    // The record first, and only if none exists (one atomic step), so a racing writer's record
+    // and token are never replaced.
+    write_private_with(&file, &serde_json::to_string_pretty(&endpoint)?, true).with_context(
+        || format!("could not record the remote in {} (is one already there?)", file.display()),
+    )?;
+    if let Err(error) = secrets.store(&secret, token) {
+        let _ = std::fs::remove_file(&file);
+        return Err(error.into());
     }
     Ok(endpoint)
 }
@@ -699,6 +726,7 @@ mod tls_tests {
         assert!(!lines.contains(TOKEN));
         assert!(lines.contains("box\ttls\twss://box.example:7443/rpc\tpinned sha256/"), "{lines}");
         assert!(format!("{endpoint:?}").contains("pin"));
+        assert!(refuse_tls_name(&paths, "box").is_err(), "connect must not take a TLS name");
 
         // The token joins the record only in memory, when connecting, and Debug hides it.
         let record = tls_record(&paths, "box").unwrap().unwrap();
@@ -748,6 +776,7 @@ mod tls_tests {
         )
         .unwrap();
         assert!(tls_record(&paths, "fwd").unwrap().is_none());
+        assert!(refuse_tls_name(&paths, "fwd").is_ok());
         assert!(tls_record(&paths, "missing").unwrap().is_none());
         assert!(remove_with(&paths, &MemorySecrets::new(), "fwd").is_err());
         assert!(endpoint_file(&paths, "fwd").exists(), "an SSH forward is left alone");
