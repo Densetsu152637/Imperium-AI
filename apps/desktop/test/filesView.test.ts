@@ -51,7 +51,6 @@ const text = (body: string, extra: Partial<FileContent> = {}): FileContent => ({
   encoding: "utf-8",
   text: body,
   offset: 0,
-  writable: false,
   ...extra,
 });
 
@@ -174,7 +173,7 @@ test("an image or binary file is one read", async () => {
   const caller: FileCaller = {
     call: (async (_method: string, params: FilesReadParams) => {
       offsets.push(params.offset ?? 0);
-      return { kind: "binary", size: 9, modified_ms: 1, etag: "b", offset: 0, writable: false } satisfies FileContent;
+      return { kind: "binary", size: 9, modified_ms: 1, etag: "b", offset: 0 } satisfies FileContent;
     }) as FileCaller["call"],
   };
   const result = await readFile(caller, "s1", 0, "a.bin");

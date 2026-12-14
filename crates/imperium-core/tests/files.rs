@@ -1406,9 +1406,25 @@ async fn the_daemons_folders_are_refused_and_its_sessions_folders_are_not() {
     ] {
         fs::write(data.join(name), body).unwrap();
     }
-    fs::write(config.join("config.toml"), "x").ok();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.toml"), "x").unwrap();
     let data_session = start(&daemon, &data);
-    for name in ["daemon.json", "devices.json", "secrets.enc"] {
+    fs::create_dir_all(data.join("remotes")).unwrap();
+    fs::create_dir_all(data.join("mods")).unwrap();
+    fs::create_dir_all(data.join("plugins")).unwrap();
+    for name in ["ipc/x", "remotes/x.json", "mods/x", "plugins/x"] {
+        fs::write(data.join(name), "x").unwrap();
+    }
+    for name in [
+        "daemon.json",
+        "devices.json",
+        "secrets.enc",
+        "config.toml",
+        "ipc/x",
+        "remotes/x.json",
+        "mods/x",
+        "plugins/x",
+    ] {
         let read = daemon
             .files_read(params(&data_session, 0, name))
             .await
@@ -1703,4 +1719,89 @@ async fn the_baseline_is_head_without_a_checkpoint_and_none_for_a_new_file() {
                 .is_err()
         );
     }
+}
+
+/// `<config>` as a whole is refused, and a name that is only a Windows short name is not read.
+#[tokio::test]
+async fn the_config_folder_is_refused_and_a_short_name_is_not_read() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("settings.toml"), "x").unwrap();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &config);
+    let read = daemon
+        .files_read(params(&session, 0, "settings.toml"))
+        .await
+        .unwrap();
+    assert!(!read.writable && read.write_refusal.is_some());
+    #[cfg(windows)]
+    {
+        let (_keep, project) = folder();
+        fs::create_dir_all(project.join("LongFolderName")).unwrap();
+        fs::write(project.join("LongFolderName/f.txt"), "x").unwrap();
+        let session = start(&daemon, &project);
+        if fs::metadata(project.join("LONGFO~1")).is_ok() {
+            assert!(
+                daemon
+                    .files_read(params(&session, 0, "LONGFO~1/f.txt"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+}
+
+/// A new file in a folder that does not exist yet has no baseline (it is not an error).
+#[tokio::test]
+async fn the_baseline_of_a_new_file_in_a_new_folder_is_none() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    let found = daemon
+        .files_baseline(baseline_params(&session, "new/dir/x.txt"))
+        .await
+        .unwrap();
+    assert_eq!((found.source, found.text), (BaselineSource::None, None));
+}
+
+/// A file bind-mounted from the same file system is on another mount than its folder, which
+/// `st_dev` does not show: the mount id does. Skipped where no mount can be made.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_file_bind_mount_on_the_same_file_system_is_refused() {
+    use std::process::Command;
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, project) = folder();
+    let (_other, outside) = folder();
+    fs::write(outside.join("real.txt"), "mounted\n").unwrap();
+    fs::write(project.join("x.txt"), "").unwrap();
+    let run = |program: &str, args: &[String]| {
+        Command::new(program)
+            .args(args)
+            .output()
+            .is_ok_and(|output| output.status.success())
+    };
+    let bind = vec![
+        "--bind".to_owned(),
+        outside.join("real.txt").display().to_string(),
+        project.join("x.txt").display().to_string(),
+    ];
+    let mut with_sudo = vec!["-n".to_owned(), "mount".to_owned()];
+    with_sudo.extend(bind.clone());
+    let daemon = daemon(home.path());
+    let session = start(&daemon, &project);
+    if !(run("mount", &bind) || run("sudo", &with_sudo)) {
+        eprintln!("skipped: no bind mount could be made here");
+        return;
+    }
+    let refused = daemon.files_read(params(&session, 0, "x.txt")).await;
+    let target = [project.join("x.txt").display().to_string()];
+    if !run("umount", &target) {
+        let mut sudo = vec!["-n".to_owned(), "umount".to_owned()];
+        sudo.extend(target);
+        run("sudo", &sudo);
+    }
+    assert!(refused.is_err(), "a mount point was read");
 }

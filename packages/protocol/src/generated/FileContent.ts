@@ -67,9 +67,9 @@ eol?: string,
  */
 eol_majority?: string, 
 /**
- * Whether `files.write` would accept this file as it is now.
+ * Whether `files.write` would accept this file as it is now; absent means not.
  */
-writable: boolean, 
+writable?: boolean, 
 /**
  * Why not, when `writable` is false.
  */

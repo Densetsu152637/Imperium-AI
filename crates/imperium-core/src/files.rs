@@ -694,9 +694,21 @@ impl DaemonState {
                 let names = names::components(&params.path)?;
                 let (final_path, rerecorded) =
                     service.with_root_judged(&files, params.root, |dir, context| {
-                        Ok(judge::open(dir, context.root, &names)?.final_path)
+                        match judge::open(dir, context.root, &names) {
+                            Ok(opened) => Ok(Some(opened.final_path)),
+                            // A new file, even in a folder that is not there yet, has no baseline.
+                            Err(FilesError::Missing) => Ok(None),
+                            Err(error) => Err(error),
+                        }
                     })?;
-                let found = baseline::baseline(&state, &files.id, &final_path);
+                let found = match final_path {
+                    Some(path) => baseline::baseline(&state, &files.id, &path),
+                    None => FilesBaselineResult {
+                        source: imperium_protocol::methods::BaselineSource::None,
+                        text: None,
+                        agent_changed_this_session: false,
+                    },
+                };
                 Ok::<_, FilesError>((found, rerecorded))
             }
         };

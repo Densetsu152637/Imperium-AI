@@ -81,23 +81,42 @@ pub(super) fn open(root: &Dir, canonical: &Path, names: &[&str]) -> Result<Opene
             }
             Err(error) => return Err(read::open_error(root, &relative(&names), &error)),
             Ok(found) if found.file_type().is_symlink() => {
-                names = follow_link(&parent, parent_names, name)?;
+                // Relative targets start from where the link really is, not from how the
+                // request spelled the way to it (an ancestor may itself be a link).
+                let real = real_parent_names(&parent, canonical)?;
+                names = follow_link(&parent, &real, name)?;
                 continue;
             }
             Ok(_) => {}
         }
+        hooks::park_blocking("after_lstat", &canonical.join(names.join("/")));
         let mut options = OpenOptions::new();
         options.read(true);
+        // The last component is never followed: a name swapped for a link since the check
+        // above is refused by the open itself (ELOOP, or on Windows the reparse point is
+        // opened and caught by the final-path check below) and the loop starts again.
         #[cfg(unix)]
         {
             use cap_std::fs::OpenOptionsExt;
             // The file is checked before anything is read; a pipe must not wait for a writer.
-            options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+            options.custom_flags(
+                (rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
+            );
+        }
+        #[cfg(windows)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT
+            options.custom_flags(0x0020_0000);
         }
         let file = match parent.open_with(name, &options) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return missing(parent, name.clone());
+            }
+            #[cfg(unix)]
+            Err(error) if error.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+                continue;
             }
             Err(error) => return Err(read::open_error(root, &relative(&names), &error)),
         };
@@ -107,7 +126,7 @@ pub(super) fn open(root: &Dir, canonical: &Path, names: &[&str]) -> Result<Opene
             return Err(FilesError::NotAFile);
         }
         let parent_metadata = parent.dir_metadata().map_err(FilesError::Io)?;
-        if device(&metadata) != device(&parent_metadata) {
+        if device(&metadata) != device(&parent_metadata) || mount_differs(&file, &parent) {
             return Err(FilesError::Open(
                 "the file is on another volume than its folder (a mount point); it is not shown"
                     .to_owned(),
@@ -126,6 +145,12 @@ pub(super) fn open(root: &Dir, canonical: &Path, names: &[&str]) -> Result<Opene
             Ok(std_file) => final_path_of(&std_file).unwrap_or_else(|_| parent_path.join(name)),
             Err(_) => parent_path.join(name),
         };
+        // What was opened must be the name in the folder that was opened: the identity of the
+        // handle's own place agrees with the judged parent and name. A name that was swapped
+        // for a link between the check and the open is not, and the open starts again.
+        if folded(&final_path) != folded(&parent_path.join(name)) {
+            continue;
+        }
         #[cfg(windows)]
         check_short_names(&names, &final_path, canonical)?;
         return Ok(Opened {
@@ -141,6 +166,63 @@ pub(super) fn open(root: &Dir, canonical: &Path, names: &[&str]) -> Result<Opene
     Err(FilesError::Open(
         "too many links in a row at the end of the path".to_owned(),
     ))
+}
+
+/// A path as the platform's volumes compare it.
+fn folded(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if cfg!(any(windows, target_os = "macos")) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+/// The names from the root down to `parent`, from the folder's own final path.
+fn real_parent_names(parent: &Dir, root: &Path) -> Result<Vec<String>, FilesError> {
+    let std_parent = parent.try_clone().map_err(FilesError::Io)?.into_std_file();
+    let here = final_path_of(&std_parent)?;
+    let (here_text, root_text) = (folded(&here), folded(root));
+    let rest = here_text
+        .strip_prefix(&root_text)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+        .ok_or(FilesError::Outside)?;
+    // The original spelling of the same trailing part.
+    let skip = here.to_string_lossy().chars().count() - rest.chars().count();
+    let original: String = here.to_string_lossy().chars().skip(skip).collect();
+    Ok(original
+        .replace('\\', "/")
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether the file is on another mount than its folder, which `st_dev` does not show for a
+/// bind mount on the same file system (Linux: the `statx` mount id).
+#[cfg(target_os = "linux")]
+fn mount_differs(file: &File, parent: &Dir) -> bool {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    let id = |std_file: &std::fs::File| -> Option<u64> {
+        let found = statx(std_file, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).ok()?;
+        (found.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(found.stx_mnt_id)
+    };
+    let (Ok(file), Ok(parent)) = (
+        file.try_clone().map(File::into_std),
+        parent.try_clone().map(Dir::into_std_file),
+    ) else {
+        return true;
+    };
+    match (id(&file), id(&parent)) {
+        (Some(a), Some(b)) => a != b,
+        // A kernel without the mount id (before 5.8): the device check alone.
+        _ => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_differs(_file: &File, _parent: &Dir) -> bool {
+    false
 }
 
 fn missing(parent: Dir, name: String) -> Result<Opened, FilesError> {
@@ -329,7 +411,8 @@ impl DaemonFolders {
         for (paths, allowed) in [(refused, false), (allowed, true)] {
             for path in paths {
                 match entries.iter_mut().find(|known| known.path == *path) {
-                    Some(known) => known.allowed = allowed,
+                    // A folder named both ways stays refused: refusing wins.
+                    Some(known) => known.allowed = known.allowed && allowed,
                     None => entries.push(Recorded {
                         path: path.clone(),
                         allowed,
@@ -344,10 +427,18 @@ impl DaemonFolders {
     }
 
     fn ids(&self, allowed: bool) -> Vec<String> {
-        super::locked(&self.entries)
+        let entries = super::locked(&self.entries);
+        let refused: Vec<&String> = entries
+            .iter()
+            .filter(|entry| !entry.allowed)
+            .filter_map(|entry| entry.id.as_ref())
+            .collect();
+        entries
             .iter()
             .filter(|entry| entry.allowed == allowed)
             .filter_map(|entry| entry.id.clone())
+            // Whatever it is called, a folder that is refused is never also allowed.
+            .filter(|id| !allowed || !refused.contains(&id))
             .collect()
     }
 }
@@ -533,5 +624,99 @@ mod tests {
         for name in ["env", "readme.md", "keyboard.rs", "key", "a.pem.txt"] {
             assert!(!floor_pattern_names(name), "{name}");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use imperium_tools::file_locks::hooks;
+    use std::os::unix::fs::symlink;
+
+    fn root_of(dir: &Path) -> (Dir, PathBuf) {
+        let canonical = std::fs::canonicalize(dir).unwrap();
+        let root = Dir::open_ambient_dir(&canonical, cap_std::ambient_authority()).unwrap();
+        (root, canonical)
+    }
+
+    /// A name swapped for a link between the check and the open is not followed into the
+    /// folders below: the open starts again and describes the folder that really holds the file.
+    #[test]
+    fn a_name_swapped_for_a_link_before_the_open_is_judged_where_it_leads() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, canonical) = root_of(dir.path());
+        std::fs::create_dir_all(canonical.join("deeper")).unwrap();
+        std::fs::write(canonical.join("swapme.txt"), "first").unwrap();
+        std::fs::write(canonical.join("deeper/y.txt"), "second").unwrap();
+        let hook = hooks::install("after_lstat", "swapme.txt");
+        let worker = std::thread::spawn({
+            let canonical = canonical.clone();
+            move || open(&root, &canonical, &["swapme.txt"])
+        });
+        while !hook.has_arrived() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        std::fs::remove_file(canonical.join("swapme.txt")).unwrap();
+        symlink("deeper/y.txt", canonical.join("swapme.txt")).unwrap();
+        hook.release();
+        let opened = worker.join().unwrap().unwrap();
+        assert_eq!(opened.parent_path, canonical.join("deeper"));
+        assert_eq!(opened.name, "y.txt");
+        assert!(opened.chain.len() >= 2);
+    }
+
+    /// A relative link target starts from where the link really is, not from the spelling of
+    /// the request (here an ancestor is itself a link).
+    #[test]
+    fn a_relative_target_starts_from_the_links_real_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, canonical) = root_of(dir.path());
+        std::fs::create_dir_all(canonical.join("deep/dir")).unwrap();
+        std::fs::write(canonical.join("x"), "at the root").unwrap();
+        std::fs::write(canonical.join("deep/x"), "deep").unwrap();
+        symlink("deep/dir", canonical.join("a")).unwrap();
+        symlink("../x", canonical.join("deep/dir/l")).unwrap();
+        let opened = open(&root, &canonical, &["a", "l"]).unwrap();
+        assert_eq!(opened.final_path, canonical.join("deep/x"));
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    /// A folder that is both refused and allowed stays refused, however it is spelled.
+    #[test]
+    fn refusing_wins_over_allowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let folders = DaemonFolders::default();
+        folders.record(
+            std::slice::from_ref(&data),
+            &[data.clone(), dir.path().join("elsewhere")],
+        );
+        assert!(folders.ids(true).is_empty());
+        assert_eq!(folders.ids(false).len(), 1);
+    }
+
+    /// The git folder of a repository, and its common folder, are found by identity.
+    #[test]
+    fn a_repositorys_git_folder_is_found_by_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !ok {
+            return;
+        }
+        let ids = git_folder_ids(&root);
+        assert!(!ids.is_empty());
+        assert!(ids.contains(&identity_of_path(&root.join(".git")).unwrap()));
+        assert!(git_folder_ids(&std::env::temp_dir().join("no-such-repo-folder")).is_empty());
     }
 }

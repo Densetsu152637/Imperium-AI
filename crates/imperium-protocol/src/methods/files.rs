@@ -265,7 +265,9 @@ pub struct FileContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub eol_majority: Option<String>,
-    /// Whether `files.write` would accept this file as it is now.
+    /// Whether `files.write` would accept this file as it is now; absent means not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
     pub writable: bool,
     /// Why not, when `writable` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -331,7 +333,7 @@ pub struct FilesStatParams {
     pub session_id: String,
     /// At most 50.
     pub files: Vec<FileRef>,
-    /// Also hash the files (editable text of at most 4 MiB; others get no `hash`).
+    /// Also hash the files (those of at most 4 MiB; larger ones get no `hash`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub with_hash: bool,

@@ -97,6 +97,15 @@ async fn serve_with(repo: PathBuf, second: Option<PathBuf>) -> String {
                         }
                     }
                     json!({"content": "done"})
+                } else if last["role"] == "user" && said.trim() == "slow" {
+                    // A model that takes its time, so a turn is running while a test acts.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    json!({"content": "late"})
+                } else if last["role"] == "user" && said.trim() == "approve" {
+                    json!({"tool_calls": [{"index": 0, "id": "e0", "function": {
+                        "name": "edit_file",
+                        "arguments": json!({"path": "b.txt", "old_string": "keep",
+                                            "new_string": "kept"}).to_string()}}]})
                 } else if last["role"] == "user" && said.trim() == "edit" {
                     let call = |index: u32, path: &str, content: &str| {
                         json!({"index": index, "id": format!("w{index}"), "function": {
@@ -642,4 +651,101 @@ async fn the_baseline_follows_the_last_checkpoint_and_a_rewind_waits_for_a_held_
     for key in others.iter().chain([&held]) {
         assert!(!file_locks::holds(key), "the lock table still holds a key");
     }
+}
+
+/// A rewind requested while a turn runs is refused with the reason. (The plan words this as
+/// "stops the turn"; `Session::stop` only pauses a turn, which then stays running, and the
+/// engine has no call that ends one, so the refusal stands until that exists.)
+#[tokio::test]
+async fn a_rewind_during_a_turn_is_refused_while_the_engine_cannot_end_a_turn() {
+    let repo = repository();
+    let dir = repo.path().to_path_buf();
+    let url = serve(dir.clone()).await;
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), &url);
+    let id = edited(&state, &dir).await;
+    let session = state.session(&id).unwrap();
+    session.send("slow".into()).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let mut connection = connect(&state).await;
+    let refused = call(
+        &mut connection,
+        "session.rewind",
+        json!({"session_id": id, "checkpoint": 1, "mode": "files"}),
+    )
+    .await
+    .expect_err("a rewind during a turn is refused");
+    assert!(refused.contains("a turn is running"), "{refused}");
+    assert_eq!(
+        read(dir.join("a.txt")),
+        "two
+"
+    );
+    session.stop();
+}
+
+/// An `edit_file` that waits for approval holds no lock: a parallel `files.stat` answers and
+/// the file's lock is free until the tool runs.
+#[tokio::test]
+async fn an_edit_waiting_for_approval_holds_no_lock() {
+    use imperium_api::PermissionMode;
+    use imperium_protocol::methods::{FileRef, FilesStatParams};
+    use imperium_protocol::session::PermissionDecision;
+    use imperium_tools::file_locks;
+    let repo = repository();
+    let dir = repo.path().to_path_buf();
+    let url = serve(dir.clone()).await;
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), &url);
+    let (session, mut events) = state
+        .create_session(&dir.display().to_string(), None)
+        .unwrap();
+    session.set_permission_mode(PermissionMode::Ask);
+    session.send("approve".into()).unwrap();
+    let request = loop {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("an approval request")
+            .unwrap();
+        if let SessionEvent::PermissionRequested {
+            request_id, tool, ..
+        } = event.event
+        {
+            assert_eq!(tool, "edit_file");
+            break request_id;
+        }
+    };
+    let key = file_locks::key_for(&dir.join("b.txt")).unwrap();
+    assert!(
+        !file_locks::holds(&key),
+        "a waiting approval holds the file's lock"
+    );
+    let stat = state
+        .files_stat(FilesStatParams {
+            session_id: session.id().to_string(),
+            files: vec![FileRef {
+                root: 0,
+                path: "b.txt".into(),
+            }],
+            with_hash: true,
+        })
+        .await
+        .unwrap();
+    assert!(stat.files[0].exists);
+    session.respond(request, PermissionDecision::Allow).unwrap();
+    for _ in 0..100 {
+        if read(dir.join("b.txt"))
+            == "kept
+"
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        read(dir.join("b.txt")),
+        "kept
+"
+    );
+    assert!(!file_locks::holds(&key));
 }

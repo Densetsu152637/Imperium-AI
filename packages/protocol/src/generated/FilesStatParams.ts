@@ -7,6 +7,6 @@ export type FilesStatParams = { session_id: string,
  */
 files: Array<FileRef>, 
 /**
- * Also hash the files (editable text of at most 4 MiB; others get no `hash`).
+ * Also hash the files (those of at most 4 MiB; larger ones get no `hash`).
  */
 with_hash?: boolean, };
