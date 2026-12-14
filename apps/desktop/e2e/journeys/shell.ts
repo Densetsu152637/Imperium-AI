@@ -214,9 +214,9 @@ export const J14: Journey = {
 };
 
 /**
- * J15. Daemon away: stop it, see the banner, send a message (failure toast), retry. End:
- * reconnected, the toast dismissed. Today a message sent while the daemon is away is dropped
- * without a word (no toast): a known gap.
+ * J15. Daemon away: stop it, see the banner, send is disabled, retry. End:
+ * reconnected. While the daemon is away Send is disabled and the message stays in the box, so
+ * nothing is dropped; once reconnected the kept message is sent.
  */
 export const J15: Journey = {
   id: "J15",
@@ -239,22 +239,17 @@ export const J15: Journey = {
 
     await messageBox(page).fill("Are you there?");
     const send = panel(page, "Session").getByRole("button", { name: "Send" });
-    await send.click();
-    // What the plan wants: the failure is said in a toast that can be dismissed.
-    await knownGap(KNOWN_GAPS.sendWhileAway, () =>
-      expect(page.getByRole("alert").or(page.getByRole("status")).filter({ hasText: /not connected|could not/i }).getByRole("button", { name: "Dismiss" })).toBeVisible({ timeout: 1_000 }),
-    );
-    // Today the message leaves the box and goes nowhere.
-    await expect(messageBox(page)).toHaveValue("");
+    // Away, Send is disabled and the message stays in the box: nothing is dropped (FIX-SEND).
     await expect(send).toBeDisabled();
+    await expect(messageBox(page)).toHaveValue("Are you there?");
     expect(daemon.called("session.send")).toEqual([]);
 
     daemon.resume();
     await banner.getByRole("button", { name: "Retry" }).click();
     await expect(banner).toHaveCount(0);
     await expect(header.getByText("imperium-core 0.0.0-fake")).toBeVisible();
-    // Reconnected: the message goes through.
-    await messageBox(page).fill("Are you there?");
+    // Reconnected: the kept message goes through.
+    await expect(messageBox(page)).toHaveValue("Are you there?");
     await send.click();
     await expect.poll(() => daemon.called("session.send").length).toBe(1);
     await expect(panel(page, "Session").getByRole("button", { name: "Stop" })).toBeVisible();
