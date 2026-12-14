@@ -8,16 +8,11 @@
 
 import { Check, Cpu, PackageSearch, PanelLeft, PanelRight, Plug, Plus, Puzzle, Settings } from "lucide-react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type {
   Attachment,
   EnvironmentInfo,
-  EnvironmentListResult,
-  ApprovalInfo,
-  ApprovalListResult,
-  BudgetAlert,
-  BudgetsResult,
   PermissionDecision,
   PermissionRule,
   ResumePolicy,
@@ -39,18 +34,9 @@ import type {
   SessionMergeParams,
   SessionMergeResult,
   SessionCreateResult,
-  InitiativeNotice,
-  AutofixEventParams,
-  SessionEventParams,
-  DownloadJob,
   LocalModelListResult,
-  RuntimeInstallJob,
-  ModelResidency,
   ModListResult,
-  ModelConfigResult,
   ModelListResult,
-  ModelSetConfigParams,
-  SessionListResult,
   SessionSummary,
   SessionSubscribeResult,
   WorktreeInfo,
@@ -58,7 +44,6 @@ import type {
 
 import {
   DaemonClient,
-  type DaemonConnection,
   agentDelivery,
   finishedMeanwhile,
   followUpText,
@@ -69,31 +54,23 @@ import {
   markSent,
   newSession,
   sessionTitle,
-  snapshotSessions,
   updateSent,
   type SessionState,
-  applyResidency,
-  type Residency,
-  useSessionStore,
 } from "@imperium/client";
-import { findDaemon, rememberDevConnection } from "./daemon/connection";
 import { addColumn, reconcile, removeColumn, sameArrangement, visibleColumns, type Arrangement, type DropTarget } from "./layout/arrangement";
-import { classifyColumns, foldColumns, isNarrow } from "./layout/fold";
+import { classifyColumns, foldColumns } from "./layout/fold";
 import { Columns, type PanelSpec } from "./layout/Columns";
 import { SheetBehaviour, SheetScrim } from "./layout/Sheet";
-import { useLayoutWidth } from "./layout/useWidth";
 import { PanelWindow } from "./layout/PanelWindow";
-import { getLayout, resetLayout, updateLayout, type DetachedPanel } from "./layout/state";
+import { getLayout, resetLayout } from "./layout/state";
 import { applyMove, panelMoves } from "./layout/moves";
 import { activeModules, canHost, dropPanel, sameModules, type Modules } from "./layout/placement";
-import { makePreset, missingMods, parsePreset, presetFileName, presetText, type LayoutPreset } from "./layout/presets";
-import { activeShape, clearOverride, DEFAULT_CLOSED, DEFAULT_SHAPE, editShape, hasOverride, saveOverride, usingRepoLayout, type Shapes } from "./layout/shapes";
+import { makePreset, missingMods, parsePreset, presetFileName, presetText } from "./layout/presets";
+import { clearOverride, DEFAULT_CLOSED, DEFAULT_SHAPE, editShape, saveOverride, usingRepoLayout } from "./layout/shapes";
 import { RepoLayoutBadge } from "./layout/RepoLayoutBadge";
-import { useRepoLayout } from "./layout/useRepoLayout";
-import { downloadNotice, initiativeNotice, sessionNotice, updateNotice } from "./shared/attention";
-import { budgetNotice, budgetStop } from "./models/budgets";
+import { updateNotice } from "./shared/attention";
+import { budgetStop } from "./models/budgets";
 import { focusMainWindow, notify, onNoticeOpened } from "./shared/notify";
-import { failureNotice } from "./shared/failureNotices";
 import { FailureToasts } from "./shared/FailureToasts";
 import {
   EnvironmentsPanel,
@@ -102,7 +79,6 @@ import {
   environmentOf,
   groupSessions,
   type EnvironmentActions,
-  type SessionSort,
 } from "./panels/NavigationPanels";
 import { eraseSession } from "./sessions/deleteSession";
 import { exportSession, saveTextFile } from "./sessions/exportSession";
@@ -118,8 +94,8 @@ import { ReviewPanel } from "./panels/ReviewPanel";
 import { AgentView } from "./panels/AgentView";
 import { queueParams, type QueueChange } from "./sessions/queue";
 import { builtinParams } from "./sessions/slash";
-import { ModBus, ModFrame } from "./mods/ModFrame";
-import { MainContextPanel, useMainContextMods } from "./mods/MainContextHost";
+import { ModFrame } from "./mods/ModFrame";
+import { MainContextPanel } from "./mods/MainContextHost";
 import { modCommandEntries } from "./mods/modCommands";
 import { ApprovalsPanel } from "./panels/ApprovalsPanel";
 import { BrowserPanel } from "./panels/BrowserPanel";
@@ -136,21 +112,13 @@ import { ResourcesPanel } from "./panels/ResourcesPanel";
 import { UsagePanel } from "./panels/UsagePanel";
 import { WorktreesPanel } from "./panels/WorktreesPanel";
 import { environmentById } from "./environments/byId";
-import { useEnvironments } from "./environments/useEnvironments";
-import { sameFolder, useProjectIcons } from "./environments/projectIcons";
 import {
-  applySettings,
   ChangeSettingsContext,
-  loadSettings,
   modEnabled,
   resolvedTheme,
-  saveSettings,
   SettingsContext,
-  type AppSettings,
-  type ChangeSettings,
 } from "./settings/settings";
 import { SettingsWindow } from "./settings/SettingsWindow";
-import type { LayoutNotice } from "./settings/LayoutRows";
 import { PANELS_ICON, SETTINGS_SECTIONS } from "./settings/sections";
 import { appCommands } from "./commands/appCommands";
 import { formatShortcut } from "./commands/registry";
@@ -158,463 +126,44 @@ import { anyModalOpen } from "./tour/tourSteps";
 import { adjacentSession, listedIds } from "./sessions/cycle";
 import { bindingFor, isCapturing, PANEL_SHORTCUTS, triggers, type ShortcutId } from "./settings/shortcuts";
 import { CommandPalette, useRegisterCommands } from "./commands/CommandPalette";
-import { splashDone } from "./shared/boot";
 import { FirstUseTips } from "./tour/FirstUseTips";
 import { Tour } from "./tour/Tour";
 import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
-import { emitPanelEvent, detachedPanelId, listenPanelEvents, openPanelWindow } from "./shared/panelWindows";
+import { listenPanelEvents, openPanelWindow } from "./shared/panelWindows";
 import { ConnectorsWindow } from "./connectors/ConnectorsWindow";
 import { PluginsWindow } from "./plugins/PluginsWindow";
 import { EnvironmentWindow } from "./environments/EnvironmentWindow";
-import { setDoc, subscribeDoc } from "./shared/store";
-import { useDaemon } from "./shared/DaemonControl";
 import { ModelConfigDialog } from "./models/ModelConfigDialog";
 import { ModelBrowser } from "./models/browser/ModelBrowser";
 import { DownloadTray } from "./models/downloads/DownloadTray";
-import { setModelAliases } from "./models/modelNames";
-import { hiddenSpecs } from "./models/modelPrefs";
-import { UpdateControl, useUpdates } from "./shared/UpdateControl";
-import { cachedSessions, type Cache } from "./shared/cache";
-import { ConnectionBanner, type Status } from "./shared/ConnectionBanner";
-import { useLaunchFocus, useWindows } from "./shared/useWindows";
-import { Badge, useConfirm, type Toast } from "@imperium/ui";
+import { UpdateControl } from "./shared/UpdateControl";
+import { ConnectionBanner } from "./shared/ConnectionBanner";
+import { Badge } from "@imperium/ui";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
-import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
+import { callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
 
-import { migrateProjects, sessionOptions } from "./app/migrateProjects";
+import { sessionOptions } from "./app/migrateProjects";
 import { PANELS } from "./app/panelCatalog";
+import { useAppState } from "./app/useAppState";
+import { useDaemonLink } from "./app/useDaemonLink";
+import { errorMessage } from "./app/useFailures";
 
 export function App() {
-  const [settings, setSettings] = useState<AppSettings>(loadSettings);
-  const saved = useMemo(() => getLayout(), []);
-  // The panel this window shows alone; null in the main window.
-  const detachedId = useMemo(detachedPanelId, []);
-  const isDetached = detachedId !== null;
-  // A detached window follows the main window's selection, so it always restores it.
-  const restore = settings.restoreSession || isDetached;
-  const [status, setStatus] = useState<Status>({ kind: "connecting" });
-  const {
-    sessions,
-    setSessions,
-    sessionsRef,
-    selected,
-    setSelected,
-    setAgentView,
-    compareView,
-    setCompareView,
-    prefill,
-    setPrefill,
-    allSessions,
-    session,
-    openAgent,
-    viewedTask,
-  } = useSessionStore(restore ? saved.session : null, cachedSessions);
-  const {
-    environments,
-    setEnvironments,
-    envId,
-    setEnvId,
-    envIdRef,
-    envView,
-    setEnvView,
-    gitEnvironments,
-    setGitEnvironments,
-    environment,
-    icons,
-  } = useEnvironments(restore ? saved.environment : null, restore && saved.projectView);
-  const [sessionSort, setSessionSort] = useState<SessionSort>(saved.sessionSort);
-  // The session a "Delete…" is waiting on the user's confirmation for.
-  const [deleting, setDeleting] = useState<string | null>(null);
-  /** The global layout (which panels sit where, which are closed, which are modules) and the environments' own (shapes.ts). */
-  const [shapes, setShapes] = useState<Shapes>({
-    global: { arrangement: saved.arrangement, hidden: saved.hidden, modules: saved.modules },
-    overrides: saved.overrides,
-  });
-  // What applies to the selected environment: its own layout when it has one, else the global one.
-  const shape = activeShape(shapes, envId);
+  const state = useAppState();
+  const { settingsModel, detachedId, isDetached, status, client, store, envs, sessionSort, setSessionSort, layout, overlays, fold: foldState, updates, data, modBus, failures, confirmDialog, confirm } = state;
+  const { settings, settingsRef, updateSettings, changeSettings } = settingsModel;
+  const { sessions, setSessions, sessionsRef, selected, setSelected, setAgentView, compareView, setCompareView, prefill, setPrefill, allSessions, session, openAgent, viewedTask } = store;
+  const { environments, setEnvironments, envId, setEnvId, envIdRef, envView, setEnvView, gitEnvironments, environment, icons } = envs;
+  const { shapes, setShapes, shape, projectLayout, repoLayout, setArrangement, detached, setDetached, opened, presetNotice, setPresetNotice, pendingPreset, setPendingPreset, closePanel, togglePanel, detach, forget, dock } = layout;
   const { arrangement, hidden, modules } = shape;
-  const projectLayout = hasOverride(shapes, envId);
-  const repoLayout = useRepoLayout(status.kind === "connected" ? status.client : null, envId, selected, allSessions, setShapes);
-  /** Panel edits go to the selected environment's own layout when it has one, else the global layout. */
-  const setArrangement = (next: Arrangement | null) => setShapes((all) => editShape(all, envIdRef.current, { arrangement: next }));
-  const setHidden = (update: (all: string[]) => string[]) =>
-    setShapes((all) => editShape(all, envIdRef.current, { hidden: update(activeShape(all, envIdRef.current).hidden) }));
-  const [detached, setDetached] = useState<Record<string, DetachedPanel>>(saved.detached);
-  // Panels whose windows this session has opened, so each opens once.
-  const opened = useRef(new Set<string>());
-  const {
-    envWindow,
-    setEnvWindow,
-    editingLayout,
-    setEditingLayout,
-    showSettings,
-    setShowSettings,
-    settingsRequest,
-    setSettingsRequest,
-    modelDialog,
-    setModelDialog,
-    showConnectors,
-    setShowConnectors,
-    showPlugins,
-    setShowPlugins,
-  } = useWindows(isDetached, settings.shortcuts);
-  // Below 600 px one column shows at a time (layout/fold.ts), and the panel editor is off.
-  const layoutWidth = useLayoutWidth(settings.uiScale);
-  const narrow = isNarrow(layoutWidth);
-  /** What is open over the workspace: the sidebar, or a panel from a column the window has no room for. */
-  const [sheet, setSheet] = useState<{ kind: "nav" } | { kind: "panel"; id: string } | null>(null);
-  const sidebarButton = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (narrow && editingLayout) setEditingLayout(false);
-  }, [narrow, editingLayout, setEditingLayout]);
-  /** What the last preset export or import did, shown in Settings → Panels. */
-  const [presetNotice, setPresetNotice] = useState<LayoutNotice | null>(null);
-  /** A preset file that was read and is valid, waiting for the user to confirm replacing the layout. */
-  const [pendingPreset, setPendingPreset] = useState<LayoutPreset | null>(null);
-  const updates = useUpdates();
-  const [modelTable, setModelTable] = useState<ModelListResult | null>(null);
-  // The Imperium Cloud model picker (opened from the Models panel).
-  const [cloudPicker, setCloudPicker] = useState(false);
-  // The model browser (models/browser/ModelBrowser.tsx), opened from the titlebar.
-  const [showModelBrowser, setShowModelBrowser] = useState(false);
-  // Whether the model dialog shows its Local models page (the titlebar button's pressed state).
-  const [localPageOpen, setLocalPageOpen] = useState(false);
-  const [localModels, setLocalModels] = useState<LocalModelListResult | null>(null);
-  // Every view shows a model by its alias (modelNames.ts).
-  useEffect(() => setModelAliases(modelTable?.models ?? [], localModels?.models ?? []), [modelTable, localModels]);
-  const [mods, setMods] = useState<ModListResult | null>(null);
-  /** llama.cpp being installed (`runtime.install_progress`), named in a waiting agent's status line. */
-  const [runtimeInstall, setRuntimeInstall] = useState<RuntimeInstallJob | null>(null);
-  /** The latest `model.residency` move made for each local model, which a waiting agent's status line words. */
-  const [residency, setResidency] = useState<Residency>({});
-  const [approvals, setApprovals] = useState<ApprovalInfo[]>([]);
-  /** Where each budget stands (`budgets.get`, then `budgets.changed`), for the session's indicator. */
-  const [budgets, setBudgets] = useState<BudgetsResult | null>(null);
-  const modBus = useMemo(() => new ModBus(), []);
-  // The latest settings and sessions, for the daemon's notification handler (set up once per connection).
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
-  // Downloads already announced, so repeated progress reports for a finished one stay quiet.
-  const announcedDownloads = useRef(new Set<string>());
-  const failureMemory = useRef(new Map<string, number>());
-  const [failureToasts, setFailureToasts] = useState<Toast[]>([]);
-  // The app's own questions (spend past a budget, save a transcript with a warning): ConfirmDialog.
-  const [confirmDialog, confirm] = useConfirm();
-  const dismissFailureToast = useCallback((id: string) => setFailureToasts((all) => all.filter((t) => t.id !== id)), []);
-  // Icons chosen per folder before environments, carried over when folders become environments.
-  const folderIcons = useProjectIcons();
-  const folderIconsRef = useRef(folderIcons);
-  folderIconsRef.current = folderIcons;
-
-  useEffect(() => applySettings(settings), [settings]);
-
-  // The panels have rendered (child effects run first), so the loading screen can fade out.
-  useEffect(() => splashDone(), []);
-  // Keys such as Ctrl+, and Ctrl+K only reach the window once the document has focus.
-  const appRoot = useRef<HTMLDivElement>(null);
-  useLaunchFocus(appRoot);
-
-  // Settings changed in another window apply here too.
-  useEffect(() => subscribeDoc("settings", () => setSettings(loadSettings())), []);
-
-  // A detached window follows the main window's selected environment and session.
-  useEffect(() => {
-    if (!isDetached) return;
-    return subscribeDoc("layout", () => {
-      const next = getLayout();
-      setEnvId(next.environment);
-      setEnvView(next.projectView);
-      setSelected(next.session);
-    });
-  }, [isDetached]);
-
-  // Each connection attempt gets a generation; a superseded attempt (React's development
-  // double-mount, a retry) closes its own client instead of adding a second listener.
-  const generation = useRef(0);
-  // Sessions this window already follows, so a session.created notice for one it started
-  // itself does not subscribe twice.
-  const known = useRef(new Set<string>());
-  const current = useRef<DaemonClient | null>(null);
-
-  const connect = useCallback(async (connection?: DaemonConnection) => {
-    const attempt = ++generation.current;
-    current.current?.close();
-    current.current = null;
-    attachDaemon(null);
-    setStatus({ kind: "connecting" });
-    try {
-      const target = connection ?? (await findDaemon(!isDetached && loadSettings().autoStartDaemon));
-      if (!target) {
-        setStatus({ kind: "failed", message: "Enter the daemon's URL and token to connect." });
-        return;
-      }
-      const client = await DaemonClient.connect(target, { client: { name: "imperium-desktop", version: "0.2.0" } });
-      if (attempt !== generation.current) {
-        client.close();
-        return;
-      }
-      current.current = client;
-      // The app's own connection makes the user-only calls; it names this daemon on each one.
-      attachDaemon(target);
-      if (connection) rememberDevConnection(connection);
-      // Events that arrive while sessions are being restored wait here, then apply in order.
-      let pending: SessionEventParams[] | null = [];
-      const apply = ({ session_id, agent_id, event }: SessionEventParams) =>
-        setSessions((all) =>
-          all[session_id]
-            ? { ...all, [session_id]: { ...applyEvent(all[session_id], { agent_id, event }, Date.now(), sessionOptions), updatedAt: Date.now() } }
-            : all,
-        );
-      client.onNotification((notification) => {
-        if (notification.method === "approval.requested") {
-          const approval = notification.params as ApprovalInfo;
-          if (!isDetached) {
-            void notify({ kind: "approval", title: "Approval needed", body: approval.summary }, settingsRef.current);
-          }
-          setApprovals((all) => [...all.filter((a) => a.id !== approval.id), approval]);
-          return;
-        }
-        if (notification.method === "budgets.changed") {
-          setBudgets(notification.params as BudgetsResult);
-          return;
-        }
-        if (notification.method === "initiative.notice") {
-          if (!isDetached) void notify(initiativeNotice(notification.params as InitiativeNotice), settingsRef.current);
-          return;
-        }
-        if (notification.method === "autofix.event") {
-          // Only failures, once per repeat window: a toast, and a system notice when in the background.
-          const shown = isDetached ? null : failureNotice(notification.params as AutofixEventParams, failureMemory.current, Date.now());
-          if (shown) {
-            setFailureToasts((all) => [...all.slice(-3), { ...shown.toast, tone: "danger" }]);
-            if (shown.notice) void notify(shown.notice, settingsRef.current);
-          }
-          return;
-        }
-        if (notification.method === "budgets.alert") {
-          if (!isDetached) void notify(budgetNotice(notification.params as BudgetAlert), settingsRef.current);
-          return;
-        }
-        if (notification.method === "environments.changed") {
-          const listing = notification.params as EnvironmentListResult;
-          setEnvironments(listing.environments);
-          setGitEnvironments(listing.git ?? []);
-          return;
-        }
-        if (notification.method === "session.deleted") {
-          const { session_id } = notification.params as { session_id: string };
-          known.current.delete(session_id);
-          setSessions((all) => {
-            const { [session_id]: _gone, ...rest } = all;
-            return rest;
-          });
-          // Whatever showed it closes: its transcript, a subagent's log, a delete asked about it.
-          setSelected((open) => (open === session_id ? null : open));
-          setAgentView((open) => (open?.sessionId === session_id ? null : open));
-          setDeleting((asked) => (asked === session_id ? null : asked));
-          return;
-        }
-        if (notification.method === "session.updated") {
-          const summary = notification.params as SessionSummary;
-          setSessions((all) =>
-            all[summary.session_id] ? { ...all, [summary.session_id]: { ...all[summary.session_id], summary } } : all,
-          );
-          return;
-        }
-        if (notification.method === "session.created") {
-          const summary = notification.params as SessionSummary;
-          // Give a session this window is creating time to register before following it.
-          window.setTimeout(async () => {
-            if (attempt !== generation.current) return;
-            if (known.current.has(summary.session_id)) {
-              // One this window created: take the daemon's fuller summary (title, resume policy).
-              setSessions((all) =>
-                all[summary.session_id] ? { ...all, [summary.session_id]: { ...all[summary.session_id], summary } } : all,
-              );
-              return;
-            }
-            known.current.add(summary.session_id);
-            const { history } = await client.call<SessionSubscribeResult>("session.subscribe", {
-              session_id: summary.session_id,
-            });
-            setSessions((all) => ({
-              ...all,
-              [summary.session_id]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
-            }));
-          }, 500);
-          return;
-        }
-        if (notification.method === "runtime.install_progress") {
-          setRuntimeInstall(notification.params as RuntimeInstallJob);
-          return;
-        }
-        if (notification.method === "model.residency") {
-          const move = notification.params as ModelResidency;
-          setResidency((all) => applyResidency(all, move, Date.now()));
-          return;
-        }
-        if (notification.method === "models.download_progress") {
-          const job = notification.params as DownloadJob;
-          const notice = downloadNotice(job);
-          if (notice && !isDetached && !announcedDownloads.current.has(job.job_id)) {
-            announcedDownloads.current.add(job.job_id);
-            void notify(notice, settingsRef.current);
-          }
-          return;
-        }
-        if (notification.method !== "session.event") return;
-        const params = notification.params as SessionEventParams;
-        modBus.emit(params);
-        const session = sessionsRef.current[params.session_id];
-        const notice =
-          !isDetached && session
-            ? sessionNotice(params.session_id, sessionTitle(session), params.agent_id, params.event)
-            : null;
-        if (notice) void notify(notice, settingsRef.current);
-        if (pending) pending.push(params);
-        else apply(params);
-      });
-      client.onClose(() => {
-        if (attempt === generation.current) setStatus({ kind: "failed", message: "Lost the connection to imperium-core." });
-      });
-      // The models first, so notices in restored histories name models by their aliases.
-      const table = await client.call<ModelListResult>("models.list");
-      const local = await client.call<LocalModelListResult>("models.local");
-      setModelAliases(table.models, local.models);
-      const { sessions: running } = await client.call<SessionListResult>("session.list");
-      const restored = await Promise.all(
-        running.map(async (summary, index) => {
-          const { history } = await client.call<SessionSubscribeResult>("session.subscribe", {
-            session_id: summary.session_id,
-          });
-          // Restored sessions keep the daemon's order (later ones first) until they change here.
-          return [summary.session_id, history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, index))] as const;
-        }),
-      );
-      known.current = new Set(restored.map(([id]) => id));
-      setSessions(Object.fromEntries(restored));
-      setModelTable(table);
-      setLocalModels(local);
-      setMods(await client.call<ModListResult>("mods.list"));
-      setApprovals((await client.call<ApprovalListResult>("approvals.list")).approvals);
-      // Older daemons have no budgets.
-      client
-        .call<BudgetsResult>("budgets.get", {})
-        .then((result) => attempt === generation.current && setBudgets(result))
-        .catch(() => {});
-      const queued = pending;
-      pending = null;
-      queued.forEach(apply);
-      const envs = await migrateProjects(
-        client,
-        restored.map(([, s]) => s.summary.project_dir),
-        folderIconsRef.current,
-      );
-      if (attempt !== generation.current) return;
-      setEnvironments(envs);
-      // Which environments can start on worktrees; older daemons do not say.
-      client
-        .call<EnvironmentListResult>("environments.list")
-        .then((listing) => attempt === generation.current && setGitEnvironments(listing.git ?? []))
-        .catch(() => {});
-      // Keep the selected environment if it still exists; else the one the saved project folder
-      // became, the first restored session's, or the first there is.
-      setEnvId((selected) => {
-        if (selected && envs.some((env) => env.id === selected)) return selected;
-        const layout = getLayout();
-        const byFolder = (folder: string | null | undefined) =>
-          folder ? envs.find((env) => env.folders[0] && sameFolder(env.folders[0], folder))?.id : undefined;
-        const firstSession = restored[0]?.[1];
-        return (
-          (loadSettings().restoreSession ? byFolder(layout.project) : undefined) ??
-          (firstSession ? environmentOf(firstSession, envs)?.id : undefined) ??
-          envs[0]?.id ??
-          null
-        );
-      });
-      setStatus({ kind: "connected", client });
-    } catch (error) {
-      if (attempt === generation.current) {
-        setStatus({ kind: "failed", message: error instanceof Error ? error.message : String(error) });
-      }
-    }
-  }, [modBus, isDetached]);
-  const daemon = useDaemon(() => void connect(), status.kind === "connected", !isDetached);
-
-  // Remember the selection, the arrangement, closed panels, and detached windows. Only the main
-  // window writes the layout.
-  useEffect(() => {
-    if (isDetached) return;
-    updateLayout({
-      environment: envId,
-      session: selected,
-      projectView: envView,
-      arrangement: shapes.global.arrangement,
-      hidden: shapes.global.hidden,
-      modules: shapes.global.modules,
-      overrides: shapes.overrides,
-      detached,
-      sessionSort,
-    });
-  }, [isDetached, envId, selected, envView, shapes, detached, sessionSort]);
-
-  // Remember the sessions as last seen, for the next time the daemon is away.
-  useEffect(() => {
-    if (status.kind !== "connected" || isDetached) return;
-    const summaries = Object.values(sessions).map((s) => s.summary);
-    setDoc<Cache>("cache", { sessions: summaries, environments, savedAt: Date.now() });
-  }, [sessions, environments, status.kind, isDetached]);
-
-  useEffect(() => {
-    void connect();
-    return () => {
-      generation.current++;
-      current.current?.close();
-      current.current = null;
-    };
-  }, [connect]);
-
-  const client = status.kind === "connected" ? status.client : null;
-  // One caller per connection, so the picker is not handed a new function on every render.
-  const cloudCall = useMemo(() => (client ? <T,>(method: string, params?: unknown) => client.call<T>(method, params) : null), [client]);
-
-  // The daemon keeps a copy of the hidden models (`models.hidden`), so agents' list_models
-  // leaves them out too. Only the main window writes it, and only when it differs.
-  const hiddenKey = hiddenSpecs(settings.modelMarks).join("\n");
-  useEffect(() => {
-    if (!client || isDetached) return;
-    const hidden = hiddenKey === "" ? [] : hiddenKey.split("\n");
-    let live = true;
-    client
-      .call<ModelConfigResult>("models.config")
-      .then((config) => {
-        if (!live || [...(config.hidden ?? [])].sort().join("\n") === hiddenKey) return;
-        const params: ModelSetConfigParams = { local: [], table: [], hidden, disabled: null, dry_run: false };
-        // Saved model settings are the user's own: the app's own connection.
-        return callAsUser(client, "models.set_config", params);
-      })
-      .catch(() => {});
-    return () => {
-      live = false;
-    };
-  }, [client, isDetached, hiddenKey]);
-
-  const modHost = useMemo(
-    () => ({ sessions: snapshotSessions(allSessions, environments, environmentById), selected, client }),
-    [allSessions, environments, selected, client],
-  );
-  // Trusted mods the daemon vouches for at load run in this window; the rest keep their frames.
-  const mainMods = useMainContextMods(mods, (mod) => modEnabled(settings, mod), modBus, modHost);
-
-  const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-  // A failed action with no place of its own is a toast (docs/22, States): what failed as the
-  // title, the error's own words as the body. Never the browser's alert.
-  const toastCount = useRef(0);
-  const report = (error: unknown, title = "Something went wrong") =>
-    setFailureToasts((all) => [...all.slice(-3), { id: `report:${++toastCount.current}`, tone: "danger", title, body: message(error) }]);
-  const fail = (title: string) => (error: unknown) => report(error, title);
+  const { envWindow, setEnvWindow, editingLayout, setEditingLayout, showSettings, setShowSettings, settingsRequest, setSettingsRequest, modelDialog, setModelDialog, showConnectors, setShowConnectors, showPlugins, setShowPlugins, deleting, setDeleting, cloudPicker, setCloudPicker, showModelBrowser, setShowModelBrowser, localPageOpen, setLocalPageOpen, openLocalModels } = overlays;
+  const { layoutWidth, narrow, sheet, setSheet, sidebarButton } = foldState;
+  const { modelTable, setModelTable, localModels, setLocalModels, mods, setMods, runtimeInstall, residency, approvals, setApprovals, budgets } = data;
+  const { failureToasts, dismissFailureToast, report, fail } = failures;
+  const { appRoot, connect, known, daemon, cloudCall, modHost, mainMods } = useDaemonLink(state);
+  const message = errorMessage;
 
   const respondToApproval = (id: number, approve: boolean) => {
     // Approving is the user's own call: the daemon answers it only on the app's own connection.
@@ -633,11 +182,6 @@ export function App() {
     refreshLocalModels();
   };
 
-  /**
-   * Opens the model configuration dialog on its Local models page (the folders, the models found,
-   * downloads and the runtime): what the Local models panel used to show.
-   */
-  const openLocalModels = () => setModelDialog({ tab: "local" });
 
   /** Puts a changed environment in the list (the daemon's notice may arrive later). */
   const replaceEnvironment = (env: EnvironmentInfo) =>
@@ -1181,17 +725,6 @@ export function App() {
     setSearchFocus({ sessionId, index, nonce: Date.now() });
   };
 
-  const updateSettings = (next: AppSettings) => {
-    setSettings(next);
-    saveSettings(next);
-  };
-  // For panels that change a setting of their own (model favourites and hidden models).
-  const changeSettings: ChangeSettings = (change) =>
-    setSettings((current) => {
-      const next = change(current);
-      saveSettings(next);
-      return next;
-    });
   // An approval waiting is never held up by the tour (useTour).
   const approvalsWaiting = approvals.length > 0;
   const { touring, tourAuto, startTour, endTour } = useTour({
@@ -1458,9 +991,6 @@ export function App() {
   const findPanel = (id: string) => everyPanel.find((panel) => panel.id === id);
 
   const newColumnId = () => `column-${Date.now().toString(36)}`;
-  const closePanel = (id: string) => setHidden((all) => (all.includes(id) ? all : [...all, id]));
-  const togglePanel = (id: string, open: boolean) =>
-    setHidden((all) => (open ? all.filter((panel) => panel !== id) : all.includes(id) ? all : [...all, id]));
 
   // The default arrangement: environments and sessions on the left, the session in the middle,
   // the rest on the right. The saved one (from the panel editor) wins, with new panels added.
@@ -1516,17 +1046,6 @@ export function App() {
   /** Leaves out closed, detached and hosted panels and lets the rest be moved, closed or detached. */
   const visible = (panels: PanelSpec[]) => panels.filter((panel) => onScreen(panel.id) && !hostedIds.has(panel.id)).map(decorate);
 
-  /** Moves a panel to its own window (the effect above opens it). */
-  const detach = (id: string) => setDetached((all) => (all[id] ? all : { ...all, [id]: { pinned: false } }));
-  const forget = (id: string) => {
-    opened.current.delete(id);
-    setDetached(({ [id]: _gone, ...rest }) => rest);
-  };
-  /** Docks a panel from the main window, which also closes its window. */
-  const dock = (id: string) => {
-    emitPanelEvent({ kind: "close", id });
-    forget(id);
-  };
 
   // Mods' own palette commands, while the mod is on and running.
   useRegisterCommands("mods", () => modCommandEntries(mods?.mods ?? [], (mod) => modEnabled(settings, mod)));

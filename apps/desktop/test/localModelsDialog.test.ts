@@ -123,7 +123,7 @@ test("the titlebar's tool group has the Local models button, which opens the dia
   assert.match(dialog, /useEffect\(\(\) => pageShown\.current\?\.\(overview\), \[overview\]\);/);
   assert.match(dialog, /useEffect\(\(\) => \(\) => pageShown\.current\?\.\(false\), \[\]\);/);
   assert.ok(group.indexOf('label="Model browser"') < group.indexOf('label="Local models"'), "beside the model browser's");
-  assert.match(app, /const openLocalModels = \(\) => setModelDialog\(\{ tab: "local" \}\);/);
+  assert.match(src("app/useOverlays.ts"), /const openLocalModels = \(\) => windows\.setModelDialog\(\{ tab: "local" \}\);/);
 });
 
 test("the callers that opened the panel open the dialog", () => {
