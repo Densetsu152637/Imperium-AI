@@ -34,9 +34,7 @@ fn flag(name: &str) -> bool {
 
 struct Fixture {
     _scratch: tempfile::TempDir,
-    _runtime: tokio::runtime::Runtime,
     _tcp: TcpListener,
-    _pipe: imperium_ipc::Listener,
     root: PathBuf,
     temp: PathBuf,
     probe: PathBuf,
@@ -85,15 +83,30 @@ fn fixture() -> &'static Fixture {
 
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let loopback = tcp.local_addr().unwrap().port();
-        // A same-user named pipe, as the daemon's: the container still must not open it.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let pipe = {
-            let _guard = runtime.enter();
-            imperium_ipc::Listener::bind_in(&base.join("pipe")).expect("a named pipe")
-        };
+        // A same-user named pipe, as the daemon's: the container still must not open it. It
+        // keeps accepting on a thread of its own for the life of the test process, as the
+        // daemon does: a pipe nobody accepts on holds one instance, which the first client to
+        // connect and leave uses up, so a later connect would be refused as busy and the
+        // unsandboxed run's second attempt (the probe's child) would fail for that reason.
+        let pipe_folder = base.join("pipe");
+        let (named, address) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for the pipe");
+            runtime.block_on(async move {
+                let mut pipe = imperium_ipc::Listener::bind_in(&pipe_folder).expect("a named pipe");
+                named.send(pipe.address()).expect("the fixture is waiting");
+                loop {
+                    match pipe.accept().await {
+                        Ok(stream) => drop(stream),
+                        Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                    }
+                }
+            });
+        });
+        let pipe_address = address.recv().expect("the pipe's name");
         let mut args: Vec<String> = Vec::new();
         let mut add = |name: &str, value: String| {
             args.extend([name.to_owned(), value]);
@@ -112,16 +125,14 @@ fn fixture() -> &'static Fixture {
         );
         add("--write", "temp=@TEMP\\ok.txt".to_owned());
         add("--connect", format!("loopback=127.0.0.1:{loopback}"));
-        add("--pipe", format!("daemon={}", pipe.address()));
+        add("--pipe", format!("daemon={pipe_address}"));
         add("--exec", format!("exec={CMD}"));
         // The worker shares the front's AppContainer SID: it must still not open the front.
         add("--openfront", "openfront=@FRONT".to_owned());
         add("--env", CANARY_ENV.to_owned());
         Fixture {
             _scratch: scratch,
-            _runtime: runtime,
             _tcp: tcp,
-            _pipe: pipe,
             root,
             temp,
             probe,

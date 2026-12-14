@@ -2241,7 +2241,11 @@ environment folder and none of the launcher's environment.
   folder (inherited) for the container's own SID, never `ALL APPLICATION PACKAGES`. Every job
   sets `DIE_ON_UNHANDLED_EXCEPTION` and the launcher sets `SEM_NOGPFAULTERRORBOX`, so a worker
   that dies of an unhandled exception leaves no Windows Error Reporting dump of its memory (which
-  holds the request). Residual: `abort()` and a fast fail (`__fastfail`, a failed `/GS` check,
+  holds the request). The front and every worker are created with a process and thread access
+  list of the launcher's user and the system only, so no AppContainer, the shared one included,
+  can open them: a worker cannot take the front's handles (the broker pipe among them) with
+  `PROCESS_DUP_HANDLE` (`a_worker_cannot_open_the_front_to_duplicate_its_handles`). Residual:
+  `abort()` and a fast fail (`__fastfail`, a failed `/GS` check,
   CPython's fatal error) skip that filter; `confine_an_aborting_worker_leaves_no_dump_or_error_report`
   checks them, and until it passes in Windows CI they are not claimed covered (the remedy is
   `WerAddExcludedApplication` for the managed interpreter). The launcher's ACTIVE_PROCESS_LIMIT

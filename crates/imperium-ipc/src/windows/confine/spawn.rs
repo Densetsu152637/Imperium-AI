@@ -23,6 +23,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
 
+use crate::windows::{Descriptor, current_user_sid};
+
 use super::container::AppContainer;
 use super::job::Job;
 use super::{duplicate, environment_block, os_error, push_arg, raw, wide};
@@ -139,6 +141,19 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
     line.push(0);
     let env = environment_block(spec.env)?;
     let cwd = wide(spec.cwd.as_os_str())?;
+    // The new process and its threads are open to the launcher's user and the system, and to no
+    // AppContainer. By default Windows also lets the process's own AppContainer open it, so the
+    // front and every worker (one SID) could open each other with `PROCESS_DUP_HANDLE` and take
+    // any handle they hold, the broker pipe among them. An AppContainer is checked against the
+    // list a second time, as its own SID and `ALL APPLICATION PACKAGES`, so leaving both out
+    // refuses it everything, whatever the user's entry grants.
+    let owner_only =
+        Descriptor::from_sddl(&format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?))?;
+    let protected = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: owner_only.0,
+        bInheritHandle: 0,
+    };
 
     // The null device stands in for a missing standard handle, opened inheritable once here.
     let null = if spec.stdio.iter().any(Option::is_none) {
@@ -242,13 +257,15 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
     // SAFETY: the application name, command line (writable, as the API may edit it), working
     // folder and environment block are nul-terminated buffers that outlive the call; the
     // startup structure points at an initialised attribute list whose values outlive the call;
-    // every handle in the list is inheritable and valid. The process starts in its jobs.
+    // every handle in the list is inheritable and valid; `protected` points at a descriptor that
+    // `owner_only` keeps alive past the call (Windows copies it into the new objects). The
+    // process starts in its jobs.
     let ok = unsafe {
         CreateProcessW(
             application.as_ptr(),
             line.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::from_ref(&protected),
+            std::ptr::from_ref(&protected),
             1,
             EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_UNICODE_ENVIRONMENT
@@ -261,6 +278,7 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
         )
     };
     drop(attributes);
+    drop(owner_only);
     if ok == 0 {
         return Err(os_error("CreateProcessW"));
     }
