@@ -1234,7 +1234,12 @@ max_wait_s = 9",
             .gpu;
         assert!(!defaults.enabled && !defaults.switching());
         assert_eq!(defaults.backend, crate::GpuBackend::Afterburner);
-        assert!(defaults.afterburner_path.ends_with("MSIAfterburner.exe"));
+        assert!(
+            defaults
+                .afterburner_path
+                .to_string_lossy()
+                .ends_with("MSIAfterburner.exe")
+        );
         assert_eq!(
             (defaults.compute_profile, defaults.restore_profile),
             (None, None)
