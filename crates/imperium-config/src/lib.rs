@@ -79,7 +79,7 @@ pub use secret_owners::{
 };
 pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
-    SecretStore, Unguarded, delete_secret, load_secret, store_secret,
+    SecretStore, UnavailableSecrets, Unguarded, delete_secret, load_secret, store_secret,
 };
 pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{
@@ -97,10 +97,11 @@ pub use settings::{
     MarketplaceSettings, McpServerSettings, McpSettings, MediaServiceSettings, MediaSettings,
     MemorySettings, MemoryWrite, ModelPlacement, ModelSettings, NCM_DEFAULT_CONTEXT, NCM_ENDPOINT,
     NcmSettings, OFFICIAL_MARKETPLACE, OFFICIAL_MARKETPLACE_SOURCE, OpenAiApiSettings, PetSettings,
-    PhoneSettings, PluginSettings, PolicySettings, Preference, ProjectSettings, RatioSettings,
-    ResumeSettings, RoutingRule, RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef,
-    SessionSearchScope, SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings,
-    VLLM_ENDPOINT, VllmSettings, VoiceSettings, VoiceTranscription, WebSettings, WorkflowSettings,
+    PhoneSettings, PluginSettings, PolicySettings, Preference, ProjectSettings, RatioAuthored,
+    RatioContainedBudget, RatioLimits, RatioSecrets, RatioSettings, RatioTrust, ResumeSettings,
+    RoutingRule, RoutingSettings, RuntimeSettings, ScheduleSettings, SecretRef, SessionSearchScope,
+    SessionSettings, Settings, TerminalSettings, Tier, TriggerSettings, VLLM_ENDPOINT,
+    VllmSettings, VoiceSettings, VoiceTranscription, WebSettings, WorkflowSettings,
     WorkspacesSettings, WorktreeCleanup, WorktreeLocation, WorktreeMode, WorktreeSettings,
     WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,

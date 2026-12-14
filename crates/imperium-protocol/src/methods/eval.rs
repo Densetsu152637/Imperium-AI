@@ -89,6 +89,11 @@ pub struct PromptPreview {
     /// How tools are offered (the mode, the core and the deferred names).
     #[serde(default)]
     pub tool_loading: Option<EvalToolLoading>,
+    /// With `options.harness` (`--print-prompt --harness`, 0.103): the harness's entry, its
+    /// pinned identity and texts; `system_prompt` is then the main conversation's prompt as the
+    /// entry sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<super::HarnessPromptPreview>,
 }
 
 /// Everything an evaluation session is set up with.

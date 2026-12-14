@@ -150,6 +150,7 @@ mod connectors;
 mod environments;
 pub(crate) mod errors;
 mod files;
+mod harnesses;
 mod models;
 mod pets;
 mod policy;
@@ -545,6 +546,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_agent_files(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_harnesses(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_connectors(&mut c) {
@@ -2314,6 +2318,90 @@ mod tests {
         // A key no agent may set (an unknown one fails closed) is refused before it is looked
         // up, with its own code, to a caller that is not the user.
         assert_eq!(error_code(&unknown), Some(codes::USER_ONLY_SETTING));
+    }
+
+    /// Choosing the loop a session runs is the user's own call: an agent's command, a mod's page,
+    /// a paired phone or any caller that is not the user's own process cannot pick a harness at
+    /// creation, switch one, or read a package's source; listing stays open. (`imperium mcp
+    /// serve` is the user's own local-socket process and passes this check; its `start_session`
+    /// limits `harness` to profiles and offered packages itself.)
+    #[tokio::test]
+    async fn only_the_user_selects_a_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let project = home.path().join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let created = connection.handle_text(&request(
+            2,
+            "session.create",
+            json!({"project_dir": project.to_string_lossy(), "harness": "consul"}),
+        ));
+        assert_eq!(
+            error_code(&created),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            created.response
+        );
+        let switched = settle(connection.handle_text(&request(
+            3,
+            "session.control",
+            json!({"session_id": "s", "action": "set_harness", "harness": "consul"}),
+        )))
+        .await;
+        assert!(
+            matches!(error_code(&switched), Some(codes::FORBIDDEN)),
+            "{:?}",
+            switched.response
+        );
+        let source = connection.handle_text(&request(
+            4,
+            "harnesses.source",
+            json!({"harness": "user:consul"}),
+        ));
+        assert_eq!(error_code(&source), Some(codes::FORBIDDEN));
+        let tested = connection.handle_text(&request(
+            5,
+            "harnesses.check",
+            json!({"harness": "user:consul", "test": true}),
+        ));
+        assert_eq!(error_code(&tested), Some(codes::FORBIDDEN));
+        // Which harness runs and what it may do: `config.set` of a `ratio` or `harness` key is
+        // refused too (a widening setting, so `-32005` before the user-only class).
+        for (id, key) in [
+            (20, "ratio.enabled"),
+            (21, "ratio.trust"),
+            (22, "ratio.limits.steps"),
+            (23, "harness.select"),
+            (24, "harness.offered"),
+            (25, "harness.settings"),
+        ] {
+            let refused = connection.handle_text(&request(
+                id,
+                ConfigSet::NAME,
+                json!({"key": key, "value": true}),
+            ));
+            assert!(
+                matches!(
+                    error_code(&refused),
+                    Some(codes::FORBIDDEN | codes::USER_ONLY_SETTING)
+                ),
+                "{key}: {:?}",
+                refused.response
+            );
+        }
+        assert!(!paths.user_config_file().exists());
+        let listed = connection.handle_text(&request(6, "harnesses.list", json!({})));
+        assert_eq!(error_code(&listed), None, "{:?}", listed.response);
+        let checked =
+            connection.handle_text(&request(7, "harnesses.check", json!({"harness": "consul"})));
+        assert_eq!(error_code(&checked), None, "{:?}", checked.response);
     }
 
     #[test]

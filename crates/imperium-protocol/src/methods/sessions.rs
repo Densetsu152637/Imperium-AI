@@ -443,6 +443,11 @@ pub struct SessionSummary {
     /// client makes it on the user's own connection. Absent from daemons that predate it.
     #[serde(default)]
     pub reaches_further: bool,
+    /// What the root agent runs: `{ name: "native" }` or the pinned package. Absent from
+    /// daemons before 0.103.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<super::HarnessInfo>,
 }
 
 /// Where a branched session came from.
