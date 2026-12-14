@@ -735,6 +735,11 @@ impl DaemonState {
         }
         notices.append(&mut extensions.notices);
         let resume = options.resume_id.is_some();
+        // Commands that run with the user's own rights because the OS sandbox is not available
+        // here: said once per session, in its transcript (the header keeps showing it).
+        if !resume {
+            notices.extend(self.isolation_notice(&workspace));
+        }
         let id = match options.resume_id.clone().or_else(|| options.id.clone()) {
             Some(id) => id,
             None => new_session_id().map_err(|error| CreateError::Start(error.to_string()))?,

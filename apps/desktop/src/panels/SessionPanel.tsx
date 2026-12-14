@@ -307,6 +307,13 @@ export function SessionPanel({
         </div>
       </header>
 
+      {session.summary.isolation_notice && !archived && (
+        // The default tier fell back to policy: commands run with the user's own rights.
+        <Notice tone="warn" className="isolation-notice">
+          {session.summary.isolation_notice}
+        </Notice>
+      )}
+
       {session.summary.branched_from && (
         <p className="branch-note muted">
           <GitBranch aria-hidden="true" />

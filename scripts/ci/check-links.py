@@ -58,6 +58,8 @@ def anchors(path: Path, cache: dict[Path, set[str]]) -> set[str]:
             count = seen.get(slug, 0)
             seen[slug] = count + 1
             found.add(slug if count == 0 else f"{slug}-{count}")
+        # Explicit HTML anchors (`<a id="...">`) are link targets too.
+        found.update(re.findall(r'<a id="([^"]+)"', path.read_text(encoding="utf-8")))
         cache[path] = found
     return cache[path]
 

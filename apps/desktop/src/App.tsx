@@ -768,6 +768,7 @@ export function App() {
       folders: created.folders,
       model: created.model,
       isolation: created.isolation,
+      isolation_notice: created.isolation_notice,
       title: "",
       status: "idle",
       status_detail: null,
