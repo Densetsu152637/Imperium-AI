@@ -191,9 +191,10 @@ jobs:
       - uses: ./.github/actions/sccache
       # cargo-nextest runs the workspace tests in parallel across test binaries; check-rust.sh
       # falls back to `cargo test` without it and always runs the doctests with `cargo test --doc`.
+      # Both paths install the prebuilt cargo-nextest 0.9.152; nothing compiles it from source.
       # install-action's Windows path runs its steps with `pwsh` (PowerShell 7), which the local
-      # Windows runner does not have: it stays on the hosted runners, and the local runner builds the
-      # same version once into ~/.cargo-tools with plain bash and cargo.
+      # Windows runner does not have, so the hosted runners use it and the local runner downloads the
+      # same official release archive with bash, checked against a pinned SHA-256.
       - if: runner.environment == 'github-hosted'
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
@@ -201,12 +202,19 @@ jobs:
       - if: runner.environment != 'github-hosted'
         shell: bash
         run: |
-          # Outside CARGO_HOME/bin: rust-cache deletes the binaries there that it did not restore.
+          # Outside CARGO_HOME/bin (rust-cache deletes the binaries there that it did not restore),
+          # and per runner user, so sibling runners sharing CARGO_HOME do not contend for it.
           tools="$HOME/.cargo-tools"
           if "$tools/bin/cargo-nextest" nextest --version 2>/dev/null | grep -q '0\.9\.152'; then
             echo "cargo-nextest 0.9.152 is already installed"
           else
-            cargo install cargo-nextest --locked --version 0.9.152 --root "$tools"
+            archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+            curl --fail --silent --show-error --location --retry 3 --output "$archive"               https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-pc-windows-msvc.tar.gz
+            echo "0384fc89a5a547d4fd5e183fcc101d31dba2837feafd8e64d5ea003a0ddb1941  $archive" | sha256sum --check -
+            mkdir -p "$tools/bin"
+            tar -xzf "$archive" -C "$tools/bin"
+            rm -f "$archive"
+            "$tools/bin/cargo-nextest" nextest --version
           fi
           # Windows programs (cargo.exe) need a Windows path in GITHUB_PATH, not a Git Bash one.
           if command -v cygpath >/dev/null 2>&1; then
