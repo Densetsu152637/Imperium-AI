@@ -109,7 +109,62 @@ pub(crate) fn info(selection: &Selection) -> HarnessInfo {
     }
 }
 
+/// The harness work mode runs when `harness.select` names none.
+pub(crate) const DEFAULT_WORK_HARNESS: &str = "std:default";
+
 impl DaemonState {
+    /// The harness work mode runs: the user's own `harness.select` when it names a Ratio
+    /// harness, else [`DEFAULT_WORK_HARNESS`].
+    pub(crate) fn work_harness_spec(&self) -> String {
+        match &self.settings().harness.select {
+            Some(spec) if !spec.trim().is_empty() && spec.trim() != "native" => spec.clone(),
+            _ => DEFAULT_WORK_HARNESS.to_owned(),
+        }
+    }
+
+    /// The mode a new attended session starts in when nothing names one (D-mode, decided by the
+    /// owner): chat in the Home environment; in any other environment, work. Work needs Ratio,
+    /// so while `ratio.enabled` is off (in the user's configuration or the environment's) the
+    /// default stays chat: a proposal beyond the decision, for root to confirm.
+    pub(crate) fn default_mode(
+        environment_id: Option<&str>,
+        settings: &imperium_config::Settings,
+    ) -> imperium_protocol::methods::SessionMode {
+        use imperium_protocol::methods::SessionMode;
+        if environment_id == Some(crate::environments::HOME_ID) || !settings.ratio.enabled {
+            SessionMode::Chat
+        } else {
+            SessionMode::Work
+        }
+    }
+
+    /// `session.control` `set_mode`: chat selects `native`, work the work harness
+    /// ([`Self::work_harness_spec`]). A session already in the mode keeps its harness.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_harness`]; work mode with `ratio.enabled` off names that.
+    pub(crate) async fn set_mode(
+        &self,
+        session: &Session,
+        mode: imperium_protocol::methods::SessionMode,
+    ) -> Result<(HarnessInfo, HarnessInfo, Vec<String>), (i32, String)> {
+        use imperium_protocol::methods::SessionMode;
+        let current = self
+            .session_harness_info(session.id())
+            .unwrap_or_else(HarnessInfo::native);
+        if current.mode() == mode {
+            return Ok((current.clone(), current, Vec::new()));
+        }
+        let spec = match mode {
+            SessionMode::Chat => "native".to_owned(),
+            SessionMode::Work => self.work_harness_spec(),
+        };
+        self.set_harness(session, &spec)
+            .await
+            .map_err(|(code, message)| (code, format!("{} mode: {message}", mode.as_str())))
+    }
+
     /// The harness profiles a bare name can be: the user's own, then the built-in ones.
     /// Plugins' and projects' profiles are not offered as a session's harness yet.
     pub(crate) fn harness_profiles(&self) -> Vec<imperium_extensions::AgentDef> {
@@ -258,6 +313,8 @@ impl DaemonState {
             "name": harness.name,
             "hash": harness.hash,
             "profile": harness.profile,
+            // The session's mode when this was recorded: the journal of its changes.
+            "mode": harness.mode(),
         });
         self.update_meta(id, |meta| {
             meta.insert(META_KEY.into(), value);

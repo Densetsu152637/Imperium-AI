@@ -60,6 +60,7 @@ import {
 } from "@imperium/client";
 import { SentAttachments } from "../components/AttachmentChips";
 import { reasoningAvailable } from "../sessions/effort";
+import { sessionModeOf, type SessionMode } from "../sessions/sessionMode";
 import { Composer } from "./Composer";
 import { COMMENT_TARGET, CommentLayer, useSessionComments } from "./CommentLayer";
 import { comments as commentStore } from "../sessions/comments";
@@ -69,6 +70,7 @@ import { ModelSuggestionCard } from "./ModelSuggestionCard";
 import { PullRequestCard } from "./PullRequestCard";
 import {
   EffortSelect,
+  SessionModeSelect,
   PermissionModeSelect,
   SessionModelSelect,
   type Effort,
@@ -115,6 +117,8 @@ type Props = {
   onSetModel: (model: string) => Promise<SessionControlResult>;
   /** Sets the session's reasoning effort; rejects with the daemon's reason. */
   onSetEffort?: (effort: Effort) => Promise<SessionControlResult>;
+  /** Switches the session between chat and work; rejects with the daemon's reason. */
+  onSetSessionMode?: (mode: SessionMode) => Promise<SessionControlResult>;
   /** Sets the session's permission mode; rejects with the daemon's reason. */
   onSetPermissionMode?: (mode: PermissionMode) => Promise<SessionControlResult>;
   /** For answering model download suggestions and following their downloads. */
@@ -172,6 +176,7 @@ export function SessionPanel({
   onOpenLocalModels,
   onSetModel,
   onSetEffort,
+  onSetSessionMode,
   onSetPermissionMode,
   client = null,
   onUnarchive,
@@ -526,6 +531,15 @@ export function SessionPanel({
           onOpenLocalModels={onOpenLocalModels}
           onSwitch={onSetModel}
         />
+        {onSetSessionMode && (
+          <SessionModeSelect
+            key={`session-mode-${session.summary.session_id}`}
+            current={sessionModeOf(session.summary)}
+            busy={session.busy}
+            disabled={archived}
+            onChange={onSetSessionMode}
+          />
+        )}
         {onSetEffort && (
           <EffortSelect
             key={`effort-${session.summary.session_id}`}

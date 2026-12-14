@@ -201,9 +201,10 @@ pub struct SessionControlParams {
     /// `resume` (continue a stopped session; not to be confused with `resume_now`, which ends
     /// a usage-limit wait), or `set_harness` (with `harness`: `native`, a profile, a package or
     /// a `.ratio` file; takes effect at the next turn, refused while a turn runs with `-32006`,
-    /// the user's own call; added in 0.103).
+    /// the user's own call; added in 0.103), or `set_mode` (with `mode`: `chat` or `work`; the
+    /// same switch seen as a mode; added in 0.115).
     #[ts(
-        type = "\"set_resume_policy\" | \"resume_now\" | \"watch\" | \"unwatch\" | \"set_model\" | \"set_effort\" | \"set_permission_mode\" | \"compact\" | \"set_pinned\" | \"rename\" | \"archive\" | \"unarchive\" | \"stop\" | \"resume\" | \"set_harness\""
+        type = "\"set_resume_policy\" | \"resume_now\" | \"watch\" | \"unwatch\" | \"set_model\" | \"set_effort\" | \"set_permission_mode\" | \"compact\" | \"set_pinned\" | \"rename\" | \"archive\" | \"unarchive\" | \"stop\" | \"resume\" | \"set_harness\" | \"set_mode\""
     )]
     pub action: String,
     #[serde(default)]
@@ -239,6 +240,10 @@ pub struct SessionControlParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness: Option<String>,
+    /// For `set_mode`: the mode the session runs from its next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<super::SessionMode>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -255,6 +260,13 @@ pub struct SessionControlResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub previous_harness: Option<super::HarnessInfo>,
+    /// For `set_harness` and `set_mode` (0.115): the session's mode afterwards, and before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<super::SessionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub previous_mode: Option<super::SessionMode>,
     /// For `set_effort`: the session's effort afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "\"low\" | \"medium\" | \"high\" | \"max\"")]

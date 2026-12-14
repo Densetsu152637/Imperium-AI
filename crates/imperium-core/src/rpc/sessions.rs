@@ -75,6 +75,7 @@ impl Connection {
                             self.user_only_widening(false, "change a session's permission mode")
                         }
                         "set_harness" => self.user_only("change a session's harness"),
+                        "set_mode" => self.user_only("change a session's mode"),
                         // Resuming starts the session's turns again, as a message would.
                         "resume" | "resume_now" | "unarchive" => {
                             self.steering_gate(&params.session_id, "resume this session")
@@ -742,6 +743,7 @@ impl Connection {
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),
             harness: params.harness.clone(),
+            mode: params.mode,
             ..SessionOptions::default()
         };
         let created = match (&params.environment_id, &params.project_dir) {
@@ -923,6 +925,24 @@ impl Connection {
                         .await
                         .map_err(|(code, message)| ErrorObject::new(code, message))?;
                     return Ok(SessionControlResult {
+                        mode: Some(harness.mode()),
+                        previous_mode: Some(previous.mode()),
+                        harness: Some(harness),
+                        previous_harness: Some(previous),
+                        ..SessionControlResult::default()
+                    });
+                }
+                "set_mode" => {
+                    let mode = params.mode.ok_or_else(|| {
+                        ErrorObject::new(codes::INVALID_PARAMS, "set_mode needs mode")
+                    })?;
+                    let (harness, previous, _notices) = state
+                        .set_mode(&session, mode)
+                        .await
+                        .map_err(|(code, message)| ErrorObject::new(code, message))?;
+                    return Ok(SessionControlResult {
+                        mode: Some(harness.mode()),
+                        previous_mode: Some(previous.mode()),
                         harness: Some(harness),
                         previous_harness: Some(previous),
                         ..SessionControlResult::default()

@@ -113,6 +113,7 @@ import { ComparePanel } from "./panels/ComparePanel";
 import { branchRun, comparisonMembers, comparisonOpen } from "./sessions/branches";
 import { MergeDialog } from "./sessions/MergeDialog";
 import type { Effort, PermissionMode } from "./panels/ModelSelect";
+import type { SessionMode } from "./sessions/sessionMode";
 import { NewSessionPanel, type NewSessionOptions } from "./panels/NewSessionPanel";
 import { AgentsPanel } from "./panels/AgentsPanel";
 import { ReviewPanel } from "./panels/ReviewPanel";
@@ -1127,7 +1128,7 @@ export function App() {
     // A permission mode change is the user's own call (the app's own connection), and so is
     // resuming a session that reaches further than a plain one; the rest is not.
     const resumes = full.action === "resume" || full.action === "resume_now" || full.action === "unarchive";
-    return full.action === "set_permission_mode"
+    return full.action === "set_permission_mode" || full.action === "set_mode"
       ? userCaller.call<SessionControlResult>("session.control", full)
       : resumes
         ? turnCaller(sessionId, client).call<SessionControlResult>("session.control", full)
@@ -1177,6 +1178,24 @@ export function App() {
     const result = await control(id, { action: "set_effort", effort });
     const now = result.effort ?? effort;
     setSessions((all) => (all[id] ? { ...all, [id]: { ...all[id], summary: { ...all[id].summary, effort: now } } } : all));
+    return result;
+  };
+
+  /** Switches the selected session between chat and work from its next turn on (the user's
+   * own call). Rejects with the daemon's reason, which the mode selector shows beside itself. */
+  const setSessionMode = async (mode: SessionMode): Promise<SessionControlResult> => {
+    if (!selected) throw new Error("No session is open.");
+    const id = selected;
+    const result = await control(id, { action: "set_mode", mode });
+    const now = result.mode ?? mode;
+    setSessions((all) =>
+      all[id]
+        ? {
+            ...all,
+            [id]: { ...all[id], summary: { ...all[id].summary, mode: now, harness: result.harness ?? all[id].summary.harness } },
+          }
+        : all,
+    );
     return result;
   };
 
@@ -1414,6 +1433,7 @@ export function App() {
         onOpenLocalModels={openLocalModels}
         onSetModel={setModel}
         onSetEffort={setEffort}
+        onSetSessionMode={setSessionMode}
         onSetPermissionMode={setPermissionMode}
         client={client}
         onUnarchive={() => setSessionArchived(session.summary.session_id, false)}

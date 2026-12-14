@@ -1762,6 +1762,13 @@ project and isolation tier) and *Usage limits* (how to wait when usage runs out:
 there. Only one of them is open at a time; each closes with its button again or the panel's
 close button.
 
+**Session mode selector (implemented):** beside the model, a compact list of the session's
+[mode](03-agent-engine.md#session-modes-chat-and-work-implemented), *Chat* or *Work*. A switch
+takes effect at the next turn, so while a turn runs (or the session is archived) the selector
+stays but is greyed out and disabled, with the reason as its tooltip; a refusal from the daemon
+(work while Ratio is off) is shown beside it. New sessions start in the environment's default
+mode.
+
 **Effort selector (implemented):** beside the model, a compact list of the session's
 [reasoning effort](04-models-and-routing.md#reasoning-effort) (*Low*, *Medium*, *High*, *Max
 effort*). While the session's model cannot reason (the session summary's `reasoning`, updated when

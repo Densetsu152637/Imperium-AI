@@ -41,6 +41,7 @@ pub fn run(
     subfolder: Option<String>,
     read_only: bool,
     show_thinking: bool,
+    mode: Option<imperium_protocol::methods::SessionMode>,
 ) -> anyhow::Result<()> {
     // With neither --env nor --project the session starts in the built-in Home environment,
     // which has no project folders to put on a worktree.
@@ -82,6 +83,7 @@ pub fn run(
                 subfolder,
                 read_only: read_only.then_some(true),
                 harness: None,
+                mode,
             })
             .await?;
         let mut session_id = session.session_id.clone();
@@ -118,7 +120,7 @@ pub fn run(
              <text> adds a message to the running turn, /queue lists what waits. /context shows \
              what the model is reading, /model <id> switches models, /effort <low|medium|high|max> \
              sets how hard a reasoning model thinks, /mode <ask|default|auto|accept_edits|plan|full> \
-             sets how actions are approved, /compact summarises older turns, /rewind lists \
+             sets how actions are approved, /mode <chat|work> switches between chat and the work harness, /compact summarises older turns, /rewind lists \
              checkpoints and puts files and the conversation back to one, /diff [n] shows what \
              the session changed (since checkpoint n); /branch continues in a copy of this \
              conversation, /compare <model> <model> -- <message> runs a message on several \
@@ -380,6 +382,7 @@ impl Chat {
             }
             Some(Command::Control(action)) => {
                 let mut harness = None;
+                let mut session_mode = None;
                 let (action, model, effort, permission_mode) = match action {
                     Control::SetModel(model) => ("set_model", Some(model), None, None),
                     Control::SetEffort(effort) => ("set_effort", None, Some(effort), None),
@@ -388,6 +391,10 @@ impl Chat {
                     Control::SetHarness(name) => {
                         harness = Some(name);
                         ("set_harness", None, None, None)
+                    }
+                    Control::SetSessionMode(mode) => {
+                        session_mode = Some(mode);
+                        ("set_mode", None, None, None)
                     }
                 };
                 let result = client
@@ -403,9 +410,15 @@ impl Chat {
                         pinned: None,
                         title: None,
                         harness,
+                        mode: session_mode,
                     })
                     .await;
                 match result {
+                    Ok(result) if action == "set_mode" => println!(
+                        "Mode: {} (was {}); it applies from the next turn.",
+                        result.mode.map_or("chat", |mode| mode.as_str()),
+                        result.previous_mode.map_or("chat", |mode| mode.as_str())
+                    ),
                     Ok(result) if action == "set_harness" => {
                         let shown = |h: Option<&imperium_protocol::methods::HarnessInfo>| {
                             h.map_or_else(
@@ -1789,6 +1802,8 @@ enum Control {
     SetMode(String),
     /// `/compact`: summarise older turns now.
     Compact,
+    /// `/mode chat` or `/mode work`: the session's mode (the native loop, or the work harness).
+    SetSessionMode(imperium_protocol::methods::SessionMode),
     /// `/harness <name>`: the loop the root agent runs from the next turn (`native`, a profile,
     /// a package or a `.ratio` file).
     SetHarness(String),
@@ -1807,8 +1822,12 @@ fn control_command(text: &str) -> Option<Control> {
         return (!name.is_empty()).then(|| Control::SetHarness(name.to_string()));
     }
     if let Some(mode) = text.strip_prefix("/mode ") {
-        let mode = mode.trim();
-        return (!mode.is_empty()).then(|| Control::SetMode(mode.to_ascii_lowercase()));
+        let mode = mode.trim().to_ascii_lowercase();
+        // `chat` and `work` are the session's mode; every other value is a permission mode.
+        if let Ok(session_mode) = mode.parse() {
+            return Some(Control::SetSessionMode(session_mode));
+        }
+        return (!mode.is_empty()).then_some(Control::SetMode(mode));
     }
     let model = text.strip_prefix("/model ")?.trim();
     (!model.is_empty()).then(|| Control::SetModel(model.to_string()))
@@ -2248,6 +2267,19 @@ mod tests {
             Some(Control::SetMode("plan".into()))
         );
         assert_eq!(control_command("/mode "), None);
+        // `chat` and `work` are the session's mode, not a permission mode.
+        assert_eq!(
+            control_command("/mode Work"),
+            Some(Control::SetSessionMode(
+                imperium_protocol::methods::SessionMode::Work
+            ))
+        );
+        assert_eq!(
+            control_command("/mode chat"),
+            Some(Control::SetSessionMode(
+                imperium_protocol::methods::SessionMode::Chat
+            ))
+        );
         assert!(describe_mode("plan").contains("refused"));
         assert!(describe_effort("max", true).ends_with("max."));
         assert!(describe_effort("low", false).contains("cannot reason"));

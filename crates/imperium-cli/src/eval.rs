@@ -257,6 +257,12 @@ pub struct RunArgs {
     /// pinned hashes and texts, without calling a model. `--profile` is the same flag.
     #[arg(long, alias = "profile", value_name = "PROFILE|PACKAGE|FILE")]
     pub harness: Option<String>,
+    /// The run's mode, stated explicitly so a scored baseline cannot change with a default:
+    /// `chat` is the native loop (no `--harness`), `work` runs the Ratio harness `--harness`
+    /// names. Without it the run is chat unless `--harness` is given. The result's `harness` says
+    /// which ran: `native` is chat.
+    #[arg(long, value_name = "MODE")]
+    pub mode: Option<imperium_protocol::methods::SessionMode>,
     /// A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the
     /// root model) or `<name>=<base url>#<model id>` (another model at the same endpoint);
     /// repeatable. Never a model of your catalogue or another endpoint.
@@ -1007,7 +1013,7 @@ impl Setup {
                 token_ceiling: args.token_ceiling,
                 timeout_s: Some(args.timeout_s),
                 sandbox: args.sandbox.into(),
-                harness: harness_spec(args.harness.as_deref())?,
+                harness: run_harness(args.mode, args.harness.as_deref())?,
                 model_aliases: model_aliases(&args.model_aliases)?,
                 ratio_tape: match (&args.ratio_tape, args.ratio_tape_mode) {
                     (None, _) => None,
@@ -1049,6 +1055,24 @@ fn variant_json(variant: &EvalVariant, config_hash: &str, warnings: &[String]) -
         "overlay": variant.overlay.is_some(),
         "warnings": warnings,
     })
+}
+
+/// `--mode` with `--harness`: chat is the native loop, so it takes no harness; work is a harness
+/// and needs one (a headless run states its harness rather than reading `harness.select`).
+fn run_harness(
+    mode: Option<imperium_protocol::methods::SessionMode>,
+    spec: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    use imperium_protocol::methods::SessionMode;
+    match (mode, spec) {
+        (Some(SessionMode::Chat), Some(_)) => {
+            bail!("--mode chat runs the native loop: drop --harness, or use --mode work")
+        }
+        (Some(SessionMode::Work), None) => {
+            bail!("--mode work runs a harness: give --harness <profile|package|file>")
+        }
+        _ => harness_spec(spec),
+    }
 }
 
 /// `--harness`: a package name as given, or a `.ratio` file as an absolute path (the daemon
@@ -1184,6 +1208,23 @@ fn engine_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_runs_mode_and_harness_must_agree() {
+        use imperium_protocol::methods::SessionMode::{Chat, Work};
+        assert_eq!(run_harness(None, None).unwrap(), None);
+        assert_eq!(run_harness(Some(Chat), None).unwrap(), None);
+        assert_eq!(
+            run_harness(Some(Work), Some("consul")).unwrap().as_deref(),
+            Some("consul")
+        );
+        assert_eq!(
+            run_harness(None, Some("consul")).unwrap().as_deref(),
+            Some("consul")
+        );
+        assert!(run_harness(Some(Chat), Some("consul")).is_err());
+        assert!(run_harness(Some(Work), None).is_err());
+    }
 
     #[test]
     fn the_model_comes_from_the_url_fragment_or_the_flag() {
