@@ -1692,17 +1692,32 @@ loop, whatever the root agent runs.
   as the message. The `Report` is the subagent's report: `ok` only when the harness says so,
   and a `question` follows the text (the dispatcher reads it in the report; it is not raised to
   the user yet). Follow-ups (`resume_agent`, queued messages) run the entry again with
-  `follow_up` true.
+  `follow_up` true. A harness subagent is never kept as a knowledge agent (`keep_as_knowledge`
+  and `session.agent_knowledge` refuse it), since a knowledge agent's questions run the native
+  loop.
 - **Never wider than its parent.** The subagent's session scope is the meet, in every dimension
   Ratio attenuates, of its own authority (the permission mode, its tools after its agent file,
   whether anyone attends, the run's caps) and its parent's: the scope of the harness frame
   whose `spawn_agent` call started it, from Imperium's own record of that frame, or, for a
   native parent, the delegating agent's mode, tools and attendance with the caps of the
   session's harness. Its frame is one deeper than the parent's, it never writes memory, and a
-  parent at its depth limit starts none. A frame narrower than the session cannot call
-  `spawn_agent` at all ([tool calls](#ratio-harness-tool-calls-implemented-in-part)). Its calls
-  go through its own agent's path like any harness call, so the session's rules, mode, floor,
+  parent at its depth limit starts none. A frame narrowed in its tool set cannot call
+  `spawn_agent` at all ([tool calls](#ratio-harness-tool-calls-implemented-in-part)); one
+  narrowed only in its budget, `sees`, location, attendance, depth, width or heap can, and the
+  meet above applies there (an unattended frame starts an unattended subagent). Its calls go
+  through its own agent's path like any harness call, so the session's rules, mode, floor,
   hooks and approvals apply too.
+- **Its budget is carved from the frame.** A subagent started from a harness frame runs each
+  turn on what that frame has left: the turn holds the frame's remaining tokens, cost and model
+  calls on the frame's Ratio ledger (and its ancestors') as a reservation, its own cap in those
+  kinds is what it holds, and when the turn ends the frame is charged what the turn spent and
+  given back the rest (a turn dropped before it ended is charged all it held). So a frame's
+  children together never spend more than its cap: while one child's turn holds what the frame
+  has left, another it starts is refused (`no tokens left`), and one started after gets only
+  the rest. A frame that has closed, or has none left of a kind it caps, starts no further
+  turn. The other kinds (steps, wall clock, tool calls) are the meet of the caps, not carved.
+  A native parent has no frame ledger: its subagent's caps are the meet with the run's caps,
+  which the session's budget gate enforces on every call.
 - **Running it.** The subagent's model is routed as any subagent's; a harness needs a model at
   an endpoint of its own (a local-runtime model fails the task, as for the root). It is not
   retried on a stronger model: its harness decides how to retry. Its store and keys are fresh
@@ -1710,11 +1725,15 @@ loop, whatever the root agent runs.
   then not resumable (it is never resumed on the native loop instead). `AgentSummary.harness`
   names the package it runs.
 - **Cancelling.** `session.agent_cancel` (`Session::cancel_agent`) cancels a harness subagent
-  while its turn runs: its evaluation's cancel token fires, a tool call in flight finishes first
-  (as in the native loop), it takes no further turn, and it reports `Cancelled while the
-  harness <name> ran.` to its parent. Dropping its turn (the session closing) cancels it too.
-- **Not yet.** `spawn_agent`'s `prompt` and `workflow` fields, per-task budgets carved from a
-  frame beyond the meet above, a worker's `Question` reaching the dispatcher, and the headless
+  from its start until it reports: one cancellation token lasts its whole run. During a turn its
+  evaluation stops (a tool call in flight finishes first, as in the native loop) and it reports
+  `Cancelled while the harness <name> ran.`; before its first turn, or between queued turns, it
+  takes no further turn and reports `Cancelled before the harness <name> ran.`. Dropping its
+  turn (the session closing) cancels it too, and its entry goes when its run does, however it
+  ends.
+- **Not yet.** `spawn_agent`'s `prompt` and `workflow` fields, a carve smaller than all the
+  frame has left (so several children could run on one frame's budget at once), a worker's
+  `Question` reaching the dispatcher, and the headless
   twins of writer subagents. Aedile, Apparitor and Quaestor are built on `model.loop`, which
   Ratio v0.7.0 answers `Unsupported`; they run unchanged as subagents once the pin moves to the
   Ratio release that has it.

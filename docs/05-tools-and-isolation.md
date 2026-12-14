@@ -1618,16 +1618,19 @@ calls.
 no wider than its parent's: the meet, in every dimension (tools, mode, rules, folders,
 location, `sees`, caps, depth, width, heap, attended), of its own authority and the parent's,
 where the parent's is Imperium's record of the frame whose `spawn_agent` call started it, or the
-delegating agent's own authority. Its frame is one deeper than the parent's (a parent at the
-depth limit starts none) and never writes memory. Its calls then pass the four steps above on
+delegating agent's own authority. Its tokens, cost and model calls are carved from what that
+frame has left and charged back to it, so a frame's children together never spend more than its
+cap. Its frame is one deeper than the parent's (a parent at the depth limit starts none) and
+never writes memory. Its calls then pass the four steps above on
 its own agent, so the session's rules, floor and approvals apply as for any call. Which package
 it may run is decided before it starts: only with `ratio.enabled`, only an offered package when
 a model or a project's, plugin's or pack's agent file names it, never a plugin's or project's
 package before their gates. Tests check Ratio's own `check_within` against the parent for
 every combination of parents and subagents, with a twin per dimension that fails when the
 subagent is widened in it, and run a scripted harness subagent end to end: its report reaches
-the parent, an agent file's narrower tools hold, a refused harness starts nothing, and a
-cancelled one stops and reports so.
+the parent, an agent file's narrower tools hold, a refused harness starts nothing, a cancelled
+one stops and reports so (also before its first turn), and one started from a harness frame
+narrowed in its budget and attendance has that frame's cap and is unattended.
 
 ### Git rules (implemented)
 

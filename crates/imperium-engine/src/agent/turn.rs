@@ -180,6 +180,25 @@ impl Agent {
             });
             agent.outcome(message, false, Usage::default())
         };
+        // A harness subagent's cancellation lasts its whole run, so one that came before this
+        // turn (or between its queued turns) stops it here. A turn outside such a run
+        // registers its own for as long as it lasts.
+        let cancel = self
+            .ratio_cancel
+            .clone()
+            .filter(|_| sub.is_some())
+            .unwrap_or_else(::ratio::CancelToken::new);
+        let shared = Arc::clone(&self.shared);
+        let _cancel_entry = (sub.is_some() && self.ratio_cancel.is_none()).then(|| {
+            crate::ratio::CancelEntry::register(&shared.ratio_cancels, &self.id, cancel.clone())
+        });
+        if sub.is_some() && cancel.is_cancelled() {
+            self.cancelled = true;
+            return failed(
+                self,
+                format!("Cancelled before the harness {} ran.", harness.program.name),
+            );
+        }
         if attached {
             self.emit(SessionEvent::Notice {
                 message: "files attached to the message are not given to a Ratio harness yet; \
@@ -278,10 +297,6 @@ impl Agent {
                 follow_up: index > 0,
                 labels: ::ratio::Labels::from_bits(self.labelled),
             });
-        let cancel = ::ratio::CancelToken::new();
-        if sub.is_some() {
-            lock(&self.shared.ratio_cancels).insert(self.id.clone(), cancel.clone());
-        }
         let side = crate::ratio::AgentSide {
             agent: if sub.is_some() {
                 self.id.clone()
@@ -291,6 +306,7 @@ impl Agent {
             parent: sub.map(|sub| Arc::clone(&sub.parent)),
             task,
             cancel: cancel.clone(),
+            carve: sub.and_then(|sub| sub.carve.clone()),
             tools,
             info,
             plan: Some(Arc::clone(&self.plan)),
@@ -327,9 +343,6 @@ impl Agent {
                 }
             }
         };
-        if sub.is_some() {
-            lock(&self.shared.ratio_cancels).remove(&self.id);
-        }
         let cancelled = cancel.is_cancelled();
         self.cancelled |= cancelled;
         for message in turn.notices {

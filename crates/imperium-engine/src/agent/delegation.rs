@@ -477,8 +477,8 @@ impl Agent {
         }
         let harness_name = sub_harness
             .as_ref()
-            .map(|(resolved, _)| resolved.harness.program.name.clone());
-        if let Some((resolved, parent)) = sub_harness {
+            .map(|(resolved, ..)| resolved.harness.program.name.clone());
+        if let Some((resolved, parent, carve)) = sub_harness {
             for message in resolved.notices {
                 self.emit(SessionEvent::Notice {
                     message: format!("{task_id}: {message}"),
@@ -489,6 +489,7 @@ impl Agent {
                 parent: Arc::new(parent),
                 profile: named.as_ref().map(|named| named.name.clone()),
                 title: crate::title::task_title(args.title.as_deref(), &args.brief),
+                carve: carve.map(Arc::new),
             };
             // Kept for its follow-ups, and named in its summary.
             lock(&self.shared.subagent_ratio).insert(task_id.clone(), sub.clone());
@@ -519,7 +520,8 @@ impl Agent {
 
     /// The Ratio harness a new subagent runs, if any: `called` (the call's `harness`), else the
     /// agent file's `harness`, resolved by the daemon's registry under the rules for whoever
-    /// named it, with the authority the subagent may never exceed ([`Self::delegation_scope`]).
+    /// named it, with the authority the subagent may never exceed ([`Self::delegation_scope`])
+    /// and, when a harness frame starts it, its budget carved from what that frame has left.
     /// `Ok(None)` for the native loop.
     fn subagent_harness(
         &self,
@@ -527,7 +529,14 @@ impl Agent {
         file: Option<&imperium_extensions::AgentDef>,
         single_call: bool,
         knowledge: bool,
-    ) -> Result<Option<(crate::ratio::SubagentHarness, ::ratio::frame::Scope)>, String> {
+    ) -> Result<
+        Option<(
+            crate::ratio::SubagentHarness,
+            ::ratio::frame::Scope,
+            Option<crate::ratio::Carve>,
+        )>,
+        String,
+    > {
         let called = called
             .map(str::trim)
             .filter(|name| !name.is_empty() && *name != "native");
@@ -582,7 +591,14 @@ impl Agent {
         let resolved = registry
             .resolve(name, by)
             .map_err(|message| format!("the harness {name} was refused: {message}"))?;
-        Ok(Some((resolved, parent)))
+        // Carved last, so nothing is held for a subagent refused for another reason.
+        let carve = self
+            .dispatch_ledger
+            .clone()
+            .map(crate::ratio::Carve::at_spawn)
+            .transpose()
+            .map_err(|message| format!("the harness {name} was refused: {message}"))?;
+        Ok(Some((resolved, parent, carve)))
     }
 
     /// The authority a subagent this agent starts may not exceed: the scope of the harness
@@ -1600,6 +1616,13 @@ pub(super) async fn run_subagent(
             budget_stopped: false,
         };
     }
+    // A harness subagent can be cancelled from now until it reports: before its first turn,
+    // during any, and between its queued turns. The entry goes when the run does, however.
+    let cancel = agent.ratio.is_some().then(::ratio::CancelToken::new);
+    let _cancel_entry = cancel
+        .clone()
+        .map(|token| crate::ratio::CancelEntry::register(&shared.ratio_cancels, &id, token));
+    agent.ratio_cancel = cancel;
     if let Some(payload) = spawned {
         shared
             .hook_in(
@@ -1625,6 +1648,10 @@ pub(super) async fn run_subagent(
     // report is the last turn's reply, with every turn's usage.
     while !outcome.paused
         && !agent.cancelled
+        && !agent
+            .ratio_cancel
+            .as_ref()
+            .is_some_and(::ratio::CancelToken::is_cancelled)
         && let Some(message) = agent.inbox().pop_or_close()
     {
         let next = agent
@@ -1745,7 +1772,7 @@ pub(super) async fn run_subagent(
 /// tool call in flight finishes first), it takes no further turn, and it reports as cancelled
 /// when it ends.
 pub(crate) fn cancel_subagent(shared: &Arc<Shared>, agent_id: &str) -> Result<(), String> {
-    if let Some(running) = lock(&shared.ratio_cancels).get(agent_id) {
+    if let Some((_, running)) = lock(&shared.ratio_cancels).get(agent_id) {
         running.cancel();
         return Ok(());
     }
@@ -1827,7 +1854,8 @@ pub(crate) fn resume_subagent(
     {
         shared.agents.release(agent_id, before.status);
         return Err(format!(
-            "{agent_id} ran the Ratio harness {harness}, which is not kept across a restart, so              it cannot be resumed; start a new subagent instead"
+            "{agent_id} ran the Ratio harness {harness}, which is not kept across a restart, so \
+             it cannot be resumed; start a new subagent instead"
         ));
     }
     let spec = model.spec.clone();

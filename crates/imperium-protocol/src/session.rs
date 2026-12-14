@@ -776,7 +776,7 @@ pub struct AgentSummary {
     pub knowledge: Option<KnowledgeCard>,
     // The Ratio harness package a subagent runs instead of the native loop (`user:aedile`),
     // from `spawn_agent`'s `harness` or its agent file's; absent for the native loop
-    // (protocol 0.104).
+    // (protocol 0.111).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness: Option<String>,

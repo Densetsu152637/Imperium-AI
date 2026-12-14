@@ -472,6 +472,14 @@ pub(crate) fn promote(
             "{agent_id} is already a knowledge agent; retire it first to change its topic"
         ));
     }
+    // A knowledge agent's questions run the native loop, which never runs a harness
+    // subagent's conversation (`keep_as_knowledge` and the user's own request alike).
+    if let Some(harness) = &summary.harness {
+        return Err(format!(
+            "{agent_id} ran the Ratio harness {harness}, so it cannot be kept as a knowledge \
+             agent: a knowledge agent's questions run the native loop"
+        ));
+    }
     match summary.status {
         AgentStatus::Idle => {}
         AgentStatus::Running => {

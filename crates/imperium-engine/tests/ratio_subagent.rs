@@ -133,6 +133,53 @@ pub harness task(task: TaskInput) -> Report
 }
 "#;
 
+/// A worker whose `@task` entry reports its frame's token cap and whether anyone attends it,
+/// without a model call.
+const LIMITS: &str = r#"meta { name: "limits", version: "0.1.0", description: "RatioHost test worker: reports its frame's cap" }
+
+@task
+pub harness task(task: TaskInput) -> Report
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_task(conv, task)
+  let tokens = if let t = meta.limits().budget.tokens { "{t}" } else { "none" }
+  let attended = if meta.frame().attended { "attended" } else { "unattended" }
+  { text: "tokens {tokens}; {attended}", ok: true }
+}
+"#;
+
+/// A session harness whose turn starts subagents from a child frame that is unattended and
+/// capped at 400 tokens (narrower than the session in its budget and attendance only): it
+/// starts `user:limits`, collects its report, starts it again and collects that, and replies
+/// with what each `await_tasks` gave it.
+const BOSS: &str = r#"meta { name: "boss", version: "0.1.0", description: "RatioHost test root: delegates from a narrowed frame" }
+
+fn said(r: Result<Untrusted<ToolResult>>) -> Untrusted<Str> {
+  match r {
+    Ok { value } => value.text,
+    Err { error } => "err: {text.show(error)}",
+  }
+}
+
+harness framed() -> Untrusted<Str>
+  with { attended: false, budget: { tokens: 400 } }
+{
+  let a = said(result(|| tools.call_tool("spawn_agent", json.parse(r"""{"brief": "report your limits", "harness": "user:limits"}"""))))
+  let first = said(result(|| tools.call_tool("await_tasks", json.encode({}))))
+  let b = said(result(|| tools.call_tool("spawn_agent", json.parse(r"""{"brief": "report again", "harness": "user:limits"}"""))))
+  let second = said(result(|| tools.call_tool("await_tasks", json.encode({}))))
+  "{a} / first: {first} | {b} / second: {second}"
+}
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  { text: framed(), status: ReplyStatus.done }
+}
+"#;
+
 /// The session's registry in this test: `user:worker` and `user:waiter`, offered to models;
 /// an agent file's `harness` names them too. Anything else is refused, and every request is
 /// recorded.
@@ -151,34 +198,40 @@ impl SubagentHarnesses for Registry {
         let program = match name {
             "user:worker" => compile_one("worker", WORKER),
             "user:waiter" => compile_one("waiter", WAITER),
+            "user:limits" => compile_one("limits", LIMITS),
             other => return Err(format!("`{other}` is not in harness.offered")),
         };
         Ok(SubagentHarness {
-            harness: Harness {
-                program,
-                source: "user".into(),
-                aliases: Default::default(),
-                settings: Default::default(),
-                headless: false,
-                cost_cap: None,
-                token_cap: None,
-                card: Card {
-                    max_output: Some(4000),
-                    window: Some(32_768),
-                    prices: None,
-                    local: false,
-                    structured: ratio::host::Structured::None,
-                    logprobs: false,
-                },
-                watch: None,
-                keys: Keys::derive(&[9; 32]),
-                journal: Arc::new(MemoryJournal::default()),
-                tape: None,
-                store: Arc::default(),
-                limits: ratio::Limits::default(),
-            },
+            harness: harness(program, None),
             notices: Vec::new(),
         })
+    }
+}
+
+/// A harness running `program` with no cap but `token_cap`.
+fn harness(program: Program, token_cap: Option<u64>) -> Harness {
+    Harness {
+        program,
+        source: "user".into(),
+        aliases: Default::default(),
+        settings: Default::default(),
+        headless: false,
+        cost_cap: None,
+        token_cap,
+        card: Card {
+            max_output: Some(4000),
+            window: Some(32_768),
+            prices: None,
+            local: false,
+            structured: ratio::host::Structured::None,
+            logprobs: false,
+        },
+        watch: None,
+        keys: Keys::derive(&[9; 32]),
+        journal: Arc::new(MemoryJournal::default()),
+        tape: None,
+        store: Arc::default(),
+        limits: ratio::Limits::default(),
     }
 }
 
@@ -209,14 +262,46 @@ struct Run {
     events: broadcast::Receiver<AgentEvent>,
     registry: Arc<Registry>,
     bodies: Arc<Mutex<Vec<Value>>>,
-    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    dirs: (tempfile::TempDir, tempfile::TempDir),
+}
+
+/// How a test session differs from the plain one [`start`] makes.
+struct Setup {
+    /// Whether the session has a registry to resolve subagent harnesses.
+    registry: bool,
+    /// The root agent's harness, in place of the native loop.
+    root: Option<Harness>,
+    /// The `[[hooks]]` of the user's configuration.
+    hooks: Vec<imperium_extensions::ConfiguredHook>,
+    /// The folder and journal folder of an earlier run, to resume it.
+    resume: Option<(tempfile::TempDir, tempfile::TempDir)>,
+    /// The first message, when one is sent.
+    send: bool,
 }
 
 /// Starts a session whose root delegates with `spawn`; `registry`: whether the session has
 /// one to resolve subagent harnesses.
 async fn start(spawn: Value, registry: bool) -> Run {
-    let dir = tempfile::tempdir().unwrap();
-    let journal = tempfile::tempdir().unwrap();
+    start_with(
+        spawn,
+        Setup {
+            registry,
+            root: None,
+            hooks: Vec::new(),
+            resume: None,
+            send: true,
+        },
+    )
+    .await
+}
+
+async fn start_with(spawn: Value, setup: Setup) -> Run {
+    let registry = setup.registry;
+    let resume = setup.resume.is_some();
+    let (dir, journal) = match setup.resume {
+        Some(dirs) => dirs,
+        None => (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()),
+    };
     let root = canonical(dir.path());
     let (url, bodies) = serve(spawn).await;
     let permissions = Permissions::new(SharedRules::default(), SharedRules::default())
@@ -224,6 +309,13 @@ async fn start(spawn: Value, registry: bool) -> Run {
     let workspace = Workspace::new(&root).unwrap().with_permissions(permissions);
     let mut extensions = imperium_extensions::Extensions::default();
     extensions.agents.push(reader("user:worker"));
+    extensions.hooks = imperium_extensions::Hooks::new(
+        setup
+            .hooks
+            .into_iter()
+            .map(|hook| hook.into_hook("user").unwrap())
+            .collect(),
+    );
     let resolver = Arc::new(Registry::default());
     let session = Session::spawn_with(
         SessionConfig {
@@ -254,7 +346,7 @@ async fn start(spawn: Value, registry: bool) -> Run {
             enforce: imperium_config::Enforce::Warn,
             pre_approved: Vec::new(),
             launcher: None,
-            resume: false,
+            resume,
             resume_policy: imperium_engine::default_resume_policy(),
             instructions: None,
             personality: None,
@@ -276,18 +368,21 @@ async fn start(spawn: Value, registry: bool) -> Run {
         SessionOptions {
             subagent_harnesses: registry
                 .then(|| Arc::clone(&resolver) as Arc<dyn SubagentHarnesses>),
+            ratio_harness: setup.root.map(Arc::new),
             ..SessionOptions::default()
         },
     )
     .unwrap();
     let events = session.subscribe();
-    session.send("go".into()).unwrap();
+    if setup.send {
+        session.send("go".into()).unwrap();
+    }
     Run {
         session,
         events,
         registry: resolver,
         bodies,
-        _dirs: (dir, journal),
+        dirs: (dir, journal),
     }
 }
 
@@ -302,7 +397,7 @@ struct Seen {
 }
 
 /// Follows the run until the root's turn ends. With `cancel`, the subagent it spawns is
-/// cancelled: tried every 50 ms until it can be (once its harness turn runs).
+/// cancelled once its harness turn waits on its model call.
 async fn until_root_ends(run: &mut Run, cancel: bool) -> Seen {
     let mut seen = Seen::default();
     let mut target: Option<String> = None;
@@ -312,7 +407,13 @@ async fn until_root_ends(run: &mut Run, cancel: bool) -> Seen {
             event = run.events.recv() => event.unwrap(),
             () = tokio::time::sleep(Duration::from_millis(50)) => {
                 assert!(tokio::time::Instant::now() < deadline, "the root's turn ended within 60 s");
-                if let Some(id) = target.clone() {
+                // Once its turn waits on its model, so the cancellation reaches the evaluation.
+                let waiting = lock(&run.bodies).iter().any(|body| {
+                    body["messages"].as_array().and_then(|m| m.last()).is_some_and(|m| {
+                        m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains(HANG))
+                    })
+                });
+                if let Some(id) = target.clone().filter(|_| waiting) {
                     let result = run.session.cancel_agent(&id);
                     if result.is_ok() {
                         target = None;
@@ -476,4 +577,180 @@ async fn a_cancelled_harness_subagent_stops_and_reports_it() {
         "{report}"
     );
     assert!(last_root_text(&run.bodies).contains("Cancelled"));
+}
+
+/// A harness root delegates from a frame narrowed only in its budget and attendance: the
+/// subagent's frame has that frame's cap (what it had left, all of it, as nothing was spent
+/// yet) and is unattended as it is, not the session's attended frame or its larger cap. The
+/// second subagent, started after the first reported, gets the whole cap again: the first
+/// spent none of what it held, and that was given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_harness_frames_subagent_gets_that_frames_cap_and_attendance() {
+    let mut run = start_with(
+        json!({}),
+        Setup {
+            registry: true,
+            root: Some(harness(compile_one("boss", BOSS), Some(10_000))),
+            hooks: Vec::new(),
+            resume: None,
+            send: true,
+        },
+    )
+    .await;
+    let seen = until_root_ends(&mut run, false).await;
+    run.session.stop();
+    assert_eq!(seen.root_ok, Some(true), "{seen:?}");
+    assert_eq!(seen.finished.len(), 2, "{seen:?}");
+    for (_, ok, report) in &seen.finished {
+        assert!(ok, "{seen:?}");
+        assert_eq!(report, "tokens 400; unattended", "{seen:?}");
+    }
+}
+
+/// An `agent.spawn` hook that answers only once `release` is notified; `hit` is notified when
+/// it is called.
+async fn held_hook() -> (
+    imperium_extensions::ConfiguredHook,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let hit = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (h, r) = (Arc::clone(&hit), Arc::clone(&release));
+    let app = Router::new().route(
+        "/hook",
+        post(move |_: axum::Json<Value>| {
+            let (hit, release) = (Arc::clone(&h), Arc::clone(&r));
+            async move {
+                hit.notify_one();
+                release.notified().await;
+                axum::Json(json!({}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let hook = imperium_extensions::ConfiguredHook {
+        event: "agent.spawn".into(),
+        matcher: String::new(),
+        command: String::new(),
+        url: Some(url),
+        headers: Default::default(),
+        timeout_s: Some(30),
+    };
+    (hook, hit, release)
+}
+
+/// The id of the run's one subagent.
+fn subagent(run: &Run) -> String {
+    run.session
+        .agents()
+        .into_iter()
+        .find(|a| a.agent_id != ROOT_AGENT)
+        .expect("a subagent")
+        .agent_id
+}
+
+/// A harness subagent cancelled before its first turn (its `agent.spawn` hook still runs)
+/// never runs that turn: it reports as cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_harness_subagent_cancelled_before_its_first_turn_never_runs_it() {
+    let (hook, hit, release) = held_hook().await;
+    let mut run = start_with(
+        json!({"brief": "count the files", "harness": "user:worker"}),
+        Setup {
+            registry: true,
+            root: None,
+            hooks: vec![hook],
+            resume: None,
+            send: true,
+        },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(30), hit.notified())
+        .await
+        .expect("the agent.spawn hook is called");
+    let id = subagent(&run);
+    assert_eq!(run.session.cancel_agent(&id), Ok(()));
+    release.notify_one();
+    let seen = until_root_ends(&mut run, false).await;
+    let (_, ok, report) = &seen.finished[0];
+    assert!(!ok, "{seen:?}");
+    run.session.stop();
+    assert_eq!(report, "Cancelled before the harness user:worker ran.");
+}
+
+/// A harness subagent cannot be kept as a knowledge agent: a knowledge agent's questions run
+/// the native loop, which never runs its conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_harness_subagent_is_not_kept_as_knowledge() {
+    let mut run = start(
+        json!({"brief": "count the files", "harness": "user:worker"}),
+        true,
+    )
+    .await;
+    let seen = until_root_ends(&mut run, false).await;
+    assert!(seen.finished[0].1, "{seen:?}");
+    let id = subagent(&run);
+    let refused = run
+        .session
+        .agent_knowledge(&id, Some("the files"), false)
+        .unwrap_err();
+    run.session.stop();
+    assert!(
+        refused.contains("cannot be kept as a knowledge agent"),
+        "{refused}"
+    );
+}
+
+/// After a restart a harness subagent is not resumed: its harness is not kept, and it is
+/// never resumed on the native loop instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_harness_subagent_is_not_resumed_after_a_restart() {
+    let mut run = start(
+        json!({"brief": "count the files", "harness": "user:worker"}),
+        true,
+    )
+    .await;
+    let seen = until_root_ends(&mut run, false).await;
+    assert!(seen.finished[0].1, "{seen:?}");
+    let id = subagent(&run);
+    run.session.stop();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let Run { dirs, .. } = run;
+    let resumed = start_with(
+        json!({}),
+        Setup {
+            registry: true,
+            root: None,
+            hooks: Vec::new(),
+            resume: Some(dirs),
+            send: false,
+        },
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let refused = loop {
+        let refused = resumed
+            .session
+            .resume_agent(&id, "once more".into())
+            .unwrap_err();
+        if !refused.contains("still starting") {
+            break refused;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the session started"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    resumed.session.stop();
+    assert_eq!(
+        refused,
+        format!(
+            "{id} ran the Ratio harness user:worker, which is not kept across a restart, so it \
+             cannot be resumed; start a new subagent instead"
+        )
+    );
 }

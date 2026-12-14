@@ -10,7 +10,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ::ratio::frame::{Card, Context, Location, Mode, Scope, Structured, ToolPat, ToolSet};
+use ::ratio::frame::{
+    Amounts, BudgetKind, Caps, Card, Context, Ledgers, Location, Mode, NodeId, Reservation, Scope,
+    Structured, ToolPat, ToolSet,
+};
 use ::ratio::host::Usage as RatioUsage;
 use ::ratio::{CancelToken, Limits};
 use imperium_api::{PermissionMode, Usage};
@@ -73,12 +76,187 @@ pub enum HarnessTape {
 /// The agent a session's harness runs as.
 pub(crate) const ROOT: &str = "root";
 
-/// Cancels its token when dropped.
-struct CancelOnDrop(CancelToken);
+/// Cancels its token when dropped before it is disarmed: a turn whose future is dropped (its
+/// task aborted, its session gone) is cancelled; one that completed is not.
+struct CancelOnDrop(Option<CancelToken>);
+
+impl CancelOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.cancel();
+        if let Some(token) = &self.0 {
+            token.cancel();
+        }
+    }
+}
+
+/// Removes a running harness subagent's cancellation from the session's map when dropped, so a
+/// run that ends any way (its task aborted included) leaves no entry a later cancellation would
+/// reach. Only its own entry: one registered since under the same id stays.
+pub(crate) struct CancelEntry<'a> {
+    map: &'a Mutex<std::collections::HashMap<String, (u64, CancelToken)>>,
+    id: String,
+    seq: u64,
+}
+
+impl<'a> CancelEntry<'a> {
+    /// Registers `token` as `id`'s cancellation until the entry is dropped.
+    pub(crate) fn register(
+        map: &'a Mutex<std::collections::HashMap<String, (u64, CancelToken)>>,
+        id: &str,
+        token: CancelToken,
+    ) -> CancelEntry<'a> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        map.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.to_owned(), (seq, token));
+        CancelEntry {
+            map,
+            id: id.to_owned(),
+            seq,
+        }
+    }
+}
+
+impl Drop for CancelEntry<'_> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.get(&self.id).is_some_and(|(seq, _)| *seq == self.seq) {
+            map.remove(&self.id);
+        }
+    }
+}
+
+/// The budget kinds a harness subagent's budget is carved in from the frame that started it:
+/// what its model calls spend, which its turn counts.
+const CARVED: [BudgetKind; 3] = [BudgetKind::Tokens, BudgetKind::Cost, BudgetKind::ModelCalls];
+
+/// The budget ledger of the harness frame a tool call was made in (Ratio's own, for the
+/// evaluation that made it), so a subagent the call starts is charged to that frame.
+#[derive(Debug, Clone)]
+pub struct FrameLedger {
+    pub ledgers: Ledgers,
+    pub node: NodeId,
+}
+
+/// A harness subagent's budget, carved from what the frame that started it has left: each turn
+/// holds the frame's remaining tokens, cost and model calls on the frame's ledger (and its
+/// ancestors') as a reservation, runs with that as its cap, and is charged back what it spent,
+/// the unspent rest given back. A frame's children together never spend more than its cap,
+/// and a sibling started while a child holds the frame's budget gets only what is left.
+#[derive(Debug)]
+pub struct Carve {
+    frame: FrameLedger,
+    /// What was held when the subagent was started, for its first turn.
+    first: Mutex<Option<(Reservation, Caps)>>,
+}
+
+impl Carve {
+    /// Holds what `frame` has left for a subagent it starts now.
+    ///
+    /// # Errors
+    ///
+    /// When the frame has closed, or has none left of a kind it caps.
+    pub fn at_spawn(frame: FrameLedger) -> Result<Carve, String> {
+        let held = hold_remaining(&frame)?;
+        Ok(Carve {
+            frame,
+            first: Mutex::new(Some(held)),
+        })
+    }
+
+    /// The budget for one turn: what was held at the start for the first, what the frame has
+    /// left then for each later one.
+    fn begin(&self) -> Result<CarveHold, String> {
+        let first = self
+            .first
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let (reservation, caps) = match first {
+            Some(held) => held,
+            None => hold_remaining(&self.frame)?,
+        };
+        Ok(CarveHold {
+            ledgers: self.frame.ledgers.clone(),
+            reservation: Some(reservation),
+            caps,
+        })
+    }
+}
+
+impl Drop for Carve {
+    fn drop(&mut self) {
+        // Held at the start for a turn that never ran: given back uncharged.
+        if let Some((reservation, _)) = self
+            .first
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = self.frame.ledgers.cancel(&reservation);
+        }
+    }
+}
+
+/// Holds on `frame`'s ledger what it has left of each carved kind.
+fn hold_remaining(frame: &FrameLedger) -> Result<(Reservation, Caps), String> {
+    let left = frame.ledgers.remaining(frame.node);
+    let mut caps = Caps::NONE;
+    for kind in CARVED {
+        if let Some(n) = left.get(kind) {
+            if n == 0 {
+                return Err(format!(
+                    "the harness frame that starts it has no {} left (a subagent it started \
+                     before may hold it until it ends)",
+                    kind.name()
+                ));
+            }
+            caps.set(kind, Some(n));
+        }
+    }
+    let held = Amounts {
+        tokens: caps.tokens.unwrap_or(0),
+        cost: caps.cost.unwrap_or(0),
+        model_calls: caps.model_calls.unwrap_or(0),
+        ..Amounts::default()
+    };
+    let reservation = frame
+        .ledgers
+        .hold(frame.node, held, None)
+        .ok_or("the harness frame that starts it has closed")?;
+    Ok((reservation, caps))
+}
+
+/// One turn's carve: its cap, and the reservation it is charged against.
+struct CarveHold {
+    ledgers: Ledgers,
+    reservation: Option<Reservation>,
+    caps: Caps,
+}
+
+impl CarveHold {
+    /// Charges the frame what the turn spent and gives the rest back.
+    fn complete(mut self, spent: Amounts) {
+        if let Some(reservation) = self.reservation.take() {
+            let _ = self.ledgers.complete(&reservation, spent);
+        }
+    }
+}
+
+impl Drop for CarveHold {
+    fn drop(&mut self) {
+        // A turn dropped before it completed: what it spent is not known, so all it held is
+        // charged (towards "spent more", as Ratio's own ledgers lean).
+        if let Some(reservation) = self.reservation.take() {
+            let held = reservation.held;
+            let _ = self.ledgers.complete(&reservation, held);
+        }
     }
 }
 
@@ -218,12 +396,17 @@ pub(crate) struct AgentSide {
     pub(crate) task: Option<super::TaskStart>,
     /// Cancels the turn's evaluation (a cancelled subagent).
     pub(crate) cancel: CancelToken,
+    /// For a subagent started from a harness frame: its budget, carved from what that frame
+    /// has left, and charged back to it.
+    pub(crate) carve: Option<Arc<Carve>>,
 }
 
 /// The turn's usage, as the stream charged it, each call told to the observer.
 #[derive(Default)]
 struct Spent {
     total: Mutex<RatioUsage>,
+    /// How many model calls were charged.
+    calls: std::sync::atomic::AtomicU64,
     observer: Option<Arc<dyn Observer>>,
 }
 
@@ -243,6 +426,8 @@ impl UsageSink for Spent {
         duration: std::time::Duration,
     ) {
         self.charge(spec, usage);
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(observer) = &self.observer {
             observer.model_call_completed(
                 spec,
@@ -320,9 +505,27 @@ pub(crate) async fn run(
 ) -> (HarnessTurn, Usage) {
     let spent = Arc::new(Spent {
         total: Mutex::default(),
+        calls: std::sync::atomic::AtomicU64::new(0),
         observer: side.observer.clone(),
     });
-    let scope = match scope(harness, &side) {
+    // A subagent started from a harness frame runs on what that frame has left.
+    let carved = side.carve.as_ref().map(|carve| carve.begin()).transpose();
+    let scope = carved.and_then(|carved| match scope(harness, &side) {
+        Ok(mut scope) => {
+            if let Some(carved) = &carved {
+                scope.budget = scope.budget.meet(&carved.caps);
+            }
+            Ok((scope, carved))
+        }
+        Err(message) => {
+            // Nothing ran: the hold is given back uncharged.
+            if let Some(carved) = carved {
+                carved.complete(Amounts::default());
+            }
+            Err(message)
+        }
+    });
+    let (scope, carved) = match scope {
         Ok(scope) => scope,
         Err(message) => {
             let turn = HarnessTurn {
@@ -446,7 +649,7 @@ pub(crate) async fn run(
     });
     // Dropped with the turn (its task aborted, its session gone): the evaluation is cancelled,
     // as an explicit cancellation of the token would.
-    let _cancel_on_drop = CancelOnDrop(side.cancel.clone());
+    let mut cancel_on_drop = CancelOnDrop(Some(side.cancel.clone()));
     let outcome = super::run_entry(
         &host,
         &harness.program,
@@ -456,6 +659,7 @@ pub(crate) async fn run(
         TurnExtras { store, tape },
     )
     .await;
+    cancel_on_drop.disarm();
     let mut turn = match outcome {
         Ok(outcome) => HarnessTurn {
             labels: match &outcome.reply {
@@ -491,7 +695,16 @@ pub(crate) async fn run(
     if let Some(watch) = &harness.watch {
         watch.turn(&turn);
     }
+    let calls = spent.calls.load(std::sync::atomic::Ordering::Relaxed);
     let spent = *spent.total.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(carved) = carved {
+        carved.complete(Amounts {
+            tokens: spent.input_tokens.saturating_add(spent.output_tokens),
+            cost: spent.cost,
+            model_calls: calls,
+            ..Amounts::default()
+        });
+    }
     let usage = Usage {
         prompt_tokens: spent.input_tokens,
         completion_tokens: spent.output_tokens,
@@ -640,5 +853,138 @@ mod tests {
         parent.depth = parent.max_depth;
         let refused = subagent_scope(&parent, &Scope::session()).unwrap_err();
         assert!(refused.contains("depth limit"), "{refused}");
+    }
+
+    /// A frame's ledger with `tokens` as its cap, and a child frame under it (where the
+    /// `spawn_agent` call is made).
+    fn frame(tokens: u64) -> (FrameLedger, NodeId) {
+        let caps = Caps {
+            tokens: Some(tokens),
+            ..Caps::NONE
+        };
+        let (ledgers, root) = Ledgers::new(caps, 4);
+        let node = ledgers.open(root, Caps::NONE, 4).unwrap();
+        (FrameLedger { ledgers, node }, root)
+    }
+
+    /// What a child spends, as a turn charges it.
+    fn spend(carve: &Carve, tokens: u64) -> Caps {
+        let hold = carve.begin().unwrap();
+        let caps = hold.caps;
+        hold.complete(Amounts {
+            tokens,
+            ..Amounts::default()
+        });
+        caps
+    }
+
+    /// Two children of a frame capped at C together spend at most C: the first holds what the
+    /// frame has left while it runs, so the second is refused then, and after the first is
+    /// charged what it spent the second gets only the rest.
+    #[test]
+    fn two_children_of_a_capped_frame_together_spend_at_most_its_cap() {
+        let (frame, root) = frame(50);
+        let first = Carve::at_spawn(frame.clone()).unwrap();
+        let refused = Carve::at_spawn(frame.clone()).unwrap_err();
+        assert!(refused.contains("no tokens left"), "{refused}");
+        assert_eq!(spend(&first, 30).tokens, Some(50));
+        let second = Carve::at_spawn(frame.clone()).unwrap();
+        // Each child spends all of its carve.
+        assert_eq!(spend(&second, 20).tokens, Some(20));
+        assert_eq!(frame.ledgers.spent(root).tokens, 50);
+        // A later turn of either gets nothing: the frame is spent.
+        assert!(first.begin().is_err());
+    }
+
+    /// A frame that has spent 49 of its 50 tokens gives a child at most 1.
+    #[test]
+    fn a_frame_that_spent_49_of_50_gives_a_child_at_most_1() {
+        let (frame, root) = frame(50);
+        let used = frame
+            .ledgers
+            .hold(
+                frame.node,
+                Amounts {
+                    tokens: 49,
+                    ..Amounts::default()
+                },
+                None,
+            )
+            .unwrap();
+        frame
+            .ledgers
+            .complete(
+                &used,
+                Amounts {
+                    tokens: 49,
+                    ..Amounts::default()
+                },
+            )
+            .unwrap();
+        let carve = Carve::at_spawn(frame.clone()).unwrap();
+        assert_eq!(spend(&carve, 1).tokens, Some(1));
+        assert_eq!(frame.ledgers.spent(root).tokens, 50);
+    }
+
+    /// A subagent refused or ended before its first turn holds nothing; a turn dropped before
+    /// it completed is charged all it held.
+    #[test]
+    fn an_unused_carve_is_given_back_and_a_dropped_turn_charged_in_full() {
+        let (frame, root) = frame(50);
+        drop(Carve::at_spawn(frame.clone()).unwrap());
+        assert_eq!(frame.ledgers.reserved(root).tokens, 0);
+        assert_eq!(frame.ledgers.spent(root).tokens, 0);
+        let carve = Carve::at_spawn(frame.clone()).unwrap();
+        drop(carve.begin().unwrap());
+        assert_eq!(frame.ledgers.spent(root).tokens, 50);
+    }
+
+    /// A child's session scope is capped at its carve, below the frame's own cap.
+    #[test]
+    fn a_childs_budget_is_its_carve() {
+        let (frame, _) = frame(50);
+        let mut parent = Scope::session();
+        parent.budget.tokens = Some(50);
+        let carve = Carve::at_spawn(frame).unwrap();
+        let hold = carve.begin().unwrap();
+        let mut child = subagent_scope(&parent, &Scope::session()).unwrap();
+        child.budget = child.budget.meet(&hold.caps);
+        assert_eq!(child.budget.tokens, Some(50));
+        hold.complete(Amounts {
+            tokens: 10,
+            ..Amounts::default()
+        });
+        let hold = carve.begin().unwrap();
+        assert_eq!(hold.caps.tokens, Some(40));
+        hold.complete(Amounts::default());
+    }
+
+    /// A run's cancellation entry goes when the run does, and only its own: one registered
+    /// since under the same id stays.
+    #[test]
+    fn a_cancel_entry_removes_only_itself() {
+        let map = Mutex::new(std::collections::HashMap::new());
+        let old = CancelEntry::register(&map, "t1", CancelToken::new());
+        let new = CancelEntry::register(&map, "t1", CancelToken::new());
+        drop(old);
+        assert!(lock_map(&map).contains_key("t1"));
+        drop(new);
+        assert!(lock_map(&map).is_empty());
+    }
+
+    fn lock_map<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A turn that completes leaves its token alone; one dropped first cancels it.
+    #[test]
+    fn only_a_dropped_turn_cancels_its_token() {
+        let token = CancelToken::new();
+        let mut guard = CancelOnDrop(Some(token.clone()));
+        guard.disarm();
+        drop(guard);
+        assert!(!token.is_cancelled());
+        drop(CancelOnDrop(Some(token.clone())));
+        assert!(token.is_cancelled());
     }
 }
