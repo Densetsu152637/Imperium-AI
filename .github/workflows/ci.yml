@@ -208,7 +208,12 @@ jobs:
           else
             cargo install cargo-nextest --locked --version 0.9.152 --root "$tools"
           fi
-          echo "$tools/bin" >> "$GITHUB_PATH"
+          # Windows programs (cargo.exe) need a Windows path in GITHUB_PATH, not a Git Bash one.
+          if command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "$tools/bin" >> "$GITHUB_PATH"
+          else
+            echo "$tools/bin" >> "$GITHUB_PATH"
+          fi
       # The server image confines commands with Landlock inside a container: Docker's default
       # seccomp profile must let its calls through (see scripts/ci/landlock-docker-probe.sh).
       - if: runner.os == 'Linux'
