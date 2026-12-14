@@ -129,6 +129,10 @@ fn fixture() -> &'static Fixture {
         add("--exec", format!("exec={CMD}"));
         // The worker shares the front's AppContainer SID: it must still not open the front.
         add("--openfront", "openfront=@FRONT".to_owned());
+        // Nor any other right on the front's process, nor any on its threads: the primary one
+        // and one it starts after launch, whose access list comes from the process's default.
+        add("--openprocess", "openprocess=@FRONT".to_owned());
+        add("--openthreads", "openthreads=@THREADS".to_owned());
         add("--env", CANARY_ENV.to_owned());
         Fixture {
             _scratch: scratch,
@@ -252,6 +256,26 @@ fn without_the_sandbox_every_attempt_succeeds() {
         );
     }
     assert_eq!(value(&report, "child.start"), "allowed");
+    // Unconfined, the same user opens the front's process and both its threads: the confined
+    // refusals below are the profile's doing, not a probe that cannot open anything.
+    assert!(
+        value(&report, "child.openprocess").starts_with("allowed:"),
+        "{report:#?}"
+    );
+    assert_eq!(
+        value(&report, "child.openthreads.count"),
+        "2",
+        "{report:#?}"
+    );
+    let threads = value(&report, "child.openthreads");
+    assert_eq!(
+        threads
+            .split(';')
+            .filter(|thread| thread.contains("set_context"))
+            .count(),
+        2,
+        "{report:#?}"
+    );
 }
 
 #[test]
@@ -282,6 +306,14 @@ fn the_probe_and_a_broker_spawned_child_are_refused_everything() {
 fn a_worker_cannot_open_the_front_to_duplicate_its_handles() {
     let Some(report) = confined() else { return };
     assert_eq!(value(report, "child.openfront"), "denied", "{report:#?}");
+    assert_eq!(value(report, "child.openprocess"), "denied", "{report:#?}");
+}
+
+#[test]
+fn a_worker_cannot_open_any_thread_of_the_front_one_started_after_launch_included() {
+    let Some(report) = confined() else { return };
+    assert_eq!(value(report, "child.openthreads.count"), "2", "{report:#?}");
+    assert_eq!(value(report, "child.openthreads"), "denied", "{report:#?}");
 }
 
 #[test]
@@ -317,10 +349,10 @@ fn temp_acls() -> String {
     let Ok(container) = AppContainer::open_or_create(CAS_CONTAINER) else {
         return "the container cannot be opened".to_owned();
     };
-    let Ok(folder) = container.folder() else {
+    // The container's folder is `AC` itself.
+    let Ok(ac) = container.folder() else {
         return "the container has no folder".to_owned();
     };
-    let ac = folder.join("AC");
     [ac.clone(), ac.join("Temp")]
         .iter()
         .map(|path| match Command::new("icacls").arg(path).output() {

@@ -2241,10 +2241,19 @@ environment folder and none of the launcher's environment.
   folder (inherited) for the container's own SID, never `ALL APPLICATION PACKAGES`. Every job
   sets `DIE_ON_UNHANDLED_EXCEPTION` and the launcher sets `SEM_NOGPFAULTERRORBOX`, so a worker
   that dies of an unhandled exception leaves no Windows Error Reporting dump of its memory (which
-  holds the request). The front and every worker are created with a process and thread access
-  list of the launcher's user and the system only, so no AppContainer, the shared one included,
-  can open them: a worker cannot take the front's handles (the broker pipe among them) with
-  `PROCESS_DUP_HANDLE` (`a_worker_cannot_open_the_front_to_duplicate_its_handles`). Residual:
+  holds the request). The front and every worker are created with a process and primary-thread
+  access list of the launcher's user and the system only, and while each is still suspended the
+  launcher sets its token's default access list to the same two entries, so the threads it starts
+  later (the front's reply reader and run watchers) and the other objects it creates without a
+  descriptor of their own get that list too. No AppContainer, the shared one included, can then
+  open the front's process or any of its threads: a worker cannot take the front's handles (the
+  broker pipe among them) with `PROCESS_DUP_HANDLE`, nor take over one of its threads with
+  `THREAD_SET_CONTEXT`
+  (`a_worker_cannot_open_the_front_to_duplicate_its_handles`,
+  `a_worker_cannot_open_any_thread_of_the_front_one_started_after_launch_included`). Files are
+  outside this: a file takes its folder's inherited entries, so the container's own folder
+  (`Packages\<name>\AC`, where `LOCALAPPDATA`, `TEMP` and `TMP` point) stays writable to it. A
+  confined process can no longer open its own process or threads by id. Residual:
   `abort()` and a fast fail (`__fastfail`, a failed `/GS` check,
   CPython's fatal error) skip that filter; `confine_an_aborting_worker_leaves_no_dump_or_error_report`
   checks them, and until it passes in Windows CI they are not claimed covered (the remedy is

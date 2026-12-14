@@ -8,7 +8,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows_sys::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
+use windows_sys::Win32::Security::{
+    ACL, GetSecurityDescriptorDacl, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES,
+    SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DEFAULT_DACL, TokenDefaultDacl,
+};
 use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
@@ -16,10 +19,11 @@ use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DETACHED_PROCESS,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
     GetProcessTimes, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-    PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    OpenProcessToken, PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
 
@@ -147,7 +151,9 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
     // front and every worker (one SID) could open each other with `PROCESS_DUP_HANDLE` and take
     // any handle they hold, the broker pipe among them. An AppContainer is checked against the
     // list a second time, as its own SID and `ALL APPLICATION PACKAGES`, so leaving both out
-    // refuses it everything, whatever the user's entry grants.
+    // refuses it everything, whatever the user's entry grants. The same list becomes the
+    // process's default for what it creates later (`restrict_default_dacl`): its later threads
+    // most of all, which would otherwise be open to the shared AppContainer.
     let owner_only =
         Descriptor::from_sddl(&format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?))?;
     let protected = SECURITY_ATTRIBUTES {
@@ -279,7 +285,6 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
         )
     };
     drop(attributes);
-    drop(owner_only);
     if ok == 0 {
         return Err(os_error("CreateProcessW"));
     }
@@ -295,16 +300,19 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
         process,
         pid: info.dwProcessId,
     };
-    // Nest the inner jobs in the outermost one before it runs; on any failure it dies unrun.
-    let started = inner
-        .iter()
-        .try_for_each(|job| {
-            // SAFETY: both handles are valid; the process is suspended and in the job before this one.
-            if unsafe { AssignProcessToJobObject(job.raw(), raw(&child.process)) } == 0 {
-                Err(os_error("AssignProcessToJobObject"))
-            } else {
-                Ok(())
-            }
+    // Restrict what it creates and nest the inner jobs in the outermost one before it runs; on
+    // any failure it dies unrun.
+    let started = restrict_default_dacl(&child.process, &owner_only)
+        .and_then(|()| {
+            inner.iter().try_for_each(|job| {
+                // SAFETY: both handles are valid; the process is suspended and in the job before
+                // this one.
+                if unsafe { AssignProcessToJobObject(job.raw(), raw(&child.process)) } == 0 {
+                    Err(os_error("AssignProcessToJobObject"))
+                } else {
+                    Ok(())
+                }
+            })
         })
         .and_then(|()| {
             // SAFETY: the thread handle is the new process's primary thread, owned here.
@@ -314,12 +322,60 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
                 Ok(())
             }
         });
+    drop(owner_only);
     if let Err(error) = started {
         let _ = child.terminate(1);
         return Err(error);
     }
     drop(thread);
     Ok(child)
+}
+
+/// Sets the default access list of `process`'s token (suspended, so it has created nothing yet)
+/// to the access list of `descriptor`. Windows gives that default to every object the process
+/// later creates without a descriptor of its own: its later threads above all, and also events,
+/// anonymous pipes and the like. The default an AppContainer token starts with grants its own
+/// package SID, which the front shares with every worker, so without this a worker could open a
+/// thread the front starts after launch (the broker's reply reader, a run's watcher) with
+/// `THREAD_SET_CONTEXT` and run code in the front. Files are not affected: one created in a
+/// folder takes the folder's inheritable entries, as in the container's own folder.
+fn restrict_default_dacl(process: &OwnedHandle, descriptor: &Descriptor) -> io::Result<()> {
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut acl: *mut ACL = std::ptr::null_mut();
+    // SAFETY: the descriptor is a live self-relative descriptor from `from_sddl`; the three out
+    // pointers are valid. The ACL pointer points into the descriptor, which outlives its use.
+    let ok =
+        unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut acl, &mut defaulted) };
+    if ok == 0 {
+        return Err(os_error("GetSecurityDescriptorDacl"));
+    }
+    if present == 0 || acl.is_null() {
+        return Err(io::Error::other("the descriptor has no access list"));
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: the process handle is valid with full access (CreateProcessW's own handle);
+    // `token` is a valid out pointer.
+    if unsafe { OpenProcessToken(raw(process), TOKEN_ADJUST_DEFAULT, &mut token) } == 0 {
+        return Err(os_error("OpenProcessToken"));
+    }
+    // SAFETY: OpenProcessToken succeeded, so the handle is new and owned by nothing else.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let default = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+    // SAFETY: the token handle has `TOKEN_ADJUST_DEFAULT`; `default` is a live
+    // `TOKEN_DEFAULT_DACL` of the size given, whose ACL is valid for the call (Windows copies it).
+    let ok = unsafe {
+        SetTokenInformation(
+            raw(&token),
+            TokenDefaultDacl,
+            std::ptr::from_ref(&default).cast(),
+            size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(os_error("SetTokenInformation (default access list)"));
+    }
+    Ok(())
 }
 
 /// The attribute list, deleted on drop.
@@ -452,6 +508,98 @@ pub(super) fn committed_bytes(process: &OwnedHandle) -> io::Result<usize> {
         return Err(os_error("GetProcessMemoryInfo"));
     }
     Ok(counters.PrivateUsage)
+}
+
+/// The access rights a confined process must not get on the front's process or threads, by name.
+#[cfg(feature = "test-support")]
+const PROCESS_RIGHTS: [(&str, u32); 10] = {
+    use windows_sys::Win32::System::Threading::{
+        PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    };
+    [
+        ("dup_handle", PROCESS_DUP_HANDLE),
+        ("vm_write", PROCESS_VM_WRITE),
+        ("vm_read", PROCESS_VM_READ),
+        ("vm_operation", PROCESS_VM_OPERATION),
+        ("create_thread", PROCESS_CREATE_THREAD),
+        ("set_information", PROCESS_SET_INFORMATION),
+        ("suspend_resume", PROCESS_SUSPEND_RESUME),
+        ("terminate", PROCESS_TERMINATE),
+        ("query_limited", PROCESS_QUERY_LIMITED_INFORMATION),
+        ("synchronize", PROCESS_SYNCHRONIZE),
+    ]
+};
+
+#[cfg(feature = "test-support")]
+const THREAD_RIGHTS: [(&str, u32); 9] = {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_DIRECT_IMPERSONATION, THREAD_GET_CONTEXT, THREAD_IMPERSONATE,
+        THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_CONTEXT, THREAD_SET_INFORMATION,
+        THREAD_SUSPEND_RESUME, THREAD_SYNCHRONIZE, THREAD_TERMINATE,
+    };
+    [
+        ("suspend_resume", THREAD_SUSPEND_RESUME),
+        ("get_context", THREAD_GET_CONTEXT),
+        ("set_context", THREAD_SET_CONTEXT),
+        ("set_information", THREAD_SET_INFORMATION),
+        ("impersonate", THREAD_IMPERSONATE),
+        ("direct_impersonation", THREAD_DIRECT_IMPERSONATION),
+        ("terminate", THREAD_TERMINATE),
+        ("query_limited", THREAD_QUERY_LIMITED_INFORMATION),
+        ("synchronize", THREAD_SYNCHRONIZE),
+    ]
+};
+
+/// The names of the rights in `rights` that `open` gets, each asked for on its own.
+#[cfg(feature = "test-support")]
+fn granted(rights: &[(&'static str, u32)], open: impl Fn(u32) -> HANDLE) -> Vec<&'static str> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    rights
+        .iter()
+        .filter(|(_, right)| {
+            let handle = open(*right);
+            if handle.is_null() {
+                return false;
+            }
+            // SAFETY: `handle` is a live handle just opened here and not used again.
+            unsafe { CloseHandle(handle) };
+            true
+        })
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+/// The rights this process gets opening process `pid` (a confined worker must get none on the
+/// front: `confine-probe`'s `--openprocess`).
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn process_rights_on(pid: u32) -> Vec<&'static str> {
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    // SAFETY: `OpenProcess` takes plain values; `granted` closes what it returns.
+    granted(&PROCESS_RIGHTS, |right| unsafe {
+        OpenProcess(right, 0, pid)
+    })
+}
+
+/// The rights this process gets opening thread `tid` (a confined worker must get none on any
+/// thread of the front, one it started after launch included: `confine-probe`'s
+/// `--openthreads`).
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn thread_rights_on(tid: u32) -> Vec<&'static str> {
+    use windows_sys::Win32::System::Threading::OpenThread;
+    // SAFETY: `OpenThread` takes plain values; `granted` closes what it returns.
+    granted(&THREAD_RIGHTS, |right| unsafe { OpenThread(right, 0, tid) })
+}
+
+/// The calling thread's id.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn current_thread_id() -> u32 {
+    // SAFETY: no arguments; it cannot fail.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 /// Whether this process can open `pid` with `PROCESS_DUP_HANDLE`: the right that would let it

@@ -313,8 +313,9 @@ mod windows {
         if value("--hold").is_some() {
             return hold();
         }
+        let threads = threads();
         let mut lines = attempt(args);
-        lines.extend(child(args));
+        lines.extend(child(args, &threads));
         let mut out = std::io::stdout().lock();
         for line in lines {
             let _ = writeln!(out, "{line}");
@@ -363,8 +364,30 @@ mod windows {
         let _ = out.flush();
     }
 
+    /// The ids of this process's primary thread and of a thread it starts now, which stays parked
+    /// for the life of the process: a thread started after launch, as the CAS front's reply
+    /// reader and run watchers are, gets its access list from the process's default, not from
+    /// the one the launcher gave the process and its primary thread.
+    fn threads() -> String {
+        let main = imperium_ipc::confine::current_thread_id();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("parked".into())
+            .spawn(move || {
+                let _ = sender.send(imperium_ipc::confine::current_thread_id());
+                loop {
+                    std::thread::park();
+                }
+            });
+        match started.ok().and_then(|_| receiver.recv().ok()) {
+            Some(later) => format!("{main},{later}"),
+            None => main.to_string(),
+        }
+    }
+
     /// Asks the broker for a worker (or, without one, starts it directly) and returns its report.
-    fn child(args: &[String]) -> Vec<String> {
+    /// `threads` (the front's thread ids) replaces `@THREADS` in the attempts it hands over.
+    fn child(args: &[String], threads: &str) -> Vec<String> {
         let spawned = match BrokerClient::from_environment() {
             Ok(mut broker) => broker.spawn().ok().map(|worker| {
                 // The worker's own handles; the broker's client must stay open while it works.
@@ -396,7 +419,8 @@ mod windows {
             };
         let front = std::process::id().to_string();
         for arg in args {
-            let _ = writeln!(stdin, "{}", arg.replace("@FRONT", &front));
+            let arg = arg.replace("@FRONT", &front).replace("@THREADS", threads);
+            let _ = writeln!(stdin, "{arg}");
         }
         let _ = writeln!(stdin);
         let _ = stdin.flush();
@@ -463,6 +487,34 @@ mod windows {
                         if outcome { "allowed" } else { "denied" }
                     ));
                 }
+                // The rights on the front's process (`@FRONT`) and threads (`@THREADS`, filled in
+                // like `@FRONT`); `allowed` lists every right that was granted.
+                "--openprocess" if target != "@FRONT" => {
+                    let rights = target
+                        .parse::<u32>()
+                        .map(imperium_ipc::confine::process_rights_on)
+                        .unwrap_or_default();
+                    lines.push(format!("{name}={}", rights_outcome(&rights)));
+                }
+                "--openthreads" if target != "@THREADS" => {
+                    let ids: Vec<u32> =
+                        target.split(',').filter_map(|id| id.parse().ok()).collect();
+                    let granted: Vec<String> = ids
+                        .iter()
+                        .map(|id| (id, imperium_ipc::confine::thread_rights_on(*id)))
+                        .filter(|(_, rights)| !rights.is_empty())
+                        .map(|(id, rights)| format!("{id}:{}", rights.join("+")))
+                        .collect();
+                    lines.push(format!(
+                        "{name}={}",
+                        if granted.is_empty() {
+                            "denied".to_owned()
+                        } else {
+                            format!("allowed:{}", granted.join(";"))
+                        }
+                    ));
+                    lines.push(format!("{name}.count={}", ids.len()));
+                }
                 "--env" => {
                     let seen = std::env::var_os(value).is_some();
                     lines.push(format!(
@@ -486,6 +538,15 @@ mod windows {
             return "denied";
         };
         outcome(TcpStream::connect_timeout(&addr, Duration::from_secs(3)))
+    }
+
+    /// `denied` when no right was granted, else `allowed:` and the granted rights.
+    fn rights_outcome(rights: &[&str]) -> String {
+        if rights.is_empty() {
+            "denied".to_owned()
+        } else {
+            format!("allowed:{}", rights.join("+"))
+        }
     }
 
     /// Whether a program can be started (and did start; its exit status does not matter).
