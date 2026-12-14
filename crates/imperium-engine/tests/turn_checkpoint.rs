@@ -134,6 +134,7 @@ fn session_with(
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: Some(checkpoints),
         budget_gate: None,

@@ -890,7 +890,7 @@ mod tests {
             0.8
         );
         assert_eq!(endpoint.kind, "openai");
-        assert_eq!(settings.agents.max_steps, 50);
+        assert_eq!(settings.agents.max_steps, 0);
 
         let bad_secret = Config::from_layers([
             Layer::defaults(),

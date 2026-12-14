@@ -503,14 +503,18 @@ impl Agent {
         self.compact_stalled = false;
         let mut total = Usage::default();
         let mut reply = String::new();
+        // 0 is no cap: the turn runs until the model ends it, a budget stops it, or the loop
+        // guard does.
         let max_steps = self.shared.max_steps;
+        let last_step = if max_steps == 0 { u32::MAX } else { max_steps };
+        let mut guard = crate::loop_guard::LoopGuard::new(self.shared.loop_guard);
         // Names this agent to a local model, which gives it back the slot it used last and
         // keeps the model loaded between its calls.
         let holder = self.holder();
         let mut attached = self
             .local_models()
             .map(|local| local.attach(&self.model.model, &holder));
-        for step in 1..=max_steps {
+        for step in 1..=last_step {
             // A background session gives way here, between model calls, holding no slot.
             self.yield_to_user(&mut attached, &holder).await;
             // The safe point for steering: the last model response's tool calls all have
@@ -823,6 +827,7 @@ impl Agent {
             } else {
                 completion.tool_calls.clone()
             };
+            let round_text = completion.text.clone();
             self.messages.push(ChatMessage::Assistant {
                 content: Some(completion.text).filter(|text| !text.is_empty()),
                 tool_calls,
@@ -930,6 +935,14 @@ impl Agent {
                     self.spans.insert(self.messages.len(), parts);
                 }
                 let planned = Self::plan_set_by(call, &output);
+                {
+                    let effective = effective_call(call);
+                    guard.record_call(
+                        &effective.function.name,
+                        &effective.function.arguments,
+                        &output,
+                    );
+                }
                 self.messages.push(ChatMessage::Tool {
                     tool_call_id: call.id.clone(),
                     content: output,
@@ -950,6 +963,30 @@ impl Agent {
             }
             // A safe point: every tool call has its result.
             self.checkpoint();
+            match guard.end_round(&round_text) {
+                Some(crate::loop_guard::Detection::Nudge(what)) => {
+                    self.emit(SessionEvent::Notice {
+                        message: format!(
+                            "loop guard: {what}; the agent is told to change approach"
+                        ),
+                    });
+                    let (content, spans) =
+                        join_parts(vec![(Category::User, crate::loop_guard::nudge_text(&what))]);
+                    self.spans.insert(self.messages.len(), spans);
+                    self.messages.push(ChatMessage::User {
+                        content,
+                        images: Vec::new(),
+                    });
+                }
+                Some(crate::loop_guard::Detection::Stop(what)) => {
+                    let message = crate::loop_guard::stop_message(&what);
+                    self.emit(SessionEvent::TurnFailed {
+                        message: message.clone(),
+                    });
+                    return self.outcome(message, false, total);
+                }
+                None => {}
+            }
         }
         let message = format!("stopped after {max_steps} model calls (agents.max_steps)");
         self.emit(SessionEvent::TurnFailed {

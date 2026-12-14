@@ -1086,6 +1086,17 @@ impl DaemonState {
                 max_steps: eval_flags
                     .as_ref()
                     .map_or(self.settings().agents.max_steps, |flags| flags.max_steps),
+                // Evaluations run bounded and unchanged: no loop guard.
+                loop_guard: if eval_flags.is_some() {
+                    imperium_engine::LoopGuardConfig::off()
+                } else {
+                    let agents = &self.settings().agents;
+                    imperium_engine::LoopGuardConfig {
+                        enabled: agents.loop_detection,
+                        repeat_limit: agents.loop_repeat_limit,
+                        window: agents.loop_window,
+                    }
+                },
                 auto_compact: eval_flags
                     .as_ref()
                     .map_or(options.auto_compact, |flags| flags.auto_compact),

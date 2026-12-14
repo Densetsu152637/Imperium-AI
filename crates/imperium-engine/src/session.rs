@@ -88,7 +88,10 @@ pub struct SessionConfig {
     pub resume: bool,
     /// How turns wait when usage runs out, unless the session overrides it.
     pub resume_policy: ResumePolicy,
+    /// Model calls one turn may make; 0 is no cap (`agents.max_steps`).
     pub max_steps: u32,
+    /// Loop detection for each turn (`agents.loop_*`).
+    pub loop_guard: crate::LoopGuardConfig,
     /// Compact the root conversation at the start of a turn when it has grown past the model's
     /// context budget (for long-lived sessions such as an environment's persistent agent).
     pub auto_compact: bool,
@@ -1037,6 +1040,7 @@ pub(crate) struct Shared {
     /// table (`models.default`, a hosted model named by hand).
     pub root_model: Mutex<Option<ResolvedModel>>,
     pub max_steps: u32,
+    pub loop_guard: crate::LoopGuardConfig,
     pub auto_compact_at: Option<f64>,
     /// The harness aids for small models (`[harness]`).
     pub harness: imperium_config::HarnessSettings,
@@ -1331,6 +1335,8 @@ async fn run(
         local: config.local,
         root_model: Mutex::new(config.model.clone()),
         max_steps: config.max_steps,
+        loop_guard: Default::default(),
+        loop_guard: config.loop_guard,
         auto_compact_at: config.auto_compact_at,
         harness: config.harness,
         attachments: config.attachments,
