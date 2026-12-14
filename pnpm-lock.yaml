@@ -132,6 +132,18 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
+  packages/pet-view:
+    devDependencies:
+      '@imperium/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@types/node':
+        specifier: 26.6.11
+        version: 26.6.11
+      typescript:
+        specifier: ^7.0.2
+        version: 7.0.2
+
   packages/protocol:
     devDependencies:
       typescript:
