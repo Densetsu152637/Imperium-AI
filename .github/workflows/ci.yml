@@ -193,7 +193,7 @@ jobs:
       # falls back to `cargo test` without it and always runs the doctests with `cargo test --doc`.
       # install-action's Windows path runs its steps with `pwsh` (PowerShell 7), which the local
       # Windows runner does not have: it stays on the hosted runners, and the local runner builds the
-      # same version once into its persistent CARGO_HOME with plain bash and cargo.
+      # same version once into ~/.cargo-tools with plain bash and cargo.
       - if: runner.environment == 'github-hosted'
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
@@ -201,11 +201,14 @@ jobs:
       - if: runner.environment != 'github-hosted'
         shell: bash
         run: |
-          if cargo nextest --version 2>/dev/null | grep -q '0\.9\.152'; then
+          # Outside CARGO_HOME/bin: rust-cache deletes the binaries there that it did not restore.
+          tools="$HOME/.cargo-tools"
+          if "$tools/bin/cargo-nextest" nextest --version 2>/dev/null | grep -q '0\.9\.152'; then
             echo "cargo-nextest 0.9.152 is already installed"
           else
-            cargo install cargo-nextest --locked --version 0.9.152
+            cargo install cargo-nextest --locked --version 0.9.152 --root "$tools"
           fi
+          echo "$tools/bin" >> "$GITHUB_PATH"
       # The server image confines commands with Landlock inside a container: Docker's default
       # seccomp profile must let its calls through (see scripts/ci/landlock-docker-probe.sh).
       - if: runner.os == 'Linux'

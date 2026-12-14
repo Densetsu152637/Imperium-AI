@@ -198,6 +198,22 @@ job's `runs-on` must be exactly one of: a hosted label (`ubuntu-*`, `windows-*`,
 quoted label made only of `imperium-local` / `imperium-local-linux` (or `matrix.X` whose values are
 local or hosted labels, which is how matrix jobs give their Windows leg `runner: "imperium-local"`)
 and F is a quoted hosted label or a hosted `matrix.X`, with no other `||`, `&&` or function.
+
+**The guard depends on a repository setting.** On `pull_request` events GitHub runs the workflow
+file from the pull request's own merge commit, so a fork's pull request carries its own `ci.yml`
+and its own copy of `check-runner-routing.py`: the guard cannot stop a fork that writes
+`runs-on: imperium-local` itself. The control that does is the repository setting "Require approval
+for all external contributors" (the API's `fork-pr-contributor-approval` =
+`all_external_contributors`), which holds every fork run until the owner approves it. Keep it on,
+re-check it from time to time, and never approve a fork run whose diff touches `.github/` or
+`scripts/`: an approved run of such a change would execute on the owner's machine.
+
+**Accepted risk: the Windows runners run as the owner.** The owner decided on 2026-12-14 to keep
+the Windows runners running under the owner's own account. A step on them can therefore reach the
+owner's logged-in `gh` token (scopes `repo` and `workflow`, among others), including through
+third-party code that `pnpm install`, build scripts and `uv` run. That is why only the owner's own
+same-repository pull requests route to them and everything else runs hosted, and why the fork
+approval setting above must stay at "Require approval for all external contributors".
 Anything else fails: lists, default labels such as `windows` or `Linux`, `format()`, `toJSON`, and
 `vars` or `needs` outputs. It also fails when `self-hosted` or a local label appears anywhere else
 in a workflow (env, outputs, inputs, `with:` of a reusable workflow, an unused matrix axis). A
@@ -227,11 +243,18 @@ computed labels, matrices, env, a `.yaml` file) and requires the guard to catch 
 installed.
 
 `imperium-local-linux` is available, unused until Landlock enforcement is confirmed. It is an
-ephemeral Docker container (Ubuntu 22.04, a non-root user, no host mounts, no Docker socket) with
-gcc, curl, git, python3 and tar, and no make, pkg-config, unzip, libssl-dev, Docker, Chrome or
-bubblewrap. The Linux legs whose tests skip, or report "not enforced" as success, without Landlock
-(`script-worker`, `python-cas`) would silently lose coverage there, and the rest install system
-packages or need those tools, so every Linux job runs hosted today.
+ephemeral Docker container (Ubuntu 22.04, a non-root user `runner` without sudo, no host mounts, no
+Docker socket) with gcc, build-essential, curl, git, python3 (no PyYAML), tar, unzip, xz, jq,
+pkg-config, bubblewrap, libssl-dev and libdbus-1-dev, and no node, uv, cargo, sudo, Docker, `pwsh`
+or Chrome. The Linux legs whose tests skip, or report "not enforced" as success, without Landlock
+(`script-worker`, `python-cas`) would silently lose coverage there, and the rest use `sudo apt`
+(`install-linux-deps.sh`, Playwright's `--with-deps`) or need those tools, so every Linux job runs
+hosted today.
+
+The Windows runners have no PowerShell 7 (`pwsh`): `taiki-e/install-action`, whose Windows path
+needs it, runs only on hosted runners, and the local runner builds `cargo-nextest` with `cargo
+install` into `~/.cargo-tools` (outside the cached `CARGO_HOME/bin`, which `rust-cache` empties of
+anything it did not restore).
 
 ### Presence end-to-end (`presence-e2e.yml`)
 
