@@ -178,6 +178,14 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness: Option<String>,
+    /// The session's mode: `chat` runs the native loop, `code` the harness `harness.select`
+    /// names (else `std:default`; needs `ratio.enabled`). Unset, the default of the
+    /// environment: chat in Home, code in any other environment when `ratio.enabled` allows,
+    /// else chat. A resumed session keeps its recorded mode. With `harness`, the two must
+    /// agree. Added in 0.115.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mode: Option<SessionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

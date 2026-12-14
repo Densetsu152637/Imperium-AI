@@ -28,7 +28,7 @@ const FIRST_IDLE_CHECK_AFTER: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The archived sessions whose worktrees are to be removed (`worktrees.cleanup = "on-archive"`),
-/// done one at a time by a single worker thread that runs only while there is work.
+/// done one at a time by a single worker thread that runs only while there is code.
 #[derive(Debug, Default)]
 pub(super) struct Cleanups {
     /// Waiting for the worker.
@@ -173,6 +173,11 @@ impl DaemonState {
             // starter count too, so the client unarchives it on the user's own connection
             // whenever the daemon might ask for that.
             harness: None,
+            // What the session's record says it ran: a Ratio harness is code, else chat.
+            mode: Some(match meta["harness"]["name"].as_str() {
+                Some(name) if name != "native" => imperium_protocol::methods::SessionMode::Code,
+                _ => imperium_protocol::methods::SessionMode::Chat,
+            }),
             reaches_further: self.session_reaches_further(id)
                 || meta["started_by"].is_object()
                 || meta["environment_id"]
@@ -711,7 +716,7 @@ impl DaemonState {
     }
 }
 
-/// Runs `work`, which blocks for a while, without holding a runtime worker thread still (the
+/// Runs `code`, which blocks for a while, without holding a runtime worker thread still (the
 /// archive and delete paths are called from async code as well as from plain threads).
 pub(super) fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current() {

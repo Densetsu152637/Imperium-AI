@@ -106,6 +106,12 @@ enum Command {
         /// line, `thinking… (10 seconds)`.
         #[arg(long)]
         show_thinking: bool,
+        /// The session's mode: `chat` runs the native loop; `code` runs your Ratio code harness
+        /// (`harness.select`, else `std:default`; needs `ratio.enabled`). Without it: chat in
+        /// Home, code in any other environment when `ratio.enabled` is on, else chat. Switch
+        /// later with `/mode chat` or `/mode code`.
+        #[arg(long, value_name = "MODE")]
+        mode: Option<imperium_protocol::methods::SessionMode>,
     },
     /// Manage sessions (also `sessions`).
     #[command(alias = "sessions")]
@@ -1121,6 +1127,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             subfolder,
             read_only,
             show_thinking,
+            mode,
         } => chat::run(
             env,
             project,
@@ -1130,6 +1137,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             subfolder,
             read_only,
             show_thinking,
+            mode,
         ),
         Command::Session { command } => match command {
             SessionCommand::List { archived } => session::list(archived),
