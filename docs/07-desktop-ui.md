@@ -457,8 +457,8 @@ shared package, and `index.css` imports them from `@imperium/ui`): `tokens.css` 
 shell, its navigation, menus and the floating lists of `Select`), `shell.css` (title bar, columns,
 panel headers, sheets, the panel editor, the connect screen), `sidebar.css`, `palette.css`,
 `session.css` (the session column, including the model picker in its footer), `settings.css`,
-`connectors.css`, `models.css`, `environments.css`, `panels.css` (the side panels), `tour.css`,
-`house-models.css`, `mods.css`, `primitives.css` (the shared components: small and icon-only
+`connectors.css`, `models.css`, `environments.css`, `panels.css` (the side panels; an import list of the parts in `styles/panels/`), `tour.css`,
+`house-models.css`, `mods.css`, `primitives.css` (an import list of the parts in `styles/primitives/`: the shared components: small and icon-only
 buttons, fields, the select trigger, switches, checkboxes, tabs, badges, chips, notices, empty and
 loading states, status dots) and `forced-colors.css`. The order matters: rules of equal specificity
 are decided by it, so `primitives.css` and `forced-colors.css` stay last, and a rule that must
