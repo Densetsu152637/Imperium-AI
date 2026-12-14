@@ -1,6 +1,8 @@
 // The Files panel: a file of the open session read-only, with line numbers, search and go to
-// line (CodeMirror, files/viewer.tsx). A search box over the session's files (`session.files`)
-// opens a file; `openAt` (files/openAt.ts) opens one at a line. The states are drawn in the
+// line (CodeMirror, files/viewer.tsx). The session's folders are a tree (files/treeView.tsx, listed
+// a folder at a time with `files.list`), and a search box over the session's files
+// (`session.files`) opens a file; `openAt` (files/openAt.ts) opens one at a line. Enter on a file in
+// the tree moves the keyboard to the viewer, and Escape in the viewer moves it back to the tree. The states are drawn in the
 // panel's own frame: no session, nothing open yet, reading, a read that failed, the daemon away,
 // and the file kinds (text, binary, image, an image too large to show). The panel's actions
 // (find, go to line, refresh, copy path) are its header's menu (files/menu.ts).
@@ -14,6 +16,7 @@ import { LoadingState } from "../components/LoadingState";
 import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
 import { cutNotice, formatBytes, markerNotice, parseQuickOpen, visibleName, type FileView } from "../files/content.ts";
 import type { FilesModel } from "../files/useFiles.ts";
+import { TreeView } from "../files/treeView.tsx";
 import { Viewer } from "../files/viewer.tsx";
 
 /** The most matches quick open lists. */
@@ -21,6 +24,8 @@ const QUICK_LIMIT = 50;
 
 export function FilesPanel({ model, onNewSession }: { model: FilesModel; onNewSession?: () => void }) {
   const input = useRef<HTMLInputElement>(null);
+  const tree = useRef<HTMLUListElement>(null);
+  const treeId = useId();
   if (model.sessionId === null) {
     return (
       <div className="files">
@@ -47,7 +52,21 @@ export function FilesPanel({ model, onNewSession }: { model: FilesModel; onNewSe
           {model.rootsError}
         </Notice>
       )}
-      <Body model={model} focusSearch={() => input.current?.focus()} />
+      {model.tree.rows.length > 0 && <TreeView tree={model.tree} openKey={model.openKey} onOpen={model.openFromTree} treeRef={tree} idBase={treeId} />}
+      <div
+        className="files-open"
+        onKeyDown={(event) => {
+          // Escape in the file's text (not in its search or go-to-line field) returns to the tree.
+          if (event.key !== "Escape" || event.defaultPrevented || !(event.target instanceof Element) || !event.target.closest(".cm-content")) return;
+          const row = tree.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]');
+          if (!row) return;
+          event.preventDefault();
+          event.stopPropagation();
+          row.focus();
+        }}
+      >
+        <Body model={model} focusSearch={() => input.current?.focus()} />
+      </div>
     </div>
   );
 }
@@ -60,7 +79,7 @@ function Body({ model, focusSearch }: { model: FilesModel; focusSearch: () => vo
         className="compact"
         icon={FileText}
         title="No file open"
-        body="Find a file by name to read it here."
+        body="Pick a file in the tree, or find one by name, to read it here."
         action={
           <button onClick={focusSearch} disabled={!model.connected}>
             Find a file

@@ -16,7 +16,7 @@ import { useEffect, useRef } from "react";
 import { clampPosition, MARKED_CHARS, markerLabel } from "./content.ts";
 
 /** What the panel's menu asks of the editor. */
-export type ViewerApi = { find(): void; goToLine(): void };
+export type ViewerApi = { find(): void; goToLine(): void; focus(): void };
 
 /** A line (and column) to bring into view and mark; `key` changes for each request, so asking for the same line again scrolls again. */
 export type ViewerTarget = { line?: number; column?: number; key: number };
@@ -94,7 +94,7 @@ export function Viewer({
     if (!host.current) return;
     const created = new EditorView({ parent: host.current, state: EditorState.create({ doc: first.current.text, extensions: baseExtensions(first.current.label, language.current) }) });
     view.current = created;
-    ready.current?.({ find: () => void openSearchPanel(created), goToLine: () => void gotoLine(created) });
+    ready.current?.({ find: () => void openSearchPanel(created), goToLine: () => void gotoLine(created), focus: () => created.focus() });
     return () => {
       ready.current?.(null);
       created.destroy();
