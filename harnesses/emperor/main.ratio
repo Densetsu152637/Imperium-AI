@@ -658,6 +658,9 @@ pub harness turn(turn: Turn) -> Reply
   // the latest list read, and the versions of its files that a review has read.
   var change_set: ChangeSet? = none
   var risks_told = false
+  // The closed-book guard (E3) covers only a turn with no plan and no tool call so far, and runs once.
+  var tool_free = true
+  var guarded = false
 
   loop {
     if steps >= max_steps {
@@ -672,6 +675,14 @@ pub harness turn(turn: Turn) -> Reply
     if list.is_empty(calls) {
       if list.any(context.pending(conv), _.kind is steering) {
         continue
+      }
+      // E3: a pure closed-book answer (no plan, no tool call this turn) is probed first; an
+      // answer the model could not give reliably becomes the cascade's answer, else "unknown".
+      let answer = if tool_free and not guarded and maybe.is_none(session.plan()) {
+        guarded = true
+        closed_book(turn.message, reply.text)
+      } else {
+        reply.text
       }
       // The end of the turn (`finish`): the final-diff gate reviews the turn's changes against the
       // plan's goal and checks, under the plan gate's stop rules, and acceptance-changing findings
@@ -715,8 +726,10 @@ pub harness turn(turn: Turn) -> Reply
       if again {
         continue
       }
-      break { text: with_risks(reply.text, all_risks(gate, diff_gate, list.len(edits) - reviewed_edits, whole < reviewed_edits, unseen, change_set)), status: ReplyStatus.done }
+      break { text: with_risks(answer, all_risks(gate, diff_gate, list.len(edits) - reviewed_edits, whole < reviewed_edits, unseen, change_set)), status: ReplyStatus.done }
     }
+
+    tool_free = false
 
     // Plan-gate rule 1-2: when the reply's update_plan changes the plan's shape (not only a step's
     // status) and the gate still reviews, only reads and update_plan run with it, and every other
@@ -913,6 +926,153 @@ fn review_report(conv: Conversation, report: Untrusted<Str>, briefs: [Untrusted<
   }
 }
 
+// ---- E3: the closed-book guard ----
+//
+// A turn with no plan and no tool call is a closed-book answer, and a small model states a wrong
+// one as confidently as a right one. Before such a reply stands, `think.needs_lookup` probes the
+// question closed-book (Ratio's defaults: 5 samples, spread above 0.5, or an abstention, needs a
+// lookup). When no lookup is needed the reply stands unchanged. Otherwise `model.cascade` asks the
+// session's model, then the environment's strong model, for an answer it can stand behind; if no
+// tier gives one, the reply is "unknown" with the reason, or E2's lookup when that exists
+// (`lookup_hook`). A model's own stated confidence never gates anything (lint W0201).
+
+/// The first line of every reply the guard refuses to stand behind.
+pub const UNKNOWN = "I can't answer that reliably without looking it up."
+
+/// The confidence a tier's answer needs, as `exp(mean logprob)` over its tokens (`model.cascade`'s
+/// `min_confidence`). The package's `closed_book_confidence` setting overrides it (a number from 0
+/// to 1). Ratio gives the cascade no default, so this one is Emperor's.
+pub const DEFAULT_MIN_CONFIDENCE = 0.7
+
+const CLOSED_BOOK = "Answer the question from what you know, in one or two plain sentences, and put the answer in the answer field. If you do not know, say so there."
+
+type Answer = { answer: Str }
+
+/// What one tier gave: the answer when it was accepted, and why it was or was not.
+type Tried = { accepted: Bool, answer: Untrusted<Str>, why: Untrusted<Str> }
+
+/// E2's hook: a lookup that replaces "unknown" once E2 lands. `none` means no lookup is available
+/// yet, so the guard answers "unknown". Not implemented here.
+fn lookup_hook(question: UserText) -> Untrusted<Str>? {
+  none
+}
+
+/// The threshold the package's `closed_book_confidence` setting names, when it is a number from
+/// 0 to 1, else the default.
+pub fn min_confidence() -> Float {
+  if let s = meta.setting("closed_book_confidence") {
+    if let v = text.parse_float(s) {
+      if v >= 0.0 and v <= 1.0 {
+        return v
+      }
+    }
+  }
+  DEFAULT_MIN_CONFIDENCE
+}
+
+/// An answer compared with another: whitespace trimmed, lower-cased, one trailing full stop or
+/// exclamation mark dropped.
+fn same_answer(a: Untrusted<Str>, b: Untrusted<Str>) -> Bool {
+  re.replace(r"[.!]+$", text.lower(text.trim(a)), "") == re.replace(r"[.!]+$", text.lower(text.trim(b)), "")
+}
+
+/// One more sample of the answer from a tier, warm so that samples can differ; none when the tier
+/// fails for any reason.
+@allow(model_guard)
+fn sampled(question: UserText, tier: ModelRef) -> Untrusted<Str>? {
+  if let Ok { value } = result(|| model.generate_as::<Answer>(prompt {
+    system CLOSED_BOOK
+    data question as "question"
+    format Answer
+  }, { model: tier, sampling: { temperature: 0.8 } })) {
+    return value.answer
+  }
+  none
+}
+
+/// Self-consistency, for a tier whose endpoint gives no logprobs: two samples must agree on the
+/// answer. `first` is a sample already taken. Two failed or differing samples are not accepted.
+@allow(model_guard)
+fn consistent(question: UserText, tier: ModelRef, first: Untrusted<Str>?) -> Tried {
+  var a = first
+  if maybe.is_none(a) {
+    a = sampled(question, tier)
+  }
+  let b = sampled(question, tier)
+  if let x = a {
+    if let y = b {
+      if same_answer(x, y) {
+        return { accepted: true, answer: x, why: "two samples agreed" }
+      }
+      return { accepted: false, answer: "", why: "two samples disagreed" }
+    }
+  }
+  { accepted: false, answer: "", why: "no second sample" }
+}
+
+/// One tier of the cascade (`model.cascade` over one tier, so a tier that fails closed, such as a
+/// secrecy denial or an unavailable model, is one that is not accepted and the next tier is tried,
+/// where a longer cascade would raise). Accepted on logprob confidence at `threshold`; on an
+/// endpoint with no logprobs, on two agreeing samples; with neither possible, not accepted.
+@allow(model_guard)
+fn try_tier(question: UserText, tier: ModelRef, threshold: Float) -> Tried {
+  match result(|| model.cascade::<Answer>(prompt {
+    system CLOSED_BOOK
+    data question as "question"
+    format Answer
+  }, [tier], min_confidence: threshold)) {
+    Ok { value } => {
+      let a = value.value.answer
+      if value.accepted {
+        { accepted: true, answer: a, why: "confident enough" }
+      } else if maybe.is_none(value.confidence) {
+        consistent(question, tier, a)
+      } else {
+        { accepted: false, answer: "", why: "its confidence {value.confidence ?? 0.0} was below {threshold}" }
+      }
+    },
+    Err { error } => {
+      if error.kind is Unsupported {
+        consistent(question, tier, none)
+      } else {
+        { accepted: false, answer: "", why: "it failed closed ({text.show(error.kind)})" }
+      }
+    },
+  }
+}
+
+/// The closed-book guard: the reply the turn gives to a question it answered with no plan and no
+/// tool call. `drafted` is the model's own reply, which stands when the probe finds no lookup
+/// needed.
+@allow(model_guard)
+pub fn closed_book(question: UserText, drafted: Untrusted<Str>) -> Untrusted<Str> {
+  eval.metric("emperor_closed_book_turns", 1.0)
+  let need = think.needs_lookup(question)
+  if not need.needed {
+    return drafted
+  }
+  eval.metric("emperor_lookups_needed", 1.0)
+  let threshold = min_confidence()
+  var reasons: [Untrusted<Str>] = ["the closed-book probe found {text.show(need.why)}"]
+  var n = 0
+  for tier in [ModelRef.session, model.route(tier: Tier.strong)] {
+    n += 1
+    if n > 1 {
+      eval.metric("emperor_cascade_escalations", 1.0)
+    }
+    let t = try_tier(question, tier, threshold)
+    if t.accepted {
+      return t.answer
+    }
+    reasons = list.push(reasons, "tier {n}: {t.why}")
+  }
+  if let found = lookup_hook(question) {
+    return found
+  }
+  eval.metric("emperor_unknowns", 1.0)
+  "{UNKNOWN} Reason: {text.join(reasons, "; ")}."
+}
+
 test "a plan change holds writes and lets reads run" {
   let args = json.encode({ path: "src/lib.rs" })
   assert(dispose("update_plan", args, true) is run, "the plan itself runs")
@@ -1006,4 +1166,95 @@ test "a status-only update holds nothing" {
   eval.script_tool("edit_file", [{ ok: true, text: "EDIT-RAN" }])
   let r = turn(session.turn())
   assert_eq(r.text, "THE-EDIT-RAN")
+}
+
+// E3, the closed-book guard. The testing host answers each model call with the next scripted
+// reply, so a test scripts the probe's five samples first, then each tier's call. Five different
+// answers are a spread above the probe's threshold whatever order they are taken in.
+
+const PARIS = r"""{"answer": "Paris"}"""
+const PARIS_DOT = r"""{"answer": "Paris."}"""
+const LYON = r"""{"answer": "Lyon"}"""
+
+fn script_agreeing_probe() -> () {
+  eval.script_model([{ text: "Paris" }, { text: "paris." }, { text: "Paris" }, { text: "PARIS" }, { text: "Paris" }])
+}
+
+fn script_split_probe() -> () {
+  eval.script_model([{ text: "Paris" }, { text: "Lyon" }, { text: "Nice" }, { text: "Lille" }, { text: "Metz" }])
+}
+
+/// A tier's reply with every token at `logprob`, so its confidence is `exp(logprob)`.
+fn script_tier(text: Str, logprob: Float) -> () {
+  eval.script_model([{ text: text, tokens: [{ token: text, logprob: logprob, top: [] }] }])
+}
+
+test "a probe that finds no lookup needed leaves the reply unchanged" {
+  script_agreeing_probe()
+  let out = closed_book(session.turn().message, "Paris is the capital of France.")
+  assert_eq(out, "Paris is the capital of France.")
+}
+
+test "a lookup is needed and the first tier is confident: its answer replaces the reply" {
+  script_split_probe()
+  script_tier(PARIS, 0.0)
+  assert_eq(closed_book(session.turn().message, "Lyon, I think."), "Paris")
+}
+
+test "a first tier that is not confident escalates to the strong tier" {
+  script_split_probe()
+  script_tier(LYON, -2.0)
+  script_tier(PARIS, 0.0)
+  assert_eq(closed_book(session.turn().message, "Lyon, I think."), "Paris")
+}
+
+test "every tier unconfident gives unknown with the reason" {
+  script_split_probe()
+  script_tier(LYON, -2.0)
+  script_tier(PARIS, -3.0)
+  let out = closed_book(session.turn().message, "Lyon, I think.")
+  assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
+  assert(text.contains(out, "tier 1: its confidence"), "and names tier 1's check")
+  assert(text.contains(out, "tier 2: its confidence"), "and tier 2's")
+}
+
+test "a tier that fails closed is not accepted and the next tier is tried" {
+  script_split_probe()
+  eval.script_model([{ error: ErrorKind.Denied { by: DeniedBy.secrecy } }])
+  script_tier(PARIS, 0.0)
+  assert_eq(closed_book(session.turn().message, "Lyon, I think."), "Paris")
+}
+
+test "every tier failing closed gives unknown, never an error" {
+  script_split_probe()
+  eval.script_model([{ error: ErrorKind.Denied { by: DeniedBy.secrecy } }, { error: ErrorKind.ModelFailed }])
+  let out = closed_book(session.turn().message, "Lyon, I think.")
+  assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
+  assert(text.contains(out, "it failed closed"), "and says the tiers failed closed")
+}
+
+test "with no logprobs, two agreeing samples are accepted" {
+  script_split_probe()
+  eval.script_model([{ text: PARIS }, { text: PARIS_DOT }])
+  assert_eq(closed_book(session.turn().message, "Lyon, I think."), "Paris")
+}
+
+test "with no logprobs, samples that differ are not accepted" {
+  script_split_probe()
+  eval.script_model([{ text: PARIS }, { text: LYON }, { text: PARIS }, { text: LYON }])
+  let out = closed_book(session.turn().message, "Lyon, I think.")
+  assert(text.starts_with(out, UNKNOWN), "the reply opens with the unknown line")
+  assert(text.contains(out, "two samples disagreed"), "and gives the check that failed")
+}
+
+test "the confidence threshold is the default without a setting" {
+  assert_eq(min_confidence(), DEFAULT_MIN_CONFIDENCE)
+}
+
+test "a closed-book turn with no plan and no tool call is guarded" {
+  eval.script_model([{ text: "Paris." }])
+  script_agreeing_probe()
+  let r = turn(session.turn())
+  assert(r.status is done, "the turn finishes")
+  assert_eq(r.text, "Paris.")
 }

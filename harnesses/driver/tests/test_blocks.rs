@@ -69,7 +69,7 @@ fn run_package(name: &str) -> (usize, Vec<(String, String, String)>) {
 #[test]
 fn every_package_test_block_passes() {
     let mut not_passed = Vec::new();
-    for (name, at_least) in [("consul", 20), ("emperor", 6), ("aedile", 9), ("apparitor", 6), ("quaestor", 8)] {
+    for (name, at_least) in [("consul", 20), ("emperor", 16), ("aedile", 9), ("apparitor", 6), ("quaestor", 8)] {
         let (ran, wrong) = run_package(name);
         assert!(ran >= at_least, "{name}: only {ran} tests ran");
         not_passed.extend(wrong);
