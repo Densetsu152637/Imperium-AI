@@ -1,7 +1,7 @@
 //! The test-scenario convention the cloud contract suite relies on.
 //!
 //! Some cases cannot happen on demand against a real service (a `429`, a mid-stream failure, a
-//! user approving a device code). So the contract suite (in the private Imperium-Cloud repository) asks for them with the request header
+//! user approving a device code). So the cloud contract suite (private Imperium-Cloud repository) asks for them with the request header
 //! `Imperium-Test-Scenario: <name>`, sent together with an `imk_test_` key.
 //!
 //! **A key prefix is not a gate.** The approve scenarios mint keys without the consent page or a

@@ -4,7 +4,8 @@
 //! full contract crate (`imperium-cloud-api`, with the async contract-test suite the real service
 //! is held to) lives in the private Imperium-Cloud repository (C1-MOVE), and the two keep the
 //! same wire format. The app's HTTP clients are in `imperium-models` (chat) and
-//! `imperium-core::cloud` (account, catalogue, sign-in); this crate holds no server logic. It
+//! `imperium-core::cloud` (account, catalogue, sign-in); this crate holds no service internals (no routing, ledger or provider adapters), only the
+//! public protocol rules such as OAuth form parsing, loopback-redirect checks and error status codes. It
 //! holds:
 //!
 //! - [`key`]: the `imk_live_` / `imk_test_` key format with its checksum, and a key type that

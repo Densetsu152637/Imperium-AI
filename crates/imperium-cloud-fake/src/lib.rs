@@ -13,7 +13,7 @@
 //!   bookkeeping).
 //!
 //! Failures and flow outcomes are scripted two ways: from a test, with the `script_*` methods of
-//! [`FakeCloud`], or per request with the `Imperium-Test-Scenario` header that the contract suite
+//! [`FakeCloud`], or per request with the `Imperium-Test-Scenario` header that the cloud contract suite
 //! sends with a test key (see `imperium_cloud_client::scenario`). The fake records every request
 //! (method, path, query, headers with the `Authorization` value redacted, body, status) so tests
 //! can assert on them.
