@@ -1098,3 +1098,53 @@ async fn locate_refuses_a_path_outside_the_roots_before_touching_the_file_system
         );
     }
 }
+
+/// A name made only of dots and spaces, or ending in a dot or space, is refused by `locate` as by
+/// every other `files.*` method: Windows could read `.. ` or `...` as `..`.
+#[tokio::test]
+async fn locate_refuses_names_of_dots_and_spaces() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, first) = folder();
+    fs::create_dir_all(first.join("src")).unwrap();
+    fs::write(first.join("src/a.rs"), "").unwrap();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(
+            &first.display().to_string(),
+            None,
+            SessionOptions::default(),
+        )
+        .unwrap();
+    let session = session.id().to_string();
+    let absolute = first
+        .join("src")
+        .join(".. ")
+        .join("a.rs")
+        .display()
+        .to_string();
+    for crafted in [
+        "src/.. /a.rs",
+        "src/... /a.rs",
+        "src/./. /a.rs",
+        "src./a.rs",
+        "src/a.rs ",
+        "src/a.rs.",
+        absolute.as_str(),
+    ] {
+        let message = daemon
+            .files_locate(locate(&session, crafted))
+            .await
+            .expect_err(crafted)
+            .to_string();
+        assert!(
+            message.contains("dots and spaces") || message.contains("ends in a dot or a space"),
+            "{crafted}: {message}"
+        );
+    }
+    assert!(
+        daemon
+            .files_locate(locate(&session, "src/a.rs"))
+            .await
+            .is_ok()
+    );
+}

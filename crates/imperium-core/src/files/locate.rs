@@ -88,6 +88,18 @@ pub(super) fn locate(
         )));
     }
     let given_path = Path::new(given);
+    // The names as given, by the same rules as every `files.*` path: none made only of dots and
+    // spaces or ending in one, which Windows could read as `..` or another name, and no device.
+    for component in given_path.components() {
+        if let Component::Normal(name) = component {
+            let name = name
+                .to_str()
+                .ok_or_else(|| FilesError::BadPath("the path is not valid text".to_owned()))?;
+            if let Some(why) = names::name_problem(name) {
+                return Err(FilesError::BadPath(format!("{given:?} {why}")));
+            }
+        }
+    }
     let absolute = if given_path.is_absolute() {
         given_path.to_path_buf()
     } else {

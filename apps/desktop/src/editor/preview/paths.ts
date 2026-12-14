@@ -36,6 +36,8 @@ function targetParts(target: string): { ok: true; parts: string[] } | { ok: fals
   if (/[\u0000-\u001f\u007f]/.test(decoded)) return { ok: false, reason: "The path holds a control character." };
   const parts = decoded.split("/").filter((part) => part !== "" && part !== ".");
   if (parts.some((part) => part.includes(":"))) return { ok: false, reason: "A drive or stream name in a path is not followed." };
+  // Windows drops trailing dots and spaces, so `.. `, `...` or `a.` may not name what they say.
+  if (parts.some((part) => part !== ".." && /[. ]$/.test(part))) return { ok: false, reason: "A name that ends in a dot or a space is not followed." };
   return { ok: true, parts };
 }
 

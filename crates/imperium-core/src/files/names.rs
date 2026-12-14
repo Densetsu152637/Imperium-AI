@@ -28,20 +28,32 @@ pub(super) fn components(path: &str) -> Result<Vec<&str>, FilesError> {
             "" | "." => {}
             ".." => return refuse("leaves the root with .."),
             _ => {
-                // Windows drops trailing dots and spaces from a name, so `nul.` is `nul` and
-                // `.. ` or `...` could stand for something else than they say.
-                let trimmed = name.trim_end_matches(['.', ' ']);
-                if trimmed.is_empty() {
-                    return refuse("holds a name made only of dots and spaces");
-                }
-                if is_device(trimmed) {
-                    return refuse("names a Windows device");
+                if let Some(why) = name_problem(name) {
+                    return refuse(why);
                 }
                 names.push(name);
             }
         }
     }
     Ok(names)
+}
+
+/// Why one name (not `.` or `..`) is refused, if it is. Windows drops trailing dots and spaces
+/// from a name, so `nul.` is `nul`, `.. ` or `...` could stand for `..`, and `a.` is not the name
+/// it says: a name made only of dots and spaces, or ending in a dot or space, is refused, as is a
+/// device name. `files.locate` checks every name of an absolute path with this too.
+pub(super) fn name_problem(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return Some("holds a name made only of dots and spaces");
+    }
+    if trimmed.len() != name.len() {
+        return Some("holds a name that ends in a dot or a space");
+    }
+    if is_device(trimmed) {
+        return Some("names a Windows device");
+    }
+    None
 }
 
 /// Whether `name` (without trailing dots and spaces) is one of Windows' reserved device names,
@@ -109,6 +121,9 @@ mod tests {
             "...",
             ". ",
             "a/.. ",
+            "a.",
+            "a /b",
+            "dir./x",
             "a\0b",
         ] {
             assert!(components(path).is_err(), "{path:?} should be refused");

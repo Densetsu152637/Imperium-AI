@@ -107,6 +107,13 @@ test("a link outside the file's root is text and never reaches Imperium Core", (
   assert.equal(drive.kind, "blocked");
   assert.match(drive.kind === "blocked" ? drive.reason : "", /drive/);
   assert.equal(resolveInRoot("docs/a.md", "notes.md:stream").ok, false);
+  // Names of dots and spaces, or ending in one, which Windows could read as `..` or another name.
+  for (const odd of [".. /x.md", "... /x.md", ". /x.md", "...", "docs./x.md", "x.md.", "x.md ", "a%20/x.md"]) {
+    assert.equal(resolveInRoot("docs/a.md", odd).ok, false, odd);
+    // (A link's address is trimmed at its ends first, as the URL parser does.)
+    if (!odd.endsWith(" ")) assert.equal(previewLink(at("docs/a.md"), odd, UNC_ROOTS).kind, "blocked", odd);
+  }
+  assert.equal(resolveInRoot("docs/a.md", "../x.md").ok, true);
   // Inside the root it opens the file; anchors and web addresses keep their kinds.
   assert.deepEqual(previewLink(at("docs/a.md"), "../README.md#top"), { kind: "file", path: "README.md" });
   assert.deepEqual(previewLink(at("docs/a.md"), "#setup"), { kind: "anchor", fragment: "setup" });
