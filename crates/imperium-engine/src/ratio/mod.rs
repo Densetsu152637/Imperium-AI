@@ -27,7 +27,7 @@
 //! awaits it.
 
 // The host this module is written for (Ratio chapter 10, "Versions").
-const _: () = assert!(::ratio::HOST_API_VERSION == 4);
+const _: () = assert!(::ratio::HOST_API_VERSION == 5);
 
 mod approvals;
 mod conv;
@@ -1218,6 +1218,8 @@ impl Collected {
                     .collect()
             }),
             finish: self.end.finish,
+            // Imperium offers a model no Ratio tools yet, so a reply carries no calls.
+            tool_calls: Vec::new(),
             // Claimed only for a request with a schema, and only as the client reported it.
             constrained: self.enforced.filter(|_| schema_asked).map(|e| match e {
                 Enforced::Native => ::ratio::host::Mechanism::Native,

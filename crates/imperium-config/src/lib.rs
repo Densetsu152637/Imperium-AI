@@ -26,6 +26,7 @@ mod permissions;
 mod registry;
 mod secret_owners;
 mod secrets;
+mod secrets_bounded;
 mod secrets_dir;
 mod secrets_file;
 mod settings;
@@ -81,6 +82,7 @@ pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
     SecretStore, UnavailableSecrets, Unguarded, delete_secret, load_secret, store_secret,
 };
+pub use secrets_bounded::{BoundedSecrets, KEYCHAIN_CALL_TIMEOUT, KEYCHAIN_RETRY_AFTER};
 pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{
     AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,
@@ -106,5 +108,8 @@ pub use settings::{
     WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
 };
-pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};
+pub use settings::{
+    GITHUB_TOKEN_SECRET, GithubTokenSource, REMOTE_TOKEN_SECRET, RemoteSettings, RemoteTlsInfo,
+    RemoteTlsSettings, SecretsSettings, SecretsStore,
+};
 pub use settings::{SuggestionCandidate, check_llama_server, default_suggestions, is_local_spec};

@@ -1511,7 +1511,7 @@ impl DaemonState {
                 }
                 notices.extend(selection.notices.iter().cloned());
                 let harness = self
-                    .session_harness(id, journal, &selection, settings, local)
+                    .session_harness(notices, id, journal, &selection, settings, local)
                     .map_err(CreateError::Harness)?;
                 Ok(Some((
                     Some(Arc::new(harness)),

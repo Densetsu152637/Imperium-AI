@@ -247,6 +247,7 @@ fn chat_request() -> RatioChat {
         require_schema: false,
         attempt: 0,
         secret: false,
+        tools: None,
     }
 }
 

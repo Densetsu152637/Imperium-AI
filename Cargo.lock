@@ -5554,8 +5554,8 @@ checksum = "a611d15b50743feb4c76b7d03edcb0e64f399c26961e4efe6975bc398be6aa3d"
 
 [[package]]
 name = "ratio-check"
-version = "0.6.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
+version = "0.7.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.7.0#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
 dependencies = [
  "ratio-names",
  "ratio-syntax",
@@ -5563,8 +5563,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-eval"
-version = "0.6.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
+version = "0.7.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.7.0#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
 dependencies = [
  "ratio-check",
  "ratio-ir",
@@ -5572,8 +5572,8 @@ dependencies = [
 
 [[package]]
 name = "ratio-ir"
-version = "0.6.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
+version = "0.7.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.7.0#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
 dependencies = [
  "ratio-check",
  "ratio-names",
@@ -5582,28 +5582,39 @@ dependencies = [
 
 [[package]]
 name = "ratio-lang"
-version = "0.6.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
+version = "0.7.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.7.0#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
 dependencies = [
  "ratio-check",
  "ratio-eval",
  "ratio-ir",
+ "ratio-lint",
+ "ratio-names",
+ "ratio-syntax",
+]
+
+[[package]]
+name = "ratio-lint"
+version = "0.7.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.7.0#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
+dependencies = [
+ "ratio-check",
  "ratio-names",
  "ratio-syntax",
 ]
 
 [[package]]
 name = "ratio-names"
-version = "0.6.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
+version = "0.7.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.7.0#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
 dependencies = [
  "ratio-syntax",
 ]
 
 [[package]]
 name = "ratio-syntax"
-version = "0.6.0"
-source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.6.0#739738f45422291da888d4b85afc8b3a19a6374f"
+version = "0.7.0"
+source = "git+https://github.com/Densetsu152637/Ratio?tag=v0.7.0#df01b4f11ffcaea589ad97bd30c70cf0d5b5c973"
 
 [[package]]
 name = "raw-window-handle"

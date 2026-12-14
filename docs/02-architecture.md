@@ -230,6 +230,45 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
     host, and nothing is started there) and forwards `<folder>/daemon.sock`; the folder must be
     absolute and free of quotes and control characters. The SSH account must be the socket's
     user, since the socket stays 0600.
+- <a id="remote-tls-listener"></a>**Remote TLS listener (implemented, server package stage 5):**
+  off unless `remote.tls.listen` (`ip:port`) is set; every `remote.tls.*` key is read only from
+  the user's own `config.toml` and the environment. A non-loopback address also needs
+  `remote.tls.allow_non_loopback = true`. It serves the same JSON-RPC as the loopback WebSocket,
+  on `/rpc` only, over TLS 1.3 only (rustls, ALPN `http/1.1`, no client certificates); TLS 1.2
+  and plain HTTP fail the handshake.
+  - Token: the secret `remote.tls.token_secret` (default `imperium-remote-token`; the
+    directory store on a server, the user's secret store elsewhere), at least 32 bytes of
+    visible ASCII (for example `openssl rand -base64 32`), separate
+    from the per-launch local token. Without it, or with a shorter one, the listener stays off and
+    the daemon logs why (naming the secret, never its value). Once TLS is up the token
+    (`Authorization: Bearer <token>`, or the subprotocol `imperium.token.<token>`) is the first
+    thing checked, in constant time, before any failure counter and before any WebSocket frame;
+    any path but `/rpc` is 404 after it and 401 before it. One request per connection.
+  - Certificate: the operator's PEM chain and key from `remote.tls.cert_secret` and
+    `remote.tls.key_secret` (both or neither: one alone keeps the listener off), else a P-256 key
+    and self-signed certificate made under `<data>/tls/` (key mode 0600, or a protected DACL on
+    Windows), kept across restarts and renewed with the same key. A key file that other users
+    can read, or that is not a plain file, keeps the listener off on every OS: on Unix any group
+    or other mode bit, on Windows any DACL entry allowing someone other than the user, SYSTEM or
+    the Administrators. This covers the kept generated key and, when secrets are a folder of
+    files (`secrets.store = "directory"`), the operator's key secret file; other secrets keep
+    the directory store's one-time warning. The pin is
+    `sha256/<base64>` of the certificate's SubjectPublicKeyInfo; the daemon writes the address
+    and pin to `<data>/tls/listener.json`, which `imperium server info` prints; each start
+    removes it first, so a listener that is off shows none. The port is hidden from sandboxed
+    commands whatever the address.
+  - Admission (`remote_tls::admission`, a pure state machine): at most 16 new handshakes a
+    second per address and 64 overall, the excess waiting in a queue of 64 (2 s each, the oldest
+    dropped when full); at most 32 unauthenticated connections, each closed if TLS and the
+    upgrade are not done in 10 s, a newcomer evicting a random one when full; after 5 failures a
+    minute from an address each further 401 is delayed (1 s, doubling, up to 30 s) in a tarpit of
+    16 (the oldest closed unanswered when full), so delayed 401s never hold pre-auth slots; 64
+    connections in all, 16 of them only for authenticated ones. A correct token is never
+    delayed. Under a flood of 100 connections a second from the owner's own address an attempt
+    gets in with probability at least 0.15 (`AdmissionParams::owner_survival`), so a client
+    retrying with back-off gets in within 30 attempts more than 99 % of the time.
+  - A connection here has no peer process: the calls taken only from the local socket stay
+    refused, and on a server the desktop-only ones answer `-32010`.
 - **Event subscriptions (implemented):** a new connection receives every notification it may,
   as before. `events.subscribe` with `topics` narrows it to those topics (a notification method
   such as `session.event`, a prefix such as `session.*`, or `*` for everything again) and

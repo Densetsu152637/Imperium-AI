@@ -1111,6 +1111,64 @@ socket_dir = \"/run/imperium\"
         );
     }
 
+    /// The remote TLS listener is configured only by the user's own `config.toml` and the
+    /// environment: the app settings file and a process an agent started cannot turn it on or
+    /// name its token.
+    #[test]
+    fn the_remote_listener_is_configured_only_by_the_user_file_and_the_environment() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let planted = "[remote.tls]
+listen = \"0.0.0.0:7443\"
+allow_non_loopback = true
+token_secret = \"planted\"
+";
+        std::fs::write(paths.app_models_file(), planted).unwrap();
+        let config = load(&paths, None, owned(&[])).unwrap();
+        let settings = config.settings().unwrap();
+        assert_eq!(settings.remote.tls, crate::RemoteTlsSettings::default());
+        assert!(
+            config
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("remote.tls")),
+            "{:?}",
+            config.warnings()
+        );
+
+        // A process the daemon started for an agent carries the spawn mark: its variables are
+        // ignored for the listener.
+        let spawned = load(
+            &paths,
+            None,
+            owned(&[
+                ("IMPERIUM_SPAWNED_BY_DAEMON", "1"),
+                ("IMPERIUM_REMOTE__TLS__LISTEN", "0.0.0.0:7443"),
+            ]),
+        )
+        .unwrap()
+        .settings()
+        .unwrap();
+        assert_eq!(spawned.remote.tls.listen, None);
+
+        std::fs::write(paths.user_config_file(), planted).unwrap();
+        let settings = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
+        assert_eq!(settings.remote.tls.listen.as_deref(), Some("0.0.0.0:7443"));
+        assert!(settings.remote.tls.allow_non_loopback);
+        let from_env = load(
+            &paths,
+            None,
+            owned(&[("IMPERIUM_REMOTE__TLS__LISTEN", "127.0.0.1:7443")]),
+        )
+        .unwrap()
+        .settings()
+        .unwrap();
+        assert_eq!(
+            from_env.remote.tls.listen.as_deref(),
+            Some("127.0.0.1:7443")
+        );
+    }
+
     fn owned(env: &[(&str, &str)]) -> Vec<(String, String)> {
         env.iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))

@@ -309,12 +309,12 @@ textarea.field {
 }
 
 .field:disabled {
-  opacity: 0.6;
+  opacity: var(--opacity-disabled);
 }
 
 .field::placeholder {
   color: var(--muted);
-  opacity: 0.75;
+  opacity: var(--opacity-rest);
 }
 
 /* A search box with a magnifier inside its left edge. */
@@ -448,7 +448,7 @@ button.select.open .select-chevron {
 
 .status-dot {
   flex: none;
-  opacity: 0.5;
+  opacity: var(--opacity-disabled);
   width: 0.45rem;
   height: 0.45rem;
   border-radius: var(--radius-full);
@@ -575,7 +575,7 @@ input[type="checkbox"]:indeterminate::after {
 }
 
 input[type="checkbox"]:disabled {
-  opacity: 0.5;
+  opacity: var(--opacity-disabled);
   cursor: default;
 }
 
