@@ -559,14 +559,20 @@ pub(crate) fn act_on_hunk(
             };
             set_base(state, &params.session_id, &context, index, repo, &files)?;
         }
-        ReviewAction::Reject => match result {
-            Some(entry) => {
-                write_file(&repo.top, path, &entry)?;
+        ReviewAction::Reject => {
+            // The file's lock is held while it is rewritten, as every writer's is.
+            let _lock = imperium_tools::file_locks::key_for(&repo.top.join(path))
+                .ok()
+                .map(|key| imperium_tools::file_locks::lock_many_blocking(&[key]));
+            match result {
+                Some(entry) => {
+                    write_file(&repo.top, path, &entry)?;
+                }
+                None => {
+                    remove_file(&repo.top, path)?;
+                }
             }
-            None => {
-                remove_file(&repo.top, path)?;
-            }
-        },
+        }
     }
     // The file as it now is.
     let after = context_after(state, &params.session_id, context.since, &repo.top)?;
