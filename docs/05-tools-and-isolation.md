@@ -1580,8 +1580,15 @@ scope** of the harness frame that makes the call.
    and events, then the tool in the session's isolation tier. A headless run's command is
    refused while no throwaway sandbox is available, as a model's is.
 
-Tests run each permission path twice in the same session, once as a model's call and once as
-the harness's, and require the same result, events and permission requests.
+A model's calls a harness dispatches (`tools.dispatch`, `tools.dispatch_all`) pass the same
+checks. A tool outside the session's own set (one the profile removed, an unknown name) skips
+the frame's refusal and goes to the agent, which refuses it as the native loop does, so the
+model sees the same refusal either way.
+
+Tests run each permission path in the same session as a model's call in the native loop, as
+the harness's own call and as a model's call the harness dispatches, and require the same
+result, events and permission requests (also for capped turns, a tool the profile removed and
+the session's isolation tier).
 
 ### Git rules (implemented)
 

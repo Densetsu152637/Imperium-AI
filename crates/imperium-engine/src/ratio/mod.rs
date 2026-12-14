@@ -21,6 +21,11 @@
 //! `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render function is in
 //! the pin.
 //!
+//! Stage 3 dispatches tool calls through the agent's own path (`gate.rs`): a program's own
+//! (`tools.call_tool`, `tools.mcp_call`) and, on host API 5, a model's on a conversation
+//! (`model.chat` offers the agent's tools and returns the model's calls; `tools.dispatch`,
+//! `tools.dispatch_all` and `tools.refuse` answer them, each result paired with its call).
+//!
 //! **Executors.** Ratio polls host futures from its own scheduler, with no tokio context, so
 //! every asynchronous call runs as a task on Imperium's runtime and the returned future only
 //! awaits it.
@@ -279,11 +284,10 @@ fn labelled_args(args: &[(Arc<str>, Value)]) -> bool {
     args.iter().any(|(_, v)| !v.scan().is_empty())
 }
 
-/// What stage 1 answers for a tool call: tools run only with dispatch.
+/// What a host without a dispatcher answers for a tool call: nothing could run it.
 fn no_tools(tool: &str) -> HostError {
     HostError::unsupported(format!(
-        "`{tool}`: a Ratio program's tool calls run only with dispatch (RatioHost stage 3); no \
-         tool runs before then"
+        "`{tool}`: this session runs no Ratio program's tool calls (it has no dispatcher)"
     ))
 }
 

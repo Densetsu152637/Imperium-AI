@@ -4,8 +4,8 @@
 //!
 //! Stage 1b runs the root agent of an evaluation session (`imperium run --headless --harness`):
 //! one model, the run's own endpoint, which the names a program uses (`princeps`, `default`)
-//! resolve to through the run's aliases; no tools (`call_tool` answers `Unsupported` until
-//! stage 3).
+//! resolve to through the run's aliases. Stage 3 gives it the agent's tools: its calls, and
+//! its model's, are dispatched through the agent's own path.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};

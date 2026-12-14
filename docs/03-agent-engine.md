@@ -1532,8 +1532,9 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   A `--model-alias` to another model of the run's endpoint is priced from that model's own card,
   which holds no prices (the run's `--price-in` and `--price-out` are the run's own model's): its
   calls add no cost to the ledger or to `model_call_completed`, and a cost ceiling refuses it.
-- **Not yet.** `--print-prompt --harness emperor` waits for a Ratio release that finds an entry
-  by package (Emperor is refused until then).
+- **Entries by package.** A package's `@turn` entry is found in its own modules, so Emperor's
+  `main.ratio::turn` runs as Emperor's although the Consul it imports has an item of the same
+  module path and name (Ratio 0.7.0, `Prepared::find_in`).
 - **Read-only methods.** `harnesses.list` (packages with source, hash, whether it runs or is
   replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).
@@ -1583,9 +1584,12 @@ and what it writes and makes belongs to that frame.
   steers or queues a message to is labelled too, and so is a retry of its task. Every client of
   the daemon's RPC counts as the user, including a mod page holding the loopback token: its
   `session.search` sees labelled chunks as the user's own search does.
-- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
-  the reply text of the main conversation to the client as `text_delta`, and adds the reply to
-  the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past
+- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, with
+  the tools it offers ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)),
+  streams the reply text of the main conversation to the client as `text_delta`, and adds the
+  reply, with the tool calls the model made, to the conversation when it is handed to the
+  program. A conversation with an unanswered tool call refuses the next `model.chat`
+  (`Invalid`). A call that is cut (cancelled, dropped, past
   its deadline, failed) adds nothing. On the main conversation, steering and background notices
   that waited are taken in only once the call's checks have passed.
   Deadlines are request timeouts: a call past its deadline is cut at the deadline.
@@ -1606,33 +1610,55 @@ and what it writes and makes belongs to that frame.
 
 ## Ratio harness tool calls (implemented in part)
 
-A harness's own tool calls (`tools.call_tool(name, arguments)` and `tools.mcp_call`) are
-dispatched through the agent whose turn the harness runs, exactly as the native loop runs a
-model's call ([permissions](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)).
-The turn serves them between the harness's steps: each call goes to the agent, which runs it
-through `run_tool` and hands back the text the model would be shown and how the call ended. The
-call has the same `tool_started` and `tool_finished` events and permission requests a model's
-call has.
+A harness's tool calls are dispatched through the agent whose turn the harness runs, exactly as
+the native loop runs a model's call
+([permissions](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)): the
+program's own calls (`tools.call_tool(name, arguments)` and `tools.mcp_call`) and the calls a
+model made on a conversation (`tools.dispatch`, `tools.dispatch_all`). The turn serves them
+between the harness's steps: each call goes to the agent, which runs it through `run_tool` and
+hands back the text the model would be shown and how the call ended. The call has the same
+`tool_started` and `tool_finished` events and permission requests a model's call has, under the
+model's own call id.
 
 - **The session frame's tools** are the agent's tool universe at that moment (after its profile
-  and a variant's edits); a call to any other tool is refused (`Denied { by: attenuation }`).
-- **Outcomes.** A call that ran and succeeded returns `{ call_id, name, text }`; one that failed
-  raises `ToolFailed` with the tool's message; one refused before it ran raises `Denied { by }`
-  with the refusal's kind (`rule`, `mode`, `floor`, `user`, `profile`, `hook` for a
-  `tool.before` hook's block, `attenuation`, `secrecy`).
+  and a variant's edits). A program's own call to any other tool is refused
+  (`Denied { by: attenuation }`).
+- **Tools offered.** `model.chat` offers the model the specs of the agent's tools that the frame's
+  tool set (from Imperium's record of the frame) allows, met with the call's `tools` argument
+  when it gives one; `model.chat_as` offers none. The reply's tool calls are handed to the
+  program in the model's order, labelled as the reply is, and join the conversation with it,
+  pending until each is answered. A reply with an empty or repeated call id, arguments that are
+  not JSON or more than 1,024 calls fails the call (`ModelFailed`) and joins nothing.
+- **A model's calls.** `tools.dispatch` and `tools.dispatch_all` take only calls pending on the
+  conversation (any other is `Invalid`). Each is run in order, under its own class, and its
+  result is appended to the conversation as a `tool` message paired with the call by id, then
+  returned as a `ToolResult` with its outcome: `ok`, `failed`, `denied { by }` or
+  `blocked { hook }`. A tool the frame narrowed away (in the session's set, not the frame's) is
+  refused before the agent sees it (`attenuation`), and one with labelled arguments too
+  (`secrecy`); a tool outside the session's own set goes to the agent, which refuses it as the
+  native loop refuses a model's call to it (a tool the profile removed, an unknown name).
+  `tools.refuse` answers a pending call without running it: the model is shown
+  `Not run: <reason>`, the program gets `refused { reason }`.
+- **Outcomes of a program's own call.** One that ran and succeeded returns
+  `{ call_id, name, text }`; one that failed raises `ToolFailed` with the tool's message; one
+  refused before it ran raises `Denied { by }` with the refusal's kind (`rule`, `mode`, `floor`,
+  `user`, `profile`, `hook` for a `tool.before` hook's block, `attenuation`, `secrecy`).
 - **Cancellation** follows Imperium's class table (reads `abort`, web reads remote `abort`,
   browser tools drained within 120 s, every other tool drained within an hour). A call cancelled
   while it waits for an approval is withdrawn: its request is taken back from the session's
   broker, a later answer is refused as expired, and the call never runs. A started `abort` call
   is dropped; a started `drain` call runs to its end, deadline or bound, and its result is
-  discarded. After `session.control stop` every call drains.
-- **Not yet.** A model's calls on a conversation (`tools.dispatch`, `tools.dispatch_all`,
-  `tools.refuse`) answer `Unsupported`, and `model.chat` offers the model no tools: the pinned
-  Ratio (host API 4) has no way for a host to hand a program the tool calls a model made or to
-  build a `ToolResult`'s outcome. The typed tool built-ins (`tools.read_file` and the rest)
+  discarded. After `session.control stop` every call drains. A cancelled or timed-out dispatch
+  keeps the results already appended.
+- **Session facts.** `session.info` answers the session id, its folders, the model, the turn's
+  index and `agents.max_steps`, and `session.plan` the agent's latest plan. Ratio gives a host
+  no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
+  names as text, `effort` is none, and `context.pending` reports nothing pending (steering that
+  arrives while the model writes its last reply joins at the next turn's first safe point).
+- **Not yet.** The typed tool built-ins (`tools.read_file`, `tools.run_command` and the rest)
   answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
-  by name meanwhile. Emperor, which dispatches its model's calls, therefore cannot yet run its
-  loop headless.
+  by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it
+  (Aedile) cannot run yet.
 
 ## Running evals through the harness (implemented)
 

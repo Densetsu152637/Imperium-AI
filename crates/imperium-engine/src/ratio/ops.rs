@@ -1,8 +1,9 @@
 //! The engine operations a Ratio program makes (`Host::operate`), by family. Stage 1 answers every operation in Consul's prepared program: the main
 //! conversation (`context.main`, `context.append_turn`, `context.append_assistant`), the run
 //! (`eval.task`, `eval.label`, `eval.metric`, `eval.is_headless`), `tools.has`, `model.window`
-//! and `meta.setting`. Any other built-in is `Unsupported`, naming it. Tool calls are not
-//! operations: they reach `call_tool`, which answers `Unsupported` until stage 3.
+//! and `meta.setting`; stage 3 adds `tools.refuse`, `session.info`, `session.plan` and
+//! `context.pending`. Any other built-in is `Unsupported`, naming it. Tool calls are not
+//! operations: they reach `call_tool` (`gate.rs`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
