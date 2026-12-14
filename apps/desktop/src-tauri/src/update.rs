@@ -594,7 +594,7 @@ async fn find<R: Runtime>(
     let Some(feed) = release.asset("latest.json") else {
         return Ok(Feed::Empty);
     };
-    let update = app
+    let checked = app
         .updater_builder()
         .endpoints(vec![feed.url.clone()])
         .and_then(|builder| builder.header("Accept", "application/octet-stream"))
@@ -607,8 +607,15 @@ async fn find<R: Runtime>(
         .and_then(|builder| builder.build())
         .map_err(|error| error.to_string())?
         .check()
-        .await
-        .map_err(|error| format!("Checking for updates failed: {error}"))?;
+        .await;
+    let update = match checked {
+        Ok(update) => update,
+        // The feed has no build for this platform: each OS joins an experimental release once
+        // its own build passed CI, so it may not have arrived yet, and Intel Macs get no
+        // experimental build at all. Stay on the installed build.
+        Err(tauri_plugin_updater::Error::TargetNotFound(_)) => return Ok(Feed::Current),
+        Err(error) => return Err(format!("Checking for updates failed: {error}")),
+    };
     let Some(mut update) = update else {
         return Ok(Feed::Current);
     };
