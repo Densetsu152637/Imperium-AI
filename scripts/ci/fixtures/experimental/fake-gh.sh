@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # A fake of experimental-gh.sh for test-experimental-publish.sh: the same functions over a
-# directory ($FAKE_GH) instead of GitHub. Creating a tag and publishing a release are atomic
+# directory ($FAKE_GH) instead of GitHub. It sources the real library and replaces only its
+# GitHub calls, so the real upload and download loops (xgh_upload, xgh_download) are what runs. Creating a tag and publishing a release are atomic
 # (mkdir), as on GitHub, so concurrent publishers race for real. Every upload is logged in order.
 #   $FAKE_GH/refs/<tag>/sha                       tags
 #   $FAKE_GH/rel/<id>/{tag,draft,created,body}    releases, assets in rel/<id>/assets/
 #   $FAKE_GH/pub/<tag>/id                         the tag's published release
 #   $FAKE_GH/log                                  `upload <id> <name>`, `publish <id>`, ...
 # Hooks: $FAKE_GH/conflict-once (file) makes the next publish find another release published
-# first.
+# first; $FAKE_GH/fail-upload (holding a file name) makes every upload of that file fail.
+
+# shellcheck source=scripts/ci/experimental-gh.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../experimental-gh.sh"
 
 _fake_log() { echo "$*" >> "$FAKE_GH/log"; }
 
@@ -91,21 +95,19 @@ xgh_delete_release() { rm -rf "${FAKE_GH:?}/rel/$1"; _fake_log "delete $1"; }
 
 xgh_assets() { ls "$FAKE_GH/rel/$1/assets"; }
 
-xgh_upload() {
-  local id="$1" file
-  shift
-  for file in "$@"; do
-    cp "$file" "$FAKE_GH/rel/$id/assets/.$(basename "$file").tmp"
-    mv "$FAKE_GH/rel/$id/assets/.$(basename "$file").tmp" "$FAKE_GH/rel/$id/assets/$(basename "$file")"
-    _fake_log "upload $id $(basename "$file")"
-  done
+_xgh_put() {
+  local name
+  name="$(basename "$2")"
+  if [ "$(cat "$FAKE_GH/fail-upload" 2> /dev/null)" = "$name" ]; then
+    _fake_log "failed-upload $1 $name"
+    return 1
+  fi
+  cp "$2" "$FAKE_GH/rel/$1/assets/.$name.tmp"
+  mv "$FAKE_GH/rel/$1/assets/.$name.tmp" "$FAKE_GH/rel/$1/assets/$name"
+  _fake_log "upload $1 $name"
 }
 
-xgh_download() {
-  local id="$1" dir="$2" name
-  shift 2
-  for name in "$@"; do cp "$FAKE_GH/rel/$id/assets/$name" "$dir/$name" || return 1; done
-}
+_xgh_get() { cp "$FAKE_GH/rel/$1/assets/$3" "$2/$3"; }
 
 xgh_body_get() { cat "$FAKE_GH/rel/$1/body"; }
 xgh_body_set() { cp "$2" "$FAKE_GH/rel/$1/body"; }

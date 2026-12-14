@@ -104,6 +104,23 @@ check "verdict: detect done but its dependants not yet created waits" "linux wai
       jobs: [{name: "detect", status: "completed", conclusion: "success"}]}' |
     bash scripts/ci/ci-os-verdict.sh | tr '\n' ';')"
 
+check "verdict: an empty job list allows no early pass" "linux wait;windows wait;macos wait;" \
+  "$(EXPECTED='[]' verdict in_progress)"
+no_detect="$(jq '[.[] | select(. != "detect")]' <<< "$expected_json")"
+check "verdict: a job list without detect allows no early pass" "linux wait;windows wait;macos wait;" \
+  "$(EXPECTED="$no_detect" verdict in_progress)"
+
+# The early pass holds only while no CI job other than the aggregates needs a job besides
+# `detect`, including the jobs of a called workflow (presence-e2e.yml).
+graph="$(awk '
+  /^jobs:/ { in_jobs = 1; next }
+  in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { key = $1; sub(/:$/, "", key) }
+  in_jobs && /^    needs:/ && $0 !~ /needs:[[:space:]]*detect[[:space:]]*$/ && key != "gate" && key !~ /^stable-markers/ {
+    print FILENAME ": " key
+  }
+' .github/workflows/ci.yml .github/workflows/presence-e2e.yml)"
+check "early pass: no CI job needs more than detect" "" "$graph"
+
 # --- ci-expected-jobs.sh ----------------------------------------------------------------------
 check "expected jobs: names or keys, top-level jobs only" \
   'detect;rust;server image (${{ matrix.arch }});CI gate;' \
@@ -197,16 +214,18 @@ check "merge: no signed parts, no feed" "absent" "$([ -e "$unsigned/out/latest.j
 # --- experimental-prune-plan.sh ---------------------------------------------------------------
 plan="$(bash scripts/ci/experimental-prune-plan.sh v0.2.120-experimental < "$fixtures/releases.json" | tr '\n' ';')"
 # v0.2.120 holds Linux only, so v0.2.119 (Windows) and the pre-split v0.2.118 (macOS) stay;
-# v0.2.117 and the old -experimental.3 name go, and so does the leftover draft of v0.2.119. The
+# v0.2.117 and the old -experimental.3 name go, and so does the leftover draft of v0.2.119. Of the
+# kept version's drafts, the one older than the stale limit goes and the young one (its job may
+# still be uploading) stays. The
 # draft of v0.2.116 is older than the kept version (a creator that stopped) and goes; the draft of
 # v0.2.300 may be a release being created and is left alone. Main, runtime-pack and tags only
 # resembling experimental ones (v0.2.x-experimental-odd) are never touched.
 check "prune: keeps each OS's newest build" \
-  "release v0.2.117-experimental;release v0.1.4-experimental.3;draft 901;draft 902;" "$plan"
+  "release v0.2.117-experimental;release v0.1.4-experimental.3;draft 901;draft 904;draft 902;" "$plan"
 all="$(jq '[.[] | if .tag_name == "v0.2.120-experimental" then .assets += ["SHA256SUMS-windows", "SHA256SUMS-macos"] else . end]' \
   "$fixtures/releases.json" | bash scripts/ci/experimental-prune-plan.sh v0.2.120-experimental | tr '\n' ';')"
 check "prune: a complete newest release replaces the rest" \
-  "release v0.2.119-experimental;release v0.2.118-experimental;release v0.2.117-experimental;release v0.1.4-experimental.3;draft 901;draft 902;" \
+  "release v0.2.119-experimental;release v0.2.118-experimental;release v0.2.117-experimental;release v0.1.4-experimental.3;draft 901;draft 904;draft 902;" \
   "$all"
 
 # --- publish-experimental.sh, against a fake GitHub (fixtures/experimental/fake-gh.sh) ----------
@@ -303,6 +322,23 @@ check "publish orphan tag: released with this OS" "windows-x86_64" "$(feed orpha
 # A tag of the version that points at another commit: refused.
 (FAKE_GH="$work/other/gh" && source "$fixtures/fake-gh.sh" && xgh_ref_create "$tag" fedcba9876543210)
 if publish other linux; then check "publish other commit: refused" refused published; fi
+
+# One upload fails every retry: the job fails, nothing is published, and no feed part is written.
+mkdir -p "$work/failing/gh" "$work/failing/linux"
+dist "$work/failing/linux" linux
+# The first file in the order the publisher uploads them, so a loop that carries on after a
+# failure would show.
+first="$(cd "$work/failing/linux" && files=(dist/*) && basename "${files[0]}")"
+echo "$first" > "$work/failing/gh/fail-upload"
+if EXPERIMENTAL_RETRY_SECONDS=0 publish failing linux; then
+  check "publish failing upload: the job fails" failed succeeded
+fi
+check "publish failing upload: nothing is published" "absent" \
+  "$([ -e "$work/failing/gh/pub/$tag" ] && echo present || echo absent)"
+check "publish failing upload: no feed or checksum part is uploaded" "0" \
+  "$(grep -cE '^upload [0-9]+ (feed|SHA256SUMS)' "$work/failing/gh/log" || true)"
+check "publish failing upload: no file after the failed one is uploaded" "0" \
+  "$(grep -c '^upload ' "$work/failing/gh/log" || true)"
 
 # The merge drops a feed entry whose installer is not uploaded.
 gone="$work/gone"

@@ -17,8 +17,8 @@ channel="$1" keep="$2"
 if [ "$channel" = experimental ]; then
   here="$(cd "$(dirname "$0")" && pwd)"
   gh api --paginate "repos/${GITHUB_REPOSITORY:?}/releases?per_page=100" \
-    --jq '.[] | {id, tag_name, draft, assets: [.assets[].name]}' | jq -s . |
-    bash "$here/experimental-prune-plan.sh" "$keep" |
+    --jq '.[] | {id, tag_name, draft, age: (now - (.created_at | fromdateiso8601) | floor), assets: [.assets[].name]}' |
+    jq -s . | bash "$here/experimental-prune-plan.sh" "$keep" "${EXPERIMENTAL_STALE_SECONDS:-1500}" |
     while read -r kind what; do
       # Two OSes of one build can prune at the same time; a release the other already deleted
       # is not an error.

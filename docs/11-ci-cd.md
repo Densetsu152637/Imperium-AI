@@ -303,7 +303,10 @@ push and applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**
   finished, or when every job of `ci.yml` (`scripts/ci/ci-expected-jobs.sh` lists them) has been
   created, since each needs only `detect`. A slow macOS leg therefore holds back neither Windows
   nor Linux. A finished run with no job for an OS fails it, and an OS still undecided after 150
-  minutes counts as failed.
+  minutes counts as failed. The early pass relies on every job of `ci.yml`, and of the workflows
+  it calls (`presence-e2e.yml`), needing only `detect` or nothing, which
+  `test-experimental-publish.sh` checks; a job list that is empty or lacks `detect` allows no
+  early pass, and the OS waits for the whole run.
 
 An OS that did not pass is not published for that version (the run summary says why), and its
 installs stay on their last good build. The stability markers (`experimental-stable-<os>`, the
@@ -324,7 +327,20 @@ published release and uploads into it. Recovery is idempotent
 - A tag with no release and no draft for about three minutes (the creator stopped at once), or
   with only drafts older than 25 minutes (it stopped while uploading), is taken over: the waiter
   makes its own draft and publishes it. Publishing is first come, first served; a later publisher
-  deletes its draft and uploads into the winner. Pruning deletes leftover drafts.
+  deletes its draft and uploads into the winner. Pruning deletes leftover drafts once they are
+  older than the same 25 minutes (a younger one may belong to a job still uploading), and every
+  draft of an older version.
+- A failed upload fails the job: nothing after it is uploaded, its draft is not published (a rerun
+  finishes it) and no feed or checksum part is written, so the feed never names a missing file.
+
+**To verify on the first hosted run** (root watches it): this rests on two GitHub behaviours not
+yet observed. First, that publishing a draft (`PATCH draft=false`) is refused while the tag
+already has a published release, so one tag never has two. Second, that `gh api` then prints the
+error code `already_exists` on stderr, which `xgh_publish` (`scripts/ci/experimental-gh.sh`)
+reads. If the second fails, the losing job exits 1 instead of joining; a rerun recovers it by
+uploading into the published release. If the first fails, a race could leave two published
+releases for the tag. Check the run's release list after the first push that publishes several
+OSes at once, or publish two drafts of a scratch tag in a fork.
 
 Each OS uploads its bundles first and only then its two parts, `feed-<os>.json` (its updater
 entries) and `SHA256SUMS-<os>`, so no part names a file that is not there yet. It then rebuilds

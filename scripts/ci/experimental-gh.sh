@@ -59,31 +59,36 @@ _xgh_asset_id() {
   gh api "repos/$repo/releases/$1" --jq ".assets[] | select(.name == \"$2\") | .id"
 }
 
-# xgh_upload <id> <file...>: upload files, replacing assets of the same name.
-xgh_upload() {
-  local id="$1" file name asset
-  shift
-  for file in "$@"; do
-    name="$(basename "$file")"
-    asset="$(_xgh_asset_id "$id" "$name")"
-    if [ -n "$asset" ]; then gh api -X DELETE "repos/$repo/releases/assets/$asset" > /dev/null || true; fi
-    curl -fsS --retry 3 -X POST -T "$file" \
-      -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-      -H "Content-Type: application/octet-stream" \
-      "https://uploads.github.com/repos/$repo/releases/$id/assets?name=$(jq -rn --arg n "$name" '$n | @uri')" \
-      > /dev/null
-  done
+# _xgh_put <id> <file>: upload one file, replacing an asset of the same name.
+_xgh_put() {
+  local name asset
+  name="$(basename "$2")"
+  asset="$(_xgh_asset_id "$1" "$name")" || return 1
+  if [ -n "$asset" ]; then gh api -X DELETE "repos/$repo/releases/assets/$asset" > /dev/null || return 1; fi
+  curl -fsS --retry 3 -X POST -T "$2"     -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json"     -H "Content-Type: application/octet-stream"     "https://uploads.github.com/repos/$repo/releases/$1/assets?name=$(jq -rn --arg n "$name" '$n | @uri')"     > /dev/null
 }
 
-# xgh_download <id> <dir> <name...>: download assets into <dir>.
+# _xgh_get <id> <dir> <name>: download one asset into <dir>.
+_xgh_get() {
+  local asset
+  asset="$(_xgh_asset_id "$1" "$3")" || return 1
+  [ -n "$asset" ] || return 1
+  gh api "repos/$repo/releases/assets/$asset" -H "Accept: application/octet-stream" > "$2/$3"
+}
+
+# xgh_upload <id> <file...>: upload files, replacing assets of the same name. Fails at the first
+# file that does not upload (callers run it where errexit is off, so each file is checked).
+xgh_upload() {
+  local id="$1" file
+  shift
+  for file in "$@"; do _xgh_put "$id" "$file" || return 1; done
+}
+
+# xgh_download <id> <dir> <name...>: download assets into <dir>; fails at the first that fails.
 xgh_download() {
-  local id="$1" dir="$2" name asset
+  local id="$1" dir="$2" name
   shift 2
-  for name in "$@"; do
-    asset="$(_xgh_asset_id "$id" "$name")"
-    [ -n "$asset" ] || return 1
-    gh api "repos/$repo/releases/assets/$asset" -H "Accept: application/octet-stream" > "$dir/$name"
-  done
+  for name in "$@"; do _xgh_get "$id" "$dir" "$name" || return 1; done
 }
 
 # xgh_body_get <id> / xgh_body_set <id> <file>: the release notes.

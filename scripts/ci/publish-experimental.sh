@@ -33,6 +33,7 @@ poll="${EXPERIMENTAL_POLL_SECONDS:-20}"
 wait_polls="${EXPERIMENTAL_WAIT_POLLS:-120}"
 quiet_polls="${EXPERIMENTAL_TAKEOVER_POLLS:-9}"
 stale_seconds="${EXPERIMENTAL_STALE_SECONDS:-1500}"
+retry_seconds="${EXPERIMENTAL_RETRY_SECONDS:-5}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 # shellcheck source=scripts/ci/experimental-gh.sh
@@ -66,15 +67,17 @@ retry() {
   shift
   until "$@"; do
     if [ "$n" -ge "$attempts" ]; then return 1; fi
-    sleep $((n * 5))
+    sleep $((n * retry_seconds))
     n=$((n + 1))
   done
 }
 
-# fill <id>: upload this OS's files into a release, bundles first.
+# fill <id>: upload this OS's files into a release, bundles first; its parts only once every
+# bundle is there. Functions here run where errexit is off (`create || rc=$?`, `until`), so every
+# step checks its own status.
 fill() {
-  retry 3 xgh_upload "$1" "${bundles[@]}"
-  retry 3 xgh_upload "$1" "${parts[@]}"
+  retry 3 xgh_upload "$1" "${bundles[@]}" || return 1
+  retry 3 xgh_upload "$1" "${parts[@]}" || return 1
 }
 
 # create [draft id]: fill this OS's draft (making it first when no id is given) and publish it.
@@ -83,10 +86,15 @@ fill() {
 created=""
 create() {
   local id="${1:-}" rc=0
-  if [ -z "$id" ]; then id="$(xgh_draft_create "$tag" "$work/own/out/notes.md" "$os")"; fi
+  if [ -z "$id" ]; then
+    id="$(xgh_draft_create "$tag" "$work/own/out/notes.md" "$os")" || return 1
+    [ -n "$id" ] || return 1
+  fi
   created="$id"
-  fill "$id"
-  retry 3 xgh_upload "$id" "${shared[@]}"
+  if ! fill "$id" || ! retry 3 xgh_upload "$id" "${shared[@]}"; then
+    echo "::error::uploading the $os files into draft $id failed; not publishing it (a rerun finishes it)" >&2
+    return 1
+  fi
   xgh_publish "$id" || rc=$?
   if [ "$rc" = 3 ]; then
     echo "Another job published $tag first; uploading the $os bundles into it instead"
@@ -160,7 +168,10 @@ if [ "$published" = true ]; then
   release="$created"
 else
   echo "Adding the $os bundles to $tag"
-  fill "$release"
+  if ! fill "$release"; then
+    echo "::error::uploading the $os files into $tag failed" >&2
+    exit 1
+  fi
 fi
 if [ -z "$release" ]; then
   echo "::error::$tag has no published release to finish" >&2
@@ -178,7 +189,7 @@ for attempt in 1 2 3 4 5 6 7 8; do
     case "$name" in feed-*.json | SHA256SUMS-*) names+=("$name") ;; esac
   done < "$work/assets"
   if [ "${#names[@]}" -gt 0 ]; then
-    xgh_download "$release" "$work/parts" "${names[@]}"
+    xgh_download "$release" "$work/parts" "${names[@]}" || exit 1
   fi
   bash "$here/experimental-merge.sh" "$work/parts" "$sha" "$work/assets"
   expected="$work/parts/out"

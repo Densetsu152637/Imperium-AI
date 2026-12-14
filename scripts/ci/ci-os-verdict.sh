@@ -20,7 +20,9 @@
 # ...). It passes when every one of those jobs finished fine and no more can appear: either the
 # run has finished, or every job in `expected` has been created (each of ci.yml's jobs needs only
 # `detect`, so once they all exist none is still to come), so a slow macOS leg does not hold back
-# Windows or Linux. A finished run with no job for a family fails it.
+# Windows or Linux. That holds while no job, including those of a called workflow such as
+# presence-e2e.yml, needs another job (test-experimental-publish.sh checks it); an `expected`
+# list that is empty or lacks `detect` allows no early pass. A finished run with no job for a family fails it.
 set -euo pipefail
 
 jq -r '
@@ -39,7 +41,9 @@ jq -r '
   . as $state
   | [$state.jobs[] | select(aggregate | not) | . + {family: family}] as $jobs
   | ([($state.expected // [])[] | select({name: .} | aggregate | not)]) as $expected
-  | ($state.expected != null
+  # Fails closed: a list without `detect` (ci.yml not parsed, or restructured) never allows an
+  # early pass, so the family waits for the whole run.
+  | ($state.expected != null and ($expected | index("detect")) != null
       and all($expected[]; . as $d | any($state.jobs[]; instance(.name; $d)))) as $created
   | ["linux", "windows", "macos"][]
   | . as $os
