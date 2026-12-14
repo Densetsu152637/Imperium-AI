@@ -25,6 +25,7 @@ class Client:
         )
         self.lines: queue.Queue = queue.Queue()
         self.notifications: list[dict] = []
+        self.responses: dict = {}
         self._next = 0
         threading.Thread(target=self._pump, daemon=True).start()
 
@@ -54,12 +55,13 @@ class Client:
 
     def reply(self, request_id, timeout=10):
         """The response to `request_id`; notifications met on the way are kept."""
-        while True:
+        while request_id not in self.responses:
             message = self.read(timeout)
             if "method" in message:
                 self.notifications.append(message)
-            elif message["id"] == request_id:
-                return message
+            else:
+                self.responses[message["id"]] = message
+        return self.responses.pop(request_id)
 
     def call(self, method, params=None):
         return self.reply(self.send(method, params))

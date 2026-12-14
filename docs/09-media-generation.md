@@ -40,7 +40,7 @@ model = "whisper-large-v3"
 
 | Modality              | Default backend                         | Alternatives                              |
 | --------------------- | --------------------------------------- | ----------------------------------------- |
-| Image generation/edit | ComfyUI (managed or user-provided)      | Diffusers in the sidecar; hosted APIs     |
+| Image generation/edit | ComfyUI (managed or user-provided)      | Hosted APIs; no image model in sidecar    |
 | Video generation      | ComfyUI workflows (e.g. Wan, LTX-Video) | Hosted APIs                               |
 | Speech-to-text        | whisper.cpp (native, no Python)         | faster-whisper in the sidecar; hosted     |
 | Text-to-speech        | Sidecar (e.g. Kokoro, Orpheus GGUF via llama.cpp) | Hosted                          |

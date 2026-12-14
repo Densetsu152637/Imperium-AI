@@ -13,7 +13,7 @@ running jobs and exits 0.
 | Method | Params | Result |
 | ------ | ------ | ------ |
 | `system.hello` | none | `{protocol: 1, sidecar, device}`; `device` is `cuda`, `rocm`, `mps` or `cpu` |
-| `pipelines.list` | none | `{pipelines: [{id, modality, model, vram_bytes, ram_bytes}]}`; `modality` is `image` or `speech`; the sizes are what loading the pipeline claims |
+| `pipelines.list` | none | `{pipelines: [{id, modality, model, vram_bytes, ram_bytes}]}`; `modality` is `speech` (image generation is out of scope for the sidecar: the owner decided P9 voice uses Kokoro-82M speech with no image model); the sizes are what loading the pipeline claims |
 | `pipeline.load` | `{pipeline}` | `{loaded: true}` |
 | `pipeline.unload` | `{pipeline}` | `{loaded: false}` |
 | `job.run` | `{pipeline, job_id, output, params}` | `{output, mime, bytes, sha256}` when the job ends |
@@ -25,13 +25,12 @@ caller and unique among running jobs.
 
 ### Pipelines
 
-- `fake-image`: `params` `width`, `height` (1..1024, default 64), `seed`, `steps` (1..1000,
-  default 4), `step_delay_ms` (0..10000, default 0; makes a job slow enough to cancel). Output is a
-  deterministic PNG.
-- `fake-speech`: `params` `text` (required), `seconds` (0..30, default 0.5), `seed`, `steps`,
-  `step_delay_ms`. Output is a deterministic mono 16-bit 16 kHz WAV.
+- `fake-speech`: `params` `text` (required, valid Unicode), `seconds` (0..30, default 0.5), `seed`,
+  `steps` (1..1000, default 4), `step_delay_ms` (0..10000, default 0; makes a job slow enough to
+  cancel). Output is a deterministic mono 16-bit 16 kHz WAV.
 
-Real pipelines (`diffusers-image`, `kokoro-speech`) arrive with P9/M3 behind the same methods.
+The real pipeline, `kokoro-speech` (Kokoro-82M), arrives with P9/M3 behind the same methods. There
+is no image pipeline.
 
 ## Notifications (sidecar to daemon, no `id`)
 
@@ -41,10 +40,18 @@ Real pipelines (`diffusers-image`, `kokoro-speech`) arrive with P9/M3 behind the
 
 ## Output-folder rule
 
-`output` is a path relative to `DIR` (an absolute path is accepted only when it is inside `DIR`).
-It is resolved with symlinks followed, and must be a file strictly inside `DIR`; otherwise the job
-is refused with `-32010` before anything runs. The file is written to `<name>.part` and renamed, so
-a reader never sees a partial output, and a cancelled or failed job leaves nothing behind.
+`output` is a plain relative path inside `DIR`: `/`-separated, no empty, `.` or `..` parts, and no
+absolute path, drive letter, NUL, `:` or `\` anywhere. A part that is a Windows reserved device
+name (CON, PRN, AUX, NUL, COM1-9, LPT1-9, in any case, with or without an extension) is refused too.
+Any of these is refused with `-32010` before the job runs, on every platform. The path is then
+resolved with symlinks followed and must be a file strictly inside `DIR`, else `-32010`.
+
+The file is written to a private temp file in the same folder (`.<job>.<random>.part`, created
+exclusively and never through a symlink) and renamed, so a reader never sees a partial output, two
+jobs on one output never share a temp file, and a cancelled or failed job leaves nothing behind.
+The last rename wins; on Windows a rename that loses the race fails with `-32011`.
+
+A `job_id` is free again before the job's response is sent, so it may be reused at once.
 
 ## Errors
 

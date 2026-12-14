@@ -3,6 +3,8 @@
 import hashlib
 import importlib.util
 import os
+import re
+import secrets
 import threading
 from pathlib import Path
 
@@ -37,6 +39,14 @@ def detect_device() -> str:
     if mps is not None and mps.is_available():
         return "mps"
     return "cpu"
+
+
+# CON, PRN, AUX, NUL, COM1-9, LPT1-9, with or without an extension, in any case.
+_RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
+
+
+def _error_message(request_id, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
 def _string(params: dict, key: str) -> str:
@@ -189,42 +199,70 @@ class Server:
             if not isinstance(job_params, dict):
                 raise RpcError(INVALID_PARAMS, "params must be an object")
             data, mime = self._pipelines.run(name, job_params, cancel, progress)
-            self._write(target, data)
-            result = {
-                "output": str(target),
-                "mime": mime,
-                "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
+            self._write(target, data, job_id)
+            response = {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "output": str(target),
+                    "mime": mime,
+                    "bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                },
             }
-            self._out.send({"jsonrpc": "2.0", "id": request_id, "result": result})
         except Cancelled:
-            self._error(request_id, CANCELLED, "the job was cancelled")
+            response = _error_message(request_id, CANCELLED, "the job was cancelled")
         except RpcError as exc:
-            self._error(request_id, exc.code, exc.message)
+            response = _error_message(request_id, exc.code, exc.message)
         except Exception as exc:  # noqa: BLE001 - report, keep serving
-            self._error(request_id, INTERNAL_ERROR, f"internal error: {type(exc).__name__}")
-        finally:
-            with self._lock:
-                self._jobs.pop(job_id, None)
+            response = _error_message(
+                request_id, INTERNAL_ERROR, f"internal error: {type(exc).__name__}"
+            )
+        # The id is free again before the caller can see the response, so reuse never races.
+        with self._lock:
+            self._jobs.pop(job_id, None)
+        self._out.send(response)
 
     def _output_path(self, requested: str) -> Path:
-        """Resolve `requested` against the output folder; it must stay inside after symlinks."""
-        path = Path(os.path.realpath(self._root / requested))
+        """Resolve `requested` against the output folder; it must stay inside after symlinks.
+
+        Absolute paths, NUL, `:`, backslashes, `..` parts and Windows reserved device names are
+        refused up front, on every platform, so a job never runs for an output it cannot write.
+        """
+        parts = requested.split("/")
+        if (
+            not requested
+            or chr(0) in requested
+            or ":" in requested
+            or "\\" in requested
+            or requested.startswith("/")
+            or any(not part or part in (".", "..") for part in parts)
+            or any(_RESERVED.match(part) for part in parts)
+        ):
+            raise RpcError(OUTPUT_OUTSIDE, "output must be a plain relative path inside the folder")
+        try:
+            path = Path(os.path.realpath(self._root / requested))
+        except (ValueError, OSError):
+            raise RpcError(OUTPUT_OUTSIDE, "output is not a usable path") from None
         if path == self._root or not path.is_relative_to(self._root):
             raise RpcError(OUTPUT_OUTSIDE, "output must name a file inside the output folder")
         return path
 
-    def _write(self, target: Path, data: bytes) -> None:
-        temp = target.with_name(target.name + ".part")
+    def _write(self, target: Path, data: bytes, job_id: str) -> None:
+        """Write via a private temp file (unique name, created exclusively), then rename."""
+        label = re.sub(r"[^A-Za-z0-9]", "_", job_id)[:32]
+        temp = target.with_name(f".{label}.{secrets.token_hex(8)}.part")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            temp.write_bytes(data)
+            fd = os.open(temp, flags, 0o600)
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
             os.replace(temp, target)
         except OSError as exc:
             temp.unlink(missing_ok=True)
             raise RpcError(OUTPUT_FAILED, f"could not write the output: {exc.strerror}") from None
 
     def _error(self, request_id, code: int, message: str) -> None:
-        self._out.send(
-            {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
-        )
+        self._out.send(_error_message(request_id, code, message))
