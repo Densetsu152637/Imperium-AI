@@ -2911,7 +2911,6 @@ dependencies = [
  "chrono",
  "constant_time_eq",
  "core-foundation 0.10.1",
- "dirs-sys 0.5.0",
  "futures-util",
  "getrandom 0.4.3",
  "hyper",
@@ -2965,7 +2964,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "win32job",
- "windows-sys 0.61.2",
  "winreg 0.56.0",
  "zbus 5.19.0",
 ]
@@ -3289,7 +3287,6 @@ dependencies = [
 name = "imperium-pty"
 version = "0.2.0"
 dependencies = [
- "dirs-sys 0.5.0",
  "imperium-pty",
  "portable-pty",
  "rustix",
