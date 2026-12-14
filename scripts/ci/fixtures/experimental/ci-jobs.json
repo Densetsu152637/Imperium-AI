@@ -20,5 +20,8 @@
   {"name": "limits (windows-latest)", "status": "completed", "conclusion": "success"},
   {"name": "limits (macos-latest)", "status": "completed", "conclusion": "success"},
   {"name": "confine (ubuntu-24.04)", "status": "completed", "conclusion": "success"},
+  {"name": "presence-e2e / presence e2e (linux)", "status": "completed", "conclusion": "success"},
+  {"name": "presence-e2e / presence check on a headless runner (macos-latest)", "status": "completed", "conclusion": "success"},
+  {"name": "stable-markers", "status": "completed", "conclusion": "success"},
   {"name": "CI gate", "status": "completed", "conclusion": "success"}
 ]

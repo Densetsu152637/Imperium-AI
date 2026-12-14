@@ -1,18 +1,26 @@
 #!/usr/bin/env bash
-# Decide, per OS family, whether CI passed for a commit: ci-os-verdict.sh < state.json
-# state.json is {"run": {"status": ...} | null, "jobs": [{"name", "status", "conclusion"}, ...]}:
-# the CI workflow run of the commit's push and its jobs (latest attempt), from the GitHub API.
-# Prints one line per family: `<family> pass`, `<family> wait` or `<family> fail <reason>`.
+# The canonical per-OS CI rule: ci-os-verdict.sh < state.json
+# state.json is {"run": {"status"} | null, "jobs": [{"name", "status", "conclusion"}, ...],
+# "expected": [display names] (optional)}: the CI workflow run of the commit's push, its jobs
+# (latest attempt) from the GitHub API, and ci.yml's job names (ci-expected-jobs.sh).
+# Prints one line per OS family: `<family> pass`, `<family> wait` or `<family> fail <reason>`.
+# The experimental workflow publishes an OS only on `pass`; the stable markers
+# (`experimental-stable-<os>`) are meant to apply this same rule.
 #
-# A job belongs to the family its name names: `windows` -> windows, `macos` -> macos, `ubuntu`
-# or `linux` -> linux (ci.yml's matrix legs carry the runner in their names, for example
-# `rust (windows-latest)`). A job that names no OS (docs, web, deny, ...) is shared: it counts for
-# every family, so a commit that fails a platform-neutral check publishes nowhere. `CI gate` is
-# left out: it fails whenever any job fails, which would make every family all-or-nothing.
-# A family passes only when every one of its jobs and every shared job finished as success,
-# skipped or neutral, and the run itself has finished (so no job is still to come). It fails as
-# soon as one of them finished any other way (failure, cancelled, timed out, ...), and when the
-# run finished with no job for it at all.
+# Classification. A job belongs to the family its name names: `windows` -> windows, `macos` ->
+# macos, `ubuntu` or `linux` -> linux (ci.yml's matrix legs carry the runner in their names, for
+# example `rust (windows-latest)`). A job that names no OS (docs, web, deny, ...) is shared: it
+# counts for every family, so a commit that fails a platform-neutral check publishes nowhere.
+# Aggregates are left out: every `CI gate*` job (it fails whenever any job fails, which would
+# make every family all-or-nothing) and `stable-markers` (it reports, it is not a check).
+#
+# Verdict. A job is fine when it finished as success, skipped or neutral (a skip is decided by
+# CI's own change detection, so a family whose legs were all skipped passes). A family fails as
+# soon as one of its jobs or a shared job finished any other way (failure, cancelled, timed out,
+# ...). It passes when every one of those jobs finished fine and no more can appear: either the
+# run has finished, or every job in `expected` has been created (each of ci.yml's jobs needs only
+# `detect`, so once they all exist none is still to come), so a slow macOS leg does not hold back
+# Windows or Linux. A finished run with no job for a family fails it.
 set -euo pipefail
 
 jq -r '
@@ -22,9 +30,17 @@ jq -r '
       elif $n | test("macos") then "macos"
       elif $n | test("ubuntu|linux") then "linux"
       else "shared" end;
+  def aggregate: .name | test("^(ci gate|stable[- ]markers)"; "i");
   def ok: .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral";
+  # Whether job name $n is an instance of ci.yml job display name $d.
+  def instance($n; $d):
+    $n == $d or ($n | startswith($d + " (")) or ($n | startswith($d + " / "))
+    or (($d | contains("${{")) and ($n | startswith($d | split("${{")[0])));
   . as $state
-  | [$state.jobs[] | select(.name != "CI gate") | . + {family: family}] as $jobs
+  | [$state.jobs[] | select(aggregate | not) | . + {family: family}] as $jobs
+  | ([($state.expected // [])[] | select({name: .} | aggregate | not)]) as $expected
+  | ($state.expected != null
+      and all($expected[]; . as $d | any($state.jobs[]; instance(.name; $d)))) as $created
   | ["linux", "windows", "macos"][]
   | . as $os
   | [$jobs[] | select(.family == $os or .family == "shared")] as $mine
@@ -32,7 +48,9 @@ jq -r '
   | if $state.run == null then "\($os) wait"
     elif ($bad | length) > 0 then
       "\($os) fail " + ([$bad[] | "\(.name)=\(.conclusion)"] | join(", "))
-    elif $state.run.status != "completed" or any($mine[]; .status != "completed") then "\($os) wait"
-    elif ($mine | length) == 0 then "\($os) fail no CI jobs ran for it"
-    else "\($os) pass" end
+    elif any($mine[]; .status != "completed") then "\($os) wait"
+    elif $state.run.status == "completed" then
+      if ($mine | length) == 0 then "\($os) fail no CI jobs ran for it" else "\($os) pass" end
+    elif $created and ($mine | length) > 0 then "\($os) pass"
+    else "\($os) wait" end
 '

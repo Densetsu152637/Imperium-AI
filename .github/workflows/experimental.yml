@@ -35,9 +35,10 @@ jobs:
       - id: prepare
         run: bash scripts/ci/experimental-prepare.sh
 
-  # Waits for CI on the same commit while the bundles build, and says which OSes passed.
-  ci:
-    name: CI result
+  # One per OS: each waits, while the bundles build, until CI has decided that OS on the same
+  # commit (its own jobs and the OS-neutral ones), so a slow OS does not hold the others back.
+  ci-linux:
+    name: CI result (linux)
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 170
@@ -45,9 +46,7 @@ jobs:
       actions: read
       contents: read
     outputs:
-      linux: ${{ steps.ci.outputs.linux }}
-      windows: ${{ steps.ci.outputs.windows }}
-      macos: ${{ steps.ci.outputs.macos }}
+      passed: ${{ steps.ci.outputs.passed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +55,47 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.prepare.outputs.sha }}
-        run: bash scripts/ci/ci-os-status.sh "$SHA"
+        run: bash scripts/ci/ci-os-status.sh "$SHA" linux
+
+  ci-windows:
+    name: CI result (windows)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      passed: ${{ steps.ci.outputs.passed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/ci-os-status.sh "$SHA" windows
+
+  ci-macos:
+    name: CI result (macos)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      passed: ${{ steps.ci.outputs.passed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/ci-os-status.sh "$SHA" macos
 
   build-linux:
     needs: prepare
@@ -92,8 +131,8 @@ jobs:
     secrets: inherit
 
   publish-linux:
-    needs: [prepare, ci, build-linux]
-    if: needs.ci.outputs.linux == 'true'
+    needs: [prepare, ci-linux, build-linux]
+    if: needs.ci-linux.outputs.passed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -114,8 +153,8 @@ jobs:
         run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA" linux
 
   publish-windows:
-    needs: [prepare, ci, build-windows]
-    if: needs.ci.outputs.windows == 'true'
+    needs: [prepare, ci-windows, build-windows]
+    if: needs.ci-windows.outputs.passed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -136,8 +175,8 @@ jobs:
         run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA" windows
 
   publish-macos:
-    needs: [prepare, ci, build-macos]
-    if: needs.ci.outputs.macos == 'true'
+    needs: [prepare, ci-macos, build-macos]
+    if: needs.ci-macos.outputs.passed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

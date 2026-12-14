@@ -2,15 +2,26 @@
 # Publish one OS's bundles in dist/ into the experimental pre-release for <version>:
 #   publish-experimental.sh <version> <sha> <os>
 # Each OS (linux, windows, macos) publishes as soon as its own bundles are built and its own CI
-# passed, without waiting for the others. The first to arrive creates the release, the others add
-# to it; they may run at the same time.
+# passed, without waiting for the others; they may run at the same time, and a job may be rerun.
 #
-# Each OS uploads its own parts, feed-<os>.json (its updater entries) and SHA256SUMS-<os>, beside
-# its bundles, and then rebuilds the release's shared files, latest.json, SHA256SUMS and the
-# notes, from every part present (experimental-merge.sh). Two publishers can each miss the
-# other's part, so each repeats read, rebuild and upload until what it reads back matches what
-# the parts it sees produce: whoever writes last then reads back and corrects it, so the files
-# end up covering every part.
+# Who creates the release: the job that creates the tag (an atomic API call, so exactly one
+# succeeds). It makes a draft marked as its OS's, uploads everything into it and publishes it, so
+# installs never see the release half uploaded. Every other job waits for the published release
+# and uploads into it. Recovery, all idempotent:
+# - the tag's creator found a release already published when it published its draft (someone
+#   took over below): it deletes its draft and uploads into the published one;
+# - a rerun finds its own OS's draft (its earlier attempt stopped): it fills and publishes it;
+# - the tag exists with no draft and no release for several polls (the creator stopped before
+#   its draft), or only drafts older than EXPERIMENTAL_STALE_SECONDS (its creator stopped while
+#   uploading): the waiter creates its own draft and publishes it. Publishing is first come, first
+#   served; a later one deletes its draft and uploads instead. Leftover drafts are pruned.
+#
+# Each OS uploads its bundles first and then its parts, feed-<os>.json (its updater entries) and
+# SHA256SUMS-<os>, so no part names a file that is not there yet. It then rebuilds the release's
+# shared files, latest.json, SHA256SUMS and the notes, from every part present
+# (experimental-merge.sh, which also drops a feed entry whose installer is missing), and repeats
+# read, rebuild and upload until what it reads back matches: whoever writes last reads back and
+# corrects a file written from fewer parts.
 set -euo pipefail
 
 version="$1" sha="$2" os="$3"
@@ -18,20 +29,38 @@ tag="v$version"
 repo="${GITHUB_REPOSITORY:?}"
 here="$(cd "$(dirname "$0")" && pwd)"
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+poll="${EXPERIMENTAL_POLL_SECONDS:-20}"
+wait_polls="${EXPERIMENTAL_WAIT_POLLS:-120}"
+quiet_polls="${EXPERIMENTAL_TAKEOVER_POLLS:-9}"
+stale_seconds="${EXPERIMENTAL_STALE_SECONDS:-1500}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+# shellcheck source=scripts/ci/experimental-gh.sh
+source "${EXPERIMENTAL_GH_LIB:-$here/experimental-gh.sh}"
 
 case "$os" in
   linux | windows | macos) ;;
   *) echo "::error::unknown OS '$os'" >&2; exit 1 ;;
 esac
 
-# This OS's parts. The feed part is a complete feed for this OS alone (no file when unsigned).
-bash "$here/updater-manifest.sh" "$version" "$tag" "dist/feed-$os.json"
-(cd dist && sha256sum -- *) > "$work/SHA256SUMS-$os"
-mv "$work/SHA256SUMS-$os" "dist/SHA256SUMS-$os"
+# The bundles, and this OS's parts beside them (outside dist/, so they upload separately).
+shopt -s nullglob
+bundles=(dist/*)
+shopt -u nullglob
+if [ "${#bundles[@]}" = 0 ]; then
+  echo "::error::no $os bundles in dist/" >&2
+  exit 1
+fi
+mkdir -p "$work/own"
+bash "$here/updater-manifest.sh" "$version" "$tag" "$work/own/feed-$os.json"
+(cd dist && sha256sum -- *) > "$work/own/SHA256SUMS-$os"
+parts=("$work/own/SHA256SUMS-$os")
+if [ -e "$work/own/feed-$os.json" ]; then parts+=("$work/own/feed-$os.json"); fi
+# The shared files from this OS's parts alone, for a release this job creates.
+bash "$here/experimental-merge.sh" "$work/own" "$sha"
+shared=("$work/own/out/SHA256SUMS")
+if [ -e "$work/own/out/latest.json" ]; then shared+=("$work/own/out/latest.json"); fi
 
-# retry <attempts> <command...>: GitHub's API refuses an asset write that races another one.
 retry() {
   local attempts="$1" n=1
   shift
@@ -42,92 +71,125 @@ retry() {
   done
 }
 
-published() { gh api "repos/$repo/releases/tags/$tag" > /dev/null 2>&1; }
-
-# Draft releases of the tag (gh's create makes one while it uploads, then publishes it).
-drafts() {
-  gh api --paginate "repos/$repo/releases?per_page=100" \
-    --jq "[.[] | select(.draft and .tag_name == \"$tag\")] | length" | awk '{n += $1} END {print n + 0}'
+# fill <id>: upload this OS's files into a release, bundles first.
+fill() {
+  retry 3 xgh_upload "$1" "${bundles[@]}"
+  retry 3 xgh_upload "$1" "${parts[@]}"
 }
 
-# The shared files from this OS's parts alone, so a release this job creates is never without
-# its feed.
-mkdir -p "$work/own"
-cp "dist/SHA256SUMS-$os" "$work/own/"
-if [ -e "dist/feed-$os.json" ]; then cp "dist/feed-$os.json" "$work/own/"; fi
-bash "$here/experimental-merge.sh" "$work/own" "$sha"
-
+# create [draft id]: fill this OS's draft (making it first when no id is given) and publish it.
+# 0 published (its id in $created); 3 another release of the tag was published first (the
+# draft is deleted).
+created=""
 create() {
-  local files=(dist/* "$work/own/out/SHA256SUMS")
-  if [ -e "$work/own/out/latest.json" ]; then files+=("$work/own/out/latest.json"); fi
-  # gh creates the release as a draft, uploads the files, then publishes it: installs never see
-  # it half uploaded.
-  gh release create "$tag" "${files[@]}" --verify-tag --prerelease --latest=false \
-    --title "$tag" --notes-file "$work/own/out/notes.md"
+  local id="${1:-}" rc=0
+  if [ -z "$id" ]; then id="$(xgh_draft_create "$tag" "$work/own/out/notes.md" "$os")"; fi
+  created="$id"
+  fill "$id"
+  retry 3 xgh_upload "$id" "${shared[@]}"
+  xgh_publish "$id" || rc=$?
+  if [ "$rc" = 3 ]; then
+    echo "Another job published $tag first; uploading the $os bundles into it instead"
+    xgh_delete_release "$id" || echo "::warning::could not delete draft $id"
+  fi
+  return "$rc"
 }
 
-# Creating the tag is atomic, so exactly one publisher wins it and creates the release; the others
-# wait for that release and add to it. A tag left by a publisher that stopped before its release
-# was published (no release and no draft for it) is taken over.
-if gh api "repos/$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$sha" > /dev/null 2> "$work/tag.err"; then
-  echo "Creating $tag with the $os bundles"
-  create
-elif grep -q "Reference already exists" "$work/tag.err"; then
-  if [ "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" != "$sha" ]; then
+published=false
+rc=0
+xgh_ref_create "$tag" "$sha" || rc=$?
+if [ "$rc" = 0 ]; then
+  echo "Created $tag; creating its release with the $os bundles"
+  rc=0
+  create || rc=$?
+  if [ "$rc" = 0 ]; then published=true; elif [ "$rc" != 3 ]; then exit 1; fi
+elif [ "$rc" = 3 ]; then
+  if [ "$(xgh_ref_sha "$tag")" != "$sha" ]; then
     echo "::error::$tag exists for another commit; not adding the $sha bundles to it"
     exit 1
   fi
-  created=false
-  deadline=$(($(date +%s) + 30 * 60))
-  until published; do
-    if [ "$(drafts)" = 0 ]; then
-      echo "$tag exists without a release; creating it with the $os bundles"
-      if create; then created=true; break; fi
-      # Another publisher created it at the same moment.
-      published || exit 1
-      break
-    fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      echo "::error::$tag has had only a draft release for 30 minutes; delete the draft and rerun"
-      exit 1
-    fi
-    echo "Waiting for $tag to be published by another OS"
-    sleep 20
-  done
-  if [ "$created" = false ]; then
-    echo "Adding the $os bundles to $tag"
-    retry 3 gh release upload "$tag" dist/* --clobber
-  fi
 else
-  cat "$work/tag.err" >&2
+  exit 1
+fi
+
+# Wait for the published release, taking over when its creator stopped.
+quiet=0
+polls=0
+release=""
+while [ "$published" = false ]; do
+  release="$(xgh_published_id "$tag")"
+  if [ -n "$release" ]; then break; fi
+  drafts="$(xgh_drafts "$tag")"
+  own="$(awk -v os="$os" '$3 == os { print $1; exit }' <<< "$drafts")"
+  takeover=""
+  if [ -n "$own" ]; then
+    echo "Found this OS's draft of $tag from an earlier attempt; finishing it"
+    takeover="$own"
+  elif [ -z "$drafts" ]; then
+    quiet=$((quiet + 1))
+    if [ "$quiet" -ge "$quiet_polls" ]; then
+      echo "$tag has had no release or draft for $quiet polls; creating it with the $os bundles"
+      takeover=new
+    fi
+  else
+    quiet=0
+    young="$(awk -v stale="$stale_seconds" '$2 < stale' <<< "$drafts")"
+    if [ -z "$young" ]; then
+      echo "$tag has only drafts older than $stale_seconds seconds; creating it with the $os bundles"
+      takeover=new
+    fi
+  fi
+  if [ -n "$takeover" ]; then
+    rc=0
+    if [ "$takeover" = new ]; then create || rc=$?; else create "$takeover" || rc=$?; fi
+    if [ "$rc" = 0 ]; then published=true; break; fi
+    if [ "$rc" != 3 ]; then exit 1; fi
+    quiet=0
+    continue
+  fi
+  polls=$((polls + 1))
+  if [ "$polls" -ge "$wait_polls" ]; then
+    echo "::error::$tag was not published within $wait_polls polls"
+    exit 1
+  fi
+  echo "Waiting for $tag to be published"
+  sleep "$poll"
+done
+
+if [ "$published" = true ]; then
+  release="$created"
+else
+  echo "Adding the $os bundles to $tag"
+  fill "$release"
+fi
+if [ -z "$release" ]; then
+  echo "::error::$tag has no published release to finish" >&2
   exit 1
 fi
 
 # Rebuild the shared files until a fresh read matches the parts present.
-names() { gh api "repos/$repo/releases/tags/$tag" --jq '.assets[].name'; }
 converged=false
 for attempt in 1 2 3 4 5 6 7 8; do
   rm -rf "$work/parts" "$work/current"
   mkdir -p "$work/parts" "$work/current"
-  parts=()
+  xgh_assets "$release" > "$work/assets"
+  names=()
   while read -r name; do
-    case "$name" in feed-*.json | SHA256SUMS-*) parts+=(-p "$name") ;; esac
-  done < <(names)
-  if [ "${#parts[@]}" -gt 0 ]; then
-    gh release download "$tag" -D "$work/parts" "${parts[@]}"
+    case "$name" in feed-*.json | SHA256SUMS-*) names+=("$name") ;; esac
+  done < "$work/assets"
+  if [ "${#names[@]}" -gt 0 ]; then
+    xgh_download "$release" "$work/parts" "${names[@]}"
   fi
-  bash "$here/experimental-merge.sh" "$work/parts" "$sha"
+  bash "$here/experimental-merge.sh" "$work/parts" "$sha" "$work/assets"
   expected="$work/parts/out"
 
-  current=()
   for name in latest.json SHA256SUMS; do
-    if names | grep -qx "$name"; then current+=(-p "$name"); fi
+    if grep -qx "$name" "$work/assets"; then
+      xgh_download "$release" "$work/current" "$name" || true
+    fi
   done
-  if [ "${#current[@]}" -gt 0 ]; then
-    gh release download "$tag" -D "$work/current" "${current[@]}" || true
-  fi
   # Compared without carriage returns, in case the API normalises line endings.
-  gh release view "$tag" --json body --jq .body | tr -d '\r' > "$work/current/notes.md"
+  xgh_body_get "$release" | tr -d '\r' > "$work/current/notes.md"
 
   matches=true
   for name in latest.json SHA256SUMS; do
@@ -146,10 +208,10 @@ for attempt in 1 2 3 4 5 6 7 8; do
   echo "Updating the shared files of $tag (attempt $attempt)"
   files=("$expected/SHA256SUMS")
   if [ -e "$expected/latest.json" ]; then files+=("$expected/latest.json"); fi
-  retry 3 gh release upload "$tag" "${files[@]}" --clobber || true
-  retry 3 gh release edit "$tag" --notes-file "$expected/notes.md" || true
+  retry 3 xgh_upload "$release" "${files[@]}" || true
+  retry 3 xgh_body_set "$release" "$expected/notes.md" || true
   # Let a publisher writing at the same time finish before reading back.
-  sleep $((attempt * 3))
+  sleep "$(awk -v p="$poll" -v a="$attempt" 'BEGIN { print (p < 3 ? p : 3) * a }')"
 done
 if [ "$converged" != true ]; then
   echo "::error::the shared files of $tag did not settle; rerun this job to rebuild them"
@@ -166,4 +228,4 @@ fi
   fi
 } >> "$summary"
 
-bash "$here/prune-releases.sh" experimental "$tag"
+xgh_prune "$tag"

@@ -52,7 +52,8 @@ verdict() {
       if any(.[]; .name == $n) then map(if .name == $n then .status = $s | .conclusion = (if $c == "" then null else $c end) else . end)
       else . + [{name: $n, status: $s, conclusion: (if $c == "" then null else $c end)}] end' <<< "$jobs")"
   done
-  jq -n --arg s "$status" --argjson jobs "$jobs" '{run: {status: $s}, jobs: $jobs}' |
+  jq -n --arg s "$status" --argjson jobs "$jobs" --argjson e "${EXPECTED:-null}" \
+    '{run: {status: $s}, jobs: $jobs} + (if $e == null then {} else {expected: $e} end)' |
     bash scripts/ci/ci-os-verdict.sh | tr '\n' ';'
 }
 check "verdict: all green" "linux pass;windows pass;macos pass;" "$(verdict completed)"
@@ -81,6 +82,37 @@ check "verdict: a finished run with no jobs fails" \
   "linux fail no CI jobs ran for it;windows fail no CI jobs ran for it;macos fail no CI jobs ran for it;" \
   "$(jq -n '{run: {status: "completed"}, jobs: [{name: "CI gate", status: "completed", conclusion: "success"}]}' |
     bash scripts/ci/ci-os-verdict.sh | tr '\n' ';')"
+check "verdict: stable-markers and every CI gate are not legs" "linux pass;windows pass;macos pass;" \
+  "$(verdict completed 'stable-markers=completed/failure' 'CI gate (experimental)=completed/failure')"
+
+# With ci.yml's job list, an OS is decided once its own and the shared jobs are done, while
+# another OS's legs still run.
+expected_json="$(jq -R . "$fixtures/ci-expected.txt" | jq -s .)"
+check "verdict: an OS passes before the run ends once every job exists" "linux pass;windows pass;macos wait;" \
+  "$(EXPECTED="$expected_json" verdict in_progress 'rust (macos-latest)=in_progress/')"
+check "verdict: another OS still fails early" "linux pass;windows fail limits (windows-latest)=failure;macos wait;" \
+  "$(EXPECTED="$expected_json" verdict in_progress 'rust (macos-latest)=queued/' 'limits (windows-latest)=completed/failure')"
+check "verdict: a shared job still running holds every OS" "linux wait;windows wait;macos wait;" \
+  "$(EXPECTED="$expected_json" verdict in_progress 'deny=in_progress/')"
+missing="$(jq '. + ["harnesses"]' <<< "$expected_json")"
+check "verdict: a job not created yet holds every OS until the run ends" "linux wait;windows wait;macos wait;" \
+  "$(EXPECTED="$missing" verdict in_progress)"
+check "verdict: the finished run then decides" "linux pass;windows pass;macos pass;" \
+  "$(EXPECTED="$missing" verdict completed)"
+check "verdict: detect done but its dependants not yet created waits" "linux wait;windows wait;macos wait;" \
+  "$(jq -n --argjson e "$expected_json" '{run: {status: "in_progress"}, expected: $e,
+      jobs: [{name: "detect", status: "completed", conclusion: "success"}]}' |
+    bash scripts/ci/ci-os-verdict.sh | tr '\n' ';')"
+
+# --- ci-expected-jobs.sh ----------------------------------------------------------------------
+check "expected jobs: names or keys, top-level jobs only" \
+  'detect;rust;server image (${{ matrix.arch }});CI gate;' \
+  "$(bash scripts/ci/ci-expected-jobs.sh "$fixtures/workflow.yml" | tr '\n' ';')"
+real="$(bash scripts/ci/ci-expected-jobs.sh | tr '\n' ';')"
+case "$real" in
+  "detect;"*"CI gate;"*) ;;
+  *) check "expected jobs: ci.yml starts with detect and has the gate" "detect;...;CI gate;" "$real" ;;
+esac
 
 # --- updater-manifest.sh ----------------------------------------------------------------------
 # signed <dir> <file...>: installers with signatures.
@@ -165,16 +197,122 @@ check "merge: no signed parts, no feed" "absent" "$([ -e "$unsigned/out/latest.j
 # --- experimental-prune-plan.sh ---------------------------------------------------------------
 plan="$(bash scripts/ci/experimental-prune-plan.sh v0.2.120-experimental < "$fixtures/releases.json" | tr '\n' ';')"
 # v0.2.120 holds Linux only, so v0.2.119 (Windows) and the pre-split v0.2.118 (macOS) stay;
-# v0.2.117 and the old -experimental.3 name go, and so does the leftover draft of v0.2.119.
-# The draft of v0.2.300 may be a release being created and is left alone; main and runtime-pack
-# releases are never touched.
+# v0.2.117 and the old -experimental.3 name go, and so does the leftover draft of v0.2.119. The
+# draft of v0.2.116 is older than the kept version (a creator that stopped) and goes; the draft of
+# v0.2.300 may be a release being created and is left alone. Main, runtime-pack and tags only
+# resembling experimental ones (v0.2.x-experimental-odd) are never touched.
 check "prune: keeps each OS's newest build" \
-  "release v0.2.117-experimental;release v0.1.4-experimental.3;draft 901;" "$plan"
+  "release v0.2.117-experimental;release v0.1.4-experimental.3;draft 901;draft 902;" "$plan"
 all="$(jq '[.[] | if .tag_name == "v0.2.120-experimental" then .assets += ["SHA256SUMS-windows", "SHA256SUMS-macos"] else . end]' \
   "$fixtures/releases.json" | bash scripts/ci/experimental-prune-plan.sh v0.2.120-experimental | tr '\n' ';')"
 check "prune: a complete newest release replaces the rest" \
-  "release v0.2.119-experimental;release v0.2.118-experimental;release v0.2.117-experimental;release v0.1.4-experimental.3;draft 901;" \
+  "release v0.2.119-experimental;release v0.2.118-experimental;release v0.2.117-experimental;release v0.1.4-experimental.3;draft 901;draft 902;" \
   "$all"
+
+# --- publish-experimental.sh, against a fake GitHub (fixtures/experimental/fake-gh.sh) ----------
+v=0.2.130-experimental tag=v0.2.130-experimental sha=0123456789abcdef
+root="$(pwd)"
+# dist <dir> <os>: a signed bundle set for one OS.
+dist() {
+  case "$2" in
+    linux) signed "$1/dist" "Imperium_${v}_amd64.AppImage"; echo cli > "$1/dist/imperium-linux-x64.tar.gz" ;;
+    windows) signed "$1/dist" "Imperium_${v}_x64-setup.exe"; echo cli > "$1/dist/imperium-windows-x64.tar.gz" ;;
+    macos) signed "$1/dist" "Imperium_${v}_aarch64.app.tar.gz"; echo cli > "$1/dist/imperium-macos-arm64.tar.gz" ;;
+  esac
+}
+# publish <scenario> <os>: run the publisher for one OS in its own directory.
+publish() {
+  local dir="$work/$1/$2"
+  mkdir -p "$dir"
+  [ -d "$dir/dist" ] || dist "$dir" "$2"
+  (cd "$dir" && GITHUB_REPOSITORY=owner/repo GITHUB_STEP_SUMMARY=/dev/null FAKE_GH="$work/$1/gh" \
+    EXPERIMENTAL_GH_LIB="$root/$fixtures/fake-gh.sh" EXPERIMENTAL_POLL_SECONDS=0.1 \
+    EXPERIMENTAL_TAKEOVER_POLLS=3 EXPERIMENTAL_WAIT_POLLS=300 \
+    bash "$root/scripts/ci/publish-experimental.sh" "$v" "$sha" "$2") > "$work/$1/$2.log" 2>&1
+}
+# state <scenario>: the published release's id, assets, feed platforms and remaining drafts.
+published_id() { cat "$work/$1/gh/pub/$tag/id"; }
+assets() { ls "$work/$1/gh/rel/$(published_id "$1")/assets" | tr '\n' ' '; }
+feed() { jq -r '.platforms | keys | join(" ")' "$work/$1/gh/rel/$(published_id "$1")/assets/latest.json"; }
+drafts_left() { grep -lx 1 "$work/$1"/gh/rel/*/draft 2> /dev/null | wc -l | tr -d ' '; }
+# uploads_ordered <scenario>: every OS's parts were uploaded into the published release after all
+# of its bundles (no feed names an installer before it is there).
+uploads_ordered() {
+  awk -v id="$(published_id "$1")" '
+    $1 == "upload" && $2 == id {
+      n = $3; os = ""
+      if (n ~ /AppImage|linux/) os = "linux"; else if (n ~ /setup|windows/) os = "windows"
+      else if (n ~ /app[.]tar|macos/) os = "macos"
+      if (n ~ /^(feed-|SHA256SUMS-)/) { part[os] = NR } else if (os != "") { if (NR > last[os]) last[os] = NR }
+    }
+    END { for (o in part) if (last[o] > part[o]) { print "late bundle for " o; bad = 1 } exit bad }
+  ' "$work/$1/gh/log"
+}
+mkdir -p "$work/race/gh" "$work/conflict/gh" "$work/own/gh" "$work/stale/gh" "$work/orphan/gh" "$work/other/gh"
+
+# Three OSes at once: one creates, the others wait and add; nobody fails.
+publish race linux & p1=$!
+publish race windows & p2=$!
+publish race macos & p3=$!
+for p in "$p1" "$p2" "$p3"; do
+  wait "$p" || check "publish race: every OS succeeds" success "failed (see logs)"
+done
+check "publish race: one tag, one published release" "1 1" \
+  "$(grep -c '^ref ' "$work/race/gh/log") $(grep -c '^publish ' "$work/race/gh/log")"
+check "publish race: the feed has every OS" "darwin-aarch64 linux-x86_64 windows-x86_64" "$(feed race)"
+check "publish race: every part is in the release" "6" \
+  "$(assets race | tr ' ' '\n' | grep -cE '^(feed|SHA256SUMS)-')"
+check "publish race: no draft is left" "0" "$(drafts_left race)"
+uploads_ordered race > /dev/null || check "publish race: parts after bundles" ordered "$(uploads_ordered race)"
+grep -q 'Platforms in this release: Linux (x64, arm64), Windows (x64, arm64), macOS (Apple silicon).' \
+  "$work/race/gh/rel/$(published_id race)/body" || check "publish race: notes list every OS" listed missing
+
+# The tag's creator finds another release published first: it joins instead of failing.
+touch "$work/conflict/gh/conflict-once"
+publish conflict linux || check "publish conflict: the creator joins" success "failed: $(tail -3 "$work/conflict/linux.log")"
+check "publish conflict: its draft is deleted" "0" "$(drafts_left conflict)"
+check "publish conflict: its bundles are in the published release" "linux-x86_64" "$(feed conflict)"
+uploads_ordered conflict > /dev/null || check "publish conflict: parts after bundles" ordered "$(uploads_ordered conflict)"
+
+# A rerun finds its own OS's draft from a stopped attempt and finishes it.
+(
+  FAKE_GH="$work/own/gh"
+  source "$fixtures/fake-gh.sh"
+  xgh_ref_create "$tag" "$sha"
+  fake_release "$tag" 1 60 "notes <!-- publisher: linux -->" > "$work/own/draft-id"
+)
+publish own linux || check "publish own draft: rerun succeeds" success "failed: $(tail -3 "$work/own/linux.log")"
+check "publish own draft: that draft is published" "$(cat "$work/own/draft-id")" "$(published_id own)"
+check "publish own draft: with its bundles" "linux-x86_64" "$(feed own)"
+
+# Only another OS's draft, older than the stale limit: taken over.
+(
+  FAKE_GH="$work/stale/gh"
+  source "$fixtures/fake-gh.sh"
+  xgh_ref_create "$tag" "$sha"
+  fake_release "$tag" 1 4000 "notes <!-- publisher: windows -->" > /dev/null
+)
+publish stale linux || check "publish stale draft: takes over" success "failed: $(tail -3 "$work/stale/linux.log")"
+check "publish stale draft: released with this OS" "linux-x86_64" "$(feed stale)"
+
+# The tag with no release and no draft (its creator stopped at once): taken over after a while.
+(FAKE_GH="$work/orphan/gh" && source "$fixtures/fake-gh.sh" && xgh_ref_create "$tag" "$sha")
+publish orphan windows || check "publish orphan tag: takes over" success "failed: $(tail -3 "$work/orphan/windows.log")"
+check "publish orphan tag: released with this OS" "windows-x86_64" "$(feed orphan)"
+
+# A tag of the version that points at another commit: refused.
+(FAKE_GH="$work/other/gh" && source "$fixtures/fake-gh.sh" && xgh_ref_create "$tag" fedcba9876543210)
+if publish other linux; then check "publish other commit: refused" refused published; fi
+
+# The merge drops a feed entry whose installer is not uploaded.
+gone="$work/gone"
+mkdir -p "$gone"
+cp "$parts/feed-linux.json" "$gone/"
+jq '.version = "0.2.120-experimental"' "$parts/feed-macos.json" > "$gone/feed-macos.json"
+printf '%s\n' linux-x86_64 linux-aarch64 > "$gone/assets"
+bash scripts/ci/experimental-merge.sh "$gone" abc123 "$gone/assets"
+check "merge: entries whose installer is missing are dropped" "linux-aarch64 linux-x86_64" \
+  "$(jq -r '.platforms | keys | join(" ")' "$gone/out/latest.json")"
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures experimental pipeline test(s) failed" >&2

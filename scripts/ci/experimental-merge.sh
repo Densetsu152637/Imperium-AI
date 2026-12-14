@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build an experimental release's shared files from its per-OS parts:
-#   experimental-merge.sh <dir> <sha>
+#   experimental-merge.sh <dir> <sha> [assets]
 # <dir> holds the parts each OS uploaded when it published: feed-<os>.json (that OS's updater
 # entries, a complete feed on its own) and SHA256SUMS-<os>. Writes <dir>/out/latest.json (when any
 # feed part exists), <dir>/out/SHA256SUMS and <dir>/out/notes.md. The result depends only on the
@@ -9,10 +9,12 @@
 # latest.json keeps the updater's static format, {version, notes, pub_date, platforms}, with the
 # union of the parts' platforms: a platform whose OS has not published for this version is absent
 # (the feed has one version, so it cannot point a platform at an older build without offering
-# that build again and again).
+# that build again and again). With [assets], a file listing the release's asset names, an entry
+# whose installer is not among them is dropped too, so the feed never names a file that is not
+# uploaded yet.
 set -euo pipefail
 
-dir="$1" sha="$2"
+dir="$1" sha="$2" assets="${3:-}"
 out="$dir/out"
 rm -rf "$out"
 mkdir -p "$out"
@@ -21,14 +23,19 @@ shopt -s nullglob
 feeds=("$dir"/feed-*.json)
 sums=("$dir"/SHA256SUMS-*)
 
+uploaded='null'
+if [ -n "$assets" ]; then uploaded="$(jq -R . "$assets" | jq -s .)"; fi
 if [ "${#feeds[@]}" -gt 0 ]; then
-  jq -s -S '
+  jq -s -S --argjson uploaded "$uploaded" '
     if (map(.version) | unique | length) != 1 then
       error("feed parts disagree on the version: \(map(.version) | unique | join(", "))")
     else . end
     | {version: .[0].version, notes: .[0].notes, pub_date: (map(.pub_date) | max),
-       platforms: (map(.platforms) | add)}
+       platforms: (map(.platforms) | add
+         | if $uploaded == null then . else with_entries(select(
+             (.value.url | split("/") | last) as $file | $uploaded | index($file))) end)}
   ' "${feeds[@]}" > "$out/latest.json"
+  if [ "$(jq '.platforms | length' "$out/latest.json")" = 0 ]; then rm "$out/latest.json"; fi
 fi
 
 : > "$out/SHA256SUMS"
