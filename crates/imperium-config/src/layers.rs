@@ -734,7 +734,7 @@ mod tests {
         .unwrap();
         assert!(!from_env.isolation.tier_unset);
         // Settings built without a configuration count as set: nothing else is probed.
-        assert!(!crate::Settings::default().isolation.tier_unset);
+        assert!(!crate::settings::IsolationSettings::default().tier_unset);
     }
 
     #[test]
