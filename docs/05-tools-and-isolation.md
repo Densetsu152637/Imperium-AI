@@ -1461,6 +1461,13 @@ checks are and are not):
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
   (`plugin-installs.json`, `plugin-migration.json`, `marketplaces.json`).
+- Writing under a project's `.imperium/harnesses/` (RatioHost stage 9): the Ratio packages there
+  run with the project's trust once its folder is in `ratio.trusted_projects`, so a write asks
+  every time in every mode (plan mode refuses it), like `.imperium/skills` and `.imperium/agents`
+  (`imperium_policy::permissions::project_extension_file`, matched by name wherever the project
+  is). The user's own `<config>/harnesses/` and a plugin's `harnesses/` (inside
+  `<config>/plugins` or a folder of `extensions.plugin_dirs`) were already guarded: a file tool's
+  write there is refused outright.
 - Commands that name the signed-in browser profile (`<data>/browser`, see
   [the debugger pipe and profile](#the-browsers-debugger-pipe-and-profile-implemented)), which the
   file tools refuse outright.

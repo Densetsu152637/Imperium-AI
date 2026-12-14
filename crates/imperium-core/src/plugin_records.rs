@@ -643,8 +643,21 @@ pub(crate) fn parse(folder: &Path) -> Option<plugins::Plugin> {
         .next()
 }
 
+/// Whether the plugin runs code once loaded: hooks, servers, or Ratio harnesses (a package of
+/// `harnesses/` runs with the plugin's trust, so the plugin needs the same approval as one with
+/// a hook). The folder's content hash covers the harness files, so an update withholds it again.
 fn has_code(plugin: &plugins::Plugin) -> bool {
-    !plugin.hooks.is_empty() || !plugin.servers.is_empty()
+    !plugin.hooks.is_empty() || !plugin.servers.is_empty() || holds_harnesses(&plugin.root)
+}
+
+/// Whether `<root>/harnesses` holds anything, or is itself a link (never followed: the gate
+/// reports a link as its own reason, and a link here must not hide harnesses from the check).
+fn holds_harnesses(root: &Path) -> bool {
+    let folder = root.join("harnesses");
+    if std::fs::symlink_metadata(&folder).is_ok_and(|meta| is_link(&meta)) {
+        return true;
+    }
+    std::fs::read_dir(&folder).is_ok_and(|mut entries| entries.next().is_some())
 }
 
 /// A folder the gate refuses, and why.

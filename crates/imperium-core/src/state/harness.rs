@@ -110,8 +110,37 @@ impl DaemonState {
         profiles
     }
 
+    /// The plugins' and the project's packages a selection may reach: the plugins the load-time
+    /// gate lets through (enabled by the user, and approved when they carry code or harnesses,
+    /// pinned by content hash) and the plugin folders of the user's own `extensions.plugin_dirs`
+    /// (which skip the gate, as their hooks do); and `project`'s `.imperium/harnesses/` only when
+    /// it is in `ratio.trusted_projects` of the user's own configuration (an environment's file
+    /// cannot set it).
+    pub(crate) fn harness_sources(&self, project: Option<&Path>) -> crate::harnesses::Sources {
+        let user = self.settings();
+        let gate =
+            crate::plugin_records::gate(&self.paths, crate::plugin_records::production_verifier());
+        let folders = gate
+            .allowed
+            .into_iter()
+            .chain(imperium_extensions::plugins::plugin_folders(
+                &user.extensions.plugin_dirs,
+            ));
+        let plugins = folders.filter_map(|folder| {
+            let plugin = crate::plugin_records::parse(&folder)?;
+            (!user.extensions.disabled_plugins.contains(&plugin.name))
+                .then(|| (plugin.name.clone(), folder))
+        });
+        let mut sources = crate::harnesses::Sources::none().with_plugins(plugins);
+        if let Some(project) = project {
+            sources = sources.with_project(project, &user.ratio.trusted_projects);
+        }
+        sources
+    }
+
     /// Resolves a selection against `settings` (the user's, narrowed by the environment's):
-    /// `native` always; anything else only with `ratio.enabled`.
+    /// `native` always; anything else only with `ratio.enabled`. `project` is the folder whose
+    /// `.imperium/harnesses/` may load, when it is trusted.
     ///
     /// # Errors
     ///
@@ -120,12 +149,15 @@ impl DaemonState {
         &self,
         spec: &str,
         settings: &imperium_config::Settings,
+        project: Option<&Path>,
     ) -> Result<Choice, String> {
         let choice = crate::harnesses::select(
             spec,
             &self.harness_profiles(),
             &self.settings().harness.settings,
             self.paths.config_dir(),
+            &self.harness_sources(project),
+            &self.settings().harness.offered,
         )?;
         if matches!(choice, Choice::Ratio(_)) && !settings.ratio.enabled {
             let why = if self.settings().ratio.enabled {
@@ -330,7 +362,7 @@ impl DaemonState {
         let id = session.id().to_owned();
         let settings = self.session_settings(&id);
         let choice = self
-            .select_harness(spec, &settings)
+            .select_harness(spec, &settings, Some(Path::new(session.project_dir())))
             .map_err(|e| (codes::INVALID_PARAMS, e))?;
         // A running session's tools, model and instructions are fixed when it starts: a profile
         // that carries any of them is selected by starting the session with it, never applied
@@ -414,7 +446,11 @@ impl DaemonState {
     /// `harnesses.list`.
     pub(crate) fn harnesses_list(&self) -> HarnessesListResult {
         let settings = self.settings();
-        let packages = crate::harnesses::list(self.paths.config_dir(), &settings.harness.offered)
+        let packages = crate::harnesses::list(
+            self.paths.config_dir(),
+            &settings.harness.offered,
+            &self.harness_sources(None),
+        )
             .into_iter()
             .map(|l| HarnessPackage {
                 name: l.name,
@@ -465,7 +501,11 @@ impl DaemonState {
                 Some(name) if !spec.trim().ends_with(".ratio") => name,
                 _ => spec.trim().to_owned(),
             };
-            match crate::harnesses::test(&target, self.paths.config_dir()) {
+            match crate::harnesses::test(
+                &target,
+                self.paths.config_dir(),
+                &self.harness_sources(None),
+            ) {
                 Ok(report) => {
                     result.tests = Some(imperium_protocol::methods::HarnessTestReport {
                         build_hash: report.build_hash.clone(),
@@ -495,6 +535,8 @@ impl DaemonState {
             &self.harness_profiles(),
             &self.settings().harness.settings,
             self.paths.config_dir(),
+            &self.harness_sources(None),
+            &self.settings().harness.offered,
         ) {
             Ok(Choice::Native { profile, .. }) => HarnessesCheckResult {
                 ok: true,
@@ -529,7 +571,11 @@ impl DaemonState {
     ///
     /// What [`crate::harnesses::source`] refuses.
     pub(crate) fn harnesses_source(&self, spec: &str) -> Result<HarnessesSourceResult, String> {
-        let (resolved, files) = crate::harnesses::source(spec, self.paths.config_dir())?;
+        let (resolved, files) = crate::harnesses::source(
+            spec,
+            self.paths.config_dir(),
+            &self.harness_sources(None),
+        )?;
         let program = &resolved.program;
         Ok(HarnessesSourceResult {
             harness: HarnessInfo {
@@ -562,7 +608,7 @@ impl DaemonState {
         template: &str,
     ) -> Result<(String, HarnessPromptPreview), String> {
         let settings = self.settings();
-        let selection = match self.select_harness(spec, &settings)? {
+        let selection = match self.select_harness(spec, &settings, None)? {
             Choice::Ratio(selection) => selection,
             Choice::Native { .. } => {
                 return Err(format!(

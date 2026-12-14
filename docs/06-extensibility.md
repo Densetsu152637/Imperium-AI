@@ -86,12 +86,12 @@ permissions, UI mod entry points, and router hints.
 - **The load-time gate (implemented).** At each session start the daemon checks every plugin
   folder under `<config>/plugins` and withholds the **whole plugin** (skills, commands and agents
   too) from the new session, whatever `extensions.disabled_plugins` says, when: the folder has
-  hooks or MCP servers and no record (`not installed by Imperium: approve to load`); the folder
+  hooks, MCP servers or Ratio harnesses (a non-empty `harnesses/` folder, or one that is a link) and no record (`not installed by Imperium: approve to load`); the folder
   name, recorded name and manifest name are not all equal (the folder name is compared only for
   plugins Imperium downloaded; a preexisting or user plugin, such as a clone, may sit in a folder
   of another name); the folder is, or holds, a symbolic
   link, junction or other reparse point; its content hash differs from the recorded one; or it
-  has hooks or servers and no approval the build honours whose hash and run summary digest
+  has hooks, servers or harnesses and no approval the build honours whose hash and run summary digest
   (`plugins::runs`) equal what is there now. An unrecorded folder with neither hooks nor servers
   loads, except one an agent installed (`origin = agent`): that is withheld, with or without code,
   unless it has an approval the build honours whose hash equals what is there now (`an agent
@@ -499,7 +499,10 @@ You review code. Report only problems you can point to ...
   stage 4). `harness_settings` is a table of short text values (identifier keys, each value at
   most 4 KiB, a file over that is skipped when it loads) merged into
   `[harness.settings."<package>"]` for that agent only, and only for a profile of your own
-  `<config>/agents/` or a built-in one; a plugin's or project's is ignored with a notice. The
+  `<config>/agents/` or a built-in one; a plugin's or project's is ignored with a notice. A profile
+  from a plugin or a project (or a pack) may name only a package of its own source
+  (`plugin:<its plugin>/<name>`, `project:<name>`) or one `harness.offered` lists; any other
+  `harness` is refused when it is selected. The
   built-in profiles are named after the packages Imperium ships (`emperor`, `consul`, `aedile`,
   `apparitor`, `quaestor`), each `harness: ratio:user:<name>`; a file of yours of the same name
   that sets a `harness` replaces one, and one that does not (a plain subagent) cannot: those names
