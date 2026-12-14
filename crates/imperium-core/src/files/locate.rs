@@ -69,12 +69,18 @@ fn same(a: &Component<'_>, b: &Component<'_>) -> bool {
     }
 }
 
-/// Whether `path` lies at or under `base` by spelling alone (no file system call).
+/// When `path` lies at or under `base` by spelling alone (no file system call), the number of
+/// its components that spell `base`.
+fn under_by_spelling(path: &[Component<'_>], base: &Path) -> Option<usize> {
+    let base = lexical(base)?;
+    (path.len() >= base.len() && path.iter().zip(base.iter()).all(|(a, b)| same(a, b)))
+        .then_some(base.len())
+}
+
+/// Whether `path` lies at or under `base` by spelling alone.
+#[cfg(test)]
 fn lexically_under(path: &[Component<'_>], base: &Path) -> bool {
-    let Some(base) = lexical(base) else {
-        return false;
-    };
-    path.len() >= base.len() && path.iter().zip(base.iter()).all(|(a, b)| same(a, b))
+    under_by_spelling(path, base).is_some()
 }
 
 pub(super) fn locate(
@@ -88,18 +94,6 @@ pub(super) fn locate(
         )));
     }
     let given_path = Path::new(given);
-    // The names as given, by the same rules as every `files.*` path: none made only of dots and
-    // spaces or ending in one, which Windows could read as `..` or another name, and no device.
-    for component in given_path.components() {
-        if let Component::Normal(name) = component {
-            let name = name
-                .to_str()
-                .ok_or_else(|| FilesError::BadPath("the path is not valid text".to_owned()))?;
-            if let Some(why) = names::name_problem(name) {
-                return Err(FilesError::BadPath(format!("{given:?} {why}")));
-            }
-        }
-    }
     let absolute = if given_path.is_absolute() {
         given_path.to_path_buf()
     } else {
@@ -115,21 +109,39 @@ pub(super) fn locate(
     let canonicals = files.canonicals();
     // By spelling first: nothing outside every root reaches the file system.
     let spelled = lexical(&absolute).ok_or(FilesError::Outside)?;
-    let under_a_root = files
+    // The deepest root the spelling falls under, by the length of its spelling.
+    let under = files
         .roots
         .iter()
         .zip(&canonicals)
-        .any(|(root, canonical)| {
-            lexically_under(&spelled, Path::new(&root.folder))
-                || canonical
+        .flat_map(|(root, canonical)| {
+            [
+                under_by_spelling(&spelled, Path::new(&root.folder)),
+                canonical
                     .as_ref()
-                    .is_some_and(|canonical| lexically_under(&spelled, canonical))
-        });
-    if !under_a_root {
+                    .and_then(|canonical| under_by_spelling(&spelled, canonical)),
+            ]
+        })
+        .flatten()
+        .max();
+    let Some(root_length) = under else {
         return Err(FilesError::BadPath(format!(
             "{given:?} is not inside any folder of this session (another session's worktree \
              or a place outside its folders is not shown)"
         )));
+    };
+    // The names below the root, by the rules of every `files.*` path (names.rs): none made only
+    // of dots and spaces, which Windows could read as `..`, and the Windows-only rules there. The
+    // folders above the root are the session's own and are not judged.
+    for component in &spelled[root_length..] {
+        if let Component::Normal(name) = component {
+            let name = name
+                .to_str()
+                .ok_or_else(|| FilesError::BadPath("the path is not valid text".to_owned()))?;
+            if let Some(why) = names::name_problem(name) {
+                return Err(FilesError::BadPath(format!("{given:?} {why}")));
+            }
+        }
     }
     // `..` below a name that does not exist cannot be resolved by the file system; refuse it.
     let resolved = resolve(&absolute)?;

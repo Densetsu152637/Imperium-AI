@@ -1157,3 +1157,42 @@ async fn locate_refuses_names_of_dots_and_spaces() {
             .is_ok()
     );
 }
+
+/// Only the names below the root are judged: a session folder under a folder called `aux` (a
+/// Windows device name, an ordinary name elsewhere) is located like any other.
+#[cfg(unix)]
+#[tokio::test]
+async fn locate_judges_only_the_names_below_the_root() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, outer) = folder();
+    let root = outer.join("aux").join("proj.");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "").unwrap();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(&root.display().to_string(), None, SessionOptions::default())
+        .unwrap();
+    let session = session.id().to_string();
+    let absolute = root.join("src").join("a.rs").display().to_string();
+    for path in ["src/a.rs", absolute.as_str()] {
+        let located = daemon.files_locate(locate(&session, path)).await.unwrap();
+        assert_eq!(
+            (located.root, located.path.as_str()),
+            (0, "src/a.rs"),
+            "{path}"
+        );
+    }
+    // Below the root the same rules as files.read still hold.
+    assert!(
+        daemon
+            .files_locate(locate(&session, "src/.. /a.rs"))
+            .await
+            .is_err()
+    );
+    assert!(
+        daemon
+            .files_locate(locate(&session, "src/nul.txt"))
+            .await
+            .is_err()
+    );
+}

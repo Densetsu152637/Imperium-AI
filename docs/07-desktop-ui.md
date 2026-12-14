@@ -428,6 +428,10 @@ is read again when the connection returns.
     brings the source to its line.
   - Not yet: the preview following typing, which waits for the editable buffer (plan 66 stage
     E3a); today it follows the file when it is read again.
+  - On Windows, a file or folder whose name ends in a dot or a space (possible on a WSL or Linux
+    share such as `\\wsl.localhost\...`) is refused by the Files panel and the preview, because
+    Windows would read the name as another one; names made only of dots and spaces are refused
+    everywhere.
 - The panel is built in: mods cannot wrap or replace it, and it takes no modules.
 
 ## Shell
