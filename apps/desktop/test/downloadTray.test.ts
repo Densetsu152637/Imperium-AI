@@ -125,7 +125,9 @@ test("the card is mounted in the main window's corner stack, labelled, with Canc
   assert.match(tray, /document\.visibilityState === "visible" && document\.hasFocus\(\) && onScreen\.current/);
   assert.match(src("models/downloads/downloadTray.css"), /prefers-reduced-motion: reduce/);
   // The model browser no longer lists other downloads itself.
-  assert.doesNotMatch(src("models/browser/ModelBrowser.tsx"), /DownloadList|model-browser-downloads/);
+  for (const name of ["ModelBrowser.tsx", "BrowserPanes.tsx", "RepoDetail.tsx"]) {
+    assert.doesNotMatch(src(`models/browser/${name}`), /DownloadList|model-browser-downloads/);
+  }
 });
 
 test("a sleep or a long pause between ticks is not counted as time the failed row was seen", () => {
