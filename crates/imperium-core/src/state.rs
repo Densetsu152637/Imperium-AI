@@ -123,6 +123,7 @@ mod environments;
 mod eval;
 mod extensions;
 pub(crate) mod harness;
+mod isolation;
 pub(crate) use extensions::plugin_switch;
 mod lifetime;
 mod memory_migration;
@@ -500,6 +501,11 @@ pub struct DaemonState {
     /// The notice naming saved allow rules that are not applied because they would run any code,
     /// until the first session started after load shows it.
     over_broad_notice: Mutex<Option<String>>,
+    /// How an unset `isolation.tier` is resolved ([`DaemonState::resolve_isolation_default`]),
+    /// what the probe found (it runs once), and why the default fell back to `policy`.
+    isolation_probe: OnceLock<isolation::OsTierProbe>,
+    isolation_probed: OnceLock<Result<(), imperium_tools::OsTierUnavailable>>,
+    isolation_fallback: Mutex<Option<imperium_tools::OsTierUnavailable>>,
     /// Budgets and the usage ledger they count.
     budgets: crate::budgets::BudgetBook,
     /// The session search index, opened on first use.
@@ -646,6 +652,9 @@ impl DaemonState {
             resources: Arc::default(),
             permissions,
             over_broad_notice: Mutex::new(over_broad_notice),
+            isolation_probe: OnceLock::new(),
+            isolation_probed: OnceLock::new(),
+            isolation_fallback: Mutex::new(None),
             budgets,
             session_index: OnceLock::new(),
             measurements: model_awareness::Measurements::default(),
@@ -1120,7 +1129,8 @@ impl DaemonState {
     }
 
     /// Replaces the settings snapshot, such as after the app saved model settings.
-    pub(crate) fn replace_settings(&self, settings: Settings) {
+    pub(crate) fn replace_settings(&self, mut settings: Settings) {
+        self.resolve_isolation(&mut settings);
         protect_extension_dirs(&self.paths, &settings);
         *self
             .settings
@@ -1606,6 +1616,7 @@ fn summary(session: &Session) -> SessionSummary {
         permission_mode: Some(session.permission_mode().as_str().to_string()),
         reasoning: false,
         isolation: session.isolation().to_string(),
+        isolation_notice: None,
         title: session.title(),
         status,
         status_detail,

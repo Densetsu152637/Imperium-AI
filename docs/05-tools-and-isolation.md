@@ -2006,7 +2006,35 @@ container tier is refused: configuration validation rejects `isolation.tier = "c
 `config.set` answers `-32010` (`container_tier`), and a session whose commands would run in
 containers (the tier, or an environment's Docker runtime: an image, or a running container
 through `docker exec`) does not start, since a server has no Docker socket to give.
-The file tools stay tier 0 (they run in the daemon, confined to the workspace). Not yet: policy
+The file tools stay tier 0 (they run in the daemon, confined to the workspace).
+
+<a id="the-default-tier"></a>**The default tier (implemented).** With `isolation.tier` unset in
+every configuration layer, the daemon probes the OS tier once when it starts and uses `os` where
+the probe passes: on Linux, `bwrap` on the daemon's `PATH` and able to create its namespaces (a
+`bwrap --ro-bind / / true` run); on macOS, `sandbox-exec` on `PATH` accepting a trivial profile.
+Windows has no OS tier yet and resolves to `policy`. A tier set anywhere (the user's
+`config.toml`, the app's settings file, `IMPERIUM_ISOLATION__TIER`) is kept as written, with no
+probe. A session whose commands run in `policy` because the OS tier is not available shows a
+notice in its header (`SessionSummary.isolation_notice`, also on `session.create`'s result) and
+once in its transcript (a `notice` event, so the session's journal records it): *Commands run
+with your own rights: the OS sandbox is not available here (reason)*, where the reason is one of
+`Windows`, `bubblewrap missing`, `namespaces refused`, `sandbox-exec missing`, or `probe failed:
+<error>`. `imperium chat` prints it on stderr as a `warning:` line, and the daemon's log has a
+warning line at start. A user who set `policy` sees the tier as before, without the notice. A
+session whose environment asked for a stricter tier, a remote runtime's, and a headless run's
+(`imperium run --headless`, whose commands run only in the
+[throwaway sandbox](#throwaway-sandbox-implemented-in-part), never at the session tier) show none.
+`isolation.*` is [user-only](#user-only-settings): no agent, rule, mode or repository file
+lowers the tier, and an environment's `.imperium/config.toml` may ask only for a stricter one
+(`container` on the default `os`; asking for `policy` is ignored and listed as refused). What the
+OS tier changes: the filesystem is read-only outside the session's folders, the scratch folder
+and grants, Wayland's socket is hidden, and no tool cache (`~/.cargo`, `~/.npm`, `~/.cache/pip`)
+is writable by default, since a writable shared cache is a way to plant code; a command that
+fails on a read-only path names it, and a path grant (the user's alone) makes it writable.
+`isolation.network` keeps its default (`true`). With `isolation.os_backend = "landlock"` the same
+probe decides the default; the backend then runs commands as described above.
+
+Not yet: policy
 forcing tiers per model or agent, GPU flags for containers, Windows AppContainer, and a default
 dev image.
 
