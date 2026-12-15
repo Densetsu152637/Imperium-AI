@@ -607,30 +607,30 @@ impl Agent {
             return Ok(Err(message));
         }
         let holder = self.holder();
-        let (client, lease) = match self
+        let ticket = match self
             .until_stopped(self.client_for(model, &holder, None, false))
             .await?
         {
-            Ok(client) => client,
+            Ok(ticket) => ticket,
             Err(error) => return Ok(Err(error.to_string())),
         };
         let mut ignore = |_: &str| {};
         let started = Instant::now();
         let completion = self
-            .until_stopped(client.stream(
+            .until_stopped(ticket.client.stream(
                 ChatRequest {
                     model: &model.model,
                     messages: request,
                     tools: &[],
-                    slot: lease.as_ref().and_then(|lease| lease.slot),
-                    max_tokens: lease.as_ref().and_then(|lease| lease.max_tokens),
+                    slot: ticket.slot(),
+                    max_tokens: ticket.max_tokens(),
                     // A summary needs no deliberation: no reasoning control is sent.
                     effort: None,
                 },
                 &mut ignore,
             ))
             .await;
-        drop(lease);
+        drop(ticket);
         let completion = completion?;
         if let Err(error) = &completion {
             self.book_failed_call(error, &model.spec);
@@ -668,7 +668,7 @@ impl Agent {
         tools: &[(Category, String)],
         scale: Option<f64>,
     ) -> Result<Measured, SwitchError> {
-        let (client, _lease) = self
+        let ticket = self
             .until_stopped(self.client_for(model, &self.holder(), None, false))
             .await?
             .map_err(SwitchError::Unavailable)?;
@@ -677,11 +677,12 @@ impl Agent {
             spans,
             tools,
         };
-        self.until_stopped(
-            self.shared
-                .tokens
-                .measure(client.as_ref(), model, &request, scale),
-        )
+        self.until_stopped(self.shared.tokens.measure(
+            ticket.client.as_ref(),
+            model,
+            &request,
+            scale,
+        ))
         .await
     }
 
