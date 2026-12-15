@@ -46,72 +46,7 @@ impl Supervisor {
 
             Action::RestoreSlot { model, holder } => self.bring_back(&model, &holder, reason).await,
             Action::Load { model } => self.bring_back(&model, "residency", reason).await,
-            Action::ResizePool { model, tokens } => {
-                let (busy, held, idle_since) = {
-                    let mut state = lock(&self.state);
-                    let users = lock(&self.presence.users);
-                    let Some(entry) = state.loaded.get_mut(&model) else {
-                        return Err(format!("{model} is not loaded"));
-                    };
-                    if entry.pool.tokens.is_none() || entry.launch.pool_fixed {
-                        return Err(format!("the KV pool of {model} cannot grow"));
-                    }
-                    // A shrink is never worth holding calls back for: it happens only while
-                    // nothing runs on the model, no call waits for it, no agent is mid-turn on
-                    // it (between its calls), and no load or unload is in flight, so a call
-                    // arriving meanwhile never waits out another model's load behind it. The
-                    // next look decides afresh.
-                    let held = if tokens < entry.pool.pool_tokens {
-                        if entry.busy() || entry.stale || entry.growing || entry.promoting {
-                            return Err(format!("{model} is in use, so its KV pool is not shrunk"));
-                        }
-                        if Presence::claims(&users, &model, &entry.batch, None) != Claim::None {
-                            return Err(format!(
-                                "an agent is mid-turn on {model}, so its KV pool is not shrunk"
-                            ));
-                        }
-                        let Ok(swapping) = Arc::clone(&self.swapping).try_lock_owned() else {
-                            return Err(format!(
-                                "a model is loading or unloading, so the KV pool of {model} is \
-                                 not shrunk now"
-                            ));
-                        };
-                        Some(swapping)
-                    } else {
-                        None
-                    };
-                    entry.stale = true;
-                    entry.growing = true;
-                    let idle_since = (
-                        *lock(&entry.pool.last_used),
-                        *lock(&entry.pool.last_interactive),
-                    );
-                    (entry.busy(), held, idle_since)
-                };
-                if held.is_some() {
-                    // The pool it starts with next is the one asked for, not the most it grew to.
-                    lock(&self.grown).insert(model.clone(), tokens);
-                } else {
-                    self.grow_to(&model, tokens);
-                }
-                self.changed.notify_waiters();
-                if busy {
-                    // A call waits for it: that call restarts it ([`Step::Restart`]).
-                    return Ok(());
-                }
-                let swapping = match held {
-                    Some(swapping) => swapping,
-                    None => Arc::clone(&self.swapping).lock_owned().await,
-                };
-                self.restart_flagged(&model, swapping).await;
-                // Nothing waited to load it again: it is loaded with its new pool now, so a
-                // resize never unloads a model (only `idle_unload_s` does).
-                if !lock(&self.state).loaded.contains_key(&model) {
-                    self.bring_back(&model, "residency", reason).await?;
-                    self.keep_idle_since(&model, idle_since);
-                }
-                Ok(())
-            }
+            Action::ResizePool { model, tokens } => self.resize_pool(model, tokens, reason).await,
             Action::SetBudget {
                 vram_bytes,
                 ram_bytes,
@@ -128,6 +63,74 @@ impl Supervisor {
                 Ok(())
             }
         }
+    }
+
+    /// [`Action::ResizePool`]: restarts `model` with a pool of `tokens` once no call runs on it.
+    async fn resize_pool(&self, model: String, tokens: u32, reason: Reason) -> Result<(), String> {
+        let (busy, held, idle_since) = {
+            let mut state = lock(&self.state);
+            let users = lock(&self.presence.users);
+            let Some(entry) = state.loaded.get_mut(&model) else {
+                return Err(format!("{model} is not loaded"));
+            };
+            if entry.pool.tokens.is_none() || entry.launch.pool_fixed {
+                return Err(format!("the KV pool of {model} cannot grow"));
+            }
+            // A shrink is never worth holding calls back for: it happens only while
+            // nothing runs on the model, no call waits for it, no agent is mid-turn on
+            // it (between its calls), and no load or unload is in flight, so a call
+            // arriving meanwhile never waits out another model's load behind it. The
+            // next look decides afresh.
+            let held = if tokens < entry.pool.pool_tokens {
+                if entry.busy() || entry.stale || entry.growing || entry.promoting {
+                    return Err(format!("{model} is in use, so its KV pool is not shrunk"));
+                }
+                if Presence::claims(&users, &model, &entry.batch, None) != Claim::None {
+                    return Err(format!(
+                        "an agent is mid-turn on {model}, so its KV pool is not shrunk"
+                    ));
+                }
+                let Ok(swapping) = Arc::clone(&self.swapping).try_lock_owned() else {
+                    return Err(format!(
+                        "a model is loading or unloading, so the KV pool of {model} is \
+                         not shrunk now"
+                    ));
+                };
+                Some(swapping)
+            } else {
+                None
+            };
+            entry.stale = true;
+            entry.growing = true;
+            let idle_since = (
+                *lock(&entry.pool.last_used),
+                *lock(&entry.pool.last_interactive),
+            );
+            (entry.busy(), held, idle_since)
+        };
+        if held.is_some() {
+            // The pool it starts with next is the one asked for, not the most it grew to.
+            lock(&self.grown).insert(model.clone(), tokens);
+        } else {
+            self.grow_to(&model, tokens);
+        }
+        self.changed.notify_waiters();
+        if busy {
+            // A call waits for it: that call restarts it ([`Step::Restart`]).
+            return Ok(());
+        }
+        let swapping = match held {
+            Some(swapping) => swapping,
+            None => Arc::clone(&self.swapping).lock_owned().await,
+        };
+        self.restart_flagged(&model, swapping).await;
+        // Nothing waited to load it again: it is loaded with its new pool now, so a
+        // resize never unloads a model (only `idle_unload_s` does).
+        if !lock(&self.state).loaded.contains_key(&model) {
+            self.bring_back(&model, "residency", reason).await?;
+            self.keep_idle_since(&model, idle_since);
+        }
+        Ok(())
     }
 
     /// Takes a slot on `model` for `holder` with a call that reserves almost nothing, so its
