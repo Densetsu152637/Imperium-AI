@@ -16,35 +16,33 @@ impl Supervisor {
         cause: Reason,
         may_load: bool,
     ) -> Result<LocalLease, AcquireError> {
+        let model = self.loadable_model(id)?;
         let priority = request.priority;
-        let model = self
-            .model(id)
-            .ok_or_else(|| format!("no local model {id:?} in models.folders"))?;
-        if let Some(problem) = &model.info.load_problem {
-            return Err(format!("local model {id} cannot load: {problem}").into());
-        }
         let ticket = self.ticket(id, priority);
-        let lane = self.cpu_lane(id);
         let max_wait = Duration::from_secs(self.launch(id).max_wait_s);
         let mut deadline = tokio::time::Instant::now() + max_wait;
-        let setting = if lane.is_some() {
-            "max_wait_s of its model-table row or settings, or runtime.llamacpp.max_wait_s"
-        } else {
-            "max_wait_s of its settings, or runtime.llamacpp.max_wait_s"
-        };
-        let too_long = || {
-            format!(
-                "waited {} s for a slot on local model {id} or for room to load it ({setting})",
-                max_wait.as_secs()
-            )
-        };
         // Time spent waiting for a slot or for room, which the lease reports; loading the
         // model, swapping others out, and restoring a saved slot are not counted.
         let mut waited = Duration::ZERO;
-        let waiting = Waiting {
-            waits: &self.waits,
+        let adm = Admission {
+            id,
             holder,
+            model: &model,
+            request: &request,
+            ticket: &ticket,
+            cause,
+            waiting: Waiting {
+                waits: &self.waits,
+                holder,
+            },
+            max_wait,
+            setting: if self.cpu_lane(id).is_some() {
+                "max_wait_s of its model-table row or settings, or runtime.llamacpp.max_wait_s"
+            } else {
+                "max_wait_s of its settings, or runtime.llamacpp.max_wait_s"
+            },
         };
+        let waiting = &adm.waiting;
         loop {
             // Listen before looking, so a change between the two is not missed.
             let changed = self.changed.notified();
@@ -64,101 +62,32 @@ impl Supervisor {
                     let lease = lease.with_wait(waited);
                     return Ok(self.restore(id, holder, lease, restore, cause).await);
                 }
-                Step::Queued(mut queued) => {
-                    let pool = Arc::clone(&queued.pool);
-                    let queued_at = Instant::now();
-                    // Tokens first, then the slot, so a call never holds a slot while it waits
-                    // for tokens.
-                    waiting.set(if queued.tokens.is_none() && pool.tokens.is_some() {
-                        LocalWait::KvRoom
-                    } else {
-                        LocalWait::Slot
-                    });
-                    let tokens = match (queued.tokens.take(), &pool.tokens) {
-                        (Some(tokens), _) => Some(tokens),
-                        (None, Some(semaphore)) => Some(
-                            tokio::time::timeout_at(
-                                deadline,
-                                Arc::clone(semaphore).acquire_many_owned(queued.want),
-                            )
-                            .await
-                            .map_err(|_| too_long())?
-                            .map_err(|_| "the model was unloaded".to_string())?,
-                        ),
-                        (None, None) => None,
-                    };
-                    waiting.set(LocalWait::Slot);
-                    let slot = tokio::time::timeout_at(
-                        deadline,
-                        Arc::clone(&pool.permits).acquire_owned(),
-                    )
-                    .await
-                    .map_err(|_| too_long())?
-                    .map_err(|_| "the model was unloaded".to_string())?;
-                    let granted = Granted {
-                        slot,
-                        tokens,
-                        max_tokens: queued.max_tokens,
-                    };
-                    drop(queued);
-                    waited += queued_at.elapsed();
-                    if let Some((lease, restore)) =
-                        self.lease_if_current(id, &pool, granted, holder, priority, ticket.seq)?
+                Step::Queued(queued) => {
+                    match self
+                        .wait_queued(&adm, queued, deadline, &mut waited)
+                        .await?
                     {
-                        let lease = lease.with_wait(waited);
-                        return Ok(self.restore(id, holder, lease, restore, cause).await);
+                        Some((lease, restore)) => {
+                            let lease = lease.with_wait(waited);
+                            return Ok(self.restore(id, holder, lease, restore, cause).await);
+                        }
+                        // Unloaded meanwhile: wait for it again, keeping the place in line.
+                        None => continue,
                     }
-                    // Unloaded meanwhile: wait for it again, keeping the place in line.
-                    continue;
                 }
                 // `step` answers these only to a call that may load.
                 Step::Load | Step::Restart if !may_load => {
                     return Err(AcquireError::NotLoaded(id.to_string()));
                 }
-                Step::Load => {
-                    self.note_demand(id, &request);
-                    // Behind a load or unload in flight, perhaps of another model.
-                    waiting.set(LocalWait::OtherModel);
-                    let swapping = Arc::clone(&self.swapping).lock_owned();
-                    let swapping = tokio::time::timeout_at(deadline, swapping)
-                        .await
-                        .map_err(|_| too_long())?;
-                    match self.plan(&model, holder, priority, &ticket)? {
-                        Plan::Retry => continue,
-                        Plan::Load(load) => {
-                            waiting.set(if load.victims.is_empty() {
-                                LocalWait::Loading
-                            } else {
-                                LocalWait::SavingContext
-                            });
-                            return self
-                                .swap_in(&model, holder, &request, *load, swapping, cause)
-                                .await
-                                .map(|lease| lease.with_wait(waited))
-                                .map_err(AcquireError::Failed);
-                        }
-                        Plan::Wait { yielded } => {
-                            drop(swapping);
-                            waiting.set(LocalWait::MakingRoom);
-                            if yielded {
-                                deadline = tokio::time::Instant::now() + max_wait;
-                            }
-                        }
-                        Plan::Backoff => {
-                            drop(swapping);
-                            waiting.set(LocalWait::Loading);
-                        }
-                    }
-                }
+                Step::Load => match self.load_step(&adm, &mut deadline, waited).await? {
+                    LoadFlow::Done(result) => return result,
+                    LoadFlow::Retry => continue,
+                    LoadFlow::Wait => {}
+                },
                 Step::Wait => waiting.set(self.why_waiting(id)),
                 Step::Saving => waiting.set(LocalWait::SavingContext),
                 Step::Restart => {
-                    waiting.set(self.why_waiting(id));
-                    let swapping = Arc::clone(&self.swapping).lock_owned();
-                    let swapping = tokio::time::timeout_at(deadline, swapping)
-                        .await
-                        .map_err(|_| too_long())?;
-                    self.restart_flagged(id, swapping).await;
+                    self.restart_step(&adm, deadline).await?;
                     continue;
                 }
                 // Giving way to the user is not a failure to get room: the wait starts over.
@@ -169,11 +98,145 @@ impl Supervisor {
             }
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Err(too_long().into());
+                return Err(adm.too_long().into());
             }
             let asleep = Instant::now();
             let _ = tokio::time::timeout(RECHECK.min(deadline - now), changed.as_mut()).await;
             waited += asleep.elapsed();
+        }
+    }
+
+    /// The model `id` names, unless it is missing or cannot load.
+    fn loadable_model(&self, id: &str) -> Result<LocalModel, AcquireError> {
+        let model = self
+            .model(id)
+            .ok_or_else(|| format!("no local model {id:?} in models.folders"))?;
+        if let Some(problem) = &model.info.load_problem {
+            return Err(format!("local model {id} cannot load: {problem}").into());
+        }
+        Ok(model)
+    }
+
+    /// Waits on the queue of a loaded model for the tokens and the slot `queued` lacks, then
+    /// leases them if the model is still the one queued for (`None` when it was unloaded).
+    async fn wait_queued(
+        &self,
+        adm: &Admission<'_>,
+        mut queued: Queued,
+        deadline: tokio::time::Instant,
+        waited: &mut Duration,
+    ) -> Result<Option<(LocalLease, Restore)>, AcquireError> {
+        let pool = Arc::clone(&queued.pool);
+        let queued_at = Instant::now();
+        // Tokens first, then the slot, so a call never holds a slot while it waits for tokens.
+        adm.waiting
+            .set(if queued.tokens.is_none() && pool.tokens.is_some() {
+                LocalWait::KvRoom
+            } else {
+                LocalWait::Slot
+            });
+        let tokens = match (queued.tokens.take(), &pool.tokens) {
+            (Some(tokens), _) => Some(tokens),
+            (None, Some(semaphore)) => Some(
+                tokio::time::timeout_at(
+                    deadline,
+                    Arc::clone(semaphore).acquire_many_owned(queued.want),
+                )
+                .await
+                .map_err(|_| adm.too_long())?
+                .map_err(|_| "the model was unloaded".to_string())?,
+            ),
+            (None, None) => None,
+        };
+        adm.waiting.set(LocalWait::Slot);
+        let slot = tokio::time::timeout_at(deadline, Arc::clone(&pool.permits).acquire_owned())
+            .await
+            .map_err(|_| adm.too_long())?
+            .map_err(|_| "the model was unloaded".to_string())?;
+        let granted = Granted {
+            slot,
+            tokens,
+            max_tokens: queued.max_tokens,
+        };
+        drop(queued);
+        *waited += queued_at.elapsed();
+        Ok(self.lease_if_current(
+            adm.id,
+            &pool,
+            granted,
+            adm.holder,
+            adm.request.priority,
+            adm.ticket.seq,
+        )?)
+    }
+
+    /// A call whose model waits to restart (a new pool size or placement): takes the swap and
+    /// restarts it.
+    async fn restart_step(
+        &self,
+        adm: &Admission<'_>,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), AcquireError> {
+        adm.waiting.set(self.why_waiting(adm.id));
+        let swapping = Arc::clone(&self.swapping).lock_owned();
+        let swapping = tokio::time::timeout_at(deadline, swapping)
+            .await
+            .map_err(|_| adm.too_long())?;
+        self.restart_flagged(adm.id, swapping).await;
+        Ok(())
+    }
+
+    /// A call that may load its model: waits behind a load or unload in flight, plans, and
+    /// swaps the model in. `deadline` starts over when the plan gives way to the user.
+    async fn load_step(
+        &self,
+        adm: &Admission<'_>,
+        deadline: &mut tokio::time::Instant,
+        waited: Duration,
+    ) -> Result<LoadFlow, AcquireError> {
+        let priority = adm.request.priority;
+        self.note_demand(adm.id, adm.request);
+        // Behind a load or unload in flight, perhaps of another model.
+        adm.waiting.set(LocalWait::OtherModel);
+        let swapping = Arc::clone(&self.swapping).lock_owned();
+        let swapping = tokio::time::timeout_at(*deadline, swapping)
+            .await
+            .map_err(|_| adm.too_long())?;
+        match self.plan(adm.model, adm.holder, priority, adm.ticket)? {
+            Plan::Retry => Ok(LoadFlow::Retry),
+            Plan::Load(load) => {
+                adm.waiting.set(if load.victims.is_empty() {
+                    LocalWait::Loading
+                } else {
+                    LocalWait::SavingContext
+                });
+                Ok(LoadFlow::Done(
+                    self.swap_in(
+                        adm.model,
+                        adm.holder,
+                        adm.request,
+                        *load,
+                        swapping,
+                        adm.cause,
+                    )
+                    .await
+                    .map(|lease| lease.with_wait(waited))
+                    .map_err(AcquireError::Failed),
+                ))
+            }
+            Plan::Wait { yielded } => {
+                drop(swapping);
+                adm.waiting.set(LocalWait::MakingRoom);
+                if yielded {
+                    *deadline = tokio::time::Instant::now() + adm.max_wait;
+                }
+                Ok(LoadFlow::Wait)
+            }
+            Plan::Backoff => {
+                drop(swapping);
+                adm.waiting.set(LocalWait::Loading);
+                Ok(LoadFlow::Wait)
+            }
         }
     }
 
@@ -395,4 +458,41 @@ impl Supervisor {
         let (lease, intact) = pool.lease(granted, holder, priority)?;
         Ok(Some((lease, Restore { intact, ..restore })))
     }
+}
+
+/// One call waiting for a slot on a model: who it is and what it waits for.
+struct Admission<'a> {
+    id: &'a str,
+    holder: &'a str,
+    model: &'a LocalModel,
+    request: &'a LocalRequest,
+    ticket: &'a Ticket<'a>,
+    /// The reason reported for the load and the restore of a saved slot.
+    cause: Reason,
+    waiting: Waiting<'a>,
+    max_wait: Duration,
+    /// The setting that sets `max_wait`, named in the error when the wait runs out.
+    setting: &'static str,
+}
+
+impl Admission<'_> {
+    /// The error for a call that waited past `max_wait`.
+    fn too_long(&self) -> String {
+        format!(
+            "waited {} s for a slot on local model {} or for room to load it ({})",
+            self.max_wait.as_secs(),
+            self.id,
+            self.setting
+        )
+    }
+}
+
+/// What a call that may load does next.
+enum LoadFlow {
+    /// The call is over: it loaded the model and has its lease, or the load failed.
+    Done(Result<LocalLease, AcquireError>),
+    /// Look at the model again at once.
+    Retry,
+    /// Wait for a change, then look again.
+    Wait,
 }
