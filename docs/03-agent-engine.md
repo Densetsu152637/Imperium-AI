@@ -1527,10 +1527,18 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   `session.control` `set_harness`; `harness.select` for sessions a person starts. Selecting a
   harness other than `native` through `session.create` or `set_harness` is the user's own call
   (`-32005` to an agent's command, a mod's page or a paired phone), and so is `config.set` of
-  `ratio.*` and `harness.*` (`-32005`). `imperium mcp serve` is the user's own local-socket
-  process, so its `start_session` `harness` is not refused for that; it takes only `native`, a
-  profile or a package `harness.offered` lists, and refuses a file or any other package with
-  invalid params (`-32602`), because its caller is an external model.
+  `ratio.*` and `harness.*` (`-32005`). The gate passes only a process of the user's own on the
+  local socket (`Connection::user_only`); loopback TCP and forwarded clients are refused.
+  `imperium mcp-serve` is such a process: it connects (and reconnects) only over the local socket
+  when the endpoint names one, never falling back to loopback TCP
+  ([20](20-claude-harness.md#how-it-works)), so its `start_session` `profile` (deprecated alias
+  `harness`) is not refused for that. Left out, it is the Ratio profile `aedile`; when that
+  cannot run (`ratio.enabled` off, no `aedile` profile, a connection that is not on the local
+  socket) the session starts in the native loop and the result's `note` says why, while a
+  profile named explicitly still fails loudly. A `harness.select` of the user's other than
+  `native` is left to apply. It takes only `native`, a Ratio profile or a package
+  `harness.offered` lists, and refuses a file or any other package with invalid params
+  (`-32602`), because its caller is an external model.
 - **What a profile carries.** A selected profile's `model`, `tools` and body keep their meaning
   (narrowing only): with `session.create`, `--harness` or `--profile`, the session's root takes
   the profile's model (when the caller names none), only the tools the profile lists (as a
@@ -1567,7 +1575,7 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   ([06](06-extensibility.md#named-agents-implemented)).
 - **Offered packages.** A model may name only packages `harness.offered` matches, never a file or
   a profile (`crate::harnesses::resolve_offered`); the model-facing tools that use it arrive with
-  dispatch. `start_session`'s `harness` of the MCP bridge follows the same limit.
+  dispatch. `start_session`'s `profile` of the MCP server follows the same limit.
 - **Redaction with `k_redact`.** A labelled value the host shows outside the daemon is
   `[secret: <digest>]`, the digest HMAC-SHA-256 of the value's text under the session's
   `k_redact` (a purpose key of the session key, never sent to a client): an approval's summary
