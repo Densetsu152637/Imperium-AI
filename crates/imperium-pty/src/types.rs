@@ -118,7 +118,7 @@ pub enum SpawnError {
 /// Why input was not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum WriteError {
-    /// The input queue holds [`WRITE_QUEUE_CAPACITY`] bytes already.
+    /// The input queue holds [`crate::WRITE_QUEUE_CAPACITY`] bytes already.
     #[error("the input queue is full")]
     QueueFull,
     /// The terminal has ended, so it takes no more input.
@@ -150,7 +150,7 @@ pub enum Event<'a> {
     Exited(&'a Exit),
 }
 
-/// A subscription's handle, for [`Pty::unsubscribe`].
+/// A subscription's handle, for [`crate::Pty::unsubscribe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubscriptionId(pub(crate) u64);
 
