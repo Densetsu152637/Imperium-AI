@@ -1,0 +1,131 @@
+// Branches of a session: continue from an earlier point, compare models side by side on branches,
+// keep one branch of a comparison, and merge a branch back into its source.
+
+import type {
+  SessionBranchParams,
+  SessionBranchResult,
+  SessionCompareParams,
+  SessionCompareResult,
+  SessionComparePickParams,
+  SessionMergeParams,
+  SessionMergeResult,
+  SessionSubscribeResult,
+  SessionSummary,
+} from "@imperium/protocol";
+import { applyEvent, newSession, type DaemonClient } from "@imperium/client";
+
+import { sessionOptions } from "../migrateProjects";
+import { errorMessage } from "../useFailures";
+import { notConnected, turnCaller, type SessionCtx } from "./context";
+
+/** A branch to follow: its id, the session it came from, and the history event it left at. */
+type BranchOrigin = { sessionId: string; from: SessionSummary; at: number };
+
+/**
+ * Follows a session the daemon made from another (a branch): subscribes to it and lists it at
+ * once, with the summary the source implies until the daemon's own arrives.
+ */
+const adoptBranch = async (ctx: SessionCtx, daemon: DaemonClient, { sessionId, from, at }: BranchOrigin, extra: Partial<SessionSummary> = {}) => {
+  ctx.known.current.add(sessionId);
+  const summary: SessionSummary = {
+    ...from,
+    session_id: sessionId,
+    title: `${from.title} (branch)`,
+    status: "idle",
+    status_detail: null,
+    hold: null,
+    pinned: false,
+    archived: false,
+    archived_at: null,
+    created_at: Date.now(),
+    branched_from: { session_id: from.session_id, at },
+    comparison_id: undefined,
+    ...extra,
+  };
+  const { history } = await daemon.call<SessionSubscribeResult>("session.subscribe", { session_id: sessionId });
+  ctx.setSessions((all) => ({
+    ...all,
+    [sessionId]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
+  }));
+};
+
+/** Branches the selected session at a history event and continues in the branch. */
+export const branchFrom = (ctx: SessionCtx) => (at: number) => {
+  const { client } = ctx;
+  const source = ctx.selected ? ctx.sessionsRef.current[ctx.selected] : null;
+  if (!client || !source) return;
+  const params: SessionBranchParams = { session_id: source.summary.session_id, at, worktree: false };
+  void (async () => {
+    const made = await client.call<SessionBranchResult>("session.branch", params);
+    await adoptBranch(ctx, client, { sessionId: made.session_id, from: source.summary, at });
+    ctx.setCompareView(null);
+    ctx.setSelected(made.session_id);
+    // Branched at a message of the user's: it comes back to the composer to edit.
+    if (made.prompt) ctx.setPrefill({ sessionId: made.session_id, text: made.prompt, nonce: Date.now() });
+  })().catch(ctx.fail("Could not branch the session"));
+};
+
+/** Sends one message to a branch of the selected session on each model, and shows the replies side by side. */
+export const compareModels = (ctx: SessionCtx) => async (models: string[], message: string) => {
+  const { client } = ctx;
+  const source = ctx.selected ? ctx.sessionsRef.current[ctx.selected] : null;
+  if (!client || !source) throw notConnected();
+  // `typed`: the user wrote the message, so a leading `/<skill>` is expanded in each branch.
+  const params: SessionCompareParams = { session_id: source.summary.session_id, message, models, typed: true };
+  // Every branch copies the session's reach: the daemon answers only the user's own process then.
+  const made = await turnCaller(ctx, source.summary.session_id, client).call<SessionCompareResult>("session.compare", params);
+  const at = Math.max(0, source.eventCount - 1);
+  // One branch at a time, in the daemon's order.
+  await made.branches.reduce(
+    (done, branch) =>
+      done.then(() =>
+        adoptBranch(ctx, client, { sessionId: branch.session_id, from: source.summary, at }, {
+          model: branch.model,
+          comparison_id: made.comparison_id,
+          title: `${source.summary.title} · ${branch.model}`,
+        }),
+      ),
+    Promise.resolve(),
+  );
+  ctx.setCompareView(made.comparison_id);
+};
+
+/** Asks the daemon what merging a branch into its source would do (`session.merge`, a dry run) and opens the dialog. */
+export const openMerge = (ctx: SessionCtx) => (branch: string) => {
+  const { client } = ctx;
+  if (!client) return;
+  ctx.setMerging({ branch, result: null, error: null, busy: true });
+  const params: SessionMergeParams = { session_id: branch, dry_run: true, archive_branch: false };
+  // A branch of a session that reaches further is merged on the app's own connection (the daemon answers only the user's own process there).
+  turnCaller(ctx, branch, client)
+    .call<SessionMergeResult>("session.merge", params)
+    .then((result) => ctx.setMerging((now) => (now?.branch === branch ? { ...now, result, busy: false } : now)))
+    .catch((error: unknown) => ctx.setMerging((now) => (now?.branch === branch ? { ...now, error: errorMessage(error), busy: false } : now)));
+};
+
+/** Merges the branch the dialog shows, after the user confirmed the dry run. */
+export const runMerge = (ctx: SessionCtx) => (archiveBranch: boolean) => {
+  const { client, merging: open } = ctx;
+  if (!client || !open) return;
+  ctx.setMerging({ ...open, busy: true, error: null });
+  const params: SessionMergeParams = { session_id: open.branch, dry_run: false, archive_branch: archiveBranch };
+  turnCaller(ctx, open.branch, client)
+    .call<SessionMergeResult>("session.merge", params)
+    .then((result) => ctx.setMerging((now) => (now?.branch === open.branch ? { ...now, result, busy: false } : now)))
+    .catch((error: unknown) => ctx.setMerging((now) => (now?.branch === open.branch ? { ...now, error: errorMessage(error), busy: false } : now)));
+};
+
+/** Keeps one branch of a comparison and archives the others, then continues in it (and, with `merge`, offers to merge it back). */
+export const keepBranch = (ctx: SessionCtx) => (comparisonId: string, sessionId: string, merge = false) => {
+  const { client } = ctx;
+  if (!client) return;
+  const params: SessionComparePickParams = { comparison_id: comparisonId, session_id: sessionId };
+  client
+    .call("session.compare_pick", params)
+    .then(() => {
+      ctx.setCompareView(null);
+      ctx.setSelected(sessionId);
+      if (merge) openMerge(ctx)(sessionId);
+    })
+    .catch(ctx.fail("Could not keep the branch"));
+};

@@ -74,6 +74,7 @@ import {
   type PttState,
 } from "../sessions/voice";
 import { canSend as canSendComposer, restoreAfterFailure, shouldClearDraft } from "./composerSend";
+import { sequence } from "../shared/cell.ts";
 
 /** The most a browser uploads in one `session.attach` (the daemon connection takes about 16 MiB per message). */
 const UPLOAD_LIMIT = 12 * 1024 * 1024;
@@ -99,8 +100,8 @@ type Props = {
   offline?: boolean;
 };
 
-let nextKey = 0;
-const chipKey = () => `chip-${++nextKey}`;
+const nextKey = sequence();
+const chipKey = () => `chip-${nextKey()}`;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 

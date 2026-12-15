@@ -473,8 +473,13 @@ be served to a browser for remote use.
 
 ### Source layout (implemented)
 
-`apps/desktop/src` holds `App.tsx` (the daemon connection, the panels and the layout), `main.tsx`
-and `styles/` (the stylesheets, below), and these folders: `sessions/` (the session store hook, sessions, branching,
+`apps/desktop/src` holds `App.tsx` (the composition root: it sets the window up with
+`app/useAppModel.ts` and draws the main window or one detached panel), `main.tsx`
+and `styles/` (the stylesheets, below), and these folders: `app/` (what the root is made of: the
+window's state hooks, `connection/` for the daemon connection and its notification handlers,
+`sessions/` for the actions on sessions, `panels/` for the panel builders, `layout/` for the
+placement, the folded view and the layout presets, `wiring/` for the palette, shortcuts and
+notices, and `view/` for the title bar, dialogs and workspace), `sessions/` (the session store hook, sessions, branching,
 the queue, waits, tool calls, attachments, the transcript's follow-scroll and voice),
 `models/` (model names, options, availability, preferences, settings table and memory, the
 model configuration dialog and its forms, telemetry and budgets), `environments/` (the
@@ -493,8 +498,8 @@ shared package, and `index.css` imports them from `@imperium/ui`): `tokens.css` 
 shell, its navigation, menus and the floating lists of `Select`), `shell.css` (title bar, columns,
 panel headers, sheets, the panel editor, the connect screen), `sidebar.css`, `palette.css`,
 `session.css` (the session column, including the model picker in its footer), `settings.css`,
-`connectors.css`, `models.css`, `environments.css`, `panels.css` (the side panels), `tour.css`,
-`house-models.css`, `mods.css`, `primitives.css` (the shared components: small and icon-only
+`connectors.css`, `models.css`, `environments.css`, `panels.css` (the side panels; an import list of the parts in `styles/panels/`), `tour.css`,
+`house-models.css`, `mods.css`, `primitives.css` (an import list of the parts in `styles/primitives/`: the shared components: small and icon-only
 buttons, fields, the select trigger, switches, checkboxes, tabs, badges, chips, notices, empty and
 loading states, status dots) and `forced-colors.css`. The order matters: rules of equal specificity
 are decided by it, so `primitives.css` and `forced-colors.css` stay last, and a rule that must
@@ -868,7 +873,7 @@ the two drift apart. A column never draws narrower than its minimum, whatever pr
   narrowed while editing leaves the editor). In the editor, wider than that, no column folds and the
   minimums are not applied, so every column can be a drop target.
 - The rule is the pure function `foldColumns` (`layout/fold.ts`, tested in `test/fold.test.ts`);
-  `App.tsx` measures the window (`layout/useWidth.ts`; a reading of 0, a minimised window, keeps the last width) and `layout/Columns.tsx` draws what it returns.
+  `app/layout/useFoldState.ts` measures the window (`layout/useWidth.ts`; a reading of 0, a minimised window, keeps the last width) and `layout/Columns.tsx` draws what it returns.
 
 ## Theming
 
@@ -1224,7 +1229,7 @@ show their current binding (Open Settings: Ctrl+, unless rebound).
 **Registry:** `src/commands/registry.ts` holds named command sources; a feature registers one
 with `useRegisterCommands(name, build)`, and the palette calls each source when it opens, so
 commands always run the feature's current handlers. The app's own commands
-(`commands/appCommands.ts`) are built from the handlers `App.tsx` already uses for the same
+(`commands/appCommands.ts`) are built from the handlers the root (`app/wiring/appCommandContext.ts`) already uses for the same
 buttons. Ranking and grouping are pure functions in `commands/rank.ts`, tested in
 `test/rank.test.ts`. A panel window's palette lists the same commands but sends the chosen one's
 id to the main window (a `command` panel-window event), which runs it, records it as recent, and
@@ -1263,7 +1268,7 @@ follows it.
 
 **Registry:** `src/settings/shortcuts.ts` declares the actions (id, label, description, default) and holds
 the pure logic (parsing, matching an event, conflict detection, sanitising what was saved);
-`useSettings().shortcuts` is read by the handlers in `App.tsx`, `commands/CommandPalette.tsx` and
+`useSettings().shortcuts` is read by the handlers in `app/wiring/useWorkspaceWiring.ts`, `commands/CommandPalette.tsx` and
 `panels/SessionPanel.tsx`. A command that has a shortcut names its action (`shortcutAction`) rather
 than a fixed key. Tested in `test/shortcuts.test.ts`. Adding a rebindable shortcut is a new entry in
 the registry and a handler that asks `triggers(event, settings.shortcuts, id)`.

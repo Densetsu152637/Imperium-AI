@@ -61,7 +61,7 @@ const usePreview = (): Context => {
   return context;
 };
 
-let previews = 0;
+const previews = { count: 0 };
 
 const textOf = (node: ReactNode): string => {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -233,7 +233,7 @@ export function useParsed(text: string, prefix: string, spawn = browserWorker): 
 }
 
 export function Preview({ text, name, file, actions, scroller }: { text: string; name: string; file: PreviewFile; actions: PreviewActions; scroller: RefObject<HTMLDivElement | null> }) {
-  const [prefix] = useState(() => `md-${++previews}-`);
+  const [prefix] = useState(() => `md-${++previews.count}-`);
   const state = useParsed(text, prefix);
   const [link, setLink] = useState<{ link: ExternalLink; text: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);

@@ -1,0 +1,207 @@
+/* ---- The drawer's content: context, totals, outputs, options ---- */
+.session-sections {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: var(--sp-4);
+  padding: var(--sp-4);
+}
+
+.session-sections h3 {
+  margin: 0 0 var(--sp-2);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: var(--tracking-caps);
+  color: var(--text-muted);
+}
+
+.session-sections dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--sp-1) var(--sp-2);
+  margin: 0;
+  font-size: var(--fs-md);
+}
+
+.session-sections dt {
+  color: var(--text-muted);
+}
+
+.session-sections dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-sections p {
+  margin: 0;
+}
+
+.outputs {
+  margin: 0;
+  padding-left: var(--sp-4);
+  font-size: var(--fs-md);
+}
+
+.outputs li {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Context breakdown: what the selected agent's latest model call read */
+.session-sections .context-window-section {
+  grid-column: 1 / -1;
+}
+
+.context-breakdown {
+  display: grid;
+  gap: var(--sp-2);
+  font-size: var(--fs-md);
+}
+
+.context-agent {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  color: var(--text-muted);
+}
+
+.session-sections .context-use,
+.session-sections .context-method {
+  margin: 0;
+}
+
+.context-method {
+  font-size: var(--fs-sm);
+}
+
+.context-bar {
+  display: flex;
+  height: calc(10 * var(--px));
+  overflow: hidden;
+  background: var(--surface-active);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-full);
+}
+
+.context-segment {
+  flex-basis: 0;
+  min-width: 2px;
+  background: var(--ctx-color, var(--text-muted));
+}
+
+/* A hairline between segments, so neighbouring shades stay apart. */
+.context-segment + .context-segment {
+  box-shadow: inset 1px 0 0 var(--surface-raised);
+}
+
+.context-segment.ctx-free {
+  background: transparent;
+}
+
+/* The pre-allocated buffer: hatched, so it reads as reserved and not yet used. */
+.context-segment.ctx-buffer,
+.context-swatch.ctx-buffer {
+  background: repeating-linear-gradient(135deg, var(--text-muted) 0 2px, transparent 2px calc(6 * var(--px)));
+}
+
+.context-swatch.ctx-buffer {
+  border: 1px solid var(--text-muted);
+}
+
+/* Narrow panes: names wrap rather than push the page sideways. */
+.context-breakdown {
+  min-width: 0;
+}
+
+.context-table th[scope="row"] {
+  overflow-wrap: anywhere;
+}
+
+.context-table tfoot tr:first-child th,
+.context-table tfoot tr:first-child td {
+  border-top: 1px solid var(--border-strong);
+}
+
+.context-table tfoot th,
+.context-table tfoot td {
+  border-bottom: 0;
+  color: var(--text);
+  font-weight: var(--fw-semibold);
+}
+
+.context-swatch {
+  display: inline-block;
+  width: calc(10 * var(--px));
+  height: calc(10 * var(--px));
+  margin-right: var(--sp-2);
+  vertical-align: -1px;
+  background: var(--ctx-color, var(--text-muted));
+  border-radius: var(--radius-xs);
+}
+
+.context-swatch.ctx-free {
+  background: transparent;
+  border: 1px dashed var(--border-strong);
+}
+
+.ctx-system_base {
+  --ctx-color: var(--ctx-system);
+}
+
+.ctx-system_skills {
+  --ctx-color: var(--ctx-system-2);
+}
+
+.ctx-system_memory {
+  --ctx-color: var(--ctx-system-3);
+}
+
+.ctx-system_citations {
+  --ctx-color: var(--ctx-system-4);
+}
+
+.ctx-system_project {
+  --ctx-color: var(--ctx-system-5);
+}
+
+.ctx-tools_builtin {
+  --ctx-color: var(--ctx-tools);
+}
+
+.ctx-tools_mcp {
+  --ctx-color: var(--ctx-tools-2);
+}
+
+.ctx-summary {
+  --ctx-color: var(--ctx-summary);
+}
+
+.ctx-manifest {
+  --ctx-color: var(--ctx-manifest);
+}
+
+.ctx-memories {
+  --ctx-color: var(--ctx-memories);
+}
+
+.ctx-attachments {
+  --ctx-color: var(--ctx-attachments);
+}
+
+.ctx-user {
+  --ctx-color: var(--ctx-user);
+}
+
+.ctx-assistant {
+  --ctx-color: var(--ctx-assistant);
+}
+
+.ctx-tool_results {
+  --ctx-color: var(--ctx-results);
+}
+
+.ctx-overhead {
+  --ctx-color: var(--ctx-overhead);
+}
