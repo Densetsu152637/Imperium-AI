@@ -538,7 +538,7 @@ and the last third kept past it), a traceback of at most 2,000 characters when t
 failed, and a summary line ("(12 tool calls: read_file ×10, grep ×2; 1 failed: grep, #7)") go back
 to the model. `eval` and `exec` are refused before the program starts.
 
-**Every call is a real call.** The driver (`agent/script.rs`) builds each call of the program
+**Every call is a real call.** The driver (`agent/script/run.rs`) builds each call of the program
 into an ordinary tool call with the id `<program call id>:<n>` and runs it through the same path
 as a direct call, so the fork, launcher, named-agent, profile and universe refusals, `tool.before`
 and `tool.after` hooks (a hook on `run_script` gates the program as a whole; the calls it makes
@@ -1549,7 +1549,8 @@ journal as Markdown or JSON, running or archived (`session.export`,
 ## Ratio harness selection (implemented)
 
 RatioHost stage 4. What a session's root agent runs is chosen by the user only, needs
-`ratio.enabled` in the user's own configuration, and is pinned when chosen:
+`ratio.enabled` (on by default; `enabled = false` in the user's own configuration refuses every
+harness), and is pinned when chosen:
 
 - **Names.** `native`; a **harness profile** (a bare name matching one of your
   `<config>/agents/` files with a `harness` field, else a built-in profile named after a package
@@ -1793,7 +1794,7 @@ loop, whatever the root agent runs.
   such a file is refused. `harness` cannot be combined with `single_call` or `knowledge`.
 - **What may be named.** The daemon's registry decides before anything starts, and a refusal is
   the `spawn_agent` call's error ([06](06-extensibility.md#named-agents-implemented)):
-  `ratio.enabled` must be on; a model names only a package `harness.offered` lists (`std:*` by
+  `ratio.enabled` must be on (it is by default); a model names only a package `harness.offered` lists (`std:*` by
   default), never a file; the user's own agent file and a built-in profile name any package; a
   project's, a plugin's or a workflow pack's agent file names only an offered package, and its
   `harness_settings` are ignored with a notice. `plugin:` and `project:` packages are refused
@@ -1904,7 +1905,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
-| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
+| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused when your own config sets `ratio.enabled = false` (on by default; an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |

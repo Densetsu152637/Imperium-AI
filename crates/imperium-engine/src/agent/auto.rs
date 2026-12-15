@@ -618,11 +618,12 @@ impl Agent {
         let holder = self.holder();
         let started = Instant::now();
         let call = async {
-            let (client, lease) = self
+            let ticket = self
                 .client_for(&model, &holder, prompt_tokens, false)
                 .await?;
             let mut ignore = |_: &str| {};
-            let result = client
+            let result = ticket
+                .client
                 .stream(
                     ChatRequest {
                         model: &model.model,
@@ -630,12 +631,9 @@ impl Agent {
                         tools: &[],
                         slot: None,
                         max_tokens: Some(
-                            lease
-                                .as_ref()
-                                .and_then(|lease| lease.max_tokens)
-                                .map_or(MAX_CLASSIFY_TOKENS, |reserved| {
-                                    reserved.min(MAX_CLASSIFY_TOKENS)
-                                }),
+                            ticket.max_tokens().map_or(MAX_CLASSIFY_TOKENS, |reserved| {
+                                reserved.min(MAX_CLASSIFY_TOKENS)
+                            }),
                         ),
                         // A verdict needs no deliberation: no reasoning control is sent.
                         effort: None,
@@ -647,7 +645,7 @@ impl Agent {
                     self.book_failed_call(&error, &model.spec);
                     error.to_string()
                 });
-            drop(lease);
+            drop(ticket);
             result
         };
         let mut stop = self.shared.controls.stop_signal();

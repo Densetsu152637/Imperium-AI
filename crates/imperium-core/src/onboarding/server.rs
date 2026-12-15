@@ -346,7 +346,9 @@ async fn run_install(
         Err(error) => {
             tracing::warn!(%pack, %error, "runtime pack installation failed");
             let hint = if packs.iter().all(|pack| !pack.ends_with("-cpu")) {
-                "; on a machine with a GPU only GPU builds are installed (what the                      approval showed): set runtime.llamacpp.backend to cpu to install the CPU                      build instead"
+                "; on a machine with a GPU only GPU builds are installed (what the \
+                 approval showed): set runtime.llamacpp.backend to cpu to install the CPU \
+                 build instead"
             } else {
                 ""
             };

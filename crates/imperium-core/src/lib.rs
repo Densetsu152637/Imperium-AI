@@ -61,6 +61,7 @@ pub mod residency;
 mod resources;
 mod review;
 mod rpc;
+mod runtime_lock;
 mod runtimes;
 mod safe_git;
 mod scheduler;
