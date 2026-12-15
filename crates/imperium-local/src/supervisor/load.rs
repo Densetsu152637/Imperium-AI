@@ -136,14 +136,8 @@ impl Supervisor {
         let requester = Some(holder_session(holder));
         let (residents, protected) = self.residents(state, users, protect, requester);
         let policy = self.policy(state);
-        // A CPU-lane model (the critic) runs on the CPU beside the agents generating on the
-        // GPU; when the agent it reviews waits on it, nothing generates and no other session
-        // is working, it gets the GPU too: the models in the way give way like any (their
-        // agents' slots saved, restored when they resume).
         let lane = self.cpu_lane(&model.id).is_some();
-        let on_cpu = lane
-            && (residents.iter().any(|r| r.generating)
-                || !critic_may_have_gpu(users, holder_session(holder)));
+        let on_cpu = lane && runs_on_cpu(&residents, users, holder);
         let budget = self.budget();
         let decider = Arc::clone(&*lock(&self.policy));
         let place = self.placer_on(model, Arc::clone(backend), on_cpu);
@@ -607,6 +601,14 @@ impl Supervisor {
         lock(&self.draft_failed).insert(model.id.clone(), (draft.model.id.clone(), reason.clone()));
         Some(reason)
     }
+}
+
+/// Whether a CPU-lane model (the critic) stays on the CPU beside the agents generating on the
+/// GPU. When the agent it reviews waits on it, nothing generates and no other session is
+/// working, it gets the GPU too: the models in the way give way like any (their agents' slots
+/// saved, restored when they resume).
+fn runs_on_cpu(residents: &[Resident], users: &HashMap<String, User>, holder: &str) -> bool {
+    residents.iter().any(|r| r.generating) || !critic_may_have_gpu(users, holder_session(holder))
 }
 
 /// The call a plan is made for.
