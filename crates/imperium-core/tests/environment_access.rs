@@ -392,3 +392,78 @@ async fn the_memory_write_policy_decides_without_asking_when_it_is_auto_or_off()
         .unwrap_err();
     assert_eq!(error.code, codes::FORBIDDEN, "{error:?}");
 }
+
+/// Makes `link` lead to `target`: a symbolic link, or a junction on Windows (no privilege).
+fn link(target: &std::path::Path, link: &std::path::Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+fn unlink(link: &std::path::Path) {
+    // A junction or a symbolic link to a folder is removed as a folder (the target stays).
+    std::fs::remove_dir(link)
+        .or_else(|_| std::fs::remove_file(link))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_link_retargeted_while_the_request_waits_is_refused_on_approval() {
+    let mut fx = fixture("").await;
+    let (shown, other, holder) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let path = holder.path().join("project");
+    link(shown.path(), &path);
+    let pending = fx.request_folder(&path, 0).await.unwrap();
+    assert_eq!(pending["status"], "pending", "{pending}");
+    let card = fx.state.approvals().list()[0].summary.clone();
+    let canonical = shown.path().canonicalize().unwrap();
+    let canonical = canonical.display().to_string();
+    let canonical = canonical.strip_prefix(r"\\?\").unwrap_or(&canonical);
+    assert!(
+        card.contains(canonical),
+        "the card shows the resolved folder {canonical}: {card}"
+    );
+
+    // The caller retargets the link, then the user approves what the card showed.
+    unlink(&path);
+    link(other.path(), &path);
+    fx.state
+        .approvals()
+        .respond(pending["approval_id"].as_u64().unwrap(), true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fx.folders().len(),
+        1,
+        "neither folder was added: {:?}",
+        fx.folders()
+    );
+}
+
+#[tokio::test]
+async fn a_deny_rule_added_while_the_request_waits_is_applied_on_approval() {
+    let mut fx = fixture("").await;
+    let folder = tempfile::tempdir().unwrap();
+    let pending = fx.request_folder(folder.path(), 0).await.unwrap();
+    assert_eq!(pending["status"], "pending", "{pending}");
+    fx.rules(json!([{"tool": "environment_add_folder",
+                     "pattern": path_pattern(folder.path()), "action": "deny"}]))
+        .await;
+    fx.state
+        .approvals()
+        .respond(pending["approval_id"].as_u64().unwrap(), true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fx.folders().len(), 1);
+}

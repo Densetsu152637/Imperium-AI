@@ -121,7 +121,9 @@ pub(crate) async fn request_folder(
             tracing::warn!(environment = %env.id, %folder, "a folder request was refused: {why}");
             result(AccessStatus::Denied, format!("{folder}: {why}"), Some(env))
         }
-        Decision::Allow => apply_folder(state, &env.id, &request.folder, "an allow rule"),
+        Decision::Allow => {
+            apply_folder(state, &env.id, (&request.folder, &folder), "an allow rule")
+        }
         Decision::Ask => {
             let summary = format!(
                 "Add the folder {folder} to the environment {} ({}), requested over MCP. Agents \
@@ -129,9 +131,9 @@ pub(crate) async fn request_folder(
                 env.name, env.id
             );
             let (id, wait) = (env.id.clone(), request.wait_s);
-            let given = request.folder;
+            let (given, approved) = (request.folder, folder);
             ask(state, summary, wait, move |state| {
-                apply_folder(&state, &id, &given, "the user's approval")
+                apply_folder(&state, &id, (&given, &approved), "the user's approval")
             })
             .await
         }
@@ -168,23 +170,55 @@ fn checked_folder(
     Ok(shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_string())
 }
 
-/// Adds the folder after every check again (the answer may come long after the request).
-fn apply_folder(state: &Arc<DaemonState>, id: &str, folder: &str, by: &str) -> Outcome {
+/// Adds `approved` (the path resolved when the request was made, and the one the user was
+/// shown) after every check again, since the answer may come long after the request: `given`,
+/// the caller's own spelling, must still resolve to exactly `approved` (a link may have been
+/// retargeted), the protected list and the deny rules are applied again, and only `approved`
+/// is added.
+fn apply_folder(
+    state: &Arc<DaemonState>,
+    id: &str,
+    (given, approved): (&str, &str),
+    by: &str,
+) -> Outcome {
     let env = state
         .environments()
         .get(id)
         .ok_or_else(|| invalid("the environment no longer exists"))?;
-    let resolved = checked_folder(state, &env, folder)?;
+    let now = checked_folder(state, &env, given)?;
+    if !folders::same_folder(&now, approved) {
+        tracing::warn!(environment = %id, %approved, %now, "a folder moved while its request waited");
+        return Err(refuse(format!(
+            "{given} resolved to {approved} when it was requested and to {now} now; nothing was \
+             added, so request it again"
+        )));
+    }
+    let permissions = state
+        .permissions()
+        .for_session(Some((&env.id, &env.permissions.rules)));
+    let shown = approved.replace('\\', "/");
+    if let Decision::Deny(why) = folder_decision(
+        &permissions.global.get(),
+        &permissions.environment.get(),
+        &shown,
+    ) {
+        tracing::warn!(environment = %id, %approved, "a folder request was refused: {why}");
+        return result(
+            AccessStatus::Denied,
+            format!("{approved}: {why}"),
+            Some(env),
+        );
+    }
     let env = state
         .environments()
-        .add_folder(id, &resolved)
+        .add_folder(id, approved)
         .map_err(invalid)?;
     state.sync_environment_agent(id);
     state.announce_environments();
-    tracing::info!(environment = %id, folder = %resolved, by, "a folder was added to an environment over MCP");
+    tracing::info!(environment = %id, folder = %approved, by, "a folder was added to an environment over MCP");
     result(
         AccessStatus::Applied,
-        format!("{resolved} was added to {} by {by}", env.name),
+        format!("{approved} was added to {} by {by}", env.name),
         Some(env),
     )
 }

@@ -2572,3 +2572,62 @@ fn walk(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
         }
     })
 }
+
+#[tokio::test]
+async fn the_harness_has_no_tool_that_answers_a_folder_approval() {
+    use imperium_protocol::methods::{ApprovalList, ApprovalListParams};
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut user = user_client(&endpoint).await;
+    let (first, extra) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    user_environment(&mut user, "Work", &[first.path()]).await;
+    let pending = harness
+        .ok(
+            "add_environment_folder",
+            json!({"environment": "Work", "folder": extra.path().to_string_lossy()}),
+        )
+        .await;
+    let approval = pending["approval_id"].clone();
+
+    // No tool is named for approvals, and the ones that answer something take session ids.
+    let names = tool_names(&mut harness).await;
+    assert!(
+        names.iter().all(|name| !name.contains("approv")),
+        "{names:?}"
+    );
+    for (tool, arguments) in [
+        (
+            "respond_permission",
+            json!({"session_id": approval.to_string(), "request_id": approval, "decision": "allow"}),
+        ),
+        (
+            "answer_questions",
+            json!({"session_id": approval.to_string(), "answers": ["yes"]}),
+        ),
+    ] {
+        let (failed, _) = harness.tool(tool, arguments).await;
+        assert!(failed, "{tool}");
+    }
+    let waiting = user
+        .call::<ApprovalList>(ApprovalListParams {})
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting.approvals.len(),
+        1,
+        "the request still waits for the user"
+    );
+    let listed = harness.ok("list_environments", json!({})).await;
+    let folders = listed["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|env| env["name"] == "Work")
+        .unwrap()["folders"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(folders, 1);
+}

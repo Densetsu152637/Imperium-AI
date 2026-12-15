@@ -24,12 +24,22 @@ pub(super) struct Protected {
     path: PathBuf,
     block: Block,
     why: &'static str,
+    /// A folder inside which `path` blocks nothing (the user's own home, inside the folder of
+    /// everyone's homes).
+    except: Option<PathBuf>,
 }
 
 /// Folders under the home folder that keep credentials, sign-ins or keys. Both separators'
 /// spellings are covered by comparing folded paths.
 const CREDENTIAL_STORES: &[&str] = &[
     ".ssh",
+    ".claude",
+    ".codex",
+    ".cargo",
+    ".config",
+    ".local/share/keyrings",
+    "AppData/Roaming",
+    "AppData/Local/Packages",
     ".aws",
     ".gnupg",
     ".kube",
@@ -81,42 +91,126 @@ const WINDOWS_SYSTEM_VARIABLES: &[&str] = &[
     "ProgramData",
 ];
 
-/// Everything this daemon refuses to put in an environment.
-pub(super) fn protected(state: &DaemonState) -> Vec<Protected> {
-    let mut list = Vec::new();
-    let mut add = |path: PathBuf, block, why| list.push(Protected { path, block, why });
-    if let Some(home) = home_dir() {
-        let home = PathBuf::from(home);
-        for store in CREDENTIAL_STORES {
-            add(
+/// The user's home folder: `USERPROFILE` first on Windows (`HOME` may be an MSYS path there).
+fn home_folder() -> Option<PathBuf> {
+    let profile = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|p| !p.trim().is_empty());
+    let home = if cfg!(windows) {
+        profile.or_else(home_dir)
+    } else {
+        home_dir()
+    };
+    home.map(PathBuf::from)
+}
+
+/// The entries that follow from the home folder: the credential stores, the home folder itself
+/// and every other user's home folder (its siblings).
+fn home_entries(home: &Path) -> Vec<Protected> {
+    let entry = |path: PathBuf, block, why, except| Protected {
+        path,
+        block,
+        why,
+        except,
+    };
+    let mut list: Vec<Protected> = CREDENTIAL_STORES
+        .iter()
+        .map(|store| {
+            entry(
                 home.join(store),
                 Block::Around,
                 "it keeps credentials, keys or sign-ins",
-            );
-        }
-        add(
-            home,
-            Block::Holding,
-            "it is the home folder, which holds credentials and every other project",
-        );
-    }
-    for system in SYSTEM_FOLDERS {
-        add(
-            PathBuf::from(system),
+                None,
+            )
+        })
+        .collect();
+    list.push(entry(
+        home.to_path_buf(),
+        Block::Holding,
+        "it is the home folder, which holds credentials and every other project",
+        None,
+    ));
+    if let Some(homes) = home.parent().filter(|parent| parent.parent().is_some()) {
+        list.push(entry(
+            homes.to_path_buf(),
             Block::Around,
-            "it is a system folder",
-        );
+            "it is another user's home folder",
+            Some(home.to_path_buf()),
+        ));
     }
-    for name in WINDOWS_SYSTEM_VARIABLES {
-        if let Some(path) = std::env::var_os(name) {
-            add(PathBuf::from(path), Block::Around, "it is a system folder");
-        }
-    }
-    let own = "it holds Imperium's own configuration, data or memory";
-    add(state.paths().config_dir().to_path_buf(), Block::Around, own);
-    add(state.paths().data_dir().to_path_buf(), Block::Around, own);
-    add(state.workspaces_root(), Block::Around, own);
     list
+}
+
+/// The system folders.
+fn system_entries() -> Vec<Protected> {
+    let system = |path: PathBuf| Protected {
+        path,
+        block: Block::Around,
+        why: "it is a system folder",
+        except: None,
+    };
+    SYSTEM_FOLDERS
+        .iter()
+        .map(|folder| system(PathBuf::from(folder)))
+        .chain(
+            WINDOWS_SYSTEM_VARIABLES
+                .iter()
+                .filter_map(std::env::var_os)
+                .map(|path| system(PathBuf::from(path))),
+        )
+        .collect()
+}
+
+/// Everything this daemon refuses to put in an environment. Each path is listed as written and,
+/// where it exists, as it resolves, so a junction or symlink on the way (a profile moved behind
+/// a link, `/var` for `/private/var`) cannot hide it.
+pub(super) fn protected(state: &DaemonState) -> Vec<Protected> {
+    let own = "it holds Imperium's own configuration, data or memory";
+    let daemon = [
+        state.paths().config_dir().to_path_buf(),
+        state.paths().data_dir().to_path_buf(),
+        state.workspaces_root(),
+    ]
+    .into_iter()
+    .map(|path| Protected {
+        path,
+        block: Block::Around,
+        why: own,
+        except: None,
+    });
+    let listed: Vec<Protected> = home_folder()
+        .map(|home| home_entries(&home))
+        .into_iter()
+        .flatten()
+        .chain(system_entries())
+        .chain(daemon)
+        .collect();
+    let resolved: Vec<Protected> = listed
+        .iter()
+        .filter_map(|entry| {
+            let real = entry.path.canonicalize().ok()?;
+            let except = entry
+                .except
+                .as_ref()
+                .and_then(|path| path.canonicalize().ok());
+            Some(Protected {
+                path: PathBuf::from(plain(&real.display().to_string())),
+                except,
+                ..entry.clone()
+            })
+        })
+        .collect();
+    listed.into_iter().chain(resolved).collect()
+}
+
+/// `text` without the `\\?\` prefix a resolved Windows path carries: `\\?\C:\a` is `C:\a`
+/// and `\\?\UNC\server\share` is `\\\\server\share`, never a relative path.
+pub(super) fn plain(text: &str) -> String {
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(text).to_string()
+    }
 }
 
 /// Why `folder` may not join an environment, or `None` when nothing in `list`, the filesystem
@@ -137,7 +231,11 @@ fn refusal_of(path: &Path, list: &[Protected]) -> Option<String> {
         let blocked = fold(&entry.path);
         let holding = within(&blocked, &key);
         let inside = within(&key, &blocked);
-        if holding || (inside && entry.block == Block::Around) {
+        let excepted = entry
+            .except
+            .as_ref()
+            .is_some_and(|keep| within(&key, &fold(keep)));
+        if !excepted && (holding || (inside && entry.block == Block::Around)) {
             return Some(format!(
                 "{} is refused: {} ({})",
                 path.display(),
@@ -159,8 +257,7 @@ fn refusal_of(path: &Path, list: &[Protected]) -> Option<String> {
 /// A path as compared: `/` separators, no `\\?\` prefix, no trailing `/`, folded to lower case
 /// where file names are.
 fn fold(path: &Path) -> String {
-    let text = path.display().to_string().replace('\\', "/");
-    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let text = plain(&path.display().to_string()).replace('\\', "/");
     let text = text.trim_end_matches('/');
     if cfg!(any(windows, target_os = "macos")) {
         text.to_lowercase()
@@ -191,6 +288,7 @@ mod tests {
             path: PathBuf::from(path),
             block,
             why: "because",
+            except: None,
         }
     }
 
@@ -233,5 +331,50 @@ mod tests {
         let list = [entry("/secret", Block::Around)];
         assert!(refusal("/project/link", Path::new("/secret/inside"), &list).is_some());
         assert!(refusal("/project/link", Path::new("/project/real"), &list).is_none());
+    }
+
+    #[test]
+    fn credential_stores_and_other_homes_are_refused_but_a_project_in_home_is_not() {
+        let list = home_entries(Path::new("/home/me"));
+        for refused in [
+            "/home/me/.ssh",
+            "/home/me/.claude",
+            "/home/me/.cargo/registry",
+            "/home/me/.config",
+            "/home/me/AppData/Roaming/x",
+            "/home/me",
+            "/home",
+            "/home/other",
+            "/home/other/project",
+        ] {
+            assert!(refused_by(refused, &list), "{refused}");
+        }
+        for allowed in ["/home/me/project", "/home/me/code/app"] {
+            assert!(!refused_by(allowed, &list), "{allowed}");
+        }
+    }
+
+    fn refused_by(folder: &str, list: &[Protected]) -> bool {
+        refusal(folder, Path::new(folder), list).is_some()
+    }
+
+    #[test]
+    fn system_folders_are_refused() {
+        let list = system_entries();
+        let probe = if cfg!(windows) {
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())
+        } else {
+            "/etc".into()
+        };
+        assert!(refused_by(&probe, &list), "{probe}");
+        assert!(refused_by(&format!("{probe}/sub"), &list));
+    }
+
+    #[test]
+    fn a_unc_path_stays_absolute_and_is_not_confused_with_a_local_one() {
+        assert_eq!(plain(r"\\?\UNC\srv\share\d"), r"\\srv\share\d");
+        assert_eq!(plain(r"\\?\C:\a"), r"C:\a");
+        assert_eq!(plain("/a/b"), "/a/b");
+        assert!(same_folder(r"\\?\UNC\srv\share\d", r"\\srv\share\d"));
     }
 }
