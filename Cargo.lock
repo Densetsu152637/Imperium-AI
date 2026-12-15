@@ -3298,6 +3298,7 @@ version = "0.2.0"
 dependencies = [
  "block2",
  "getrandom 0.4.3",
+ "imperium-ipc",
  "landlock",
  "libc",
  "objc2",
@@ -3515,6 +3516,7 @@ dependencies = [
 name = "imperium-pty"
 version = "0.2.0"
 dependencies = [
+ "imperium-limits",
  "imperium-pty",
  "portable-pty",
  "rustix",

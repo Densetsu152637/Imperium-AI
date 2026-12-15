@@ -177,6 +177,7 @@ fn start(local: Arc<OneSlot>, load: Arc<Manual>, dir: &std::path::Path) -> Sessi
         instructions: None,
         personality: None,
         max_steps: 6,
+        loop_guard: Default::default(),
         background: Some(Background { load }),
         checkpoints: None,
         budget_gate: None,

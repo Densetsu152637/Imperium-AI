@@ -694,6 +694,7 @@ async fn a_session_parked_on_an_approval_holds_no_claim() {
         instructions: None,
         personality: None,
         max_steps: 10,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

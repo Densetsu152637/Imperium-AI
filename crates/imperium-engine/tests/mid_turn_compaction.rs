@@ -142,6 +142,8 @@ fn start_in(
         instructions: None,
         personality: None,
         max_steps: 12,
+        // These turns read the same file over and over to fill the context.
+        loop_guard: imperium_engine::LoopGuardConfig::off(),
         auto_compact: false,
         auto_compact_at,
         attended: true,
