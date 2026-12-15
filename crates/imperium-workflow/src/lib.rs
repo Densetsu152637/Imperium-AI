@@ -87,6 +87,7 @@ impl LoadManifest {
         }
     }
 
+    /// Whether the manifest names nothing: no items, no documentation and nothing skipped.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty() && self.documentation.is_empty() && self.skipped.is_empty()
     }

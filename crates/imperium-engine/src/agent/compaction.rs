@@ -154,6 +154,33 @@ impl Agent {
         freed
     }
 
+    /// Cuts the required part of `manifest` to a share of this model's window
+    /// ([`CONTEXT_SHARE_PERCENT`]), so a small model keeps room to work, and tells the user what
+    /// was demoted to suggested or skipped.
+    pub(super) fn fit_manifest(&self, manifest: &mut imperium_workflow::LoadManifest) {
+        let window = self.tool_window().unwrap_or(DEFAULT_WINDOW_TOKENS);
+        manifest.fit(context_budget(window));
+        if !manifest.skipped.is_empty() || !manifest.demoted.is_empty() {
+            self.emit(SessionEvent::Notice {
+                message: manifest_notice(manifest, window),
+            });
+        }
+    }
+
+    /// Ends the turn with [`Self::refuse_oversized`]'s reason when the conversation cannot fit
+    /// the window: the outcome to return, or None to go on.
+    pub(super) fn fail_if_oversized(
+        &mut self,
+        tools: &[(Category, String)],
+        total: Usage,
+    ) -> Option<TurnOutcome> {
+        let message = self.refuse_oversized(tools)?;
+        self.emit(SessionEvent::TurnFailed {
+            message: message.clone(),
+        });
+        Some(self.outcome(message, false, total))
+    }
+
     /// Never sends a request known to exceed the window: past 90% of the model's known window
     /// the oldest tool results are trimmed down to 80%; when the conversation still would not
     /// fit, the reason, for a turn that fails with it instead of a rejected request.
@@ -692,6 +719,34 @@ fn reported_after_trim(reported: Option<(usize, u64)>, freed: u64) -> Option<(us
     reported.map(|(covered, prompt)| (covered, prompt.saturating_sub(freed)))
 }
 
+/// Share of the model's window, in percent, that required workflow context may take; the rest
+/// of what the workflow names is suggested.
+const CONTEXT_SHARE_PERCENT: u64 = 25;
+
+/// The tokens of required workflow context a session may be made to load: a share of its
+/// window ([`CONTEXT_SHARE_PERCENT`]).
+fn context_budget(window: u64) -> u32 {
+    u32::try_from(window * CONTEXT_SHARE_PERCENT / 100).unwrap_or(u32::MAX)
+}
+
+/// The notice for a manifest that was cut to fit, or had stale entries left out.
+fn manifest_notice(manifest: &imperium_workflow::LoadManifest, window: u64) -> String {
+    let mut parts = Vec::new();
+    if !manifest.demoted.is_empty() {
+        parts.push(format!(
+            "required context over {CONTEXT_SHARE_PERCENT}% of the {window}-token window is only suggested: {}",
+            manifest.demoted.join(", ")
+        ));
+    }
+    if !manifest.skipped.is_empty() {
+        parts.push(format!(
+            "not found in the workflow pack, so skipped: {}",
+            manifest.skipped.join(", ")
+        ));
+    }
+    format!("Workflow context: {}", parts.join("; "))
+}
+
 #[cfg(test)]
 mod trim_tests {
     use super::reported_after_trim;
@@ -704,5 +759,18 @@ mod trim_tests {
         );
         assert_eq!(reported_after_trim(Some((12, 1_000)), 2_500), Some((12, 0)));
         assert_eq!(reported_after_trim(None, 2_500), None);
+    }
+
+    #[test]
+    fn the_manifest_notice_is_one_sentence_per_part() {
+        let manifest = imperium_workflow::LoadManifest {
+            demoted: vec!["a.md".into(), "b.md".into()],
+            skipped: vec!["gone.md".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::manifest_notice(&manifest, 8_192),
+            "Workflow context: required context over 25% of the 8192-token window is only              suggested: a.md, b.md; not found in the workflow pack, so skipped: gone.md"
+        );
     }
 }

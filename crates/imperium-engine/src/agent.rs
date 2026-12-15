@@ -113,9 +113,6 @@ const MAX_CHUNKS: usize = 64;
 const MAX_CHUNK_AGENTS: usize = 256;
 /// Share of a chunk model's window, in percent, that one chunk may take.
 const CHUNK_WINDOW_PERCENT: u64 = 60;
-/// Share of the model's window, in percent, that required workflow context may take; the rest
-/// of what the workflow names is suggested.
-const CONTEXT_SHARE_PERCENT: u64 = 25;
 /// The window assumed when none is known, in tokens.
 const DEFAULT_WINDOW_TOKENS: u64 = 32_768;
 /// How long `ask_user` waits for an answer before taking the recommendations.

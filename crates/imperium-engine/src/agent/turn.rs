@@ -580,14 +580,7 @@ impl Agent {
             && let Some(index) = &self.shared.context
         {
             let mut manifest = index.resolve(&self.role, &text);
-            // What is required must fit a share of this model's window; the rest is offered.
-            let window = self.tool_window().unwrap_or(DEFAULT_WINDOW_TOKENS);
-            manifest.fit(context_budget(window));
-            if !manifest.skipped.is_empty() || !manifest.demoted.is_empty() {
-                self.emit(SessionEvent::Notice {
-                    message: manifest_notice(&manifest, window),
-                });
-            }
+            self.fit_manifest(&mut manifest);
             if !manifest.is_empty() {
                 *lock(&self.unloaded) = manifest.required().map(str::to_string).collect();
                 self.emit(manifest_event(&manifest));
@@ -649,11 +642,8 @@ impl Agent {
             // Finished work leaves first: it is lossless, and cheaper than a compaction.
             self.eject_closed_scopes().await;
             self.compact_near_limit(&tool_texts).await;
-            if let Some(message) = self.refuse_oversized(&tool_texts) {
-                self.emit(SessionEvent::TurnFailed {
-                    message: message.clone(),
-                });
-                return self.outcome(message, false, total);
+            if let Some(done) = self.fail_if_oversized(&tool_texts, total) {
+                return done;
             }
             let mut waits = 0;
             let mut waited = std::time::Duration::ZERO;
@@ -1590,30 +1580,6 @@ pub(super) fn wait_reason(
         Wait::SavingContext => Reason::SavingContext,
         Wait::RestoringContext => Reason::RestoringContext,
     }
-}
-
-/// The tokens of required workflow context a session may be made to load: a share of its
-/// window ([`CONTEXT_SHARE_PERCENT`]), so a small model keeps room to work.
-pub(crate) fn context_budget(window: u64) -> u32 {
-    u32::try_from(window * CONTEXT_SHARE_PERCENT / 100).unwrap_or(u32::MAX)
-}
-
-/// The notice for a manifest that was cut to fit, or had stale entries left out.
-fn manifest_notice(manifest: &imperium_workflow::LoadManifest, window: u64) -> String {
-    let mut parts = Vec::new();
-    if !manifest.demoted.is_empty() {
-        parts.push(format!(
-            "required context over {CONTEXT_SHARE_PERCENT}% of the {window}-token window is only \n             suggested: {}",
-            manifest.demoted.join(", ")
-        ));
-    }
-    if !manifest.skipped.is_empty() {
-        parts.push(format!(
-            "not found in the workflow pack, so skipped: {}",
-            manifest.skipped.join(", ")
-        ));
-    }
-    format!("Workflow context: {}", parts.join("; "))
 }
 
 /// The window to plan with: a hosted model's table value; a local model's planned value; the
