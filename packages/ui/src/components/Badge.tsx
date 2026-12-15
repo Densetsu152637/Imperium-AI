@@ -41,23 +41,23 @@ export function Badge({
   children: ReactNode;
 }) {
   // A title that only repeats the badge's words adds nothing: no hidden text, no tooltip.
-  if (title !== undefined && title.trim() === badgeText(children)) title = undefined;
+  const shownTitle = title !== undefined && title.trim() === badgeText(children) ? undefined : title;
   const badge = (
     <span
       className={`badge tone-${tone}${className ? ` ${className}` : ""}`}
-      tabIndex={title && focusable ? 0 : undefined}
+      tabIndex={shownTitle && focusable ? 0 : undefined}
     >
       {Icon && <Icon aria-hidden="true" />}
       {children}
-      {title && (
+      {shownTitle && (
         <span className="visually-hidden">
-          {` (${title})`}
+          {` (${shownTitle})`}
         </span>
       )}
     </span>
   );
-  return title ? (
-    <Tooltip text={title} describe={false} tapToShow>
+  return shownTitle ? (
+    <Tooltip text={shownTitle} describe={false} tapToShow>
       {badge}
     </Tooltip>
   ) : (

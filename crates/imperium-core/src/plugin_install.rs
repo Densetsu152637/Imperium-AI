@@ -331,6 +331,8 @@ struct Contents {
     commands: Vec<String>,
     agents: Vec<String>,
     commands_with_shell: Vec<String>,
+    /// The Ratio packages of the plugin's `harnesses/`, which run with its trust.
+    harnesses: Vec<String>,
     /// The digest of what the plugin would run, which an approval is bound to.
     runs_digest: String,
 }
@@ -381,6 +383,7 @@ fn contents(plugin: &Plugin, installed_at: &Path) -> Contents {
             })
             .collect(),
         launcher: runs.has_launcher(),
+        harnesses: runs.harnesses.clone(),
         skills: names_in(&plugin.skills_dir(), false),
         commands: collect(&command_dirs, true),
         agents: collect(&agent_dirs, true),
@@ -414,6 +417,7 @@ fn preview(state: &DaemonState, staged: &Staged, installed_at: &Path) -> PluginP
         commands,
         agents,
         commands_with_shell,
+        harnesses,
         runs_digest,
     } = contents(plugin, installed_at);
     PluginPreview {
@@ -438,6 +442,7 @@ fn preview(state: &DaemonState, staged: &Staged, installed_at: &Path) -> PluginP
         commands,
         agents,
         commands_with_shell,
+        harnesses,
         sha256: staged.hash.clone(),
         runs_digest,
         installed,
@@ -671,6 +676,7 @@ pub(crate) fn inspect_folder(
         commands,
         agents,
         commands_with_shell,
+        harnesses,
         runs_digest,
     } = contents(&plugin, &shown_at);
     let mut notes = Vec::new();
@@ -716,6 +722,7 @@ pub(crate) fn inspect_folder(
         commands,
         agents,
         commands_with_shell,
+        harnesses,
         sha256,
         runs_digest,
         installed: Some(PluginInstalled {
@@ -807,6 +814,7 @@ fn inspect_skill_folder(
         commands: Vec::new(),
         agents: Vec::new(),
         commands_with_shell: Vec::new(),
+        harnesses: Vec::new(),
         sha256,
         runs_digest,
         installed: Some(PluginInstalled {
@@ -1398,6 +1406,10 @@ pub(crate) fn list(
                     .iter()
                     .flat_map(|plugin| plugin.servers.iter().map(|server| server.name.clone()))
                     .collect(),
+                harnesses: parsed
+                    .as_ref()
+                    .map(|plugin| plugins::harness_names(&plugin.root))
+                    .unwrap_or_default(),
                 required_secrets: required.clone(),
                 missing_secrets: required
                     .iter()

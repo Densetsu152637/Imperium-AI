@@ -59,6 +59,7 @@ const record = (over: Partial<InstalledPlugin>): InstalledPlugin => ({
   reason: null,
   hooks: 0,
   servers: [],
+  harnesses: [],
   required_secrets: [],
   missing_secrets: [],
   ...over,

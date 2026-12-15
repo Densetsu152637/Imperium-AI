@@ -186,6 +186,7 @@ fn start(
         instructions: None,
         personality: None,
         max_steps: 10,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

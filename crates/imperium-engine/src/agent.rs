@@ -332,6 +332,36 @@ pub(crate) struct Agent {
     /// set, no hosted model is given the conversation. Kept across restarts by the journal's
     /// `conversation_labelled` events on the main conversation.
     labelled: u32,
+    /// For a subagent that runs a Ratio harness instead of the native loop: the harness, and
+    /// the authority it may not exceed.
+    ratio: Option<SubagentRatio>,
+    /// The scope of the harness frame whose call this agent is running now (its Ratio
+    /// harness's `spawn_agent`), so a subagent it starts is never wider than that frame.
+    dispatch_scope: Option<Arc<::ratio::frame::Scope>>,
+    /// That frame's budget ledger, which a harness subagent it starts is carved from.
+    dispatch_ledger: Option<crate::ratio::FrameLedger>,
+    /// Its harness turn was cancelled: it takes no further turn.
+    cancelled: bool,
+    /// For a harness subagent: the cancellation of its whole run (every turn it takes before it
+    /// reports), registered while the run lasts so a cancel before or between turns stops it.
+    ratio_cancel: Option<::ratio::CancelToken>,
+    /// For a harness subagent: the frame its run is charged to (that of the call that started or
+    /// resumed it; none for a native or the user's).
+    run_frame: Option<crate::ratio::RunFrame>,
+}
+
+/// A subagent's Ratio harness (RatioHost stage 6): the package it runs instead of the native
+/// loop, and the authority of whoever started it, which its session scope is narrowed to.
+#[derive(Debug, Clone)]
+pub(crate) struct SubagentRatio {
+    pub(crate) harness: Arc<crate::ratio::Harness>,
+    pub(crate) parent: Arc<::ratio::frame::Scope>,
+    /// The agent file it runs as (`TaskInput.profile`).
+    pub(crate) profile: Option<String>,
+    /// The task's title (`TaskInput.title`).
+    pub(crate) title: String,
+    /// Its budget (`spawn_agent`'s `budget`, and what it has spent of it).
+    pub(crate) carve: Arc<crate::ratio::Carve>,
 }
 
 /// The labels the journal says the main conversations of `agents` hold: every
@@ -597,6 +627,12 @@ impl Agent {
             program: Mutex::new(None),
             program_touched: Mutex::new(Vec::new()),
             labelled: 0,
+            ratio: None,
+            dispatch_scope: None,
+            dispatch_ledger: None,
+            cancelled: false,
+            ratio_cancel: None,
+            run_frame: None,
         }
     }
 
