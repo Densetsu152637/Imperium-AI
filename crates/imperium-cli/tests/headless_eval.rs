@@ -2180,6 +2180,87 @@ fn consul_reply(body: &Value) -> String {
     text_body(reply)
 }
 
+/// The tool results the model was sent in a request, by call id.
+fn paired_results(body: &Value) -> Vec<(String, String)> {
+    body["messages"]
+        .as_array()
+        .map(|m| {
+            m.iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| {
+                    (
+                        m["tool_call_id"].as_str().unwrap_or_default().to_owned(),
+                        m["content"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `imperium run --headless --harness emperor` runs Emperor's loop on the scripted endpoint:
+/// the model is offered the agent's tools, its calls are dispatched through the agent's own
+/// path (a read runs; a command is denied, with no throwaway sandbox for a headless run), each
+/// result goes back paired with its call, and the turn ends with the model's answer.
+#[tokio::test]
+async fn ratio_emperor_runs_a_real_loop_headless() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, seen) = endpoint_with(|_, body| {
+        let offered = body["tools"].as_array().is_some_and(|t| !t.is_empty());
+        if !offered {
+            // Consul's reviews (on their own conversations, with no tools).
+            return consul_reply(body);
+        }
+        match paired_results(body).len() {
+            0 => tool_call_body("read_file", &json!({"path": "notes.txt"})),
+            1 => tool_call_body("run_command", &json!({"command": "echo hi"})),
+            _ => text_body("The notes say hello."),
+        }
+    })
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("notes.txt"), "hello from the notes\n").unwrap();
+    let outcome = daemon
+        .run(&run_args(
+            "What do the notes say?",
+            workspace.path(),
+            &url,
+            &[
+                "--json",
+                "--context-tokens",
+                "32768",
+                "--harness",
+                "emperor",
+                "--model-alias",
+                "princeps=root",
+            ],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 0, "{out:#}");
+    assert_eq!(out["harness"]["name"], "user:emperor", "{out:#}");
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    let reply = out["final_reply"].as_str().unwrap_or_default();
+    assert!(reply.starts_with("The notes say hello."), "{reply}");
+    let seen = seen.lock().unwrap();
+    let main: Vec<&Value> = seen
+        .iter()
+        .filter(|b| b["tools"].as_array().is_some_and(|t| !t.is_empty()))
+        .collect();
+    assert_eq!(main.len(), 3, "three model calls on the main conversation");
+    let offered = tool_names(main[0]);
+    assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
+    let results = paired_results(main[2]);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[0].0, "call-read_file");
+    assert!(results[0].1.contains("hello from the notes"), "{results:?}");
+    assert_eq!(results[1].0, "call-run_command");
+    assert!(
+        !results[1].1.contains("\nhi") && !results[1].1.starts_with("hi"),
+        "the command did not run: {results:?}"
+    );
+}
+
 /// `imperium run` with `list` as its arguments, its error kept.
 async fn try_run(daemon: &Daemon, list: &[String]) -> anyhow::Result<Outcome> {
     let mut client = daemon.client().await;
@@ -2825,15 +2906,17 @@ async fn print_prompt_with_a_harness_shows_its_entry_and_pins() {
     assert_eq!(consul.json["harness"]["harness"]["profile"], "consul");
     assert_eq!(consul.json["harness"]["main_system"], "none");
     assert_eq!(consul.json["system_prompt"], native.json["system_prompt"]);
-    // Emperor's `@turn` entry has the module path and name of Consul's, which it imports, and
-    // this Ratio release finds an entry by those alone: it is refused rather than run as
-    // Consul's.
-    let mut list = strings(&["--print-prompt", "--harness", "emperor"]);
-    list.extend(strings(&["--context-tokens", "32768"]));
-    let error = try_run(&daemon, &list)
-        .await
-        .expect_err("Emperor is refused");
-    assert!(format!("{error:#}").contains("cannot run"), "{error:#}");
+    // Emperor's `@turn` entry has the module path and name of Consul's, which it imports: it is
+    // found in Emperor's own package, so Emperor's `system_append` is what prints.
+    let emperor = daemon
+        .print_prompt(&["--context-tokens", "32768", "--harness", "emperor"])
+        .await;
+    assert_eq!(emperor.code, 0, "{:#}", emperor.json);
+    assert_eq!(
+        emperor.json["harness"]["main_system"], "append",
+        "{:#}",
+        emperor.json
+    );
     let off = Daemon::start("").await;
     let mut list = strings(&["--print-prompt", "--harness", "consul"]);
     list.extend(strings(&["--context-tokens", "32768"]));

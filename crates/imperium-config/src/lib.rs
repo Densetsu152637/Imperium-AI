@@ -26,6 +26,7 @@ mod permissions;
 mod registry;
 mod secret_owners;
 mod secrets;
+mod secrets_bounded;
 mod secrets_dir;
 mod secrets_file;
 mod settings;
@@ -44,7 +45,8 @@ pub use environment::{
     RepositoryPermissions, RepositoryRule, SuggestedMarketplace, SuggestedPlugin,
 };
 pub use layers::{
-    Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
+    Config, ConfigError, Explained, Layer, Source, key_parts, load, load_layers, local_model_key,
+    replace_app_layer,
 };
 pub use limits::{
     Cap, ClassCaps, ClassLimits, Effective, EnvironmentLimits, GroupCaps, GroupLimits, LimitMode,
@@ -81,12 +83,14 @@ pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
     SecretStore, UnavailableSecrets, Unguarded, delete_secret, load_secret, store_secret,
 };
+pub use secrets_bounded::{BoundedSecrets, KEYCHAIN_CALL_TIMEOUT, KEYCHAIN_RETRY_AFTER};
 pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{
     AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,
     directory_backend_recorded, forget_directory_backend, record_directory_backend,
 };
 pub use settings::CONTAINER_TIER_ON_SERVER;
+pub use settings::{AFTERBURNER_DEFAULT_PATH, GPU_PROFILE_SLOTS, GpuBackend, GpuSettings};
 pub use settings::{
     ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
     CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EffectiveWorktreeLocation,
@@ -106,5 +110,8 @@ pub use settings::{
     WritePolicy, default_workspaces_root, is_local_endpoint, moves_listener,
     same_marketplace_source,
 };
-pub use settings::{GITHUB_TOKEN_SECRET, GithubTokenSource, SecretsSettings, SecretsStore};
+pub use settings::{
+    GITHUB_TOKEN_SECRET, GithubTokenSource, REMOTE_TOKEN_SECRET, RemoteSettings, RemoteTlsInfo,
+    RemoteTlsSettings, SecretsSettings, SecretsStore,
+};
 pub use settings::{SuggestionCandidate, check_llama_server, default_suggestions, is_local_spec};

@@ -241,7 +241,14 @@ workflow, so it does not depend on the agent's own model.
 1. **Mandatory:** the entry index, the role's files, the safety floor, and project instruction
    files (`AGENTS.md`, `CLAUDE.md`, `.imperium/policy/`).
 2. **Triggered:** every file or section whose triggers match the inputs, plus its
-   `depends_on` closure. Required.
+   `depends_on` closure. Required. **As implemented**, a trigger is matched against the request
+   by its words. A row the request names outright (at least two of the row's words, or all of
+   a one-word label) is *required*, so "load the matching owner before editing" holds for
+   it. A row sharing a single word is *suggested* (`"required": false`, reason
+   `matches: <label>`): one shared word is not a trigger, and a local agent was made to load
+   about twenty files before its first edit when every match was required. The
+   `required-before-action` gate holds a first edit for the entry, role and instruction
+   files and the rows the task names.
 3. **Suggested:** hybrid search (full-text plus embeddings over section chunks) for the
    request, excluding items already chosen, up to `suggested_tokens`. Optional.
 4. **Ordering:** by priority (host, user, project, workflow, lessons), then dependency order.

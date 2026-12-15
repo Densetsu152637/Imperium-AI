@@ -175,7 +175,7 @@
   font-size: var(--fs-xs);
   font-weight: var(--fw-semibold);
   text-transform: uppercase;
-  letter-spacing: 0.08em;
+  letter-spacing: var(--tracking-caps);
   color: var(--text-muted);
 }
 
@@ -768,6 +768,113 @@
 .files-problem,
 .files-copied-failed {
   color: var(--danger);
+}
+
+/* The session's folders (files/treeView.tsx): rows drawn flat, indented by --tree-level. The tree
+   scrolls on its own, so a deep folder leaves room for the file. */
+.files-tree {
+  flex: 0 1 auto;
+  min-height: calc(72 * var(--px));
+  max-height: calc(320 * var(--px));
+  margin: 0;
+  padding: var(--sp-1) 0;
+  overflow: auto;
+  list-style: none;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.files-tree-row {
+  --tree-level: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: var(--control-h-sm);
+  padding-inline: calc((var(--tree-level) - 1) * var(--sp-3) + var(--sp-1)) var(--sp-2);
+  font-size: var(--fs-sm);
+  cursor: default;
+  user-select: none;
+}
+
+.files-tree-row:hover {
+  background: var(--surface-hover);
+}
+
+.files-tree-row:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* The file on screen: the wash, the bar and medium weight; under the pointer the selected layer replaces the wash. */
+.files-tree-row[aria-selected="true"] {
+  font-weight: var(--fw-medium);
+  background: var(--accent-soft);
+  box-shadow: inset calc(2 * var(--px)) 0 0 var(--accent);
+}
+
+.files-tree-row[aria-selected="true"]:hover {
+  background: var(--selected-hover);
+}
+
+.files-tree-row[aria-disabled="true"] .files-tree-name {
+  color: var(--text-muted);
+}
+
+.files-tree-root {
+  font-weight: var(--fw-semibold);
+}
+
+.files-tree-twisty {
+  display: inline-flex;
+  flex: none;
+  width: var(--icon-sm);
+}
+
+.files-tree-twisty svg,
+.files-tree-icon {
+  flex: none;
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  color: var(--text-muted);
+}
+
+/* A name is text, never cut silently: it wraps. */
+.files-tree-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.files-tree-marks {
+  flex: none;
+  font-size: var(--fs-xs);
+}
+
+.files-tree-ignored .files-tree-name {
+  color: var(--text-muted);
+}
+
+.files-tree-status {
+  padding-inline-start: calc((var(--tree-level) - 1) * var(--sp-3) + var(--icon-sm) + var(--sp-2));
+}
+
+.files-tree-error {
+  color: var(--danger);
+  cursor: pointer;
+}
+
+.files-tree-retry {
+  text-decoration: underline;
+}
+
+/* The open file: its header, notices and view under the tree. */
+.files-open {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  min-height: 0;
 }
 
 /* The open file's name and folder; what a copy said sits at the end. */

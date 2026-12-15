@@ -25,6 +25,8 @@ implemented behaviour and to mark anything still aspirational.
 | 18  | [Workflow contract](18-workflow-contract.md)      | Public contract for custom workflows; context retrieval (RAG) |
 | 20  | [Claude harness](20-claude-harness.md)            | `imperium mcp-serve`: Claude Code drives sessions and tests agents |
 | 21  | [Knowledge agents](21-knowledge-agents.md)        | Subagents that keep loaded context and answer other agents' questions (stage 1 implemented) |
+| 22  | [UI design principles](22-ui-design-principles.md) | The rules every interface follows: tiers, tokens, states, accessibility, copy; the UI feature checklist and reviewer checks |
+| 23  | [Cloud API client](23-cloud-api-client.md) | The public wire crate `imperium-cloud-client`, where the private contract lives, and how the two stay in step |
 
 ## Conventions
 

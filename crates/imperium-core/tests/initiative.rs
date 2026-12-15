@@ -1292,20 +1292,26 @@ async fn a_review_waiting_on_an_unanswered_approval_is_stopped_and_stays_restric
             .is_err()
     );
 
-    // Refusing the approval and resuming lets the turn end; only then is the mode restored.
-    let approval = loop {
+    // Resuming asks the call again (the stop took the first request back unanswered); refusing
+    // that request lets the turn end, and only then is the mode restored.
+    let first = loop {
         let notice = notices.recv().await.unwrap();
         if notice.method == "approval.requested" {
-            break notice.params;
+            break notice.params["id"].as_u64().unwrap();
         }
     };
-    assert!(
-        fixture
-            .daemon
-            .approvals()
-            .respond(approval["id"].as_u64().unwrap(), false)
-    );
     session.resume_work();
+    let asked_again = loop {
+        let notice = notices.recv().await.unwrap();
+        if notice.method == "approval.requested" {
+            break notice.params["id"].as_u64().unwrap();
+        }
+    };
+    assert_ne!(
+        first, asked_again,
+        "the call is asked again as a new request"
+    );
+    assert!(fixture.daemon.approvals().respond(asked_again, false));
     until("the turn to end", || {
         session.permission_mode() == imperium_api::PermissionMode::Default
             && initiative_state(&fixture, &stuck.id)["waiting"]
