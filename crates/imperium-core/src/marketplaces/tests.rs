@@ -622,3 +622,41 @@ async fn the_first_browse_of_a_git_marketplace_clones_it_and_leaves_no_staging()
     assert!(!state.paths().data_dir().join(".staging").exists());
     assert!(!state.paths().config_dir().join(".staging").exists());
 }
+
+#[test]
+fn a_marketplace_name_must_be_usable_unreserved_and_new() {
+    use super::manage::check_name;
+    use imperium_config::{Config, Layer, Source};
+    let settings = |extra: &str| {
+        Config::from_layers([
+            Layer::defaults(),
+            Layer::new(Source::User("u".into()), extra.parse().unwrap()),
+        ])
+        .settings()
+        .unwrap()
+    };
+    let none = settings("");
+    let with_mine = settings(
+        "[plugins.marketplaces.Mine]
+source = \"o/mine\"
+",
+    );
+    let refused = |settings: &imperium_config::Settings, name: &str| {
+        check_name(settings, name, "o/r", "o/r").unwrap_err()
+    };
+    assert!(refused(&none, ".bad").starts_with("the marketplace name \".bad\" is not usable"));
+    let upper = OFFICIAL_MARKETPLACE.to_uppercase();
+    assert_eq!(
+        refused(&none, &upper),
+        format!("the name {upper} is reserved for the official marketplace, in any letter case")
+    );
+    assert!(
+        refused(&none, OFFICIAL_MARKETPLACE)
+            .starts_with(&format!("the name {OFFICIAL_MARKETPLACE} is reserved for"))
+    );
+    assert!(check_name(&none, "mine", "o/r", "o/r").is_ok());
+    assert_eq!(
+        refused(&with_mine, "mine"),
+        "a marketplace named mine is already added; remove it first to add another"
+    );
+}

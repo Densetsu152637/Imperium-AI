@@ -105,80 +105,23 @@ pub(super) async fn add_with_base(
         .map(|revision| revision.trim().to_string())
         .filter(|revision| !revision.is_empty());
     let staging = Staging::new(state.paths().data_dir())?;
-    let (root, commit, configured) = match &resolved.place {
-        Place::Git(url) => {
-            let dest = staging.path().join("clone");
-            let commit = extension_install::git_fetch(url, revision.as_deref(), &dest).await?;
-            (dest, Some(commit), source.clone())
-        }
-        Place::Folder(folder) => {
-            if revision.is_some() {
-                return Err("a revision applies to a git source, not to a folder".into());
-            }
-            (folder.clone(), None, display_path(folder))
-        }
-    };
+    let (root, commit, configured) =
+        fetch_source(&staging, &resolved, &source, revision.as_deref()).await?;
     let market = marketplace::read(&root).map_err(|error| {
         format!("{source} is not a plugin marketplace (it needs .claude-plugin/marketplace.json): {error}")
     })?;
     let name = market.name.clone();
-    if !imperium_config::valid_marketplace_name(&name) {
-        return Err(format!(
-            "the marketplace name {name:?} is not usable: use 1-64 letters, digits, '.', '_' or \
-             '-', not starting or ending with a dot"
-        ));
-    }
-    if name != OFFICIAL_MARKETPLACE && name.eq_ignore_ascii_case(OFFICIAL_MARKETPLACE) {
-        return Err(format!(
-            "the name {name} is reserved for the official marketplace, in any letter case"
-        ));
-    }
-    if name == OFFICIAL_MARKETPLACE {
-        if !same_marketplace_source(&configured, OFFICIAL_MARKETPLACE_SOURCE) {
-            return Err(format!(
-                "the name {name} is reserved for {OFFICIAL_MARKETPLACE_SOURCE}; {source} cannot \
-                 take it"
-            ));
-        }
-        if settings
-            .plugins
-            .marketplaces
-            .get(&name)
-            .is_some_and(|official| official.enabled)
-        {
-            return Err(format!("{name} is already added (it is built in)"));
-        }
-    } else if settings
-        .plugins
-        .marketplaces
-        .keys()
-        .any(|existing| existing.eq_ignore_ascii_case(&name))
-    {
-        return Err(format!(
-            "a marketplace named {name} is already added; remove it first to add another"
-        ));
-    }
+    check_name(&settings, &name, &configured, &source)?;
     if commit.is_some() {
         install_clone(state, &name, &root)?;
     }
-    let written = if name == OFFICIAL_MARKETPLACE {
-        imperium_config::set_marketplace_enabled(state.paths(), &name, true, std::env::vars())
-    } else {
-        imperium_config::save_marketplace(
-            state.paths(),
-            &name,
-            &configured,
-            revision.as_deref(),
-            std::env::vars(),
-        )
-    };
-    let written = match written {
+    let written = match save_marketplace(state, &name, &configured, revision.as_deref()) {
         Ok(written) => written,
         Err(error) => {
             if commit.is_some() {
                 remove_tree(&clone_dir(state, &name));
             }
-            return Err(error.to_string());
+            return Err(error);
         }
     };
     let record = Record {
@@ -192,6 +135,97 @@ pub(super) async fn add_with_base(
     })?;
     tracing::info!(marketplace = %name, "a client added a plugin marketplace");
     Ok(info(&name, &written, &load_store(state)))
+}
+
+/// Brings the source to a folder to read: a git source is cloned (at the revision, if given)
+/// into the staging area, and a folder is read where it is. Gives the folder, the commit a git
+/// source was at and the source as it is written in the settings.
+async fn fetch_source(
+    staging: &Staging,
+    resolved: &Resolved,
+    source: &str,
+    revision: Option<&str>,
+) -> Result<(PathBuf, Option<String>, String), String> {
+    match &resolved.place {
+        Place::Git(url) => {
+            let dest = staging.path().join("clone");
+            let commit = extension_install::git_fetch(url, revision, &dest).await?;
+            Ok((dest, Some(commit), source.to_string()))
+        }
+        Place::Folder(folder) => {
+            if revision.is_some() {
+                return Err("a revision applies to a git source, not to a folder".into());
+            }
+            Ok((folder.clone(), None, display_path(folder)))
+        }
+    }
+}
+
+/// Refuses a marketplace name that is not usable, is reserved for the official marketplace
+/// (in any letter case) unless it is that marketplace's source, or is already added.
+pub(super) fn check_name(
+    settings: &imperium_config::Settings,
+    name: &str,
+    configured: &str,
+    source: &str,
+) -> Result<(), String> {
+    if !imperium_config::valid_marketplace_name(name) {
+        return Err(format!(
+            "the marketplace name {name:?} is not usable: use 1-64 letters, digits, '.', '_' or              '-', not starting or ending with a dot"
+        ));
+    }
+    if name != OFFICIAL_MARKETPLACE && name.eq_ignore_ascii_case(OFFICIAL_MARKETPLACE) {
+        return Err(format!(
+            "the name {name} is reserved for the official marketplace, in any letter case"
+        ));
+    }
+    if name == OFFICIAL_MARKETPLACE {
+        if !same_marketplace_source(configured, OFFICIAL_MARKETPLACE_SOURCE) {
+            return Err(format!(
+                "the name {name} is reserved for {OFFICIAL_MARKETPLACE_SOURCE}; {source} cannot                  take it"
+            ));
+        }
+        if settings
+            .plugins
+            .marketplaces
+            .get(name)
+            .is_some_and(|official| official.enabled)
+        {
+            return Err(format!("{name} is already added (it is built in)"));
+        }
+    } else if settings
+        .plugins
+        .marketplaces
+        .keys()
+        .any(|existing| existing.eq_ignore_ascii_case(name))
+    {
+        return Err(format!(
+            "a marketplace named {name} is already added; remove it first to add another"
+        ));
+    }
+    Ok(())
+}
+
+/// Writes the marketplace to the user's config: the official one is switched on, any other
+/// is saved with its source and revision.
+fn save_marketplace(
+    state: &DaemonState,
+    name: &str,
+    configured: &str,
+    revision: Option<&str>,
+) -> Result<MarketplaceSettings, String> {
+    let written = if name == OFFICIAL_MARKETPLACE {
+        imperium_config::set_marketplace_enabled(state.paths(), name, true, std::env::vars())
+    } else {
+        imperium_config::save_marketplace(
+            state.paths(),
+            name,
+            configured,
+            revision,
+            std::env::vars(),
+        )
+    };
+    written.map_err(|error| error.to_string())
 }
 
 /// Puts the clone made in `from` in place as `<data>/marketplaces/<name>`, replacing a copy that
