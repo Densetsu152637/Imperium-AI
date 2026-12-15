@@ -283,3 +283,114 @@ pub(super) fn bound_sessions(inner: &Inner, key: &Key) -> Vec<String> {
         .map(|(id, _)| id.clone())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(head: &str, mergeable: &str) -> PrStatus {
+        let pr = imperium_github::PrStatus {
+            node_id: "n".into(),
+            number: 7,
+            title: "t".into(),
+            url: String::new(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_ref: "feature".into(),
+            head_sha: head.into(),
+            base_ref: "main".into(),
+            is_in_merge_queue: false,
+            review_decision: None,
+            mergeable: mergeable.into(),
+            merge_state: "CLEAN".into(),
+            auto_merge: None,
+            checks: Vec::new(),
+        };
+        build("o/r", 7, &pr, None, false)
+    }
+
+    fn tracked(status: Option<PrStatus>) -> Tracked {
+        Tracked {
+            repo: "o/r".into(),
+            number: 7,
+            status,
+            last_error: Some("old".into()),
+            failures: 3,
+            next_due: Instant::now(),
+            read_at: None,
+            confirmed_head: None,
+            unknown_held: 0,
+        }
+    }
+
+    #[test]
+    fn a_first_good_read_is_stored_and_resets_the_failures() {
+        let mut entry = tracked(None);
+        let before = Instant::now();
+        let (outcome, changed) = record_read(
+            &mut entry,
+            Ok(status("a", "MERGEABLE")),
+            Duration::from_secs(60),
+        );
+        assert!(changed);
+        assert_eq!(outcome.unwrap().head_sha, "a");
+        assert_eq!(entry.failures, 0);
+        assert_eq!(entry.last_error, None);
+        assert!(entry.read_at.is_some());
+        assert!(entry.next_due >= before + Duration::from_secs(60));
+        assert_eq!(
+            entry.status.as_ref().map(|s| s.head_sha.as_str()),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn an_unchanged_read_keeps_the_stored_status_and_its_time() {
+        let mut old = status("a", "MERGEABLE");
+        old.updated_at = 5;
+        let mut entry = tracked(Some(old));
+        let (outcome, changed) = record_read(
+            &mut entry,
+            Ok(status("a", "MERGEABLE")),
+            Duration::from_secs(60),
+        );
+        assert!(!changed);
+        assert_eq!(outcome.unwrap().updated_at, 5);
+        assert_eq!(entry.status.as_ref().map(|s| s.updated_at), Some(5));
+        let (_, changed) = record_read(
+            &mut entry,
+            Ok(status("b", "MERGEABLE")),
+            Duration::from_secs(60),
+        );
+        assert!(changed);
+        assert_eq!(
+            entry.status.as_ref().map(|s| s.head_sha.as_str()),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn a_failed_read_cleans_and_counts_the_error_and_marks_the_card_once() {
+        let mut entry = tracked(Some(status("a", "MERGEABLE")));
+        let interval = Duration::from_secs(60);
+        let (outcome, changed) =
+            record_read(&mut entry, Err("bad\u{202e}\nthing".into()), interval);
+        assert_eq!(outcome.unwrap_err(), "badthing");
+        assert!(changed);
+        assert_eq!(entry.failures, 4);
+        assert_eq!(entry.last_error.as_deref(), Some("badthing"));
+        assert_eq!(
+            entry.status.as_ref().and_then(|s| s.error.as_deref()),
+            Some("badthing")
+        );
+        // The same error again does not change what the card shows.
+        let (_, changed) = record_read(&mut entry, Err("badthing".into()), interval);
+        assert!(!changed);
+        assert_eq!(entry.failures, 5);
+        // With no good status yet there is nothing to mark.
+        let mut empty = tracked(None);
+        let (_, changed) = record_read(&mut empty, Err("x".into()), interval);
+        assert!(!changed);
+        assert_eq!(empty.last_error.as_deref(), Some("x"));
+    }
+}

@@ -304,3 +304,54 @@ fn enable_refusal(status: &PrStatus, head_sha: &str, chosen: PrMergeMethod) -> R
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status() -> PrStatus {
+        let pr = imperium_github::PrStatus {
+            node_id: "n".into(),
+            number: 7,
+            title: "t".into(),
+            url: String::new(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_ref: "feature".into(),
+            head_sha: "0123456789abcdef".into(),
+            base_ref: "main".into(),
+            is_in_merge_queue: false,
+            review_decision: None,
+            mergeable: "MERGEABLE".into(),
+            merge_state: "CLEAN".into(),
+            auto_merge: None,
+            checks: Vec::new(),
+        };
+        let mut status = super::super::status::build("o/r", 7, &pr, None, false);
+        status.allowed_methods = vec![PrMergeMethod::Squash];
+        status
+    }
+
+    #[test]
+    fn auto_merge_is_refused_in_the_order_reason_head_method() {
+        let head = "0123456789abcdef";
+        assert_eq!(
+            enable_refusal(&status(), head, PrMergeMethod::Squash),
+            Ok(())
+        );
+        let mut shown = status();
+        shown.auto_merge.reason_unavailable = Some("because".into());
+        assert_eq!(
+            enable_refusal(&shown, "other", PrMergeMethod::Rebase),
+            Err("because".into())
+        );
+        assert_eq!(
+            enable_refusal(&status(), "ffffffffffffffff", PrMergeMethod::Rebase),
+            Err("the branch moved since you looked (it was at ffffffff, it is at 01234567 now): look again and turn auto-merge on again".into())
+        );
+        assert_eq!(
+            enable_refusal(&status(), head, PrMergeMethod::Rebase),
+            Err("this repository does not allow rebase merges".into())
+        );
+    }
+}

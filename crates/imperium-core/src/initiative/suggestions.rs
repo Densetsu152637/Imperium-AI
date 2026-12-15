@@ -181,3 +181,57 @@ fn record_suggestion(
     prune(&mut agent.suggestions, now);
     Ok(suggestion)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(agent: &mut AgentBook, now: u64, title: &str) -> Result<WorkSuggestion, String> {
+        record_suggestion(
+            agent,
+            now,
+            title.into(),
+            "do it".into(),
+            "why".into(),
+            "PLAN.md".into(),
+        )
+    }
+
+    #[test]
+    fn a_suggestion_gets_an_id_from_the_time_and_the_count() {
+        let mut agent = AgentBook::default();
+        let first = add(&mut agent, 100, "Tidy").unwrap();
+        assert_eq!(first.id, "s100-0");
+        assert_eq!(first.status, SuggestionStatus::Open);
+        assert_eq!(first.created_at, 100);
+        assert_eq!(first.session_id, None);
+        assert_eq!(add(&mut agent, 101, "Other").unwrap().id, "s101-1");
+        assert_eq!(agent.suggestions.len(), 2);
+    }
+
+    #[test]
+    fn a_repeat_is_refused_while_open_and_for_a_week_after_it_was_handled() {
+        let mut agent = AgentBook::default();
+        add(&mut agent, 100, "Tidy the roadmap").unwrap();
+        assert_eq!(
+            add(&mut agent, 200, "tidy  THE roadmap!").unwrap_err(),
+            "\"tidy  THE roadmap!\" was suggested already; do not repeat it"
+        );
+        agent.suggestions[0].status = SuggestionStatus::Dismissed;
+        assert!(add(&mut agent, 100 + REPEAT_AFTER_MS - 1, "Tidy the roadmap").is_err());
+        assert!(add(&mut agent, 100 + REPEAT_AFTER_MS, "Tidy the roadmap").is_ok());
+    }
+
+    #[test]
+    fn no_more_than_the_open_limit_wait_for_the_user() {
+        let mut agent = AgentBook::default();
+        for n in 0..KEEP_OPEN {
+            add(&mut agent, 100, &format!("work {n}")).unwrap();
+        }
+        assert_eq!(
+            add(&mut agent, 100, "one more").unwrap_err(),
+            "12 suggestions are waiting for the user; add no more until some are handled"
+        );
+        assert_eq!(agent.suggestions.len(), KEEP_OPEN);
+    }
+}

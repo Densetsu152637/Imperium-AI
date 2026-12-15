@@ -205,3 +205,20 @@ pub(crate) fn review_restriction(
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_path_loses_its_heading_and_line() {
+        assert_eq!(path_of("docs/a.md"), "docs/a.md");
+        assert_eq!(path_of("docs/a.md#next"), "docs/a.md");
+        assert_eq!(path_of("docs/a.md:12"), "docs/a.md");
+        assert_eq!(path_of("docs/a.md:12#top"), "docs/a.md");
+        // A colon that is not followed by digits only stays part of the path.
+        assert_eq!(path_of("docs/a.md:x"), "docs/a.md:x");
+        assert_eq!(path_of("docs/a.md:"), "docs/a.md:");
+        assert_eq!(path_of("#only"), "");
+    }
+}

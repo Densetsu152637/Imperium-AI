@@ -286,3 +286,93 @@ fn announce_turn_off_failed(state: &DaemonState, orphan: &Orphan, error: &str) {
         },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> (Arc<DaemonState>, tempfile::TempDir) {
+        let config = "[models]
+default = \"fake:m\"
+[endpoints.fake]
+base_url = \"http://127.0.0.1:9/v1\"
+[workflow]
+enabled = false
+";
+        let settings = imperium_config::Config::from_layers([
+            imperium_config::Layer::defaults(),
+            imperium_config::Layer::new(
+                imperium_config::Source::User("test".into()),
+                config.parse().unwrap(),
+            ),
+        ])
+        .settings()
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(imperium_config::Paths::under(home.path()), settings, None);
+        (state, home)
+    }
+
+    fn orphan(number: u64) -> Orphan {
+        Orphan {
+            repo: "owner/repo".into(),
+            number,
+            head: "abc".into(),
+        }
+    }
+
+    #[test]
+    fn a_turn_off_that_worked_drops_the_entry_and_saves_the_list() {
+        let (state, _home) = state();
+        let monitor = state.pr_monitor();
+        monitor.disown(&state, orphan(1));
+        monitor.disown(&state, orphan(2));
+        monitor.settle_turn_off(&state, &orphan(1), Ok(()));
+        let numbers: Vec<u64> = monitor
+            .orphans(&state)
+            .list
+            .iter()
+            .map(|retry| retry.orphan.number)
+            .collect();
+        assert_eq!(numbers, vec![2]);
+        let saved: Vec<Value> = serde_json::from_str(
+            &std::fs::read_to_string(state.data_dir().join(ORPHANS_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["number"], 2);
+    }
+
+    #[test]
+    fn a_failed_turn_off_keeps_the_entry_counts_the_try_and_tells_once() {
+        let (state, _home) = state();
+        let monitor = state.pr_monitor();
+        monitor.disown(&state, orphan(1));
+        let before = Instant::now();
+        monitor.settle_turn_off(&state, &orphan(1), Err("no\u{202e}pe".into()));
+        {
+            let orphans = monitor.orphans(&state);
+            let retry = &orphans.list[0];
+            assert_eq!(retry.attempts, 1);
+            assert!(retry.told);
+            assert!(retry.next_at >= before + ORPHAN_RETRY);
+        }
+        monitor.settle_turn_off(&state, &orphan(1), Err("nope".into()));
+        let orphans = monitor.orphans(&state);
+        assert_eq!(orphans.list.len(), 1);
+        assert_eq!(orphans.list[0].attempts, 2);
+        assert!(orphans.list[0].next_at >= before + ORPHAN_RETRY * 2);
+    }
+
+    #[test]
+    fn an_entry_that_is_gone_is_left_alone() {
+        let (state, _home) = state();
+        let monitor = state.pr_monitor();
+        monitor.disown(&state, orphan(1));
+        monitor.settle_turn_off(&state, &orphan(9), Err("x".into()));
+        monitor.settle_turn_off(&state, &orphan(9), Ok(()));
+        let orphans = monitor.orphans(&state);
+        assert_eq!(orphans.list.len(), 1);
+        assert_eq!(orphans.list[0].attempts, 0);
+    }
+}
