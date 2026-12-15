@@ -42,8 +42,11 @@ where
 /// changes them; the launcher checks them against the caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallLimits {
+    /// CPU seconds a call may use.
     pub cpu_seconds: u32,
+    /// Committed memory a call may add, in MiB.
     pub memory_mib: u32,
+    /// Wall-clock seconds a call may take.
     pub wall_seconds: u32,
 }
 
@@ -143,10 +146,12 @@ fn resolve(path: &Path) -> PathBuf {
 /// Why the sandbox cannot run here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unavailable {
+    /// What is missing or refused.
     pub reason: String,
 }
 
 impl Unavailable {
+    /// An unavailability with the given `reason`.
     pub(crate) fn new(reason: impl Into<String>) -> Self {
         Unavailable {
             reason: reason.into(),
@@ -168,9 +173,13 @@ impl std::error::Error for Unavailable {}
 /// itself, so a caller that forgets to clear its own still leaks nothing into the program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
+    /// The program to start.
     pub program: PathBuf,
+    /// The arguments after the program.
     pub args: Vec<OsString>,
+    /// The program's whole environment.
     pub env: Vec<(OsString, OsString)>,
+    /// The program's working folder.
     pub cwd: PathBuf,
 }
 

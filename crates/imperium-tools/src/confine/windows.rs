@@ -30,6 +30,7 @@ fn worker_args(cpu_seconds: u32, memory_mib: u32) -> Vec<OsString> {
         .collect()
 }
 
+/// Whether the AppContainer can be created here, or why not.
 pub(crate) fn available() -> Result<(), Unavailable> {
     AppContainer::open_or_create(CAS_CONTAINER)
         .map(|_| ())
