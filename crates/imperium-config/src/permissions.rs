@@ -24,8 +24,8 @@
 //! ```
 //!
 //! The lists are kept as the text written. They are checked and matched by `imperium-policy`,
-//! which this crate does not depend on. Evaluation does not use them yet: the older `rules` still
-//! decide, and `imperium permissions migrate --dry-run` reports what the lists would be.
+//! which this crate does not depend on, and decide calls beside the older `rules` (deny, then
+//! ask, then allow, across every scope).
 
 use imperium_api::{PathGrant, PathMode, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,16 @@ pub struct PermissionSettings {
     /// What a subagent's `git push` does: `deny` (the default) refuses it in every mode, `ask`
     /// asks the user each time. The root agent is not affected.
     pub subagent_push: SubagentPush,
+    /// The read-only command set (`ls`, `cat`, `grep`, `git status`, ...) runs without a rule,
+    /// its path arguments still checked. Off until the user turns it on; `user_only`.
+    pub read_only_commands: bool,
+    /// A command with a redirect may match an allow rule once every target passes the `Edit` or
+    /// `Read` check. Off until the user turns it on; `user_only`.
+    pub check_redirect_targets: bool,
+    /// `accept_edits` also runs in-scope `mkdir`, `touch`, `mv`, `cp`, `rm`, `rmdir` and `sed -i`
+    /// (applied with the modes' stage; read and kept until then). Off until the user turns it
+    /// on; `user_only`.
+    pub accept_edits_commands: bool,
     /// `[permissions.auto]`: the classifier behind the `auto` mode.
     pub auto: AutoPermissionSettings,
 }

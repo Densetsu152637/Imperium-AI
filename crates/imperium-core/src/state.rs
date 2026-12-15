@@ -588,6 +588,19 @@ impl DaemonState {
             &environments.list(),
             &paths.data_dir().join("environments.json"),
         );
+        // So are the rules the stricter precedence now overrules.
+        let precedence = crate::permissions::precedence_notice(
+            &settings.permissions.rules,
+            &environments.list(),
+        );
+        let over_broad_notice = match (over_broad_notice, precedence) {
+            (Some(first), Some(second)) => Some(format!(
+                "{first}
+
+{second}"
+            )),
+            (first, second) => first.or(second),
+        };
         let budgets = crate::budgets::BudgetBook::load(
             paths.data_dir().join("usage.json"),
             settings.budgets.clone(),
@@ -1122,6 +1135,8 @@ impl DaemonState {
     /// Replaces the settings snapshot, such as after the app saved model settings.
     pub(crate) fn replace_settings(&self, settings: Settings) {
         protect_extension_dirs(&self.paths, &settings);
+        // The user's permission lists apply to running sessions from their next call.
+        self.permissions.set_lists(&settings.permissions);
         *self
             .settings
             .write()
