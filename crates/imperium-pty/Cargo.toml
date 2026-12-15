@@ -10,6 +10,9 @@ description = "Runs a shell on a pseudo terminal, and the Linux supervisor that 
 [dependencies]
 # The pseudo terminal: openpty on Unix, ConPTY on Windows.
 portable-pty = "0.9.0"
+# The terminal's unit: adopted when it starts, kill-on-close, and the caps of a terminal reached
+# from outside the desktop gate (L13).
+imperium-limits = { path = "../imperium-limits" }
 thiserror = "2.0.21"
 
 [target.'cfg(unix)'.dependencies]
@@ -26,10 +29,11 @@ sysinfo = { version = "0.38.4", default-features = false, features = ["system"] 
 signal-hook = "0.4.6"
 
 [target.'cfg(windows)'.dependencies]
-# The System32 folder from SHGetKnownFolderPath through dirs-sys's safe wrapper (as imperium-core
-# does), so `taskkill` is never found through an environment variable or the search path.
-dirs-sys = "0.5.0"
-windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell"] }
+# Known folders from SHGetKnownFolderPath (`known_folder`, also used by imperium-core) through this
+# crate's own windows-sys, so the System32 folder for `taskkill` is never found through an
+# environment variable or the search path, and no other crate's windows-sys version can split
+# from this one.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
 # The terminal's processes run in a Job Object that kills every process in it when closed.
 win32job = "2.1.0"
 
@@ -43,8 +47,13 @@ test-support = []
 name = "imperium-pty-supervisor"
 path = "src/bin/supervisor.rs"
 
-[lints]
-workspace = true
+# The Windows known-folder lookup (`known_folder`) is one Win32 call and opts in with
+# `#[allow(unsafe_code)]`; the rest of the workspace, and the rest of this crate, still forbid it.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
 
 [dev-dependencies]
 imperium-pty = { path = ".", features = ["test-support"] }

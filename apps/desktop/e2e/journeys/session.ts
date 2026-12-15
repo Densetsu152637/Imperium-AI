@@ -137,7 +137,7 @@ export const J5: Journey = {
     daemon.notify("approval.requested", { id: 9, kind: "push", summary: "Push fix/parser to origin", requested_at: new Date().toISOString() });
     const approvals = page.getByRole("region", { name: /^Approvals/ });
     await expect(approvals.getByText("Push fix/parser to origin")).toBeVisible();
-    await approvals.getByRole("button", { name: "Approve", exact: true }).click();
+    await approvals.getByRole("button", { name: "Allow", exact: true }).click();
     await expect.poll(() => answered).toEqual([{ id: 9, approve: true }]);
     await expect(approvals.getByText("Push fix/parser to origin")).toHaveCount(0);
     await expect(session.getByRole("group", { name: "Permission request" }).getByText("Answered")).toHaveCount(3);

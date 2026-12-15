@@ -8,8 +8,8 @@ use std::time::Duration;
 use axum::routing::post;
 use axum::{Json, Router};
 use imperium_api::{
-    ContainedCall, PermissionMode, PermissionRule, RuleAction, StartFuture, ToolCheck,
-    ToolContext, ToolFuture, ToolProvider, ToolSpec, parse_arguments,
+    ContainedCall, PermissionMode, PermissionRule, RuleAction, StartFuture, ToolCheck, ToolContext,
+    ToolFuture, ToolProvider, ToolSpec, parse_arguments,
 };
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
@@ -148,6 +148,7 @@ async fn a_custom_provider_is_offered_and_its_calls_need_approval() {
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
@@ -375,6 +376,7 @@ async fn a_root_only_provider_is_not_offered_to_subagents() {
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
@@ -579,6 +581,7 @@ async fn a_deny_rule_reaches_inside_a_batch_and_a_batch_asks_every_time() {
         attachments: Default::default(),
         auto_permissions: Default::default(),
         harness: Default::default(),
+        loop_guard: Default::default(),
         keep_agent_state: true,
         effort: Default::default(),
         knowledge: Default::default(),

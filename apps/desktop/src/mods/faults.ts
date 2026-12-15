@@ -2,13 +2,15 @@
 // (docs/06-extensibility.md). A frame is untrusted, so what it reports is checked and clipped
 // here before it is kept, and the list is short; Settings → Mods shows it.
 
+import { cell } from "../shared/cell.ts";
+
 export type BehaviourFault = { modId: string; name: string; phase: "load" | "tick"; reason: string; at: number };
 
 const MAX_FAULTS = 50;
 const MAX_PER_MOD = 10;
 const MAX_TEXT = 200;
 
-let faults: BehaviourFault[] = [];
+const faults = cell<BehaviourFault[]>([]);
 const listeners = new Set<() => void>();
 
 const clip = (value: unknown): string | null => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, MAX_TEXT) : null);
@@ -23,21 +25,21 @@ export function recordFault(modId: string, report: unknown, now: number = Date.n
   const [label, why] = [clip(name), clip(reason)];
   if (!label || !why || (phase !== "load" && phase !== "tick")) return null;
   const fault: BehaviourFault = { modId, name: label, phase, reason: why, at: now };
-  const own = faults.filter((f) => f.modId === modId);
+  const own = faults.get().filter((f) => f.modId === modId);
   const last = own[own.length - 1];
   if (last && last.name === fault.name && last.reason === fault.reason && last.phase === fault.phase) return null;
-  let next = [...faults, fault];
+  let next = [...faults.get(), fault];
   if (own.length >= MAX_PER_MOD) {
     const drop = own[0];
     next = next.filter((f) => f !== drop);
   }
-  faults = next.slice(-MAX_FAULTS);
+  faults.set(next.slice(-MAX_FAULTS));
   listeners.forEach((listener) => listener());
   return fault;
 }
 
 /** Every fault kept, oldest first (a new array each time the list changes, so it suits `useSyncExternalStore`). */
-export const getFaults = (): readonly BehaviourFault[] => faults;
+export const getFaults = (): readonly BehaviourFault[] => faults.get();
 
 export function subscribeFaults(listener: () => void): () => void {
   listeners.add(listener);
@@ -46,6 +48,6 @@ export function subscribeFaults(listener: () => void): () => void {
 
 /** Forgets one mod's faults, or all of them. */
 export function clearFaults(modId?: string): void {
-  faults = modId === undefined ? [] : faults.filter((f) => f.modId !== modId);
+  faults.set(modId === undefined ? [] : faults.get().filter((f) => f.modId !== modId));
   listeners.forEach((listener) => listener());
 }

@@ -156,6 +156,15 @@ impl ToolProvider for WebTools {
         }
     }
 
+    /// `web_fetch` and `web_search` only read: they change nothing locally or remotely (a GET,
+    /// or a search query) and depend on no earlier call of the step, so those of one step may
+    /// run at the same time. A fetch of a domain that is not allowed asks first and so is
+    /// never run ahead (the engine runs ahead only calls that do not ask). The `browser_*`
+    /// tools drive one shared page and stay in call order.
+    fn read_only(&self, name: &str) -> bool {
+        matches!(name, "web_fetch" | "web_search")
+    }
+
     fn instructions(&self) -> Option<&str> {
         if self.browser.is_none() {
             return Some(CITATION_INSTRUCTIONS);

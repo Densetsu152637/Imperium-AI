@@ -1,17 +1,17 @@
-//! Behaviour of the fake itself: recording, scripting, and the flows the contract suite does not
-//! drive through the scripting API.
+//! Behaviour of the fake itself: recording, scripting, and the flows the cloud contract suite
+//! does not drive through the scripting API.
 
-use imperium_cloud_api::chat::{ChatChunk, ChatRequest, ChatResponse, StreamAssembler};
-use imperium_cloud_api::currency::Currency;
-use imperium_cloud_api::error::{Charge, ErrorBody, ErrorCode};
-use imperium_cloud_api::key::KeyKind;
-use imperium_cloud_api::oauth::{
+use imperium_cloud_client::chat::{ChatChunk, ChatRequest, ChatResponse, StreamAssembler};
+use imperium_cloud_client::currency::Currency;
+use imperium_cloud_client::error::{Charge, ErrorBody, ErrorCode};
+use imperium_cloud_client::key::KeyKind;
+use imperium_cloud_client::oauth::{
     AuthorizeQuery, Callback, DeviceAuthorization, OAuthError, OAuthErrorCode, TokenRequest,
     TokenResponse, verifier_from_bytes,
 };
-use imperium_cloud_api::policy::DataPolicy;
-use imperium_cloud_api::routes;
-use imperium_cloud_api::sse::{StreamEvent, parse_stream};
+use imperium_cloud_client::policy::DataPolicy;
+use imperium_cloud_client::routes;
+use imperium_cloud_client::sse::{StreamEvent, parse_stream};
 use imperium_cloud_fake::{
     AuthorizeOutcome, ChatFailure, DeviceOutcome, FakeCloud, FakeConfig, IdState, MidStreamKind,
 };
@@ -575,11 +575,11 @@ async fn revoking_a_key_ends_it() {
 async fn pushed_notices_and_the_usage_report_show_up() {
     let fake = FakeCloud::start().await;
     fake.push_notice(
-        imperium_cloud_api::account::NoticeKind::NewDevice,
+        imperium_cloud_client::account::NoticeKind::NewDevice,
         "A new device key was created.",
     );
     chat(&fake, &plain(), &[]).await;
-    let notices: imperium_cloud_api::account::NoticeList = client()
+    let notices: imperium_cloud_client::account::NoticeList = client()
         .get(format!("{}{}", fake.url(), routes::NOTICES))
         .bearer_auth(fake.test_key().expose_secret())
         .send()
@@ -589,7 +589,7 @@ async fn pushed_notices_and_the_usage_report_show_up() {
         .await
         .unwrap();
     assert_eq!(notices.notices[0].message, "A new device key was created.");
-    let usage: imperium_cloud_api::account::UsageReport = client()
+    let usage: imperium_cloud_client::account::UsageReport = client()
         .get(format!("{}{}", fake.url(), routes::USAGE))
         .bearer_auth(fake.test_key().expose_secret())
         .send()
@@ -603,11 +603,10 @@ async fn pushed_notices_and_the_usage_report_show_up() {
     assert_eq!(usage.total_charged_display, "US$0.0015");
 }
 
-/// The fake is dev-only, and the `contract` feature (which pulls in an HTTP client and the test
-/// scenarios) is enabled only by dev-dependencies. Uses `cargo metadata`, so the table form
+/// The fake is dev-only: only dev-dependencies name it. Uses `cargo metadata`, so the table form
 /// (`[dependencies.imperium-cloud-fake]`), renamed packages and target tables are all caught.
 #[test]
-fn only_dev_dependencies_name_the_fake_or_enable_contract() {
+fn only_dev_dependencies_name_the_fake() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let output = std::process::Command::new(cargo)
         .args([
@@ -636,17 +635,8 @@ fn only_dev_dependencies_name_the_fake_or_enable_contract() {
                 seen += 1;
                 assert_eq!(kind, "dev", "{name} names the fake as a {kind} dependency");
             }
-            let features = dependency["features"].as_array().unwrap();
-            let enables_contract = features.iter().any(|f| f == "contract");
-            if target == "imperium-cloud-api" && enables_contract {
-                seen += 1;
-                assert_eq!(
-                    kind, "dev",
-                    "{name} enables `contract` as a {kind} dependency"
-                );
-            }
         }
     }
-    // The fake's own dev-dependency on the api crate with `contract` is always there.
+    // The crates that test against the fake name it as a dev-dependency, so there is always one.
     assert!(seen >= 1, "the guard saw no dependency to check");
 }
