@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use crate::edit_match::replace_matches;
 use crate::file_locks::{self, FileGuard, hooks};
 use crate::{ToolError, Workspace, remote_files};
 
@@ -280,28 +281,6 @@ fn edited(shown: &str, count: usize, replace_all: bool) -> String {
         format!("edited {shown} ({count} replacements)")
     } else {
         format!("edited {shown}")
-    }
-}
-
-/// `text` with `old` replaced, and how many times. Without `replace_all` the one occurrence of
-/// `old` is replaced and none or several is an error; with it every occurrence is replaced and
-/// only none is an error.
-fn replace_matches(
-    text: &str,
-    old: &str,
-    new: &str,
-    path: &str,
-    replace_all: bool,
-) -> Result<(String, usize), ToolError> {
-    match text.matches(old).count() {
-        0 => Err(ToolError::Invalid(format!(
-            "old_string not found in {path}"
-        ))),
-        1 => Ok((text.replacen(old, new, 1), 1)),
-        n if replace_all => Ok((text.replace(old, new), n)),
-        n => Err(ToolError::Invalid(format!(
-            "old_string occurs {n} times in {path}; include more context so it is unique, or set replace_all to change every occurrence"
-        ))),
     }
 }
 
@@ -823,6 +802,26 @@ END"
             std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
             "y z"
         );
+    }
+
+    #[tokio::test]
+    async fn edit_file_matches_an_lf_old_string_in_a_crlf_file_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        std::fs::write(dir.path().join("c.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        edit_file(&workspace, "c.txt", "one\ntwo", "1\n2\n2b", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("c.txt")).unwrap(),
+            b"1\r\n2\r\n2b\r\nthree\r\n"
+        );
+        // An LF file keeps its LF endings.
+        std::fs::write(dir.path().join("l.txt"), "one\ntwo\n").unwrap();
+        edit_file(&workspace, "l.txt", "one\ntwo", "1\n2", false)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dir.path().join("l.txt")).unwrap(), b"1\n2\n");
     }
 
     #[tokio::test]
