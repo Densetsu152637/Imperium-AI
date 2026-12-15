@@ -202,6 +202,7 @@ impl LocalRuntime {
         });
         let residency = ResidencyController::new(&supervisor, Some(probe));
         residency.start();
+        crate::runtime_lock::start(&supervisor);
         let local = LocalRuntime {
             supervisor,
             residency,
