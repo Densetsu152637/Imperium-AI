@@ -106,6 +106,8 @@ pub struct ModelRuntime {
     /// The session's cap on one model's concurrent Ratio calls, made when a turn first uses
     /// the model.
     caps: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// The holders of Ratio turns' pools, whose saved slots go when the session ends.
+    pooled: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl ModelRuntime {
@@ -121,6 +123,7 @@ impl ModelRuntime {
             http,
             local,
             caps: Mutex::default(),
+            pooled: Mutex::default(),
         }
     }
 
@@ -193,7 +196,7 @@ impl ModelRuntime {
         } else {
             (format!("{agent_holder}/{}", model.model), false)
         };
-        Some(TurnHolders::new(
+        let turn = TurnHolders::new(
             local,
             &model.model,
             &base,
@@ -201,7 +204,30 @@ impl ModelRuntime {
             k,
             cap,
             holders::IDLE_STEP_ASIDE,
-        ))
+        );
+        self.pooled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(turn.pooled_names());
+        Some(turn)
+    }
+
+    /// Drops the saved slots of every pool holder a Ratio turn used. Subagents can be resumed
+    /// after they finish, so a pool lives until the session ends; saved slots are bounded by the
+    /// runtime's cache and trimmed oldest first, which this spares them from.
+    pub(crate) fn drop_saved_pools(&self) {
+        let Some(local) = self.local.as_deref() else {
+            return;
+        };
+        let names = std::mem::take(
+            &mut *self
+                .pooled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for name in names {
+            local.drop_saved(&name);
+        }
     }
 
     /// Whether a local `model` can be called at all: the runtime is there and knows the model.

@@ -58,6 +58,8 @@ pub(crate) struct TurnHolders {
     cap: Arc<Semaphore>,
     state: Mutex<State>,
     idle_after: Duration,
+    /// Whether the first holder is the agent's own, which the agent's loop owns.
+    attach_main: bool,
 }
 
 /// A call's hold on one holder, and on one of the session's places on the model. Dropping it
@@ -129,6 +131,7 @@ impl TurnHolders {
                 idle: false,
             }),
             idle_after,
+            attach_main,
         });
         // A turn that makes no call at all steps aside too, from its start.
         turn.arm(0);
@@ -153,6 +156,14 @@ impl TurnHolders {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The names of the holders only this turn's pool uses: the pool's, and for another model
+    /// than the agent's own the agent's holder of that model too. Their saved slots are dropped
+    /// when the session ends.
+    pub(super) fn pooled_names(&self) -> Vec<String> {
+        let skip = usize::from(self.attach_main);
+        self.names[skip..].to_vec()
     }
 
     /// Takes one of the session's places on the model, then a free holder (the agent's own for

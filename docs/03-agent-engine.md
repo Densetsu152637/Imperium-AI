@@ -1638,7 +1638,8 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   with a full context before any delta is sent once more on an uncapped lease; after deltas the
   program gets the failure and nothing is resent, so a program never sees a delta twice. Token
   counts of a local model are the native loop's estimate, as no tokenizer is asked without a
-  slot. The slot is pinned on chat and raw requests (`id_slot`).
+  slot. The slot is pinned on chat and raw requests (`id_slot`). The saved slots of the pool
+  holders are dropped when the session ends (a subagent can be resumed until then).
 - **Redaction with `k_redact`.** A labelled value the host shows outside the daemon is
   `[secret: <digest>]`, the digest HMAC-SHA-256 of the value's text under the session's
   `k_redact` (a purpose key of the session key, never sent to a client): an approval's summary
@@ -1862,8 +1863,10 @@ loop, whatever the root agent runs.
   the meet of the caps, not carved. A native parent has no frame ledger: its subagent's caps
   are its own budget and the meet with the run's caps, which the session's budget gate
   enforces on every call.
-- **Running it.** The subagent's model is routed as any subagent's; a harness needs a model at
-  an endpoint of its own (a local-runtime model fails the task, as for the root). It is not
+- **Running it.** The subagent's model is routed as any subagent's, a local model included: its
+  calls go through the model runtime under the subagent's own holders, inside the session's cap on
+  that model, which it shares with the root and its siblings (an Emperor's Aedile workers on one
+  local model take turns within it). It is not
   retried on a stronger model: its harness decides how to retry. Its store and keys are fresh
   and kept in memory, so its state is not resumed after a restart, and a harness subagent is
   then not resumable (it is never resumed on the native loop instead). `AgentSummary.harness`
