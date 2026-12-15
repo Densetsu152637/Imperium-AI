@@ -3,7 +3,7 @@
 //!
 //! Each entry pins how many production lines of a file name a process API, so a second spawn in
 //! a file that already has one changes its count and fails the test just as a spawn in a new file
-//! does. Code in a trailing `#[cfg(test)] mod` is not production and is not counted. An entry
+//! does. Code in a trailing `#[cfg(test)] mod`, and a module folder's `tests.rs`, is not production and is not counted. An entry
 //! whose file has fewer lines than listed fails too, so the list cannot rot. Spawning through an
 //! alias (`use std::process::Command as C`) is caught by the `Command as ` marker.
 //!
@@ -53,9 +53,10 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-local/src/ncm_runtime.rs", 1, MODELS),
     ("crates/imperium-local/src/process.rs", 7, MODELS),
     ("crates/imperium-local/src/runtime_check.rs", 1, MODELS),
-    ("crates/imperium-local/src/searxng_env.rs", 6, MODELS),
+    ("crates/imperium-local/src/searxng_env/runner.rs", 1, MODELS),
+    ("crates/imperium-local/src/searxng_env/smoke.rs", 7, MODELS),
     ("crates/imperium-local/src/speech.rs", 2, MODELS),
-    ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
+    ("crates/imperium-local/src/vllm_env/runner.rs", 3, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
     ("crates/imperium-mcp/src/servers.rs", 2, BUILDS),
     ("crates/imperium-pty/src/lib.rs", 3, TERMINAL),
@@ -137,7 +138,9 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             sources(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && path.file_name().is_none_or(|name| name != "tests.rs")
+        {
             out.push(path);
         }
     }
