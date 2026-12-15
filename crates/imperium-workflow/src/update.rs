@@ -30,10 +30,13 @@ pub const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 /// Shortest hash prefix that accepts an update.
 pub const MIN_HASH_PREFIX: usize = 12;
 
+/// Why a pack could not be read, staged or pinned.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
+    /// The pack, its name or its source breaks a rule; holds the reason.
     #[error("{0}")]
     Invalid(String),
+    /// A file operation failed; holds the path and the error.
     #[error("{0}: {1}")]
     Io(String, std::io::Error),
 }
@@ -107,10 +110,12 @@ impl Snapshot {
         Ok(snapshot)
     }
 
+    /// The files by path, with their content.
     pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.files
     }
 
+    /// Whether the snapshot holds no files.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
@@ -213,7 +218,9 @@ pub enum Area {
     Rules,
     /// Personalities, profiles and templates.
     Prompts,
+    /// The lessons folder.
     Lessons,
+    /// Any other file.
     Other,
 }
 
@@ -233,6 +240,7 @@ impl Area {
         }
     }
 
+    /// The area's heading in a rendered diff.
     pub fn title(self) -> &'static str {
         match self {
             Area::Manifest => {
@@ -246,10 +254,14 @@ impl Area {
     }
 }
 
+/// How a file differs between two versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
+    /// The file is only in the new version.
     Added,
+    /// The file is only in the old version.
     Removed,
+    /// The file is in both versions with different content.
     Changed,
 }
 
@@ -266,8 +278,11 @@ impl Change {
 /// One file that differs between two versions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
+    /// The file's path in the pack.
     pub path: String,
+    /// How the file differs.
     pub change: Change,
+    /// What kind of file it is.
     pub area: Area,
     /// Lines only the new version has (all of a new file's lines).
     pub added: Vec<String>,
@@ -281,7 +296,9 @@ pub struct Finding {
     /// Whether it may loosen what agents are required to do. Accepting an update with any
     /// such finding needs the user's separate, explicit yes.
     pub loosening: bool,
+    /// The file the finding is about.
     pub path: String,
+    /// What to read, in plain words.
     pub text: String,
 }
 
@@ -350,9 +367,13 @@ fn quote(line: &str) -> String {
 /// The differences between a pack's pinned version and a fetched one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diff {
+    /// The hash of the pinned version; `None` for a pack with no pin.
     pub old_hash: Option<String>,
+    /// The hash of the new version.
     pub new_hash: String,
+    /// The files that differ, in path order.
     pub files: Vec<FileChange>,
+    /// What the user should read before accepting.
     pub findings: Vec<Finding>,
 }
 
@@ -404,10 +425,12 @@ impl Diff {
         }
     }
 
+    /// Whether the two versions have the same files.
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
 
+    /// Whether any finding may loosen what agents are required to do.
     pub fn has_loosening(&self) -> bool {
         self.findings.iter().any(|finding| finding.loosening)
     }
@@ -870,12 +893,15 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// The sources' file name inside the configuration folder.
     pub const FILE: &'static str = "pack-sources.toml";
 
+    /// The path of the sources file in `config_dir`.
     pub fn path(config_dir: &Path) -> PathBuf {
         config_dir.join(Self::FILE)
     }
 
+    /// Reads the sources file in `config_dir`; a missing file is an empty list, and an entry with a bad name, address or revision is an error.
     pub fn load(config_dir: &Path) -> Result<Self, UpdateError> {
         let path = Self::path(config_dir);
         let text = match std::fs::read_to_string(&path) {
@@ -897,6 +923,7 @@ impl Sources {
         Ok(sources)
     }
 
+    /// Writes the sources file in `config_dir` atomically, creating the folder if needed.
     pub fn save(&self, config_dir: &Path) -> Result<(), UpdateError> {
         std::fs::create_dir_all(config_dir).map_err(io(config_dir))?;
         let text = toml::to_string(self).map_err(|error| {
@@ -905,14 +932,17 @@ impl Sources {
         write_atomic(&Self::path(config_dir), &text)
     }
 
+    /// The source named `name`, if any.
     pub fn get(&self, name: &str) -> Option<&Source> {
         self.sources.get(name)
     }
 
+    /// Every source by name, in name order.
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Source)> {
         self.sources.iter()
     }
 
+    /// Adds a source; the name, address and revision are checked, and a name already taken is refused.
     pub fn add(&mut self, name: &str, source: Source) -> Result<(), UpdateError> {
         check_name(name)?;
         check_url(&source.url)?;
@@ -928,6 +958,7 @@ impl Sources {
         Ok(())
     }
 
+    /// Removes the source named `name`; whether there was one.
     pub fn remove(&mut self, name: &str) -> bool {
         self.sources.remove(name).is_some()
     }
@@ -942,6 +973,7 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), UpdateError> {
 /// An accepted version of a pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
+    /// The address the version was fetched from.
     pub url: String,
     /// The SHA-256 of the pack's content ([`Snapshot::hash`]).
     pub hash: String,
@@ -954,9 +986,13 @@ pub struct Pin {
 /// A fetched version waiting for the user's decision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
+    /// The address the version was fetched from.
     pub url: String,
+    /// The SHA-256 of the pack's content ([`Snapshot::hash`]).
     pub hash: String,
+    /// The commit it was fetched at.
     pub commit: String,
+    /// When it was fetched, in seconds since the Unix epoch.
     pub fetched: u64,
 }
 
@@ -969,41 +1005,55 @@ struct Pins {
 /// A pinned pack that is ready to load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedPack {
+    /// The pack's name.
     pub name: String,
+    /// The folder holding the pinned files.
     pub dir: PathBuf,
+    /// The pinned content's SHA-256.
     pub hash: String,
 }
 
 /// The pinned packs that passed their hash check, and what was skipped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pinned {
+    /// The packs ready to load.
     pub packs: Vec<PinnedPack>,
+    /// Why a pinned pack was skipped, in plain words.
     pub notices: Vec<String>,
 }
 
 /// A pinned version with its content.
 #[derive(Debug, Clone)]
 pub struct PinnedSnapshot {
+    /// The accepted version's record.
     pub pin: Pin,
+    /// The pinned files.
     pub snapshot: Snapshot,
 }
 
+/// Why an update could not be accepted.
 #[derive(Debug, thiserror::Error)]
 pub enum AcceptError {
+    /// The pack has no staged update.
     #[error("{0} has no pending update; run imperium pack check first")]
     NoPending(String),
     #[error(
         "that is not the pending version ({0}); read it with imperium pack diff and pass its hash"
     )]
+    /// The hash given is not the staged version's.
     HashMismatch(String),
     #[error(
         "this update has changes that may loosen what agents must do (see the marked items); read them, then accept again with --allow-loosening"
     )]
+    /// The update has findings that may loosen what agents must do, and the user has not separately allowed that.
     Loosening,
+    /// The staged files are not a loadable pack.
     #[error("the pending update is not a loadable pack: {0}")]
     NotAPack(String),
+    /// The staged files changed after they were staged.
     #[error("the staged files no longer match their hash; run imperium pack check again")]
     Tampered,
+    /// Reading or writing the store failed.
     #[error(transparent)]
     Update(#[from] UpdateError),
 }
@@ -1021,6 +1071,7 @@ pub struct PackStore {
 }
 
 impl PackStore {
+    /// A store under `<data_dir>/packs/`.
     pub fn new(data_dir: &Path) -> Self {
         PackStore {
             root: data_dir.join("packs"),
@@ -1063,6 +1114,7 @@ impl PackStore {
         write_atomic(&self.pins_file(), &text)
     }
 
+    /// Every pin, by pack name.
     pub fn pins(&self) -> Result<BTreeMap<String, Pin>, UpdateError> {
         Ok(self.read_pins()?.packs)
     }

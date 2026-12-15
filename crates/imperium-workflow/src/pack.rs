@@ -41,6 +41,7 @@ pub struct Candidate {
     pub reference: String,
     /// What the index says it is for.
     pub label: String,
+    /// The words the candidate is matched on.
     pub terms: BTreeSet<String>,
     /// Offered to the root agent only.
     pub root_only: bool,
@@ -60,14 +61,18 @@ pub struct PackSkill {
     pub files: Vec<String>,
 }
 
+/// A policy pack, read from its folder or from a snapshot of it.
 #[derive(Debug, Clone)]
 pub struct Pack {
+    /// The pack's name.
     pub name: String,
+    /// The pack's folder.
     pub root: PathBuf,
     /// The entry index, always loaded.
     pub entry: String,
     /// Files every agent in a role must load.
     pub roles: BTreeMap<String, Vec<String>>,
+    /// The files and sections the index offers beyond what each role must load.
     pub candidates: Vec<Candidate>,
     /// Whether the user configured this folder (`workflow.packs`): its `@` imports may then
     /// reach outside the pack. A bundled pack is not trusted.
@@ -99,10 +104,13 @@ struct Manifest {
     skills_prefix: Option<String>,
 }
 
+/// Why a folder is not a loadable pack.
 #[derive(Debug, thiserror::Error)]
 pub enum PackError {
+    /// The pack has no entry file; holds the pack's name and the entry file's name.
     #[error("{0} has no {1}")]
     NoEntry(String, String),
+    /// The manifest could not be read or is invalid; holds the pack's name and the reason.
     #[error("{0}: {1}")]
     Manifest(String, String),
 }
