@@ -1,0 +1,156 @@
+// The daemon's notifications, one handler per method. `notificationHandlers` resolves them once
+// per connection; the connection then routes each notice to its handler by method name.
+
+import type {
+  ApprovalInfo,
+  AutofixEventParams,
+  BudgetAlert,
+  BudgetsResult,
+  DownloadJob,
+  EnvironmentListResult,
+  InitiativeNotice,
+  ModelResidency,
+  RuntimeInstallJob,
+  SessionEventParams,
+  SessionSubscribeResult,
+  SessionSummary,
+} from "@imperium/protocol";
+import { applyEvent, applyResidency, newSession, sessionTitle, type DaemonClient } from "@imperium/client";
+
+import { budgetNotice } from "../../models/budgets";
+import { downloadNotice, initiativeNotice, sessionNotice } from "../../shared/attention";
+import { failureNotice } from "../../shared/failureNotices";
+import { notify } from "../../shared/notify";
+import { sessionOptions } from "../migrateProjects";
+import type { ConnectionSinks } from "./sinks";
+
+/** Handles one notification's `params`. */
+export type NotificationHandler = (params: unknown) => void;
+
+/** What the handlers of one connection work with, besides the window's sinks. */
+export type NotificationContext = ConnectionSinks & {
+  client: Pick<DaemonClient, "call">;
+  /** Sessions this window already follows. */
+  known: { current: Set<string> };
+  /** Downloads already announced, so repeated progress reports for a finished one stay quiet. */
+  announcedDownloads: { current: Set<string> };
+  /** Whether this connection is still the window's current one. */
+  live: () => boolean;
+  /** Takes a session event: held while sessions are being restored, applied in order afterwards. */
+  onSessionEvent: (params: SessionEventParams) => void;
+};
+
+const approvalRequested = (ctx: NotificationContext): NotificationHandler => (params) => {
+  const approval = params as ApprovalInfo;
+  if (!ctx.isDetached) {
+    void notify({ kind: "approval", title: "Approval needed", body: approval.summary }, ctx.settingsRef.current);
+  }
+  ctx.setApprovals((all) => [...all.filter((a) => a.id !== approval.id), approval]);
+};
+
+const initiative = (ctx: NotificationContext): NotificationHandler => (params) => {
+  if (!ctx.isDetached) void notify(initiativeNotice(params as InitiativeNotice), ctx.settingsRef.current);
+};
+
+/** Only failures, once per repeat window: a toast, and a system notice when in the background. */
+const autofixEvent = (ctx: NotificationContext): NotificationHandler => (params) => {
+  const shown = ctx.isDetached ? null : failureNotice(params as AutofixEventParams, ctx.failureMemory.current, Date.now());
+  if (!shown) return;
+  ctx.setFailureToasts((all) => [...all.slice(-3), { ...shown.toast, tone: "danger" }]);
+  if (shown.notice) void notify(shown.notice, ctx.settingsRef.current);
+};
+
+const budgetAlert = (ctx: NotificationContext): NotificationHandler => (params) => {
+  if (!ctx.isDetached) void notify(budgetNotice(params as BudgetAlert), ctx.settingsRef.current);
+};
+
+const environmentsChanged = (ctx: NotificationContext): NotificationHandler => (params) => {
+  const listing = params as EnvironmentListResult;
+  ctx.setEnvironments(listing.environments);
+  ctx.setGitEnvironments(listing.git ?? []);
+};
+
+const sessionDeleted = (ctx: NotificationContext): NotificationHandler => (params) => {
+  const { session_id } = params as { session_id: string };
+  ctx.known.current.delete(session_id);
+  ctx.setSessions((all) => {
+    const { [session_id]: _gone, ...rest } = all;
+    return rest;
+  });
+  // Whatever showed it closes: its transcript, a subagent's log, a delete asked about it.
+  ctx.setSelected((open) => (open === session_id ? null : open));
+  ctx.setAgentView((open) => (open?.sessionId === session_id ? null : open));
+  ctx.setDeleting((asked) => (asked === session_id ? null : asked));
+};
+
+/** Puts the daemon's summary on a session this window lists. */
+const takeSummary = (ctx: NotificationContext, summary: SessionSummary) =>
+  ctx.setSessions((all) => (all[summary.session_id] ? { ...all, [summary.session_id]: { ...all[summary.session_id], summary } } : all));
+
+const sessionUpdated = (ctx: NotificationContext): NotificationHandler => (params) => takeSummary(ctx, params as SessionSummary);
+
+/** Follows a session another window or agent created; one this window created only takes the fuller summary. */
+const followCreated = async (ctx: NotificationContext, summary: SessionSummary) => {
+  if (!ctx.live()) return;
+  if (ctx.known.current.has(summary.session_id)) {
+    // One this window created: take the daemon's fuller summary (title, resume policy).
+    takeSummary(ctx, summary);
+    return;
+  }
+  ctx.known.current.add(summary.session_id);
+  const { history } = await ctx.client.call<SessionSubscribeResult>("session.subscribe", { session_id: summary.session_id });
+  ctx.setSessions((all) => ({
+    ...all,
+    [summary.session_id]: history.reduce((state, event) => applyEvent(state, event, Date.now(), sessionOptions), newSession(summary, Date.now())),
+  }));
+};
+
+const sessionCreated = (ctx: NotificationContext): NotificationHandler => (params) => {
+  // Give a session this window is creating time to register before following it.
+  window.setTimeout(() => followCreated(ctx, params as SessionSummary), 500);
+};
+
+const modelResidency = (ctx: NotificationContext): NotificationHandler => (params) => {
+  const move = params as ModelResidency;
+  ctx.setResidency((all) => applyResidency(all, move, Date.now()));
+};
+
+const downloadProgress = (ctx: NotificationContext): NotificationHandler => (params) => {
+  const job = params as DownloadJob;
+  const notice = downloadNotice(job);
+  if (notice && !ctx.isDetached && !ctx.announcedDownloads.current.has(job.job_id)) {
+    ctx.announcedDownloads.current.add(job.job_id);
+    void notify(notice, ctx.settingsRef.current);
+  }
+};
+
+const sessionEvent = (ctx: NotificationContext): NotificationHandler => (raw) => {
+  const params = raw as SessionEventParams;
+  ctx.modBus.emit(params);
+  const session = ctx.sessionsRef.current[params.session_id];
+  const notice = !ctx.isDetached && session ? sessionNotice(params.session_id, sessionTitle(session), params.agent_id, params.event) : null;
+  if (notice) void notify(notice, ctx.settingsRef.current);
+  ctx.onSessionEvent(params);
+};
+
+/**
+ * The handler of each notification method, resolved once for a connection. A method with no entry
+ * is one this window does not act on.
+ */
+export function notificationHandlers(ctx: NotificationContext): ReadonlyMap<string, NotificationHandler> {
+  return new Map<string, NotificationHandler>([
+    ["approval.requested", approvalRequested(ctx)],
+    ["budgets.changed", (params) => ctx.setBudgets(params as BudgetsResult)],
+    ["initiative.notice", initiative(ctx)],
+    ["autofix.event", autofixEvent(ctx)],
+    ["budgets.alert", budgetAlert(ctx)],
+    ["environments.changed", environmentsChanged(ctx)],
+    ["session.deleted", sessionDeleted(ctx)],
+    ["session.updated", sessionUpdated(ctx)],
+    ["session.created", sessionCreated(ctx)],
+    ["runtime.install_progress", (params) => ctx.setRuntimeInstall(params as RuntimeInstallJob)],
+    ["model.residency", modelResidency(ctx)],
+    ["models.download_progress", downloadProgress(ctx)],
+    ["session.event", sessionEvent(ctx)],
+  ]);
+}

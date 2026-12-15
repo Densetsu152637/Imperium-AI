@@ -242,8 +242,11 @@ weights, so a client can show what a model needs at a chosen context length and 
   (`attention.sliding_window_pattern`), or the period llama.cpp sets for the architecture
   (`gemma2` and `gpt-oss` 2, `cohere2` 4, `gemma3` 6); in `config.json` from `layer_types`.
   Multi-head latent attention (`attention.kv_lora_rank`, DeepSeek) caches the latent and the
-  rotary part once per layer. A window with no known pattern and hybrid models with state-space
-  layers are counted as full attention and marked `estimate`.
+  rotary part once per layer. A hybrid model that says which layers hold attention
+  (`full_attention_interval`, as Qwen3-Next and Qwen3.5 give it: every n-th layer is full
+  attention, the rest keep a small fixed state) counts only those layers, exactly. A window with
+  no known pattern and hybrid models with state-space layers that do not say which layers hold
+  attention are counted as full attention and marked `estimate`.
 - **Fields.** `kv_bytes` is the cache at `kv_context` tokens with an f16 cache (a Hub variant
   at its trained context, at most 8192; a local row at the context its agents get).
   `kv_bytes_per_token` gives the bytes per token of the full-attention layers for `f16`, `q8_0`
@@ -1626,8 +1629,11 @@ count. When a model does not fit on the GPU, as many whole layers as
 fit (after the overhead) are offloaded and the rest must fit in the RAM budget; otherwise the
 model does not fit.
 
-KV bytes per token come from GGUF metadata (layers × KV heads × head dim × 2 × cache-type
-bytes). Estimates are calibrated against the peak memory benchmark runs measure and stored per
+KV bytes per token come from GGUF metadata (KV layers × KV heads × head dim × 2 × cache-type
+bytes; the key and value caches each at their own `cache_type_k` and `cache_type_v`, so `q8_0`
+halves the `f16` figure, and only the full-attention layers of a hybrid model count). The pool
+the planner reports for a model it had to cut is the largest one whose whole footprint, overhead
+included, fits the placement, and never less than a working context. Estimates are calibrated against the peak memory benchmark runs measure and stored per
 model, lane and hardware fingerprint ([calibration](#memory-estimate-calibration-implemented)).
 A [draft model](#speculative-decoding-implemented) adds its own weights, KV cache and buffers
 to `required`.
