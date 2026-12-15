@@ -1135,8 +1135,8 @@ pub struct RatioSettings {
     pub enabled: bool,
     /// What happens at a package's trust sites (Ratio chapter 03): `allow`, `ask` or `deny`.
     pub trust: RatioTrust,
-    /// Project folders whose `.imperium/harnesses/` are loaded (project packages arrive in a
-    /// later RatioHost stage; the list is read now so an environment cannot set it).
+    /// Project folders whose `.imperium/harnesses/` load as `project:<name>`. Only the user's
+    /// own configuration sets it: an environment's file cannot.
     pub trusted_projects: Vec<PathBuf>,
     /// Secrecy labels (Ratio chapter 03), opt-in.
     pub secrets: RatioSecrets,

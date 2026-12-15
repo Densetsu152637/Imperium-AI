@@ -1505,6 +1505,19 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   program. `user:<name>` is `<config>/harnesses/<name>/` when that folder exists, which replaces
   the shipped package whole; one registry serves every `user:` package, so a package loaded by
   path or from your folder can import another `user:` package.
+- **Plugins' and projects' packages (RatioHost stage 9).** `plugin:<plugin>/<name>` is
+  `harnesses/<name>/` of a plugin that is enabled and, as it carries harnesses, approved through
+  the load-time gate ([06](06-extensibility.md#compatibility-with-existing-formats)): a plugin
+  with a non-empty `harnesses/` folder counts as code-running, so it is withheld until approved
+  and withheld again when any of its files change (the gate pins the whole folder by content
+  hash). Plugins of the user's own `extensions.plugin_dirs` skip the gate, as their hooks do.
+  The plugin's name must be one identifier (letters, digits, `_`), or its packages do not load.
+  `project:<name>` is `.imperium/harnesses/<name>/` of the session's project folder, and only
+  when that folder is in `ratio.trusted_projects` of your own config (an environment's file
+  cannot set it, and `config.set` of it is yours alone). Neither source is reached by a bare
+  name. A plugin's package imports only its own plugin's packages and a project's only the
+  project's (Ratio's trust rule). A link at the package, its `harnesses` folder or the folder
+  above it refuses the load.
 - **An entry that cannot run.** Ratio finds an entry by module path and name only, so a
   package whose `@turn` entry has the module path and name of an item in a package it imports
   would start that package's code instead. Such a package is refused when selected (and
@@ -1586,6 +1599,7 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).
   `imperium harness list | check | test` call them. None installs, edits or deletes a package.
+  They, and the prompt preview, pass no project, so a `project:` harness reports "not trusted" there.
 - **`--print-prompt --harness`** prints, without calling a model, the main conversation's system
   prompt as the entry sees it (the engine's assembled prompt followed by the entry's
   `system_append`, or its `system` for a `std` or `user` package), the offered tools, and under
