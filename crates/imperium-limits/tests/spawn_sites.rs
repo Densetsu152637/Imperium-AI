@@ -81,6 +81,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-tools/src/confine/macos.rs", 1, BUILDS),
     ("crates/imperium-tools/src/confine/mod.rs", 2, BUILDS),
     ("crates/imperium-tools/src/exec.rs", 5, BUILDS),
+    ("crates/imperium-tools/src/files/tests.rs", 1, PROBE),
     ("crates/imperium-tools/src/internal.rs", 6, BUILDS),
     ("crates/imperium-tools/src/processes.rs", 1, BUILDS),
     ("crates/imperium-tools/src/runtime.rs", 2, BUILDS),
