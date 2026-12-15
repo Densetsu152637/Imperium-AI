@@ -10,7 +10,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { prefersReducedMotion } from "../settings/settings";
 
-import type { PetPackage, SessionSnapshot } from "@imperium/mod-sdk";
+import type { PetPackage } from "@imperium/mod-sdk";
 import type { ModInfo, PetListResult, PetStripResult, SessionEventParams } from "@imperium/protocol";
 
 import type { DaemonClient } from "@imperium/client";
@@ -20,6 +20,7 @@ import behaviourSource from "./behaviour.js?raw";
 import { Gate } from "./clientGate";
 import { recordFault } from "./faults";
 import { modCommands } from "./modCommands";
+import { selectSession, type ModHost } from "./selectRequest";
 
 type Listener = (params: SessionEventParams) => void;
 
@@ -85,6 +86,7 @@ globalThis.__imperiumDefine = (definition) => {
       subscribe: (listener) => on("session", listener),
       list: () => request("sessions.list"),
       selected: () => request("sessions.selected"),
+      select: (sessionId) => request("sessions.select", { sessionId }),
       onChange: (listener) => on("sessions.changed", (change) => listener(change.sessions, change.selected)),
     },
     pets: {
@@ -183,6 +185,7 @@ export function messagesFor(mod: ModInfo, { session_id, agent_id, event }: Sessi
 export const REQUEST_PERMISSION: Record<string, string> = {
   "sessions.list": "sessions:read",
   "sessions.selected": "sessions:read",
+  "sessions.select": "sessions:select",
   "pets.list": "pets:read",
   "pets.strip": "pets:read",
   "storage.get": "storage",
@@ -252,8 +255,7 @@ export async function petList(client: DaemonClient): Promise<PetPackage[]> {
 /** The page frames load in the desktop app, or null to use `srcdoc`. */
 const framePage = (): string | null => (insideTauri() ? convertFileSrc("frame.html", "imperium-mod") : null);
 
-/** What the app shows of itself to mods; the frame reads it through requests and pushes. */
-export type ModHost = { sessions: SessionSnapshot[]; selected: string | null; client: DaemonClient | null };
+export type { ModHost };
 
 export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: string; bus: ModBus; host: ModHost }) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -306,6 +308,8 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
             return sessions;
           case "sessions.selected":
             return selected;
+          case "sessions.select":
+            return selectSession(latest.current, params);
           case "pets.list":
             return petList(await daemon());
           case "pets.strip":

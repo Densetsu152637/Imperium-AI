@@ -3,7 +3,7 @@
   "name": "Imperium Nursery",
   "version": "0.1.0",
   "entry": "index.js",
-  "permissions": ["sessions:read", "pets:read", "storage"],
+  "permissions": ["sessions:read", "sessions:select", "pets:read", "storage"],
   "contributes": {
     "panels": [
       { "id": "nursery", "title": "Nursery", "slot": "sidebar.left" },

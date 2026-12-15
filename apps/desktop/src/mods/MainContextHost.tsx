@@ -22,6 +22,7 @@ import {
   type MainLoad,
 } from "./mainContext";
 import { messagesFor, petList, petStrip, REQUEST_PERMISSION, storageSet, storedFor, type ModBus, type ModHost } from "./ModFrame";
+import { selectSession } from "./selectRequest";
 
 /** The app's own loader: the daemon's check through `mod_load_trusted`, then an import from the protocol. */
 const appLoader = (): LoaderDeps => ({
@@ -55,6 +56,8 @@ function appHost(mod: ModInfo, bus: ModBus, latest: { current: ModHost }, change
           return sessions;
         case "sessions.selected":
           return selected;
+        case "sessions.select":
+          return selectSession(latest.current, params);
         case "pets.list":
           return petList(daemon());
         case "pets.strip":

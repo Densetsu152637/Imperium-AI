@@ -8,6 +8,7 @@ import type { Entry, Kind, Nursery } from "./nursery.ts";
 import { resolveAnimation } from "./pet.ts";
 import { follow, grab, inRoom, nudge } from "./drag.ts";
 import type { Drag } from "./drag.ts";
+import { mayOpen, opensOnKey } from "./open.ts";
 import { angleTo } from "./play.ts";
 import { busyOf, busySubs } from "./route.ts";
 import { fitSize, frameAt } from "./render.ts";
@@ -76,6 +77,8 @@ export type RoomOptions = {
   /** Show the count of busy subagents on session pets. */
   badges: boolean;
   onPat(key: string): void;
+  /** A double-click (or Enter) on a pet: show its session in the app. */
+  onOpen?(key: string): void;
   onTake?(key: string): void;
 };
 
@@ -302,6 +305,11 @@ export class Room {
     hit.addEventListener("keydown", (e) => {
       const cell = this.cells.get(key);
       if (!cell?.placed || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (opensOnKey(e) && this.opts.onOpen) {
+        // Enter would also click the button (a pat); here it opens instead.
+        e.preventDefault();
+        return this.opts.onOpen(key);
+      }
       const feet = nudge(e.key, cell.r, this.bounds(), e.shiftKey);
       if (!feet) return;
       e.preventDefault();
@@ -316,10 +324,15 @@ export class Room {
     const hit = make("button", "hit") as HTMLButtonElement;
     hit.type = "button";
     hit.style.width = "100%";
+    if (this.opts.onOpen && kind !== "extra") hit.title = "Double-click or press Enter to open its session";
     hit.addEventListener("click", () => {
       const cell = this.cells.get(key);
       if (cell?.swallow) cell.swallow = false;
       else this.opts.onPat(key);
+    });
+    hit.addEventListener("dblclick", () => {
+      const cell = this.cells.get(key);
+      if (cell && mayOpen(cell.droppedAt, Date.now())) this.opts.onOpen?.(key);
     });
     this.dragging(key, hit);
     const stage = make("div", "stage");

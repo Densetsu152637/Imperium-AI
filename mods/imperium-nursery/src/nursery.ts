@@ -380,6 +380,17 @@ export class Nursery {
     if (entry) this.send(entry, [{ type: "shot", name, source: "main" }], now);
   }
 
+  /**
+   * The session pet `key` is linked to, or null: a session's pet and its agents' pets name their
+   * session while it is listed; your pet names the selected one; an extra pet has none.
+   */
+  sessionOf(key: string): string | null {
+    const entry = this.entries.get(key);
+    if (!entry) return null;
+    const id = entry.kind === "resident" ? this.selected : entry.kind === "extra" ? null : entry.sessionId;
+    return id !== null && this.sessionIds.has(id) ? id : null;
+  }
+
   /** Pats a pet. */
   pat(key: string, now: number): void {
     const entry = this.entries.get(key);

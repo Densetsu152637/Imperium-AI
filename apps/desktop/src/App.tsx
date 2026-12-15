@@ -642,8 +642,14 @@ export function App() {
   }, [client, isDetached, hiddenKey]);
 
   const modHost = useMemo(
-    () => ({ sessions: snapshotSessions(allSessions, environments, environmentById), selected, client }),
-    [allSessions, environments, selected, client],
+    () => ({
+      sessions: snapshotSessions(allSessions, environments, environmentById),
+      selected,
+      client,
+      // A panel window asks the main window, which owns the selection.
+      select: (sessionId: string) => (isDetached ? emitPanelEvent({ kind: "select", sessionId }) : selectSessionRef.current(sessionId)),
+    }),
+    [allSessions, environments, selected, client, isDetached],
   );
   // Trusted mods the daemon vouches for at load run in this window; the rest keep their frames.
   const mainMods = useMainContextMods(mods, (mod) => modEnabled(settings, mod), modBus, modHost);
@@ -1709,6 +1715,10 @@ export function App() {
     if (isDetached) return;
     return listenPanelEvents((event) => {
       if (event.kind === "dock") forget(event.id);
+      else if (event.kind === "select") {
+        if (sessionsRef.current[event.sessionId]) selectSessionRef.current(event.sessionId);
+        void focusMainWindow();
+      }
       else if (event.kind === "pinned" || event.kind === "bounds") {
         setDetached((all) => {
           const current = all[event.id];

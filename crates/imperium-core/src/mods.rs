@@ -10,7 +10,13 @@ use serde::Deserialize;
 /// Largest entry module served.
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 /// Permissions a mod may ask for; the desktop app enforces them.
-const PERMISSIONS: [&str; 4] = ["telemetry:read", "sessions:read", "pets:read", "storage"];
+const PERMISSIONS: [&str; 5] = [
+    "telemetry:read",
+    "sessions:read",
+    "sessions:select",
+    "pets:read",
+    "storage",
+];
 /// Most command-palette commands one mod may add.
 const MAX_COMMANDS: usize = 32;
 /// Longest command title, in characters.
@@ -341,6 +347,21 @@ mod tests {
         let plain = load(&dir.path().join("plain"), false).unwrap();
         assert!(plain.commands.is_empty());
         assert!(plain.sha256.is_none());
+    }
+
+    #[test]
+    fn the_session_select_permission_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("picker");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("mod.json"),
+            r#"{"id": "picker", "permissions": ["sessions:read", "sessions:select"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("index.js"), "x").unwrap();
+        let loaded = load(&root, false).unwrap();
+        assert_eq!(loaded.permissions, ["sessions:read", "sessions:select"]);
     }
 
     fn write_mod(root: &Path, folder: &str, id: &str, source: &str) {
