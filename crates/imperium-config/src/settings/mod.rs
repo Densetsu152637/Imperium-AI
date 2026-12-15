@@ -249,8 +249,8 @@ impl Settings {
         self.worktrees.validate()?;
         self.sessions.validate_worktree_dir()?;
         self.validate_endpoints_and_plugins()?;
-        self.validate_catalog()?;
-        self.validate_routing_and_schedules()?;
+        let seen = self.validate_catalog()?;
+        self.validate_routing_and_schedules(&seen)?;
         self.validate_resume_and_web()?;
         self.validate_voice_and_isolation()?;
         self.validate_github_and_runtime()?;
@@ -306,8 +306,8 @@ impl Settings {
         Ok(())
     }
 
-    /// Model catalog checks.
-    fn validate_catalog(&self) -> Result<(), String> {
+    /// Model catalog checks; returns the catalog ids for the routing checks.
+    fn validate_catalog(&self) -> Result<std::collections::BTreeSet<&str>, String> {
         let mut seen = std::collections::BTreeSet::new();
         for entry in &self.models.catalog {
             if !seen.insert(entry.id.as_str()) {
@@ -393,11 +393,14 @@ impl Settings {
                 ));
             }
         }
-        Ok(())
+        Ok(seen)
     }
 
     /// Routing rule, schedule and project checks.
-    fn validate_routing_and_schedules(&self) -> Result<(), String> {
+    fn validate_routing_and_schedules(
+        &self,
+        seen: &std::collections::BTreeSet<&str>,
+    ) -> Result<(), String> {
         for (index, rule) in self.routing.rules.iter().enumerate() {
             if let Some(unknown) = rule
                 .use_models
