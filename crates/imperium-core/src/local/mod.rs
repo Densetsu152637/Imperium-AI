@@ -1,7 +1,7 @@
 //! The daemon's local model runtime: scanned folders, the hardware probe, and the supervisor.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use imperium_config::{ModelPlacement, Paths, Settings};
@@ -14,7 +14,7 @@ use imperium_local::runtime::{
 };
 use imperium_local::runtime_check::home_dir;
 use imperium_local::scan::{Format, Skipped, scan};
-use imperium_local::supervisor::{CPU_LANE_SLOTS, CpuLane, Runtimes, Supervisor};
+use imperium_local::supervisor::{CPU_LANE_SLOTS, CpuLane, LoadedStatus, Runtimes, Supervisor};
 use imperium_protocol::methods::{
     GpuInfo, HardwareInfo, LocalModelListResult, LocalModelRow, RuntimeInfo, SkippedModel,
 };
@@ -133,43 +133,8 @@ impl LocalRuntime {
         for skipped in &found.skipped {
             tracing::warn!(path = %skipped.path.display(), reason = %skipped.reason, "skipped model file");
         }
+        let (launcher, vllm_available) = launcher_for(paths, settings, &server);
         let vllm = &settings.runtime.vllm;
-        // The managed environment (`imperium runtime vllm setup`) unless the user chose a command.
-        let mut launcher = ProcessLauncher::new(
-            server.clone(),
-            PathBuf::from(&vllm.command),
-            paths.data_dir().join("logs"),
-        )
-        .with_slot_dir(paths.data_dir().join("swap"))
-        // NCM models run only the ncm-server the user approved, never one found on PATH.
-        .with_ncm_data_dir(paths.data_dir().to_path_buf());
-        let mut vllm_available = VLLM_NATIVE;
-        // On Windows vLLM runs in WSL2 when the managed environment was set up there (or the
-        // command points into WSL); anything else leaves its models unavailable.
-        let resolved = imperium_local::vllm_env::resolve_for(
-            paths.data_dir(),
-            vllm,
-            cfg!(windows),
-            &imperium_local::wsl::default_distro_name,
-        );
-        match vllm_launch(resolved, settings.daemon.server) {
-            imperium_local::vllm_env::Launch::Command(program) => {
-                launcher = launcher.with_program(imperium_local::backend::VLLM, program);
-            }
-            imperium_local::vllm_env::Launch::Docker { docker, image } => {
-                launcher = launcher.with_docker_vllm(docker, image, paths.data_dir());
-            }
-            imperium_local::vllm_env::Launch::Wsl {
-                wsl,
-                distro,
-                program,
-            } => {
-                tracing::info!(%distro, %program, "vLLM runs inside WSL2");
-                launcher = launcher.with_wsl_vllm(wsl, distro, program);
-                vllm_available = true;
-            }
-        }
-        let launcher = Arc::new(launcher);
         let runtimes = Runtimes {
             vllm: vllm.clone(),
             vllm_available,
@@ -377,113 +342,163 @@ impl LocalRuntime {
         listing
     }
 
+    /// Why a model cannot load, if it cannot: its own problem, or no vLLM to serve its folder.
+    fn model_problem(&self, model: &imperium_local::scan::LocalModel) -> Option<String> {
+        self.ncm_problem(model).or_else(|| {
+            (model.format == Format::Safetensors && !self.vllm_available).then(|| {
+                let message = if cfg!(windows) {
+                    "vLLM, which serves Hugging Face folders, runs inside WSL2 on \
+                     Windows: run `imperium runtime vllm setup --wsl`, or use a GGUF \
+                     build of this model"
+                } else {
+                    "vLLM, which serves Hugging Face folders, runs on Linux or WSL2 \
+                     only; use a GGUF build of this model here"
+                };
+                message.to_string()
+            })
+        })
+    }
+
+    /// One model's listing row: what it needs, where it would be placed and its live state.
+    fn model_row(
+        &self,
+        model: &imperium_local::scan::LocalModel,
+        loaded: &[LoadedStatus],
+    ) -> LocalModelRow {
+        let footprint = self.supervisor.footprint(model);
+        let launch = self.supervisor.launch(&model.id);
+        let placement = self.supervisor.placement_when_idle(model);
+        let status = loaded.iter().find(|l| l.model_id == model.id);
+        let cpu_lane = self.supervisor.cpu_slots(&model.id).is_some();
+        let estimate = if status.is_some() {
+            None
+        } else {
+            self.supervisor.estimate(model)
+        };
+        // A pool cut to fit beside the loaded models is all one agent could use.
+        let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool).max(1);
+        let planned_context = if planned_pool < launch.pool_tokens {
+            launch.context.min(planned_pool)
+        } else {
+            launch.context
+        };
+        let mut row = LocalModelRow {
+            overhead_base_bytes: None,
+            overhead_bytes_per_token: None,
+            id: model.id.clone(),
+            alias: None,
+            reasoning: imperium_api::LocalModels::reasons(&*self.supervisor, &model.id)
+                .unwrap_or_else(|| imperium_api::reasoning_by_name(&model.id)),
+            runtime: model.format.endpoint().into(),
+            path: model.path.display().to_string(),
+            repo: model.repo.clone(),
+            mmproj: model.mmproj.as_ref().map(|path| path.display().to_string()),
+            problem: self.model_problem(model),
+            architecture: model.info.architecture.clone(),
+            quantization: model.info.quantization().map(str::to_string),
+            parts: model.parts,
+            size_bytes: model.size_bytes,
+            context_length: model.info.context_length,
+            required_bytes: footprint.required_bytes(),
+            placement: self.placement_label(placement.as_ref(), cpu_lane).into(),
+            // While loaded, the layers its server was started with; else the loader's
+            // own estimate of loading it now.
+            gpu_layers: status
+                .map(|s| s.gpu_layers)
+                .or(estimate.map(|(p, _)| p.gpu_layers))
+                .map(|layers| layers.min(footprint.layers.unwrap_or(999))),
+            vram_bytes: status
+                .map(|s| s.vram_bytes)
+                .or(estimate.map(|(p, _)| p.vram_bytes))
+                .unwrap_or(0),
+            ram_bytes: status
+                .map(|s| s.ram_bytes)
+                .or(estimate.map(|(p, _)| p.ram_bytes))
+                .unwrap_or(0),
+            layers: footprint.layers,
+            pool_clamped: launch.pool_clamped,
+            loaded: status.is_some(),
+            slots: status.map_or(launch.slots, |s| s.slots),
+            slots_in_use: status.map_or(0, |s| s.slots_in_use),
+            queued: status.map_or(0, |s| s.queued),
+            cpu_lane,
+            tokens_per_s: self.supervisor.tokens_per_s(&model.id),
+            context: status.map_or(planned_context, |s| s.context),
+            context_auto: launch.context_auto,
+            pool_tokens: status.map_or(planned_pool, |s| s.pool_tokens),
+            pool_reserved_tokens: status.map_or(0, |s| s.pool_reserved_tokens),
+            // The daemon's listing marks the models the user switched off.
+            enabled: true,
+            own_enabled: true,
+            kv_bytes: None,
+            kv_context: None,
+            kv_bytes_per_token: None,
+            kv_window: None,
+            kv_window_bytes_per_token: None,
+            kv_estimate: None,
+            kv_reason: None,
+            // What the plan (or the load) keeps in RAM: a loaded server was started
+            // with the same plan.
+            cpu_moe_layers: estimate
+                .map(|(placed, _)| placed.cpu_moe_layers)
+                .filter(|layers| *layers > 0),
+            expert_bytes: (footprint.experts.layers > 0).then(|| footprint.experts.total_bytes()),
+            expert_first_layer: (footprint.experts.layers > 0)
+                .then_some(footprint.experts.first_layer),
+            expert_layers: (footprint.experts.layers > 0).then_some(footprint.experts.layers),
+        };
+        // The KV cache at the context an agent gets on it.
+        crate::downloads::Kv::of_local(&model.info, row.context).fill_row(&mut row);
+        row
+    }
+
+    /// The hardware the listing reports, with the budget the planner works within.
+    fn hardware_info(&self, budget: Budget) -> HardwareInfo {
+        HardwareInfo {
+            gpus: self
+                .hardware
+                .gpus
+                .iter()
+                .map(|gpu| GpuInfo {
+                    name: gpu.name.clone(),
+                    vendor: gpu.vendor.clone(),
+                    vram_total_bytes: gpu.vram_total_bytes,
+                    vram_free_bytes: gpu.vram_free_bytes,
+                })
+                .collect(),
+            ram_total_bytes: self.hardware.ram_total_bytes,
+            ram_available_bytes: self.hardware.ram_available_bytes,
+            cpu_cores: u32::try_from(self.hardware.cpu_cores).unwrap_or(u32::MAX),
+            unified_memory: self.hardware.unified_memory,
+            overridden: self.hardware.overridden,
+            budget_vram_bytes: budget.vram_bytes,
+            budget_ram_bytes: budget.ram_bytes,
+            // Filled by `models.local` (`rpc/models.rs`), which reads the disk.
+            download_dir_free_bytes: None,
+            // Filled by `listing_with`, which has the headroom.
+            budget_total_vram_bytes: None,
+            budget_total_ram_bytes: None,
+        }
+    }
+
+    /// The runtime the listing reports: its pack, server path and whether it is installed.
+    fn runtime_info(&self, pack: String, server: &Path) -> RuntimeInfo {
+        RuntimeInfo {
+            pack,
+            server_path: server.display().to_string(),
+            installed: server.is_file(),
+            llama_cpp_ref: llama_cpp_ref().into(),
+            auto_install: self.supervisor.settings().auto_install,
+        }
+    }
+
     pub fn listing(&self) -> LocalModelListResult {
         let loaded = self.supervisor.loaded();
         let models = self
             .supervisor
             .models()
             .iter()
-            .map(|model| {
-                let footprint = self.supervisor.footprint(model);
-                let launch = self.supervisor.launch(&model.id);
-                let placement = self.supervisor.placement_when_idle(model);
-                let status = loaded.iter().find(|l| l.model_id == model.id);
-                let cpu_lane = self.supervisor.cpu_slots(&model.id).is_some();
-                let estimate = if status.is_some() {
-                    None
-                } else {
-                    self.supervisor.estimate(model)
-                };
-                // A pool cut to fit beside the loaded models is all one agent could use.
-                let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool).max(1);
-                let planned_context = if planned_pool < launch.pool_tokens {
-                    launch.context.min(planned_pool)
-                } else {
-                    launch.context
-                };
-                let mut row = LocalModelRow {
-                    overhead_base_bytes: None,
-                    overhead_bytes_per_token: None,
-                    id: model.id.clone(),
-                    alias: None,
-                    reasoning: imperium_api::LocalModels::reasons(&*self.supervisor, &model.id)
-                        .unwrap_or_else(|| imperium_api::reasoning_by_name(&model.id)),
-                    runtime: model.format.endpoint().into(),
-                    path: model.path.display().to_string(),
-                    repo: model.repo.clone(),
-                    mmproj: model.mmproj.as_ref().map(|path| path.display().to_string()),
-                    problem: self.ncm_problem(model).or_else(|| {
-                        (model.format == Format::Safetensors && !self.vllm_available).then(|| {
-                            let message = if cfg!(windows) {
-                                "vLLM, which serves Hugging Face folders, runs inside WSL2 on \
-                             Windows: run `imperium runtime vllm setup --wsl`, or use a GGUF \
-                             build of this model"
-                            } else {
-                                "vLLM, which serves Hugging Face folders, runs on Linux or WSL2 \
-                             only; use a GGUF build of this model here"
-                            };
-                            message.to_string()
-                        })
-                    }),
-                    architecture: model.info.architecture.clone(),
-                    quantization: model.info.quantization().map(str::to_string),
-                    parts: model.parts,
-                    size_bytes: model.size_bytes,
-                    context_length: model.info.context_length,
-                    required_bytes: footprint.required_bytes(),
-                    placement: self.placement_label(placement.as_ref(), cpu_lane).into(),
-                    // While loaded, the layers its server was started with; else the loader's
-                    // own estimate of loading it now.
-                    gpu_layers: status
-                        .map(|s| s.gpu_layers)
-                        .or(estimate.map(|(p, _)| p.gpu_layers))
-                        .map(|layers| layers.min(footprint.layers.unwrap_or(999))),
-                    vram_bytes: status
-                        .map(|s| s.vram_bytes)
-                        .or(estimate.map(|(p, _)| p.vram_bytes))
-                        .unwrap_or(0),
-                    ram_bytes: status
-                        .map(|s| s.ram_bytes)
-                        .or(estimate.map(|(p, _)| p.ram_bytes))
-                        .unwrap_or(0),
-                    layers: footprint.layers,
-                    pool_clamped: launch.pool_clamped,
-                    loaded: status.is_some(),
-                    slots: status.map_or(launch.slots, |s| s.slots),
-                    slots_in_use: status.map_or(0, |s| s.slots_in_use),
-                    queued: status.map_or(0, |s| s.queued),
-                    cpu_lane,
-                    tokens_per_s: self.supervisor.tokens_per_s(&model.id),
-                    context: status.map_or(planned_context, |s| s.context),
-                    context_auto: launch.context_auto,
-                    pool_tokens: status.map_or(planned_pool, |s| s.pool_tokens),
-                    pool_reserved_tokens: status.map_or(0, |s| s.pool_reserved_tokens),
-                    // The daemon's listing marks the models the user switched off.
-                    enabled: true,
-                    own_enabled: true,
-                    kv_bytes: None,
-                    kv_context: None,
-                    kv_bytes_per_token: None,
-                    kv_window: None,
-                    kv_window_bytes_per_token: None,
-                    kv_estimate: None,
-                    kv_reason: None,
-                    // What the plan (or the load) keeps in RAM: a loaded server was started
-                    // with the same plan.
-                    cpu_moe_layers: estimate
-                        .map(|(placed, _)| placed.cpu_moe_layers)
-                        .filter(|layers| *layers > 0),
-                    expert_bytes: (footprint.experts.layers > 0)
-                        .then(|| footprint.experts.total_bytes()),
-                    expert_first_layer: (footprint.experts.layers > 0)
-                        .then_some(footprint.experts.first_layer),
-                    expert_layers: (footprint.experts.layers > 0)
-                        .then_some(footprint.experts.layers),
-                };
-                // The KV cache at the context an agent gets on it.
-                crate::downloads::Kv::of_local(&model.info, row.context).fill_row(&mut row);
-                row
-            })
+            .map(|model| self.model_row(model, &loaded))
             .collect();
         let budget = self.supervisor.budget();
         let scanned = self.scanned.lock().unwrap_or_else(PoisonError::into_inner);
@@ -505,41 +520,53 @@ impl LocalRuntime {
                     reason: skipped.reason.clone(),
                 })
                 .collect(),
-            hardware: Some(HardwareInfo {
-                gpus: self
-                    .hardware
-                    .gpus
-                    .iter()
-                    .map(|gpu| GpuInfo {
-                        name: gpu.name.clone(),
-                        vendor: gpu.vendor.clone(),
-                        vram_total_bytes: gpu.vram_total_bytes,
-                        vram_free_bytes: gpu.vram_free_bytes,
-                    })
-                    .collect(),
-                ram_total_bytes: self.hardware.ram_total_bytes,
-                ram_available_bytes: self.hardware.ram_available_bytes,
-                cpu_cores: u32::try_from(self.hardware.cpu_cores).unwrap_or(u32::MAX),
-                unified_memory: self.hardware.unified_memory,
-                overridden: self.hardware.overridden,
-                budget_vram_bytes: budget.vram_bytes,
-                budget_ram_bytes: budget.ram_bytes,
-                // Filled by `models.local` (`rpc/models.rs`), which reads the disk.
-                download_dir_free_bytes: None,
-                // Filled by `listing_with`, which has the headroom.
-                budget_total_vram_bytes: None,
-                budget_total_ram_bytes: None,
-            }),
-            runtime: Some(RuntimeInfo {
-                pack,
-                server_path: server.display().to_string(),
-                installed: server.is_file(),
-                llama_cpp_ref: llama_cpp_ref().into(),
-                auto_install: self.supervisor.settings().auto_install,
-            }),
+            hardware: Some(self.hardware_info(budget)),
+            runtime: Some(self.runtime_info(pack, &server)),
             local_enabled: true,
         }
     }
+}
+
+/// The launcher for the model servers, and whether vLLM can run (inside WSL2 on Windows).
+fn launcher_for(paths: &Paths, settings: &Settings, server: &Path) -> (Arc<ProcessLauncher>, bool) {
+    let vllm = &settings.runtime.vllm;
+    // The managed environment (`imperium runtime vllm setup`) unless the user chose a command.
+    let mut launcher = ProcessLauncher::new(
+        server.to_path_buf(),
+        PathBuf::from(&vllm.command),
+        paths.data_dir().join("logs"),
+    )
+    .with_slot_dir(paths.data_dir().join("swap"))
+    // NCM models run only the ncm-server the user approved, never one found on PATH.
+    .with_ncm_data_dir(paths.data_dir().to_path_buf());
+    let mut vllm_available = VLLM_NATIVE;
+    // On Windows vLLM runs in WSL2 when the managed environment was set up there (or the
+    // command points into WSL); anything else leaves its models unavailable.
+    let resolved = imperium_local::vllm_env::resolve_for(
+        paths.data_dir(),
+        vllm,
+        cfg!(windows),
+        &imperium_local::wsl::default_distro_name,
+    );
+    match vllm_launch(resolved, settings.daemon.server) {
+        imperium_local::vllm_env::Launch::Command(program) => {
+            launcher = launcher.with_program(imperium_local::backend::VLLM, program);
+        }
+        imperium_local::vllm_env::Launch::Docker { docker, image } => {
+            launcher = launcher.with_docker_vllm(docker, image, paths.data_dir());
+        }
+        imperium_local::vllm_env::Launch::Wsl {
+            wsl,
+            distro,
+            program,
+        } => {
+            tracing::info!(%distro, %program, "vLLM runs inside WSL2");
+            launcher = launcher.with_wsl_vllm(wsl, distro, program);
+            vllm_available = true;
+        }
+    }
+    let launcher = Arc::new(launcher);
+    (launcher, vllm_available)
 }
 
 fn placement_name(placement: Option<&Placement>, hardware: &Hardware) -> &'static str {
