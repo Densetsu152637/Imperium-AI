@@ -236,10 +236,15 @@ pub(super) fn plain(text: &str) -> String {
 pub(super) fn refusal(folder: &str, resolved: &Path, list: &[Protected]) -> Option<String> {
     [Path::new(folder), resolved]
         .into_iter()
-        .find_map(|path| refusal_of(path, list))
+        .find_map(|path| refusal_of(path, resolved, list))
 }
 
-fn refusal_of(path: &Path, list: &[Protected]) -> Option<String> {
+/// Why `path` is refused. `resolved` is the same folder in its long, resolved spelling: a user's
+/// own folder given in its Windows 8.3 short form (`RUNNER~1` for `runneradmin`) matches no
+/// exception by name, so an exception also holds when `resolved` lies inside it. Only the
+/// exception (the user's own home) is judged this way; every other entry still blocks `path`
+/// by its own spelling, and a folder that does not resolve never gets here (the caller refuses).
+fn refusal_of(path: &Path, resolved: &Path, list: &[Protected]) -> Option<String> {
     let key = fold(path);
     if path.parent().is_none() || key.is_empty() || key.ends_with(':') {
         return Some("it is a filesystem root".into());
@@ -248,7 +253,11 @@ fn refusal_of(path: &Path, list: &[Protected]) -> Option<String> {
         let blocked = fold(&entry.path);
         let holding = within(&blocked, &key);
         let inside = within(&key, &blocked);
-        let excepted = entry.except.iter().any(|keep| within(&key, &fold(keep)));
+        let long = fold(resolved);
+        let excepted = entry.except.iter().any(|keep| {
+            let keep = fold(keep);
+            within(&key, &keep) || within(&long, &keep)
+        });
         if !excepted && (holding || (inside && entry.block == Block::Around)) {
             return Some(format!(
                 "{} is refused: {} ({})",
@@ -408,6 +417,57 @@ mod tests {
         let stranger = others.join("other");
         std::fs::create_dir_all(&stranger).unwrap();
         assert!(refusal(&stranger.display().to_string(), &stranger, &both).is_some());
+    }
+
+    /// `path` in its Windows 8.3 short form, asked of `cmd` (the crate forbids `unsafe`, so no
+    /// `GetShortPathNameW`); `None` when the volume keeps no short names.
+    #[cfg(windows)]
+    fn short_form(path: &Path) -> Option<PathBuf> {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "for", "%I", "in"])
+            .arg(format!("(\"{}\")", path.display()))
+            .args(["do", "@echo", "%~sI"])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!text.is_empty() && !text.eq_ignore_ascii_case(&path.display().to_string()))
+            .then(|| PathBuf::from(text))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_short_form_folder_under_the_users_own_home_is_allowed_and_a_strangers_is_not() {
+        let dir = tempfile::Builder::new()
+            .prefix("a-long-folder-name-")
+            .tempdir()
+            .unwrap();
+        let (users, home) = (
+            dir.path().join("Users"),
+            dir.path().join("Users/Long Home Name"),
+        );
+        let project = home.join("a project folder");
+        let stranger = users.join("Another Stranger Home");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(stranger.join("their project")).unwrap();
+        let list = with_resolved(home_entries(&home));
+        let Some(short) = short_form(&project) else {
+            return; // no 8.3 names on this volume: nothing to spell short
+        };
+        let resolved = project.canonicalize().unwrap();
+        assert_ne!(fold(&short), fold(&project), "the short form differs");
+        assert!(refusal(&short.display().to_string(), &resolved, &list).is_none());
+        let theirs = stranger.join("their project");
+        let theirs_resolved = theirs.canonicalize().unwrap();
+        assert!(refusal(&theirs.display().to_string(), &theirs_resolved, &list).is_some());
+        let theirs_short = short_form(&theirs).unwrap();
+        assert!(refusal(&theirs_short.display().to_string(), &theirs_resolved, &list).is_some());
+    }
+
+    #[test]
+    fn a_folder_that_resolves_outside_the_home_gets_no_exception_from_its_spelling() {
+        let list = home_entries(Path::new("/home/me"));
+        assert!(refusal("/home/me/x", Path::new("/home/other/x"), &list).is_some());
+        assert!(refusal("/home/me/x", Path::new("/home"), &list).is_some());
     }
 
     fn make_link(target: &Path, link: &Path) {
