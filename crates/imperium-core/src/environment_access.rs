@@ -166,8 +166,20 @@ fn checked_folder(
         tracing::warn!(environment = %env.id, folder, "a folder request was refused: {reason}");
         return Err(refuse(reason));
     }
-    let shown = resolved.display().to_string();
-    Ok(shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_string())
+    shown_path(&resolved)
+}
+
+/// A resolved path as shown to the user and compared: without the verbatim prefix (a UNC
+/// share becomes `\\server\share`), and refused when that leaves anything but an absolute path.
+fn shown_path(resolved: &std::path::Path) -> Result<String, ErrorObject> {
+    let shown = folders::plain(&resolved.display().to_string());
+    if std::path::Path::new(&shown).is_absolute() {
+        Ok(shown)
+    } else {
+        Err(invalid(format!(
+            "{shown} does not resolve to an absolute path"
+        )))
+    }
 }
 
 /// Adds `approved` (the path resolved when the request was made, and the one the user was
@@ -209,10 +221,30 @@ fn apply_folder(
             Some(env),
         );
     }
+    let before = env.folders.clone();
     let env = state
         .environments()
         .add_folder(id, approved)
         .map_err(invalid)?;
+    // The store resolves the path once more: what it kept must be what the user approved.
+    let strays: Vec<String> = env
+        .folders
+        .iter()
+        .filter(|kept| !before.iter().any(|known| folders::same_folder(known, kept)))
+        .filter(|kept| !folders::same_folder(kept, approved))
+        .cloned()
+        .collect();
+    if !strays.is_empty() {
+        for stray in &strays {
+            let _ = state.environments().remove_folder(id, stray);
+        }
+        state.announce_environments();
+        tracing::warn!(environment = %id, %approved, ?strays, "the store kept another folder than the approved one");
+        return Err(refuse(format!(
+            "{approved} became {} when it was stored; nothing was added, so request it again",
+            strays.join(", ")
+        )));
+    }
     state.sync_environment_agent(id);
     state.announce_environments();
     tracing::info!(environment = %id, folder = %approved, by, "a folder was added to an environment over MCP");
@@ -355,6 +387,14 @@ async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_unc_share_is_shown_as_an_absolute_unc_path() {
+        let shown = shown_path(std::path::Path::new(r"\\?\UNC\srv\share\d")).unwrap();
+        assert_eq!(shown, r"\\srv\share\d");
+        assert!(shown_path(std::path::Path::new(r"UNC\srv\share")).is_err());
+    }
 
     fn rule(tool: &str, pattern: &str, action: RuleAction) -> PermissionRule {
         PermissionRule {

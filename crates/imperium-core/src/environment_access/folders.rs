@@ -26,7 +26,7 @@ pub(super) struct Protected {
     why: &'static str,
     /// A folder inside which `path` blocks nothing (the user's own home, inside the folder of
     /// everyone's homes).
-    except: Option<PathBuf>,
+    except: Vec<PathBuf>,
 }
 
 /// Folders under the home folder that keep credentials, sign-ins or keys. Both separators'
@@ -120,7 +120,7 @@ fn home_entries(home: &Path) -> Vec<Protected> {
                 home.join(store),
                 Block::Around,
                 "it keeps credentials, keys or sign-ins",
-                None,
+                Vec::new(),
             )
         })
         .collect();
@@ -128,14 +128,14 @@ fn home_entries(home: &Path) -> Vec<Protected> {
         home.to_path_buf(),
         Block::Holding,
         "it is the home folder, which holds credentials and every other project",
-        None,
+        Vec::new(),
     ));
     if let Some(homes) = home.parent().filter(|parent| parent.parent().is_some()) {
         list.push(entry(
             homes.to_path_buf(),
             Block::Around,
             "it is another user's home folder",
-            Some(home.to_path_buf()),
+            vec![home.to_path_buf()],
         ));
     }
     list
@@ -147,7 +147,7 @@ fn system_entries() -> Vec<Protected> {
         path,
         block: Block::Around,
         why: "it is a system folder",
-        except: None,
+        except: Vec::new(),
     };
     SYSTEM_FOLDERS
         .iter()
@@ -176,7 +176,7 @@ pub(super) fn protected(state: &DaemonState) -> Vec<Protected> {
         path,
         block: Block::Around,
         why: own,
-        except: None,
+        except: Vec::new(),
     });
     let listed: Vec<Protected> = home_folder()
         .map(|home| home_entries(&home))
@@ -185,22 +185,39 @@ pub(super) fn protected(state: &DaemonState) -> Vec<Protected> {
         .chain(system_entries())
         .chain(daemon)
         .collect();
+    with_resolved(listed)
+}
+
+/// `listed` and, for each entry that exists, the copy that names where it resolves to. Every
+/// copy keeps the exceptions of both spellings, so a candidate given one way and resolved the
+/// other is judged alike (a home folder that is itself a link).
+fn with_resolved(listed: Vec<Protected>) -> Vec<Protected> {
+    let with_both = |entry: &Protected| {
+        let mut except = entry.except.clone();
+        except.extend(
+            entry
+                .except
+                .iter()
+                .filter_map(|path| path.canonicalize().ok()),
+        );
+        except
+    };
     let resolved: Vec<Protected> = listed
         .iter()
         .filter_map(|entry| {
             let real = entry.path.canonicalize().ok()?;
-            let except = entry
-                .except
-                .as_ref()
-                .and_then(|path| path.canonicalize().ok());
             Some(Protected {
                 path: PathBuf::from(plain(&real.display().to_string())),
-                except,
+                except: with_both(entry),
                 ..entry.clone()
             })
         })
         .collect();
-    listed.into_iter().chain(resolved).collect()
+    let written = listed.into_iter().map(|entry| Protected {
+        except: with_both(&entry),
+        ..entry
+    });
+    written.chain(resolved).collect()
 }
 
 /// `text` without the `\\?\` prefix a resolved Windows path carries: `\\?\C:\a` is `C:\a`
@@ -231,10 +248,7 @@ fn refusal_of(path: &Path, list: &[Protected]) -> Option<String> {
         let blocked = fold(&entry.path);
         let holding = within(&blocked, &key);
         let inside = within(&key, &blocked);
-        let excepted = entry
-            .except
-            .as_ref()
-            .is_some_and(|keep| within(&key, &fold(keep)));
+        let excepted = entry.except.iter().any(|keep| within(&key, &fold(keep)));
         if !excepted && (holding || (inside && entry.block == Block::Around)) {
             return Some(format!(
                 "{} is refused: {} ({})",
@@ -288,7 +302,7 @@ mod tests {
             path: PathBuf::from(path),
             block,
             why: "because",
-            except: None,
+            except: Vec::new(),
         }
     }
 
@@ -376,5 +390,39 @@ mod tests {
         assert_eq!(plain(r"\\?\C:\a"), r"C:\a");
         assert_eq!(plain("/a/b"), "/a/b");
         assert!(same_folder(r"\\?\UNC\srv\share\d", r"\\srv\share\d"));
+    }
+
+    #[test]
+    fn a_home_that_is_a_link_does_not_refuse_its_own_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, others) = (dir.path().join("real"), dir.path().join("users"));
+        std::fs::create_dir_all(real.join("project")).unwrap();
+        std::fs::create_dir_all(&others).unwrap();
+        let home = others.join("me");
+        make_link(&real, &home);
+        let both = with_resolved(home_entries(&home));
+        let written = home.join("project");
+        let real_project = written.canonicalize().unwrap();
+        assert!(refusal(&written.display().to_string(), &real_project, &both).is_none());
+        assert!(refusal(&real_project.display().to_string(), &real_project, &both).is_none());
+        let stranger = others.join("other");
+        std::fs::create_dir_all(&stranger).unwrap();
+        assert!(refusal(&stranger.display().to_string(), &stranger, &both).is_some());
+    }
+
+    fn make_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
     }
 }
