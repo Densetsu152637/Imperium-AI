@@ -1,11 +1,5 @@
-use super::clean::belongs_to;
 use super::clean::holds_work;
 use super::create::made_worktrees;
-use super::disk::FIGURE_LIFE;
-use super::disk::Figure;
-use super::disk::WALK_LIMIT;
-use super::disk::figures;
-use super::disk::walk_bytes;
 use super::layout::folder_name;
 use super::*;
 
