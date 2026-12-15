@@ -7,7 +7,7 @@ use imperium_protocol::workspaces::{
     WorkspacesMove, WorkspacesMoveParams, WorkspacesWhere, WorkspacesWhereParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 pub fn show() -> anyhow::Result<()> {
     block_on(async {

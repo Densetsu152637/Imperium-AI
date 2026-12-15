@@ -8,7 +8,7 @@ use imperium_protocol::initiative::{
 };
 
 use crate::env::{resolve, resolve_agent};
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// Agent text for a terminal: control and escape characters (which could move the cursor or
 /// rewrite what is shown) become spaces, and a line break ends the line.

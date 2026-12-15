@@ -187,7 +187,7 @@ cap unit (`scripts/limited.sh`; see [resource caps](05-tools-and-isolation.md#re
 
 `ci.yml` calls it as its `presence-e2e` job when the change touches any of: in `imperium-core`,
 `app_identity/`, `plugin_records.rs`, `rpc/config.rs`, `server.rs` and `plugin_install.rs`;
-`imperium-extensions`' `plugins.rs`; `imperium-ipc`; the app's `plugin_approval.rs`, `main.rs`,
+`imperium-extensions`' `plugins.rs` and `plugins/`; `imperium-ipc`; the app's `plugin_approval.rs`, `main.rs`,
 `capabilities/`, `tauri.conf.json` and `linux/` (the polkit action); `scripts/ci/presence-e2e/`,
 `scripts/ci/detect.sh` and `scripts/ci/install-linux-deps.sh`; `presence-e2e.yml` and `ci.yml`; and
 `Cargo.lock`. `scripts/ci/detect.sh` compares the change with its base (the pull request's base,
