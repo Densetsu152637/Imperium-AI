@@ -499,9 +499,9 @@ Commands:
   marketplace  Marketplaces: catalogues of plugins (Anthropic's official one is built in)
   browse       List the plugins the marketplaces offer, optionally narrowed by words matched against name, description, keywords, tags and category
   inspect      Show what a plugin would run, where it comes from and its content hash, without installing it. Nothing in the plugin runs
-  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
   update       Update an installed plugin from the marketplace it came from. Prints what the new version would run and asks before replacing it. An update is withheld again until it is approved in the desktop app
-  enable       Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+  enable       Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
   disable      Turn a plugin off. Its approval is kept
   uninstall    Remove a plugin. Its folder is kept in the daemon's config-trash, and `imperium config undo` restores it
   list         List the installed plugins, whether each is on, and why a withheld one is withheld
@@ -671,7 +671,7 @@ Options:
           Print help
 
 ===== imperium plugin install =====
-Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
 
 Usage: imperium plugin install [OPTIONS] <ID>
 
@@ -718,7 +718,7 @@ Options:
           Print help
 
 ===== imperium plugin enable =====
-Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
 
 Usage: imperium plugin enable [OPTIONS] <NAME>
 
@@ -893,9 +893,9 @@ Commands:
   marketplace  Marketplaces: catalogues of plugins (Anthropic's official one is built in)
   browse       List the plugins the marketplaces offer, optionally narrowed by words matched against name, description, keywords, tags and category
   inspect      Show what a plugin would run, where it comes from and its content hash, without installing it. Nothing in the plugin runs
-  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
   update       Update an installed plugin from the marketplace it came from. Prints what the new version would run and asks before replacing it. An update is withheld again until it is approved in the desktop app
-  enable       Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+  enable       Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
   disable      Turn a plugin off. Its approval is kept
   uninstall    Remove a plugin. Its folder is kept in the daemon's config-trash, and `imperium config undo` restores it
   list         List the installed plugins, whether each is on, and why a withheld one is withheld
@@ -945,7 +945,7 @@ Show what a plugin would run, where it comes from and its content hash, without 
 Usage: imperium plugin help inspect
 
 ===== imperium plugin help install =====
-Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
 
 Usage: imperium plugin help install
 
@@ -955,7 +955,7 @@ Update an installed plugin from the marketplace it came from. Prints what the ne
 Usage: imperium plugin help update
 
 ===== imperium plugin help enable =====
-Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
 
 Usage: imperium plugin help enable
 
@@ -4632,9 +4632,9 @@ Commands:
   marketplace  Marketplaces: catalogues of plugins (Anthropic's official one is built in)
   browse       List the plugins the marketplaces offer, optionally narrowed by words matched against name, description, keywords, tags and category
   inspect      Show what a plugin would run, where it comes from and its content hash, without installing it. Nothing in the plugin runs
-  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+  install      Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
   update       Update an installed plugin from the marketplace it came from. Prints what the new version would run and asks before replacing it. An update is withheld again until it is approved in the desktop app
-  enable       Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+  enable       Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
   disable      Turn a plugin off. Its approval is kept
   uninstall    Remove a plugin. Its folder is kept in the daemon's config-trash, and `imperium config undo` restores it
   list         List the installed plugins, whether each is on, and why a withheld one is withheld
@@ -4683,7 +4683,7 @@ Show what a plugin would run, where it comes from and its content hash, without 
 Usage: imperium help plugin inspect
 
 ===== imperium help plugin install =====
-Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks or servers is withheld until you approve it in the desktop app
+Install a plugin from a marketplace. Prints what it would run and its content hash and asks before installing. Installing never approves: a plugin with hooks, servers or harnesses is withheld until you approve it in the desktop app
 
 Usage: imperium help plugin install
 
@@ -4693,7 +4693,7 @@ Update an installed plugin from the marketplace it came from. Prints what the ne
 Usage: imperium help plugin update
 
 ===== imperium help plugin enable =====
-Turn a plugin on. An unapproved plugin with hooks or servers cannot be turned on
+Turn a plugin on. An unapproved plugin with hooks, servers or harnesses cannot be turned on
 
 Usage: imperium help plugin enable
 

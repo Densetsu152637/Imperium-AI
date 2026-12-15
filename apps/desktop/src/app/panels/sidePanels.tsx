@@ -70,6 +70,6 @@ export const sidePanels = (ctx: PanelCtx): PanelSpec[] => {
     ...daemonPanels(ctx),
     { id: "preview", title: "Preview", body: <PreviewPanel session={session} /> },
     { id: "browser", title: "Browser", body: <BrowserPanel session={session} client={client} /> },
-    { id: "files", title: "Files", body: <FilesPanel model={files} onNewSession={ctx.actions.newSessionView} />, menu: filesMenu(files) },
+    { id: "files", title: "Files", body: <FilesPanel model={files} client={client} onNewSession={ctx.actions.newSessionView} />, menu: filesMenu(files) },
   ];
 };

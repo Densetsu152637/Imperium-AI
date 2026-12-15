@@ -11,7 +11,8 @@ import { message, missingSecretIndex, nameProblem, urlProblem } from "./common";
 import { FormShell, FieldGroup, focusField } from "./FormParts";
 
 /** A secret environment variable being edited: an existing secret is kept unless a value is typed. */
-type SecretRow = { key: string; value: string; existing: string | null };
+/** One secret variable row; `id` keeps the row's inputs with it when another row is removed. */
+type SecretRow = { id: string; key: string; value: string; existing: string | null };
 
 const lines = (text: string) =>
   text
@@ -56,7 +57,7 @@ export function CustomForm({
   const [args, setArgs] = useState(config?.args.join("\n") ?? "");
   const [env, setEnv] = useState(config ? unpairs(config.env, "=") : "");
   const [secretRows, setSecretRows] = useState<SecretRow[]>(
-    Object.entries(config?.secret_env ?? {}).map(([key, existing]) => ({ key, value: "", existing })),
+    Object.entries(config?.secret_env ?? {}).map(([key, existing]) => ({ id: crypto.randomUUID(), key, value: "", existing })),
   );
   const [url, setUrl] = useState(config?.url ?? "");
   const [headers, setHeaders] = useState(config ? unpairs(config.headers, ": ") : "");
@@ -201,7 +202,7 @@ export function CustomForm({
             }
           >
             {secretRows.map((row, index) => (
-              <div key={index} className="secret-row">
+              <div key={row.id} className="secret-row">
                 <input
                   className="field"
                   aria-label="Variable name"
@@ -233,7 +234,7 @@ export function CustomForm({
                 />
               </div>
             ))}
-            <button type="button" className="small add-secret" onClick={() => setSecretRows((all) => [...all, { key: "", value: "", existing: null }])}>
+            <button type="button" className="small add-secret" onClick={() => setSecretRows((all) => [...all, { id: crypto.randomUUID(), key: "", value: "", existing: null }])}>
               <Plus aria-hidden="true" /> Add secret variable
             </button>
           </FieldGroup>
