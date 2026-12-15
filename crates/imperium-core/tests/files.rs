@@ -1064,6 +1064,175 @@ async fn locate_maps_paths_inside_and_refuses_the_rest() {
     );
 }
 
+/// A path outside every root is refused by its spelling, before any file system call: a UNC name
+/// (an attacker's share) is answered at once and never opens a network connection.
+#[tokio::test]
+async fn locate_refuses_a_path_outside_the_roots_before_touching_the_file_system() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, first) = folder();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(
+            &first.display().to_string(),
+            None,
+            SessionOptions::default(),
+        )
+        .unwrap();
+    let session = session.id().to_string();
+    let climb = format!("{}/../../../../x.md", first.display());
+    for crafted in [
+        r"\\attacker.invalid\share\x.md",
+        "//attacker.invalid/share/x.md",
+        r"\\?\UNC\attacker.invalid\share\x.md",
+        climb.as_str(),
+    ] {
+        let started = std::time::Instant::now();
+        let message = daemon
+            .files_locate(locate(&session, crafted))
+            .await
+            .expect_err(crafted)
+            .to_string();
+        assert!(
+            message.contains("not inside any folder") || message.contains("outside"),
+            "{crafted}: {message}"
+        );
+        // A network attempt would take far longer than a spelling check.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{crafted}"
+        );
+    }
+}
+
+/// A name made only of dots and spaces, or ending in a dot or space, is refused by `locate` as by
+/// every other `files.*` method: Windows could read `.. ` or `...` as `..`.
+#[tokio::test]
+async fn locate_refuses_names_of_dots_and_spaces() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, first) = folder();
+    fs::create_dir_all(first.join("src")).unwrap();
+    fs::write(first.join("src/a.rs"), "").unwrap();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(
+            &first.display().to_string(),
+            None,
+            SessionOptions::default(),
+        )
+        .unwrap();
+    let session = session.id().to_string();
+    let absolute = first
+        .join("src")
+        .join(".. ")
+        .join("a.rs")
+        .display()
+        .to_string();
+    let mut crafted_paths = vec![
+        "src/.. /a.rs",
+        "src/... /a.rs",
+        "src/./. /a.rs",
+        absolute.as_str(),
+    ];
+    // Only Windows rewrites a name that ends in a dot or a space; elsewhere it is a plain name.
+    if cfg!(windows) {
+        crafted_paths.extend(["src./a.rs", "src/a.rs ", "src/a.rs."]);
+    } else {
+        assert!(
+            daemon
+                .files_locate(locate(&session, "src/a.rs."))
+                .await
+                .is_ok()
+        );
+    }
+    for crafted in crafted_paths {
+        let message = daemon
+            .files_locate(locate(&session, crafted))
+            .await
+            .expect_err(crafted)
+            .to_string();
+        assert!(
+            message.contains("dots and spaces") || message.contains("ends in a dot or a space"),
+            "{crafted}: {message}"
+        );
+    }
+    assert!(
+        daemon
+            .files_locate(locate(&session, "src/a.rs"))
+            .await
+            .is_ok()
+    );
+}
+
+/// Only the names below the root are judged: a session folder under a folder called `aux` (a
+/// Windows device name, an ordinary name elsewhere) is located like any other.
+#[cfg(unix)]
+#[tokio::test]
+async fn locate_judges_only_the_names_below_the_root() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, outer) = folder();
+    let root = outer.join("aux").join("proj.");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/a.rs"), "").unwrap();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(&root.display().to_string(), None, SessionOptions::default())
+        .unwrap();
+    let session = session.id().to_string();
+    let absolute = root.join("src").join("a.rs").display().to_string();
+    for path in ["src/a.rs", absolute.as_str()] {
+        let located = daemon.files_locate(locate(&session, path)).await.unwrap();
+        assert_eq!(
+            (located.root, located.path.as_str()),
+            (0, "src/a.rs"),
+            "{path}"
+        );
+    }
+    // Below the root the same rules as files.read still hold.
+    assert!(
+        daemon
+            .files_locate(locate(&session, "src/.. /a.rs"))
+            .await
+            .is_err()
+    );
+    assert!(
+        daemon
+            .files_locate(locate(&session, "src/nul.txt"))
+            .await
+            .is_err()
+    );
+}
+
+/// `files.locate` opens the path it checked: `<root>/.. /../x` is worked out by its spelling to
+/// `<root>/x` (the `.. ` name is cancelled by the `..` after it) and is resolved strictly as that,
+/// so nothing above the root is touched; Windows never sees the `.. ` it could read as `..`.
+#[tokio::test]
+async fn locate_opens_the_path_it_checked() {
+    let home = tempfile::tempdir().unwrap();
+    let (_keep, outer) = folder();
+    let root = outer.join("proj");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("x"), "").unwrap();
+    // A file of the same name above the root, which a climb would find instead.
+    fs::write(outer.join("x"), "").unwrap();
+    let daemon = daemon(home.path());
+    let (session, _) = daemon
+        .create_session_with(&root.display().to_string(), None, SessionOptions::default())
+        .unwrap();
+    let session = session.id().to_string();
+    let crafted = root.join(".. ").join("..").join("x").display().to_string();
+    for path in [crafted.as_str(), ".. /../x"] {
+        let located = daemon.files_locate(locate(&session, path)).await.unwrap();
+        assert_eq!((located.root, located.path.as_str()), (0, "x"), "{path}");
+    }
+    // A `.. ` that is not cancelled is a name below the root, and refused.
+    assert!(
+        daemon
+            .files_locate(locate(&session, ".. /x"))
+            .await
+            .is_err()
+    );
+}
+
 // ---- Stage E1a: the editable read, stat, baseline and the judged open ----
 
 fn sha256(bytes: &[u8]) -> String {
@@ -1836,7 +2005,7 @@ async fn a_refused_file_does_not_fail_the_rest_of_a_stat_batch() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(project.join("locked.txt"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(project.join("locked.txt"), fs::Permissions::from_mode(0o0)).unwrap();
         if fs::File::open(project.join("locked.txt")).is_ok() {
             eprintln!("skipped: permissions do not apply here (running as root)");
             return;

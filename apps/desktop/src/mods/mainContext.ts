@@ -18,6 +18,7 @@ import type { ModInfo } from "@imperium/protocol";
 
 import { mayRunInMainContext } from "../settings/modTrust.ts";
 import { modCommands, type ModCommands } from "./modCommands.ts";
+import { cell } from "../shared/cell.ts";
 
 /** Where a trusted mod stands in this window. */
 export type MainLoad = { state: "loading" } | { state: "running" } | { state: "refused"; reason: string };
@@ -130,7 +131,7 @@ type Global = { __imperiumDefine?: (definition: unknown) => void };
 /** Definitions already imported, by id and hash: a module evaluates once per window. */
 const definitions = new Map<string, MainModDefinition>();
 /** Imports run one at a time, so each `defineMod` is credited to the module being imported. */
-let importing: Promise<unknown> = Promise.resolve();
+const importing = cell<Promise<unknown>>(Promise.resolve());
 
 const isDefinition = (value: unknown): value is MainModDefinition =>
   typeof value === "object" && value !== null && typeof (value as { activate?: unknown }).activate === "function";
@@ -158,7 +159,7 @@ export async function loadMainMod(mod: ModInfo, enabled: boolean, deps: LoaderDe
     return { ok: false, reason: `the content checked at load is not the content listed (${sha256.slice(0, 12)})` };
   }
   if (cached) return { ok: true, definition: cached };
-  const run = importing.then(async () => {
+  const run = importing.get().then(async () => {
     const global = globalThis as Global;
     const previous = global.__imperiumDefine;
     let defined: unknown = undefined;
@@ -172,7 +173,7 @@ export async function loadMainMod(mod: ModInfo, enabled: boolean, deps: LoaderDe
       global.__imperiumDefine = previous;
     }
   });
-  importing = run.catch(() => undefined);
+  importing.set(run.catch(() => undefined));
   let definition: unknown;
   try {
     definition = await run;
@@ -253,16 +254,16 @@ export class PanelHosts {
 export const panelHosts = new PanelHosts();
 
 /** Each mod's standing in this window, for Settings → Mods (a new object each time it changes). */
-let loads: Readonly<Record<string, MainLoad>> = {};
+const loads = cell<Readonly<Record<string, MainLoad>>>({});
 const loadListeners = new Set<() => void>();
 
-export const getMainLoads = (): Readonly<Record<string, MainLoad>> => loads;
+export const getMainLoads = (): Readonly<Record<string, MainLoad>> => loads.get();
 
 export function setMainLoad(modId: string, load: MainLoad | null): void {
-  const next = { ...loads };
+  const next = { ...loads.get() };
   if (load) next[modId] = load;
   else delete next[modId];
-  loads = next;
+  loads.set(next);
   loadListeners.forEach((listener) => listener());
 }
 

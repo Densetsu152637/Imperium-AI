@@ -103,6 +103,8 @@ globalThis.__imperiumDefine = (definition) => {
     panel: (id) => ({
       render: (content) => {
         if (id !== config.panelId) return;
+        // A string is markup the mod itself wrote, set in the mod's own sandboxed frame (no
+        // same-origin, no network): it runs with no privilege the mod's code does not already have.
         if (typeof content === "string") document.body.innerHTML = content;
         else document.body.replaceChildren(content);
       },

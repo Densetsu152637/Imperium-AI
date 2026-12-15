@@ -216,6 +216,7 @@ fn spawn(
         instructions: None,
         personality: None,
         max_steps,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: gate,

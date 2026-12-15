@@ -79,6 +79,7 @@ fn start(dir: &std::path::Path, base_url: String) -> Session {
         instructions: Some("alpha ".repeat(9_000)),
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

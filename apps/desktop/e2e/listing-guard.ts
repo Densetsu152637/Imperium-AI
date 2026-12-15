@@ -20,8 +20,9 @@ function count(suites: Suite[] | undefined, counts: Map<string, number>): void {
   }
 }
 
-let text = "";
-for await (const chunk of process.stdin) text += String(chunk);
+const chunks: string[] = [];
+for await (const chunk of process.stdin) chunks.push(String(chunk));
+const text = chunks.join("");
 const listing = JSON.parse(text) as Listing;
 const projects = (listing.config?.projects ?? []).map((project) => project.name);
 if (projects.length === 0) {

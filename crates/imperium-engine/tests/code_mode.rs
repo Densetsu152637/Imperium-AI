@@ -241,6 +241,7 @@ async fn start(options: Options) -> Setup {
             instructions: None,
             personality: None,
             max_steps: 20,
+            loop_guard: Default::default(),
             background: None,
             checkpoints: None,
             budget_gate: None,

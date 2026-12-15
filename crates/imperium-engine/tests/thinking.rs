@@ -94,6 +94,7 @@ fn spawn(thinker: Arc<Thinker>, dir: &std::path::Path) -> Session {
         instructions: None,
         personality: None,
         max_steps: 3,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
