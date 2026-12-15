@@ -16,6 +16,7 @@ trap 'rm -rf "$work"' EXIT
 rev="$(tr -d '[:space:]' <"$source_root/harnesses/RATIO_REV")"
 other="0000000000000000000000000000000000000001"
 
+# Each run unsets GITHUB_BASE_REF and GITHUB_REF_NAME (the script falls back to them when RATIO_PIN_BRANCH is empty), so CI and a local run behave alike.
 # The branch the check runs for (RATIO_PIN_BRANCH); `fresh` trees are in the release-tag form.
 BR=main
 export RATIO_EXPERIMENTAL_CONTAINS=1
@@ -40,7 +41,7 @@ fresh() {
 }
 
 passes() {
-  if ! RATIO_PIN_BRANCH="$BR" RATIO_TAG_COMMIT="${2:-$rev}" bash "$check" "$work/t" >/dev/null 2>"$work/err"; then
+  if ! env -u GITHUB_BASE_REF -u GITHUB_REF_NAME RATIO_PIN_BRANCH="$BR" RATIO_TAG_COMMIT="${2:-$rev}" bash "$check" "$work/t" >/dev/null 2>"$work/err"; then
     echo "FAIL: $1 should pass:" >&2
     cat "$work/err" >&2
     exit 1
@@ -49,7 +50,7 @@ passes() {
 }
 
 fails() {
-  if RATIO_PIN_BRANCH="$BR" RATIO_TAG_COMMIT="${2:-$rev}" bash "$check" "$work/t" >/dev/null 2>"$work/err"; then
+  if env -u GITHUB_BASE_REF -u GITHUB_REF_NAME RATIO_PIN_BRANCH="$BR" RATIO_TAG_COMMIT="${2:-$rev}" bash "$check" "$work/t" >/dev/null 2>"$work/err"; then
     echo "FAIL: $1 should fail" >&2
     exit 1
   fi
