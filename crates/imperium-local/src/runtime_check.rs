@@ -203,6 +203,105 @@ pub fn has_cuda_backend(server: &Path) -> bool {
         .contains("cuda")
 }
 
+/// A check that found the server unusable.
+fn failed(problem: String) -> RuntimeCheck {
+    RuntimeCheck {
+        runs: false,
+        version: None,
+        devices: Vec::new(),
+        gpu_visible: None,
+        problem: Some(problem),
+        summary: "Local GGUF models cannot run until this is fixed.".into(),
+    }
+}
+
+/// What to tell when the server could not start because a library is missing.
+fn missing_library_problem(cuda_build: bool) -> String {
+    if cuda_build {
+        "llama-server could not start because a library it needs is missing — for this CUDA build, \
+             most likely the NVIDIA CUDA runtime (cudart/cublas DLLs). Install the CUDA toolkit or \
+             runtime that matches the build, or install the runtime pack instead, which brings its own."
+            .to_string()
+    } else {
+        "llama-server could not start because a library it needs is missing. Choose a complete \
+             llama.cpp build (with its DLLs next to it), or install the runtime pack."
+            .to_string()
+    }
+}
+
+/// The problem of a probe that did not run the server at all.
+fn not_run_problem(server: &Path, outcome: &ProbeOutcome, suggested_pack: &str) -> Option<String> {
+    match outcome {
+        // The path is shown beside the verdict; it is long, so it is not repeated here.
+        ProbeOutcome::NotFound => Some(format!(
+            "No llama.cpp runtime yet. Install one (llama.cpp's {suggested_pack} build), \
+             or choose a llama-server you already have."
+        )),
+        ProbeOutcome::SpawnFailed(error) => Some(format!(
+            "{} could not be started ({error}). Choose the llama-server executable itself.",
+            server.display()
+        )),
+        ProbeOutcome::TimedOut => Some(format!(
+            "llama-server did not answer within {} s. It may be the wrong program, or the GPU \
+             driver may be hanging.",
+            PROBE_TIMEOUT.as_secs()
+        )),
+        ProbeOutcome::Ran { .. } => None,
+    }
+}
+
+/// The problem of a server that started but exited badly or could not load a library.
+fn bad_exit_problem(code: Option<i32>, version: &str, cuda_build: bool) -> Option<String> {
+    if code == Some(DLL_NOT_FOUND) || mentions_missing_library(version) {
+        return Some(missing_library_problem(cuda_build));
+    }
+    if code.is_some_and(|code| code != 0) {
+        let detail = version.lines().last().unwrap_or_default().trim();
+        return Some(format!(
+            "llama-server exited with code {} when asked for its version{}. It may not be \
+             llama-server, or it may be broken.",
+            code.unwrap_or_default(),
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({detail})")
+            }
+        ));
+    }
+    None
+}
+
+/// What to tell when the machine has a GPU the server cannot see.
+fn gpu_problem(cuda_build: bool, suggested_pack: &str) -> String {
+    if cuda_build {
+        "llama-server can't see your GPU — the CUDA runtime is missing or the NVIDIA driver \
+             is too old for this build, so models would run on the CPU, much slower. Update the \
+             NVIDIA driver, or install the runtime pack that suits this machine."
+            .to_string()
+    } else {
+        format!(
+            "This llama-server has no GPU support (a CPU-only build), so models run on the CPU, \
+             much slower. Install the {suggested_pack} runtime pack, or choose a GPU build of \
+             llama-server."
+        )
+    }
+}
+
+/// One line saying where models will run.
+fn gpu_summary(gpus: &[&Device], has_gpu: bool) -> String {
+    match gpus {
+        [] if has_gpu => "Models will run on the CPU only.".to_string(),
+        [] => "No GPU found on this machine; models run on the CPU.".to_string(),
+        gpus => format!(
+            "Models run on the GPU ({}).",
+            gpus.iter()
+                .map(|gpu| format!("{}: {}", gpu.id, gpu.description))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    }
+}
+
 /// Reads `outcome` for the server at `server` against `hardware`; `cuda_build` says whether it
 /// is a CUDA build ([`has_cuda_backend`]) and `suggested_pack` is the pack that suits this
 /// machine.
@@ -213,66 +312,19 @@ pub fn explain(
     cuda_build: bool,
     suggested_pack: &str,
 ) -> RuntimeCheck {
-    let failed = |problem: String| RuntimeCheck {
-        runs: false,
-        version: None,
-        devices: Vec::new(),
-        gpu_visible: None,
-        problem: Some(problem),
-        summary: "Local GGUF models cannot run until this is fixed.".into(),
-    };
-    let missing_library = if cuda_build {
-        "llama-server could not start because a library it needs is missing — for this CUDA build, \
-         most likely the NVIDIA CUDA runtime (cudart/cublas DLLs). Install the CUDA toolkit or \
-         runtime that matches the build, or install the runtime pack instead, which brings its own."
-            .to_string()
-    } else {
-        "llama-server could not start because a library it needs is missing. Choose a complete \
-         llama.cpp build (with its DLLs next to it), or install the runtime pack."
-            .to_string()
-    };
-    let (code, version, devices) = match outcome {
-        ProbeOutcome::NotFound => {
-            // The path is shown beside the verdict; it is long, so it is not repeated here.
-            return failed(format!(
-                "No llama.cpp runtime yet. Install one (llama.cpp's {suggested_pack} build), \
-                 or choose a llama-server you already have."
-            ));
-        }
-        ProbeOutcome::SpawnFailed(error) => {
-            return failed(format!(
-                "{} could not be started ({error}). Choose the llama-server executable itself.",
-                server.display()
-            ));
-        }
-        ProbeOutcome::TimedOut => {
-            return failed(format!(
-                "llama-server did not answer within {} s. It may be the wrong program, or the GPU \
-                 driver may be hanging.",
-                PROBE_TIMEOUT.as_secs()
-            ));
-        }
-        ProbeOutcome::Ran {
-            code,
-            version,
-            devices,
-        } => (*code, version, devices),
-    };
-    if code == Some(DLL_NOT_FOUND) || mentions_missing_library(version) {
-        return failed(missing_library);
+    if let Some(problem) = not_run_problem(server, outcome, suggested_pack) {
+        return failed(problem);
     }
-    if code.is_some_and(|code| code != 0) {
-        let detail = version.lines().last().unwrap_or_default().trim();
-        return failed(format!(
-            "llama-server exited with code {} when asked for its version{}. It may not be \
-             llama-server, or it may be broken.",
-            code.unwrap_or_default(),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(" ({detail})")
-            }
-        ));
+    let ProbeOutcome::Ran {
+        code,
+        version,
+        devices,
+    } = outcome
+    else {
+        unreachable!("every other outcome is a problem above")
+    };
+    if let Some(problem) = bad_exit_problem(*code, version, cuda_build) {
+        return failed(problem);
     }
     let version_line = version
         .lines()
@@ -287,47 +339,22 @@ pub fn explain(
             gpu_visible: None,
             problem: None,
             summary: "llama-server runs; this build cannot list its devices, so whether it uses \
-                      the GPU shows once a model loads."
+             the GPU shows once a model loads."
                 .into(),
         };
     };
     let devices = parse_devices(devices_text);
     let gpus: Vec<&Device> = devices.iter().filter(|device| device.is_gpu()).collect();
     let has_gpu = !hardware.gpus.is_empty() || hardware.unified_memory;
-    let problem = if !gpus.is_empty() || !has_gpu {
-        None
-    } else if cuda_build {
-        Some(
-            "llama-server can't see your GPU — the CUDA runtime is missing or the NVIDIA driver \
-             is too old for this build, so models would run on the CPU, much slower. Update the \
-             NVIDIA driver, or install the runtime pack that suits this machine."
-                .to_string(),
-        )
-    } else {
-        Some(format!(
-            "This llama-server has no GPU support (a CPU-only build), so models run on the CPU, \
-             much slower. Install the {suggested_pack} runtime pack, or choose a GPU build of \
-             llama-server."
-        ))
-    };
-    let summary = match gpus.as_slice() {
-        [] if has_gpu => "Models will run on the CPU only.".to_string(),
-        [] => "No GPU found on this machine; models run on the CPU.".to_string(),
-        gpus => format!(
-            "Models run on the GPU ({}).",
-            gpus.iter()
-                .map(|gpu| format!("{}: {}", gpu.id, gpu.description))
-                .collect::<Vec<_>>()
-                .join("; ")
-        ),
-    };
+    let problem = (gpus.is_empty() && has_gpu).then(|| gpu_problem(cuda_build, suggested_pack));
+    let summary = gpu_summary(&gpus, has_gpu);
     RuntimeCheck {
         runs: true,
         version: version_line,
         gpu_visible: Some(!gpus.is_empty()),
+        summary,
         devices,
         problem,
-        summary,
     }
 }
 
