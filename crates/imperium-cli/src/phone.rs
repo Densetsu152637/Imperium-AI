@@ -5,7 +5,7 @@ use imperium_protocol::methods::{
     PhoneDevices, PhoneDevicesParams, PhonePair, PhonePairParams, PhoneRevoke, PhoneRevokeParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 pub fn pair(new_certificate: bool) -> anyhow::Result<()> {
     block_on(async {

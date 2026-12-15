@@ -29,7 +29,8 @@ use imperium_protocol::session::{
 };
 use tokio::sync::mpsc;
 
-use crate::{block_on, connect, thinking};
+use crate::rpc::{block_on, connect};
+use crate::thinking;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
