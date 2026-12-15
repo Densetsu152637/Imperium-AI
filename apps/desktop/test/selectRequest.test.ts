@@ -54,6 +54,5 @@ test("the main window acts, and comes forward, only for a session it lists", () 
 
 test("the install prompt describes sessions:select", () => {
   const text = readFileSync(fileURLToPath(new URL("../src/settings/modInstall.ts", import.meta.url)), "utf8");
-  assert.match(text, /"sessions:select":[^
-]*bring its window forward/);
+  assert.match(text, /"sessions:select":.*bring its window forward/);
 });
