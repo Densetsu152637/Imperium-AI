@@ -346,9 +346,12 @@ impl LocalRuntime {
         self.ncm_problem(model).or_else(|| {
             (model.format == Format::Safetensors && !self.vllm_available).then(|| {
                 let message = if cfg!(windows) {
-                    "vLLM, which serves Hugging Face folders, runs inside WSL2 on                      Windows: run `imperium runtime vllm setup --wsl`, or use a GGUF                      build of this model"
+                    "vLLM, which serves Hugging Face folders, runs inside WSL2 on \
+                     Windows: run `imperium runtime vllm setup --wsl`, or use a GGUF \
+                     build of this model"
                 } else {
-                    "vLLM, which serves Hugging Face folders, runs on Linux or WSL2                      only; use a GGUF build of this model here"
+                    "vLLM, which serves Hugging Face folders, runs on Linux or WSL2 \
+                     only; use a GGUF build of this model here"
                 };
                 message.to_string()
             })
