@@ -11,8 +11,11 @@ use imperium_mcp::{McpServers, ServerSpec};
 /// A plugin whose servers start on activation.
 #[derive(Debug, Clone)]
 pub struct LazyPlugin {
+    /// The plugin's name.
     pub name: String,
+    /// What the plugin is for, as its manifest says.
     pub description: String,
+    /// The MCP servers started when the plugin is activated.
     pub servers: Vec<ServerSpec>,
     /// Started with the session instead of on first use.
     pub eager: bool,
@@ -23,11 +26,16 @@ pub struct LazyPlugin {
 pub enum Activation {
     /// Its servers started now: the tools they offer, and servers that failed, with reasons.
     Started {
+        /// The tools the plugin's servers offer.
         tools: Vec<String>,
+        /// Servers that did not start, each with the reason.
         failed: Vec<String>,
     },
     /// It was already active; its tools.
-    AlreadyActive { tools: Vec<String> },
+    AlreadyActive {
+        /// The tools its servers offer.
+        tools: Vec<String>,
+    },
 }
 
 struct Active {
@@ -63,6 +71,7 @@ impl std::fmt::Debug for PluginTools {
 }
 
 impl PluginTools {
+    /// A set of plugins, none of them active yet.
     pub fn new(plugins: Vec<LazyPlugin>) -> Self {
         PluginTools {
             plugins,
@@ -90,10 +99,12 @@ impl PluginTools {
         &self.plugins
     }
 
+    /// Whether there are no plugins with servers.
     pub fn is_empty(&self) -> bool {
         self.plugins.is_empty()
     }
 
+    /// Whether the plugin named `name` is active.
     pub fn is_active(&self, name: &str) -> bool {
         self.lock().iter().any(|active| active.name == name)
     }

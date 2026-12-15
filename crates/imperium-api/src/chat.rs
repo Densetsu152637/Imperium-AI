@@ -9,23 +9,33 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum ChatMessage {
+    /// A system prompt.
     System {
+        /// The prompt text.
         content: String,
     },
+    /// A message from the user.
     User {
+        /// The message text.
         content: String,
         /// Images for a vision model, as `data:image/...;base64,...` URLs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<String>,
     },
+    /// A reply from the model: text, tool calls, or both.
     Assistant {
+        /// The reply text, absent when the model only called tools.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<String>,
+        /// The tools the model asked to run.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCall>,
     },
+    /// The result of a tool call, sent back to the model.
     Tool {
+        /// The id of the [`ToolCall`] this answers.
         tool_call_id: String,
+        /// The tool's output.
         content: String,
     },
 }
@@ -57,11 +67,15 @@ impl ChatMessage {
     }
 }
 
+/// One tool call the model asked for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
+    /// The call's id, echoed by the tool message that answers it.
     pub id: String,
+    /// The call's type; `"function"` for every call the wire format defines.
     #[serde(rename = "type", default = "function_kind")]
     pub kind: String,
+    /// The function to run and its arguments.
     pub function: FunctionCall,
 }
 
@@ -69,8 +83,10 @@ fn function_kind() -> String {
     "function".to_string()
 }
 
+/// The function a [`ToolCall`] names, with its arguments.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FunctionCall {
+    /// The tool's name.
     pub name: String,
     /// JSON-encoded arguments, exactly as the model produced them.
     pub arguments: String,
@@ -79,7 +95,9 @@ pub struct FunctionCall {
 /// A tool offered to the model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolSpec {
+    /// The tool's name.
     pub name: String,
+    /// What the tool does, as the model reads it.
     pub description: String,
     /// JSON Schema for the arguments object.
     pub parameters: Value,
@@ -96,9 +114,12 @@ impl ToolSpec {
     }
 }
 
+/// Token counts for one model call, with what the gateway charged for it when it did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
+    /// Tokens in the prompt.
     pub prompt_tokens: u64,
+    /// Tokens in the completion.
     pub completion_tokens: u64,
     /// Prompt tokens served from the provider's cache (a subset of `prompt_tokens`).
     pub cached_tokens: u64,
@@ -141,7 +162,9 @@ impl BillingCurrency {
 /// An amount the gateway charged, in micro-units (millionths) of the account's currency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Charged {
+    /// The amount, in millionths of a unit of `currency`.
     pub micro: i64,
+    /// The currency the amount is in.
     pub currency: BillingCurrency,
 }
 

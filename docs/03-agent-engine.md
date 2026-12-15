@@ -680,6 +680,60 @@ every call still meets the permission rules, the safety floor and the agent's pr
 prompt lists only names and one-line descriptions. Format, precedence, trust and the model rule:
 [06](06-extensibility.md#named-agents-implemented).
 
+### Escalation takeover (implemented: the mechanism)
+
+**Escalation is a takeover, not a model upgrade** (it is not `routing.escalation_attempts`, which
+retries a failed subagent on a stronger model). When one subagent task keeps being rejected, a
+harness profile the user bound resumes *that task* from where it stands: the same conversation,
+the same model, and tools, permission mode, budget and location that are the task's own, narrowed
+by the profile and never widened. It happens at most once per task. The user's opt-in is the
+binding; the engine supplies the mechanism (Princeps plan D6, stage 5; the workflow built on it
+is the Consul escalation workflow, whose content is the harnesses', not the engine's).
+
+- **Nothing is bound by default.** With no `[escalation]` profile the ledger records nothing, no
+  event exists and the engine behaves as it did.
+- **The binding** is `escalation.profile` (a name from the user's own agent files or the built-in
+  profiles, never a project's or a plugin's), `escalation.kinds` (default `critic_rejected`) and
+  `escalation.threshold` (default 2), read only from the user's own `config.toml`: the app
+  settings file, an environment variable, a project's files and an environment's config are
+  ignored with a notice. Changing a key asks a person in every permission mode (the safety floor
+  asks about an agent's `imperium config set|unset escalation.*` every time and never sticky),
+  and `config.set` refuses an agent's command, a mod's page and a paired phone. The daemon reads
+  it when it starts, like the rest of the configuration.
+- **Rejections** are counted per subagent task within one root turn, one `agent_rejected` event
+  each (`task_id`, `kind`, `count`, `threshold`, protocol 0.108), and only for the kinds the
+  user listed. `approval_declined`: a person declined an approval the task asked for (an approval that timed
+  out, such as a program's time for approvals running out, is not a decline).
+  `tool_failed`: a tool of the task ran and returned an error status; a call that never ran (a
+  rule, the profile, a hook or bad arguments refused it) and a command's exit code (a failing
+  test run, `grep` finding nothing) are not rejections. `critic_rejected`: a critic the engine
+  started for that task refused its result: `spawn_agent` with `role: "critic"` and
+  `critiques: <task id>` ties the critic to the task, and the verdict is read from the critic's
+  structured result (a goal with `pass: false`), never from prose, a tool result, a file or
+  another agent's report. A task's count restarts at each root turn; a task spawned again with
+  the same brief is a new task here (the ledger is keyed on the task id).
+- **The hook.** At the threshold the engine calls an `EscalationHook` once with the task's state
+  (the kinds counted, its tools, its permission mode, whether its model is local). It returns
+  nothing (the task continues) or a `Takeover { profile, brief }`; that names nothing a takeover
+  could widen, and a profile that is not one of the user's own or a built-in one is refused with
+  a notice. The default hook, used when the user bound a profile, always takes over as that
+  profile, with a brief of structured fields only (task, profile and counted kinds) and the
+  profile's own instructions as a labelled block.
+- **The takeover.** A running task stops at its next step and the takeover continues it as the
+  next turn; a task that had finished is resumed (detached: its events and report reach the
+  clients, and `await_tasks` does not wait for it). Its tools are narrowed to the profile's list
+  (the intersection, never more), kept with the task so a later resume has the same. Rejections
+  of a task that was taken over never count again.
+- **Not in this stage** (the Consul escalation plan's nodes): the takeover runs the task natively
+  with the profile's tool list and instructions, not under the profile's Ratio harness (worker
+  harnesses as subagents are RH-6); the independent critic of the takeover's result, the caps
+  (per turn, per session, a token cap), the hand-back and question cards, a stable task lineage
+  across a respawn with the same brief, journal replay of counts, the headless `escalation`
+  JSON and the client views. Also deferred: the binding to a user-pinned policy pack (N3); the
+  profile is bound by name only. The once-per-task flag is in memory only, so a daemon restart or
+  a resumed session can take the same task over again (N2 owns persistence). `spawn_agent` offers
+  its `critiques` argument only while escalation is bound.
+
 ### Knowledge agents (implemented)
 
 A finished subagent the root (or the user) keeps as a **knowledge agent** answers questions from

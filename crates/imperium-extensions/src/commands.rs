@@ -6,11 +6,16 @@ use std::path::{Path, PathBuf};
 
 use imperium_api::markdown::front_matter;
 
+/// A slash command found in a `commands/` folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlashCommand {
+    /// The name after the `/`; a subfolder is a prefix (`git:commit`).
     pub name: String,
+    /// The front matter's description; empty when it has none.
     pub description: String,
+    /// The command's Markdown file.
     pub path: PathBuf,
+    /// Where the command came from, such as `user`, `project` or `plugin:<name>`.
     pub origin: String,
 }
 
