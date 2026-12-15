@@ -120,7 +120,7 @@ impl ModelEntry {
     pub(super) fn refuse_local(&self) -> Result<(), HostError> {
         if self.model.local {
             return Err(HostError::unsupported(format!(
-                "the model `{}` runs on this machine's local runtime; local models arrive in                  RH-LOCAL/3",
+                "the model `{}` runs on this machine's local runtime; local models arrive in RH-LOCAL/3",
                 self.name
             )));
         }
@@ -465,6 +465,17 @@ impl Charge {
     }
 
     fn charge(&mut self, usage: &Usage) {
+        self.charge_with(usage, true);
+    }
+
+    /// Charges the usage to the sink only, telling the session nothing: a call that failed
+    /// reports no `ModelCallCompleted` of its own, as the native loop's does not. What a
+    /// gateway charged for it is booked separately.
+    fn charge_quietly(&mut self, usage: &Usage) {
+        self.charge_with(usage, false);
+    }
+
+    fn charge_with(&mut self, usage: &Usage, tell: bool) {
         if self.done {
             return;
         }
@@ -476,6 +487,9 @@ impl Charge {
                 usage,
                 self.started.elapsed(),
             );
+        }
+        if !tell {
+            return;
         }
         let reported = self.reported.take().unwrap_or(imperium_api::Usage {
             prompt_tokens: usage.input_tokens,
@@ -619,7 +633,7 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
             {
                 retried = true;
                 let usage = charged.estimate();
-                charged.charge(&usage);
+                charged.charge_quietly(&usage);
                 *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
                 continue;
             }
@@ -699,7 +713,7 @@ fn settle(
         Ended::Done(Ok(sent)) => settle_reply(sent, charged, req, counts, tx),
         Ended::Done(Err(e)) => {
             let usage = charged.estimate();
-            charged.charge(&usage);
+            charged.charge_quietly(&usage);
             let error = if e.is_usage_limit() {
                 HostError::RateLimited {
                     message: e.to_string(),
@@ -711,9 +725,10 @@ fn settle(
             };
             StreamItem::Failed(error, Some(usage))
         }
+        // Nothing was sent, so nothing is spent.
         Ended::Closed(error) => {
-            let usage = charged.estimate();
-            charged.charge(&usage);
+            let usage = Usage::default();
+            charged.charge_quietly(&usage);
             StreamItem::Failed(
                 HostError::ModelFailed {
                     message: Labelled::plain(error.to_string()),

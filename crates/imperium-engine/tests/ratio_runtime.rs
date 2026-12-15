@@ -259,10 +259,16 @@ fn a_hosted_call_reports_the_runtimes_model_call_completed_once() {
 fn a_charged_conflict_is_booked_and_sent_once_more_without_repeating_deltas() {
     let rt = runtime();
     let client = Gateway::new(1);
+    let mut priced = model("e:m", "m-id", "hosted", false);
+    priced.pricing = Some(imperium_api::Pricing {
+        input_usd_per_mtok: 1_000.0,
+        output_usd_per_mtok: 1_000.0,
+        cached_input_usd_per_mtok: None,
+    });
     let (host, usage, events) = host(
         &rt,
         vec![("hosted", Arc::clone(&client))],
-        vec![("m", model("e:m", "m-id", "hosted", false))],
+        vec![("m", priced)],
     );
     let cancel = CancelToken::new();
     let mut stream = Arc::clone(&host).stream(frame(&scope()), effect(&cancel), request("m"));
@@ -272,13 +278,39 @@ fn a_charged_conflict_is_booked_and_sent_once_more_without_repeating_deltas() {
     assert_eq!(client.calls.load(Ordering::SeqCst), 2, "sent once more");
     assert_eq!(usage.charges().len(), 2, "a charge per attempt");
 
-    let booked = completed(&events)
-        .into_iter()
+    // Two events in all: the gateway's charge for the lost attempt, and the answered one. The
+    // lost attempt adds no estimate of its own, which a priced row would count as money twice.
+    let told = completed(&events);
+    assert_eq!(told.len(), 2, "{told:?}");
+    let charged: Vec<_> = told
+        .iter()
         .filter(|e| {
             matches!(e, SessionEvent::ModelCallCompleted { cost_currency: Some(code), .. } if code == "USD")
         })
-        .count();
-    assert_eq!(booked, 1, "the gateway's charge is booked once");
+        .collect();
+    assert_eq!(charged.len(), 1, "the gateway's charge is booked once");
+    assert!(matches!(
+        charged[0],
+        SessionEvent::ModelCallCompleted { cost_usd: Some(cost), .. } if (*cost - 0.002).abs() < 1e-9
+    ));
+    let priced: Vec<_> = told
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                SessionEvent::ModelCallCompleted {
+                    cost_usd: Some(_),
+                    cost_currency: None,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(
+        priced.len(),
+        1,
+        "only the answered attempt is priced: {told:?}"
+    );
 }
 
 #[test]
@@ -348,8 +380,38 @@ fn a_local_model_is_refused_with_nothing_sent_or_spent() {
     let StreamItem::Failed(HostError::Unsupported { message }, None) = end else {
         panic!("a local model is unsupported here: {end:?}");
     };
-    assert!(message.contains("RH-LOCAL/3"), "{message}");
+    assert_eq!(
+        message,
+        "the model `local` runs on this machine's local runtime; local models arrive in RH-LOCAL/3"
+    );
     assert_eq!(client.calls.load(Ordering::SeqCst), 0);
     assert!(usage.charges().is_empty());
     assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_call_that_could_not_be_opened_is_charged_nothing() {
+    let rt = runtime();
+    let (host, usage, events) = host(
+        &rt,
+        Vec::new(),
+        vec![("m", model("e:m", "m-id", "no-such-kind", false))],
+    );
+    let cancel = CancelToken::new();
+    let mut stream = Arc::clone(&host).stream(frame(&scope()), effect(&cancel), request("m"));
+    let (deltas, end) = drain(&mut stream);
+    assert!(deltas.is_empty());
+    let StreamItem::Failed(HostError::ModelFailed { .. }, Some(spent)) = end else {
+        panic!("a call with no client fails: {end:?}");
+    };
+    assert_eq!(
+        (spent.input_tokens, spent.output_tokens, spent.cost),
+        (0, 0, 0)
+    );
+    assert_eq!(usage.charges().len(), 1);
+    assert_eq!(usage.charges()[0].1, spent);
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "no event for a call never sent"
+    );
 }
