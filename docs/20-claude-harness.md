@@ -70,7 +70,7 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. Allowing is refused for a session this harness did not start. |
 | `answer_questions` | Answers an `ask_user` batch, one string per question. |
 | `stop_session` | Stops a session's work (`session.control` `stop`); it can be messaged again. |
-| `end_session` | Finishes a task: archives a session this connection started (`session.control` `archive`). When it was the last live session in a [temporary environment](14-projects-and-automation.md#temporary-environments) the daemon deletes the environment's record (never its folders); the result says `environment_removed`. |
+| `end_session` | Finishes a task: archives a session this connection started (`session.control` `archive`). When it was the last live session in a [temporary environment](14-projects-and-automation.md#temporary-environments-implemented) the daemon deletes the environment's record (never its folders); the result says `environment_removed`. |
 | `create_environment` | Creates a temporary environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
 | `list_session_files` | Lists a folder of a session this connection started (`session_id`, `root?`, `path?`). |
 | `read_session_file` | Reads a text file of a session this connection started (`session_id`, `path`, `root?`, `max_bytes?`), framed as untrusted. |
@@ -201,7 +201,7 @@ that exist, `temporary: true`). `start_session` with `project_dir` likewise make
 environment unless one already has the folder. A task's environment is not a permanent entry in
 the user's list: call `end_session` when the agent is done, and the daemon deletes the
 environment with its last session (see
-[temporary environments](14-projects-and-automation.md#temporary-environments)).
+[temporary environments](14-projects-and-automation.md#temporary-environments-implemented)).
 
 The harness cannot be counted on to say it is done: Claude Code may kill it the moment the agent
 stops, with a turn still running. So the daemon does the ending. `start_session` sends

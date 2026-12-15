@@ -920,7 +920,9 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
 
-<a id="caller-keys"></a>**The creator of a session answers its requests (implemented, protocol
+### Caller keys
+
+**The creator of a session answers its requests (implemented, protocol
 0.109).** A client that starts a session for an outside agent (the [Claude harness](20-claude-harness.md))
 answers that session's permission requests itself, as a subagent's caller does: it asks for the
 session's caller key with `session.create` `caller_key: true`, and presents it as
