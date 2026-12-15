@@ -462,7 +462,12 @@ impl DaemonState {
         let early_harness = if options.eval.is_some() {
             None
         } else {
-            self.early_harness(&options, settings)?
+            self.early_harness(
+                &options,
+                settings,
+                Some(Path::new(project_dir)),
+                options.environment_id.as_deref(),
+            )?
         };
         let profile_agent = early_harness
             .as_ref()
@@ -944,7 +949,13 @@ impl DaemonState {
         let ratio_harness = match eval.as_ref() {
             Some(eval) => match &eval.harness {
                 Some(spec) => {
-                    let (harness, agent) = self.ratio_harness(eval, spec, settings)?;
+                    let (harness, agent) = self.ratio_harness(
+                        eval,
+                        spec,
+                        settings,
+                        Path::new(project_dir),
+                        options.environment_id.as_deref(),
+                    )?;
                     // A run's model is its `--model`: a profile's own is not applied, and the
                     // run says so.
                     if let Some(agent) = &agent
@@ -969,6 +980,12 @@ impl DaemonState {
                             &self.harness_profiles(),
                             &settings.harness.settings,
                             self.paths.config_dir(),
+                            &self.harness_sources(
+                                Some(Path::new(project_dir)),
+                                settings,
+                                options.environment_id.as_deref(),
+                            ),
+                            &self.settings().harness.offered,
                         )
                         .map_err(|error| {
                             CreateError::Harness(format!("--harness {spec}: {error}"))
@@ -1156,6 +1173,19 @@ impl DaemonState {
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
                 ratio_harness,
+                // The harnesses subagents may run (RatioHost stage 6): `ratio.enabled` and
+                // `harness.offered` as the session has them, the user's own harness settings.
+                subagent_harnesses: Some(Arc::new(crate::harnesses::SubagentRegistry {
+                    config_dir: self.paths.config_dir().to_path_buf(),
+                    enabled: settings.ratio.enabled,
+                    offered: settings.harness.offered.clone(),
+                    settings: self.settings().harness.settings.clone(),
+                    base: eval.as_ref().map_or_else(
+                        || crate::harnesses::HarnessBase::interactive(settings),
+                        |eval| eval.subagent_base(settings),
+                    ),
+                })
+                    as Arc<dyn imperium_engine::ratio::SubagentHarnesses>),
                 // An evaluation session is given no runner (code mode there waits for the
                 // throwaway sandbox); for the rest, a runner exists only when code mode is on or
                 // `auto` and the worker is installed beside the daemon.
@@ -1286,7 +1316,8 @@ impl DaemonState {
         // so a refused selection leaves nothing behind.
         if options.eval.is_none() && options.harness.is_some() {
             let narrowed = self.environment_settings(Some(&env.id)).settings;
-            self.early_harness(&options, &narrowed)?;
+            let project = env.folders.first().map(Path::new);
+            self.early_harness(&options, &narrowed, project, Some(&env.id))?;
         }
         if options.subfolder.is_some() && env.folders.is_empty() {
             return Err(EnvironmentError::Invalid(format!(
@@ -1434,6 +1465,8 @@ impl DaemonState {
         &self,
         options: &SessionOptions,
         settings: &imperium_config::Settings,
+        project: Option<&Path>,
+        environment_id: Option<&str>,
     ) -> Result<Option<EarlyHarness>, CreateError> {
         let recorded = options.resume_id.as_ref().and_then(|id| {
             let text = std::fs::read_to_string(self.meta_path(id)).ok()?;
@@ -1454,7 +1487,7 @@ impl DaemonState {
             },
             (None, None) => return Ok(None),
         };
-        let choice = self.select_harness(&spec, settings);
+        let choice = self.select_harness(&spec, settings, project, environment_id);
         if options.harness.is_some()
             && let Err(error) = &choice
         {
@@ -1542,6 +1575,8 @@ impl DaemonState {
         eval: &crate::eval::Prepared,
         spec: &str,
         settings: &imperium_config::Settings,
+        project: &Path,
+        environment_id: Option<&str>,
     ) -> Result<
         (
             Option<Arc<imperium_engine::ratio::Harness>>,
@@ -1554,6 +1589,8 @@ impl DaemonState {
             &self.harness_profiles(),
             &settings.harness.settings,
             self.paths.config_dir(),
+            &self.harness_sources(Some(project), settings, environment_id),
+            &self.settings().harness.offered,
         )
         .map_err(|error| CreateError::Harness(format!("--harness {spec}: {error}")))?;
         if matches!(choice, crate::harnesses::Choice::Ratio(_)) && !settings.ratio.enabled {

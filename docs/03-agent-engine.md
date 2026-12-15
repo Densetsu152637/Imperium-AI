@@ -1505,6 +1505,19 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   program. `user:<name>` is `<config>/harnesses/<name>/` when that folder exists, which replaces
   the shipped package whole; one registry serves every `user:` package, so a package loaded by
   path or from your folder can import another `user:` package.
+- **Plugins' and projects' packages (RatioHost stage 9).** `plugin:<plugin>/<name>` is
+  `harnesses/<name>/` of a plugin that is enabled and, as it carries harnesses, approved through
+  the load-time gate ([06](06-extensibility.md#compatibility-with-existing-formats)): a plugin
+  with a non-empty `harnesses/` folder counts as code-running, so it is withheld until approved
+  and withheld again when any of its files change (the gate pins the whole folder by content
+  hash). Plugins of the user's own `extensions.plugin_dirs` skip the gate, as their hooks do.
+  The plugin's name must be one identifier (letters, digits, `_`), or its packages do not load.
+  `project:<name>` is `.imperium/harnesses/<name>/` of the session's project folder, and only
+  when that folder is in `ratio.trusted_projects` of your own config (an environment's file
+  cannot set it, and `config.set` of it is yours alone). Neither source is reached by a bare
+  name. A plugin's package imports only its own plugin's packages and a project's only the
+  project's (Ratio's trust rule). A link at the package, its `harnesses` folder or the folder
+  above it refuses the load.
 - **An entry that cannot run.** Ratio finds an entry by module path and name only, so a
   package whose `@turn` entry has the module path and name of an item in a package it imports
   would start that package's code instead. Such a package is refused when selected (and
@@ -1586,6 +1599,7 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).
   `imperium harness list | check | test` call them. None installs, edits or deletes a package.
+  They, and the prompt preview, pass no project, so a `project:` harness reports "not trusted" there.
 - **`--print-prompt --harness`** prints, without calling a model, the main conversation's system
   prompt as the entry sees it (the engine's assembled prompt followed by the entry's
   `system_append`, or its `system` for a `std` or `user` package), the offered tools, and under
@@ -1713,6 +1727,89 @@ model's own call id.
   answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
   by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it
   (Aedile) cannot run yet.
+
+## Subagents on a Ratio harness (implemented in part)
+
+RatioHost stage 6. A subagent's task can be handed to a Ratio harness instead of the native
+loop, whatever the root agent runs.
+
+- **Naming one.** `spawn_agent` takes `harness`, a package name (`std:default`, `user:aedile`;
+  a `ratio:` prefix is accepted, `native` is the native loop). An agent file's `harness:
+  ratio:<package>` applies when the file is spawned with `agent`; giving `harness` as well for
+  such a file is refused. `harness` cannot be combined with `single_call` or `knowledge`.
+- **What may be named.** The daemon's registry decides before anything starts, and a refusal is
+  the `spawn_agent` call's error ([06](06-extensibility.md#named-agents-implemented)):
+  `ratio.enabled` must be on; a model names only a package `harness.offered` lists (`std:*` by
+  default), never a file; the user's own agent file and a built-in profile name any package; a
+  project's, a plugin's or a workflow pack's agent file names only an offered package, and its
+  `harness_settings` are ignored with a notice. `plugin:` and `project:` packages are refused
+  whoever names them until the plugin approval gate and `ratio.trusted_projects` arrive
+  (stage 9). A session started without the registry (none today) runs no subagent harness.
+- **The entry.** The package's `@task` entry runs with Ratio's `TaskInput`: `brief` (labelled
+  as the delegating conversation is), `title`, `follow_up` (false on the first turn) and
+  `profile.name` (the agent file it runs as). Ratio v0.7.0 gives a host no way to build an enum
+  value, so `access` is left out and reads as none; a subagent's write authority is its frame's
+  and its folders', never that field. A package with only a `@turn` entry runs it with the brief
+  as the message. The `Report` is the subagent's report: `ok` only when the harness says so,
+  and a `question` follows the text (the dispatcher reads it in the report; it is not raised to
+  the user yet). Follow-ups (`resume_agent`, queued messages) run the entry again with
+  `follow_up` true. A harness subagent is never kept as a knowledge agent (`keep_as_knowledge`
+  and `session.agent_knowledge` refuse it), since a knowledge agent's questions run the native
+  loop.
+- **Never wider than its parent.** The subagent's session scope is the meet, in every dimension
+  Ratio attenuates, of its own authority (the permission mode, its tools after its agent file,
+  whether anyone attends, the run's caps) and its parent's: the scope of the harness frame
+  whose `spawn_agent` call started it, from Imperium's own record of that frame, or, for a
+  native parent, the delegating agent's mode, tools and attendance with the caps of the
+  session's harness. Its frame is one deeper than the parent's, it never writes memory, and a
+  parent at its depth limit starts none. A frame narrowed in its tool set cannot call
+  `spawn_agent` at all ([tool calls](#ratio-harness-tool-calls-implemented-in-part)); one
+  narrowed only in its budget, `sees`, location, attendance, depth, width or heap can, and the
+  meet above applies there (an unattended frame starts an unattended subagent). A resumed run
+  (`resume_agent`) is also within the authority of whoever resumes it: its parent for that run
+  is the meet of the authority it was started with and the resuming frame's (or agent's), so a
+  local-only or unattended frame resumes it local-only or unattended. A harness frame cannot
+  `queue_agent` or `steer_agent` into a running harness subagent whose run is wider than the
+  frame in any dimension (Ratio's `check_within`); the call is refused and nothing is sent. Its calls go
+  through its own agent's path like any harness call, so the session's rules, mode, floor,
+  hooks and approvals apply too.
+- **Its budget is carved from the frame.** A harness subagent's run (its turns until it
+  reports) is charged to the frame of the call that started or resumed it: `spawn_agent` or
+  `resume_agent` from a harness frame; a native caller's or the user's run is charged to no
+  frame. Each turn holds, on that frame's Ratio ledger (and its ancestors'), its carve of
+  tokens, cost and model calls: what is left of `spawn_agent`'s `budget` (`tokens`,
+  `cost_usd`, `model_calls`, for the subagent's whole life) within what the frame has left, or
+  without one a share of what the frame has left, 1 / min(the frame's width, 4). The turn runs capped
+  at its carve, and when it ends the frame is charged what it spent and given back the rest (a
+  turn dropped before it ended is charged all it held). So a frame's children together never
+  spend more than its cap, several run at once, and the frame keeps budget for its own calls.
+  Nothing is held when no carved kind is capped on the frame's path, so a run charged to a
+  closed uncapped frame goes on; a capped frame that closed refuses a further turn (resume the
+  subagent from a running frame). `spawn_agent` is refused when its `budget` asks for more
+  than the frame has left, or the frame has too little left for a share. Queued messages run
+  in the same run, charged to its frame. The other kinds (steps, wall clock, tool calls) are
+  the meet of the caps, not carved. A native parent has no frame ledger: its subagent's caps
+  are its own budget and the meet with the run's caps, which the session's budget gate
+  enforces on every call.
+- **Running it.** The subagent's model is routed as any subagent's; a harness needs a model at
+  an endpoint of its own (a local-runtime model fails the task, as for the root). It is not
+  retried on a stronger model: its harness decides how to retry. Its store and keys are fresh
+  and kept in memory, so its state is not resumed after a restart, and a harness subagent is
+  then not resumable (it is never resumed on the native loop instead). `AgentSummary.harness`
+  names the package it runs.
+- **Cancelling.** `session.agent_cancel` (`Session::cancel_agent`) cancels a harness subagent
+  from its start until it reports: one cancellation token lasts its whole run. During a turn its
+  evaluation stops (a tool call in flight finishes first, as in the native loop) and it reports
+  `Cancelled while the harness <name> ran.`; before its first turn, or between queued turns
+  with messages still waiting, it takes no further turn and reports `Cancelled before the
+  harness <name> ran.`. Dropping its
+  turn (the session closing) cancels it too, and its entry goes when its run does, however it
+  ends.
+- **Not yet.** `spawn_agent`'s `prompt` and `workflow` fields, a worker's `Question`
+  reaching the dispatcher, and the headless
+  twins of writer subagents. Aedile, Apparitor and Quaestor are built on `model.loop`, which
+  Ratio v0.7.0 answers `Unsupported`; they run unchanged as subagents once the pin moves to the
+  Ratio release that has it.
 
 ## Running evals through the harness (implemented)
 
