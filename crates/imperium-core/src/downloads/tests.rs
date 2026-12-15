@@ -164,3 +164,147 @@ fn only_recorded_files_inside_the_download_folder_are_removable() {
         );
     }
 }
+
+fn summary(repo: &str, chat: bool, gated: bool) -> imperium_local::hf::ModelSummary {
+    imperium_local::hf::ModelSummary {
+        repo: repo.into(),
+        author: "a".into(),
+        downloads: 7,
+        likes: 1,
+        gated,
+        updated: None,
+        task: None,
+        tags: Vec::new(),
+        parameters: Some(8),
+        chat,
+    }
+}
+
+#[test]
+fn a_need_is_chat_unless_named_and_must_be_one_a_search_serves() {
+    use super::catalog::parse_need;
+    assert_eq!(parse_need(None).unwrap(), Need::Local);
+    assert_eq!(parse_need(Some("chat")).unwrap(), Need::Local);
+    assert_eq!(parse_need(Some("coding")).unwrap(), Need::Code);
+    assert_eq!(parse_need(Some("image")).unwrap(), Need::Vision);
+    for refused in ["context", "bogus"] {
+        let error = parse_need(Some(refused)).unwrap_err();
+        assert_eq!(error.code, codes::INVALID_PARAMS);
+        assert_eq!(
+            error.message,
+            format!("need must be chat, code, vision or tools, not {refused:?}")
+        );
+    }
+}
+
+#[test]
+fn the_search_for_a_need_asks_the_hub_for_gguf_text_models() {
+    use super::catalog::recommend_search;
+    let code = recommend_search(Need::Code);
+    assert_eq!(code.query.as_deref(), Some("coder"));
+    assert_eq!(code.task.as_deref(), Some("text-generation"));
+    assert_eq!(
+        (code.library, code.limit),
+        (Weights::Gguf, RECOMMEND_SEARCH)
+    );
+    let vision = recommend_search(Need::Vision);
+    assert_eq!(vision.query, None);
+    assert_eq!(vision.task.as_deref(), Some("image-text-to-text"));
+    assert_eq!(
+        recommend_search(Need::Tools).task.as_deref(),
+        Some("text-generation")
+    );
+}
+
+#[test]
+fn search_results_join_the_candidates_when_they_chat_and_can_be_downloaded() {
+    use super::catalog::add_found;
+    let curated = |repo: &str| Ranked {
+        experts: None,
+        repo: repo.into(),
+        source: Source::Curated,
+        parameters: None,
+        updated: None,
+        downloads: 0,
+        mmproj: false,
+        files: Vec::new(),
+        kv: None,
+        gated: false,
+    };
+    let found = || {
+        vec![
+            summary("o/Known", true, false),
+            summary("o/plain", false, false),
+            summary("o/locked", true, true),
+            summary("o/new", true, false),
+        ]
+    };
+    let (mut wanted, mut skipped) = (vec![curated("o/known")], Vec::new());
+    add_found(&mut wanted, &mut skipped, found(), Need::Vision, false);
+    let repos: Vec<_> = wanted.iter().map(|w| w.repo.as_str()).collect();
+    assert_eq!(
+        repos,
+        ["o/known", "o/new"],
+        "a duplicate, a non-chat model and a gated one drop"
+    );
+    assert!(wanted[1].mmproj && wanted[1].source == Source::Search);
+    assert_eq!(wanted[1].downloads, 7);
+    assert_eq!(
+        skipped,
+        [format!(
+            "o/locked: gated; store a Hugging Face token with `imperium secret set {}` to consider it",
+            imperium_local::hf::TOKEN_SECRET
+        )]
+    );
+    let (mut wanted, mut skipped) = (Vec::new(), Vec::new());
+    add_found(&mut wanted, &mut skipped, found(), Need::Local, true);
+    assert_eq!(wanted.len(), 3);
+    assert!(wanted[1].gated && !wanted[1].mmproj && skipped.is_empty());
+    let many = (0..30)
+        .map(|n| summary(&format!("o/m{n}"), true, false))
+        .collect();
+    let mut wanted = Vec::new();
+    add_found(&mut wanted, &mut Vec::new(), many, Need::Local, true);
+    assert_eq!(wanted.len(), RECOMMEND_LISTINGS);
+}
+
+#[test]
+fn a_variant_without_a_readable_layout_says_so_and_is_judged_on_its_size() {
+    use super::catalog::{Layouts, variant_row};
+    let variant = imperium_local::hf::Variant {
+        name: "Q4_K_M".into(),
+        weights: Weights::Gguf,
+        files: vec![RepoFile {
+            path: "m-Q4_K_M.gguf".into(),
+            size: 2 * GIB,
+            sha256: None,
+        }],
+    };
+    let budget = imperium_local::planner::Budget {
+        vram_bytes: 24 * GIB,
+        ram_bytes: 32 * GIB,
+        unified: false,
+    };
+    let none = Layouts {
+        gguf: None,
+        gguf_experts: None,
+        safetensors: None,
+    };
+    let row = variant_row(&variant, "o/m", budget, &none);
+    assert_eq!(
+        (row.name.as_str(), row.runtime.as_str(), row.size_bytes),
+        ("Q4_K_M", "llamacpp", 2 * GIB)
+    );
+    assert_eq!(row.files, ["m-Q4_K_M.gguf"]);
+    assert_eq!(row.fit, crate::local::fit(2 * GIB, Weights::Gguf, budget));
+    assert_eq!(row.kv_bytes, None);
+    assert!(row.kv_reason.is_some());
+    assert_eq!((row.context_trained, row.cpu_moe_layers), (None, None));
+    let broken = Layouts {
+        gguf: Some((Err("no header".into()), Some(32768))),
+        ..none
+    };
+    let row = variant_row(&variant, "o/m", budget, &broken);
+    assert_eq!(row.kv_reason.as_deref(), Some("no header"));
+    assert_eq!(row.context_trained, Some(32768));
+}
