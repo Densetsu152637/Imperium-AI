@@ -9,6 +9,7 @@ use imperium_models::{Completion, ModelError};
 
 use super::run::TurnRun;
 use super::*;
+use crate::runtime::CallTicket;
 
 /// What a model call returned.
 pub(super) type ModelResult = Result<Completion, ModelError>;
@@ -95,15 +96,14 @@ impl Agent {
         // calls, `await_tasks`, and usage-limit pauses run without one. The model is
         // loaded here if needed.
         let prompt_tokens = self.prompt_estimate(&run.tool_texts);
-        let (client, lease) = match self.client(&run.holder, prompt_tokens, uncapped).await {
-            Ok(taken) => taken,
+        let ticket = match self.client(&run.holder, prompt_tokens, uncapped).await {
+            Ok(ticket) => ticket,
             Err(message) => return ControlFlow::Break(self.fail_turn(message, run.total)),
         };
-        let queue_wait = lease.as_ref().map(|lease| lease.waited);
-        let streaming = self
-            .stream_request(&client, lease.as_ref(), &run.tools)
-            .await;
-        drop(lease);
+        let queue_wait = ticket.queue_wait();
+        let streaming = self.stream_request(&ticket, &run.tools).await;
+        let client = ticket.client.clone();
+        drop(ticket);
         // Thinking that no reply text followed (the call went on to tool calls, failed
         // or was cut off) ends with the call.
         if let Some(since) = streaming.thinking_since {
@@ -141,12 +141,7 @@ impl Agent {
     /// Streams the request, emitting the model's reasoning and reply as they arrive. The
     /// request is cancelled when the user stops the session (it is sent again on resume) or,
     /// for a pausable subagent, steers the root.
-    async fn stream_request(
-        &mut self,
-        client: &Arc<dyn ChatClient>,
-        lease: Option<&LocalLease>,
-        tools: &[ToolSpec],
-    ) -> Streaming {
+    async fn stream_request(&mut self, ticket: &CallTicket, tools: &[ToolSpec]) -> Streaming {
         // A variant's edits of the root's tools: what the model reads is renamed and
         // redescribed; the engine's own messages and list keep the engine's names.
         let shown_tools = self.shown_tools(tools);
@@ -155,8 +150,8 @@ impl Agent {
             model: &self.model.model,
             messages: shown_messages.as_deref().unwrap_or(&self.messages),
             tools: shown_tools.as_deref().unwrap_or(tools),
-            slot: lease.and_then(|lease| lease.slot),
-            max_tokens: lease.and_then(|lease| lease.max_tokens),
+            slot: ticket.slot(),
+            max_tokens: ticket.max_tokens(),
             effort: self.call_effort(),
         };
         let capped = request.max_tokens.is_some();
@@ -192,7 +187,7 @@ impl Agent {
         };
         let mut stop = self.shared.controls.stop_signal();
         let streamed = tokio::select! {
-            result = client.stream_deltas(request, &mut on_delta) => Streamed::Done(result),
+            result = ticket.client.stream_deltas(request, &mut on_delta) => Streamed::Done(result),
             () = maybe_signalled(self.pause.as_mut()) => Streamed::Paused,
             Ok(_) = stop.wait_for(|stopped| *stopped) => Streamed::Stopped,
         };
