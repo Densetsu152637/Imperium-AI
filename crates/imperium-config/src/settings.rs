@@ -78,8 +78,15 @@ expose = []
 personality = "marcus_aurelius"
 
 [agents]
-# Model calls an agent may make in one turn before it stops.
-max_steps = 50
+# Model calls an agent may make in one turn before it stops; 0 is no cap.
+max_steps = 0
+# Watch each turn for an agent going round in circles: the first detection tells it to change
+# approach, the second ends the turn.
+loop_detection = true
+# How many times the same call (with the same result), cycle of calls, or reply must repeat.
+loop_repeat_limit = 3
+# How many recent calls the same-call check looks at.
+loop_window = 12
 # Sessions active within this many days continue after the daemon restarts.
 resume_days = 7
 
@@ -2755,7 +2762,11 @@ pub struct DaemonSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentSettings {
+    /// Model calls one turn may make; 0 is no cap.
     pub max_steps: u32,
+    pub loop_detection: bool,
+    pub loop_repeat_limit: u32,
+    pub loop_window: u32,
     pub resume_days: u64,
 }
 
