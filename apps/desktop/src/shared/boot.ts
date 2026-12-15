@@ -2,8 +2,10 @@
 // rendered, and the theme it (and each window's native background) uses before the saved
 // settings are read.
 
+import { cell } from "./cell.ts";
+
 /** `--bg` of each theme (packages/ui styles/tokens.css); also the native window backgrounds (main.rs). */
-export const BOOT_BACKGROUND = { dark: "#0b0c0e", light: "#f4f5f7" } as const;
+export const BOOT_BACKGROUND = { dark: "#070d1c", light: "#edf1f8" } as const;
 
 /** localStorage key holding the last theme, read by public/boot.js (linked from index.html). */
 export const THEME_KEY = "imperium.theme";
@@ -48,28 +50,30 @@ export interface SplashTimers {
  */
 export function startSplash(parts: SplashParts, timers: SplashTimers, fallbackMs = FALLBACK_MS): () => void {
   let done = false;
-  let fallback: unknown;
+  const fallback = cell<unknown>(undefined);
   const dismiss = (): void => {
     if (done) return;
     done = true;
-    timers.cancel(fallback);
+    timers.cancel(fallback.get());
     parts.busy?.removeAttribute("aria-busy");
     const splash = parts.splash;
     if (!splash) return;
     splash.dataset.state = "leaving";
     timers.after(FADE_MS, () => splash.remove());
   };
-  fallback = timers.after(fallbackMs, dismiss);
+  fallback.set(timers.after(fallbackMs, dismiss));
   return dismiss;
 }
 
-let dismissSplash: (() => void) | null = null;
+const dismissSplash = cell<(() => void) | null>(null);
 
 /** Arms the real loading screen; call first thing in the entry module. */
 export function armSplash(): void {
-  dismissSplash = startSplash(
-    { splash: document.getElementById("boot") as HTMLElement | null, busy: document.body },
-    { after: (ms, run) => setTimeout(run, ms), cancel: (handle) => clearTimeout(handle as number) },
+  dismissSplash.set(
+    startSplash(
+      { splash: document.getElementById("boot") as HTMLElement | null, busy: document.body },
+      { after: (ms, run) => setTimeout(run, ms), cancel: (handle) => clearTimeout(handle as number) },
+    ),
   );
 }
 
@@ -80,7 +84,7 @@ export function afterPaint(dismiss: () => void, frame: (run: () => void) => void
 
 /** The panels have rendered: fade the loading screen out (after the next paint). */
 export function splashDone(): void {
-  const dismiss = dismissSplash;
+  const dismiss = dismissSplash.get();
   if (!dismiss) return;
   if (typeof requestAnimationFrame === "function") afterPaint(dismiss, (run) => requestAnimationFrame(run));
   else dismiss();

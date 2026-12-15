@@ -5,7 +5,7 @@
 set -euo pipefail
 
 gate="$(cd "$(dirname "$0")" && pwd)/gate.sh"
-heavy='rust deny script-worker limits limits-dbus confine-24 sandbox-noble web python python-cas harnesses presence-e2e server'
+heavy='rust deny script-worker limits limits-dbus confine-24 sandbox-noble web python python-cas harnesses presence-e2e server remote-proto-fuzz'
 
 # needs code docs_only base_green heavy-result [job=result...]: a needs object with every heavy job
 # at heavy-result, every component present, presence true, and the overrides applied.
@@ -14,7 +14,7 @@ needs() {
   shift 4
   json="$(jq -n --arg code "$code" --arg d "$docs_only" --arg b "$base_green" '{
     detect: {result: "success", outputs: {rust: "true", web: "true", python: "true",
-      python_cas: "true", harnesses: "true", presence: "true", server: "true", code: $code, docs_only: $d,
+      python_cas: "true", harnesses: "true", presence: "true", server: "true", remote_proto: "true", code: $code, docs_only: $d,
       base_green: $b}},
     docs: {result: "success", outputs: {}}, workflows: {result: "success", outputs: {}},
     source: {result: "success", outputs: {}}}')"
@@ -36,7 +36,7 @@ needs() {
 expect() {
   local what="$1" want="$2" got
   shift 2
-  if NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
+  if OS_FAMILIES="${OS_FAMILIES:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: got $got, expected $want" >&2
     exit 1
@@ -56,6 +56,11 @@ expect "code, no CAS sidecar skips python-cas" pass true false false success \
 expect "code, no server change skips the server job" pass true false false success \
   server=skipped output:server=false
 expect "code, the server job ran without a server change" fail true false false success output:server=false
+expect "code, no relay protocol change skips the fuzz job" pass true false false success \
+  remote-proto-fuzz=skipped output:remote_proto=false
+expect "code, the fuzz job ran without a relay protocol change" fail true false false success \
+  output:remote_proto=false
+expect "code, the fuzz job failed" fail true false false success remote-proto-fuzz=failure
 expect "fast path, everything heavy skipped" pass false true true skipped
 expect "fast path, a heavy job ran anyway" fail false true true skipped rust=success
 expect "code=false without docs_only" fail false false true skipped
@@ -68,6 +73,19 @@ expect "an unknown job skipped off the fast path" fail true false false success 
 expect "an unknown job skipped on the fast path" pass false true true skipped extra=skipped
 expect "an unknown job failed on the fast path" fail false true true skipped extra=failure
 expect "an unknown job passed" pass true false false success extra=success
+
+# A pull request into experimental: the OS-specific families are judged by gate-any-os.sh (tested in
+# test-gate-any-os.sh) and are not in the gate's needs, so gate.sh must neither check nor miss them;
+# every OS-independent job still has to pass.
+fam='rust script-worker limits python-cas presence-e2e'
+OS_FAMILIES="$fam" expect "experimental PR, every job passed" pass true false false success
+OS_FAMILIES="$fam" expect "experimental PR, an OS family job failed (judged elsewhere)" pass true false false success rust=failure
+OS_FAMILIES="$fam" expect "experimental PR, an OS-independent job failed" fail true false false success web=failure
+OS_FAMILIES="$fam" expect "experimental PR, deny failed" fail true false false success deny=failure
+OS_FAMILIES="$fam" expect "experimental PR, an OS-independent job skipped" fail true false false success server=skipped
+OS_FAMILIES="$fam" expect "experimental PR, docs failed" fail true false false success docs=failure
+OS_FAMILIES="$fam" expect "experimental PR, fast path" pass false true true skipped
+expect "main PR, an OS family job failed" fail true false false success limits=failure
 
 # gate.sh's list of build and test jobs matches ci.yml: every job whose `if:` asks for
 # needs.detect.outputs.code == 'true' is listed, with the other detect output its `if:` asks for.

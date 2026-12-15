@@ -9,9 +9,9 @@ updates.
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
 | `ci.yml`            | Pull requests, pushes to `main` and `experimental`, merge queue | Required checks; single gate job `CI gate` |
-| `build.yml`         | Called by release workflows only                     | Builds desktop bundles and CLI archives       |
+| `build.yml`         | Called by release workflows and `bundle-check.yml` only | Builds desktop bundles and CLI archives (all OSes, or the ones its `os` input names) |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
-| `experimental.yml`  | Pushes to `experimental`, manual run on it           | Experimental-channel GitHub pre-release       |
+| `experimental.yml`  | Pushes to `experimental` that change more than Markdown under `docs/`, manual run on it | Experimental-channel GitHub pre-release, each OS published on its own |
 | `presence-e2e.yml`  | Called by `ci.yml` when plugin approval changes, manual run | Plugin approval end to end with the OS presence check |
 | `advisories.yml`    | Weekly, manual run, pull requests that change it | `cargo deny check advisories` over the whole lock file, and an issue for each new GitHub security advisory on a Monty crate |
 | `github-live.yml`   | Pushes to `experimental`, weekly, manual run, same-repository pull requests that change it | Read-only check of the GitHub client against the real API (informational) |
@@ -78,6 +78,54 @@ tests code must gate on `needs.detect.outputs.code == 'true'` and be added to th
 `gate.sh` with the `detect` output that says its code exists: `test-gate.sh` reads each one-line
 `if:` of `ci.yml` that asks for `code == 'true'` and fails, naming the job, when the two differ.
 
+**One OS leg suffices on a pull request into `experimental`** (owner decision 2026-12-15; the
+experimental line iterates faster). Merging `experimental` into `main`, pushes (to `main` and
+`experimental`) and the merge queue need every leg of every OS green, as before. The OS-specific job
+families are `rust`, `script-worker`, `limits`, `python-cas` and `presence-e2e`; every other job
+(`docs`, `web`, `python`, `deny`, `workflows`, `harnesses`, `server`, ...) is OS-independent and must
+pass on every event.
+
+`needs:` waits for every leg of a matrix job, so a stuck macOS runner would hold a gate that needs
+`rust`. Two gate jobs therefore exist, exclusive by their `if:`, and **they have different names**:
+
+| Event | `CI gate` (`gate`) | `CI gate (experimental)` (`gate-any-os`) |
+| ----- | ------------------ | ---------------------------------------- |
+| Pull request into `experimental` | skipped | runs |
+| Everything else (pull request into `main`, push, merge queue) | runs: needs every job, every leg (`scripts/ci/gate.sh`) | skipped |
+
+The names differ on purpose. Branch protection on `main` requires `CI gate`; GitHub counts a skipped
+job as success, so a skipped twin of the same name would satisfy the requirement before the real
+gate (which waits for every leg, macOS included) has a check run at all. The only check called
+`CI gate` is the full gate, which is never skipped on `main`-base events. `experimental` has no
+protection, and nothing requires `CI gate (experimental)`; tooling that watches an
+experimental-base pull request reads that name (and ignores the skipped `CI gate`). `base-green.sh`
+reads both names and ignores skipped runs.
+
+`gate-any-os` needs only the OS-independent jobs (checked by `gate.sh` with `OS_FAMILIES` naming the
+families to leave out) and then runs `scripts/ci/gate-any-os.sh`, which polls this run's job list
+through the API (`actions: read`, the workflow's own read-only `GITHUB_TOKEN`) every 30 seconds. A
+family passes the moment one of its legs succeeds, and the slower or stuck legs are not waited for:
+they keep running and report as information. A family fails when all its legs have finished and none
+succeeded; the job's 130-minute timeout bounds a family that never gets a green leg. Only like-for-like
+legs (the same test on different OSes) form a family: `rust`, `script-worker`, `limits`, `python-cas`
+and the presence headless probes. The Linux-only presence end-to-end test (`presence e2e (linux)`, 120
+minutes) is not a leg of that family but a required job that must succeed. `scripts/ci/test-gate-any-os.sh`
+(no network, no `jq`) and the `OS_FAMILIES` cases of `test-gate.sh` check both halves.
+
+### Stability markers (`stable-markers` job)
+
+After a push to `experimental` (never a pull request, never a fork, always a GitHub-hosted runner), the
+`stable-markers` job of `ci.yml` runs `scripts/ci/stable-markers.sh`. For each OS (`windows`, `linux`,
+`macos`) whose legs all passed for that commit it moves the lightweight tag
+`experimental-stable-<os>` to the commit (a forced `PATCH` of `git/refs/tags/...`, a `POST` when the
+tag is missing), and only forward: the commit a marker holds must be an ancestor of the new one (the compare API says `ahead` or `identical`), so rerunning an old run cannot move it back. An OS that failed or did not run keeps its tag on the last commit that passed, and
+nothing moves while an OS-independent job failed. The run summary has a table per platform: passed,
+failed, not run or not finished, with the commit each tag points at. Only this job holds
+`contents: write`; it is `continue-on-error`, so a tag ruleset that refuses the move shows as an error
+annotation and does not redden the run (this repository has no ruleset). **A client that tracks
+`experimental` should follow the tag of its own OS**, not the branch tip: the tip may be red on
+another platform. The updater does not read the markers yet (a later node).
+
 | Job         | Runs when            | Does                                                          |
 | ----------- | -------------------- | ------------------------------------------------------------- |
 | `docs`      | Always               | markdownlint, relative-link check                             |
@@ -87,8 +135,8 @@ tests code must gate on `needs.detect.outputs.code == 'true'` and be added to th
 | `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch: the probe runs in the worker's AppContainer and checks that it cannot read a user-only file, a labelled file, the CI runner's own test Credential Manager entry or a loopback port, cannot start a second process or break away from its job, and holds no handle it was not given; the labels cover new and renamed files, and a file moved in keeps its old descriptor, so a user-only file moved in stays closed and one moved from a folder open to containers is logged as the residual), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
 | `limits` | `Cargo.toml` exists | The resource-cap probes (`imperium-limits`) on Linux, Windows and macOS, Linux inside a delegated cgroup v2 subtree that `sudo` creates with a hard ceiling of its own (`scripts/ci/limits-cgroup.sh`); then, on Linux, the peak tasks and processes of a workspace build and a headless Chromium session (`scripts/ci/limits-measure.sh`). `MEASURE` lines go to the step summary |
 | `confine (ubuntu-24.04)` | `Cargo.toml` exists | The CAS confinement profile's tests (`imperium-tools --test confine`) on Ubuntu 24.04, where AppArmor may restrict unprivileged user namespaces: the profile must either work or report `Unavailable` with a reason, never run unconfined. The `rust` job runs the same tests with `IMPERIUM_REQUIRE_CONFINE=1` on Ubuntu 22.04 and macOS |
-| `web`       | `package.json` exists | pnpm install (frozen), browsers, lint, typecheck, test, build, then the end-to-end checks in Chromium and WebKit (`apps/desktop/e2e`) |
-| `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked), ruff, pytest              |
+| `web`       | `package.json` exists | pnpm install (frozen), browsers, lint (ESLint from the root, `eslint.config.mjs`: `prefer-const`, `no-var`, `no-param-reassign`, `array-callback-return` and no module-level `let`), typecheck, test, build, then the end-to-end checks in Chromium and WebKit (`apps/desktop/e2e`) |
+| `python`    | `sidecars/media/pyproject.toml` exists | uv sync (locked; the media sidecar, no PyTorch in the default group), ruff, pytest over its stdio protocol with the `fake` pipelines (`scripts/check-python.sh media`) |
 | `python-cas` | `sidecars/cas/pyproject.toml` exists | uv sync (locked, no build), ruff check and format, pytest on Linux, Windows, macOS |
 
 The `web` job's end-to-end checks (`pnpm --filter @imperium/desktop e2e`, run by `scripts/check-web.sh`
@@ -280,7 +328,101 @@ Each channel keeps one release. After a new release is published,
 experimental build replaces the last one, a stable main release replaces every other main
 release, and a main pre-release replaces only the last pre-release (so the stable release the
 main update feed points at stays). Deleting after publishing means the feed never points at
-nothing. Runtime-pack releases are never touched.
+nothing. Runtime-pack releases are never touched. On the experimental channel an older release
+also stays while it holds the newest build of some OS (below).
+
+**Experimental: each OS on its own.** `experimental.yml` builds Linux, Windows and macOS as three
+separate calls of `build.yml` and publishes each OS as soon as its own bundles are built and CI
+has passed it, without waiting for the other OSes: Linux usually lands in 10–18 minutes, Windows
+in 20–26, macOS (Apple silicon only, below) after its single-architecture build.
+
+**CI per OS.** One `CI result (<os>)` job per OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
+read-only, `actions: read`) waits, while the bundles build, for the `CI` workflow run of the same
+push and applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
+
+- A job belongs to the OS its name names (`windows`, `macos`, `ubuntu` or `linux`, as in
+  `rust (windows-latest)` or `presence-e2e / presence e2e (linux)`). A job naming no OS (`docs`,
+  `web`, `deny`, ...) is shared and counts for every OS. Every `CI gate*` job and
+  `stable-markers` are left out: they aggregate other jobs rather than check anything.
+- A job is fine when it finished as success, skipped or neutral (skips come from CI's own change
+  detection, so an OS whose legs were all skipped passes). An OS fails as soon as one of its jobs
+  or a shared job finished any other way (failure, cancelled, timed out, ...).
+- An OS passes when all those jobs finished fine and no more can appear: when the run has
+  finished, or when every job of `ci.yml` (`scripts/ci/ci-expected-jobs.sh` lists them) has been
+  created, since each needs only `detect`. A slow macOS leg therefore holds back neither Windows
+  nor Linux. A finished run with no job for an OS fails it, and an OS still undecided after 150
+  minutes counts as failed. The early pass relies on every job of `ci.yml`, and of the workflows
+  it calls (`presence-e2e.yml`), needing only `detect` or nothing, which
+  `test-experimental-publish.sh` checks; a job list that is empty or lacks `detect` allows no
+  early pass, and the OS waits for the whole run.
+
+An OS that did not pass is not published for that version (the run summary says why), and its
+installs stay on their last good build. The stability markers (`experimental-stable-<os>`, the
+`stable-markers` job on branch `ci/macos-nonblocking-experimental`) should apply this same rule
+by calling `ci-os-verdict.sh`, so a marker and a publish never disagree.
+
+**Creating and joining the release.** The OSes of one version can publish at the same time, and
+a job can be rerun. The job that creates the version's tag (an atomic API call, so exactly one
+does) creates the release: it makes a draft marked as its OS's, uploads its files into it and
+publishes it, so installs never see a half-uploaded release. Every other job waits for the
+published release and uploads into it. Recovery is idempotent
+(`scripts/ci/publish-experimental.sh`):
+
+- If another release of the tag was published first (a takeover, below), the creator deletes its
+  draft and uploads into that release instead of failing.
+- A rerun that finds its own OS's draft (its earlier attempt stopped) uploads into it and
+  publishes it.
+- A tag with no release and no draft for about three minutes (the creator stopped at once), or
+  with only drafts older than 25 minutes (it stopped while uploading), is taken over: the waiter
+  makes its own draft and publishes it. Publishing is first come, first served; a later publisher
+  deletes its draft and uploads into the winner. Pruning deletes leftover drafts once they are
+  older than the same 25 minutes (a younger one may belong to a job still uploading), and every
+  draft of an older version.
+- A failed upload fails the job: nothing after it is uploaded, its draft is not published (a rerun
+  finishes it) and no feed or checksum part is written, so the feed never names a missing file.
+
+**To verify on the first hosted run** (root watches it): this rests on two GitHub behaviours not
+yet observed. First, that publishing a draft (`PATCH draft=false`) is refused while the tag
+already has a published release, so one tag never has two. Second, that `gh api` then prints the
+error code `already_exists` on stderr, which `xgh_publish` (`scripts/ci/experimental-gh.sh`)
+reads. If the second fails, the losing job exits 1 instead of joining; a rerun recovers it by
+uploading into the published release. If the first fails, a race could leave two published
+releases for the tag. Check the run's release list after the first push that publishes several
+OSes at once, or publish two drafts of a scratch tag in a fork.
+
+Each OS uploads its bundles first and only then its two parts, `feed-<os>.json` (its updater
+entries) and `SHA256SUMS-<os>`, so no part names a file that is not there yet. It then rebuilds
+the release's `latest.json`, `SHA256SUMS` and notes from every part present
+(`scripts/ci/experimental-merge.sh`, which also drops a feed entry whose installer is not among
+the release's assets), reading them back until they match: whichever OS writes last reads back
+and corrects a file written from fewer parts. The notes list the OSes the release holds.
+
+`latest.json` keeps the updater's format, one version with an entry per platform, and lists only
+the platforms whose OS has published that version. It cannot point a missing platform at its
+previous build: the feed has one version, so that install would be offered its own build again
+and again. An install following experimental whose platform is not in the newest release's feed
+stays on its build: builds from this change on report it as up to date (the updater's
+`TargetNotFound`/`TargetsNotFound`); older builds report a failed check and retry after an hour,
+until their OS arrives. On main a missing platform stays an error, since a main release must
+carry every platform, and a switch to experimental says the channel has no build for this
+platform. Pruning keeps, besides the new release, the newest release that holds each OS's build
+(`SHA256SUMS-<os>`; a release from before this split holds every OS), so an OS whose build did
+not pass CI keeps its last good build downloadable. It also deletes drafts of an already
+published tag or of an older version, and touches only tags of the form `vX.Y.N-experimental`
+(or the older `vX.Y.N-experimental.M`) (`scripts/ci/experimental-prune-plan.sh`).
+
+Experimental macOS builds are Apple silicon (`aarch64-apple-darwin`) only, which halves the
+slowest build; `release.yml` keeps the universal build for main releases. The experimental feed
+therefore has a `darwin-aarch64` entry and no `darwin-x86_64` one: Intel Macs on the experimental
+channel stay on their last experimental build (switching them to main gets universal builds).
+
+Pushes that change only Markdown under `docs/` (CI's documentation fast path) start no
+experimental build. `scripts/ci/test-experimental-publish.sh` tests the matrix, the CI verdict,
+the job list, the feed merge, pruning and the publisher itself (against a fake GitHub in which
+creating a tag and publishing are atomic: three OSes at once, a creator that loses the publish,
+an own draft, a stale draft and an orphaned tag) on fixtures (`scripts/ci/fixtures/experimental/`)
+in the `prepare` job, before anything publishes. The experimental run itself still runs one at a time (`concurrency:
+experimental`), so a later push waits for the earlier run's publishing to finish.
 
 `X.Y.Z` is the version in `apps/desktop/src-tauri/tauri.conf.json`. Experimental builds keep its
 `X.Y` and use the experimental workflow's run number as the patch, so every experimental build
@@ -352,7 +494,11 @@ number when it is) and asks for confirmation (`update_switch_install`). Nothing 
 quit or by a login check while a switch waits. Once the switch is installed the running build
 carries the new channel's version, the chosen and installed channels match again, and the
 no-downgrade rule resumes. When the chosen channel has no release (or its release has no
-`latest.json`) the status says so. The signature check and the feed handling are the same for a
+`latest.json`) the status says so. When an install follows experimental and the newest release's feed has
+no entry for its platform (that OS has not published the version yet, or an Intel Mac; see
+"Experimental: each OS on its own"), the app stays on its build and reports it as up to date. A
+switch to experimental reports that the channel has no build for this platform, and a main feed
+without the platform stays a failed check. The signature check and the feed handling are the same for a
 switch.
 
 Each release carries `latest.json`, written by `scripts/ci/updater-manifest.sh` from the signed
@@ -372,6 +518,7 @@ Losing the key means installed apps can no longer update, so keep a copy outside
 | Windows x86_64    | `windows-latest`   | MSI, NSIS (`.exe`)             | `imperium-windows-x64.tar.gz`          |
 | Windows arm64     | `windows-11-arm`   | NSIS                           | `imperium-windows-arm64.tar.gz`        |
 | macOS universal   | `macos-latest`     | `.app`, DMG                    | `imperium-macos-universal.tar.gz`      |
+| macOS arm64 (experimental only) | `macos-latest` | `.app`, DMG              | `imperium-macos-arm64.tar.gz`          |
 
 - Each desktop bundle is a complete install: `build-desktop.sh` builds `imperium-core`, the
   `imperium` CLI and code mode's script worker `imperium-script` (which the daemon finds beside
@@ -408,7 +555,13 @@ Losing the key means installed apps can no longer update, so keep a copy outside
   approvals are `dialog-only`.
 - MSI and RPM reject the hyphen in pre-release versions, so pre-release and experimental builds
   ship NSIS on Windows and AppImage and deb on Linux.
-- Every release includes `SHA256SUMS`.
+- Every release includes `SHA256SUMS`. An experimental release also has each OS's `SHA256SUMS-<os>`
+  and `feed-<os>.json`, from which its `SHA256SUMS` and `latest.json` are built.
+- `build.yml` takes `os` (`all`, or a comma-separated list of `linux`, `windows`, `macos`) and
+  `macos_target` (`universal` or `arm64`); the defaults, `all` and `universal`, are what
+  `release.yml` and `bundle-check.yml` build. `scripts/ci/build-matrix.sh` turns them into the
+  matrix. Rust builds are cached per bundle (`Swatinem/rust-cache`, keyed by the bundle id) and
+  the pnpm store by `actions/setup-node`.
 
 ## Runtime packs
 

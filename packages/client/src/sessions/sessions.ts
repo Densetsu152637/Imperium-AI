@@ -248,7 +248,7 @@ export function sessionTitle(session: SessionState): string {
 /** Applies one event to a transcript; returns a new array (inputs are never mutated). `tasks`
  * names subagents in the lines that mention them. */
 function applyToEntries(
-  entries: Entry[],
+  incoming: Entry[],
   { event }: AgentEvent,
   tasks: Record<string, TaskState> = {},
   options: SessionOptions = {},
@@ -256,7 +256,7 @@ function applyToEntries(
   const shown = options.modelName ?? ((model: string) => model);
   // A thinking block still open when its turn ends, fails or pauses, or the next one starts, never got
   // its `thinking_finished` (the daemon died): it is closed with what its own timestamps say.
-  if (["turn_started", "turn_completed", "turn_failed", "paused"].includes(event.type)) entries = closeThinking(entries);
+  const entries = ["turn_started", "turn_completed", "turn_failed", "paused"].includes(event.type) ? closeThinking(incoming) : incoming;
   const next = [...entries];
   const last = next.at(-1);
   switch (event.type) {

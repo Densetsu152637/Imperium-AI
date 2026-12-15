@@ -5,7 +5,11 @@
 # which the `web` job runs) and is skipped with SKIP_E2E=1 where they are not installed.
 set -euo pipefail
 
-for task in lint typecheck test build; do
+# The paradigm lint (eslint.config.mjs) spans every TypeScript and JavaScript package from the
+# workspace root, so it runs once here and not per package.
+pnpm run lint
+
+for task in typecheck test build; do
   pnpm -r --if-present run "$task"
 done
 

@@ -236,6 +236,7 @@ async fn run(options: Options) -> Outcome {
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: match (budget_blocks, remaining_usd) {

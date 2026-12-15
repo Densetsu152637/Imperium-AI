@@ -120,7 +120,7 @@ fn refuse(command: &mut Command, why: Refusal) {
 /// they could not be read. The keys and the reading are shared with the auto-fix git
 /// ([`imperium_github::git::driver_overrides`]).
 fn drivers(dir: &Path) -> Option<Vec<(String, String)>> {
-    let output = base(dir).args(DRIVER_LISTING).output().ok()?;
+    let output = output(base(dir).args(DRIVER_LISTING)).ok()?;
     match output.status.code() {
         Some(0) => driver_overrides(&output.stdout),
         // Nothing matched.
@@ -246,18 +246,54 @@ fn base(dir: &Path) -> Command {
 
 /// Runs `command`, returning its standard output or its error message.
 pub(crate) fn run(command: &mut Command) -> Result<Vec<u8>, String> {
-    let output = command
-        .output()
-        .map_err(|error| format!("could not run git: {error}"))?;
+    let args = args_of(command);
+    let output = output(command).map_err(|error| format!("could not run git: {error}"))?;
     if output.status.success() {
         Ok(output.stdout)
     } else {
-        Err(failure(command, &output.stderr))
+        Err(failure(&args, &output.stderr))
     }
+}
+
+/// Runs `command` to its end and collects its output: in a cap unit of the `internal` class when
+/// the daemon has caps (so a git that grows without bound is stopped, and one a cap stopped is an
+/// error whose text says which cap, never an exit status), else as [`Command::output`] does.
+/// `command` is spent when the unit took it.
+pub(crate) fn output(command: &mut Command) -> std::io::Result<std::process::Output> {
+    match unit(command, None, None) {
+        Some(result) => result,
+        None => command.output(),
+    }
+}
+
+fn unit(
+    command: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Option<std::time::Duration>,
+) -> Option<std::io::Result<std::process::Output>> {
+    imperium_tools::internal::output_in_unit(
+        imperium_tools::CapClass::Internal,
+        command,
+        "git",
+        input,
+        timeout,
+    )
+}
+
+/// What `command` was given, for the text of its failure (kept before a unit takes it).
+fn args_of(command: &Command) -> Vec<String> {
+    command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// Runs `command` with `input` on its standard input.
 pub(crate) fn run_with_input(command: &mut Command, input: Vec<u8>) -> Result<Vec<u8>, String> {
+    let args = args_of(command);
+    if let Some(result) = unit(command, Some(&input), None) {
+        return finish(&args, result);
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .spawn()
@@ -274,7 +310,22 @@ pub(crate) fn run_with_input(command: &mut Command, input: Vec<u8>) -> Result<Ve
     if output.status.success() {
         Ok(output.stdout)
     } else {
-        Err(failure(command, &output.stderr))
+        Err(failure(&args, &output.stderr))
+    }
+}
+
+/// The result of a git run in a unit, as the plain runs report it.
+fn finish(
+    args: &[String],
+    result: std::io::Result<std::process::Output>,
+) -> Result<Vec<u8>, String> {
+    match result {
+        Ok(output) if output.status.success() => Ok(output.stdout),
+        Ok(output) => Err(failure(args, &output.stderr)),
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            Err("git did not finish in time and was stopped".to_string())
+        }
+        Err(error) => Err(format!("could not run git: {error}")),
     }
 }
 
@@ -286,6 +337,11 @@ pub(crate) fn run_until(
     deadline: std::time::Instant,
 ) -> Result<Vec<u8>, String> {
     use std::io::Read;
+    let args = args_of(command);
+    let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    if let Some(result) = unit(command, input.as_deref(), Some(timeout)) {
+        return finish(&args, result);
+    }
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -338,16 +394,12 @@ pub(crate) fn run_until(
     if status.success() {
         Ok(stdout)
     } else {
-        Err(failure(command, &stderr))
+        Err(failure(&args, &stderr))
     }
 }
 
-fn failure(command: &Command, stderr: &[u8]) -> String {
+fn failure(args: &[String], stderr: &[u8]) -> String {
     // The subcommand: the first argument after the `-c` pairs.
-    let args: Vec<String> = command
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
     let sub = args
         .iter()
         .skip(3)

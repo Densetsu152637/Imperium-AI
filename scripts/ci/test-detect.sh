@@ -56,6 +56,7 @@ check_runs() {
   [ "${#pages[@]}" -gt 0 ] || pages+=('{"total_count":0,"check_runs":[]}')
 }
 case "$path" in
+  *"check_name=CI%20gate%20%28experimental%29"*) pages+=('{"total_count":0,"check_runs":[]}') ;;
   *"/compare/"*) pages+=("{\"merge_base_commit\":{\"sha\":\"$mb\"}}") ;;
   *"/commits/$mb/check-runs"*) check_runs "${STUB_OWN:-none}" ;;
   *"/commits/$pr/check-runs"*) check_runs "${STUB_PR:-completed:success}" ;;
@@ -167,6 +168,42 @@ git commit -qm "pin"
 expect "a llama.cpp pin edit" true "$(server "$before")"
 expect "an unreadable base runs the server job" true "$(server deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
 
+# The relay protocol's fuzz job: it needs the crate's fuzz target, and a change must touch the crate,
+# the lockfile, the fuzz script or the workflow.
+remote_proto() {
+  local out
+  out="$(mktemp)"
+  DIFF_BASE="$1" GITHUB_OUTPUT="$out" bash "$detect"
+  sed -n 's/^remote_proto=//p' "$out"
+  rm -f "$out"
+}
+expect "no relay protocol fuzz target" false "$(remote_proto "")"
+mkdir -p crates/imperium-remote-proto/fuzz
+printf '[package]\n' > crates/imperium-remote-proto/fuzz/Cargo.toml
+git add -A
+git commit -qm "fuzz target"
+expect "the fuzz target, no base" true "$(remote_proto "")"
+expect "the fuzz target added" true "$(remote_proto "$(git rev-parse HEAD~1)")"
+before="$(git rev-parse HEAD)"
+printf 'more\n' >> docs/notes.md
+git commit -qam "docs for the fuzz job"
+expect "an unrelated edit skips the fuzz job" false "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+printf 'pub fn more() {}\n' >> crates/imperium-core/src/moved.rs
+git commit -qam "another crate"
+expect "another crate's edit skips the fuzz job" false "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+mkdir -p crates/imperium-remote-proto/src
+printf 'pub fn decode() {}\n' > crates/imperium-remote-proto/src/lib.rs
+git add -A
+git commit -qm "protocol"
+expect "a relay protocol edit" true "$(remote_proto "$before")"
+before="$(git rev-parse HEAD)"
+printf 'y\n' >> Cargo.lock
+git commit -qam "lock again"
+expect "a lockfile edit" true "$(remote_proto "$before")"
+expect "an unreadable base runs the fuzz job" true "$(remote_proto deadbeefdeadbeefdeadbeefdeadbeefdeadbeef)"
+
 # The sidecar outputs: each job runs only when its own sidecar exists.
 output() {
   local out
@@ -234,6 +271,8 @@ STUB_OWN=completed:failure changes "docs only on a base whose own gate failed" t
 STUB_OWN="completed:success completed:failure" changes "docs only on a base with a passed and a failed gate" true pull_request docs/a.md
 STUB_OWN=completed:timed_out changes "docs only on a base whose own gate timed out" true pull_request docs/a.md
 changes "docs only on a base whose pull request passed its gate" false pull_request docs/a.md
+STUB_OWN="completed:success completed:skipped" changes "docs only on a base with a passed gate and the skipped twin of a pull request into experimental" false pull_request docs/a.md
+STUB_OWN=completed:skipped changes "docs only on a base whose only own gate was skipped, its pull request's passed" false pull_request docs/a.md
 STUB_OWN=completed:cancelled changes "docs only on a base whose own gate was cancelled, its pull request's passed" false pull_request docs/a.md
 STUB_OWN=in_progress:null changes "docs only on a base whose own gate runs, its pull request's passed" false pull_request docs/a.md
 STUB_OWN="completed:failure in_progress:null" changes "docs only on a base with a failed and a running gate, its pull request's passed" false pull_request docs/a.md

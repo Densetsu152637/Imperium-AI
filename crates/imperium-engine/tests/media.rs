@@ -124,6 +124,7 @@ async fn agents_generate_images_and_audio() {
             transcription: Some(service("whisper")),
         })))],
         max_steps: 6,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
