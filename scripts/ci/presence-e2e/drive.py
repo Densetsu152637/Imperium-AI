@@ -202,7 +202,8 @@ class Agent:
         return os.waitpid(self.child, os.WNOHANG) == (0, 0)
 
     def _read(self) -> None:
-        """Reads output from the pkttyagent process."""
+        """Reads the agent's terminal output, logging it and answering each
+        Password: prompt with the password."""
         while True:
             try:
                 data = os.read(self.fd, 4096)
@@ -375,7 +376,7 @@ class Driver:
         describe_screen(f"no-element-{int(time.time())}")
         raise Failed(f"no enabled element {selector!r} with text {text!r} to click: {self.page()}")
 
-    def ui_text(self, selector: str) -> str:
+    def ui_text(self, selector: str) -> Optional[str]:
         """Gets the text content of an element matching the selector."""
         return self.js(
             "const el = document.querySelector(arguments[0]); return el ? el.textContent : null;",
@@ -517,7 +518,8 @@ def press(button: Any) -> None:
 
 def answer_pages(answers: List[str], call: Any) -> List[Tuple[str, str, List[str]]]:
     """Answers successive dialog pages with `answers` ("Next", "Approve" or "Cancel"); the pages'
-    titles and texts."""
+    titles and texts. Each result tuple also carries the dialog's button names (the third
+    element)."""
     seen = set()
     pages = []
     for answer in answers:
@@ -569,7 +571,7 @@ class Pending:
     class thread:
         @staticmethod
         def is_alive() -> bool:
-            """Checks if the thread is still alive."""
+            """Always reports alive: this stand-in has no real thread."""
             return True
 
     result = {}
@@ -598,7 +600,7 @@ LIVE_CANDIDATES = [
 ]
 
 
-def git(*args: str, cwd: Optional[str] = None) -> str:
+def git(*args: str, cwd: Optional[Path] = None) -> str:
     """Runs a git command and returns its stdout."""
     done = subprocess.run(
         ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=300, check=False
@@ -856,7 +858,9 @@ def main() -> None:
             set_action_file(True)
 
         def plugins_window() -> None:
-            """Tests the Plugins window's trust UI end-to-end."""
+            """The Plugins window's trust UI, end to end: install, approve (polkit), enable and
+            disable for one environment and for the user, update (withheld until approved
+            again), uninstall and undo. Each step is checked through `imperium plugin list`."""
             nonlocal agent
             env_name = ENV_NAME
             agent = Agent(daemon.pid, PASSWORD, "window")
