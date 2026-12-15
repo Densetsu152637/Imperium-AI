@@ -1101,7 +1101,12 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
             &input,
             workspace.path(),
             &url,
-            &["--context-tokens", "16000", "--subagent-replay", &recordings],
+            &[
+                "--context-tokens",
+                "16000",
+                "--subagent-replay",
+                &recordings,
+            ],
         ))
         .await;
     let out = &outcome.json;
