@@ -823,6 +823,23 @@ pub fn profiles(config_dir: &Path, others: &[AgentDef]) -> (Vec<AgentDef>, Vec<S
     (all, notices)
 }
 
+/// What a session is given to enable escalation (a takeover of a subagent task that keeps being
+/// rejected): the user's binding and the profiles a takeover may run as, which are the user's own
+/// agent files and the built-in ones only, never a project's or a plugin's. `None` when the user
+/// bound nothing, which is the default.
+pub fn escalation(
+    settings: &imperium_config::EscalationSettings,
+    config_dir: &Path,
+) -> Option<imperium_engine::escalation::EscalationConfig> {
+    let binding = imperium_engine::escalation::Binding::from_settings(settings)?;
+    let (profiles, _) = profiles(config_dir, &[]);
+    Some(imperium_engine::escalation::EscalationConfig {
+        binding,
+        profiles,
+        hook: None,
+    })
+}
+
 /// What a profile carries that applies only when a session starts (its `model`, its `tools`
 /// and its body), named for the refusal of a mid-session selection; `None` when it has none.
 pub fn start_only(agent: &AgentDef) -> Option<&'static str> {
@@ -1659,6 +1676,56 @@ mod tests {
         assert!(emperor.diagnostics.is_none(), "{:?}", emperor.diagnostics);
         let consul = listed.iter().find(|l| l.name == "user:consul").unwrap();
         assert!(consul.has_turn && consul.diagnostics.is_none());
+    }
+
+    /// Escalation is unbound by default; bound, a takeover may run as the user's own agent files
+    /// and the built-in profiles and as nothing else.
+    #[test]
+    fn escalation_binds_only_what_the_user_set_and_takes_only_their_own_profiles() {
+        let home = tempfile::tempdir().unwrap();
+        let unbound = imperium_config::EscalationSettings::default();
+        assert!(escalation(&unbound, home.path()).is_none());
+        let agents = home.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("careful.md"),
+            "---
+name: careful
+description: mine
+harness: native
+---
+Take care.
+",
+        )
+        .unwrap();
+        let bound = imperium_config::EscalationSettings {
+            profile: "careful".into(),
+            ..Default::default()
+        };
+        let config = escalation(&bound, home.path()).expect("bound");
+        assert_eq!(config.binding.profile, "careful");
+        assert_eq!(
+            config.binding.kinds,
+            [imperium_protocol::session::RejectionKind::CriticRejected]
+        );
+        assert_eq!(config.binding.threshold, 2);
+        let origins: BTreeMap<&str, &str> = config
+            .profiles
+            .iter()
+            .map(|profile| (profile.name.as_str(), profile.origin.as_str()))
+            .collect();
+        assert_eq!(origins.get("careful"), Some(&"user"));
+        assert_eq!(
+            origins.get("consul"),
+            Some(&imperium_extensions::BUILTIN_ORIGIN)
+        );
+        // Only the user's own files and the built-in profiles: no plugin's or project's.
+        assert!(
+            origins
+                .values()
+                .all(|origin| *origin == "user" || *origin == imperium_extensions::BUILTIN_ORIGIN),
+            "{origins:?}"
+        );
     }
 
     #[test]
