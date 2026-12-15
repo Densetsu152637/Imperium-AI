@@ -63,6 +63,14 @@ pub(crate) fn set(
     } else {
         &params.value
     };
+    // A local model's own setting lives in the app file, which wins over `config.toml` key by
+    // key: written there and applied at once, as the model dialog does.
+    if let Some((id, setting)) = imperium_config::local_model_key(&params.key) {
+        let saved = crate::model_config::set_local_key(state, &id, &setting, value)
+            .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))?;
+        tracing::info!(key = %params.key, "a client changed a local model's setting in the app file");
+        return Ok(local_model_result(&params.key, &id, &setting, saved));
+    }
     crate::onboarding::refuse_disabled_default(state, &params.key, value)?;
     let updated =
         imperium_config::set_user_setting(state.paths(), &params.key, value, std::env::vars())
@@ -85,6 +93,41 @@ pub(crate) fn set(
         overridden: updated.overridden(),
         entry: entry(&updated),
     })
+}
+
+/// What `config.set` reports for a local model's own setting: saved in the app file, in effect
+/// at once (no restart; a loaded model restarts with it when it must).
+fn local_model_result(
+    key: &str,
+    id: &str,
+    setting: &str,
+    saved: serde_json::Value,
+) -> ConfigSetResult {
+    let kind = match &saved {
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::Array(_) => "string_list",
+        _ => "string",
+    };
+    ConfigSetResult {
+        entry: ConfigEntry {
+            key: key.into(),
+            section: "runtime.llamacpp.models".into(),
+            label: format!("{id}: {setting}"),
+            description: format!(
+                "The {setting} setting of local model {id}, saved in models.toml."
+            ),
+            kind: kind.into(),
+            options: Vec::new(),
+            default: serde_json::Value::Null,
+            value: saved,
+            source: "app".into(),
+            restart: false,
+        },
+        restart: false,
+        overridden: false,
+    }
 }
 
 /// `personalities.list`: what `policy.personality` may name, each id as the file that wins.

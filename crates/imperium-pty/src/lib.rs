@@ -19,6 +19,9 @@
 
 #[cfg(unix)]
 mod freeze;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod known_folder;
 mod ring;
 mod spawner;
 #[cfg(target_os = "linux")]
@@ -481,8 +484,7 @@ impl Terminator {
         // environment variable.
         if ours
             && let Some(pid) = pid
-            && let Some(system) =
-                dirs_sys::known_folder(windows_sys::Win32::UI::Shell::FOLDERID_System)
+            && let Some(system) = known_folder::system_dir()
         {
             let _ = Command::new(system.join("taskkill.exe"))
                 .args(["/PID", &pid.to_string(), "/T", "/F"])

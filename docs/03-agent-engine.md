@@ -585,6 +585,19 @@ saved to a file (the output is already capped), and the folders the file calls o
 in load their instruction files after the program, as for direct calls. With the setting off the
 tool list, the prompts and the dispatch are byte for byte what they were.
 
+**Subagents, named agents, forks and reviews.** A subagent is offered `run_script` by the same
+rule for its own model, and its program's callable set is its own tools (its permission profile
+applies). A named agent whose file lists `tools` is offered `run_script` only if the list names
+it, and its program may call only the listed tools. A question's fork (knowledge agents) answers
+with its source's frozen tool list, so it has `run_script` only if the source was offered it and `harness.code_mode` is still on for the model (a list frozen before the setting was turned off, then restored, does not count), and
+its program's calls meet the fork's limits: it can read, search and use the web, nothing else,
+and a call that would ask for approval is refused. An initiative review's launcher does not list
+`run_script`, so it is refused during a review. A command a program starts with
+`run_command(..., background=True)` outlives the program like any background command:
+`command_output` and `command_stop` reach it, and its completion notice arrives at the next
+steering point. A compaction transcript shows the program's call as
+`[called run_script with {...}]` followed by its result.
+
 ## Planning
 
 **Implemented (phase 3):** the `update_plan` tool (a goal and steps with `pending`,
@@ -1294,7 +1307,11 @@ outside the session's folders or one a permission rule guards is reported and no
 
 - **Stop:** `session.control` with `action: "stop"` emits `work_stopped` from the root. The
   root and every subagent (including `delegate_chunks` agents) halt at their next safe point,
-  before their next model call. A tool call in flight finishes first (reads running together in a
+  before their next model call. A permission request waiting for an answer (a code-mode program's too, which
+  otherwise gives up only at its approval budget) is taken back
+  (`permission_withdrawn`, not denied: the model is not told the user refused) and the call
+  waits for the resume, where it is asked again; the session shows as stopped, not asking. A
+  tool call in flight finishes first (reads running together in a
   [parallel run](#parallel-reads-implemented) are dropped and read again in order, with the
   same results). A model request in
   flight is cancelled (a notice says so) and sent again on resume. While halted, an agent
@@ -1532,8 +1549,9 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
   A `--model-alias` to another model of the run's endpoint is priced from that model's own card,
   which holds no prices (the run's `--price-in` and `--price-out` are the run's own model's): its
   calls add no cost to the ledger or to `model_call_completed`, and a cost ceiling refuses it.
-- **Not yet.** `--print-prompt --harness emperor` waits for a Ratio release that finds an entry
-  by package (Emperor is refused until then).
+- **Entries by package.** A package's `@turn` entry is found in its own modules, so Emperor's
+  `main.ratio::turn` runs as Emperor's although the Consul it imports has an item of the same
+  module path and name (Ratio 0.7.0, `Prepared::find_in`).
 - **Read-only methods.** `harnesses.list` (packages with source, hash, whether it runs or is
   replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
   `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).
@@ -1583,9 +1601,12 @@ and what it writes and makes belongs to that frame.
   steers or queues a message to is labelled too, and so is a retry of its task. Every client of
   the daemon's RPC counts as the user, including a mod page holding the loopback token: its
   `session.search` sees labelled chunks as the user's own search does.
-- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
-  the reply text of the main conversation to the client as `text_delta`, and adds the reply to
-  the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past
+- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, with
+  the tools it offers ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)),
+  streams the reply text of the main conversation to the client as `text_delta`, and adds the
+  reply, with the tool calls the model made, to the conversation when it is handed to the
+  program. A conversation with an unanswered tool call refuses the next `model.chat`
+  (`Invalid`). A call that is cut (cancelled, dropped, past
   its deadline, failed) adds nothing. On the main conversation, steering and background notices
   that waited are taken in only once the call's checks have passed.
   Deadlines are request timeouts: a call past its deadline is cut at the deadline.
@@ -1600,9 +1621,68 @@ and what it writes and makes belongs to that frame.
   harness agent has no agent record of its own.
 - **Not yet.** A prompt Imperium would have to render itself (`context.append_user`, and the
   `instructions` of `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render
-  function is in the pin; the conversation is unchanged and no model is called. Tool calls and
-  dispatch on a conversation come with stage 3, and `context.system`, `system_default`,
-  `messages`, `tokens` and `fits` wait for Ratio to give a host a way to build their values.
+  function is in the pin; the conversation is unchanged and no model is called.
+  `context.system`, `system_default`, `messages`, `tokens` and `fits` wait for Ratio to give a
+  host a way to build their values.
+
+## Ratio harness tool calls (implemented in part)
+
+A harness's tool calls are dispatched through the agent whose turn the harness runs, exactly as
+the native loop runs a model's call
+([permissions](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)): the
+program's own calls (`tools.call_tool(name, arguments)` and `tools.mcp_call`) and the calls a
+model made on a conversation (`tools.dispatch`, `tools.dispatch_all`). The turn serves them
+between the harness's steps: each call goes to the agent, which runs it through `run_tool` and
+hands back the text the model would be shown and how the call ended. The call has the same
+`tool_started` and `tool_finished` events and permission requests a model's call has, under the
+model's own call id.
+
+- **The session frame's tools** are the agent's tool universe at that moment (after its profile
+  and a variant's edits). A program's own call to any other tool is refused
+  (`Denied { by: attenuation }`).
+- **Tools offered.** `model.chat` offers the model the specs of the agent's tools that the frame's
+  tool set (from Imperium's record of the frame) allows, met with the call's `tools` argument
+  when it gives one; `model.chat_as` offers none. The reply's tool calls are handed to the
+  program in the model's order, labelled as the reply is, and join the conversation with it,
+  pending until each is answered. A reply with an empty or repeated call id, arguments that are
+  not JSON or more than 1,024 calls fails the call (`ModelFailed`) and joins nothing.
+- **A model's calls.** `tools.dispatch` and `tools.dispatch_all` take only calls pending on the
+  conversation (any other is `Invalid`). Each is run in order, under its own class, and its
+  result is appended to the conversation as a `tool` message paired with the call by id, then
+  returned as a `ToolResult` with its outcome: `ok`, `failed`, `denied { by }` or
+  `blocked { hook }`. A tool the frame narrowed away (in the session's set, not the frame's) is
+  refused before the agent sees it (`attenuation`), and one with labelled arguments too
+  (`secrecy`); in a frame whose tool set is the session's own, a tool outside it goes to the
+  agent, which refuses it as the native loop refuses a model's call to it (a tool the profile
+  removed, an unknown name), while a narrower frame refuses it (`attenuation`). A frame
+  narrower than the session also refuses every tool that is neither a file tool nor a command
+  (`run_script`, subagents, MCP and browser tools), whose own calls it could not check
+  ([05](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)).
+  `tools.refuse` answers a pending call without running it: the model is shown
+  `Not run: <reason>`, the program gets `refused { reason }`.
+- **Outcomes of a program's own call.** One that ran and succeeded returns
+  `{ call_id, name, text }`; one that failed raises `ToolFailed` with the tool's message; one
+  refused before it ran raises `Denied { by }` with the refusal's kind (`rule`, `mode`, `floor`,
+  `user`, `profile`, `hook` for a `tool.before` hook's block, `attenuation`, `secrecy`).
+- **Cancellation** follows Imperium's class table (reads `abort`, web reads remote `abort`,
+  browser tools drained within 120 s, every other tool drained within an hour). A call cancelled
+  while it waits for an approval, or whose deadline or bound passes before it starts, is
+  withdrawn: its request is taken back from the session's broker (the client is sent
+  `permission_withdrawn`), a later answer is refused as expired, and the call never runs; a
+  call the host gave up on before the agent picked it up never starts. A started `abort` call
+  is dropped; a started `drain` call runs to its end, deadline or bound, and its result is
+  discarded. The host can make every call in flight drain whatever its class
+  (`RatioHost::stop_session`), but nothing calls it yet: `session.control stop` does not reach
+  a harness's calls. A cancelled or timed-out dispatch keeps the results already appended.
+- **Session facts.** `session.info` answers the session id, its folders, the model, the turn's
+  index and `agents.max_steps`, and `session.plan` the agent's latest plan. Ratio gives a host
+  no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
+  names as text, `effort` is none, and `context.pending` reports nothing pending (steering that
+  arrives while the model writes its last reply joins at the next turn's first safe point).
+- **Not yet.** The typed tool built-ins (`tools.read_file`, `tools.run_command` and the rest)
+  answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
+  by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it
+  (Aedile) cannot run yet.
 
 ## Running evals through the harness (implemented)
 
@@ -1643,7 +1723,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
-| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
+| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |

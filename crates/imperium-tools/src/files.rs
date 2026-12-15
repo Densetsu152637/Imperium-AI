@@ -1,5 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::file_locks::{self, FileGuard, hooks};
 use crate::{ToolError, Workspace, remote_files};
 
 /// Largest text returned to the model from one read, in characters (the line numbers and
@@ -197,6 +198,32 @@ fn readable_text(bytes: Vec<u8>, shown: &str) -> Result<(String, Option<&'static
     })
 }
 
+/// How often a tool starts again when the file it holds the lock of turned out to be another.
+const LOCK_ATTEMPTS: usize = 3;
+
+/// Resolves `path` for writing and takes the lock of the file it names.
+///
+/// The key comes from a first open; the lock is taken after the permission check, any approval
+/// and the hooks (the engine's dispatch runs those first, so a waiting approval holds no lock);
+/// and the path is resolved again under the lock. When that names another file (a link was
+/// swapped, a folder renamed) the lock is let go and the tool starts again with the right key.
+async fn lock_target(workspace: &Workspace, path: &str) -> Result<(PathBuf, FileGuard), ToolError> {
+    let io_error = |error: std::io::Error| ToolError::Io(format!("{path}: {error}"));
+    for _ in 0..LOCK_ATTEMPTS {
+        let full = workspace.resolve_writable(path)?;
+        let key = file_locks::key_for(&full).map_err(io_error)?;
+        hooks::park("before_lock", &full).await;
+        let guard = file_locks::lock(&key).await;
+        let again = workspace.resolve_writable(path)?;
+        if file_locks::key_for(&again).map_err(io_error)? == key {
+            return Ok((again, guard));
+        }
+    }
+    Err(ToolError::Io(format!(
+        "{path}: the file keeps changing its place; try again"
+    )))
+}
+
 pub(crate) async fn write_file(
     workspace: &Workspace,
     path: &str,
@@ -206,7 +233,7 @@ pub(crate) async fn write_file(
         let shown = remote_files::write(workspace, path, content.as_bytes()).await?;
         return Ok(format!("wrote {} bytes to {shown}", content.len()));
     }
-    let full = workspace.resolve_writable(path)?;
+    let (full, _lock) = lock_target(workspace, path).await?;
     if let Some(parent) = full.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -238,7 +265,7 @@ pub(crate) async fn edit_file(
         let shown = remote_files::write(workspace, path, replaced.as_bytes()).await?;
         return Ok(edited(&shown, count, replace_all));
     }
-    let full = workspace.resolve_writable(path)?;
+    let (full, _lock) = lock_target(workspace, path).await?;
     let text = read_text(&full, path).await?;
     let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
     tokio::fs::write(&full, replaced)
@@ -474,6 +501,154 @@ mod tests {
         .unwrap();
         assert!(!hosted.contains("read budget"), "{hosted}");
         assert!(hosted.contains("   900	"), "{hosted}");
+    }
+
+    /// Many `edit_file` calls that each insert a line before a marker all land: each takes the
+    /// file's lock around its read and its write.
+    #[tokio::test]
+    async fn concurrent_edits_of_one_file_all_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::sync::Arc::new(Workspace::new(dir.path()).unwrap());
+        write_file(
+            &workspace, "log.txt", "END
+",
+        )
+        .await
+        .unwrap();
+        let mut tasks = Vec::new();
+        for number in 0..40 {
+            let workspace = std::sync::Arc::clone(&workspace);
+            tasks.push(tokio::spawn(async move {
+                edit_file(
+                    &workspace,
+                    "log.txt",
+                    "END",
+                    &format!(
+                        "line {number}
+END"
+                    ),
+                    false,
+                )
+                .await
+                .unwrap();
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let text = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
+        for number in 0..40 {
+            assert!(
+                text.contains(&format!(
+                    "line {number}
+"
+                )),
+                "line {number} was lost"
+            );
+        }
+        let key = file_locks::key_for(&dir.path().join("log.txt")).unwrap();
+        assert!(
+            !file_locks::holds(&key),
+            "the lock table still holds the file"
+        );
+    }
+
+    /// A tool that has found its file's key but not yet taken the lock holds nothing (an approval
+    /// that waits is the same: the lock is taken inside the tool, after it), so anything else may
+    /// lock the file meanwhile.
+    #[tokio::test]
+    async fn a_tool_before_its_lock_holds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = std::sync::Arc::new(Workspace::new(dir.path()).unwrap());
+        std::fs::write(
+            dir.path().join("held.txt"),
+            "a
+",
+        )
+        .unwrap();
+        let key = file_locks::key_for(&dir.path().join("held.txt")).unwrap();
+        let hook = hooks::install("before_lock", "held.txt");
+        let tool = tokio::spawn({
+            let workspace = std::sync::Arc::clone(&workspace);
+            async move { edit_file(&workspace, "held.txt", "a", "b", false).await }
+        });
+        hook.arrived().await;
+        let guard = file_locks::lock_within(&key, std::time::Duration::from_secs(2))
+            .await
+            .expect("the file is free while the tool is parked before its lock");
+        hook.release();
+        // The tool now waits for the lock this test holds, and goes on when it is let go.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!tool.is_finished());
+        drop(guard);
+        tool.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("held.txt")).unwrap(),
+            "b
+"
+        );
+    }
+
+    /// An `edit_file` whose target is swapped for another inside file between computing the key
+    /// and taking the lock opens again, sees the new final path and retries with the right key.
+    #[tokio::test]
+    async fn a_target_swapped_before_the_lock_is_taken_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        for folder in ["one", "two"] {
+            std::fs::create_dir(base.join(folder)).unwrap();
+            std::fs::write(
+                base.join(folder).join("f.txt"),
+                "x
+",
+            )
+            .unwrap();
+        }
+        // A folder link (on Windows a junction, which needs no privilege) stands for either.
+        let point_at = |target: &str| -> bool {
+            let link = base.join("swap");
+            if std::fs::remove_file(&link).is_err() {
+                let _ = std::fs::remove_dir(&link);
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(target, &link).is_ok()
+            }
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(base.join(target))
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            }
+        };
+        if !point_at("one") {
+            eprintln!("skipped: no link could be made here");
+            return;
+        }
+        let workspace = std::sync::Arc::new(Workspace::new(base).unwrap());
+        let unique = base.file_name().unwrap().to_string_lossy().into_owned();
+        let hook = hooks::install("before_lock", &unique);
+        let tool = tokio::spawn({
+            let workspace = std::sync::Arc::clone(&workspace);
+            async move { edit_file(&workspace, "swap/f.txt", "x", "y", false).await }
+        });
+        hook.arrived().await;
+        assert!(point_at("two"));
+        hook.release();
+        tool.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(base.join("two/f.txt")).unwrap(),
+            "y
+"
+        );
+        assert_eq!(
+            std::fs::read_to_string(base.join("one/f.txt")).unwrap(),
+            "x
+"
+        );
     }
 
     #[tokio::test]

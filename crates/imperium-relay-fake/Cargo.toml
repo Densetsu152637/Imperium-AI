@@ -1,0 +1,15 @@
+[package]
+name = "imperium-relay-fake"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dev-only in-process fake of the remote relay, with a fake account check and a tampering mode, for tests; not shipped"
+publish = false
+
+[dependencies]
+imperium-remote-proto = { path = "../imperium-remote-proto" }
+
+[lints]
+workspace = true

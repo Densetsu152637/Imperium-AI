@@ -166,11 +166,12 @@ pub trait GitHub: Send + Sync + fmt::Debug {
 pub struct GhCli;
 
 async fn gh(args: &[&str]) -> Result<String, String> {
-    let output = tokio::process::Command::new("gh")
-        .args(args)
-        .output()
-        .await
-        .map_err(|error| format!("could not run gh: {error}"))?;
+    let mut command = tokio::process::Command::new("gh");
+    command.args(args);
+    let output =
+        imperium_tools::internal::output(imperium_tools::CapClass::Internal, command, "gh")
+            .await
+            .map_err(|error| format!("could not run gh: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "gh {} failed: {}",

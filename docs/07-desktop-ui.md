@@ -375,12 +375,40 @@ is read again when the connection returns.
   column. `openAt(root, path, line, column)` (`src/files/openAt.ts`) is the entry point the file
   tree, transcript links and Review rows call: it shows the panel if it is closed, then the
   panel takes the request. `root` is an index from `files.roots`.
+- **Tree.** The session's folders (`files.roots`) are a tree above the viewer, the first root
+  open. A folder is listed with `files.list` when it is first expanded (folders first, then by
+  name; at most 2,000 entries, and a cut listing says so and points to the search). Names (the roots' too) are text,
+  with direction and zero-width characters written out as `‹U+XXXX›` and the row marked *name has
+  hidden characters*. Marks are words beside the name: *ignored*, *link*, *link to outside the
+  folder* (never followed or opened) and *special file* (not opened). *Show ignored files* in the
+  ⋯ menu lists what `.gitignore` files hide (and `.git`), marked *ignored*. A listing that is being
+  read, empty or failed is a row; Enter or a click on a failed one tries again. Listings are read
+  again on *Refresh* and for the folder of a file a finished `write_file` or `edit_file` names. The
+  tree is the WAI-ARIA tree pattern: Up and Down move, Right expands or moves into a folder, Left
+  collapses or moves to the parent, Home and End, Enter opens a file and moves the keyboard to the
+  viewer, Space opens it and stays in the tree; Escape in the viewer's text returns to the tree. A relist that removes the row the keyboard is on moves it to the nearest row before it. The
+  open file's row is drawn selected.
+- **Reveal in folder.** In the ⋯ menu, for the open file, in the desktop app only. The webview
+  names the session, the root index and the relative path; the app's own `reveal_file` command
+  (`src-tauri/src/reveal.rs`, callable only from the app's own page in its own windows) refuses
+  while the app's environment holds a loader or WebView2 override (the same guard as plugin
+  approvals; start Imperium without it), and refuses a path with `..`, `.`, an empty part, a drive
+  or stream, or a control character, a root the daemon did not return for the session
+  (`files.roots`, asked on the app's local socket), a missing file, and a path a link takes outside
+  the root, and asks the daemon to place the path (`files.locate`) before anything is shown. The
+  path the daemon and the opener get is the resolved one that was checked, not the joined one, so
+  a folder swapped for a link along the way cannot redirect them; the openers take paths, so a
+  swap of the resolved path itself in the moment before it is shown remains possible (it only
+  shows a folder). Then: Windows `SHOpenFolderAndSelectItems` (`imperium_ipc::reveal`), else
+  `explorer.exe /select,"<path>"`; macOS `open -R`; Linux the FileManager1 `ShowItems` D-Bus call
+  through `dbus-send`, else the parent folder with `xdg-open`. No file is handed to an opener to
+  open and nothing goes through a shell; a refusal is said beside the file name.
 - **Viewer.** CodeMirror 6, read-only (`EditorState.readOnly` and `EditorView.editable` false), with
   line numbers, search (Ctrl+F, or *Find in file*), go to line (*Go to line*), selection and a
   language loaded on demand from `@codemirror/language-data`. The text is a document of text
   nodes: a file that holds markup or script shows as source and runs nothing. The line a request
   named is marked with an edge as well as a wash. Syntax colours use the text, accent and warn tokens (checked in tokenContrast.test.ts).
-- **States.** No session (*New session*), nothing open (*Find a file*), reading (the shared loading
+- **States.** No session (*New session*), nothing open (*Find a file*, or pick one in the tree), reading (the shared loading
   state), a read that failed (a `danger` Notice with *Try again*), and the daemon away (a Notice
   that the last content is shown; the search is disabled). A text file shows its line count, size
   and encoding (UTF-8, UTF-16 LE or BE) and the daemon's note (invalid bytes shown as U+FFFD). A
@@ -394,8 +422,9 @@ is read again when the connection returns.
 - **Re-read.** The open file is read again when a `write_file` or `edit_file` call that names it
   finishes, when the window gains focus, and on *Refresh*; a read whose `etag` is the one on
   screen changes nothing.
-- **Menu.** The panel's ⋯ menu holds *Find in file*, *Go to line*, *Refresh*, *Copy path* and *Copy
-  relative path*; what a copy did is said beside the file name.
+- **Menu.** The panel's ⋯ menu holds *Find in file*, *Go to line*, *Refresh* (the open file and
+  the listed folders), *Show ignored files* or *Hide ignored files*, *Copy path*, *Copy relative
+  path* and *Reveal in folder*; what a copy did is said beside the file name.
 - The panel is built in: mods cannot wrap or replace it, and it takes no modules.
 
 ## Shell
@@ -964,12 +993,17 @@ with a dialog open over the streaming transcript (the one blurred layer). The bu
 Not measured: an integrated GPU, and WebKitGTK on Linux, where it is also unverified that
 `backdrop-filter` renders.
 
-**Shared components (implemented):** plain React and CSS, in `components/` with their rules in
-`styles/primitives.css` (the dialog, menu and popover rules in `styles/dialog.css`). A component
-takes `className` for layout only, never colour or size.
+**Shared components (implemented):** plain React and CSS. The components live in `@imperium/ui`
+(`packages/ui/src/components`, exported from `packages/ui/src/index.ts`) so the phone can use them;
+the desktop's `components/` keeps one-line re-exports so its imports did not change. Their rules
+are in `styles/primitives.css` (the dialog, menu, popover and info tip rules in
+`styles/dialog.css`). A component takes `className` for layout only, never colour or size, and has
+a render test in `packages/ui/test/components.test.ts`.
 
 - **Button:** a native `<button>` styled by element and class: `primary`, `ghost`, `danger`, the
-  default (secondary), and `small`. **IconButton** (`<IconButton icon label tooltip?>`) is the
+  default (secondary), and `small`. The variants and a plain `<button>` are pills
+  (`--radius-full`); the bare ones paint the state layers (`--state-hover`, `--state-focus` on
+  keyboard focus, `--state-press`), a raised one lightens its own surface. **IconButton** (`<IconButton icon label tooltip?>`) is the
   only way to draw an icon-only button: `label` is required by its type and becomes the
   `aria-label` and the **Tooltip**, which shows after 400 ms of hover and at once on keyboard focus
   (`role="tooltip"`, `aria-describedby`).
@@ -978,25 +1012,70 @@ takes `className` for layout only, never colour or size.
   combobox and switch patterns. The checkbox is a drawn native checkbox (a `--border-control`
   edge, an accent fill and a masked check); the chip is a pill toggle (`aria-pressed`).
 - **Tabs** follow the WAI-ARIA tabs pattern (arrows, Home and End); **Menu** is a trigger plus
-  items with an icon, a label, a shortcut, separators and danger items, and follows the menu
-  button pattern. `shared/keyNav.ts` holds the roving-focus rules both share.
+  items with an icon, a label, an explanation drawn under the label, a shortcut, separators and
+  danger items, and follows the menu button pattern. `keyNav.ts` in `@imperium/ui` holds the
+  roving-focus rules both share. **SegmentedControl** is a small set of exclusive choices drawn as
+  one pill (theme, density, transparency) and follows the radio group pattern: one tab stop, the
+  arrows move and select.
 - **Dialog** (header, body, footer, an optional `DialogNav` column) traps focus, closes on Esc and
   on a click on the scrim, returns focus to its trigger and is a full-screen sheet below 600 px.
   Settings, the environment window, the model configuration dialog, Connectors and the command
-  palette use it; the tour keeps its own card because it is not modal.
+  palette use it; the tour keeps its own card because it is not modal. Only the topmost dialog
+  closes on Esc. **ConfirmDialog** is the dialog as a WAI-ARIA alert dialog for a question that
+  must be answered before an action goes on: a title, the message that describes it, Cancel
+  (focused first) and a verb that names the outcome (*Rotate token*, *Save anyway*), a danger
+  button for an action that destroys or exposes something. `useConfirm()` gives a handler a
+  promise of the answer. The app never uses the browser's `window.alert` or `window.confirm`
+  (`test/nativeUi.test.ts` scans for them).
+- **ToastHost** is the stack of toasts in the window's bottom-right corner, with the model
+  downloads card under it (`shared/FailureToasts.tsx` places it over the composer's send button
+  when that would be covered). A failed action with no place of its own (a send, a rename, an
+  export, a subagent call) is a danger toast titled with what failed (*Could not send the
+  message*) and the error's own words; so are GitHub automation failures. A failure is
+  `role="alert"` and stays until dismissed, as the alert it replaces did; any other toast is
+  announced by the stack's polite live region, which is in the page before anything arrives, and
+  leaves after 15 s, a time that stops while the pointer is on it or focus is in it. Each has
+  *Dismiss* and at most one action.
+- **InfoTip** is a small ⓘ button that opens a floating note beside it, for an explanation that
+  used to live in a native `title`: a disclosure (`aria-expanded`) whose note is a non-modal
+  dialog that takes focus, stays until dismissed and closes on Esc or Tab (focus returns to the
+  button, so a dialog's focus trap holds) or a press outside. **Meter** is a measurement in a
+  range (`role="meter"` with its value text, classes `ui-meter*`): a label and the reading in
+  words over a track whose fill takes the warning tone past `high` and the danger tone past
+  `danger`.
+- **ApprovalCard** is the one card for a decision the user is asked for, in a transcript, the
+  Approvals panel and the phone: who asks, what (the exact command or text in a code well), its
+  scope, *Details*, then *Allow* and *Deny*, with the "always" choices one step away under
+  *Always…*, each with its effect in words. An answered card names the decision (*Allowed once*,
+  *Always allowed*, *Denied*). The Approvals panel uses it today; the transcript's permission
+  prompt adopts it with the session column's restyle (UIX/4).
 - **Table** (`.table`, with a compact variant) and **Card** (`.card`, `.card.interactive`) are CSS
   classes. **Badge** has the tones neutral, accent, ok, warn and danger; **EmptyState**,
   **LoadingState** (a spinner shown after 300 ms, so fast loads do not flash) and **Notice**
   (`info`, `ok`, `warn`, `danger`, with an icon; failures are `role="alert"`) replace bare
-  paragraphs; **Kbd** draws a key chord.
+  paragraphs; **Kbd** draws a key chord. A Badge's `title` is never a native title: it is
+  visually hidden text inside the badge (read in browse mode, and part of a button's name when
+  the badge sits in one) and a **Tooltip** on hover, keyboard focus and a tap. A badge with one
+  joins the Tab order, unless it sits in a control (`focusable={false}`). The waiting status line's
+  model and its *Stop* explanation are tooltips too.
+- **Names (the copy table, `COPY` in `packages/ui/src/copy.ts`):** the background service is
+  *Imperium Core* (not imperium-core, imperiumd or daemon); a permission or approval decision is
+  *Allow* / *Deny* (not Approve / Decline); the themes are *Dark* and *Light*; the panel with id
+  `projects` is *Environments*. Ids do not change. A view that names one of these reads it from
+  the table; views still using an older word change with their stage of the UI plan.
+- **Row tools and the ⋯ button:** a row's edit and remove tools (`.row-tool`) are hidden until the
+  row is hovered or holds focus. A row's single ⋯ button (`.row-more`) and a panel header's ⋯
+  menu rest at `--opacity-rest` instead, so they can be found without hovering. Under a coarse
+  pointer every control is always shown.
 
 **Motion (implemented):** menus and popovers enter over `--dur-base` with a fade, and a 3 px rise
 when they open downward (one that opens above its trigger only fades); tooltips and scrims fade
 over `--dur-fast`; sheets slide in over `--dur-base` and dialogs rise in over `--dur-slow`; folding
 a panel and the chevron that turns with it use `--dur-base`; hover and press colour changes use
-`--dur-fast` with `--ease-standard`. Things appear with an animation and leave without one: an
-exit animation would need the component to stay mounted after it closes, which is a behaviour
-change. With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
+`--dur-fast` with `--ease-standard`; dialogs, toasts and info tips enter with `--ease-enter`.
+Things appear with an animation and leave without one: the shared components unmount when they
+close, and docs/22 does not keep a component mounted just to animate out, so exit transitions
+await an owner decision (a presence mechanism, or dropping them). With reduced motion (the operating system's preference, or Settings → Appearance → Reduce
 motion, which sets `.reduce-motion` on the root; a mod frame gets the same class on its root,
 so the nursery stops roaming for either; the class is applied when the frame is built, like the tokens) `base.css` turns off every animation and
 transition and smooth scrolling, so nothing moves and elements settle in their final state at
@@ -1587,7 +1666,8 @@ meter in the session footer, a small gauge mark shows when a budget over the ses
 its environment, or its model's endpoint or model) is past an alert threshold: amber with the
 share, red once used up; its tooltip lists each such budget, its usage, when it resets, and
 whether new turns ask or are blocked. Sending a message while a budget that asks is used up opens
-a confirmation; *OK* sends it anyway (`confirm_budget`). A blocked turn says which budget blocks
+a confirmation; *Send anyway* sends it (`confirm_budget`), and a / command run past such a budget
+asks in a ConfirmDialog (*Run anyway* or *Don't run*). A blocked turn says which budget blocks
 it and when it resets.
 
 ## Environments and sessions (implemented)
@@ -1954,7 +2034,8 @@ writes only the file picked there (`save_export`; the page cannot name a path, o
 `.json` file name to suggest, and transcripts over 64 MiB are refused). Exports are verbatim,
 so they can hold anything an agent read or ran, secrets included: when one looks like it
 holds a credential (a known key prefix, a private key, a JWT; git hashes do not count) the
-shell asks before opening the save dialog, and the CLI prints a warning. No warning does not
+shell asks before opening the save dialog (in a browser build the page asks in its own
+ConfirmDialog, *Save anyway*), and the CLI prints a warning. No warning does not
 mean no secrets: read an export before sharing it. The transcript holds every message, each tool call with its arguments and result, the
 subagent task tree with each subagent's own log under the task that started it, compaction
 notices, and the files attached to messages or created by agents. Subagents of an archived
