@@ -187,7 +187,7 @@ pub(super) fn agent_folders(
 }
 
 /// Entries of `dir` that `keep` accepts.
-pub(super) fn count(dir: &Path, keep: impl Fn(&PathBuf) -> bool) -> u32 {
+fn count(dir: &Path, keep: impl Fn(&PathBuf) -> bool) -> u32 {
     let found = std::fs::read_dir(dir)
         .map(|entries| {
             entries
@@ -199,7 +199,7 @@ pub(super) fn count(dir: &Path, keep: impl Fn(&PathBuf) -> bool) -> u32 {
     u32::try_from(found).unwrap_or(u32::MAX)
 }
 
-pub(super) fn secret_refs(server: &McpServerSettings) -> impl Iterator<Item = &SecretRef> {
+fn secret_refs(server: &McpServerSettings) -> impl Iterator<Item = &SecretRef> {
     server
         .secret_env
         .values()
@@ -235,7 +235,7 @@ pub(super) fn info(state: &DaemonState, name: &str, server: &McpServerSettings) 
 }
 
 /// Where a remote server's OAuth sign-in stands, or `None` for a server that takes none.
-pub(super) fn sign_in_state(
+fn sign_in_state(
     state: &DaemonState,
     name: &str,
     server: &McpServerSettings,

@@ -94,7 +94,7 @@ pub(super) fn apply_hunk(
 }
 
 /// Hashes `bytes` into the repository as they are.
-pub(super) fn store(top: &Path, bytes: Vec<u8>) -> Result<String, String> {
+fn store(top: &Path, bytes: Vec<u8>) -> Result<String, String> {
     run_with_input(
         command(top).args(["hash-object", "-w", "--no-filters", "--stdin"]),
         bytes,
@@ -197,7 +197,7 @@ pub(crate) fn act_on_hunk(
 }
 
 /// One repository's review read again.
-pub(super) fn context_after(
+fn context_after(
     state: &DaemonState,
     session_id: &str,
     since: u32,

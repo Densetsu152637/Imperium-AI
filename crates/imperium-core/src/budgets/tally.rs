@@ -226,7 +226,7 @@ impl BudgetBook {
 }
 
 impl Total {
-    pub(super) fn new(key: String) -> Self {
+    fn new(key: String) -> Self {
         Total {
             key,
             tokens: 0,
@@ -235,14 +235,14 @@ impl Total {
         }
     }
 
-    pub(super) fn add(&mut self, row: &Row) {
+    fn add(&mut self, row: &Row) {
         self.tokens = self.tokens.saturating_add(row.tokens);
         self.cost_usd += row.cost_usd;
         self.calls += row.calls;
     }
 }
 
-pub(super) fn ranked(totals: HashMap<String, Total>) -> Vec<Total> {
+fn ranked(totals: HashMap<String, Total>) -> Vec<Total> {
     let mut totals: Vec<Total> = totals.into_values().collect();
     totals.sort_by(|a, b| {
         b.cost_usd

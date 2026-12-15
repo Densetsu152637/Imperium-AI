@@ -37,9 +37,9 @@ pub(crate) struct Kv {
     pub(super) window: Option<u32>,
     pub(super) window_per_token: Option<KvBytesPerToken>,
     pub(super) estimate: Option<KvEstimate>,
-    pub(super) reason: Option<String>,
+    reason: Option<String>,
     /// [`imperium_local::planner::overhead_terms`]: the base and the bytes per token.
-    pub(super) overhead: Option<(u64, u64)>,
+    overhead: Option<(u64, u64)>,
 }
 
 impl Kv {
@@ -103,6 +103,7 @@ impl Kv {
         row.kv_reason = self.reason;
     }
 
+    /// Writes the estimate's figures into a local model row.
     pub(crate) fn fill_row(self, row: &mut LocalModelRow) {
         row.overhead_base_bytes = self.overhead.map(|(base, _)| base);
         row.overhead_bytes_per_token = self.overhead.map(|(_, per_token)| per_token);
@@ -169,12 +170,12 @@ pub(super) async fn layout(
 }
 
 impl Downloads {
-    pub(super) fn layouts_path(state: &DaemonState) -> std::path::PathBuf {
+    fn layouts_path(state: &DaemonState) -> std::path::PathBuf {
         state.data_dir().join(LAYOUTS)
     }
 
     /// A recorded layout.
-    pub(super) fn layout(&self, state: &DaemonState, key: &str) -> Option<Layout> {
+    fn layout(&self, state: &DaemonState, key: &str) -> Option<Layout> {
         let mut layouts = self.layouts.lock().unwrap_or_else(PoisonError::into_inner);
         let layouts = layouts.get_or_insert_with(|| {
             std::fs::read(Self::layouts_path(state))
@@ -187,7 +188,7 @@ impl Downloads {
 
     /// Records a layout and writes the record (the oldest keys go past [`MAX_LAYOUTS`]; keys
     /// sort by repository, so which go is arbitrary but bounded).
-    pub(super) fn remember_layout(&self, state: &DaemonState, key: String, layout: Layout) {
+    fn remember_layout(&self, state: &DaemonState, key: String, layout: Layout) {
         let mut layouts = self.layouts.lock().unwrap_or_else(PoisonError::into_inner);
         let layouts = layouts.get_or_insert_with(Default::default);
         layouts.insert(key.clone(), layout);

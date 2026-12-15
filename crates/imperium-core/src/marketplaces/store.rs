@@ -16,7 +16,7 @@ pub(super) struct Record {
 pub(super) type Store = BTreeMap<String, Record>;
 
 /// Serialises read-modify-write of the record file.
-pub(super) static STORE_LOCK: Mutex<()> = Mutex::new(());
+static STORE_LOCK: Mutex<()> = Mutex::new(());
 
 /// One network operation at a time: two clones of the same marketplace would race on its folder.
 pub(super) static OPERATIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

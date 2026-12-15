@@ -26,7 +26,7 @@ pub(crate) fn result(state: &DaemonState) -> wire::BudgetsResult {
     }
 }
 
-pub(super) fn invalid(message: impl Into<String>) -> ErrorObject {
+fn invalid(message: impl Into<String>) -> ErrorObject {
     ErrorObject::new(codes::INVALID_PARAMS, message.into())
 }
 
@@ -55,7 +55,7 @@ pub(crate) fn set(
     Ok(result)
 }
 
-pub(super) fn new_id(limits: &[Budget]) -> String {
+fn new_id(limits: &[Budget]) -> String {
     (1..)
         .map(|n| format!("budget-{n}"))
         .find(|id| !limits.iter().any(|budget| budget.id == *id))
@@ -128,21 +128,21 @@ pub(super) fn action_to_wire(action: BudgetAction) -> wire::BudgetAction {
     }
 }
 
-pub(super) fn convert<T: Serialize, U: serde::de::DeserializeOwned>(value: &T) -> U {
+fn convert<T: Serialize, U: serde::de::DeserializeOwned>(value: &T) -> U {
     serde_json::to_value(value)
         .and_then(serde_json::from_value)
         .expect("the wire and config budget shapes have the same fields")
 }
 
-pub(super) fn budget_to_wire(budget: &Budget) -> wire::Budget {
+fn budget_to_wire(budget: &Budget) -> wire::Budget {
     convert(budget)
 }
 
-pub(super) fn settings_to_wire(settings: &BudgetSettings) -> wire::BudgetSettings {
+fn settings_to_wire(settings: &BudgetSettings) -> wire::BudgetSettings {
     convert(settings)
 }
 
-pub(super) fn settings_from_wire(settings: &wire::BudgetSettings) -> BudgetSettings {
+fn settings_from_wire(settings: &wire::BudgetSettings) -> BudgetSettings {
     let mut settings: BudgetSettings = convert(settings);
     for budget in &mut settings.limits {
         budget.id = budget.id.trim().to_string();

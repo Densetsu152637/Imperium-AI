@@ -47,7 +47,7 @@ pub(crate) fn registered_root(repo: &Path, path: &Path) -> Result<String, String
 /// Whether git's own folder for the worktree `tree` is one of `repo`'s linked-worktree folders
 /// (`<common dir>/worktrees/<name>`). A session can rewrite the `.git` file in its worktree to
 /// point at another repository, whose status would then be read as the worktree's.
-pub(super) fn belongs_to(tree: &Path, repo: &Path) -> bool {
+fn belongs_to(tree: &Path, repo: &Path) -> bool {
     let (Ok(dir), Ok(common)) = (
         git(tree, &["rev-parse", "--absolute-git-dir"]),
         git(

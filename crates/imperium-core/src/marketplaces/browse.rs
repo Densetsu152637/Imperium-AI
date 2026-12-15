@@ -109,7 +109,7 @@ pub(crate) async fn locate(
 }
 
 /// The marketplace's folder and what it lists: the cached clone, made now when there is none.
-pub(super) async fn opened(
+async fn opened(
     state: &DaemonState,
     name: &str,
     config: &MarketplaceSettings,
@@ -136,7 +136,7 @@ pub(super) async fn opened(
     Ok((dir, market))
 }
 
-pub(super) fn matches(listing: &PluginListing, words: &[String]) -> bool {
+fn matches(listing: &PluginListing, words: &[String]) -> bool {
     if words.is_empty() {
         return true;
     }
@@ -197,7 +197,7 @@ pub(super) fn listing(marketplace: &str, root: &Path, entry: &Entry) -> PluginLi
 /// What the plugin at `rel` inside the marketplace's own copy holds, read from folder and file
 /// names and two small JSON files. `None` when the folder is not there or is reached through a
 /// link; nothing in it runs.
-pub(super) fn components(root: &Path, rel: &str, entry: &Entry) -> Option<PluginComponents> {
+fn components(root: &Path, rel: &str, entry: &Entry) -> Option<PluginComponents> {
     let dir = if rel.is_empty() {
         root.to_path_buf()
     } else {
@@ -247,6 +247,7 @@ pub(super) fn components(root: &Path, rel: &str, entry: &Entry) -> Option<Plugin
     })
 }
 
+/// The names of the skill folders (those holding a `SKILL.md`) in `folder`.
 pub(crate) fn skill_names(folder: &Path) -> Vec<String> {
     std::fs::read_dir(folder)
         .into_iter()
@@ -258,6 +259,7 @@ pub(crate) fn skill_names(folder: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The names of the markdown files in `folder`, without the extension, sorted.
 pub(crate) fn markdown_names(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(folder)
         .into_iter()

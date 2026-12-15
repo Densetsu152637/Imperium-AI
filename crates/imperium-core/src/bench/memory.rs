@@ -10,6 +10,7 @@ pub(crate) struct Peak {
 }
 
 impl Peak {
+    /// Keeps the higher of the peak so far and this sample, for RAM and for VRAM.
     pub(crate) fn add(&mut self, process: &ProcessSample) {
         self.ram = self.ram.max(Some(process.ram_bytes));
         if let Some(vram) = process.vram_bytes {
@@ -21,8 +22,8 @@ impl Peak {
 /// Reads the model's server process's memory every [`MEMORY_INTERVAL`], from before the model
 /// loads until its prompts are done; the process is found by the model's id each time.
 pub(super) struct MemoryWatch {
-    pub(super) peak: Arc<Mutex<Peak>>,
-    pub(super) task: JoinHandle<()>,
+    peak: Arc<Mutex<Peak>>,
+    task: JoinHandle<()>,
 }
 
 impl MemoryWatch {

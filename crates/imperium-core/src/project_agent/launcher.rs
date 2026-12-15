@@ -34,7 +34,7 @@ pub(super) struct Launcher {
 }
 
 impl Launcher {
-    pub(super) fn reserve(&self) -> Result<(), String> {
+    fn reserve(&self) -> Result<(), String> {
         if self.active.load(Ordering::SeqCst) >= self.max_sessions {
             return Err(format!(
                 "{} sessions are already running (max_sessions); wait for a report",
@@ -114,7 +114,7 @@ impl Launcher {
     /// Starts the session. A persistent agent's sessions are tagged with who started them and
     /// why; during an initiative turn (a review, or the follow-up to a session it started on its
     /// own) they must also be allowed by the agent's initiative and its limits.
-    pub(super) fn start<'a>(&'a self, request: LaunchRequest<'a>) -> LaunchFuture<'a> {
+    fn start<'a>(&'a self, request: LaunchRequest<'a>) -> LaunchFuture<'a> {
         Box::pin(async move {
             let daemon = self.daemon.upgrade().ok_or("the daemon is stopping")?;
             let mut start = Start {
@@ -348,8 +348,8 @@ pub(super) fn dispatch(
 /// Frees a running-session slot when dropped, however the session ends (and the initiative
 /// slot too, for a session started on the agent's own initiative).
 pub(super) struct Release {
-    pub(super) active: Arc<AtomicUsize>,
-    pub(super) initiative: Option<crate::initiative::RunningGuard>,
+    active: Arc<AtomicUsize>,
+    initiative: Option<crate::initiative::RunningGuard>,
 }
 
 impl Drop for Release {

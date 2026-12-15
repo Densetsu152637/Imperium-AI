@@ -34,7 +34,7 @@ pub(crate) fn check(
 
 /// The stop that refuses a session's turn: any budget that blocks, else (unless `confirmed`,
 /// which covers every budget that asks) the first that asks.
-pub(super) fn verdict(stops: &[Stop], confirmed: bool) -> Option<&Stop> {
+fn verdict(stops: &[Stop], confirmed: bool) -> Option<&Stop> {
     stops
         .iter()
         .find(|stop| stop.budget.action == BudgetAction::Block)
@@ -67,11 +67,12 @@ pub(super) fn confirm_key(session_id: &str, stop: &Stop) -> String {
 /// the next call, not only the next turn.
 #[derive(Debug)]
 pub struct CallGate {
-    pub(super) state: std::sync::Weak<DaemonState>,
-    pub(super) session_id: String,
+    state: std::sync::Weak<DaemonState>,
+    session_id: String,
 }
 
 impl CallGate {
+    /// A gate for one session's calls; it holds the daemon weakly so it never keeps it alive.
     pub fn new(state: std::sync::Weak<DaemonState>, session_id: String) -> Self {
         Self { state, session_id }
     }
@@ -152,8 +153,8 @@ impl imperium_engine::BudgetGate for CallGate {
 /// abandoned).
 #[derive(Debug)]
 pub(crate) struct ApiReservation {
-    pub(super) state: Arc<DaemonState>,
-    pub(super) id: u64,
+    state: Arc<DaemonState>,
+    id: u64,
 }
 
 impl Drop for ApiReservation {
@@ -199,7 +200,7 @@ pub(crate) fn reserve_api_call(
 }
 
 /// A model as a spec: catalog ids are looked up; specs pass through.
-pub(super) fn resolve_spec(state: &DaemonState, model: &str) -> String {
+fn resolve_spec(state: &DaemonState, model: &str) -> String {
     if model.contains(':') {
         return model.to_string();
     }
@@ -212,7 +213,7 @@ pub(super) fn resolve_spec(state: &DaemonState, model: &str) -> String {
         .map_or_else(|| model.to_string(), |entry| entry.spec.clone())
 }
 
-pub(super) fn stop_error(state: &DaemonState, stop: &Stop) -> ErrorObject {
+fn stop_error(state: &DaemonState, stop: &Stop) -> ErrorObject {
     let label = label(state, &stop.budget);
     let reset = day(stop.window_end);
     let message = match stop.budget.action {

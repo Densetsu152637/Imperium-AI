@@ -3,7 +3,7 @@
 use super::*;
 
 impl Reserved {
-    pub(super) fn origin(&self) -> Origin<'_> {
+    fn origin(&self) -> Origin<'_> {
         Origin {
             environment: self.environment.as_deref(),
             spec: Some(&self.spec),
@@ -162,10 +162,13 @@ impl BudgetBook {
         days.iter().map(|day| day.cost_usd).sum()
     }
 
+    /// The budget settings now in force: the user's, without the environments' own limits.
     pub fn settings(&self) -> BudgetSettings {
         lock(&self.inner).0.clone()
     }
 
+    /// Replaces the settings, forgetting the alerts of budgets that are gone, and saves the
+    /// ledger.
     pub fn set_settings(&self, settings: BudgetSettings) {
         let extra = self.environment_budgets();
         let mut inner = lock(&self.inner);

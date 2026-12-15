@@ -65,7 +65,7 @@ pub(super) fn store_pending(secrets: &CloudSecrets, pending: &[ApiKey]) -> Resul
 
 /// Retries the queued revocations after a short wait (30 s), then after a wait that doubles (up
 /// to 15 minutes), until none is left. It contacts only the revoke route.
-pub(super) fn start_revoker(state: &Arc<DaemonState>) {
+fn start_revoker(state: &Arc<DaemonState>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -136,7 +136,7 @@ pub(super) fn start_notices(state: &Arc<DaemonState>) {
 
 /// One read of `GET /v1/account/notices`: each notice not seen before is announced
 /// (`cloud.notice`), and the list is kept for `cloud.status`.
-pub(super) async fn read_notices(state: &Arc<DaemonState>) -> Result<(), String> {
+async fn read_notices(state: &Arc<DaemonState>) -> Result<(), String> {
     let Some(key) = stored_key(state) else {
         return Ok(());
     };

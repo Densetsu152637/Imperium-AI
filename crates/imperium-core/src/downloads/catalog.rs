@@ -42,7 +42,7 @@ pub(crate) async fn files(
 
 /// What reading a model's attention layout found: the shape, or why there is none, and the
 /// context the model was trained for.
-pub(super) type KvRead = (Result<KvShape, String>, Option<u64>);
+type KvRead = (Result<KvShape, String>, Option<u64>);
 
 /// The attention layouts of a repository's variants. The layout is the model's, not the
 /// quantisation's: one read serves every GGUF variant and one every safetensors variant.
@@ -177,7 +177,7 @@ pub(super) fn variant_row(
 /// What a model to download is judged against, by `models.hf_files` and `models.recommend`
 /// alike: the machine's total VRAM and RAM less the RAM headroom, as if nothing else were
 /// loaded ([`imperium_local::planner::Budget::total`]), from a fresh probe.
-pub(super) async fn download_budget(
+async fn download_budget(
     state: &Arc<DaemonState>,
 ) -> Result<imperium_local::planner::Budget, ErrorObject> {
     let settings = state.settings();
@@ -229,7 +229,7 @@ pub(crate) async fn search(
     })
 }
 
-pub(super) fn summary_row(found: imperium_local::hf::ModelSummary) -> HfModelSummary {
+fn summary_row(found: imperium_local::hf::ModelSummary) -> HfModelSummary {
     HfModelSummary {
         repo: found.repo,
         author: found.author,
@@ -329,7 +329,7 @@ pub(super) fn parse_need(text: Option<&str>) -> Result<Need, ErrorObject> {
 
 /// The curated repositories for a need, at most [`RECOMMEND_CURATED`], ahead of any search
 /// result.
-pub(super) fn curated_candidates(settings: &imperium_config::Settings, need: Need) -> Vec<Ranked> {
+fn curated_candidates(settings: &imperium_config::Settings, need: Need) -> Vec<Ranked> {
     imperium_local::suggest::candidates_for(&settings.models.suggestions, need, None)
         .into_iter()
         .take(RECOMMEND_CURATED)

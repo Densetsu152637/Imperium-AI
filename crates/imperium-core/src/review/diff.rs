@@ -26,7 +26,7 @@ pub(super) fn texts(old: Option<Vec<u8>>, new: Option<Vec<u8>>) -> Option<(Strin
     Some((String::from_utf8(old).ok()?, String::from_utf8(new).ok()?))
 }
 
-pub(super) fn is_binary(bytes: &[u8]) -> bool {
+fn is_binary(bytes: &[u8]) -> bool {
     bytes.len() > MAX_DIFF_BYTES
         || bytes[..bytes.len().min(8000)].contains(&0)
         || std::str::from_utf8(bytes).is_err()
@@ -65,7 +65,7 @@ pub(super) fn result_mode(
 }
 
 /// A line's text without its ending (`\r\n`, `\n`, or a lone `\r`, as the diff splits them).
-pub(super) fn line_text(value: &str) -> &str {
+fn line_text(value: &str) -> &str {
     value
         .strip_suffix("\r\n")
         .or_else(|| value.strip_suffix('\n'))

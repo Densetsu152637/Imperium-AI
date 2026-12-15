@@ -3,14 +3,14 @@
 use super::*;
 
 /// Most entries one worktree's disk figure counts.
-pub(super) const WALK_LIMIT: usize = 200_000;
+const WALK_LIMIT: usize = 200_000;
 
 /// How long a worktree's disk figure is reused before the folder is walked again.
-pub(super) const FIGURE_LIFE: Duration = Duration::from_secs(300);
+const FIGURE_LIFE: Duration = Duration::from_secs(300);
 
 /// Bytes under `root`, not following links, and whether the walk stopped after `limit` entries
 /// (so the figure is lower than the truth).
-pub(super) fn walk_bytes(root: &Path, limit: usize) -> (u64, bool) {
+fn walk_bytes(root: &Path, limit: usize) -> (u64, bool) {
     let mut total = 0;
     let mut seen = 0;
     let mut stack = vec![root.to_path_buf()];
@@ -41,10 +41,10 @@ pub(super) fn walk_bytes(root: &Path, limit: usize) -> (u64, bool) {
 }
 
 /// A disk figure: when it was measured, the bytes, and whether the walk stopped at its limit.
-pub(super) type Figure = (Instant, u64, bool);
+type Figure = (Instant, u64, bool);
 
 /// The disk figures measured so far, by normalised folder.
-pub(super) fn figures() -> &'static Mutex<HashMap<String, Figure>> {
+fn figures() -> &'static Mutex<HashMap<String, Figure>> {
     static FIGURES: OnceLock<Mutex<HashMap<String, Figure>>> = OnceLock::new();
     FIGURES.get_or_init(Mutex::default)
 }

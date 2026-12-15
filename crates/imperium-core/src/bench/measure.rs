@@ -8,7 +8,7 @@ use tokio::sync::broadcast::Receiver;
 use super::memory::Peak;
 use super::*;
 
-pub(super) fn wait_text(wait: Option<LocalWait>, level: Load) -> &'static str {
+fn wait_text(wait: Option<LocalWait>, level: Load) -> &'static str {
     // A background call gives way to the user while the machine is saturated, which the runtime
     // reports as waiting for a slot: the machine is the reason worth giving.
     if level == Load::Saturated && matches!(wait, None | Some(LocalWait::Slot)) {
@@ -391,7 +391,7 @@ pub(crate) async fn stream_once(
 }
 
 /// `count` per second over `time`, when both are positive.
-pub(super) fn rate(count: u64, time: Duration) -> Option<f64> {
+fn rate(count: u64, time: Duration) -> Option<f64> {
     (count > 0 && !time.is_zero()).then(|| count as f64 / time.as_secs_f64())
 }
 

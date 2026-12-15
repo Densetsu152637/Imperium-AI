@@ -69,7 +69,7 @@ pub(super) fn share(budget: &Budget, tokens: u64, cost: f64) -> f64 {
     by_tokens.max(by_cost)
 }
 
-pub(super) fn weekday(start: WeekStart) -> Weekday {
+fn weekday(start: WeekStart) -> Weekday {
     match start {
         WeekStart::Monday => Weekday::Mon,
         WeekStart::Tuesday => Weekday::Tue,

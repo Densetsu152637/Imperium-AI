@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn hashes(market: &Marketplace) -> BTreeMap<String, String> {
+fn hashes(market: &Marketplace) -> BTreeMap<String, String> {
     market
         .plugins
         .iter()
@@ -16,7 +16,7 @@ pub(super) fn hashes(market: &Marketplace) -> BTreeMap<String, String> {
 }
 
 /// A marketplace as clients see it. Reads no network; a folder is read where it lies.
-pub(super) fn info(name: &str, config: &MarketplaceSettings, store: &Store) -> MarketplaceInfo {
+fn info(name: &str, config: &MarketplaceSettings, store: &Store) -> MarketplaceInfo {
     let mut problems = Vec::new();
     let resolved = resolve(&config.source, None);
     let kind = match &resolved {
@@ -171,7 +171,8 @@ pub(super) fn check_name(
 ) -> Result<(), String> {
     if !imperium_config::valid_marketplace_name(name) {
         return Err(format!(
-            "the marketplace name {name:?} is not usable: use 1-64 letters, digits, '.', '_' or              '-', not starting or ending with a dot"
+            "the marketplace name {name:?} is not usable: use 1-64 letters, digits, '.', '_' or \
+             '-', not starting or ending with a dot"
         ));
     }
     if name != OFFICIAL_MARKETPLACE && name.eq_ignore_ascii_case(OFFICIAL_MARKETPLACE) {
@@ -182,7 +183,8 @@ pub(super) fn check_name(
     if name == OFFICIAL_MARKETPLACE {
         if !same_marketplace_source(configured, OFFICIAL_MARKETPLACE_SOURCE) {
             return Err(format!(
-                "the name {name} is reserved for {OFFICIAL_MARKETPLACE_SOURCE}; {source} cannot                  take it"
+                "the name {name} is reserved for {OFFICIAL_MARKETPLACE_SOURCE}; {source} cannot \
+                 take it"
             ));
         }
         if settings
@@ -230,7 +232,7 @@ fn save_marketplace(
 
 /// Puts the clone made in `from` in place as `<data>/marketplaces/<name>`, replacing a copy that
 /// is there so that a failure leaves the old one.
-pub(super) fn install_clone(state: &DaemonState, name: &str, from: &Path) -> Result<(), String> {
+fn install_clone(state: &DaemonState, name: &str, from: &Path) -> Result<(), String> {
     let dir = clone_dir(state, name);
     let parent = clones_dir(state);
     std::fs::create_dir_all(&parent).map_err(|error| format!("{}: {error}", parent.display()))?;

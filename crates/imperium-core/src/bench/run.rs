@@ -135,7 +135,7 @@ impl Bench {
         self.panic_next.store(true, Ordering::SeqCst);
     }
 
-    pub(super) fn update_entry(&self, run_id: &str, change: impl FnOnce(&mut Entry)) {
+    fn update_entry(&self, run_id: &str, change: impl FnOnce(&mut Entry)) {
         let mut runs = self.lock();
         if let Some(entry) = runs.iter_mut().find(|entry| entry.run.run_id == run_id) {
             change(entry);
@@ -144,12 +144,7 @@ impl Bench {
 }
 
 /// Measures each model in turn, one failing without stopping the others.
-pub(super) async fn run_all(
-    state: Arc<DaemonState>,
-    run_id: String,
-    models: Vec<String>,
-    cold: bool,
-) {
+async fn run_all(state: Arc<DaemonState>, run_id: String, models: Vec<String>, cold: bool) {
     let bench = state.bench();
     #[cfg(any(test, feature = "testing"))]
     {
@@ -207,12 +202,7 @@ impl Bench {
     /// Records a model's result in its run and, when it measured something, saves it. Both
     /// happen under the lock that cancelling takes, so a result is never saved after the run was
     /// cancelled. False when the run is no longer running.
-    pub(super) fn finish_model(
-        &self,
-        state: &DaemonState,
-        run_id: &str,
-        result: BenchResult,
-    ) -> bool {
+    fn finish_model(&self, state: &DaemonState, run_id: &str, result: BenchResult) -> bool {
         let run = {
             let mut runs = self.lock();
             let Some(entry) = runs
@@ -235,12 +225,7 @@ impl Bench {
     }
 }
 
-pub(super) fn failed_result(
-    state: &DaemonState,
-    run_id: &str,
-    model: &str,
-    error: String,
-) -> BenchResult {
+fn failed_result(state: &DaemonState, run_id: &str, model: &str, error: String) -> BenchResult {
     let (fingerprint, hardware) = current_fingerprints(state, "llamacpp");
     BenchResult {
         model_id: model.to_string(),

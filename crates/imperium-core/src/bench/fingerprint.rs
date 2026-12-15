@@ -7,7 +7,7 @@ use super::*;
 /// pinned release, or an earlier one used until it installs) and its pack; a `custom` or
 /// `detected` server by its file name, size and modification time, since it can be replaced
 /// without notice. A server that is not there yet is the pinned release's build to come.
-pub(super) fn server_identity(pack: &str, server: &Path) -> (String, String) {
+fn server_identity(pack: &str, server: &Path) -> (String, String) {
     let Ok(meta) = std::fs::metadata(server) else {
         return (
             format!("llama.cpp {} {pack}", llama_cpp_ref()),

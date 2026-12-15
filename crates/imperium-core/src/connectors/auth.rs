@@ -67,7 +67,7 @@ pub(crate) async fn test(
 
 /// The URL of a server that can be signed in to: a remote server of the user's config without a
 /// token of its own.
-pub(super) fn sign_in_url(state: &DaemonState, name: &str) -> Result<String, ErrorObject> {
+fn sign_in_url(state: &DaemonState, name: &str) -> Result<String, ErrorObject> {
     let settings = current(state)?;
     let server = settings
         .mcp

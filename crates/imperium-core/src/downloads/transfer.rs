@@ -97,7 +97,7 @@ pub(crate) async fn start(
 }
 
 /// Downloads a job's files, reporting progress, then rescans the model folders.
-pub(super) async fn run(
+async fn run(
     state: Arc<DaemonState>,
     hub: Hub,
     job: DownloadJob,

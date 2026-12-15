@@ -17,7 +17,7 @@ pub(super) struct Downloaded {
 }
 
 impl Downloads {
-    pub(super) fn manifest_path(state: &DaemonState) -> std::path::PathBuf {
+    fn manifest_path(state: &DaemonState) -> std::path::PathBuf {
         state.data_dir().join(MANIFEST)
     }
 
@@ -47,14 +47,14 @@ impl Downloads {
     }
 }
 
-pub(super) fn read_manifest(path: &std::path::Path) -> Vec<Downloaded> {
+fn read_manifest(path: &std::path::Path) -> Vec<Downloaded> {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }
 
-pub(super) fn write_manifest(path: &std::path::Path, all: &[Downloaded]) -> std::io::Result<()> {
+fn write_manifest(path: &std::path::Path, all: &[Downloaded]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }

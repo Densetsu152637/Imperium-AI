@@ -3,7 +3,7 @@
 use super::*;
 
 /// Adds `.worktrees/` to the repository's `info/exclude` unless it is there.
-pub(super) fn exclude_worktrees(repo: &Path) -> Result<(), String> {
+fn exclude_worktrees(repo: &Path) -> Result<(), String> {
     let common = git(repo, &["rev-parse", "--git-common-dir"])?;
     let common = if Path::new(&common).is_absolute() {
         PathBuf::from(common)
@@ -86,7 +86,7 @@ pub(crate) fn create(
 }
 
 /// Whether `repo` is itself a linked worktree (its git folder is not the common one).
-pub(super) fn is_linked_worktree(repo: &Path) -> bool {
+fn is_linked_worktree(repo: &Path) -> bool {
     let (Ok(dir), Ok(common)) = (
         git(repo, &["rev-parse", "--absolute-git-dir"]),
         git(
@@ -144,7 +144,7 @@ pub(super) fn start_point(repo: &Path, base: &str) -> Result<Option<String>, Str
 /// The folders the daemon makes worktrees of `repo` in, wherever `[worktrees]` has pointed
 /// them: each place, not only the current one, so a changed `location` still counts what it
 /// made before.
-pub(super) fn made_roots(repo: &Path, layout: &Layout) -> Vec<PathBuf> {
+fn made_roots(repo: &Path, layout: &Layout) -> Vec<PathBuf> {
     let name = repo
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -196,7 +196,7 @@ pub(super) fn made_worktrees(repo: &Path, layout: &Layout) -> Vec<PathBuf> {
 }
 
 /// Refuses a new worktree of `repo` above the layout's limits.
-pub(super) fn check_limits(repo: &Path, layout: &Layout) -> Result<(), String> {
+fn check_limits(repo: &Path, layout: &Layout) -> Result<(), String> {
     let made = made_worktrees(repo, layout);
     if made.len() >= layout.max_worktrees as usize {
         return Err(format!(
@@ -223,11 +223,7 @@ pub(super) fn check_limits(repo: &Path, layout: &Layout) -> Result<(), String> {
 }
 
 /// Makes the worktree for `repo`, returning its folder and the commit it started from.
-pub(super) fn make(
-    repo: &Path,
-    branch: &str,
-    layout: &Layout,
-) -> Result<(String, Option<String>), String> {
+fn make(repo: &Path, branch: &str, layout: &Layout) -> Result<(String, Option<String>), String> {
     check_limits(repo, layout)?;
     let path = layout.target(repo, branch)?;
     // A custom folder inside the repository would show in its status (it is not excluded).
@@ -277,7 +273,7 @@ pub(super) fn make(
 
 /// Checks out the new worktree `tree`'s branch, after checking its config as git sees it there
 /// ([`check_filters`]), with the drivers it names neutralised there ([`crate::safe_git::command`]).
-pub(super) fn check_out(tree: &Path) -> Result<(), String> {
+fn check_out(tree: &Path) -> Result<(), String> {
     check_filters(tree)?;
     git(tree, &["reset", "-q", "--hard", "HEAD"]).map(|_| ())
 }

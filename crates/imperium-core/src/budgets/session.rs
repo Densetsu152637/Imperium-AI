@@ -71,7 +71,7 @@ pub(crate) fn record(state: &DaemonState, call: &CallUsage, session_id: Option<&
     }
 }
 
-pub(super) fn alert_message(label: &str, alert: &Fired) -> String {
+fn alert_message(label: &str, alert: &Fired) -> String {
     let percent = (alert.share * 100.0).round();
     let reset = day(alert.window_end);
     if alert.share >= 1.0 {

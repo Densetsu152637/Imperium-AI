@@ -26,7 +26,7 @@ pub(super) enum Shell {
 }
 
 impl Shell {
-    pub(super) fn here() -> Self {
+    fn here() -> Self {
         if cfg!(windows) {
             Shell::PowerShell
         } else {

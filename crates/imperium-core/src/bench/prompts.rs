@@ -6,14 +6,14 @@ use super::*;
 pub(super) struct Prompt {
     pub(super) name: &'static str,
     /// How many times [`PASSAGE`] is repeated before the instruction; 0 for none.
-    pub(super) passages: usize,
-    pub(super) instruction: &'static str,
+    passages: usize,
+    instruction: &'static str,
     pub(super) max_tokens: u32,
 }
 
 /// A passage of plain prose, repeated to make the longer prompts. Fixed, so results from
 /// different days compare.
-pub(super) const PASSAGE: &str = "A harbour town keeps its ledger in three columns: what arrived by sea, \
+const PASSAGE: &str = "A harbour town keeps its ledger in three columns: what arrived by sea, \
 what left by road, and what was promised but never came. The clerk, a patient woman named Ilsa, \
 checks each entry against the tide tables, because a ship that was late for the tide was late \
 for everything else. In spring the cargoes are timber and salt; in autumn they are wool, \

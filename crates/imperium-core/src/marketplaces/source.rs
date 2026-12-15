@@ -16,7 +16,7 @@ pub(super) struct Resolved {
 }
 
 /// `owner/repo`: two name segments, no scheme, not a path.
-pub(super) fn is_shorthand(source: &str) -> bool {
+fn is_shorthand(source: &str) -> bool {
     let part = |text: &str| {
         !text.is_empty()
             && !text.starts_with(['.', '-'])
@@ -29,7 +29,7 @@ pub(super) fn is_shorthand(source: &str) -> bool {
         .is_some_and(|(owner, repo)| part(owner) && part(repo))
 }
 
-pub(super) fn github(source: &str) -> Resolved {
+fn github(source: &str) -> Resolved {
     Resolved {
         kind: MarketplaceKind::Github,
         place: Place::Git(format!("https://github.com/{source}.git")),
@@ -60,7 +60,7 @@ pub(super) fn resolve(source: &str, base: Option<&Path>) -> Result<Resolved, Str
     }
 }
 
-pub(super) fn from_parse(source: &str, base: &Path) -> Result<Resolved, String> {
+fn from_parse(source: &str, base: &Path) -> Result<Resolved, String> {
     match extension_install::Source::parse(source, base)? {
         extension_install::Source::Git(url) => Ok(Resolved {
             kind: MarketplaceKind::Git,

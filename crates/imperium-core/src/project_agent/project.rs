@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) const INSTRUCTIONS: &str = "You are this project's agent: a long-lived coordinator. You are \
+const INSTRUCTIONS: &str = "You are this project's agent: a long-lived coordinator. You are \
 woken by events: schedules firing, sessions you started finishing (their report arrives as a \
 message), and messages from the user. For each event decide what to do. Answer or act \
 directly only for small things; for real work call start_session with a self-contained brief, \
@@ -79,7 +79,7 @@ pub(crate) fn start(daemon: &Arc<DaemonState>) {
 
 /// Starts the agent of one `[[projects]]` entry: for its folder, or for the environment
 /// (`environment_id`) it is attached to.
-pub(super) fn start_one(
+fn start_one(
     daemon: &Arc<DaemonState>,
     project: &ProjectSettings,
     environment_id: Option<&str>,
@@ -144,7 +144,7 @@ pub(super) fn start_one(
 }
 
 /// The agent's own permission requests go to the approval queue: nobody may be watching.
-pub(super) async fn answer_permissions(
+async fn answer_permissions(
     daemon: Weak<DaemonState>,
     session: Arc<Session>,
     mut events: broadcast::Receiver<imperium_protocol::session::AgentEvent>,

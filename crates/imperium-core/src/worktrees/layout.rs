@@ -146,7 +146,7 @@ pub(super) fn data_folder(data: &Path, repo: &Path, name: &str) -> PathBuf {
 
 /// `path` resolved as far as it exists (links and `..` followed), with what does not exist yet
 /// put back on the end.
-pub(super) fn resolved(path: &Path) -> PathBuf {
+fn resolved(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut here = path;
     loop {

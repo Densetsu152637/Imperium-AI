@@ -3,7 +3,7 @@
 use super::*;
 
 /// The model id without its `<runtime>:` prefix.
-pub(super) fn bare_id(model: &str) -> &str {
+fn bare_id(model: &str) -> &str {
     for runtime in ["llamacpp:", "vllm:", "ncm:"] {
         if let Some(id) = model.strip_prefix(runtime) {
             return id;
@@ -144,7 +144,7 @@ pub(super) fn remove_empty_folders(
 
 /// The recorded download `wanted` names, from `repo` when given. Model ids are file names, so
 /// several repositories can share one: then `repo` must say which.
-pub(super) fn recorded_entry(
+fn recorded_entry(
     recorded: &[Downloaded],
     wanted: &str,
     repo: Option<&str>,
@@ -179,7 +179,7 @@ pub(super) fn recorded_entry(
 }
 
 /// The files of `entry` that no other recorded download in the same folder lists.
-pub(super) fn exclusive_files(entry: &Downloaded, recorded: &[Downloaded]) -> Vec<String> {
+fn exclusive_files(entry: &Downloaded, recorded: &[Downloaded]) -> Vec<String> {
     entry
         .files
         .iter()

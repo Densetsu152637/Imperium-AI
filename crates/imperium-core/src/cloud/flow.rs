@@ -120,7 +120,7 @@ pub(crate) fn abandon(state: &DaemonState, ids: &[String]) {
 
 /// Stores a confirmed key: the keychain, then `[endpoints.imperium]` with only the reference,
 /// then who it belongs to. Undone (the key deleted) when a step fails.
-pub(super) async fn confirm(
+async fn confirm(
     state: &Arc<DaemonState>,
     key: &ApiKey,
     account: &AccountInfo,

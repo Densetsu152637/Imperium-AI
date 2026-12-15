@@ -81,7 +81,7 @@ pub(super) async fn with_key(
 }
 
 /// A transport error's text without the URL (a query could hold a code).
-pub(super) fn without_url(error: &reqwest::Error) -> String {
+fn without_url(error: &reqwest::Error) -> String {
     let error = error.to_string();
     match error.split_once(" for url (") {
         Some((head, _)) => head.to_string(),

@@ -3,11 +3,11 @@
 use super::*;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
-pub(super) struct Saved {
-    pub(super) results: Vec<BenchResult>,
+struct Saved {
+    results: Vec<BenchResult>,
 }
 
-pub(super) fn store_path(state: &DaemonState) -> PathBuf {
+fn store_path(state: &DaemonState) -> PathBuf {
     state.data_dir().join(STORE_FILE)
 }
 
