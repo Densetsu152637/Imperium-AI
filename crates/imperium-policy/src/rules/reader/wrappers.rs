@@ -58,6 +58,102 @@ fn options_end(words: &[String], value_flags: &[&str]) -> usize {
     at.min(words.len())
 }
 
+/// The `sudo` options that take the next word as their value.
+const SUDO_VALUE_FLAGS: &[&str] = &[
+    "-u",
+    "-g",
+    "-C",
+    "-h",
+    "-p",
+    "-r",
+    "-t",
+    "-T",
+    "-U",
+    "-D",
+    "-R",
+    "--user",
+    "--group",
+    "--host",
+    "--prompt",
+    "--role",
+    "--type",
+    "--other-user",
+    "--chdir",
+    "--chroot",
+];
+
+/// `time [-o FILE] [-f FORMAT] [options]`: the options end at the first plain word, and the
+/// file `-o` names is written.
+fn time_step(words: &[String]) -> Option<Step> {
+    let mut at = 1;
+    let mut output = None;
+    while let Some(word) = words.get(at) {
+        if word == "-o" || word == "--output" {
+            output = words.get(at + 1).map(|file| unquote(file));
+            at += 2;
+        } else if let Some(file) = word.strip_prefix("--output=") {
+            output = Some(unquote(file));
+            at += 1;
+        } else if word == "-f" || word == "--format" {
+            at += 2;
+        } else if word.starts_with('-') && word != "-" {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    Step::of(at, words).map(|step| Step { output, ..step })
+}
+
+/// `command [options] program`: `command -v` and `-V` only look the program up.
+fn command_step(words: &[String]) -> Option<Step> {
+    let looks_up = words
+        .get(1)
+        .is_some_and(|w| w.starts_with('-') && w.contains(['v', 'V']));
+    if looks_up {
+        None
+    } else {
+        Step::of(options_end(words, &[]), words)
+    }
+}
+
+/// `env [options] [NAME=value ...] program`; `-S` / `--split-string` runs a script instead.
+fn env_step(words: &[String]) -> Option<Step> {
+    let mut at = 1;
+    while let Some(word) = words.get(at) {
+        if word == "-S" || word == "--split-string" {
+            let script = words.get(at + 1).map(|text| unquote(text))?;
+            return Some(Step {
+                consumed: words.len(),
+                launcher: true,
+                output: None,
+                script: Some(script),
+            });
+        }
+        if let Some(script) = word.strip_prefix("--split-string=") {
+            return Some(Step {
+                consumed: words.len(),
+                launcher: true,
+                output: None,
+                script: Some(unquote(script)),
+            });
+        }
+        if word == "--" {
+            at += 1;
+            break;
+        }
+        if !word.starts_with('-') || word == "-" {
+            break;
+        }
+        at += if matches!(word.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+            2
+        } else {
+            1
+        };
+    }
+    Step::launcher(at, words)
+}
+
 /// The wrapper or launcher `words` starts with, if it runs something after itself.
 fn wrapper_step(words: &[String]) -> Option<Step> {
     let name = program_name(words.first()?);
@@ -69,109 +165,20 @@ fn wrapper_step(words: &[String]) -> Option<Step> {
             options_end(words, &["-k", "-s", "--kill-after", "--signal"]) + 1,
             words,
         ),
-        "time" => {
-            let mut at = 1;
-            let mut output = None;
-            while let Some(word) = words.get(at) {
-                if word == "-o" || word == "--output" {
-                    output = words.get(at + 1).map(|file| unquote(file));
-                    at += 2;
-                } else if let Some(file) = word.strip_prefix("--output=") {
-                    output = Some(unquote(file));
-                    at += 1;
-                } else if word == "-f" || word == "--format" {
-                    at += 2;
-                } else if word.starts_with('-') && word != "-" {
-                    at += 1;
-                } else {
-                    break;
-                }
-            }
-            Step::of(at, words).map(|step| Step { output, ..step })
-        }
+        "time" => time_step(words),
         "nice" => Step::of(options_end(words, &["-n", "--adjustment"]), words),
         "stdbuf" => Step::of(
             options_end(words, &["-i", "-o", "-e", "--input", "--output", "--error"]),
             words,
         ),
-        "command" => {
-            let looks_up = words
-                .get(1)
-                .is_some_and(|w| w.starts_with('-') && w.contains(['v', 'V']));
-            if looks_up {
-                None
-            } else {
-                Step::of(options_end(words, &[]), words)
-            }
-        }
+        "command" => command_step(words),
         "nohup" | "builtin" | "noglob" => Step::of(1, words),
         "xargs" => words
             .get(1)
             .filter(|w| !w.starts_with('-'))
             .and_then(|_| Step::of(1, words)),
-        "env" => {
-            let mut at = 1;
-            while let Some(word) = words.get(at) {
-                if word == "-S" || word == "--split-string" {
-                    let script = words.get(at + 1).map(|text| unquote(text))?;
-                    return Some(Step {
-                        consumed: words.len(),
-                        launcher: true,
-                        output: None,
-                        script: Some(script),
-                    });
-                }
-                if let Some(script) = word.strip_prefix("--split-string=") {
-                    return Some(Step {
-                        consumed: words.len(),
-                        launcher: true,
-                        output: None,
-                        script: Some(unquote(script)),
-                    });
-                }
-                if word == "--" {
-                    at += 1;
-                    break;
-                }
-                if !word.starts_with('-') || word == "-" {
-                    break;
-                }
-                at += if matches!(word.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
-                    2
-                } else {
-                    1
-                };
-            }
-            Step::launcher(at, words)
-        }
-        "sudo" => Step::launcher(
-            options_end(
-                words,
-                &[
-                    "-u",
-                    "-g",
-                    "-C",
-                    "-h",
-                    "-p",
-                    "-r",
-                    "-t",
-                    "-T",
-                    "-U",
-                    "-D",
-                    "-R",
-                    "--user",
-                    "--group",
-                    "--host",
-                    "--prompt",
-                    "--role",
-                    "--type",
-                    "--other-user",
-                    "--chdir",
-                    "--chroot",
-                ],
-            ),
-            words,
-        ),
+        "env" => env_step(words),
+        "sudo" => Step::launcher(options_end(words, SUDO_VALUE_FLAGS), words),
         "doas" => Step::launcher(options_end(words, &["-u", "-C"]), words),
         "exec" => Step::launcher(options_end(words, &["-a"]), words),
         "coproc" => Step::launcher(1, words),
@@ -204,103 +211,114 @@ pub(super) fn launched(core: &[String]) -> (Vec<String>, Vec<Vec<String>>) {
     };
     match program_name(first).as_str() {
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "mksh" | "fish" => {
-            let mut at = 1;
-            while let Some(word) = core.get(at) {
-                let letters = word.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
-                if word == "--" || letters.is_none() {
-                    break;
-                }
-                if letters.is_some_and(|letters| letters.contains('c')) {
-                    if let Some(script) = core.get(at + 1) {
-                        scripts.push(unquote(script));
-                    }
-                    break;
-                }
-                at += if matches!(word.as_str(), "-o" | "-O") {
-                    2
-                } else {
-                    1
-                };
-            }
+            scripts.extend(shell_command_string(core));
         }
-        "eval" => {
-            let joined = core[1..]
-                .iter()
-                .map(|word| unquote(word))
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !joined.trim().is_empty() {
-                scripts.push(joined);
-            }
-        }
-        "xargs" => {
-            let at = options_end(
-                core,
-                &[
-                    "-n",
-                    "-P",
-                    "-I",
-                    "-L",
-                    "-s",
-                    "-d",
-                    "-E",
-                    "-a",
-                    "--max-args",
-                    "--max-procs",
-                    "--replace",
-                    "--max-lines",
-                    "--delimiter",
-                    "--eof",
-                    "--arg-file",
-                ],
-            );
-            if at < core.len() {
-                commands.push(core[at..].to_vec());
-            }
-        }
-        "parallel" => {
-            let at = options_end(
-                core,
-                &[
-                    "-j",
-                    "-n",
-                    "-N",
-                    "-S",
-                    "-a",
-                    "--jobs",
-                    "--max-args",
-                    "--arg-file",
-                    "--sshlogin",
-                ],
-            );
-            let end = core[at..]
-                .iter()
-                .position(|word| word.starts_with(":::"))
-                .map_or(core.len(), |at_marker| at + at_marker);
-            if at < end {
-                commands.push(core[at..end].to_vec());
-            }
-        }
-        "find" => {
-            let mut at = 1;
-            while at < core.len() {
-                if matches!(core[at].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-                    let start = at + 1;
-                    let end = core[start..]
-                        .iter()
-                        .position(|word| matches!(unquote(word).as_str(), ";" | "+"))
-                        .map_or(core.len(), |found| start + found);
-                    if start < end {
-                        commands.push(core[start..end].to_vec());
-                    }
-                    at = end;
-                }
-                at += 1;
-            }
-        }
+        "eval" => scripts.extend(eval_script(core)),
+        "xargs" => commands.extend(xargs_command(core)),
+        "parallel" => commands.extend(parallel_command(core)),
+        "find" => commands.extend(find_commands(core)),
         _ => {}
     }
     (scripts, commands)
+}
+
+/// The string a shell runs for `-c` (`sh -lc 'script'`), if its options reach one.
+fn shell_command_string(core: &[String]) -> Option<String> {
+    let mut at = 1;
+    while let Some(word) = core.get(at) {
+        let letters = word.strip_prefix('-').filter(|rest| !rest.starts_with('-'));
+        if word == "--" || letters.is_none() {
+            break;
+        }
+        if letters.is_some_and(|letters| letters.contains('c')) {
+            return core.get(at + 1).map(|script| unquote(script));
+        }
+        at += if matches!(word.as_str(), "-o" | "-O") {
+            2
+        } else {
+            1
+        };
+    }
+    None
+}
+
+/// The words `eval` joins into a script, unless they are blank.
+fn eval_script(core: &[String]) -> Option<String> {
+    let joined = core[1..]
+        .iter()
+        .map(|word| unquote(word))
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!joined.trim().is_empty()).then_some(joined)
+}
+
+/// The options of `xargs` that take the next word as their value.
+const XARGS_VALUE_FLAGS: &[&str] = &[
+    "-n",
+    "-P",
+    "-I",
+    "-L",
+    "-s",
+    "-d",
+    "-E",
+    "-a",
+    "--max-args",
+    "--max-procs",
+    "--replace",
+    "--max-lines",
+    "--delimiter",
+    "--eof",
+    "--arg-file",
+];
+
+/// The command `xargs` runs, as its words.
+fn xargs_command(core: &[String]) -> Option<Vec<String>> {
+    let at = options_end(core, XARGS_VALUE_FLAGS);
+    (at < core.len()).then(|| core[at..].to_vec())
+}
+
+/// The options of `parallel` that take the next word as their value.
+const PARALLEL_VALUE_FLAGS: &[&str] = &[
+    "-j",
+    "-n",
+    "-N",
+    "-S",
+    "-a",
+    "--jobs",
+    "--max-args",
+    "--arg-file",
+    "--sshlogin",
+];
+
+/// The command `parallel` runs: the words before the `:::` that starts its arguments.
+fn parallel_command(core: &[String]) -> Option<Vec<String>> {
+    let at = options_end(core, PARALLEL_VALUE_FLAGS);
+    let end = core[at..]
+        .iter()
+        .position(|word| word.starts_with(":::"))
+        .map_or(core.len(), |at_marker| at + at_marker);
+    (at < end).then(|| core[at..end].to_vec())
+}
+
+/// The commands `find -exec`, `-execdir`, `-ok` and `-okdir` run, up to their `;` or `+`.
+fn find_commands(core: &[String]) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut at = 1;
+    while at < core.len() {
+        if matches!(core[at].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let start = at + 1;
+            let end = core[start..]
+                .iter()
+                .position(|word| matches!(unquote(word).as_str(), ";" | "+"))
+                .map_or(core.len(), |found| start + found);
+            if start < end {
+                commands.push(core[start..end].to_vec());
+            }
+            at = end;
+        }
+        at += 1;
+    }
+    commands
 }
 
 impl CommandPart {

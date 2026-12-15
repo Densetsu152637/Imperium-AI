@@ -122,44 +122,9 @@ impl Scanner {
                     cmd.end_word();
                     self.pos += 1;
                 }
-                '\r' => {
-                    if self.peek_at(1) == Some('\n') {
-                        self.pos += 1;
-                    } else {
-                        // Bash keeps a bare carriage return in the word: so does the reader,
-                        // but a line that holds one is not read as a whole.
-                        self.ok = false;
-                        cmd.push('\r');
-                        self.pos += 1;
-                    }
-                }
-                '\n' => {
-                    self.pos += 1;
-                    if !cmd.is_empty() {
-                        dangling = false;
-                    }
-                    self.end_part(&mut cmd);
-                    left = false;
-                    self.read_heredoc_bodies();
-                }
-                '\\' => match self.peek_at(1) {
-                    // A line continuation joins what is on both sides of it.
-                    Some('\n') => self.pos += 2,
-                    Some('`') if close == Close::Backtick => {
-                        self.ok = false;
-                        cmd.push_str("\\`");
-                        self.pos += 2;
-                    }
-                    Some(next) => {
-                        cmd.push('\\');
-                        cmd.push(next);
-                        self.pos += 2;
-                    }
-                    None => {
-                        cmd.push('\\');
-                        self.pos += 1;
-                    }
-                },
+                '\r' => self.carriage_return(&mut cmd),
+                '\n' => self.newline(&mut cmd, &mut dangling, &mut left),
+                '\\' => self.backslash(&mut cmd, close),
                 '\'' => self.single_quoted(&mut cmd),
                 '"' => self.double_quoted(&mut cmd),
                 '`' => {
@@ -171,57 +136,11 @@ impl Scanner {
                     self.backtick(&mut cmd);
                 }
                 '$' => self.dollar(&mut cmd),
-                '#' if !cmd.has_word => {
-                    while self.peek().is_some_and(|c| c != '\n') {
-                        self.pos += 1;
-                    }
-                }
-                ';' => {
-                    self.pos += 1;
-                    if self.peek() == Some(';') {
-                        self.pos += 1;
-                    }
-                    self.sequence(&mut cmd, &mut dangling, &mut left);
-                }
-                '&' => {
-                    if self.peek_at(1) == Some('&') {
-                        self.pos += 2;
-                        self.operator(&mut cmd, &mut dangling, &mut left);
-                    } else if self.peek_at(1) == Some('>') {
-                        self.pos += 1;
-                        let op = self.read_operator();
-                        self.redirect(&mut cmd, op);
-                    } else {
-                        self.pos += 1;
-                        self.sequence(&mut cmd, &mut dangling, &mut left);
-                    }
-                }
-                '|' => {
-                    self.pos += 1;
-                    if matches!(self.peek(), Some('|' | '&')) {
-                        self.pos += 1;
-                    }
-                    self.operator(&mut cmd, &mut dangling, &mut left);
-                }
-                '(' => {
-                    if cmd.is_empty() {
-                        self.pos += 1;
-                        if !self.list(Close::Paren) {
-                            self.ok = false;
-                        }
-                        dangling = false;
-                        left = true;
-                    } else {
-                        // A function definition or an array assignment: not read.
-                        self.ok = false;
-                        cmd.end_word();
-                        self.end_part(&mut cmd);
-                        self.pos += 1;
-                        if !self.list(Close::Paren) {
-                            self.ok = false;
-                        }
-                    }
-                }
+                '#' if !cmd.has_word => self.comment(),
+                ';' => self.semicolon(&mut cmd, &mut dangling, &mut left),
+                '&' => self.ampersand(&mut cmd, &mut dangling, &mut left),
+                '|' => self.pipe(&mut cmd, &mut dangling, &mut left),
+                '(' => self.open_paren(&mut cmd, &mut dangling, &mut left),
                 ')' => {
                     self.pos += 1;
                     if close == Close::Paren {
@@ -251,6 +170,113 @@ impl Scanner {
         }
         self.finish(&mut cmd, dangling);
         close == Close::Eof
+    }
+
+    /// A `\r`: a `\r\n` pair is skipped, a bare one is kept in the word.
+    fn carriage_return(&mut self, cmd: &mut Cmd) {
+        if self.peek_at(1) == Some('\n') {
+            self.pos += 1;
+        } else {
+            // Bash keeps a bare carriage return in the word: so does the reader,
+            // but a line that holds one is not read as a whole.
+            self.ok = false;
+            cmd.push('\r');
+            self.pos += 1;
+        }
+    }
+
+    /// A newline: ends the part and reads the bodies of the here-documents waiting for one.
+    fn newline(&mut self, cmd: &mut Cmd, dangling: &mut bool, left: &mut bool) {
+        self.pos += 1;
+        if !cmd.is_empty() {
+            *dangling = false;
+        }
+        self.end_part(cmd);
+        *left = false;
+        self.read_heredoc_bodies();
+    }
+
+    /// A backslash: a continuation, an escaped backtick or an escaped character.
+    fn backslash(&mut self, cmd: &mut Cmd, close: Close) {
+        match self.peek_at(1) {
+            // A line continuation joins what is on both sides of it.
+            Some('\n') => self.pos += 2,
+            Some('`') if close == Close::Backtick => {
+                self.ok = false;
+                cmd.push_str("\\`");
+                self.pos += 2;
+            }
+            Some(next) => {
+                cmd.push('\\');
+                cmd.push(next);
+                self.pos += 2;
+            }
+            None => {
+                cmd.push('\\');
+                self.pos += 1;
+            }
+        }
+    }
+
+    /// A `#` that starts a word: the rest of the line is a comment.
+    fn comment(&mut self) {
+        while self.peek().is_some_and(|c| c != '\n') {
+            self.pos += 1;
+        }
+    }
+
+    /// A `;` or `;;`.
+    fn semicolon(&mut self, cmd: &mut Cmd, dangling: &mut bool, left: &mut bool) {
+        self.pos += 1;
+        if self.peek() == Some(';') {
+            self.pos += 1;
+        }
+        self.sequence(cmd, dangling, left);
+    }
+
+    /// A `&`: `&&`, an `&>` redirect or a lone `&`.
+    fn ampersand(&mut self, cmd: &mut Cmd, dangling: &mut bool, left: &mut bool) {
+        if self.peek_at(1) == Some('&') {
+            self.pos += 2;
+            self.operator(cmd, dangling, left);
+        } else if self.peek_at(1) == Some('>') {
+            self.pos += 1;
+            let op = self.read_operator();
+            self.redirect(cmd, op);
+        } else {
+            self.pos += 1;
+            self.sequence(cmd, dangling, left);
+        }
+    }
+
+    /// A `|`, `||` or `|&`.
+    fn pipe(&mut self, cmd: &mut Cmd, dangling: &mut bool, left: &mut bool) {
+        self.pos += 1;
+        if matches!(self.peek(), Some('|' | '&')) {
+            self.pos += 1;
+        }
+        self.operator(cmd, dangling, left);
+    }
+
+    /// A `(`: a subshell group, or what is not read (a function or an array assignment).
+    fn open_paren(&mut self, cmd: &mut Cmd, dangling: &mut bool, left: &mut bool) {
+        if cmd.is_empty() {
+            self.pos += 1;
+            if !self.list(Close::Paren) {
+                self.ok = false;
+            }
+            *dangling = false;
+            *left = true;
+        } else {
+            // A function definition or an array assignment: not read.
+            self.ok = false;
+            cmd.end_word();
+            self.end_part(cmd);
+            self.pos += 1;
+            if !self.list(Close::Paren) {
+                self.ok = false;
+            }
+        }
     }
 
     /// Ends the list: a last part, and an error for a dangling operator.

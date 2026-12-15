@@ -16,151 +16,189 @@ use super::{
 /// start another shell (`cmd`, `powershell`, `pwsh`, `wsl`, `bash`, `sh`) are not read through:
 /// they match every deny and ask rule.
 pub(super) fn analyse_cmd(line: &str) -> CommandAnalysis {
-    let mut ok = line.chars().count() <= MAX_LINE;
-    let chars: Vec<char> = line.chars().take(MAX_LINE).collect();
-    let mut parts = Vec::new();
-    let mut redirects = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut word = String::new();
-    let mut has_word = false;
-    let mut dangling = false;
-    let mut left = false;
-    let mut quoted = false;
-    let mut i = 0;
-
-    let end_word = |words: &mut Vec<String>, word: &mut String, has_word: &mut bool| {
-        if *has_word {
-            words.push(std::mem::take(word));
-            *has_word = false;
-        }
+    let mut reader = CmdReader {
+        ok: line.chars().count() <= MAX_LINE,
+        chars: line.chars().take(MAX_LINE).collect(),
+        parts: Vec::new(),
+        redirects: Vec::new(),
+        words: Vec::new(),
+        word: String::new(),
+        has_word: false,
+        dangling: false,
+        left: false,
+        quoted: false,
+        i: 0,
     };
-    let end_part = |parts: &mut Vec<CommandPart>, words: &mut Vec<String>| {
-        if !words.is_empty() {
-            parts.push(cmd_part(words));
-            words.clear();
-        }
-    };
+    while reader.i < reader.chars.len() {
+        reader.step();
+    }
+    reader.finish()
+}
 
-    while i < chars.len() {
-        let c = chars[i];
-        if quoted {
+/// The state of one `cmd` line being read.
+struct CmdReader {
+    chars: Vec<char>,
+    i: usize,
+    ok: bool,
+    parts: Vec<CommandPart>,
+    redirects: Vec<Redirect>,
+    words: Vec<String>,
+    word: String,
+    has_word: bool,
+    /// The last separator needs a command after it.
+    dangling: bool,
+    /// A command came before the cursor since the last separator.
+    left: bool,
+    /// Inside a `"` span.
+    quoted: bool,
+}
+
+impl CmdReader {
+    fn end_word(&mut self) {
+        if self.has_word {
+            self.words.push(std::mem::take(&mut self.word));
+            self.has_word = false;
+        }
+    }
+
+    fn end_part(&mut self) {
+        if !self.words.is_empty() {
+            self.parts.push(cmd_part(&self.words));
+            self.words.clear();
+        }
+    }
+
+    /// Reads the character at the cursor.
+    fn step(&mut self) {
+        let c = self.chars[self.i];
+        if self.quoted {
             match c {
-                '"' => quoted = false,
-                '&' | '|' | '<' | '>' | '(' | ')' => ok = false,
+                '"' => self.quoted = false,
+                '&' | '|' | '<' | '>' | '(' | ')' => self.ok = false,
                 _ => {}
             }
-            word.push(c);
-            i += 1;
-            continue;
+            self.word.push(c);
+            self.i += 1;
+            return;
         }
         match c {
             '^' | '%' | '!' | '(' | ')' => {
-                ok = false;
-                word.push(c);
-                has_word = true;
-                i += 1;
+                self.ok = false;
+                self.word.push(c);
+                self.has_word = true;
+                self.i += 1;
             }
             '"' => {
-                quoted = true;
-                word.push(c);
-                has_word = true;
-                i += 1;
+                self.quoted = true;
+                self.word.push(c);
+                self.has_word = true;
+                self.i += 1;
             }
             ' ' | '\t' | '\r' => {
-                end_word(&mut words, &mut word, &mut has_word);
-                i += 1;
+                self.end_word();
+                self.i += 1;
             }
             '\n' => {
-                end_word(&mut words, &mut word, &mut has_word);
-                if !words.is_empty() {
-                    dangling = false;
+                self.end_word();
+                if !self.words.is_empty() {
+                    self.dangling = false;
                 }
-                end_part(&mut parts, &mut words);
-                left = false;
-                i += 1;
+                self.end_part();
+                self.left = false;
+                self.i += 1;
             }
-            '&' | '|' => {
-                end_word(&mut words, &mut word, &mut has_word);
-                let doubled = chars.get(i + 1) == Some(&c);
-                i += if doubled { 2 } else { 1 };
-                if words.is_empty() && !left {
-                    ok = false;
-                }
-                end_part(&mut parts, &mut words);
-                // A lone `&` may end a line; the others need a command after them.
-                dangling = doubled || c == '|';
-                left = false;
-            }
-            '<' | '>' => {
-                // A number right against the operator is the file descriptor.
-                if has_word && word.chars().all(|d| d.is_ascii_digit()) {
-                    word.clear();
-                    has_word = false;
-                } else {
-                    end_word(&mut words, &mut word, &mut has_word);
-                }
-                i += 1;
-                let kind = if c == '>' {
-                    RedirectKind::Output
-                } else {
-                    RedirectKind::Input
-                };
-                if c == '>' && chars.get(i) == Some(&'>') {
-                    i += 1;
-                }
-                let mut descriptor_dup = false;
-                if chars.get(i) == Some(&'&') {
-                    i += 1;
-                    descriptor_dup = true;
-                }
-                while matches!(chars.get(i), Some(' ' | '\t')) {
-                    i += 1;
-                }
-                let mut target = String::new();
-                let mut in_quote = false;
-                while let Some(&t) = chars.get(i) {
-                    if !in_quote && matches!(t, ' ' | '\t' | '\r' | '\n' | '&' | '|' | '<' | '>') {
-                        break;
-                    }
-                    if t == '"' {
-                        in_quote = !in_quote;
-                    } else {
-                        target.push(t);
-                    }
-                    i += 1;
-                }
-                if in_quote {
-                    ok = false;
-                }
-                let skip = (descriptor_dup
-                    && (target == "-" || target.chars().all(|d| d.is_ascii_digit())))
-                    || matches!(target.as_str(), "nul" | "NUL" | "/dev/null");
-                if !skip {
-                    redirects.push(Redirect {
-                        kind,
-                        uncertain: uncertain(&target),
-                        target,
-                    });
-                }
-            }
+            '&' | '|' => self.separator(c),
+            '<' | '>' => self.redirect(c),
             _ => {
-                word.push(c);
-                has_word = true;
-                i += 1;
+                self.word.push(c);
+                self.has_word = true;
+                self.i += 1;
             }
         }
-        if has_word || !words.is_empty() {
-            dangling = false;
-            left = true;
+        if self.has_word || !self.words.is_empty() {
+            self.dangling = false;
+            self.left = true;
         }
     }
-    end_word(&mut words, &mut word, &mut has_word);
-    let had_words = !words.is_empty();
-    end_part(&mut parts, &mut words);
-    if quoted || (dangling && !had_words) {
-        ok = false;
+
+    /// `&`, `&&`, `|` or `||`: ends the part.
+    fn separator(&mut self, c: char) {
+        self.end_word();
+        let doubled = self.chars.get(self.i + 1) == Some(&c);
+        self.i += if doubled { 2 } else { 1 };
+        if self.words.is_empty() && !self.left {
+            self.ok = false;
+        }
+        self.end_part();
+        // A lone `&` may end a line; the others need a command after them.
+        self.dangling = doubled || c == '|';
+        self.left = false;
     }
-    finish(parts, ok, redirects)
+
+    /// `<` or `>` with its target.
+    fn redirect(&mut self, c: char) {
+        // A number right against the operator is the file descriptor.
+        if self.has_word && self.word.chars().all(|d| d.is_ascii_digit()) {
+            self.word.clear();
+            self.has_word = false;
+        } else {
+            self.end_word();
+        }
+        self.i += 1;
+        let kind = if c == '>' {
+            RedirectKind::Output
+        } else {
+            RedirectKind::Input
+        };
+        if c == '>' && self.chars.get(self.i) == Some(&'>') {
+            self.i += 1;
+        }
+        let mut descriptor_dup = false;
+        if self.chars.get(self.i) == Some(&'&') {
+            self.i += 1;
+            descriptor_dup = true;
+        }
+        while matches!(self.chars.get(self.i), Some(' ' | '\t')) {
+            self.i += 1;
+        }
+        let mut target = String::new();
+        let mut in_quote = false;
+        while let Some(&t) = self.chars.get(self.i) {
+            if !in_quote && matches!(t, ' ' | '\t' | '\r' | '\n' | '&' | '|' | '<' | '>') {
+                break;
+            }
+            if t == '"' {
+                in_quote = !in_quote;
+            } else {
+                target.push(t);
+            }
+            self.i += 1;
+        }
+        if in_quote {
+            self.ok = false;
+        }
+        let skip = (descriptor_dup
+            && (target == "-" || target.chars().all(|d| d.is_ascii_digit())))
+            || matches!(target.as_str(), "nul" | "NUL" | "/dev/null");
+        if !skip {
+            self.redirects.push(Redirect {
+                kind,
+                uncertain: uncertain(&target),
+                target,
+            });
+        }
+    }
+
+    /// The end of the line: a last part, and an error for an open span or a dangling operator.
+    fn finish(mut self) -> CommandAnalysis {
+        self.end_word();
+        let had_words = !self.words.is_empty();
+        self.end_part();
+        if self.quoted || (self.dangling && !had_words) {
+            self.ok = false;
+        }
+        finish(self.parts, self.ok, self.redirects)
+    }
 }
 
 /// A part of a `cmd` line: no wrappers or assignments, and the program compared without case,
