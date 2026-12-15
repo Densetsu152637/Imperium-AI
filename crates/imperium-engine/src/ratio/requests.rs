@@ -34,7 +34,7 @@ impl RatioHost {
         req: &ModelRequest,
     ) -> Result<models::HostStream, HostError> {
         let entry = self.model(&req.model.0)?.clone();
-        entry.refuse_local()?;
+        entry.refuse_unavailable()?;
         let labels = request_labels(req);
         if (req.secret || !labels.is_empty()) && entry.location != Location::Local {
             return Err(HostError::secrecy(format!(
@@ -104,6 +104,12 @@ impl RatioHost {
             models::chat_messages(&req.rendered)?
         };
         let input_estimate = estimate_tokens(&models::rendered_text(&req.rendered));
+        let prompt_tokens = entry.model.local.then(|| {
+            raw.as_deref().map_or_else(
+                || crate::runtime::whole(crate::runtime::prompt_tokens(&messages, [])),
+                |prompt| u32::try_from(crate::runtime::text_tokens(prompt)).unwrap_or(u32::MAX),
+            )
+        });
         Ok(self.start_stream(
             frame,
             cx,
@@ -119,6 +125,8 @@ impl RatioHost {
                 raw,
                 extras: Arc::default(),
                 observe: None,
+                prompt_tokens,
+                route: crate::runtime::Route::default(),
             },
             false,
         ))

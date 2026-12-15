@@ -219,10 +219,145 @@ impl TurnHolders {
         }
         state.idle = true;
     }
+}
 
-    /// The holders' names, the agent's own first.
-    #[cfg(test)]
-    pub(crate) fn names(&self) -> &[String] {
-        &self.names
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use imperium_api::{AcquireFuture, Availability, LocalLease};
+
+    use super::*;
+
+    /// Counts the working and waiting presences the turn holds.
+    #[derive(Debug, Default)]
+    struct Marks {
+        working: Arc<AtomicUsize>,
+        waiting: Arc<AtomicUsize>,
+    }
+
+    struct Mark(Arc<AtomicUsize>);
+
+    impl Drop for Mark {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl LocalModels for Marks {
+        fn availability(&self, _model: &str) -> Availability {
+            Availability::Loaded
+        }
+
+        fn acquire<'a>(&'a self, _model: &'a str, _holder: &'a str) -> AcquireFuture<'a> {
+            Box::pin(async { Ok(LocalLease::new(String::new(), None, None, ())) })
+        }
+
+        fn attach(&self, _model: &str, _holder: &str) -> LocalPresence {
+            self.working.fetch_add(1, Ordering::SeqCst);
+            LocalPresence::new(Mark(Arc::clone(&self.working)))
+        }
+
+        fn waiting(&self, _model: &str, _holder: &str) -> LocalPresence {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            LocalPresence::new(Mark(Arc::clone(&self.waiting)))
+        }
+    }
+
+    fn holders(pool: usize) -> (Arc<TurnHolders>, Arc<Marks>) {
+        let marks = Arc::new(Marks::default());
+        let turn = TurnHolders::new(
+            Arc::clone(&marks) as Arc<dyn LocalModels>,
+            "m",
+            "s/root",
+            pool,
+            Arc::new(Semaphore::new(pool)),
+            IDLE_STEP_ASIDE,
+        );
+        (turn, marks)
+    }
+
+    #[tokio::test]
+    async fn two_main_calls_never_share_a_holder_and_the_second_takes_the_pool() {
+        let (turn, _) = holders(2);
+        let main = Route {
+            main: true,
+            conv: None,
+        };
+        let first = turn.take(main).await;
+        let second = turn.take(main).await;
+        assert_eq!(first.holder(), "s/root");
+        assert_eq!(second.holder(), "s/root/p0");
+        assert_ne!(first.holder(), second.holder());
+    }
+
+    #[tokio::test]
+    async fn a_conversation_prefers_the_pool_holder_it_used_last() {
+        let (turn, _) = holders(3);
+        let route = Route {
+            main: false,
+            conv: Some(7),
+        };
+        let first = turn.take(route).await;
+        let other = turn.take(Route::default()).await;
+        let name = first.holder().to_owned();
+        drop((first, other));
+        // Both holders are free again: the conversation goes back to its own.
+        let again = turn.take(route).await;
+        assert_eq!(again.holder(), name);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_turn_steps_aside_after_thirty_seconds_and_comes_back_on_the_next_call() {
+        let (turn, marks) = holders(2);
+        assert_eq!(
+            marks.working.load(Ordering::SeqCst),
+            1,
+            "the agent's own, at the start"
+        );
+        let held = turn.take(Route::default()).await;
+        assert_eq!(
+            marks.working.load(Ordering::SeqCst),
+            2,
+            "a pool holder, at its first call"
+        );
+        // A call open: no step-aside however long it takes.
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert_eq!(marks.waiting.load(Ordering::SeqCst), 0);
+        drop(held);
+        tokio::time::sleep(IDLE_STEP_ASIDE - Duration::from_secs(1)).await;
+        assert_eq!(marks.waiting.load(Ordering::SeqCst), 0, "not yet");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            marks.waiting.load(Ordering::SeqCst),
+            2,
+            "every attached holder sleeps"
+        );
+        let held = turn.take(Route::default()).await;
+        assert_eq!(
+            marks.waiting.load(Ordering::SeqCst),
+            0,
+            "working again before the call"
+        );
+        drop(held);
+        // A new idle period starts from the end of this call.
+        tokio::time::sleep(IDLE_STEP_ASIDE + Duration::from_secs(1)).await;
+        assert_eq!(marks.waiting.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn the_pool_is_the_bound_on_holders_and_a_place_waits_when_all_are_taken() {
+        let (turn, _) = holders(1);
+        let first = turn.take(Route::default()).await;
+        let mut second = Box::pin(turn.take(Route::default()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut second)
+                .await
+                .is_err(),
+            "the cap holds the second call back"
+        );
+        drop(first);
+        let second = second.await;
+        assert_eq!(second.holder(), "s/root/p0");
     }
 }

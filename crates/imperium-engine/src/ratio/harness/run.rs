@@ -2,19 +2,39 @@
 
 use super::*;
 
+/// What a card says its backend enforces of a schema and returns, from its client's support (an
+/// `ncm:` row, which has no schema route, enforces none).
+fn card_support(support: imperium_models::SeamSupport, ncm: bool) -> (Structured, bool) {
+    let structured = match support.schema {
+        Some(_) if ncm => Structured::None,
+        Some(imperium_models::Enforced::Native) => Structured::JsonSchema,
+        Some(imperium_models::Enforced::Grammar) => Structured::Grammar,
+        None => Structured::None,
+    };
+    (structured, support.logprobs)
+}
+
 /// The card of an alias that resolved to a model of its own: the run's card with that model's
-/// prices (micro-units of money per million tokens) and window.
-fn alias_card(model: &crate::ResolvedModel, run: Card) -> Card {
+/// prices (micro-units of money per million tokens), window (a local model's is the one its
+/// launch settings plan) and what its own backend enforces.
+fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRuntime) -> Card {
     let micros = |usd: f64| (usd * 1_000_000.0).round().max(0.0) as u64;
+    let (structured, logprobs) =
+        card_support(runtime.seam_support(model), model.spec.starts_with("ncm:"));
     Card {
         max_output: None,
-        window: model.context_window,
+        window: if model.local {
+            Some(runtime.window(model, None))
+        } else {
+            model.context_window
+        },
+        structured,
+        logprobs,
         prices: model.pricing.as_ref().map(|p| ::ratio::frame::Prices {
             input: micros(p.input_usd_per_mtok),
             output: micros(p.output_usd_per_mtok),
         }),
         local: model.local,
-        ..run
     }
 }
 
@@ -53,26 +73,38 @@ impl UsageSink for Spent {
 fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMap<String, String>) {
     // What the card says the backend enforces and returns is what the client does (an `ncm:`
     // row, which has no schema route, enforces none).
-    let support = side.model_runtime.seam_support(&side.model);
-    let ncm = side.spec.starts_with("ncm:");
+    let (structured, logprobs) = card_support(
+        side.model_runtime.seam_support(&side.model),
+        side.spec.starts_with("ncm:"),
+    );
     let card = Card {
         local: side.local,
-        structured: match support.schema {
-            Some(_) if ncm => Structured::None,
-            Some(imperium_models::Enforced::Native) => Structured::JsonSchema,
-            Some(imperium_models::Enforced::Grammar) => Structured::Grammar,
-            None => Structured::None,
+        // A local model's window is the one its launch settings plan.
+        window: if side.local {
+            Some(side.model_runtime.window(&side.model, None))
+        } else {
+            harness.card.window
         },
-        logprobs: support.logprobs,
+        structured,
+        logprobs,
         ..harness.card
     };
+    // A local model's calls are made under the turn's holders, one set per model.
+    let holders = std::cell::RefCell::new(BTreeMap::new());
     let entry = |name: &str, model: &crate::ResolvedModel, card: Card| {
-        ModelEntry::new(name, model.clone(), Arc::clone(&side.model_runtime), card).calling_as(
-            &side.agent,
-            &side.holder,
-            side.priority,
-            Arc::clone(&side.emit),
-        )
+        let turn = holders
+            .borrow_mut()
+            .entry(model.model.clone())
+            .or_insert_with(|| side.model_runtime.turn(model, &side.holder))
+            .clone();
+        ModelEntry::new(name, model.clone(), Arc::clone(&side.model_runtime), card)
+            .calling_as(
+                &side.agent,
+                &side.holder,
+                side.priority,
+                Arc::clone(&side.emit),
+            )
+            .with_holders(turn)
     };
     let mut models = vec![entry(ROOT_MODEL, &side.model, card)];
     let mut aliases = BTreeMap::new();
@@ -86,7 +118,7 @@ fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMa
                 if !models.iter().any(|m| m.name == *id) {
                     models.push(match side.alias_models.get(id) {
                         // A model of the session's table: its own endpoint, prices and window.
-                        Some(model) => entry(id, model, alias_card(model, card)),
+                        Some(model) => entry(id, model, alias_card(model, &side.model_runtime)),
                         // Pinned to the run's own endpoint (a headless run's alias), with
                         // another model id. Its card is its own: the run's prices and window
                         // are the run's model's, which this one is not.

@@ -255,7 +255,7 @@ impl RatioHost {
                 message: "no model in this session".to_owned(),
             })?;
         let entry = self.model(&name)?.clone();
-        entry.refuse_local()?;
+        entry.refuse_unavailable()?;
         let view = self.convs.view(&owner, id)?;
         self.refuse_pending(id)?;
         let tools = self.offered_specs(frame, req.tools.as_ref());
@@ -285,6 +285,21 @@ impl RatioHost {
         };
         let (messages, input_estimate) = request_messages(&view, &tools);
         let remote = entry.location != Location::Local;
+        let prompt_tokens = entry.model.local.then(|| {
+            crate::runtime::whole(crate::runtime::prompt_tokens(
+                &messages,
+                tools
+                    .iter()
+                    .map(|t| t.to_wire().to_string())
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .map(String::as_str),
+            ))
+        });
+        let route = crate::runtime::Route {
+            main,
+            conv: (!main).then_some(id),
+        };
         let stream = self.start_stream(
             frame,
             cx,
@@ -300,6 +315,8 @@ impl RatioHost {
                 raw: None,
                 extras: Arc::default(),
                 observe: None,
+                prompt_tokens,
+                route,
             },
             main,
         );

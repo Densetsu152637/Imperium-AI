@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 
 use super::observe::{CallDone, Observer};
 use crate::ResolvedModel;
-use crate::runtime::ModelRuntime;
+use crate::runtime::{ModelRuntime, Route, TurnHolders};
 
 /// Where the session hears of what a model call did: the runtime's events (a local call's wait,
 /// a finished call's telemetry, the booking of a charged failure), as the agent's.
@@ -40,6 +40,8 @@ pub(super) struct ModelCalls {
     pub(super) agent: String,
     pub(super) priority: Priority,
     pub(super) emit: Emit,
+    /// The holders a local model's calls are made under; none for an endpoint.
+    pub(super) holders: Option<Arc<TurnHolders>>,
 }
 
 /// A model a Ratio program may name.
@@ -86,6 +88,7 @@ impl ModelEntry {
                 agent: imperium_protocol::session::ROOT_AGENT.to_owned(),
                 priority: Priority::Interactive,
                 emit: Arc::new(|_| {}),
+                holders: None,
             },
             model,
         }
@@ -108,16 +111,34 @@ impl ModelEntry {
         self
     }
 
-    /// Refuses a model that runs on this machine's runtime: Ratio profiles reach local models in
-    /// RH-LOCAL/3, and until then a call to one is refused before it is admitted or sent.
-    pub(super) fn refuse_local(&self) -> Result<(), HostError> {
-        if self.model.local {
-            return Err(HostError::unsupported(format!(
-                "the model `{}` runs on this machine's local runtime; local models arrive in RH-LOCAL/3",
-                self.name
-            )));
+    /// Makes a local model's calls under a fresh set of holders for this entry's agent (see
+    /// [`TurnHolders`]); an endpoint model has none.
+    #[must_use]
+    pub fn with_turn_holders(mut self) -> Self {
+        self.calls.holders = self.calls.runtime.turn(&self.model, &self.calls.holder);
+        self
+    }
+
+    /// Makes a local model's calls under `holders`, the turn's bounded set (see
+    /// [`TurnHolders`]).
+    #[must_use]
+    pub(crate) fn with_holders(mut self, holders: Option<Arc<TurnHolders>>) -> Self {
+        self.calls.holders = holders;
+        self
+    }
+
+    /// Refuses a model that runs on this machine's runtime when the runtime is not there or does
+    /// not know the model, before the call is admitted or sent.
+    pub(super) fn refuse_unavailable(&self) -> Result<(), HostError> {
+        if !self.model.local {
+            return Ok(());
         }
-        Ok(())
+        self.calls
+            .runtime
+            .local_available(&self.model)
+            .map_err(|why| {
+                HostError::unsupported(format!("the model `{}` cannot be called: {why}", self.name))
+            })
     }
 
     /// The tokens the model's own tokenizer counts in `text`, when it has one that answers.
@@ -276,6 +297,10 @@ pub(super) struct StreamRequest {
     pub(super) extras: Arc<Mutex<Extras>>,
     /// A harness agent's call, reported to the session as it starts and ends.
     pub(super) observe: Option<Observe>,
+    /// For a local model: the prompt's estimated tokens, which its slot reserves room for.
+    pub(super) prompt_tokens: Option<u32>,
+    /// For a local model: which holder the call prefers.
+    pub(super) route: Route,
 }
 
 /// Who is told of one model call, and as whom.

@@ -10,10 +10,11 @@ use ::ratio::host::{
     StreamItem, Usage,
 };
 use imperium_models::{ChatRequest, ModelError, RawRequest, SeamCompletion, StreamDelta};
+use imperium_protocol::session::SessionEvent;
 use tokio::sync::mpsc;
 
 use super::models::{Extras, ModelEntry, StreamRequest, UsageSink, cost_of, sleep_until};
-use crate::runtime::{CallError, CallSpec};
+use crate::runtime::{CallError, CallSpec, CallTicket, Held};
 
 /// How the request's future ended.
 enum Ended<T> {
@@ -162,6 +163,100 @@ impl Drop for Charge {
 /// How the one attempt at a call ended.
 type Attempted = Ended<Result<SeamCompletion, ModelError>>;
 
+/// What a call remembers across its attempts.
+#[derive(Default)]
+struct CallState {
+    /// The lease was opened uncapped once already; it is never done twice.
+    reopened: bool,
+    /// The call is made on a lease with no reservation of its reply's size.
+    uncapped: bool,
+    /// The attempt was sent with the lease's reservation as its only cap, which may cut the
+    /// reply short.
+    cut: bool,
+}
+
+/// What a call holds while it runs: the holder it is made under (a local model's turn holders),
+/// then the ticket. The ticket is declared last so it drops first, freeing the slot before the
+/// holder and the session's place on the model.
+type Opened = (Option<Held>, CallTicket);
+
+/// Takes a holder for a local model's call and opens its ticket, raced against the call's
+/// cancellation and deadline. A call that asks for more reply than the lease reserved opens
+/// again uncapped before anything is sent, at most once per call.
+async fn open_for(
+    cx: &EffectCtx,
+    req: &StreamRequest,
+    state: &mut CallState,
+) -> Result<Opened, Attempted> {
+    let calls = &req.entry.calls;
+    let held = match calls.holders.as_ref().filter(|_| req.entry.model.local) {
+        Some(holders) => tokio::select! {
+            held = holders.take(req.route) => Some(held),
+            () = cx.cancel.cancelled() => return Err(Ended::Cancelled),
+            () = sleep_until(cx.deadline) => return Err(Ended::Deadline),
+        },
+        None => None,
+    };
+    let holder = held.as_ref().map_or(calls.holder.as_str(), Held::holder);
+    let mut ticket = open_ticket(cx, req, holder, state.uncapped).await?;
+    if req.entry.model.local
+        && !state.uncapped
+        && !state.reopened
+        && ticket.reservation_short(req.max_tokens)
+    {
+        drop(ticket);
+        state.reopened = true;
+        state.uncapped = true;
+        ticket = open_ticket(cx, req, holder, true).await?;
+    }
+    Ok((held, ticket))
+}
+
+/// One ticket on the runtime for the call, under `holder`.
+async fn open_ticket(
+    cx: &EffectCtx,
+    req: &StreamRequest,
+    holder: &str,
+    uncapped: bool,
+) -> Result<CallTicket, Attempted> {
+    let calls = &req.entry.calls;
+    let spec = CallSpec {
+        model: &req.entry.model,
+        holder,
+        prompt_tokens: req.prompt_tokens,
+        uncapped,
+        priority: calls.priority,
+        agent: &calls.agent,
+    };
+    tokio::select! {
+        opened = calls.runtime.open(spec, &*calls.emit) => opened.map_err(Ended::Closed),
+        () = cx.cancel.cancelled() => Err(Ended::Cancelled),
+        () = sleep_until(cx.deadline) => Err(Ended::Deadline),
+    }
+}
+
+/// The `max_tokens` a request is sent with. A local model's is its program's own, or the
+/// lease's reservation when the program set none (a reply that reservation cuts short is the
+/// local model's, not the program's: `state.cut` says so).
+fn max_tokens_to_send(
+    req: &StreamRequest,
+    ticket: &CallTicket,
+    state: &mut CallState,
+) -> Option<u32> {
+    let asked = req.max_tokens.map(|m| u32::try_from(m).unwrap_or(u32::MAX));
+    if !req.entry.model.local || state.uncapped {
+        return asked;
+    }
+    match (ticket.max_tokens(), asked) {
+        (Some(room), Some(asked)) => Some(asked.min(room)),
+        (Some(room), None) => {
+            state.cut = true;
+            Some(room)
+        }
+        (None, asked) => asked,
+    }
+}
+
 /// Opens a ticket on the runtime and sends the request on its client, until the reply ends, the
 /// stream passes a bound, the call is cancelled or its deadline passes.
 async fn attempt(
@@ -170,29 +265,17 @@ async fn attempt(
     counts: &Arc<Counts>,
     tx: &mpsc::UnboundedSender<StreamItem>,
     charged: &mut Charge,
+    state: &mut CallState,
 ) -> Attempted {
-    let calls = &req.entry.calls;
-    let spec = CallSpec {
-        model: &req.entry.model,
-        holder: &calls.holder,
-        prompt_tokens: None,
-        uncapped: false,
-        priority: calls.priority,
-        agent: &calls.agent,
-    };
-    let opened = tokio::select! {
-        opened = calls.runtime.open(spec, &*calls.emit) => opened,
-        () = cx.cancel.cancelled() => return Ended::Cancelled,
-        () = sleep_until(cx.deadline) => return Ended::Deadline,
-    };
-    let ticket = match opened {
-        Ok(ticket) => ticket,
-        Err(error) => return Ended::Closed(error),
+    state.cut = false;
+    let (_held, ticket) = match open_for(cx, req, state).await {
+        Ok(opened) => opened,
+        Err(ended) => return ended,
     };
     charged.queue_wait = ticket.queue_wait();
     let over = Arc::new(tokio::sync::Notify::new());
     let labels = req.labels;
-    let max_tokens = req.max_tokens.map(|m| u32::try_from(m).unwrap_or(u32::MAX));
+    let max_tokens = max_tokens_to_send(req, &ticket, state);
     let request = ChatRequest {
         model: &req.entry.model_id,
         messages: &req.messages,
@@ -257,10 +340,11 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
     };
     let counts = Arc::new(Counts::default());
     let mut retried = false;
+    let mut state = CallState::default();
     let item = loop {
         // Charged once per attempt whatever happens next, a dropped request included.
         let mut charged = Charge::new(&req, &counts);
-        let ended = attempt(&cx, &req, &counts, &tx, &mut charged).await;
+        let ended = attempt(&cx, &req, &counts, &tx, &mut charged, &mut state).await;
         if let Ended::Done(Err(error)) = &ended {
             // What the gateway charged for a call that failed anyway is booked.
             let calls = &req.entry.calls;
@@ -277,10 +361,43 @@ pub(super) async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSe
                 continue;
             }
         }
-        break settle(ended, charged, &req, &counts, &tx);
+        if resend_uncapped(&ended, &req, &counts, &mut state) {
+            let usage = charged.estimate();
+            charged.charge_quietly(&usage);
+            *req.extras.lock().unwrap_or_else(PoisonError::into_inner) = Extras::default();
+            continue;
+        }
+        break settle(ended, charged, &req, &counts, &tx, state.cut);
     };
     tell(&item);
     let _ = tx.send(item);
+}
+
+/// Whether a local call that got nothing back (its reply cut at the reservation with no text,
+/// or its context full) is sent once more on a lease with no reservation. Only before any delta
+/// reached the program, and only once per call, the first uncapped open included.
+fn resend_uncapped(
+    ended: &Attempted,
+    req: &StreamRequest,
+    counts: &Counts,
+    state: &mut CallState,
+) -> bool {
+    if !req.entry.model.local || state.reopened || counts.deltas.load(Ordering::SeqCst) > 0 {
+        return false;
+    }
+    let wanted = match ended {
+        Ended::Done(Err(error)) => error.is_context_overflow(),
+        Ended::Done(Ok(sent)) => {
+            sent.completion.text.is_empty()
+                && sent.completion.finish_reason.as_deref() == Some("length")
+        }
+        _ => false,
+    };
+    if wanted {
+        state.reopened = true;
+        state.uncapped = true;
+    }
+    wanted
 }
 
 /// The last item of a call whose reply came back: its text (when the client gave it whole),
@@ -291,6 +408,7 @@ fn settle_reply(
     req: &StreamRequest,
     counts: &Counts,
     tx: &mpsc::UnboundedSender<StreamItem>,
+    cut: bool,
 ) -> StreamItem {
     let labels = req.labels;
     {
@@ -328,6 +446,17 @@ fn settle_reply(
     let finish = if !completion.tool_calls.is_empty() {
         Finish::ToolCalls
     } else if completion.finish_reason.as_deref() == Some("length") {
+        if cut {
+            // The program set no cap: the lease's reservation ended the reply, which is the
+            // local runtime's limit, not the model's own stop.
+            let calls = &req.entry.calls;
+            (calls.emit)(SessionEvent::Notice {
+                message: format!(
+                    "the reply of the local model {} was cut where the room reserved for it                      ended; ask for a longer reply with `max_tokens` to take more",
+                    req.entry.name
+                ),
+            });
+        }
         Finish::MaxTokens
     } else {
         Finish::Done
@@ -342,6 +471,7 @@ fn settle(
     req: &StreamRequest,
     counts: &Counts,
     tx: &mpsc::UnboundedSender<StreamItem>,
+    cut: bool,
 ) -> StreamItem {
     // A reply that passed a bound fails whichever way the request's future ended.
     let ended = match ended {
@@ -349,7 +479,7 @@ fn settle(
         ended => ended,
     };
     match ended {
-        Ended::Done(Ok(sent)) => settle_reply(sent, charged, req, counts, tx),
+        Ended::Done(Ok(sent)) => settle_reply(sent, charged, req, counts, tx, cut),
         Ended::Done(Err(e)) => {
             let usage = charged.estimate();
             charged.charge_quietly(&usage);
