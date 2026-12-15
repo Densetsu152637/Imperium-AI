@@ -3,7 +3,7 @@
 //!
 //! Each entry pins how many production lines of a file name a process API, so a second spawn in
 //! a file that already has one changes its count and fails the test just as a spawn in a new file
-//! does. Code in a trailing `#[cfg(test)] mod` is not production and is not counted. An entry
+//! does. Code in a trailing `#[cfg(test)] mod`, and a module folder's `tests.rs` that its parent declares as `#[cfg(test)] mod tests;`, is not production and is not counted. An entry
 //! whose file has fewer lines than listed fails too, so the list cannot rot. Spawning through an
 //! alias (`use std::process::Command as C`) is caught by the `Command as ` marker.
 //!
@@ -54,9 +54,10 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-local/src/ncm_runtime.rs", 1, MODELS),
     ("crates/imperium-local/src/process.rs", 7, MODELS),
     ("crates/imperium-local/src/runtime_check.rs", 1, MODELS),
-    ("crates/imperium-local/src/searxng_env.rs", 6, MODELS),
+    ("crates/imperium-local/src/searxng_env/runner.rs", 1, MODELS),
+    ("crates/imperium-local/src/searxng_env/smoke.rs", 7, MODELS),
     ("crates/imperium-local/src/speech.rs", 2, MODELS),
-    ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
+    ("crates/imperium-local/src/vllm_env/runner.rs", 3, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
     ("crates/imperium-mcp/src/servers.rs", 2, BUILDS),
     ("crates/imperium-pty/src/lib.rs", 3, TERMINAL),
@@ -138,10 +139,39 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             sources(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if path.extension().is_some_and(|ext| ext == "rs") && !is_test_module_file(&path) {
             out.push(path);
         }
     }
+}
+
+/// Whether `path` is a `tests.rs` that its parent module declares as `#[cfg(test)] mod tests;`,
+/// which makes it test code like a trailing test module. Any other `tests.rs` is production.
+fn is_test_module_file(path: &Path) -> bool {
+    if path.file_name().is_none_or(|name| name != "tests.rs") {
+        return false;
+    }
+    let Some(folder) = path.parent() else {
+        return false;
+    };
+    let parents = [folder.with_extension("rs"), folder.join("mod.rs")];
+    parents
+        .iter()
+        .filter_map(|parent| std::fs::read_to_string(parent).ok())
+        .any(|text| declares_gated_tests(&text))
+}
+
+/// Whether `text` has `#[cfg(test)]` directly before `mod tests;` (any visibility).
+fn declares_gated_tests(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    lines.windows(2).any(|pair| {
+        pair[0] == "#[cfg(test)]"
+            && pair[1]
+                .strip_prefix("pub(crate) ")
+                .or_else(|| pair[1].strip_prefix("pub(super) "))
+                .unwrap_or(pair[1])
+                == "mod tests;"
+    })
 }
 
 /// The files of the workspace that start processes, with their counts.
@@ -229,4 +259,46 @@ fn spawns_in_the_trailing_test_module_and_comments_are_not_production() {
         hits("#[cfg(test)]\nmod tests;\nfn f() { Command::new(\"x\"); }\n"),
         1
     );
+}
+
+#[test]
+fn a_tests_file_is_skipped_only_when_its_module_gates_it_with_cfg_test() {
+    let root = std::env::temp_dir().join(format!("imperium-spawn-sites-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (module, declaration) in [
+        (
+            "gated",
+            "#[cfg(test)]
+mod tests;
+",
+        ),
+        (
+            "ungated",
+            "mod tests;
+",
+        ),
+    ] {
+        std::fs::create_dir_all(root.join(module)).unwrap();
+        std::fs::write(root.join(format!("{module}.rs")), declaration).unwrap();
+        std::fs::write(
+            root.join(module).join("tests.rs"),
+            "fn f() { Command::new(\"git\"); }
+",
+        )
+        .unwrap();
+    }
+    let mut files = Vec::new();
+    sources(&root, &mut files);
+    let names: Vec<String> = files
+        .iter()
+        .map(|file| {
+            file.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!names.contains(&"gated/tests.rs".to_string()), "{names:?}");
+    assert!(names.contains(&"ungated/tests.rs".to_string()), "{names:?}");
 }
