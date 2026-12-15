@@ -12,10 +12,12 @@
 //! questions about a model (its seam support, window and token counts).
 
 mod endpoint;
+mod estimate;
+mod holders;
 mod local;
 mod telemetry;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use imperium_api::{LocalLease, LocalModels, Priority, Usage};
@@ -24,6 +26,8 @@ use imperium_protocol::session::SessionEvent;
 
 use crate::ResolvedModel;
 
+pub(crate) use estimate::{message_tokens, prompt_tokens, text_tokens, whole};
+pub(crate) use holders::{Held, Route, TurnHolders};
 #[cfg(test)]
 use telemetry::generation_speed;
 pub(crate) use telemetry::{currency_of, millis, token_usage};
@@ -81,6 +85,12 @@ impl CallTicket {
         self.lease.as_ref().and_then(|lease| lease.max_tokens)
     }
 
+    /// Whether the lease reserved less reply room than the request's own cap `asked`: the call
+    /// then has to be opened again uncapped before anything is sent.
+    pub(crate) fn reservation_short(&self, asked: Option<u64>) -> bool {
+        matches!((self.max_tokens(), asked), (Some(room), Some(asked)) if u64::from(room) < asked)
+    }
+
     /// How long the call waited for a slot or room; `None` for an endpoint, which has no queue.
     pub(crate) fn queue_wait(&self) -> Option<Duration> {
         self.lease.as_ref().map(|lease| lease.waited)
@@ -93,6 +103,9 @@ pub struct ModelRuntime {
     clients: ChatClients,
     http: reqwest::Client,
     local: Option<Arc<dyn LocalModels>>,
+    /// The session's cap on one model's concurrent Ratio calls, made when a turn first uses
+    /// the model.
+    caps: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
 
 impl ModelRuntime {
@@ -107,6 +120,7 @@ impl ModelRuntime {
             clients,
             http,
             local,
+            caps: Mutex::default(),
         }
     }
 
@@ -144,6 +158,54 @@ impl ModelRuntime {
             client,
             lease: Some(lease),
         })
+    }
+
+    /// The holders of `agent_holder`'s turn on `model`, when it runs on the local runtime; see
+    /// [`TurnHolders`]. The session's cap on the model's concurrent calls is `k = max(1,
+    /// slots / 2)`, and the pool has `k` holders; `k` is 1 while the runtime cannot say how many
+    /// slots the model has.
+    pub(crate) fn turn(
+        &self,
+        model: &ResolvedModel,
+        agent_holder: &str,
+    ) -> Option<Arc<TurnHolders>> {
+        if !model.local {
+            return None;
+        }
+        let local = Arc::clone(self.local.as_ref()?);
+        let k = local
+            .slots(&model.model)
+            .map_or(1, |slots| (slots / 2).max(1)) as usize;
+        let cap = Arc::clone(
+            self.caps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(model.model.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(k))),
+        );
+        Some(TurnHolders::new(
+            local,
+            &model.model,
+            agent_holder,
+            k,
+            cap,
+            holders::IDLE_STEP_ASIDE,
+        ))
+    }
+
+    /// Whether a local `model` can be called at all: the runtime is there and knows the model.
+    pub(crate) fn local_available(&self, model: &ResolvedModel) -> Result<(), String> {
+        let Some(local) = self.local.as_deref() else {
+            return Err("no llama.cpp runtime is configured".to_owned());
+        };
+        if local.has_model(&model.model) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the local model {} is not installed on this machine",
+                model.model
+            ))
+        }
     }
 
     /// The `ModelCallCompleted` event for a finished call to `model`, with the measured speed

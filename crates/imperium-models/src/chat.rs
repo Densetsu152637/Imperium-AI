@@ -389,6 +389,9 @@ pub struct RawRequest<'a> {
     pub model: &'a str,
     pub prompt: &'a str,
     pub max_tokens: Option<u32>,
+    /// For a llama.cpp server: the slot to run the request on (`id_slot`), as for a chat
+    /// request; see [`ChatRequest::slot`].
+    pub slot: Option<u32>,
 }
 
 /// How a request's seam is sent to one endpoint: the form it takes a schema in, and whether it
@@ -488,6 +491,7 @@ pub async fn stream_completion(
         model,
         prompt,
         max_tokens,
+        slot,
     } = request;
     let url = format!("{}/completions", endpoint.base_url.trim_end_matches('/'));
     let mut body = json!({
@@ -498,6 +502,11 @@ pub async fn stream_completion(
     });
     if let Some(max_tokens) = max_tokens {
         body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(slot) = slot {
+        // The same pin as a chat request's: the slot's cached prompt is reused.
+        body["id_slot"] = json!(slot);
+        body["cache_prompt"] = json!(true);
     }
     if support.temperature
         && takes_temperature(model)
@@ -1190,6 +1199,7 @@ mod tests {
                 model: "m",
                 prompt: "2+2=",
                 max_tokens: Some(4),
+                slot: Some(2),
             },
             &RequestSeam {
                 logprobs: Some(1),
@@ -1218,6 +1228,7 @@ mod tests {
         assert!(body.get("messages").is_none() && body.get("response_format").is_none());
         assert_eq!(body["max_tokens"], 4);
         assert_eq!(body["top_k"], 5);
+        assert_eq!(body["id_slot"], 2, "a raw completion pins its slot too");
     }
 
     #[tokio::test]
