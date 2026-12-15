@@ -465,9 +465,8 @@ async fn a_growing_pool_moves_experts_to_ram_and_a_shrink_brings_them_back() {
     assert!(grown.cpu_moe_layers > first.cpu_moe_layers, "{grown:?}");
     let seen = drain(&mut moves);
     assert!(
-        seen.iter().any(
-            |(action, reason)| action == "resize_pool m" && *reason == Reason::ExpertsToRam
-        ),
+        seen.iter()
+            .any(|(action, reason)| action == "resize_pool m" && *reason == Reason::ExpertsToRam),
         "{seen:?}"
     );
     // In use: the pool is not shrunk, however long it sits nearly empty.
