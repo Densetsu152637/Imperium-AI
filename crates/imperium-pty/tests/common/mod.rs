@@ -7,10 +7,59 @@ use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use imperium_pty::{Event, Pty, Spec};
+use imperium_limits::{Config, Limits};
+use imperium_pty::{Event, Pty, Spec, UnitRequest};
 
 /// The longest any wait lasts.
 pub const BOUND: Duration = Duration::from_secs(10);
+
+/// The host's units for a test. `None` when a Linux test has no delegated subtree and may skip
+/// (`IMPERIUM_TEST_CGROUP` unset, unless `IMPERIUM_REQUIRE_CGROUP=1`).
+pub fn make_limits() -> Option<Arc<Limits>> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(parent) = std::env::var_os("IMPERIUM_TEST_CGROUP") else {
+            assert!(
+                std::env::var("IMPERIUM_REQUIRE_CGROUP").as_deref() != Ok("1"),
+                "IMPERIUM_REQUIRE_CGROUP=1 but IMPERIUM_TEST_CGROUP is not set"
+            );
+            return None;
+        };
+        let root = imperium_limits::cgroup::prepare_child(Path::new(&parent), "pty")
+            .expect("the test's cgroup root");
+        Some(Arc::new(
+            Limits::new(Config {
+                cgroup_root: Some(root),
+                // Adopting does not start a process through the launcher.
+                launcher: Some(imperium_limits::Launcher {
+                    program: "/bin/false".into(),
+                    args: Vec::new(),
+                }),
+                ..Config::default()
+            })
+            .expect("limits on the delegated subtree"),
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Some(Arc::new(Limits::new(Config::default()).expect("limits")))
+    }
+}
+
+/// One `Limits` per test binary.
+fn shared_limits() -> Option<Arc<Limits>> {
+    static LIMITS: std::sync::OnceLock<Option<Arc<Limits>>> = std::sync::OnceLock::new();
+    LIMITS.get_or_init(make_limits).clone()
+}
+
+/// A terminal's unit request, for a test that wants one.
+pub fn unit_request() -> Option<UnitRequest> {
+    Some(UnitRequest {
+        limits: shared_limits()?,
+        session: Some("s1".to_owned()),
+        label: "terminal".to_owned(),
+    })
+}
 
 /// A spec with this process's whole environment and, on Linux, the test supervisor binary.
 pub fn spec(program: impl Into<OsString>, args: &[&str], cwd: &Path) -> Spec {
@@ -18,6 +67,11 @@ pub fn spec(program: impl Into<OsString>, args: &[&str], cwd: &Path) -> Spec {
     spec.args = args.iter().map(OsString::from).collect();
     spec.env = std::env::vars_os().collect();
     spec.env.push(("TERM".into(), "xterm-256color".into()));
+    // `IMPERIUM_TEST_UNIT=1` runs every test's terminal in a unit, so the terminal plan's stop
+    // tests (the fork bomb, the supervisor's) also pass through `Limits::adopt` (stage 7).
+    if std::env::var("IMPERIUM_TEST_UNIT").as_deref() == Ok("1") {
+        spec.limits = unit_request();
+    }
     #[cfg(target_os = "linux")]
     {
         spec.supervisor = Some(imperium_pty::Supervisor {

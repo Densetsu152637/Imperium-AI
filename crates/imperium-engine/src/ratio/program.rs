@@ -39,17 +39,34 @@ pub struct Program {
     pub constants: Vec<(String, String)>,
     /// The `@turn` entry: its module path, its name and the origin its frame carries.
     turn: Option<(String, String)>,
-    /// Why the package's `@turn` entry cannot run, when it has one that cannot: another package
-    /// of the program has an item of the same module path and name, and Ratio finds an entry by
-    /// those alone (`Prepared::find`), so the evaluation would start the other package's.
+    /// The `@task` entry (a subagent's), as `turn` is found.
+    task: Option<(String, String)>,
+    /// Why the package's `@turn` entry cannot run, when it has one that cannot. None since
+    /// Ratio 0.7.0: an entry is found in the package's own modules (`Prepared::find_in`), so
+    /// an imported package's item of the same module path and name never stands in for it.
     pub turn_problem: Option<String>,
 }
 
 impl Program {
     /// The `@turn` entry, as the evaluation starts it, and the origin its frame carries.
     pub fn turn_entry(&self) -> Option<(Entry, FrameOrigin)> {
-        let (path, name) = self.turn.as_ref()?;
-        let entry = self.prepared.find(path, name)?;
+        self.entry_of(self.turn.as_ref()?)
+    }
+
+    /// The `@task` entry, as a subagent starts it, and the origin its frame carries.
+    pub fn task_entry(&self) -> Option<(Entry, FrameOrigin)> {
+        self.entry_of(self.task.as_ref()?)
+    }
+
+    /// Whether the package has a `@task` entry.
+    pub fn has_task(&self) -> bool {
+        self.task.is_some()
+    }
+
+    fn entry_of(&self, (path, name): &(String, String)) -> Option<(Entry, FrameOrigin)> {
+        // In this package only: an import's `main.ratio::turn` (Emperor imports Consul) is
+        // never the entry.
+        let entry = self.prepared.find_in(&self.name, path, name)?;
         let key = format!("{path}::{name}");
         let origin = self
             .prepared
@@ -162,35 +179,22 @@ pub fn compile(registry: &dyn Registry, name: &str) -> Result<Program, ProgramEr
         .and_then(|id| loaded.module(id))
         .and_then(|m| ::ratio::names::version_of(&m.ast))
         .map(|v| v.to_string());
-    let turn = program.signatures.iter().find_map(|sig| {
-        if sig.entry.as_deref() != Some("turn") {
-            return None;
-        }
-        let module = program.modules.get(sig.item.module as usize)?;
-        if module.package != name {
-            return None;
-        }
-        let item = module.items.get(sig.item.item as usize)?.as_ref()?;
-        Some((module.path.clone(), item.name.clone()))
-    });
-    // An entry another package's item shadows cannot be started by name: refuse it rather than
-    // run the other package's code under this package's identity.
-    let shadowed_by = turn.as_ref().and_then(|(path, item)| {
-        program
-            .modules
-            .iter()
-            .filter(|m| m.package != name && &m.path == path)
-            .find(|m| m.items.iter().flatten().any(|i| &i.name == item))
-            .map(|m| m.package.clone())
-    });
-    let turn_problem = shadowed_by.as_ref().zip(turn.as_ref()).map(|(other, (path, item))| {
-        format!(
-            "{name}'s `@turn` entry `{path}::{item}` cannot run: {other}, which it imports, has \
-             an item of the same module path and name, and this Ratio release finds an entry by \
-             those alone"
-        )
-    });
-    let turn = if turn_problem.is_some() { None } else { turn };
+    let entry = |kind: &str| {
+        program.signatures.iter().find_map(|sig| {
+            if sig.entry.as_deref() != Some(kind) {
+                return None;
+            }
+            let module = program.modules.get(sig.item.module as usize)?;
+            if module.package != name {
+                return None;
+            }
+            let item = module.items.get(sig.item.item as usize)?.as_ref()?;
+            Some((module.path.clone(), item.name.clone()))
+        })
+    };
+    let turn = entry("turn");
+    let task = entry("task");
+    let turn_problem = None;
     Ok(Program {
         name: name.to_owned(),
         version,
@@ -201,6 +205,7 @@ pub fn compile(registry: &dyn Registry, name: &str) -> Result<Program, ProgramEr
         constants,
         prepared,
         turn,
+        task,
         turn_problem,
     })
 }

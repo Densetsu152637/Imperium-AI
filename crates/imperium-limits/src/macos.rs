@@ -81,6 +81,19 @@ impl Limits {
         None
     }
 
+    /// Puts the running process `pid` (a terminal's shell, the leader of its session and
+    /// group) in a new unit: the poll covers its group and descendants from now on.
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn adopt(&self, spec: UnitSpec, pid: u32) -> Result<Arc<UnitOs>, LimitError> {
+        let pgid = i32::try_from(pid).map_err(|err| LimitError::new("adopt", err))?;
+        Ok(Arc::new(UnitOs {
+            shared: Shared::default(),
+            caps: std::sync::Mutex::new(spec.caps),
+            pgid,
+            interval: POLL,
+        }))
+    }
+
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn command(
         &self,
@@ -112,7 +125,7 @@ impl Prepared {
             child,
             Arc::new(UnitOs {
                 shared: Shared::default(),
-                caps: self.spec.caps,
+                caps: std::sync::Mutex::new(self.spec.caps),
                 pgid,
                 interval,
             }),
@@ -122,13 +135,31 @@ impl Prepared {
 
 pub(crate) struct UnitOs {
     pub(crate) shared: Shared,
-    caps: Caps,
+    /// Changed in place by [`UnitOs::set_caps`] (an adopted terminal switching to `command`).
+    caps: std::sync::Mutex<Caps>,
     /// The unit's process group, led by its main process.
     pgid: i32,
     interval: Duration,
 }
 
 impl UnitOs {
+    pub(crate) fn caps(&self) -> Caps {
+        *self
+            .caps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The poll reads the caps each sample, so this is the whole switch.
+    #[allow(clippy::unnecessary_wraps)]
+    pub(crate) fn set_caps(&self, caps: Caps) -> Result<(), LimitError> {
+        *self
+            .caps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = caps;
+        Ok(())
+    }
+
     /// The names of the processes in the unit's group now.
     pub(crate) fn process_names(&self) -> Vec<String> {
         group_pids(self.pgid)
@@ -159,11 +190,12 @@ impl UnitOs {
     }
 
     pub(crate) fn not_enforced(&self) -> Vec<Limit> {
+        let caps = self.caps();
         let mut missing = Vec::new();
-        if self.caps.cpu_percent.is_some() {
+        if caps.cpu_percent.is_some() {
             missing.push(Limit::Cpu);
         }
-        if self.caps.tasks.is_some() {
+        if caps.tasks.is_some() {
             missing.push(Limit::Tasks);
         }
         missing
@@ -227,7 +259,7 @@ impl Monitor {
 
     pub(crate) fn check(&mut self) -> Option<(Limit, u64)> {
         let members = self.members();
-        let caps = self.os.caps;
+        let caps = self.os.caps();
         let Some(memory) = total_memory(&members, caps.memory_bytes.is_some(), footprint, gone)
         else {
             return Some((Limit::Unmeasured, 0));
@@ -271,8 +303,18 @@ impl Monitor {
     /// Whether any process of the unit is left. A live member that cannot be read or signalled
     /// (another user's process, say) keeps this true until the unit is stopped or a cap trips:
     /// the unit is not finished while it runs.
+    ///
+    /// It also refreshes the unit's process count: after the main process exits the last
+    /// poll's count (which still included it) is otherwise never replaced, and a command that
+    /// left nothing would be reported as leaving a process behind.
     pub(crate) fn alive(&mut self) -> bool {
-        !self.members().is_empty()
+        let members = self.members();
+        let count = u32::try_from(members.len()).unwrap_or(u32::MAX);
+        self.os
+            .shared
+            .processes
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+        !members.is_empty()
     }
 
     /// After the leader is reaped: kills every member whose start time still matches. Darwin has

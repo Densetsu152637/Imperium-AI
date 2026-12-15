@@ -62,25 +62,24 @@ impl Walked {
 /// Notes on what a search left out, one per line: files a rule withholds, a walk that stopped
 /// early, and (in a remote runtime) ignore files that could not be applied.
 fn notes_text(withheld: usize, stopped: bool, ignore_not_applied: bool) -> String {
-    let mut notes = String::new();
-    if withheld > 0 {
-        notes.push_str(&format!(
-            "\n[{withheld} matching file(s) left out: a permission rule asks about or denies \
-             reading them; use read_file to have the user approve one]"
-        ));
-    }
-    if stopped {
-        notes.push_str(&format!(
-            "\n[stopped after {MAX_VISITED} entries: search a smaller folder]"
-        ));
-    }
-    if ignore_not_applied {
-        notes.push_str(
+    [
+        (withheld > 0).then(|| {
+            format!(
+                "\n[{withheld} matching file(s) left out: a permission rule asks about or denies \
+                 reading them; use read_file to have the user approve one]"
+            )
+        }),
+        stopped
+            .then(|| format!("\n[stopped after {MAX_VISITED} entries: search a smaller folder]")),
+        ignore_not_applied.then(|| {
             "\n[ignore files were not applied: git is not available here, or this folder is not \
-             in a git work tree; set include_ignored to search everything]",
-        );
-    }
-    notes
+             in a git work tree; set include_ignored to search everything]"
+                .to_string()
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// The directory walk every search shares: `.git` is skipped, ignore files are honoured when
@@ -117,6 +116,22 @@ pub(crate) fn withheld_by_rule(workspace: &Workspace, tools: &[&str], full: &Pat
     })
 }
 
+/// The file a walk entry stands for: itself when it is a file, the target of a link to a file
+/// inside the workspace (as for read_file); `None` for anything else.
+fn file_of(workspace: &Workspace, entry: &ignore::DirEntry) -> Option<PathBuf> {
+    if entry.path_is_symlink() {
+        workspace
+            .resolve(&entry.path().to_string_lossy())
+            .ok()
+            .filter(|target| target.is_file())
+    } else {
+        entry
+            .file_type()
+            .is_some_and(|kind| kind.is_file())
+            .then(|| entry.path().to_path_buf())
+    }
+}
+
 /// Files under the scope's folder, sorted by path, minus those a rule asks about or denies for
 /// `tool` or for `read_file` (a search never asks per file, so it leaves them out).
 fn walk(
@@ -146,16 +161,9 @@ fn walk(
             break;
         }
         let Ok(entry) = entry else { continue };
-        let mut full = entry.path().to_path_buf();
-        if entry.path_is_symlink() {
-            // Only a link to a file inside the workspace counts, as for read_file.
-            match workspace.resolve(&full.to_string_lossy()) {
-                Ok(target) if target.is_file() => full = target,
-                _ => continue,
-            }
-        } else if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+        let Some(full) = file_of(workspace, &entry) else {
             continue;
-        }
+        };
         let relative = entry
             .path()
             .strip_prefix(&base)
@@ -301,12 +309,10 @@ pub(crate) fn grep_files(
         names.as_ref().is_none_or(|names| names.matches(relative))
     })?;
     let context = query.context.min(MAX_CONTEXT);
-    let mut seen = 0usize;
-    let mut shown = 0usize;
-    let mut more = false;
+    let mut page = Page::default();
     let mut out = String::new();
     let mut truncated = false;
-    'files: for file in &walked.files {
+    for file in &walked.files {
         let Ok(metadata) = std::fs::metadata(&file.full) else {
             continue;
         };
@@ -321,62 +327,94 @@ pub(crate) fn grep_files(
         }
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
-        let shown_path = workspace.display(&file.full);
-        // The matching lines of this file that fall in the page.
-        let mut hits = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            if !regex.is_match(line) {
-                continue;
-            }
-            seen += 1;
-            if seen <= scope.offset {
-                continue;
-            }
-            if shown == scope.max_results {
-                more = true;
+        let hits = page_hits(&lines, &regex, scope, &mut page);
+        if !hits.is_empty() {
+            let shown_path = workspace.display(&file.full);
+            truncated = print_hits(&mut out, &shown_path, &lines, &hits, context);
+            if truncated {
                 break;
             }
-            shown += 1;
-            hits.push(index);
         }
-        if !hits.is_empty() {
-            let mut last_printed: Option<usize> = None;
-            for &hit in &hits {
-                let from = hit.saturating_sub(context);
-                let to = (hit + context).min(lines.len() - 1);
-                let from = match last_printed {
-                    Some(last) if from <= last + 1 => last + 1,
-                    Some(_) if context > 0 => {
-                        out.push_str("--\n");
-                        from
-                    }
-                    _ => from,
-                };
-                for (index, line) in lines.iter().enumerate().take(to + 1).skip(from) {
-                    let separator = if hits.contains(&index) { ':' } else { '-' };
-                    let line = imperium_api::truncate_chars(line, MAX_LINE_CHARS);
-                    out.push_str(&format!(
-                        "{shown_path}{separator}{}{separator}{line}\n",
-                        index + 1
-                    ));
-                    last_printed = Some(index);
-                }
-                if out.len() > MAX_OUTPUT_CHARS {
-                    truncated = true;
-                    break 'files;
-                }
-            }
-            if context > 0 {
-                out.push_str("--\n");
-            }
-        }
-        if more {
+        if page.more {
             break;
         }
     }
+    let (shown, seen, more) = (page.shown, page.seen, page.more);
     let mut out = grep_text(out, query, scope, (shown, seen), more, truncated);
     out.push_str(&walked.notes());
     Ok(out)
+}
+
+/// How far a `grep` has got through the matches: `seen` found so far, `shown` of them on the
+/// page, and whether `more` were left for the next page.
+#[derive(Debug, Default)]
+struct Page {
+    seen: usize,
+    shown: usize,
+    more: bool,
+}
+
+/// The indexes of the lines of one file that match `regex` and fall in the page (after the
+/// scope's offset, up to its result limit); `page` counts them.
+fn page_hits(lines: &[&str], regex: &regex::Regex, scope: &Scope, page: &mut Page) -> Vec<usize> {
+    let mut hits = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if !regex.is_match(line) {
+            continue;
+        }
+        page.seen += 1;
+        if page.seen <= scope.offset {
+            continue;
+        }
+        if page.shown == scope.max_results {
+            page.more = true;
+            break;
+        }
+        page.shown += 1;
+        hits.push(index);
+    }
+    hits
+}
+
+/// Appends the lines around each of `hits` to `out` as `path:line:text` (and `path-line-text`
+/// context lines, with `--` between separate groups). Returns whether `out` grew past
+/// [`MAX_OUTPUT_CHARS`], which ends the output where it is.
+fn print_hits(
+    out: &mut String,
+    shown_path: &str,
+    lines: &[&str],
+    hits: &[usize],
+    context: usize,
+) -> bool {
+    let mut last_printed: Option<usize> = None;
+    for &hit in hits {
+        let from = hit.saturating_sub(context);
+        let to = (hit + context).min(lines.len() - 1);
+        let from = match last_printed {
+            Some(last) if from <= last + 1 => last + 1,
+            Some(_) if context > 0 => {
+                out.push_str("--\n");
+                from
+            }
+            _ => from,
+        };
+        for (index, line) in lines.iter().enumerate().take(to + 1).skip(from) {
+            let separator = if hits.contains(&index) { ':' } else { '-' };
+            let line = imperium_api::truncate_chars(line, MAX_LINE_CHARS);
+            out.push_str(&format!(
+                "{shown_path}{separator}{}{separator}{line}\n",
+                index + 1
+            ));
+            last_printed = Some(index);
+        }
+        if out.len() > MAX_OUTPUT_CHARS {
+            return true;
+        }
+    }
+    if context > 0 {
+        out.push_str("--\n");
+    }
+    false
 }
 
 /// What `grep` returns for the lines it printed in `out`: `shown` of `seen` matches were
@@ -449,19 +487,19 @@ async fn walk_remote(
     mut keep: impl FnMut(&str) -> bool + Send,
 ) -> Result<RemoteWalk, ToolError> {
     let listing = remote_files::list_files(workspace, &scope.path, scope.include_ignored).await?;
-    let mut files = Vec::new();
-    let mut withheld = 0;
-    for relative in listing.files {
-        if !keep(&relative) {
-            continue;
-        }
-        let full = join_path(&listing.dir, &relative);
-        if withheld_by_rule_remote(workspace, &[tool, "read_file"], &full) {
-            withheld += 1;
-            continue;
-        }
-        files.push(relative);
-    }
+    let (files, withheld) = listing
+        .files
+        .into_iter()
+        .filter(|relative| keep(relative))
+        .fold((Vec::new(), 0), |(mut files, withheld), relative| {
+            let full = join_path(&listing.dir, &relative);
+            if withheld_by_rule_remote(workspace, &[tool, "read_file"], &full) {
+                (files, withheld + 1)
+            } else {
+                files.push(relative);
+                (files, withheld)
+            }
+        });
     Ok(RemoteWalk {
         dir: listing.dir,
         files,
@@ -501,71 +539,59 @@ type Printed = Vec<(String, usize, String, bool)>;
 /// listed files the rules let through): `rg` handed a name that is a folder by now walks into
 /// it, and nothing found there was asked about.
 fn parse_rg(stdout: &str, known: &HashSet<&str>) -> Printed {
-    let mut printed = Vec::new();
-    for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let matched = match message["type"].as_str() {
-            Some("match") => true,
-            Some("context") => false,
-            _ => continue,
-        };
-        let data = &message["data"];
-        let (Some(path), Some(number), Some(text)) = (
-            data["path"]["text"].as_str(),
-            data["line_number"].as_u64(),
-            data["lines"]["text"].as_str(),
-        ) else {
-            continue;
-        };
-        if !known.contains(path) {
-            continue;
-        }
-        let Ok(number) = usize::try_from(number) else {
-            continue;
-        };
-        let text = text.trim_end_matches(['\n', '\r']);
-        printed.push((path.to_string(), number, text.to_string(), matched));
-    }
-    printed
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let message = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            let matched = match message["type"].as_str() {
+                Some("match") => true,
+                Some("context") => false,
+                _ => return None,
+            };
+            let data = &message["data"];
+            let (path, number, text) = (
+                data["path"]["text"].as_str()?,
+                data["line_number"].as_u64()?,
+                data["lines"]["text"].as_str()?,
+            );
+            if !known.contains(path) {
+                return None;
+            }
+            let number = usize::try_from(number).ok()?;
+            let text = text.trim_end_matches(['\n', '\r']);
+            Some((path.to_string(), number, text.to_string(), matched))
+        })
+        .collect()
 }
 
 /// The lines of `grep -n -H` output: `path:line:text` for a match, `path-line-text` for context,
 /// `--` between groups. A path is told from the rest by being one of `known` (a name may hold a
 /// `:` or a `-`).
 fn parse_grep(stdout: &str, known: &HashSet<&str>) -> Printed {
-    let mut printed = Vec::new();
-    for line in stdout.lines() {
-        if line == "--" {
-            continue;
-        }
-        for (at, separator) in line.char_indices() {
-            if separator != ':' && separator != '-' {
-                continue;
-            }
-            if !known.contains(&line[..at]) {
-                continue;
-            }
-            let rest = &line[at + 1..];
-            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-            if digits == 0 || !rest[digits..].starts_with(separator) {
-                continue;
-            }
-            let Ok(number) = rest[..digits].parse::<usize>() else {
-                continue;
-            };
-            let text = &rest[digits + 1..];
-            printed.push((
-                line[..at].to_string(),
-                number,
-                text.to_string(),
-                separator == ':',
-            ));
-            break;
-        }
-    }
-    printed
+    stdout
+        .lines()
+        .filter(|line| *line != "--")
+        .filter_map(|line| {
+            line.char_indices().find_map(|(at, separator)| {
+                if (separator != ':' && separator != '-') || !known.contains(&line[..at]) {
+                    return None;
+                }
+                let rest = &line[at + 1..];
+                let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+                if digits == 0 || !rest[digits..].starts_with(separator) {
+                    return None;
+                }
+                let number = rest[..digits].parse::<usize>().ok()?;
+                let text = &rest[digits + 1..];
+                Some((
+                    line[..at].to_string(),
+                    number,
+                    text.to_string(),
+                    separator == ':',
+                ))
+            })
+        })
+        .collect()
 }
 
 /// The first line of a search program's standard error that is not about one file it could not
@@ -715,15 +741,18 @@ pub(crate) async fn grep_remote(
     {
         return Err(ToolError::Invalid(format!("bad pattern: {message}")));
     }
-    let mut by_file: HashMap<String, FileLines> = HashMap::new();
-    for (path, number, text, matched) in printed {
-        let entry = by_file
-            .entry(path)
-            .or_default()
-            .entry(number)
-            .or_insert((text, matched));
-        entry.1 |= matched;
-    }
+    let mut by_file = printed.into_iter().fold(
+        HashMap::<String, FileLines>::new(),
+        |mut by_file, (path, number, text, matched)| {
+            let entry = by_file
+                .entry(path)
+                .or_default()
+                .entry(number)
+                .or_insert((text, matched));
+            entry.1 |= matched;
+            by_file
+        },
+    );
     let mut paths: Vec<String> = by_file.keys().cloned().collect();
     paths.sort_by(|left, right| path_order(left, right));
     let files: Vec<(String, FileLines)> = paths
@@ -1128,5 +1157,38 @@ mod tests {
         assert_eq!(expand_braces("*.{ts,tsx}"), ["*.ts", "*.tsx"]);
         assert_eq!(expand_braces("{a,b}/{c,d}").len(), 4);
         assert_eq!(expand_braces("plain"), ["plain"]);
+    }
+
+    #[test]
+    fn local_grep_hits_page_by_offset_and_limit_and_print_with_context() {
+        let regex = regex::Regex::new("hit").unwrap();
+        let lines = ["a", "hit 1", "b", "c", "d", "hit 2", "e"];
+        let scope = Scope {
+            path: ".".into(),
+            include_ignored: false,
+            offset: 0,
+            max_results: 1,
+        };
+        let mut page = Page::default();
+        let hits = page_hits(&lines, &regex, &scope, &mut page);
+        assert_eq!(hits, [1]);
+        assert!(page.more);
+        assert_eq!((page.seen, page.shown), (2, 1));
+
+        let mut out = String::new();
+        assert!(!print_hits(&mut out, "f.txt", &lines, &[1, 5], 1));
+        assert_eq!(
+            out,
+            "f.txt-1-a\nf.txt:2:hit 1\nf.txt-3-b\n--\nf.txt-5-d\nf.txt:6:hit 2\nf.txt-7-e\n--\n"
+        );
+    }
+
+    #[test]
+    fn notes_say_what_a_search_left_out() {
+        assert_eq!(notes_text(0, false, false), "");
+        let all = notes_text(2, true, true);
+        assert!(all.starts_with("\n[2 matching file(s) left out"));
+        assert!(all.contains("[stopped after"));
+        assert!(all.ends_with("search everything]"));
     }
 }

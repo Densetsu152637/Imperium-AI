@@ -1,0 +1,24 @@
+# cargo-fuzz targets for the relay wire protocol (nightly; `cargo +nightly fuzz run decode`).
+# Kept out of the main workspace: libFuzzer needs a nightly toolchain and sanitizer flags.
+[package]
+name = "imperium-remote-proto-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+imperium-remote-proto = { path = ".." }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
