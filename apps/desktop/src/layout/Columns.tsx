@@ -209,13 +209,8 @@ type Edit = {
 function PanelMenu({ panel, fold, collapsed }: { panel: PanelSpec; fold?: Fold; collapsed: boolean }) {
   const own = collapsed ? [] : (panel.menu ?? []);
   const column = fold?.column;
-  const items: MenuItem[] = panelMenuEntries({
-    own: own.length,
-    column,
-    moves: panel.moves?.length ?? 0,
-    canDetach: !!panel.onDetach,
-    canClose: !!panel.onClose,
-  }).map((entry) => {
+  // A function rather than a `map` callback, so the compiler checks the switch is exhaustive.
+  const itemFor = (entry: ReturnType<typeof panelMenuEntries>[number]): MenuItem => {
     switch (entry.kind) {
       case "panel":
         return own[entry.index];
@@ -228,7 +223,14 @@ function PanelMenu({ panel, fold, collapsed }: { panel: PanelSpec; fold?: Fold; 
       case "close":
         return { label: entry.label, icon: X, onSelect: () => panel.onClose?.() };
     }
-  });
+  };
+  const items = panelMenuEntries({
+    own: own.length,
+    column,
+    moves: panel.moves?.length ?? 0,
+    canDetach: !!panel.onDetach,
+    canClose: !!panel.onClose,
+  }).map(itemFor);
   if (items.length === 0) return null;
   return <Menu label={`${panel.title} options`} items={items} className="panel-menu-button" />;
 }

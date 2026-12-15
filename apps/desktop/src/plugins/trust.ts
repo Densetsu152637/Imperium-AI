@@ -41,7 +41,11 @@ export function serverLine(server: PluginServerRun): string {
 }
 
 /** Every hook and server a preview lists, as plain lines (hooks first). */
-export const runLines = (preview: PluginPreview) => ({ hooks: preview.hooks.map(hookLine), servers: preview.servers.map(serverLine) });
+export const runLines = (preview: PluginPreview) => ({
+  hooks: preview.hooks.map(hookLine),
+  servers: preview.servers.map(serverLine),
+  harnesses: preview.harnesses.map((name) => `Ratio harness ${plain(name)}`),
+});
 
 export type RunDiff =
   | { kind: "unchanged"; otherFilesChanged: boolean }
@@ -59,8 +63,8 @@ export function diffRuns(before: PluginPreview | null, after: PluginPreview): Ru
   if (before.runs_digest === after.runs_digest) return { kind: "unchanged", otherFilesChanged: before.sha256 !== after.sha256 };
   const a = runLines(before);
   const b = runLines(after);
-  const old = new Set([...a.hooks, ...a.servers]);
-  const now = new Set([...b.hooks, ...b.servers]);
+  const old = new Set([...a.hooks, ...a.servers, ...a.harnesses]);
+  const now = new Set([...b.hooks, ...b.servers, ...b.harnesses]);
   return { kind: "changed", added: [...now].filter((l) => !old.has(l)), removed: [...old].filter((l) => !now.has(l)) };
 }
 
@@ -97,9 +101,10 @@ export const approvalSource = (plugin: Pick<InstalledPlugin, "id" | "folder">): 
  * it withholds whether or not it has code), and this platform can approve.
  */
 export const offersApprove = (
-  plugin: Pick<InstalledPlugin, "withheld" | "hooks" | "servers"> & { origin?: string | null },
+  plugin: Pick<InstalledPlugin, "withheld" | "hooks" | "servers" | "harnesses"> & { origin?: string | null },
   platformBlock: string | null,
-): boolean => plugin.withheld && (plugin.hooks > 0 || plugin.servers.length > 0 || plugin.origin === "agent") && !platformBlock;
+): boolean =>
+  plugin.withheld && (plugin.hooks > 0 || plugin.servers.length > 0 || plugin.harnesses.length > 0 || plugin.origin === "agent") && !platformBlock;
 
 /** Reads what the trust view shows for a folder that did not come from a marketplace: what it would run now, and no comparison. */
 export async function loadFolderTrust(api: Pick<Api, "inspectFolder">, folder: string, kind?: "skill"): Promise<TrustData> {
@@ -114,7 +119,7 @@ export const isUpToDate = (preview: PluginPreview): boolean => !!preview.install
  * installed is approved whether or not it has code, since what it adds reaches every later session.
  */
 export const needsApproval = (preview: PluginPreview): boolean =>
-  preview.hooks.length > 0 || preview.servers.length > 0 || preview.source_kind === "folder" || preview.source_kind === "skill";
+  preview.hooks.length > 0 || preview.servers.length > 0 || preview.harnesses.length > 0 || preview.source_kind === "folder" || preview.source_kind === "skill";
 
 /** The reason a platform cannot approve at all, or null. Windows counts no approval before signed releases. */
 export function platformReason(userAgent: string): string | null {

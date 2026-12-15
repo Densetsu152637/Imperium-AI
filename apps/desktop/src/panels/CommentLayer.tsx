@@ -10,6 +10,7 @@ import { MessageSquarePlus } from "lucide-react";
 import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 
 import { commentableMessage, comments, isCommentable } from "../sessions/comments";
+import { sequence } from "../shared/cell.ts";
 
 /** Marks an assistant message's element: the only place a selection can be commented on. */
 export const COMMENT_TARGET = "data-comment-message";
@@ -42,11 +43,11 @@ const messageOf = (node: Node | null) => elementOf(node)?.closest(`[${COMMENT_TA
 
 /** A stable id per message element, for `commentableMessage`. */
 const messageIds = new WeakMap<Element, string>();
-let nextMessage = 0;
+const nextMessage = sequence();
 const idOf = (element: Element | null): string | null => {
   if (!element) return null;
   let id = messageIds.get(element);
-  if (id === undefined) messageIds.set(element, (id = `message-${++nextMessage}`));
+  if (id === undefined) messageIds.set(element, (id = `message-${nextMessage()}`));
   return id;
 };
 

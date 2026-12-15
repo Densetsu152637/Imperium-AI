@@ -151,7 +151,7 @@ test('rule 4: a P5 transition finishes unless a P0 or P1 event arrives', () => {
 
 test('rule 5: waking plays first from sleeping, before a one-shot and before a loop', () => {
   const env = envOf()
-  let s = started(env)
+  const s = started(env)
   const t = T0 + 5000 + SLEEP
   expect(name(s, t + 1, env)).toBe('sleeping')
   const wokenOnShot = send(s, t + 10, env, { type: 'shot', name: 'jumping', source: 'main' })

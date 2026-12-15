@@ -425,6 +425,42 @@ is read again when the connection returns.
 - **Menu.** The panel's ⋯ menu holds *Find in file*, *Go to line*, *Refresh* (the open file and
   the listed folders), *Show ignored files* or *Hide ignored files*, *Copy path*, *Copy relative
   path* and *Reveal in folder*; what a copy did is said beside the file name.
+- **Markdown preview** (plan 66 stage E5, `src/editor/preview/`). A `.md` or `.markdown` file
+  shows its rendered preview beside the source (under it in a narrow panel); the *Preview* toggle
+  hides and shows it, and above 1 MiB the source shows alone and says why. The file is parsed in a
+  worker (`remark-parse`, `remark-gfm`, `remark-rehype`, pinned exactly) and turned into React
+  elements with `hast-util-to-jsx-runtime`, never HTML strings. A parse over 2 s, a tree deeper
+  than 200 levels or one of more than 200,000 nodes ends the worker and says *This file is too
+  complex to preview*.
+  - Raw HTML in the file shows as text. Only an allowlist of elements is drawn (headings,
+    paragraphs, emphasis, lists, disabled task boxes, tables, quotes, code, rules, breaks, `del`,
+    images, and `section` and `sup` for footnotes); no element keeps a `style` or `on*`
+    attribute, and every id (heading anchors, footnotes) starts with the preview's own prefix.
+  - Links are buttons, never anchors. An address passes react-markdown's `defaultUrlTransform` and
+    the classifier in `src/shared/links.ts`: `#anchor` scrolls the preview, a relative path opens
+    that file in the panel when it stays inside the file's root. One that climbs out of the root
+    is followed only when, by its spelling alone, it lands inside another of the session's
+    folders (`files.roots`), never past its own root's drive or share: `files.locate` then places
+    it, and itself refuses by spelling, before any file system call, a path under none of the
+    session's folders. Any other relative path (out of every folder, naming a drive or a share,
+    or escaped) is text and is never sent to Imperium Core, so a crafted link cannot make it
+    reach a network share. `http` and `https` open only after a confirmation that
+    shows the full address, the host in punycode and the link's text. Any other address, `mailto`
+    included, is text, with the reason in a tooltip: the native opener hands only http and https
+    addresses to the system, the narrow choice kept on purpose.
+  - Images are local only: a relative path inside the file's root, read with `files.read` and
+    shown only when Imperium Core found image magic bytes. They load when within a screen of the
+    view, at most 50 per file and 40 MiB in all. A remote image is never fetched (a placeholder
+    with its host and *Open in browser* behind the confirmation); SVG is never shown.
+  - Code blocks are highlighted into spans with the viewer's languages, up to 200,000 characters of code a file (the rest show plain). The preview is parsed again
+    150 ms after the text changes; the source and preview scroll together, and a click on a block
+    brings the source to its line.
+  - Not yet: the preview following typing, which waits for the editable buffer (plan 66 stage
+    E3a); today it follows the file when it is read again.
+  - On Windows, a file or folder whose name ends in a dot or a space (possible on a WSL or Linux
+    share such as `\\wsl.localhost\...`) is refused by the Files panel and the preview, because
+    Windows would read the name as another one; names made only of dots and spaces are refused
+    everywhere.
 - The panel is built in: mods cannot wrap or replace it, and it takes no modules.
 
 ## Shell
@@ -457,8 +493,8 @@ shared package, and `index.css` imports them from `@imperium/ui`): `tokens.css` 
 shell, its navigation, menus and the floating lists of `Select`), `shell.css` (title bar, columns,
 panel headers, sheets, the panel editor, the connect screen), `sidebar.css`, `palette.css`,
 `session.css` (the session column, including the model picker in its footer), `settings.css`,
-`connectors.css`, `models.css`, `environments.css`, `panels.css` (the side panels), `tour.css`,
-`house-models.css`, `mods.css`, `primitives.css` (the shared components: small and icon-only
+`connectors.css`, `models.css`, `environments.css`, `panels.css` (the side panels; an import list of the parts in `styles/panels/`), `tour.css`,
+`house-models.css`, `mods.css`, `primitives.css` (an import list of the parts in `styles/primitives/`: the shared components: small and icon-only
 buttons, fields, the select trigger, switches, checkboxes, tabs, badges, chips, notices, empty and
 loading states, status dots) and `forced-colors.css`. The order matters: rules of equal specificity
 are decided by it, so `primitives.css` and `forced-colors.css` stay last, and a rule that must
@@ -1539,7 +1575,7 @@ installed version read at its own commit; if that cannot be read it says so and 
   (`counted`, `dialog-only`, `dev`), that they cancelled (nothing changed), or why not, noting an install that is now
   withheld.
 - **Install without approving** and **Update without approving** call the daemon's install and update and leave a plugin
-  with code withheld. A plugin with no hooks or servers has nothing to approve and only offers *Install* or *Update*.
+  with code withheld. A plugin with no hooks, servers or Ratio harnesses has nothing to approve and only offers *Install* or *Update*.
 - **Where the platform cannot approve** (Windows before signed releases, or when the answer says no approval counts)
   *Approve* is replaced by the reason, and installing without approving stays.
 - **Secrets** are write-only: one password field per variable a plugin's servers need, a *Saved* or *Missing* badge, and

@@ -1493,7 +1493,7 @@ export function App() {
     { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={envView ? envId : null} onOpen={openWorktree} /> },
     { id: "preview", title: "Preview", body: <PreviewPanel session={session} /> },
     { id: "browser", title: "Browser", body: <BrowserPanel session={session} client={client} /> },
-    { id: "files", title: "Files", body: <FilesPanel model={files} onNewSession={newSessionView} />, menu: filesMenu(files) },
+    { id: "files", title: "Files", body: <FilesPanel model={files} client={client} onNewSession={newSessionView} />, menu: filesMenu(files) },
     ...modPanels("right"),
   ];
   // Approvals appear in the main window only while something waits, but a detached one stays.

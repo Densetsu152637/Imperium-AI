@@ -15,6 +15,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -426,7 +427,7 @@ fn supervise(args: impl IntoIterator<Item = OsString>) -> Result<i32, Failure> {
             break;
         }
     }
-    kill_all(me, shell, &mut status);
+    kill_all(me, shell, &mut status, hooks);
     hooks.linger();
     Ok(status.unwrap_or(128 + 9))
 }
@@ -550,6 +551,69 @@ fn descendants(root: i32) -> Vec<Target> {
     found
 }
 
+/// The cgroup this process is in, when it is a terminal unit of `imperium-limits`: its leaf
+/// is named `u-terminal-<daemon pid>-<n>` and sits under the cgroup2 mount. `None` for anything
+/// else (the terminal was started without a unit, or the host has no delegated subtree).
+fn own_unit_cgroup() -> Option<PathBuf> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = text
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim();
+    let name = Path::new(path).file_name()?.to_str()?;
+    name.starts_with("u-terminal-")
+        .then(|| Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
+}
+
+/// Ends every descendant of `root` with `cgroup.kill` (L8) where the terminal's unit is a
+/// delegated cgroup: they are moved into a child cgroup of the unit's own and that one is
+/// killed, which the kernel does as one step with no fork getting past it. The supervisor stays
+/// in the unit, so it can still reap the shell and report how it ended. Repeated until the walk
+/// finds nothing, for a process that forked from a parent not yet moved. `false` when there is
+/// no such cgroup, the kernel has no `cgroup.kill` (before 5.14) or the move is refused: the
+/// walk then does the work as before.
+fn cgroup_kill(root: i32, shell: Pid, status: &mut Option<i32>) -> bool {
+    let Some(unit) = own_unit_cgroup() else {
+        return false;
+    };
+    let kill = unit.join("k");
+    if let Err(error) = std::fs::create_dir(&kill)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return false;
+    }
+    let deadline = Instant::now() + HUP_WAIT;
+    let mut killed = false;
+    while Instant::now() < deadline {
+        let targets = live_descendants(root);
+        if targets.is_empty() {
+            break;
+        }
+        for target in &targets {
+            // A process that exited since the walk is gone: nothing to move.
+            let _ = std::fs::write(kill.join("cgroup.procs"), target.pid.to_string());
+        }
+        if std::fs::write(kill.join("cgroup.kill"), "1").is_err() {
+            break;
+        }
+        killed = true;
+        reap(shell, status);
+        sleep(POLL);
+    }
+    let emptied = live_descendants(root).is_empty();
+    if emptied {
+        // The killed processes are zombies until the subreaper reaps them.
+        for _ in 0..50 {
+            reap(shell, status);
+            if std::fs::remove_dir(&kill).is_ok() {
+                break;
+            }
+            sleep(POLL);
+        }
+    }
+    killed && emptied
+}
+
 /// The live descendants of `root`.
 fn live_descendants(root: i32) -> Vec<Target> {
     let mut found = descendants(root);
@@ -588,10 +652,10 @@ fn send_signal(pid: i32, start: u64, signal: Signal) -> Delivery {
 /// stubborn is `SIGKILL`ed in the same round, so progress never waits on a process that will not
 /// freeze. A descendant that answers `EPERM` (setuid, privileged) is set aside and reported: it is
 /// the documented residual. After [`SAFETY_CAP`] the supervisor logs what is left and exits (the
-/// daemon's session sweep can still try). A future form is `cgroup.kill` of a cgroup of the
-/// terminal's own, which kills the whole tree atomically where the host delegates a cgroup to the
-/// user.
-fn kill_all(me: Pid, shell: Pid, status: &mut Option<i32>) {
+/// daemon's session sweep can still try). Where the terminal's unit is a delegated cgroup
+/// (`imperium-limits`), the force step is [`cgroup_kill`] instead, which ends the whole tree
+/// atomically; the freeze and kill above stay as its fallback.
+fn kill_all(me: Pid, shell: Pid, status: &mut Option<i32>, hooks: &Hooks) {
     let root = me.as_raw_pid();
     let first = live_descendants(root);
     if first.is_empty() {
@@ -609,6 +673,11 @@ fn kill_all(me: Pid, shell: Pid, status: &mut Option<i32>) {
             break;
         }
         sleep(POLL);
+    }
+    if cgroup_kill(root, shell, status) {
+        hooks.trace("cgroup kill");
+        reap(shell, status);
+        return;
     }
     let outcome = freeze::run(
         || {

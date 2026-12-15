@@ -96,7 +96,7 @@ test("past the safe limit the panes keep a floor that rises to its full value an
 test("a fraction is written as boot.js reads it", () => {
   assert.deepEqual([0, 1, 0.5, 0.35, 1 / 3, 7, -1].map(fractionText), ["0", "1", "0.5", "0.35", "0.333", "1", "0"]);
   const bootScript = readFileSync(new URL("../public/boot.js", import.meta.url), "utf8");
-  const pattern = new RegExp(/var fraction = \/(.*)\/;/.exec(bootScript)?.[1] ?? "$^");
+  const pattern = new RegExp(/const fraction = \/(.*)\/;/.exec(bootScript)?.[1] ?? "$^");
   for (const value of [0, 0.05, 0.333, 0.5, 0.95, 1]) assert.ok(pattern.test(fractionText(value)), fractionText(value));
 });
 

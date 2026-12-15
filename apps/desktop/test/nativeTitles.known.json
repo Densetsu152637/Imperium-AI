@@ -55,8 +55,20 @@
     "count": 1,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/models/browser/ModelBrowser.tsx": {
-    "count": 4,
+  "apps/desktop/src/models/browser/BrowserPanes.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/browser/DownloadOptions.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/browser/ModelCard.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/browser/RepoTitle.tsx": {
+    "count": 1,
     "stage": "UIX/6"
   },
   "apps/desktop/src/models/downloads/DownloadTray.tsx": {
