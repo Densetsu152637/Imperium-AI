@@ -18,6 +18,10 @@
       "brief": {
         "type": "string"
       },
+      "budget": {
+        "description": "With harness: spend cap {tokens, cost_usd, model_calls}.",
+        "type": "object"
+      },
       "critiques": {
         "description": "With role \"critic\": the id of the subagent task this critic reviews. The engine, not the critic's words, ties the critic to that task: when the user has bound escalation, a critic whose structured result (doctrine-result/1) fails a goal counts as a rejection of that task. Leave it out for any other subagent.",
         "type": "string"
@@ -36,6 +40,10 @@
           "high",
           "max"
         ],
+        "type": "string"
+      },
+      "harness": {
+        "description": "A Ratio harness package to run instead of the native loop, one harness.offered lists (e.g. std:default).",
         "type": "string"
       },
       "knowledge": {

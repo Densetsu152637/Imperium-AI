@@ -1,12 +1,16 @@
 // The Files panel: a file of the open session read-only, with line numbers, search and go to
-// line (CodeMirror, files/viewer.tsx). A search box over the session's files (`session.files`)
-// opens a file; `openAt` (files/openAt.ts) opens one at a line. The states are drawn in the
+// line (CodeMirror, files/viewer.tsx). The session's folders are a tree (files/treeView.tsx, listed
+// a folder at a time with `files.list`), and a search box over the session's files
+// (`session.files`) opens a file; `openAt` (files/openAt.ts) opens one at a line. Enter on a file in
+// the tree moves the keyboard to the viewer, and Escape in the viewer moves it back to the tree. The states are drawn in the
 // panel's own frame: no session, nothing open yet, reading, a read that failed, the daemon away,
 // and the file kinds (text, binary, image, an image too large to show). The panel's actions
-// (find, go to line, refresh, copy path) are its header's menu (files/menu.ts).
+// (find, go to line, refresh, copy path) are its header's menu (files/menu.ts). A Markdown file
+// shows its preview beside the source (editor/preview/, plan 66 stage E5).
 
 import { File, FileImage, FileText, FolderOpen, Search } from "lucide-react";
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import type { DaemonClient } from "@imperium/client";
 import type { SessionFile } from "@imperium/protocol";
 
 import { EmptyState, Notice } from "@imperium/ui";
@@ -14,13 +18,27 @@ import { LoadingState } from "../components/LoadingState";
 import { MentionPicker, mentionOptionId } from "../components/MentionPicker";
 import { cutNotice, formatBytes, markerNotice, parseQuickOpen, visibleName, type FileView } from "../files/content.ts";
 import type { FilesModel } from "../files/useFiles.ts";
+import { TreeView } from "../files/treeView.tsx";
 import { Viewer } from "../files/viewer.tsx";
+import { MarkdownSplit } from "../editor/preview/MarkdownSplit.tsx";
+import { isMarkdownName } from "../editor/preview/paths.ts";
+import type { PreviewActions } from "../editor/preview/Preview.tsx";
+import { usePreviewActions } from "../editor/preview/actions.ts";
 
 /** The most matches quick open lists. */
 const QUICK_LIMIT = 50;
 
-export function FilesPanel({ model, onNewSession }: { model: FilesModel; onNewSession?: () => void }) {
+export function FilesPanel({ model, client, onNewSession }: { model: FilesModel; client?: DaemonClient | null; onNewSession?: () => void }) {
   const input = useRef<HTMLInputElement>(null);
+  const preview = usePreviewActions(model, client ?? null);
+  const tree = useRef<HTMLUListElement>(null);
+  const treeId = useId();
+  /** Escape in the viewer's text: the keyboard goes back to the tree's current row. */
+  const toTree = () => {
+    const row = tree.current?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"]');
+    row?.focus();
+    return row != null;
+  };
   if (model.sessionId === null) {
     return (
       <div className="files">
@@ -47,12 +65,15 @@ export function FilesPanel({ model, onNewSession }: { model: FilesModel; onNewSe
           {model.rootsError}
         </Notice>
       )}
-      <Body model={model} focusSearch={() => input.current?.focus()} />
+      {model.tree.rows.length > 0 && <TreeView tree={model.tree} openKey={model.openKey} onOpen={model.openFromTree} treeRef={tree} idBase={treeId} />}
+      <div className="files-open">
+        <Body model={model} preview={preview} focusSearch={() => input.current?.focus()} toTree={toTree} />
+      </div>
     </div>
   );
 }
 
-function Body({ model, focusSearch }: { model: FilesModel; focusSearch: () => void }) {
+function Body({ model, preview, focusSearch, toTree }: { model: FilesModel; preview: PreviewActions; focusSearch: () => void; toTree: () => boolean }) {
   const { shown, file } = model;
   if (shown.kind === "none") {
     return (
@@ -60,7 +81,7 @@ function Body({ model, focusSearch }: { model: FilesModel; focusSearch: () => vo
         className="compact"
         icon={FileText}
         title="No file open"
-        body="Find a file by name to read it here."
+        body="Pick a file in the tree, or find one by name, to read it here."
         action={
           <button onClick={focusSearch} disabled={!model.connected}>
             Find a file
@@ -96,20 +117,17 @@ function Body({ model, focusSearch }: { model: FilesModel; focusSearch: () => vo
           {model.refreshError} The content below is from the last read.
         </Notice>
       )}
-      <Content view={shown.view} model={model} name={name} />
+      <Content view={shown.view} model={model} name={name} preview={preview} toTree={toTree} />
     </>
   );
 }
 
-function Content({ view, model, name }: { view: FileView; model: FilesModel; name: string }) {
+function Content({ view, model, name, preview, toTree }: { view: FileView; model: FilesModel; name: string; preview: PreviewActions; toTree: () => boolean }) {
   const file = model.file;
+  const [previewShown, setPreviewShown] = useState(true);
   if (view.kind === "text") {
     const markers = markerNotice(view.markers);
-    return (
-      <>
-        {markers && <Notice tone="warn">{markers}</Notice>}
-        {view.cut && <Notice tone="info">{cutNotice(view.cut)}</Notice>}
-        {view.note && <Notice tone="info">{view.note}</Notice>}
+    const viewer = (
         <Viewer
           key={`${file?.root.index ?? 0}:${file?.path ?? ""}`}
           text={view.text}
@@ -118,7 +136,29 @@ function Content({ view, model, name }: { view: FileView; model: FilesModel; nam
           label={`Contents of ${name}`}
           target={model.viewerTarget}
           onReady={model.setViewerApi}
+          onEscape={toTree}
         />
+    );
+    return (
+      <>
+        {markers && <Notice tone="warn">{markers}</Notice>}
+        {view.cut && <Notice tone="info">{cutNotice(view.cut)}</Notice>}
+        {view.note && <Notice tone="info">{view.note}</Notice>}
+        {file && isMarkdownName(file.name) ? (
+          <MarkdownSplit
+            size={view.size}
+            text={view.text}
+            name={name}
+            file={{ root: file.root.index, path: file.path }}
+            actions={preview}
+            shown={previewShown}
+            onToggle={() => setPreviewShown((on) => !on)}
+          >
+            {viewer}
+          </MarkdownSplit>
+        ) : (
+          viewer
+        )}
         <p className="files-status muted">
           {view.lines} {view.lines === 1 ? "line" : "lines"} · {formatBytes(view.size)} · {view.encoding}
           {!view.highlight && " · highlighting off"}

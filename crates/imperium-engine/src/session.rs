@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use imperium_api::{Effort, PermissionMode, ToolProvider};
-use imperium_cloud_api::key::StreamRedactor;
+use imperium_cloud_client::key::StreamRedactor;
 use imperium_config::RoutingSettings;
 use imperium_protocol::methods::SessionHold;
 use imperium_protocol::session::{
@@ -88,7 +88,10 @@ pub struct SessionConfig {
     pub resume: bool,
     /// How turns wait when usage runs out, unless the session overrides it.
     pub resume_policy: ResumePolicy,
+    /// Model calls one turn may make; 0 is no cap (`agents.max_steps`).
     pub max_steps: u32,
+    /// Loop detection for each turn (`agents.loop_*`).
+    pub loop_guard: crate::LoopGuardConfig,
     /// Compact the root conversation at the start of a turn when it has grown past the model's
     /// context budget (for long-lived sessions such as an environment's persistent agent).
     pub auto_compact: bool,
@@ -142,6 +145,9 @@ pub struct SessionOptions {
     /// The user's binding of escalation, a takeover of a subagent task that keeps being rejected.
     /// `None` (the default) binds nothing: the engine records and emits nothing for it.
     pub escalation: Option<crate::escalation::EscalationConfig>,
+    /// Resolves the Ratio harness a subagent names (`spawn_agent`'s `harness`, an agent file's
+    /// `harness`). Without one, no subagent runs a harness.
+    pub subagent_harnesses: Option<Arc<dyn crate::ratio::SubagentHarnesses>>,
     /// Starts the programs of `run_script` (code mode). Without one the tool is never offered,
     /// whatever `harness.code_mode` says: an evaluation session, for one, is given none.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
@@ -390,6 +396,7 @@ impl Session {
                 tool_watch: options.tool_watch,
                 ratio_harness: options.ratio_harness,
                 escalation: options.escalation,
+                subagent_harnesses: options.subagent_harnesses,
                 script: options.script,
                 #[cfg(feature = "testing")]
                 read_gate: options.read_gate,
@@ -886,7 +893,8 @@ impl Session {
             .get()
             .ok_or("the session is still starting; try again in a moment")?;
         // Nobody awaits a subagent the user resumed: its report is its `task_finished`.
-        let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text)?;
+        // The user's follow-up is charged to no harness frame (only to the subagent's budget).
+        let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text, None, None)?;
         Ok(model)
     }
 
@@ -941,7 +949,8 @@ impl Session {
         }
     }
 
-    /// Ends a paused (or otherwise finished) subagent without resuming it.
+    /// Ends a paused (or otherwise finished) subagent without resuming it, or cancels a harness
+    /// subagent while its turn runs (it reports as cancelled when it stops).
     pub fn cancel_agent(&self, agent_id: &str) -> Result<(), String> {
         let shared = self
             .shared
@@ -1041,6 +1050,7 @@ pub(crate) struct Shared {
     /// table (`models.default`, a hosted model named by hand).
     pub root_model: Mutex<Option<ResolvedModel>>,
     pub max_steps: u32,
+    pub loop_guard: crate::LoopGuardConfig,
     pub auto_compact_at: Option<f64>,
     /// The harness aids for small models (`[harness]`).
     pub harness: imperium_config::HarnessSettings,
@@ -1122,6 +1132,14 @@ pub(crate) struct Shared {
     pub ratio_harness: Mutex<Option<Arc<crate::ratio::Harness>>>,
     /// The escalation binding and ledger (inert when the user bound nothing).
     pub escalation: crate::escalation::Escalation,
+    /// Resolves the harness a subagent names, when subagents may run one.
+    pub subagent_harnesses: Option<Arc<dyn crate::ratio::SubagentHarnesses>>,
+    /// The harness each harness subagent runs, by its id: kept for its follow-ups.
+    pub(crate) subagent_ratio: Mutex<HashMap<String, crate::agent::SubagentRatio>>,
+    /// The cancellation of each harness subagent whose run (its turns before it reports) is
+    /// under way, by its id, with the sequence number of the entry that registered it
+    /// ([`crate::ratio::CancelEntry`]).
+    pub(crate) ratio_cancels: crate::ratio::RunEntries,
     /// Starts the programs of `run_script`; `None` when code mode is not available.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     /// Held by every read of a parallel run before it reads (tests only).
@@ -1274,6 +1292,7 @@ struct Started {
     tool_watch: Option<Arc<dyn crate::ToolWatch>>,
     ratio_harness: Option<Arc<crate::ratio::Harness>>,
     escalation: Option<crate::escalation::EscalationConfig>,
+    subagent_harnesses: Option<Arc<dyn crate::ratio::SubagentHarnesses>>,
     script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     #[cfg(feature = "testing")]
     read_gate: Option<Arc<dyn crate::ReadGate>>,
@@ -1300,6 +1319,7 @@ async fn run(
         tool_watch,
         ratio_harness,
         escalation,
+        subagent_harnesses,
         script,
         #[cfg(feature = "testing")]
         read_gate,
@@ -1339,6 +1359,7 @@ async fn run(
         local: config.local,
         root_model: Mutex::new(config.model.clone()),
         max_steps: config.max_steps,
+        loop_guard: config.loop_guard,
         auto_compact_at: config.auto_compact_at,
         harness: config.harness,
         attachments: config.attachments,
@@ -1387,6 +1408,9 @@ async fn run(
         replay,
         ratio_harness: Mutex::new(ratio_harness),
         escalation: crate::escalation::Escalation::new(escalation),
+        subagent_harnesses,
+        subagent_ratio: Mutex::new(HashMap::new()),
+        ratio_cancels: Mutex::new(HashMap::new()),
         script,
         #[cfg(feature = "testing")]
         read_gate,
@@ -2091,13 +2115,13 @@ impl KeyMask {
     }
 }
 
-/// `event` with every key in its text masked ([`imperium_cloud_api::key::redact`] over its JSON
+/// `event` with every key in its text masked ([`imperium_cloud_client::key::redact`] over its JSON
 /// form, which keeps the JSON valid: a key is base62 inside one string).
 fn masked(event: SessionEvent) -> SessionEvent {
     let Ok(text) = serde_json::to_string(&event) else {
         return event;
     };
-    match imperium_cloud_api::key::redact(&text) {
+    match imperium_cloud_client::key::redact(&text) {
         std::borrow::Cow::Borrowed(_) => event,
         std::borrow::Cow::Owned(masked) => {
             serde_json::from_str(&masked).unwrap_or_else(|_| SessionEvent::Notice {
@@ -2127,13 +2151,6 @@ impl Emitter {
         let changed = self.controls.observe(&event);
         self.record(event);
         if let Some(status) = changed {
-            self.emit_raw(ROOT_AGENT, status);
-        }
-    }
-
-    /// Ends one wait of `agent_id` for an answer, and reports the status change it causes.
-    pub(crate) fn resolve_asking(&self, agent_id: &str) {
-        if let Some(status) = self.controls.resolve_asking(agent_id) {
             self.emit_raw(ROOT_AGENT, status);
         }
     }

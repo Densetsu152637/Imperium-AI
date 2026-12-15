@@ -40,7 +40,7 @@ model = "whisper-large-v3"
 
 | Modality              | Default backend                         | Alternatives                              |
 | --------------------- | --------------------------------------- | ----------------------------------------- |
-| Image generation/edit | ComfyUI (managed or user-provided)      | Diffusers in the sidecar; hosted APIs     |
+| Image generation/edit | ComfyUI (managed or user-provided)      | Hosted APIs; no image model in sidecar    |
 | Video generation      | ComfyUI workflows (e.g. Wan, LTX-Video) | Hosted APIs                               |
 | Speech-to-text        | whisper.cpp (native, no Python)         | faster-whisper in the sidecar; hosted     |
 | Text-to-speech        | Sidecar (e.g. Kokoro, Orpheus GGUF via llama.cpp) | Hosted                          |
@@ -49,9 +49,9 @@ model = "whisper-large-v3"
 
 ## Media sidecar
 
-- A `uv` project in `sidecars/media/` (planned: the folder does not exist yet; the CI `python` job runs once it does), installed into a managed environment on first use with
+- A `uv` project in `sidecars/media/` (the folder exists with the `fake` pipelines only; real pipelines arrive with the models), installed into a managed environment on first use with
   the right PyTorch build for the detected hardware (CUDA, ROCm, MPS, CPU).
-- Speaks JSON-RPC over stdio to the daemon; long jobs report progress events.
+- Speaks line-delimited JSON-RPC 2.0 over stdio to the daemon; long jobs report progress events and can be cancelled. The protocol, its errors and the rule that a job writes only inside the output folder the daemon names are in `sidecars/media/PROTOCOL.md`. The default install has no PyTorch; the `torch-cpu`, `torch-cuda` and `torch-rocm` extras are declared and unused until the real pipelines land.
 - Each pipeline declares its memory footprint so the [memory planner](04-models-and-routing.md#hardware-awareness)
   can schedule it alongside text models (for example, unloading an idle LLM before a video job
   when the user allows it).

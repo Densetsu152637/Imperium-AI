@@ -27,13 +27,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// What an HTTP hook gets by default: it holds up the session's turn while it runs.
@@ -345,19 +343,7 @@ impl Hooks {
         let mut updated_input = None;
         let mut updated_prompt = None;
         let mut updated_output = None;
-        let mut input = payload.clone();
-        if let Some(object) = input.as_object_mut() {
-            object.insert("hook_event".into(), event.as_str().into());
-            if let Some(name) = event.claude_name() {
-                object.insert("hook_event_name".into(), name.into());
-            }
-            object
-                .entry("cwd")
-                .or_insert_with(|| project_dir.display().to_string().into());
-            if let Some(tool) = tool {
-                object.insert("tool_name".into(), tool.into());
-            }
-        }
+        let mut input = hook_input(payload, event, tool, project_dir);
         for hook in self
             .hooks
             .iter()
@@ -410,18 +396,14 @@ impl Hooks {
                         && event == HookEvent::ToolBefore
                         && let Some(new) = answer.updated_input
                     {
-                        if let Some(object) = input.as_object_mut() {
-                            object.insert("tool_input".into(), new.clone());
-                        }
+                        set_field(&mut input, "tool_input", new.clone());
                         updated_input = Some(new);
                     }
                     if allowed
                         && event == HookEvent::PromptSubmit
                         && let Some(new) = answer.updated_prompt
                     {
-                        if let Some(object) = input.as_object_mut() {
-                            object.insert("prompt".into(), new.clone().into());
-                        }
+                        set_field(&mut input, "prompt", new.clone().into());
                         updated_prompt = Some(new);
                     }
                     // An echo of the `tool_output` the hook was shown is a pass-through: the
@@ -432,9 +414,7 @@ impl Hooks {
                         && !again_output
                         && let Some(new) = answer.updated_output
                     {
-                        if let Some(object) = input.as_object_mut() {
-                            object.insert("tool_output".into(), new.clone().into());
-                        }
+                        set_field(&mut input, "tool_output", new.clone().into());
                         updated_output = Some(new);
                     }
                 }
@@ -449,6 +429,36 @@ impl Hooks {
             updated_prompt,
             updated_output,
         }
+    }
+}
+
+/// The JSON a hook is shown: `payload` with the event, the working folder and the tool added.
+fn hook_input(
+    payload: &Value,
+    event: HookEvent,
+    tool: Option<&str>,
+    project_dir: &std::path::Path,
+) -> Value {
+    let mut input = payload.clone();
+    if let Some(object) = input.as_object_mut() {
+        object.insert("hook_event".into(), event.as_str().into());
+        if let Some(name) = event.claude_name() {
+            object.insert("hook_event_name".into(), name.into());
+        }
+        object
+            .entry("cwd")
+            .or_insert_with(|| project_dir.display().to_string().into());
+        if let Some(tool) = tool {
+            object.insert("tool_name".into(), tool.into());
+        }
+    }
+    input
+}
+
+/// Sets `key` in a hook's input when that input is a JSON object.
+fn set_field(input: &mut Value, key: &str, value: Value) {
+    if let Some(object) = input.as_object_mut() {
+        object.insert(key.into(), value);
     }
 }
 
@@ -468,26 +478,35 @@ async fn run_one(hook: &Hook, input: &Value, cwd: &std::path::Path) -> Result<An
     for name in ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"] {
         command.env_remove(name);
     }
-    let mut child = command
+    command
         .current_dir(cwd)
         .env("IMPERIUM_PROJECT_DIR", cwd)
-        .env("CLAUDE_PROJECT_DIR", cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // A hook that ignores its input may exit before reading it; that is not an error.
-        let _ = stdin.write_all(input.to_string().as_bytes()).await;
+        .env("CLAUDE_PROJECT_DIR", cwd);
+    // A hook runs in a unit of its own (the `hook` class) when the daemon has caps: its whole
+    // tree is held to them and stopped with it, at the timeout too. A cap that stops it is a
+    // failure like any other, with the limit in the reason.
+    let scope = imperium_tools::CapScope::default();
+    let label = hook.describe();
+    let spec = imperium_tools::RunSpec::new(imperium_tools::CapClass::Hook, &label, &scope, None)
+        .with_clean_env(hook.plugin_env_root.is_some());
+    let output = imperium_tools::run_capped(
+        command,
+        spec,
+        Some(input.to_string().as_bytes()),
+        hook.timeout,
+    )
+    .await
+    .map_err(|error| match error {
+        imperium_tools::ToolError::Timeout(_) => {
+            format!("timed out after {} s", hook.timeout.as_secs())
+        }
+        other => other.to_string(),
+    })?;
+    if let Some(limited) = &output.limited {
+        return Err(format!("stopped: {limited}"));
     }
-    let output = tokio::time::timeout(hook.timeout, child.wait_with_output())
-        .await
-        .map_err(|_| format!("timed out after {} s", hook.timeout.as_secs()))?
-        .map_err(|error| error.to_string())?;
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    match output.status.code() {
+    match output.code {
         Some(0) => Ok(answer(&String::from_utf8_lossy(&output.stdout))),
         Some(2) => Ok(Answer::block(if stderr.is_empty() {
             "blocked by a hook".into()
@@ -814,6 +833,92 @@ const KNOWN_ENTRY_KEYS: &[&str] = &[
     "statusMessage",
 ];
 
+#[derive(Deserialize)]
+struct HooksFile {
+    #[serde(default)]
+    hooks: BTreeMap<String, Vec<HooksGroup>>,
+}
+#[derive(Deserialize)]
+struct HooksGroup {
+    #[serde(default)]
+    matcher: String,
+    #[serde(default)]
+    hooks: Vec<HooksEntry>,
+}
+#[derive(Deserialize)]
+struct HooksEntry {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(flatten)]
+    rest: BTreeMap<String, Value>,
+}
+
+/// What to tell the user about a `Stop` or `SubagentStop` event, which Imperium runs differently
+/// from Claude Code.
+fn stop_notice(name: &str, origin: &str) -> Option<String> {
+    match name {
+        "SubagentStop" => Some(format!(
+            "{origin}: SubagentStop hooks run when a subagent finishes and cannot hold it back; Claude Code sends {} that Imperium does not",
+            SUBAGENT_STOP_MISSING.join(", ")
+        )),
+        "Stop" => Some(format!(
+            "{origin}: Stop hooks run when a subagent finishes, not when the main agent does"
+        )),
+        _ => None,
+    }
+}
+
+/// A notice for each token of a tool matcher that names a Claude Code tool Imperium lacks.
+fn matcher_notices<'a>(
+    matcher: &'a str,
+    name: &'a str,
+    origin: &'a str,
+) -> impl Iterator<Item = String> + 'a {
+    matcher
+        .split('|')
+        .map(str::trim)
+        .filter(|token| UNMAPPED_CLAUDE_TOOLS.contains(token))
+        .map(move |token| {
+            format!(
+                "{origin}: a {name} matcher names {token}, a Claude Code tool Imperium does not have, so it never matches that tool"
+            )
+        })
+}
+
+/// Why an entry is not taken (it is skipped, with this as the notice), or `None` when it is.
+fn entry_refusal(entry: &HooksEntry, origin: &str) -> Option<String> {
+    if entry.kind == "http" {
+        Some(format!(
+            "{origin}: HTTP hooks come only from the user's configuration"
+        ))
+    } else if entry.kind != "command" || entry.command.is_empty() {
+        Some(format!("{origin}: only command hooks are supported"))
+    } else {
+        None
+    }
+}
+
+/// A notice for an entry that names a shell other than bash (and so runs through the platform
+/// shell anyway).
+fn shell_notice(entry: &HooksEntry, origin: &str) -> Option<String> {
+    entry
+        .rest
+        .get("shell")
+        .and_then(Value::as_str)
+        .filter(|shell| entry.args.is_none() && *shell != "bash")
+        .map(|shell| {
+            format!(
+                "{origin}: the hook shell {shell} is not supported; the command runs through the platform shell"
+            )
+        })
+}
+
 /// Parses a Claude Code `hooks.json` (`{"hooks": {"PreToolUse": [{"matcher", "hooks": [...]}]}}`).
 /// `${CLAUDE_PLUGIN_ROOT}` is replaced with `plugin_root` in the command and in each of `args`
 /// (an entry with `args` starts `command` as a program with those arguments and no shell).
@@ -823,32 +928,7 @@ pub fn parse_hooks_json(
     plugin_root: &std::path::Path,
     origin: &str,
 ) -> Result<(Vec<Hook>, Vec<String>), String> {
-    #[derive(Deserialize)]
-    struct File {
-        #[serde(default)]
-        hooks: BTreeMap<String, Vec<Group>>,
-    }
-    #[derive(Deserialize)]
-    struct Group {
-        #[serde(default)]
-        matcher: String,
-        #[serde(default)]
-        hooks: Vec<Entry>,
-    }
-    #[derive(Deserialize)]
-    struct Entry {
-        #[serde(rename = "type", default)]
-        kind: String,
-        #[serde(default)]
-        command: String,
-        #[serde(default)]
-        args: Option<Vec<String>>,
-        #[serde(default)]
-        timeout: Option<u64>,
-        #[serde(flatten)]
-        rest: BTreeMap<String, Value>,
-    }
-    let file: File = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let file: HooksFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
     let root = plugin_root.display().to_string();
     let expand = |text: &str| text.replace("${CLAUDE_PLUGIN_ROOT}", &root);
     let mut hooks = Vec::new();
@@ -859,50 +939,24 @@ pub fn parse_hooks_json(
             skipped.push(format!("{origin}: hook event {name} is not supported"));
             continue;
         };
-        if name == "SubagentStop" {
-            skipped.push(format!(
-                "{origin}: SubagentStop hooks run when a subagent finishes and cannot hold it back; Claude Code sends {} that Imperium does not",
-                SUBAGENT_STOP_MISSING.join(", ")
-            ));
-        } else if name == "Stop" {
-            skipped.push(format!(
-                "{origin}: Stop hooks run when a subagent finishes, not when the main agent does"
-            ));
-        }
+        skipped.extend(stop_notice(&name, origin));
         for group in groups {
             if matches!(event, HookEvent::ToolBefore | HookEvent::ToolAfter) {
-                for token in group.matcher.split('|').map(str::trim) {
-                    if UNMAPPED_CLAUDE_TOOLS.contains(&token) {
-                        skipped.push(format!(
-                            "{origin}: a {name} matcher names {token}, a Claude Code tool Imperium does not have, so it never matches that tool"
-                        ));
-                    }
-                }
+                skipped.extend(matcher_notices(&group.matcher, &name, origin));
             }
             for entry in group.hooks {
-                if entry.kind == "http" {
-                    skipped.push(format!(
-                        "{origin}: HTTP hooks come only from the user's configuration"
-                    ));
+                if let Some(refusal) = entry_refusal(&entry, origin) {
+                    skipped.push(refusal);
                     continue;
                 }
-                if entry.kind != "command" || entry.command.is_empty() {
-                    skipped.push(format!("{origin}: only command hooks are supported"));
-                    continue;
-                }
-                if entry.args.is_none()
-                    && let Some(shell) = entry.rest.get("shell").and_then(Value::as_str)
-                    && shell != "bash"
-                {
-                    skipped.push(format!(
-                        "{origin}: the hook shell {shell} is not supported; the command runs through the platform shell"
-                    ));
-                }
-                for key in entry.rest.keys() {
-                    if !KNOWN_ENTRY_KEYS.contains(&key.as_str()) {
-                        ignored_keys.insert(key.clone());
-                    }
-                }
+                skipped.extend(shell_notice(&entry, origin));
+                ignored_keys.extend(
+                    entry
+                        .rest
+                        .keys()
+                        .filter(|key| !KNOWN_ENTRY_KEYS.contains(&key.as_str()))
+                        .cloned(),
+                );
                 hooks.push(Hook {
                     event,
                     matcher: group.matcher.clone(),
@@ -920,11 +974,11 @@ pub fn parse_hooks_json(
             }
         }
     }
-    for key in ignored_keys {
-        skipped.push(format!(
-            "{origin}: the hook field {key} is not supported and is ignored"
-        ));
-    }
+    skipped.extend(
+        ignored_keys
+            .into_iter()
+            .map(|key| format!("{origin}: the hook field {key} is not supported and is ignored")),
+    );
     Ok((hooks, skipped))
 }
 

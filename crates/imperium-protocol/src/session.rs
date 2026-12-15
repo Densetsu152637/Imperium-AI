@@ -96,9 +96,11 @@ pub enum SessionEvent {
         #[ts(optional)]
         user_only: Option<bool>,
     },
-    /// The daemon took a permission request back unanswered (a `run_script` program waited too
-    /// long for it): the call was denied, and a `session.respond` for the request is now
-    /// refused as expired.
+    /// A permission request is over without the agent moving on. Either the daemon took it back
+    /// unanswered (a `run_script` program waited too long: the call was denied, and a
+    /// `session.respond` for the request is now refused as expired), or a request raised outside
+    /// a tool call, such as a lesson proposal, was answered or abandoned at the session's end.
+    /// A client stops asking for `request_id` either way.
     PermissionWithdrawn {
         #[ts(type = "number")]
         request_id: u64,
@@ -819,6 +821,12 @@ pub struct AgentSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub knowledge: Option<KnowledgeCard>,
+    // The Ratio harness package a subagent runs instead of the native loop (`user:aedile`),
+    // from `spawn_agent`'s `harness` or its agent file's; absent for the native loop
+    // (protocol 0.107).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<String>,
 }
 
 // A knowledge agent's card (docs/21-knowledge-agents.md): an idle subagent kept so other agents

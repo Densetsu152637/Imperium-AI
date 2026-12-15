@@ -119,6 +119,13 @@ link): all traffic is end-to-end encrypted between the phone and the daemon, wha
 | Private overlay network | Tailscale, ZeroTier, WireGuard already in use   | Recommended for away-from-home use     |
 | Relay                   | Neither of the above                            | Self-hostable relay forwards encrypted frames only; it cannot read them. A hosted relay is a later, optional decision |
 
+The relay's wire protocol and the end-to-end channel (`Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s`
+to pair, `Noise_IK_25519_ChaChaPoly_BLAKE2s` after) exist as the `imperium-remote-proto` crate,
+with an in-process fake relay for tests; neither the daemon nor a phone uses them yet. The same
+channel serves the LAN and overlay paths, where a QR with no relay fields pairs with no relay
+address at all. The
+format, limits and test vectors are in `crates/imperium-remote-proto/README.md`.
+
 The daemon's remote listener is off until the first phone is paired and only accepts paired
 keys. (Today it is off until `phone.bind` is set, and accepts paired device tokens.)
 

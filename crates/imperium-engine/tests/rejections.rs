@@ -216,6 +216,7 @@ fn start_with(
             }),
             catalog: Vec::new(),
             routing: imperium_config::RoutingSettings::default(),
+            loop_guard: Default::default(),
             clients: Default::default(),
             local: None,
             tools: Vec::new(),

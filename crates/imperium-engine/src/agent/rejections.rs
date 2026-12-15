@@ -153,7 +153,7 @@ impl Agent {
             return Ok(());
         };
         let text = takeover_text(&takeover, &profile);
-        match resume_subagent_as(&self.shared, task, text, Some(&profile)) {
+        match resume_subagent_as(&self.shared, task, text, None, None, Some(&profile)) {
             Ok(_) => Ok(()),
             Err(error) => {
                 // Put it back so the task's next step (or the next resume) runs it.
