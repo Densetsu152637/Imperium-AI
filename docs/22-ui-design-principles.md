@@ -717,7 +717,7 @@ stage; new work follows the rule above, not today's behaviour.
 | Composer | a footer row of up to nine controls; a second composer for new sessions; a drawer (`.session-drawer`) between transcript and composer | one docked composer bar with chips; popovers | UIX/4 |
 | Pane gutters | `--pane-gap` exists; the shell does not lay panes out with it yet | 8 px gutters | UIX/3 |
 | Selected rows | the dialog navigation (Settings, the model and environment windows) draws wash, bar and weight with the selected layers; the rails' selected rows are the wash alone and keep it when hovered (`sidebar.css`) | wash, bar and weight; the selected layers replace the wash | UIX/3 (rails) |
-| Tokens defined but unused | `--code-bg`, `--glass-shine`, `--radius-xl` and `--ease-enter` are defined and read by no stylesheet; code blocks still paint `--surface-sunken` | each used as the rules above say | UIX/2 to UIX/4 |
+| Tokens defined but unused | `--glass-shine` and `--radius-xl` are defined and read by no stylesheet; `--code-bg` is read only by the approval card's command well, and code blocks still paint `--surface-sunken` | each used as the rules above say | UIX/2 to UIX/4 |
 | Blur cost coverage | measured on one discrete GPU in headless Edge ([07](07-desktop-ui.md#theming), Blur cost); not on an integrated GPU, and not on WebKitGTK, where it is also unverified that `backdrop-filter` renders | the budget holds on every supported web view | UIX/8, or the first Linux check |
 | Phone app | `apps/phone/src/app.css` uses `system-ui` and raw `rem`, and imports neither the token file nor `@imperium/ui` | shared tokens and components | UIX/7 |
 | Phone page palette | the served `phone.html` has its own amber palette | the shared values | UIX/7 |
