@@ -5,6 +5,7 @@
 //! only this one) allows `unsafe`; each block says why it is sound.
 #![allow(unsafe_code)]
 
+pub mod confine;
 mod dll;
 mod hello;
 mod links;

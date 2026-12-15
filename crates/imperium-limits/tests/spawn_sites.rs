@@ -49,6 +49,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-github/src/secret.rs", 1, BUILDS),
     ("crates/imperium-ipc/src/inherited_fds.rs", 3, BUILDS),
     ("crates/imperium-ipc/src/landlock_exec.rs", 2, BUILDS),
+    ("crates/imperium-ipc/src/windows/confine/spawn.rs", 3, OWN_UNIT),
     ("crates/imperium-local/src/gpu.rs", 2, ONE_SHOT),
     ("crates/imperium-local/src/gpu_profile.rs", 2, ONE_SHOT),
     ("crates/imperium-local/src/hardware.rs", 2, ONE_SHOT),
