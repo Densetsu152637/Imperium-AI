@@ -23,7 +23,11 @@ pub(crate) fn replace_matches(
     let new_here = if crlf { to_crlf(new) } else { new.to_owned() };
     let count = text.matches(old).count();
     if count > 0 {
-        return replace_counted(text, old, &new_here, count, path, replace_all);
+        // An exact match that starts with LF or ends with CR cuts a CRLF pair in two; its
+        // replacement is then written as given, or the pair would become CR CR LF.
+        let cuts_a_pair = old.starts_with('\n') || old.ends_with('\r');
+        let new_exact = if cuts_a_pair { new } else { &new_here };
+        return replace_counted(text, old, new_exact, count, path, replace_all);
     }
     if crlf {
         let old_crlf = to_crlf(old);
@@ -115,5 +119,38 @@ mod tests {
     #[test]
     fn no_match_is_still_an_error_in_a_crlf_file() {
         assert!(edit("a\r\nb\r\n", "q\nr", "x", false).is_err());
+    }
+
+    #[test]
+    fn an_exact_match_that_cuts_a_crlf_pair_keeps_the_replacement_as_given() {
+        let (out, _) = edit("b\r\nc\r\n", "\nc", "\nc2", false).unwrap();
+        assert_eq!(out, "b\r\nc2\r\n");
+        let (out, _) = edit("b\r\nc\r\n", "b\r", "B\r", false).unwrap();
+        assert_eq!(out, "B\r\nc\r\n");
+    }
+
+    #[test]
+    fn a_leading_lf_old_string_in_an_lf_file_is_plain() {
+        let (out, _) = edit("b\nc\n", "\nc", "\nc2\nd", false).unwrap();
+        assert_eq!(out, "b\nc2\nd\n");
+    }
+
+    #[test]
+    fn a_mixed_ending_file_follows_its_majority() {
+        // Mostly CRLF: the replacement gets CRLF.
+        let (out, _) = edit("a\r\nb\r\nc\nd\r\n", "b", "b\nx", false).unwrap();
+        assert_eq!(out, "a\r\nb\r\nx\r\nc\nd\r\n");
+        // Mostly LF: the replacement is as given.
+        let (out, _) = edit("a\nb\nc\r\nd\n", "b", "b\nx", false).unwrap();
+        assert_eq!(out, "a\nb\nx\nc\r\nd\n");
+    }
+
+    #[test]
+    fn multi_byte_text_around_a_crlf_match_is_kept() {
+        let text = "h\u{e9}llo \u{1f600}\r\nw\u{f6}rld\r\n";
+        let (out, _) = edit(text, "\u{1f600}\nw", "\u{1f600}\nW\ntail", false).unwrap();
+        assert_eq!(out, "h\u{e9}llo \u{1f600}\r\nW\r\ntail\u{f6}rld\r\n");
+        let (out, _) = edit(text, "\nw\u{f6}", "\nw\u{f6}x", false).unwrap();
+        assert_eq!(out, "h\u{e9}llo \u{1f600}\r\nw\u{f6}xrld\r\n");
     }
 }
