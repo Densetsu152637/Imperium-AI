@@ -1,4 +1,16 @@
 use super::*;
+use crate::session::Reply;
+
+/// How a request for approval ended without the call being allowed, or that it was allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Approval {
+    Allowed,
+    /// A person declined.
+    Declined,
+    /// No person answered: a program's time for approvals ran out, or the session stopped or lost
+    /// its clients.
+    TimedOut,
+}
 use ::ratio::host::DeniedBy;
 use imperium_policy::scope::{ScopeRefusal, ScopeVerdict, decide_scope};
 
@@ -151,8 +163,16 @@ impl Agent {
             }
         }
         if self.can_delegate {
+            let mut spawn = spawn_agent_spec();
+            // `critiques` only means something once the user has bound escalation; without it
+            // the model is offered the tool as before.
+            if !self.shared.escalation.bound()
+                && let Some(properties) = spawn.parameters["properties"].as_object_mut()
+            {
+                properties.remove("critiques");
+            }
             tools.extend([
-                spawn_agent_spec(),
+                spawn,
                 await_tasks_spec(),
                 steer_agent_spec(),
                 queue_agent_spec(),
@@ -611,7 +631,7 @@ impl Agent {
     fn withdraw_request(
         &self,
         request_id: u64,
-        answer: &mut tokio::sync::oneshot::Receiver<PermissionDecision>,
+        answer: &mut tokio::sync::oneshot::Receiver<crate::session::Reply>,
     ) {
         if self.shared.broker.cancel(request_id) {
             self.emit(SessionEvent::PermissionWithdrawn {
@@ -623,7 +643,9 @@ impl Agent {
         // Lost the race: the request was answered as the time ran out.
         let late = matches!(
             answer.try_recv(),
-            Ok(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+            Ok(crate::session::Reply::Decided(
+                PermissionDecision::Allow | PermissionDecision::AllowForSession
+            ))
         );
         if late {
             self.emit(SessionEvent::Notice {
@@ -652,17 +674,35 @@ impl Agent {
         floored: bool,
         user_only: bool,
     ) -> bool {
+        self.approve_decided(tool, target, summary, suggested, sticky, floored, user_only)
+            .await
+            == Approval::Allowed
+    }
+
+    /// [`Self::approve_full`] saying why a call was not approved: a person declined it, or no
+    /// person answered (a program's time for approvals ran out).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn approve_decided(
+        &self,
+        tool: &str,
+        target: &Target,
+        summary: &str,
+        suggested: Option<PermissionRule>,
+        sticky: bool,
+        floored: bool,
+        user_only: bool,
+    ) -> Approval {
         if (!floored && self.shared.pre_approved.contains(tool))
             || (sticky && self.shared.allowed_for_session(tool, target))
         {
-            return true;
+            return Approval::Allowed;
         }
         // A program that has used up its time for waiting on approvals asks nothing more.
         if self
             .program_approval_left()
             .is_some_and(|left| left.is_zero())
         {
-            return false;
+            return Approval::TimedOut;
         }
         // An "always allow" rule would not lift the cap, so none is offered.
         let suggested = suggested.filter(|_| !self.workspace.permissions().is_capped());
@@ -705,16 +745,17 @@ impl Agent {
             let _ = stop.wait_for(|stopped| !*stopped).await;
         };
         match decision {
-            PermissionDecision::Allow => true,
-            PermissionDecision::AllowForSession => {
+            Reply::Decided(PermissionDecision::Allow) => Approval::Allowed,
+            Reply::Decided(PermissionDecision::AllowForSession) => {
                 // An approval made in a capped turn covers this call only: remembered, it
                 // would outlive the cap and let the tool run unasked in later turns.
                 if !(capped_when_asked || self.workspace.permissions().is_capped()) {
                     self.shared.allow_for_session(tool, target);
                 }
-                true
+                Approval::Allowed
             }
-            PermissionDecision::Deny => false,
+            Reply::Unanswered => Approval::TimedOut,
+            Reply::Decided(PermissionDecision::Deny) => Approval::Declined,
         }
     }
 
@@ -725,12 +766,12 @@ impl Agent {
     async fn ask_once(
         &self,
         request_id: u64,
-        answer: tokio::sync::oneshot::Receiver<PermissionDecision>,
+        answer: tokio::sync::oneshot::Receiver<Reply>,
         tool: &str,
         summary: &str,
         suggested: Option<imperium_protocol::permissions::PermissionRule>,
         user_only: bool,
-    ) -> Option<(PermissionDecision, bool)> {
+    ) -> Option<(Reply, bool)> {
         self.emit(SessionEvent::PermissionRequested {
             request_id,
             tool: tool.to_string(),
@@ -778,7 +819,7 @@ impl Agent {
             self.program_wait_begins();
         }
         let answered = tokio::select! {
-            answer = &mut answer => Some(answer.unwrap_or(PermissionDecision::Deny)),
+            answer = &mut answer => Some(answer.unwrap_or(Reply::Unanswered)),
             Ok(_) = stop.wait_for(|stopped| *stopped) => None,
             () = async {
                 match left {
@@ -787,14 +828,14 @@ impl Agent {
                 }
             } => {
                 self.withdraw_request(request_id, &mut answer);
-                Some(PermissionDecision::Deny)
+                Some(Reply::Unanswered)
             }
         };
         let decision = match answered {
             Some(decision) => decision,
             // An answer that took the request before the stop still counts.
             None if !self.shared.broker.cancel(request_id) => {
-                answer.await.unwrap_or(PermissionDecision::Deny)
+                answer.await.unwrap_or(Reply::Unanswered)
             }
             None => {
                 self.emit(SessionEvent::PermissionWithdrawn {
@@ -861,6 +902,9 @@ impl Agent {
         if let Decision::Refuse(why) = decision {
             return finish(false, self.refusal(why, refused(why, &summary)));
         }
+        if let Some(refusal) = self.refused_inside(provider, name, arguments, &summary) {
+            return finish(false, refusal);
+        }
         if matches!(decision, Decision::Ask { .. }) && self.fork.is_some() {
             return finish(false, fork::ask_refusal(&summary));
         }
@@ -892,8 +936,8 @@ impl Agent {
                 return finish(false, STOPPED_BEFORE_RUNNING.into());
             }
             if gate != AutoGate::Allowed
-                && !self
-                    .approve_full(
+                && let approval = self
+                    .approve_decided(
                         rule_tool,
                         &target,
                         &gate.question(&summary),
@@ -909,11 +953,9 @@ impl Agent {
                                 && imperium_policy::permissions::user_only_call(kind, &target)),
                     )
                     .await
+                && approval != Approval::Allowed
             {
-                return finish(
-                    false,
-                    self.denied(DeniedBy::User, "The user denied this action.".into()),
-                );
+                return self.denied_approval(call, name, approval);
             }
         }
         let Some(started) = self.tool_started(call, name, summary) else {
@@ -942,6 +984,42 @@ impl Agent {
         };
         let output = self.after_tool(name, arguments, ok, output).await;
         self.tool_finished(call, name, ok, output, Some(started))
+    }
+
+    /// Why a provider call is refused for a call it makes inside it (a batch's action): each is
+    /// judged by the permission rules as a call of its own, so a deny rule on a tool reaches it
+    /// inside a batch too. `None` when every one of them may run (or be asked).
+    fn refused_inside(
+        &self,
+        provider: &dyn ToolProvider,
+        name: &str,
+        arguments: &str,
+        summary: &str,
+    ) -> Option<String> {
+        let permissions = self.workspace.permissions();
+        let inside = match provider.contained_calls(name, arguments) {
+            Ok(inside) => inside,
+            Err(error) => return Some(format!("error: {error}")),
+        };
+        inside.into_iter().enumerate().find_map(|(index, inner)| {
+            let judged = permissions.judge(
+                self.caller(),
+                &inner.name,
+                &Target::Other,
+                CallKind::Other { asks: inner.ask },
+                Some(provider.always_asks(&inner.name)),
+            );
+            match judged.decision {
+                Decision::Refuse(why) => Some(self.refusal(
+                    why,
+                    refused(
+                        why,
+                        &format!("{summary} (action {}, {})", index + 1, inner.name),
+                    ),
+                )),
+                _ => None,
+            }
+        })
     }
 
     /// Announces a tool call that is about to run; returns when it started. `None` when the
@@ -1142,10 +1220,40 @@ impl Agent {
         output: String,
         started: Option<Instant>,
     ) -> String {
+        self.tool_finished_as(call, tool, ok, false, output, started)
+    }
+
+    /// A call whose approval was not given never ran. The model is told the same either way;
+    /// only a person's own decline is a rejection for escalation (`approval_declined`), never a
+    /// program's approval time running out.
+    fn denied_approval(&self, call: &ToolCall, tool: &str, approval: Approval) -> String {
+        let text = self.denied(DeniedBy::User, rejections::DENIED.into());
+        self.tool_finished_as(
+            call,
+            tool,
+            false,
+            approval == Approval::Declined,
+            text,
+            None,
+        )
+    }
+
+    /// [`Self::tool_finished`], saying whether the call ended because a person declined it.
+    fn tool_finished_as(
+        &self,
+        call: &ToolCall,
+        tool: &str,
+        ok: bool,
+        declined: bool,
+        output: String,
+        started: Option<Instant>,
+    ) -> String {
         self.last_tool_ok.store(ok, Ordering::SeqCst);
         if ok && let Some(fork) = &self.fork {
             fork.note_tool(tool);
         }
+        // Escalation's ledger (inert unless the user bound it).
+        self.note_tool_ended(ok, declined, started.is_some());
         // An Imperium key in a tool's output is masked before the model, the transcript or
         // any client sees it: only the prefix and last four characters stay.
         let output = match imperium_cloud_client::key::redact(&output) {
@@ -1501,14 +1609,11 @@ impl Agent {
                 return self.tool_finished(call, name, false, fork::ask_refusal(summary), None);
             }
             let question = format!("{summary} (in a turn woken by review comments)");
-            if !self.approve_with(name, &question, None, false, true).await {
-                return self.tool_finished(
-                    call,
-                    name,
-                    false,
-                    self.denied(DeniedBy::User, "The user denied this action.".into()),
-                    None,
-                );
+            let approval = self
+                .approve_decided(name, &Target::Other, &question, None, false, true, false)
+                .await;
+            if approval != Approval::Allowed {
+                return self.denied_approval(call, name, approval);
             }
         }
         let Some(started) = self.tool_started(call, name, summary.to_string()) else {
@@ -1646,8 +1751,8 @@ impl Agent {
                 return finish(false, STOPPED_BEFORE_RUNNING.into());
             }
             if gate != AutoGate::Allowed
-                && !self
-                    .approve_full(
+                && let approval = self
+                    .approve_decided(
                         tool,
                         &target,
                         &gate.question(&summary),
@@ -1664,11 +1769,9 @@ impl Agent {
                                 || imperium_policy::permissions::user_only_call(kind, &target)),
                     )
                     .await
+                && approval != Approval::Allowed
             {
-                return finish(
-                    false,
-                    self.denied(DeniedBy::User, "The user denied this action.".into()),
-                );
+                return self.denied_approval(call, &call.function.name, approval);
             }
         }
         if invocation.access() == Access::Execute {

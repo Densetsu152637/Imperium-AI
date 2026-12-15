@@ -38,6 +38,9 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "limits",
     // The memory every `auto` cap is a share of: a larger value raises them all.
     "hardware.ram_mb",
+    // The binding of a takeover of a subagent task that keeps being rejected: whether it
+    // happens and which profile takes over is the user's own choice.
+    "escalation",
 ];
 
 /// The permission changes that are off until the user turns them on (the read-only command set,

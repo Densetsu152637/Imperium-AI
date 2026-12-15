@@ -1142,6 +1142,15 @@ pub fn limits_key(key: &str) -> bool {
     key == "limits" || key.starts_with("limits.")
 }
 
+/// Whether a settings key is `escalation` or inside it: the binding of the takeover of a subagent
+/// task that keeps being rejected. Binding or changing it is the user's own call, so the
+/// command-line floor asks about every change an agent makes to one, in every permission mode.
+/// Case-insensitive.
+pub fn escalation_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "escalation" || key.starts_with("escalation.")
+}
+
 /// Whether a settings key is `hardware.ram_mb` (or the table holding it): the memory every `auto`
 /// cap is a share of, so a larger value raises them all. Case-insensitive.
 pub fn ram_override_key(key: &str) -> bool {

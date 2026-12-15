@@ -1204,6 +1204,15 @@ impl DaemonState {
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
                 ratio_harness,
+                // Escalation, bound only by the user's own config (nothing by default); an
+                // evaluation run is unbound.
+                escalation: match &eval {
+                    Some(_) => None,
+                    None => crate::harnesses::escalation(
+                        &self.settings().escalation,
+                        self.paths.config_dir(),
+                    ),
+                },
                 // The harnesses subagents may run (RatioHost stage 6): `ratio.enabled` and
                 // `harness.offered` as the session has them, the user's own harness settings.
                 subagent_harnesses: Some(Arc::new(crate::harnesses::SubagentRegistry {
