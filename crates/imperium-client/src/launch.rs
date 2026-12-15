@@ -16,7 +16,7 @@ use imperium_protocol::discovery::{DaemonEndpoint, read_endpoint};
 use imperium_protocol::jsonrpc::codes;
 use imperium_protocol::methods::{LeaseKind, Peer};
 
-use crate::{Client, ClientError};
+use crate::{Client, ClientError, Route};
 
 /// How long a freshly started daemon may take to listen.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -177,12 +177,17 @@ enum Attempt {
     Failed(ClientError),
 }
 
-async fn attempt(endpoint_file: &Path, peer: &Peer, lease: Option<&LeaseRequest>) -> Attempt {
+async fn attempt(
+    endpoint_file: &Path,
+    peer: &Peer,
+    lease: Option<&LeaseRequest>,
+    route: Route,
+) -> Attempt {
     let endpoint = match read_endpoint(endpoint_file) {
         Ok(endpoint) => endpoint,
         Err(error) => return Attempt::NotUp(error.into()),
     };
-    let mut client = match Client::connect(&endpoint, peer.clone()).await {
+    let mut client = match Client::connect_via(&endpoint, peer.clone(), route).await {
         Ok(client) => client,
         Err(error @ (ClientError::Connect(_) | ClientError::Protocol(_))) => {
             return Attempt::NotUp(error);
@@ -220,7 +225,18 @@ pub async fn attach(
     lease: Option<LeaseRequest>,
     launch: Option<&Launch>,
 ) -> Result<(Client, DaemonEndpoint), ClientError> {
-    let mut last = match attempt(endpoint_file, &peer, lease.as_ref()).await {
+    attach_via(endpoint_file, peer, lease, launch, Route::SocketFirst).await
+}
+
+/// [`attach`], connecting along `route` (see [`Route`]).
+pub async fn attach_via(
+    endpoint_file: &Path,
+    peer: Peer,
+    lease: Option<LeaseRequest>,
+    launch: Option<&Launch>,
+    route: Route,
+) -> Result<(Client, DaemonEndpoint), ClientError> {
+    let mut last = match attempt(endpoint_file, &peer, lease.as_ref(), route).await {
         Attempt::Attached(client, endpoint) => return Ok((*client, endpoint)),
         Attempt::Failed(error) => return Err(error),
         Attempt::NotUp(error) => error,
@@ -241,7 +257,7 @@ pub async fn attach(
             started = Some(Instant::now());
         }
         tokio::time::sleep(POLL).await;
-        match attempt(endpoint_file, &peer, lease.as_ref()).await {
+        match attempt(endpoint_file, &peer, lease.as_ref(), route).await {
             Attempt::Attached(client, endpoint) => return Ok((*client, endpoint)),
             Attempt::Failed(error) => return Err(error),
             Attempt::NotUp(error) => last = error,

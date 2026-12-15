@@ -4,6 +4,8 @@
 #![warn(unreachable_pub)]
 
 pub mod launch;
+mod route;
+pub use route::Route;
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;

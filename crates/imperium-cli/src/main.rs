@@ -41,8 +41,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use imperium_cli::client::launch::{Launch, LeaseRequest, attach, find_daemon};
-use imperium_cli::client::{Client, ClientError, read_endpoint};
+use imperium_cli::client::launch::{Launch, LeaseRequest, attach_via, find_daemon};
+use imperium_cli::client::{Client, ClientError, Route, read_endpoint};
 use imperium_cli::mcp_bridge::BridgeOptions;
 use imperium_config::{Paths, SecretName, SecretStore};
 use imperium_protocol::methods::{
@@ -1516,7 +1516,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
 /// protocol messages go to standard output; errors go to standard error.
 fn mcp_serve(options: imperium_cli::mcp_serve::HarnessOptions) -> anyhow::Result<()> {
     block_on(async {
-        let (client, _) = connect_as(LeaseKind::Tool, true).await?;
+        let (client, _) = connect_mcp(true).await?;
         imperium_cli::mcp_serve::serve_harness(
             client,
             Some(reconnector()),
@@ -1532,7 +1532,7 @@ fn mcp_serve(options: imperium_cli::mcp_serve::HarnessOptions) -> anyhow::Result
 /// Serves Imperium's own tools on standard input and output (`mcp-serve --tools`).
 fn mcp_serve_tools(options: BridgeOptions) -> anyhow::Result<()> {
     block_on(async {
-        let (client, _) = connect_as(LeaseKind::Tool, true).await?;
+        let (client, _) = connect_mcp(true).await?;
         imperium_cli::mcp_serve::serve_tools_reconnecting(
             client,
             reconnector(),
@@ -1550,7 +1550,7 @@ fn mcp_serve_tools(options: BridgeOptions) -> anyhow::Result<()> {
 fn reconnector() -> imperium_cli::mcp_serve::Reconnect {
     std::sync::Arc::new(|| {
         Box::pin(async {
-            connect_as(LeaseKind::Tool, false)
+            connect_mcp(false)
                 .await
                 .map(|(client, _)| client)
                 .map_err(|error| error.to_string())
@@ -1657,6 +1657,22 @@ async fn connect_existing() -> anyhow::Result<(Client, String)> {
 /// Connects as `kind`; with `start`, starts a daemon when none runs (a local one only: a
 /// `--remote` daemon is started with `imperium remote connect`).
 async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, String)> {
+    connect_via(kind, start, Route::SocketFirst).await
+}
+
+/// How `mcp-serve` connects: as a tool, and only over the daemon's local socket when it has one,
+/// never falling back to loopback TCP, where the daemon refuses what the MCP server is for
+/// (selecting a session's harness, answering permission requests) as not the user's own.
+async fn connect_mcp(start: bool) -> anyhow::Result<(Client, String)> {
+    connect_via(LeaseKind::Tool, start, Route::Socket).await
+}
+
+/// [`connect_as`], reaching the daemon along `route`.
+async fn connect_via(
+    kind: LeaseKind,
+    start: bool,
+    route: Route,
+) -> anyhow::Result<(Client, String)> {
     let paths = Paths::from_env()?;
     let remote = REMOTE.get().and_then(Option::as_deref);
     let file = match remote {
@@ -1683,7 +1699,7 @@ async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, Str
         pid: remote.is_none().then(std::process::id),
     };
     let lease = (!spawned_by_daemon).then_some(lease);
-    match attach(&file, me, lease, launch.as_ref()).await {
+    match attach_via(&file, me, lease, launch.as_ref(), route).await {
         Ok((client, endpoint)) => Ok((client, endpoint.url)),
         Err(error @ ClientError::Connect(_)) => Err(anyhow::Error::new(error).context(format!(
             "imperium-core did not answer; it may have stopped without removing {}",

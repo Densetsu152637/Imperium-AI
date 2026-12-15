@@ -678,7 +678,10 @@ async fn a_session_starts_in_a_chosen_harness_and_an_unknown_one_is_refused() {
             json!({"project_dir": dir, "harness": "consul"}),
         )
         .await;
-    assert_eq!(started["harness"], "consul");
+    assert_eq!(
+        started["profile"], "consul",
+        "the deprecated harness alias still works"
+    );
     let id = started["session_id"].as_str().unwrap();
     let listed = user
         .call::<SessionList>(SessionListParams {})

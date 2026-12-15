@@ -8,6 +8,12 @@
 //! raises stays pending until the caller answers it with `respond_permission`, and nothing here
 //! answers one on its own. The token never appears in a tool result.
 //!
+//! The command connects (and connects again) only over the daemon's local socket when the
+//! endpoint names one (`Route::Socket` in imperium-client), never falling back to loopback TCP:
+//! selecting a session's Ratio profile and answering permission requests are taken only from a
+//! process of the user's own on that socket. A session started without a Ratio profile runs
+//! Aedile (`profile`).
+//!
 //! The transport is newline-delimited JSON-RPC 2.0 (the MCP stdio transport), handled by hand:
 //! the harness needs only `initialize`, `ping`, `tools/list` and `tools/call`.
 //!
@@ -28,6 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod models;
+mod profile;
 mod workspace;
 
 use crate::mcp_bridge::{Bridge, BridgeOptions};
@@ -913,70 +920,6 @@ pub(crate) fn clip(text: &str, limit: usize) -> String {
     format!("{kept}... (truncated)")
 }
 
-/// `start_session`'s `harness`, checked against what a model may start (`harnesses.list`)
-/// before a session is made: `native`, a harness profile, or a package `harness.offered`
-/// lists, by its qualified name or its bare one. The caller is an external model, so a
-/// `.ratio` file, a path and a package outside `harness.offered` are refused (the daemon's own
-/// `session.create` takes them from the user). An unknown name is an error that lists the
-/// profiles. Every refusal is the RPC's invalid-params (-32602).
-async fn known_harness(hub: &Hub, name: &str) -> Result<String, String> {
-    const REFUSED: &str = "harness refused (-32602)";
-    if name == "native" {
-        return Ok(name.to_owned());
-    }
-    if name.ends_with(".ratio") || name.contains(['/', '\\']) {
-        return Err(format!(
-            "{REFUSED}: `{name}` is a file; start_session takes only native, a harness profile \
-             or a package harness.offered lists"
-        ));
-    }
-    let listed = hub
-        .call("harnesses.list", json!({}))
-        .await
-        .map_err(|error| format!("could not list the daemon's harnesses: {error}"))?;
-    let profiles: Vec<&str> = listed["profiles"]
-        .as_array()
-        .map(|all| all.iter().filter_map(|p| p["name"].as_str()).collect())
-        .unwrap_or_default();
-    if profiles.contains(&name) {
-        return Ok(name.to_owned());
-    }
-    let packages = || {
-        listed["packages"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|p| p["active"].as_bool().unwrap_or(true))
-    };
-    let matches = |p: &Value| {
-        p["name"].as_str().is_some_and(|qualified| {
-            qualified == name
-                || qualified
-                    .split_once(':')
-                    .is_some_and(|(_, bare)| bare == name)
-        })
-    };
-    if packages().any(|p| matches(p) && p["offered"].as_bool().unwrap_or(false)) {
-        return Ok(name.to_owned());
-    }
-    if packages().any(matches) {
-        return Err(format!(
-            "{REFUSED}: the package {name} is not in harness.offered, so a model cannot \
-             start a session with it; the profiles are {}",
-            profiles.join(", ")
-        ));
-    }
-    Err(format!(
-        "{REFUSED}: no harness profile or offered package is named {name}; the profiles are \
-         {}, and `native` runs the native loop",
-        if profiles.is_empty() {
-            "none".to_owned()
-        } else {
-            profiles.join(", ")
-        }
-    ))
-}
-
 /// An environment's id, from its id or (case-insensitively) its name.
 async fn resolve_environment(hub: &Hub, name: &str) -> Result<String, String> {
     let listed = hub.call("environments.list", json!({})).await?;
@@ -1104,14 +1047,11 @@ async fn start_session(
     if flag(args, "worktree") {
         params.insert("worktree".into(), json!(true));
     }
-    let harness = match text_arg(args, "harness") {
-        Some(name) => Some(known_harness(hub, name).await?),
-        None => None,
-    };
-    if let Some(harness) = &harness {
-        params.insert("harness".into(), json!(harness));
-    }
-    let created = hub.call("session.create", Value::Object(params)).await?;
+    let profile::Created {
+        reply: created,
+        profile,
+        note,
+    } = profile::create(hub, params, profile::requested(args)?).await?;
     let session_id = created["session_id"]
         .as_str()
         .ok_or("the daemon did not return a session id")?
@@ -1129,8 +1069,9 @@ async fn start_session(
         "worktrees": created["worktrees"],
         "cursor": 0,
     });
-    if let Some(harness) = harness {
-        started["harness"] = json!(harness);
+    started["profile"] = json!(profile);
+    if let Some(note) = note {
+        started["note"] = json!(note);
     }
     if let Some(prompt) = raw_arg(args, "prompt") {
         let cursor = send(hub, &session_id, prompt, false).await?.cursor;
@@ -1942,7 +1883,8 @@ fn tools() -> Vec<Value> {
                 "subfolder": {"type": "string", "description": "Narrow the session to this folder inside the environment."},
                 "read_only": {"type": "boolean", "description": "Mount the folders read-only."},
                 "worktree": {"type": "boolean", "description": "Work on new git worktrees of the environment's repositories."},
-                "harness": {"type": "string", "description": "The loop the session's root agent runs: native (the default unless harness.select says otherwise), a harness profile (emperor, consul, aedile, apparitor, quaestor, or one of your agents/ files with a harness field), a Ratio package that harness.offered lists (std:* by default). A file or an unoffered package is refused. Needs [ratio] enabled = true in the user's config.toml."},
+                "profile": {"type": "string", "description": "The Ratio profile (a Ratio execution script) the session's root agent runs. Left out: aedile, the profile for a subagent doing one task (unless the user's harness.select names another default); when aedile cannot run (ratio.enabled off, or the daemon refuses it) the session starts in the native loop and the result's note says why. native: the native loop, no Ratio profile. Others: emperor (a coordinator that spawns Aedile subagents itself), consul, apparitor, quaestor, or one of your agents/ files that names a Ratio script; or a Ratio package that harness.offered lists (std:* by default). A file or an unoffered package is refused, and a profile named here that the daemon refuses (ratio.enabled off) is an error."},
+                "harness": {"type": "string", "description": "Deprecated alias of profile."},
                 "wait_timeout_s": wait,
             }),
             &[],
