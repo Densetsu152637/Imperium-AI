@@ -57,7 +57,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-local/src/speech.rs", 2, MODELS),
     ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
-    ("crates/imperium-mcp/src/servers.rs", 2, BUILDS),
+    ("crates/imperium-mcp/src/servers/spawn.rs", 2, BUILDS),
     ("crates/imperium-pty/src/lib.rs", 3, TERMINAL),
     ("crates/imperium-pty/src/supervisor.rs", 3, TERMINAL),
     ("crates/imperium-sandbox/src/backend.rs", 1, BUILDS),
