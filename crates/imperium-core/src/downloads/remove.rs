@@ -26,7 +26,56 @@ pub(crate) async fn remove(
     let downloads = state.downloads();
     let recorded = downloads.recorded(&state);
     let entry = recorded_entry(&recorded, wanted, params.repo.as_deref()).map_err(invalid)?;
-    if downloads
+    let settings = state.settings();
+    refuse_if_in_use(&state, &settings, &entry, id)?;
+    let download_dir = settings.models.download_dir(state.data_dir());
+    let expected = destination(&state, &entry.repo);
+    let files = {
+        // A file another recorded model in the same folder lists (a shared vision projector)
+        // stays for that model.
+        let mut entry = entry.clone();
+        entry.files = exclusive_files(&entry, &recorded);
+        tokio::task::spawn_blocking(move || removable(&download_dir, &expected, &entry))
+            .await
+            .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?
+            .map_err(invalid)?
+    };
+    let removing = files.clone();
+    let freed = tokio::task::spawn_blocking(move || delete_files(&removing))
+        .await
+        .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?
+        .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?;
+    // Empty folders left behind, up to (not including) the download folder.
+    let canonical_root = std::fs::canonicalize(settings.models.download_dir(state.data_dir())).ok();
+    remove_empty_folders(canonical_root.as_deref(), &files);
+    if let Err(error) = downloads.forget(&state, &entry) {
+        tracing::warn!(%error, "could not update the download record");
+    }
+    let rescanning = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || rescanning.rescan_local_models())
+        .await
+        .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?;
+    Ok(ModelRemoveResult {
+        model: entry.model,
+        repo: entry.repo,
+        files: files
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect(),
+        freed_bytes: freed,
+    })
+}
+
+/// Refuses a removal while the model is downloading, is the default model or is loaded or in
+/// use.
+fn refuse_if_in_use(
+    state: &Arc<DaemonState>,
+    settings: &imperium_config::Settings,
+    entry: &Downloaded,
+    id: &str,
+) -> Result<(), ErrorObject> {
+    if state
+        .downloads()
         .list()
         .iter()
         .any(|job| job.repo == entry.repo && job.state == "running")
@@ -36,7 +85,6 @@ pub(crate) async fn remove(
             entry.repo
         )));
     }
-    let settings = state.settings();
     if settings
         .models
         .default
@@ -57,42 +105,33 @@ pub(crate) async fn remove(
             entry.model
         )));
     }
-    let download_dir = settings.models.download_dir(state.data_dir());
-    let expected = destination(&state, &entry.repo);
-    let files = {
-        // A file another recorded model in the same folder lists (a shared vision projector)
-        // stays for that model.
-        let mut entry = entry.clone();
-        entry.files = exclusive_files(&entry, &recorded);
-        tokio::task::spawn_blocking(move || removable(&download_dir, &expected, &entry))
-            .await
-            .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?
-            .map_err(invalid)?
-    };
-    let removing = files.clone();
-    let freed = tokio::task::spawn_blocking(move || {
-        let mut freed = 0;
-        for (path, size) in &removing {
-            match std::fs::remove_file(path) {
-                Ok(()) => freed += size,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("could not delete {}: {error}", path.display())),
-            }
+    Ok(())
+}
+
+/// Deletes the files, returning the bytes freed; one already gone counts for nothing, and any
+/// other failure stops the deletion.
+pub(super) fn delete_files(files: &[(std::path::PathBuf, u64)]) -> Result<u64, String> {
+    let mut freed = 0;
+    for (path, size) in files {
+        match std::fs::remove_file(path) {
+            Ok(()) => freed += size,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not delete {}: {error}", path.display())),
         }
-        Ok(freed)
-    })
-    .await
-    .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?
-    .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?;
-    // Empty folders left behind, up to (not including) the download folder.
-    let canonical_root = std::fs::canonicalize(settings.models.download_dir(state.data_dir())).ok();
-    for (path, _) in &files {
+    }
+    Ok(freed)
+}
+
+/// Removes the empty folders the files were in, innermost first, up to but not including the
+/// download folder; a folder outside it, or one that is not empty, ends the climb.
+pub(super) fn remove_empty_folders(
+    root: Option<&std::path::Path>,
+    files: &[(std::path::PathBuf, u64)],
+) {
+    for (path, _) in files {
         let mut folder = path.parent();
         while let Some(dir) = folder {
-            if canonical_root
-                .as_deref()
-                .is_none_or(|root| !dir.starts_with(root) || dir == root)
-            {
+            if root.is_none_or(|root| !dir.starts_with(root) || dir == root) {
                 break;
             }
             if std::fs::remove_dir(dir).is_err() {
@@ -101,22 +140,6 @@ pub(crate) async fn remove(
             folder = dir.parent();
         }
     }
-    if let Err(error) = downloads.forget(&state, &entry) {
-        tracing::warn!(%error, "could not update the download record");
-    }
-    let rescanning = Arc::clone(&state);
-    tokio::task::spawn_blocking(move || rescanning.rescan_local_models())
-        .await
-        .map_err(|error| ErrorObject::new(codes::INTERNAL_ERROR, error.to_string()))?;
-    Ok(ModelRemoveResult {
-        model: entry.model,
-        repo: entry.repo,
-        files: files
-            .iter()
-            .map(|(path, _)| path.display().to_string())
-            .collect(),
-        freed_bytes: freed,
-    })
 }
 
 /// The recorded download `wanted` names, from `repo` when given. Model ids are file names, so

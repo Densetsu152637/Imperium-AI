@@ -308,3 +308,39 @@ fn a_variant_without_a_readable_layout_says_so_and_is_judged_on_its_size() {
     assert_eq!(row.kv_reason.as_deref(), Some("no header"));
     assert_eq!(row.context_trained, Some(32768));
 }
+
+#[test]
+fn deleting_counts_what_was_freed_and_forgives_a_file_already_gone() {
+    use super::remove::{delete_files, remove_empty_folders};
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let nested = root.join("owner/name");
+    std::fs::create_dir_all(&nested).unwrap();
+    let (a, b, gone) = (nested.join("a"), nested.join("b"), nested.join("gone"));
+    std::fs::write(&a, b"123").unwrap();
+    std::fs::write(&b, b"45").unwrap();
+    let files = vec![(a.clone(), 3), (gone, 100), (b.clone(), 2)];
+    assert_eq!(delete_files(&files), Ok(5));
+    assert!(!a.exists() && !b.exists());
+    remove_empty_folders(Some(&root), &files);
+    assert!(!root.join("owner").exists(), "the empty folders go");
+    assert!(root.exists(), "the download folder stays");
+    // A folder with something else in it ends the climb; no root means nothing is removed.
+    let keep = root.join("keep");
+    std::fs::create_dir_all(&keep).unwrap();
+    std::fs::write(keep.join("other"), b"x").unwrap();
+    std::fs::write(keep.join("f"), b"y").unwrap();
+    let files = vec![(keep.join("f"), 1)];
+    delete_files(&files).unwrap();
+    remove_empty_folders(Some(&root), &files);
+    assert!(keep.exists());
+    std::fs::remove_file(keep.join("other")).unwrap();
+    remove_empty_folders(None, &files);
+    assert!(keep.exists());
+    let blocked = vec![(keep.clone(), 1)];
+    assert!(
+        delete_files(&blocked)
+            .unwrap_err()
+            .starts_with("could not delete")
+    );
+}
