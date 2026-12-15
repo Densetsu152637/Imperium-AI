@@ -2005,7 +2005,7 @@ async fn a_refused_file_does_not_fail_the_rest_of_a_stat_batch() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(project.join("locked.txt"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(project.join("locked.txt"), fs::Permissions::from_mode(0o0)).unwrap();
         if fs::File::open(project.join("locked.txt")).is_ok() {
             eprintln!("skipped: permissions do not apply here (running as root)");
             return;
