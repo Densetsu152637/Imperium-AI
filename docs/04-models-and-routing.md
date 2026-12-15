@@ -925,7 +925,7 @@ again).
 
 **Implemented:** `imperium-core` owns every decision about which local models
 and KV caches are in memory; the `imperium-local` supervisor carries them out and decides
-nothing on its own. The controller (`crates/imperium-core/src/residency.rs`) is a plan → actions
+nothing on its own. The controller (`crates/imperium-core/src/residency/mod.rs`) is a plan → actions
 loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`, `save_slot`,
 `restore_slot`, `resize_pool` and `set_budget`, each with a reason.
 
