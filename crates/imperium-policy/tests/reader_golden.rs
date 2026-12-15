@@ -42,12 +42,19 @@ fn the_reader_reads_every_corpus_line_as_it_did() {
         return;
     }
     let before: Vec<&str> = GOLDEN.lines().collect();
-    assert_eq!(before.len(), now.len(), "the corpus and the digests differ in length");
+    assert_eq!(
+        before.len(),
+        now.len(),
+        "the corpus and the digests differ in length"
+    );
     let changed: Vec<String> = CORPUS
         .lines()
         .zip(before.iter().zip(&now))
         .filter(|(_, (was, is))| **was != is.as_str())
         .map(|(entry, _)| entry.to_string())
         .collect();
-    assert!(changed.is_empty(), "the reader reads these lines differently: {changed:#?}");
+    assert!(
+        changed.is_empty(),
+        "the reader reads these lines differently: {changed:#?}"
+    );
 }
