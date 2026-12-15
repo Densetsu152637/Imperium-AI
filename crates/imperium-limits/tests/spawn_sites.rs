@@ -18,6 +18,7 @@ const BUILDS: &str = "builds the command or names the type; a cap unit starts it
 const ONE_SHOT: &str = "one-shot daemon probe or opener with no tree to cap";
 const USER: &str = "the user's own CLI, client or desktop process, not an agent-driven path";
 const PROBE: &str = "test-helper binary, run only by tests";
+const TEST_FIXTURE: &str = "file compiled only under #[cfg(test)]; builds throwaway git repos for tests";
 const OWN_UNIT: &str = "starts its process in a unit of its own (job, cgroup or poll)";
 const MODELS: &str = "local runtimes: 68/5";
 const TERMINAL: &str = "terminal panes: 68/7";
@@ -38,6 +39,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-core/src/files/open.rs", 1, ONE_SHOT),
     ("crates/imperium-core/src/llama_runtime.rs", 1, MODELS),
     ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
+    ("crates/imperium-core/src/pr_monitor/tests.rs", 1, TEST_FIXTURE),
     ("crates/imperium-core/src/review.rs", 3, BUILDS),
     ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
     ("crates/imperium-core/src/state/workspaces.rs", 4, ONE_SHOT),
