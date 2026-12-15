@@ -310,14 +310,9 @@ impl Supervisor {
         if state.saving.contains(&(id.to_string(), holder.to_string())) {
             return Ok(Step::Saving);
         }
-        if let Some(entry) = state.loaded.get_mut(id)
-            && entry.has_crashed()
-        {
+        if let Some(first) = flag_crashed(&mut state, id, ticket.seq) {
             // The residency controller unloads it ([`Reason::Crashed`]); the call then loads
             // it again. Told once, so waiting calls do not wake each other.
-            let first = !entry.crashed;
-            entry.crashed = true;
-            state.set_admitted(ticket.seq, false);
             drop(state);
             if first {
                 tracing::warn!(model = %id, "a local model's server has exited; it is loaded again");
@@ -340,39 +335,78 @@ impl Supervisor {
         // At a request boundary, a model running on the CPU while nothing generates is moved
         // to the GPU: no agent runs on the CPU alone while the GPU is idle.
         let promote = may_load && self.promotes(&state, id, holder, priority);
+        if let Some((step, notify)) =
+            self.restart_step_for(&mut state, id, request, ticket.seq, may_load, promote)
+        {
+            if notify {
+                drop(state);
+                self.changed.notify_waiters();
+            }
+            return Ok(step);
+        }
+        self.take_or_queue(&mut state, id, holder, request, ticket.seq, behind)
+    }
+
+    /// Whether the loaded model `id` must restart before it takes `request` (it is growing or
+    /// moving, `promote` moves it to the GPU, or the call needs a larger pool): the step the
+    /// call takes and whether the waiters are woken once the lock is let go. The model is
+    /// flagged here; `None` when it takes the call as it is.
+    fn restart_step_for(
+        &self,
+        state: &mut State,
+        id: &str,
+        request: &LocalRequest,
+        seq: u64,
+        may_load: bool,
+        promote: bool,
+    ) -> Option<(Step, bool)> {
         let Some(entry) = state.loaded.get_mut(id) else {
-            return Ok(Step::Wait);
+            return Some((Step::Wait, false));
         };
         // Growing or moving: nothing new starts on it, so the calls running drain, and the
         // first call waiting for it restarts it.
         if entry.growing || entry.promoting {
-            return Ok(if entry.busy() {
-                Step::Wait
-            } else {
-                Step::Restart
-            });
+            return Some((
+                if entry.busy() {
+                    Step::Wait
+                } else {
+                    Step::Restart
+                },
+                false,
+            ));
         }
         if promote {
             tracing::warn!(model = %id, gpu_layers = entry.placement.gpu_layers, "a call would run on the CPU while the GPU is idle; the model is placed on the GPU again");
             entry.stale = true;
             entry.promoting = true;
-            let busy = entry.busy();
-            state.set_admitted(ticket.seq, false);
-            drop(state);
-            self.changed.notify_waiters();
-            return Ok(if busy { Step::Wait } else { Step::Restart });
-        }
-        if may_load && let Some(target) = entry.growth(request) {
+        } else if may_load && let Some(target) = entry.growth(request) {
             tracing::info!(model = %id, from = entry.pool.pool_tokens, to = target, "a call needs a larger KV pool; the model restarts with it once its running calls are done");
             self.grow_to(id, target);
             entry.stale = true;
             entry.growing = true;
-            let busy = entry.busy();
-            state.set_admitted(ticket.seq, false);
-            drop(state);
-            self.changed.notify_waiters();
-            return Ok(if busy { Step::Wait } else { Step::Restart });
+        } else {
+            return None;
         }
+        let busy = entry.busy();
+        state.set_admitted(seq, false);
+        Some((if busy { Step::Wait } else { Step::Restart }, true))
+    }
+
+    /// Takes a slot and tokens on the loaded model `id` for `holder`, or queues the call for
+    /// them, or sends it to wait.
+    fn take_or_queue(
+        &self,
+        state: &mut State,
+        id: &str,
+        holder: &str,
+        request: &LocalRequest,
+        seq: u64,
+        behind: bool,
+    ) -> Result<Step, AcquireError> {
+        let priority = request.priority;
+        let Some(entry) = state.loaded.get_mut(id) else {
+            return Ok(Step::Wait);
+        };
         // An agent already in the model's batch carries on; a newcomer joins only while no
         // earlier call for another model is waiting for the room, and not while the model
         // waits to restart with new settings.
@@ -384,9 +418,9 @@ impl Supervisor {
         // and no earlier background call is waiting; otherwise it waits outside the queue.
         if priority == Priority::Background
             && (pool.waiting_interactive.load(Ordering::SeqCst) > 0
-                || state.earlier_slot_waiter(ticket.seq, id))
+                || state.earlier_slot_waiter(seq, id))
         {
-            state.set_slot_wait(ticket.seq);
+            state.set_slot_wait(seq);
             return Ok(Step::Yield);
         }
         let Some(entry) = state.loaded.get_mut(id) else {
@@ -406,7 +440,7 @@ impl Supervisor {
                 Step::Queued(Queued::new(pool, None, &reservation))
             }
             Some(Err(_)) => {
-                state.set_slot_wait(ticket.seq);
+                state.set_slot_wait(seq);
                 return Ok(Step::Yield);
             }
             tokens => {
@@ -425,13 +459,13 @@ impl Supervisor {
                         Step::Queued(Queued::new(pool, tokens, &reservation))
                     }
                     Err(_) => {
-                        state.set_slot_wait(ticket.seq);
+                        state.set_slot_wait(seq);
                         return Ok(Step::Yield);
                     }
                 }
             }
         };
-        state.set_admitted(ticket.seq, true);
+        state.set_admitted(seq, true);
         Ok(step)
     }
 
@@ -495,4 +529,17 @@ enum LoadFlow {
     Retry,
     /// Wait for a change, then look again.
     Wait,
+}
+
+/// Flags the loaded model `id` as crashed when its server has exited and the call `seq` is no
+/// longer admitted on it; `Some(true)` the first time it is told, `None` when it has not.
+fn flag_crashed(state: &mut State, id: &str, seq: u64) -> Option<bool> {
+    let entry = state
+        .loaded
+        .get_mut(id)
+        .filter(|entry| entry.has_crashed())?;
+    let first = !entry.crashed;
+    entry.crashed = true;
+    state.set_admitted(seq, false);
+    Some(first)
 }
