@@ -3515,6 +3515,7 @@ dependencies = [
 name = "imperium-pty"
 version = "0.2.0"
 dependencies = [
+ "imperium-limits",
  "imperium-pty",
  "portable-pty",
  "rustix",

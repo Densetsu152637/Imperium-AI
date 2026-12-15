@@ -2482,6 +2482,24 @@ there has only a kill-on-close job; it follows in node 68/4b, once the `adopt` c
 terminal stage exists) and the CAS sidecar's caps (with node 62/5). Those caps are resolved and
 reported, not applied.
 
+- **Terminals (the crate side).** `imperium-pty` can adopt a terminal's shell into a `terminal`
+  unit right after it starts (`Spec::limits`, through `Limits::adopt`): the unit has **no caps**
+  (the user's own terminals are not capped), sits outside the total and every session, and is
+  what ends the terminal's tree (the Job Object on Windows; on Linux the supervisor ends a
+  stubborn tree with `cgroup.kill` of the unit where a cgroup is delegated, and keeps its walk of
+  `/proc` as the fallback). A terminal created on, or typed into by, a connection that did not
+  pass the desktop gate is switched to the `command` caps **where it is** (`Pty::set_caps`: the
+  job's or cgroup's limits are set in place, nothing is moved): it then counts in its session's
+  aggregate (`Limits::adopted_session_memory`, added by the daemon, since the OS does not hold it
+  in the session) and is listed by `Limits::adopted_capped` for the watchdog. The daemon wires
+  this: only the production desktop gate (`TerminalGate::is_desktop_gate`) leaves a terminal
+  uncapped; a terminal opened or typed into through any other gate is capped at that moment.
+  In `enforce` mode that fails closed (a terminal with no unit, or whose caps are refused, or a
+  daemon whose settings say `enforce` but whose cap state failed to start, is not opened and its input is refused); in `warn` or `off` mode it is flagged and logged once,
+  and raising the mode later applies to terminals reached afterwards, not to ones already
+  flagged. Still to come: the daemon stopping a session's largest unit when the aggregate
+  (including these terminals) is over, and the watchdog's victim order, which must list such a
+  terminal and never a gated one (stages 6 and 8).
 - **MCP servers, hooks, the browser and helpers.** A stdio MCP server starts in a unit of the
   `mcp` class with the `limits.mcp` caps, or the caps the user set for it by name
   (`limits.mcp.servers."<name>"`, wherever the server is defined; a plugin's servers carry the
