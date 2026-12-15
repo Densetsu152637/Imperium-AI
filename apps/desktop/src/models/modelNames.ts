@@ -1,12 +1,13 @@
 // Display names of models. A model may have an alias (`alias` in its model-table row or local
 // model settings, set in the model editor) that the interface shows instead of its id, with the
 // id kept as secondary or hover text. Ids and specs are unchanged everywhere they are stored or
-// sent; only what is shown changes. App.tsx publishes the aliases from `models.list` and
+// sent; only what is shown changes. The root (app/useDaemonData.ts, app/connection/) publishes the aliases from `models.list` and
 // `models.local`; components read them with `useModelNames`.
 
 import { useSyncExternalStore } from "react";
 
 import type { LocalModelRow, ModelRow } from "@imperium/protocol";
+import { cell } from "../shared/cell.ts";
 
 /** Aliases by every name a model goes by. */
 export type ModelAliases = ReadonlyMap<string, string>;
@@ -42,14 +43,15 @@ export function modelTitle(aliases: ModelAliases, name: string): string | undefi
   return aliases.has(name) ? name : undefined;
 }
 
-let current: ModelAliases = new Map();
+const current = cell<ModelAliases>(new Map());
 const listeners = new Set<() => void>();
 
 /** Publishes the aliases from the latest `models.list` and `models.local`. */
 export function setModelAliases(table: readonly ModelRow[], local: readonly LocalModelRow[]): void {
   const next = aliasMap(table, local);
-  if (next.size === current.size && [...next].every(([name, alias]) => current.get(name) === alias)) return;
-  current = next;
+  const now = current.get();
+  if (next.size === now.size && [...next].every(([name, alias]) => now.get(name) === alias)) return;
+  current.set(next);
   listeners.forEach((listener) => listener());
 }
 
@@ -59,7 +61,7 @@ function subscribe(listener: () => void): () => void {
 }
 
 /** The aliases now published, for code outside React. */
-export const modelAliases = (): ModelAliases => current;
+export const modelAliases = (): ModelAliases => current.get();
 
 /** The published aliases; the component re-renders when they change. */
 export function useModelNames(): ModelAliases {

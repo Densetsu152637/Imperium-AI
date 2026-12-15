@@ -7,13 +7,16 @@ import { createContext, useContext } from "react";
 
 import { toggleMark, type ModelMark, type ModelMarks } from "../models/modelPrefs";
 import { rememberTheme } from "../shared/boot";
+import { migrateAccent, REDUCED_QUERIES, resolvedTransparency, SETTINGS_VERSION, type Transparency } from "./appearance";
 import { getDoc, setDoc, takeLegacy } from "../shared/store";
 import { sanitizeOverrides, type ShortcutOverrides } from "./shortcuts";
 import { migrateTour, type TourState } from "../tour/tourSteps";
 import type { PttKey } from "../sessions/voice";
+import { cell } from "../shared/cell.ts";
 
 export type Density = "compact" | "comfortable" | "spacious";
 export type Accent =
+  | "white"
   | "cyan"
   | "teal"
   | "green"
@@ -32,10 +35,12 @@ export type ProseFont = "sans" | "serif" | "mono";
 export type SendKey = "enter" | "mod-enter";
 /** Light or dark surfaces; "system" follows the operating system. */
 export type Theme = "system" | "light" | "dark";
+export type { Transparency } from "./appearance";
 
 export type AppSettings = {
   // Appearance
   theme: Theme;
+  transparency: Transparency;
   uiScale: number;
   proseScale: number;
   codeScale: number;
@@ -89,12 +94,13 @@ export type DisplaySettings = AppSettings;
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
+  transparency: "system",
   uiScale: 1,
   proseScale: 1,
   codeScale: 1,
   density: "comfortable",
   maxProseCh: 90,
-  accent: "cyan",
+  accent: "white",
   proseFont: "sans",
   reduceMotion: false,
   sendKey: "enter",
@@ -128,7 +134,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
 /** The saved document: the settings plus a version for future migrations. */
 type Saved = Partial<AppSettings> & { version?: number };
 
-const VERSION = 1;
+/** 2: white became the default accent (appearance.ts, migrateAccent). */
+const VERSION = SETTINGS_VERSION;
 
 export function loadSettings(): AppSettings {
   let saved = getDoc<Saved>("settings");
@@ -138,12 +145,15 @@ export function loadSettings(): AppSettings {
     // A new install has not seen the tour (an explicit null, so a later load does not take it
     // for an older install); display settings from before version 1 mean an existing one.
     saved = { ...(legacy ?? {}), tour: legacy ? migrateTour({}) : null };
+    const accent = legacy ? migrateAccent(legacy) : null;
+    if (accent) saved = { ...saved, accent };
     setDoc("settings", { ...saved, version: VERSION });
   } else {
     // A document from before the tour existed: its user is not new.
     const tour = migrateTour(saved);
-    if (tour) {
-      saved = { ...saved, tour };
+    const accent = migrateAccent(saved);
+    if (tour || accent || (saved.version ?? 1) < VERSION) {
+      saved = { ...saved, ...(tour ? { tour } : {}), ...(accent ? { accent } : {}) };
       setDoc("settings", { ...saved, version: VERSION });
     }
   }
@@ -189,10 +199,11 @@ export function modEnabled(
 const DENSITY_SPACE: Record<Density, number> = { compact: 0.7, comfortable: 1, spacious: 1.35 };
 
 /**
- * Accent colours, in hue order for the swatch grid: the dark-theme fill the swatch shows. Every accent
+ * Accent colours, the default first and then in hue order for the swatch grid: the dark-theme fill the swatch shows. Every accent
  * has a dark and a light value in packages/ui styles/tokens.css, selected with `data-accent` on the root element.
  */
 export const ACCENTS: Record<Accent, { label: string; base: string }> = {
+  white: { label: "White", base: "#ffffff" },
   cyan: { label: "Cyan", base: "#1fb2c8" },
   teal: { label: "Teal", base: "#22b39a" },
   green: { label: "Green", base: "#3fbf7f" },
@@ -222,21 +233,42 @@ export function resolvedTheme(theme: Theme): "light" | "dark" {
 }
 
 /** Stops following the operating system's theme (set while the setting is "system"). */
-let stopFollowingSystem: (() => void) | null = null;
+const stopFollowingSystem = cell<(() => void) | null>(null);
 
 /** Sets `data-theme` on the root, which packages/ui styles/tokens.css keys the light tokens on. */
 function applyTheme(theme: Theme): void {
   const root = document.documentElement;
   root.dataset.theme = resolvedTheme(theme);
-  stopFollowingSystem?.();
-  stopFollowingSystem = null;
+  stopFollowingSystem.get()?.();
+  stopFollowingSystem.set(null);
   if (theme !== "system" || !window.matchMedia) return;
   const query = window.matchMedia(LIGHT_QUERY);
   const follow = () => {
     root.dataset.theme = resolvedTheme("system");
   };
   query.addEventListener("change", follow);
-  stopFollowingSystem = () => query.removeEventListener("change", follow);
+  stopFollowingSystem.set(() => query.removeEventListener("change", follow));
+}
+
+/** Stops following the operating system's transparency and contrast preferences. */
+const stopFollowingTransparency = cell<(() => void) | null>(null);
+
+/** Sets `data-transparency` on the root, which packages/ui styles/tokens.css keys the opaque glass tokens on. */
+function applyTransparency(transparency: Transparency): void {
+  const root = document.documentElement;
+  const matches = (query: string) => Boolean(window.matchMedia?.(query).matches);
+  const apply = () => {
+    root.dataset.transparency = resolvedTransparency(transparency, matches);
+  };
+  apply();
+  stopFollowingTransparency.get()?.();
+  stopFollowingTransparency.set(null);
+  if (!window.matchMedia) return;
+  const queries = REDUCED_QUERIES.map((query) => window.matchMedia(query));
+  for (const query of queries) query.addEventListener("change", apply);
+  stopFollowingTransparency.set(() => {
+    for (const query of queries) query.removeEventListener("change", apply);
+  });
 }
 
 /** Writes the settings to the CSS custom properties and classes every component styles from. */
@@ -244,6 +276,7 @@ export function applySettings(settings: AppSettings): void {
   const root = document.documentElement;
   const style = root.style;
   applyTheme(settings.theme);
+  applyTransparency(settings.transparency);
   rememberTheme(settings.theme);
   style.setProperty("--ui-scale", String(settings.uiScale));
   style.setProperty("--prose-scale", String(settings.proseScale));
@@ -251,7 +284,7 @@ export function applySettings(settings: AppSettings): void {
   style.setProperty("--space-scale", String(DENSITY_SPACE[settings.density]));
   style.setProperty("--prose-max", `${settings.maxProseCh}ch`);
   // The accent's colours come from tokens.css, per theme, so the light theme's values win (K8).
-  root.dataset.accent = settings.accent in ACCENTS ? settings.accent : "cyan";
+  root.dataset.accent = settings.accent in ACCENTS ? settings.accent : "white";
   style.setProperty("--font-prose", PROSE_FONTS[settings.proseFont] ?? PROSE_FONTS.sans);
   root.classList.toggle("reduce-motion", settings.reduceMotion);
   root.classList.toggle("wrap-code", settings.wrapCode);

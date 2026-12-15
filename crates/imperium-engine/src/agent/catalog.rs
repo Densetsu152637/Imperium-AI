@@ -1415,12 +1415,30 @@ mod tests {
             "parts.push((Category::Assistant, &call.function.name));",
             "parts.push((Category::Assistant, &call.function.arguments));",
         ];
+        // `ratio/mod.rs` hands a model's reply to a Ratio program (RH-3). Ratio sees the call as
+        // the model sent it, `call_tool` wrapper included, and the dispatch that runs it reads
+        // it through `effective_call` (in `agent/tools.rs`). So these lines store, label,
+        // validate (ids, JSON arguments) or word an error about the reply as sent; none of them
+        // decides what the call is.
+        let ratio_reply = [
+            "name: c.function.name.clone(),",
+            "arguments: c.function.arguments.clone(),",
+            "c.function.name",
+            "c.id, c.function.name",
+            "if serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err() {",
+            "&c.function.name,",
+            "Labelled::new(c.function.arguments.clone(), labels),",
+            "if c.function.arguments.trim().is_empty() {",
+            "c.function.arguments = \"{}\".to_owned();",
+        ];
         for (file, text) in files {
             if allowed.contains(&file.as_str()) {
                 continue;
             }
             let found = if file == "agent/call_repair.rs" {
                 raw_call_reads(&text, &[&raw_parse[..], &as_sent[..]].concat())
+            } else if file == "ratio/mod.rs" {
+                raw_call_reads(&text, &[&ratio_reply[..], &as_sent[..]].concat())
             } else {
                 raw_call_reads(&text, &as_sent)
             };

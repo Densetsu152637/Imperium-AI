@@ -272,19 +272,19 @@ pub fn truncate_chars(text: &str, limit: usize) -> String {
 }
 
 /// `text` with every Imperium Cloud key (`imk_live_…`, `imk_test_…`, whole or cut short)
-/// masked: see `imperium_cloud_api::key::redact`.
+/// masked: see `imperium_cloud_client::key::redact`.
 pub fn mask_keys(text: &str) -> std::borrow::Cow<'_, str> {
-    imperium_cloud_api::key::redact(text)
+    imperium_cloud_client::key::redact(text)
 }
 
 /// [`mask_keys`] for a window cut out of longer text, whose edges may cut a key in two: see
-/// `imperium_cloud_api::key::redact_window`.
+/// `imperium_cloud_client::key::redact_window`.
 pub fn mask_keys_in_window(
     text: &str,
     cut_front: bool,
     cut_back: bool,
 ) -> std::borrow::Cow<'_, str> {
-    imperium_cloud_api::key::redact_window(text, cut_front, cut_back)
+    imperium_cloud_client::key::redact_window(text, cut_front, cut_back)
 }
 
 #[cfg(test)]

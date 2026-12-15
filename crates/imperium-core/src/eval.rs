@@ -400,6 +400,21 @@ impl Prepared {
 
     /// The engine's harness for a resolved package: the run's aliases, caps and model card,
     /// `[harness.settings]` of the user's configuration, and this run as its watch.
+    /// What a run's subagent harnesses share: the run's model names, caps and card, headless.
+    pub(crate) fn subagent_base(
+        &self,
+        settings: &imperium_config::Settings,
+    ) -> crate::harnesses::HarnessBase {
+        crate::harnesses::HarnessBase {
+            aliases: self.aliases.clone(),
+            headless: true,
+            cost_cap: self.cost_cap,
+            token_cap: self.token_cap,
+            card: self.card,
+            limits: crate::harnesses::limits(&settings.ratio.limits),
+        }
+    }
+
     pub(crate) fn harness_for(
         &self,
         resolved: crate::harnesses::Resolved,

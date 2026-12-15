@@ -16,42 +16,45 @@ on:
         type: string
         required: false
         default: ""
+      os:
+        description: >-
+          Which bundles to build: all, or a comma-separated list of linux, windows and macos (the
+          experimental workflow builds each OS separately so each publishes as soon as it is ready)
+        type: string
+        required: false
+        default: all
+      macos_target:
+        description: universal (Apple silicon and Intel Macs) or arm64 (Apple silicon only)
+        type: string
+        required: false
+        default: universal
 
 permissions:
   contents: read
 
 jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/ci
+      - id: matrix
+        env:
+          OS: ${{ inputs.os }}
+          MACOS_TARGET: ${{ inputs.macos_target }}
+        run: bash scripts/ci/build-matrix.sh "$OS" "$MACOS_TARGET"
+
   bundle:
     name: bundle (${{ matrix.id }})
+    needs: matrix
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - id: linux-x64
-            runner: ubuntu-22.04
-            rust_targets: x86_64-unknown-linux-gnu
-            tauri_target: x86_64-unknown-linux-gnu
-            bundles: appimage,deb,rpm
-          - id: linux-arm64
-            runner: ubuntu-22.04-arm
-            rust_targets: aarch64-unknown-linux-gnu
-            tauri_target: aarch64-unknown-linux-gnu
-            bundles: appimage,deb,rpm
-          - id: windows-x64
-            runner: windows-latest
-            rust_targets: x86_64-pc-windows-msvc
-            tauri_target: x86_64-pc-windows-msvc
-            bundles: msi,nsis
-          - id: windows-arm64
-            runner: windows-11-arm
-            rust_targets: aarch64-pc-windows-msvc
-            tauri_target: aarch64-pc-windows-msvc
-            bundles: nsis
-          - id: macos-universal
-            runner: macos-latest
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            tauri_target: universal-apple-darwin
-            bundles: app,dmg
+      matrix: ${{ fromJSON(needs.matrix.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:

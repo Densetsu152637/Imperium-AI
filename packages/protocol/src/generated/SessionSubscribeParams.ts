@@ -3,6 +3,6 @@
 export type SessionSubscribeParams = { session_id: string, 
 /**
  * Return the history from this index on (the number of events the client already holds);
- * default: all of it. Past the end returns nothing. Added in protocol 0.104.
+ * default: all of it. Past the end returns nothing. Added in protocol 0.112.
  */
 after?: bigint, };

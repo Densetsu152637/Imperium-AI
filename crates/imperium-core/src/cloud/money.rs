@@ -5,7 +5,7 @@
 //! symbol: `A$` for AUD, `US$` for USD, never a bare `$`. The desktop shows the strings the
 //! daemon formats here and formats nothing itself.
 
-use imperium_cloud_api::currency::Currency;
+use imperium_cloud_client::currency::Currency;
 
 /// `micro` micro-units of `currency`, as shown to a person (`A$25.00`, `US$0.0015`).
 pub(crate) fn format_amount(currency: Currency, micro: i64) -> String {
@@ -15,7 +15,7 @@ pub(crate) fn format_amount(currency: Currency, micro: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use imperium_cloud_api::currency::has_bare_dollar;
+    use imperium_cloud_client::currency::has_bare_dollar;
 
     #[test]
     fn amounts_carry_their_currency_symbol_and_never_a_bare_dollar() {
