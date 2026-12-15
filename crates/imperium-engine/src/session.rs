@@ -1034,7 +1034,7 @@ pub(crate) struct Shared {
     pub controls: Arc<Controls>,
     pub broker: PermissionBroker,
     /// Every model call: the backend by model, the local lease, and the call's accounting.
-    pub runtime: crate::runtime::ModelRuntime,
+    pub runtime: Arc<crate::runtime::ModelRuntime>,
     pub workspace: Workspace,
     /// Where tool results too large for the conversation are saved (`harness.result_spill`);
     /// `None` when they stay in it.
@@ -1349,11 +1349,11 @@ async fn run(
         controls: Arc::clone(&emitter.controls),
         emitter,
         broker: PermissionBroker::default(),
-        runtime: crate::runtime::ModelRuntime::new(
+        runtime: Arc::new(crate::runtime::ModelRuntime::new(
             config.clients,
             reqwest::Client::new(),
             config.local.clone(),
-        ),
+        )),
         workspace: config.workspace,
         spill_dir,
         scopes_dir: crate::scope_store::scopes_dir(&config.journal_path),

@@ -16,8 +16,9 @@ use ::ratio::frame::{
 };
 use ::ratio::host::Usage as RatioUsage;
 use ::ratio::{CancelToken, Limits};
+use imperium_api::Priority;
 use imperium_api::{PermissionMode, Usage};
-use imperium_models::ChatClient;
+use imperium_protocol::session::SessionEvent;
 
 use super::{
     AgentStore, ConvMessage, EntryInput, HostConfig, Keys, ModelEntry, Observer, Program,
@@ -500,8 +501,17 @@ pub trait HarnessWatch: std::fmt::Debug + Send + Sync {
 pub(crate) struct AgentSide {
     pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) spec: String,
-    pub(crate) model_id: String,
-    pub(crate) client: Arc<dyn ChatClient>,
+    /// The run's own model, and the runtime every model call of the turn goes through.
+    pub(crate) model: crate::ResolvedModel,
+    pub(crate) model_runtime: Arc<crate::runtime::ModelRuntime>,
+    /// How the turn's model calls are made: the agent's holder to a local model, its queue
+    /// priority, and where the runtime's events go.
+    pub(crate) holder: String,
+    pub(crate) priority: Priority,
+    pub(crate) emit: Arc<dyn Fn(SessionEvent) + Send + Sync>,
+    /// The models the program's alias ids resolve to (through the session's model table), by
+    /// id. An id not in it stays at the run's own endpoint.
+    pub(crate) alias_models: BTreeMap<String, crate::ResolvedModel>,
     pub(crate) local: bool,
     pub(crate) mode: PermissionMode,
     pub(crate) attended: bool,
@@ -538,19 +548,34 @@ pub(crate) struct AgentSide {
     pub(crate) carve: Option<TurnCarve>,
 }
 
+/// The card of an alias that resolved to a model of its own: the run's card with that model's
+/// prices (micro-units of money per million tokens) and window.
+fn alias_card(model: &crate::ResolvedModel, run: Card) -> Card {
+    let micros = |usd: f64| (usd * 1_000_000.0).round().max(0.0) as u64;
+    Card {
+        max_output: None,
+        window: model.context_window,
+        prices: model.pricing.as_ref().map(|p| ::ratio::frame::Prices {
+            input: micros(p.input_usd_per_mtok),
+            output: micros(p.output_usd_per_mtok),
+        }),
+        local: model.local,
+        ..run
+    }
+}
+
 /// A harness subagent's budget for one turn: its own carve, and the frame of its run.
 pub(crate) struct TurnCarve {
     pub(crate) carve: Arc<Carve>,
     pub(crate) frame: Option<RunFrame>,
 }
 
-/// The turn's usage, as the stream charged it, each call told to the observer.
+/// The turn's usage, as the stream charged it.
 #[derive(Default)]
 struct Spent {
     total: Mutex<RatioUsage>,
     /// How many model calls were charged.
     calls: std::sync::atomic::AtomicU64,
-    observer: Option<Arc<dyn Observer>>,
 }
 
 impl UsageSink for Spent {
@@ -564,21 +589,14 @@ impl UsageSink for Spent {
     fn charge_model_call(
         &self,
         spec: &str,
-        model_id: &str,
+        _model_id: &str,
         usage: &RatioUsage,
-        duration: std::time::Duration,
+        _duration: std::time::Duration,
     ) {
         self.charge(spec, usage);
+        // The call's `ModelCallCompleted` is the runtime's, told as the call ends.
         self.calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Some(observer) = &self.observer {
-            observer.model_call_completed(
-                spec,
-                model_id,
-                usage,
-                u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-            );
-        }
     }
 }
 
@@ -649,7 +667,6 @@ pub(crate) async fn run(
     let spent = Arc::new(Spent {
         total: Mutex::default(),
         calls: std::sync::atomic::AtomicU64::new(0),
-        observer: side.observer.clone(),
     });
     // A subagent started from a harness frame runs on what that frame has left.
     let carved = side
@@ -686,14 +703,9 @@ pub(crate) async fn run(
         }
     };
     let mut config = HostConfig::new(side.runtime.clone(), scope);
-    let location = if side.local {
-        Location::Local
-    } else {
-        Location::Cloud
-    };
     // What the card says the backend enforces and returns is what the client does (an `ncm:`
     // row, which has no schema route, enforces none).
-    let support = side.client.seam_support();
+    let support = side.model_runtime.seam_support(&side.model);
     let ncm = side.spec.starts_with("ncm:");
     let card = Card {
         local: side.local,
@@ -706,14 +718,15 @@ pub(crate) async fn run(
         logprobs: support.logprobs,
         ..harness.card
     };
-    let mut models = vec![ModelEntry {
-        name: ROOT_MODEL.to_owned(),
-        model_id: side.model_id.clone(),
-        spec: side.spec.clone(),
-        client: Arc::clone(&side.client),
-        location,
-        card,
-    }];
+    let entry = |name: &str, model: &crate::ResolvedModel, card: Card| {
+        ModelEntry::new(name, model.clone(), Arc::clone(&side.model_runtime), card).calling_as(
+            &side.agent,
+            &side.holder,
+            side.priority,
+            Arc::clone(&side.emit),
+        )
+    };
+    let mut models = vec![entry(ROOT_MODEL, &side.model, card)];
     let mut aliases = BTreeMap::new();
     aliases.insert("default".to_owned(), ROOT_MODEL.to_owned());
     for (name, other) in &harness.aliases {
@@ -723,20 +736,28 @@ pub(crate) async fn run(
             }
             Some(id) => {
                 if !models.iter().any(|m| m.name == *id) {
-                    models.push(ModelEntry {
-                        name: id.clone(),
-                        model_id: id.clone(),
-                        spec: side.spec.clone(),
-                        client: Arc::clone(&side.client),
-                        location,
-                        // Its own card: the run's prices and window are its own model's, which
-                        // this one is not.
-                        card: Card {
-                            max_output: None,
-                            window: None,
-                            prices: None,
-                            ..card
-                        },
+                    models.push(match side.alias_models.get(id) {
+                        // A model of the session's table: its own endpoint, prices and window.
+                        Some(model) => entry(id, model, alias_card(model, card)),
+                        // Pinned to the run's own endpoint (a headless run's alias), with
+                        // another model id. Its card is its own: the run's prices and window
+                        // are the run's model's, which this one is not.
+                        None => {
+                            let pinned = crate::ResolvedModel {
+                                model: id.clone(),
+                                ..side.model.clone()
+                            };
+                            entry(
+                                id,
+                                &pinned,
+                                Card {
+                                    max_output: None,
+                                    window: None,
+                                    prices: None,
+                                    ..card
+                                },
+                            )
+                        }
                     });
                 }
                 aliases.insert(name.clone(), id.clone());

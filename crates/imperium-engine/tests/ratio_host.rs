@@ -105,14 +105,30 @@ fn consul_reply(request: &str) -> String {
 }
 
 fn entry(name: &str, client: Arc<dyn ChatClient>, location: Location, card: Card) -> ModelEntry {
-    ModelEntry {
-        name: name.to_owned(),
-        model_id: format!("{name}-model"),
+    let mut clients = imperium_engine::ChatClients::default();
+    let served: Arc<dyn imperium_engine::ChatClient> = client;
+    clients.register("scripted", move |_http, _endpoint| Arc::clone(&served));
+    let runtime = Arc::new(imperium_engine::ModelRuntime::new(
+        clients,
+        reqwest::Client::new(),
+        None,
+    ));
+    let model = imperium_engine::ResolvedModel {
         spec: format!("eval:{name}-model"),
-        client,
-        location,
-        card,
-    }
+        endpoint: imperium_engine::Endpoint {
+            base_url: "http://unreachable.invalid/v1".into(),
+            api_key: None,
+        },
+        model: format!("{name}-model"),
+        pricing: None,
+        local: false,
+        context_window: None,
+        kind: "scripted".into(),
+        reasoning: None,
+    };
+    let mut entry = ModelEntry::new(name, model, runtime, card);
+    entry.location = location;
+    entry
 }
 
 fn local_card() -> Card {

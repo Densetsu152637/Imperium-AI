@@ -579,6 +579,7 @@ impl RatioHost {
         req: &ModelRequest,
     ) -> Result<models::HostStream, HostError> {
         let entry = self.model(&req.model.0)?.clone();
+        entry.refuse_local()?;
         let labels = request_labels(req);
         if (req.secret || !labels.is_empty()) && entry.location != Location::Local {
             return Err(HostError::secrecy(format!(
@@ -623,7 +624,7 @@ impl RatioHost {
             seam.logprobs = Some(sampling_u8(frame, opts.as_ref(), "logprobs").unwrap_or(0));
         }
         let raw = if req.raw {
-            if !entry.client.seam_support().raw {
+            if !entry.support.raw {
                 return Err(HostError::unsupported(format!(
                     "`{}` (a raw completion) needs a completions route, which the model `{}` \
                      does not have",
@@ -735,7 +736,7 @@ impl RatioHost {
         };
         let seed = sampling_value(frame, opts, "seed").and_then(|v| v.as_int());
 
-        let support = entry.client.seam_support();
+        let support = entry.support;
         let reasoning = !imperium_models::takes_temperature(&entry.model_id);
         let takes = support.temperature && !reasoning;
         let on = |sends: bool| sends && !reasoning;
@@ -1010,16 +1011,13 @@ impl Host for RatioHost {
             return ready(Ok(estimated(&text)));
         }
         self.spawn(async move {
-            match entry.client.tokenizer() {
-                Some(tokenizer) => match tokenizer.count_tokens(&text).await {
-                    // The model's own tokenizer, through its server.
-                    Ok(n) => Ok(TokenCount {
-                        tokens: n,
-                        method: CountMethod::Exact,
-                    }),
-                    // The server could not count: the estimate, as the engine does.
-                    Err(_) => Ok(estimated(&text)),
-                },
+            match entry.count_tokens(&text).await {
+                // The model's own tokenizer, through its server.
+                Some(n) => Ok(TokenCount {
+                    tokens: n,
+                    method: CountMethod::Exact,
+                }),
+                // No tokenizer, or the server could not count: the estimate, as the engine does.
                 None => Ok(estimated(&text)),
             }
         })
@@ -1509,6 +1507,7 @@ impl RatioHost {
                 message: "no model in this session".to_owned(),
             })?;
         let entry = self.model(&name)?.clone();
+        entry.refuse_local()?;
         let view = self.convs.view(&owner, id)?;
         let pending = self.convs.pending_calls(id)?;
         if let Some(call) = pending.first() {

@@ -146,14 +146,30 @@ fn card(structured: Structured, logprobs: bool, local: bool) -> Card {
 }
 
 fn entry(spec: &str, client: Arc<Endpoint>, location: Location, card: Card) -> ModelEntry {
-    ModelEntry {
-        name: "default".to_owned(),
-        model_id: "m".to_owned(),
+    let mut clients = imperium_engine::ChatClients::default();
+    let served: Arc<dyn imperium_engine::ChatClient> = client;
+    clients.register("scripted", move |_http, _endpoint| Arc::clone(&served));
+    let runtime = Arc::new(imperium_engine::ModelRuntime::new(
+        clients,
+        reqwest::Client::new(),
+        None,
+    ));
+    let model = imperium_engine::ResolvedModel {
         spec: spec.to_owned(),
-        client,
-        location,
-        card,
-    }
+        endpoint: imperium_engine::Endpoint {
+            base_url: "http://unreachable.invalid/v1".into(),
+            api_key: None,
+        },
+        model: "m".to_owned(),
+        pricing: None,
+        local: false,
+        context_window: None,
+        kind: "scripted".into(),
+        reasoning: None,
+    };
+    let mut entry = ModelEntry::new("default", model, runtime, card);
+    entry.location = location;
+    entry
 }
 
 fn scope() -> Scope {
