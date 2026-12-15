@@ -21,6 +21,7 @@ use std::sync::Mutex;
 pub struct Secret(String);
 
 impl Secret {
+    /// Wraps `value` as a secret.
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
     }
@@ -31,11 +32,13 @@ impl Secret {
     }
 }
 
+/// A pending token lookup; resolves to the token, or why it could not be had.
 pub type TokenFuture<'a> = Pin<Box<dyn Future<Output = Result<Secret, String>> + Send + 'a>>;
 
 /// Where the daemon gets the GitHub token. Asked again after a 401, so a source that can rotate
 /// (the future keychain source) is picked up.
 pub trait TokenSource: Send + Sync {
+    /// The current token.
     fn token(&self) -> TokenFuture<'_>;
 }
 
@@ -73,6 +76,7 @@ impl TokenSource for GhAuthToken {
 pub struct StaticToken(Mutex<Secret>);
 
 impl StaticToken {
+    /// A source that always returns `token`, until it is replaced.
     pub fn new(token: impl Into<String>) -> Self {
         Self(Mutex::new(Secret::new(token)))
     }

@@ -821,6 +821,7 @@ fn changes_agents(args: &[String]) -> bool {
         ],
     ) || changes_runtime_setting(args)
         || changes_limits_setting(args)
+        || changes_escalation_setting(args)
     {
         return true;
     }
@@ -919,6 +920,32 @@ fn changes_runtime_setting(args: &[String]) -> bool {
                 .any(|word| matches!(word.as_str(), "set" | "unset"))
                 && rest.iter().any(|word| {
                     crate::permissions::runtime_binary_key(word.split('=').next().unwrap_or(word))
+                })
+        })
+}
+
+/// `config [--remote x] set|unset escalation.…` (or the whole `escalation` table): the binding of
+/// a takeover of a task that keeps being rejected, which a person makes. A false alarm only asks.
+fn changes_escalation_setting(args: &[String]) -> bool {
+    const NAMES: [&str; 4] = [
+        "escalation",
+        "escalation.profile",
+        "escalation.kinds",
+        "escalation.threshold",
+    ];
+    args.iter()
+        .position(|word| word == "config")
+        .is_some_and(|at| {
+            let rest = &args[at + 1..];
+            rest.iter()
+                .any(|word| matches!(word.as_str(), "set" | "unset"))
+                && rest.iter().any(|word| {
+                    let key = word.split('=').next().unwrap_or(word);
+                    crate::permissions::escalation_key(key)
+                        || (key.contains(['*', '?', '['])
+                            && NAMES
+                                .iter()
+                                .any(|name| glob_matches(&key.to_ascii_lowercase(), name)))
                 })
         })
 }
@@ -1909,6 +1936,57 @@ mod tests {
         }
         for line in allowed {
             assert!(!command_refused(line), "{line}");
+        }
+    }
+
+    /// Binding or changing escalation (a takeover of a task that keeps being rejected) asks a
+    /// person every time, in every permission mode, and an allow rule or an earlier approval
+    /// never carries over (D6).
+    #[test]
+    fn escalation_changes_ask_every_time_in_every_mode_and_are_never_sticky() {
+        use crate::permissions::{CallKind, Decision, Target, decide_call, safety_floor};
+        use imperium_api::{PermissionMode, RuleAction};
+        let floored = [
+            "imperium config set escalation.profile consul",
+            "imperium config set escalation.kinds '[\"tool_failed\"]'",
+            "imperium config set escalation.threshold 3",
+            "imperium config unset escalation.profile",
+            "imperium config unset Escalation.Profile",
+            "imperium --remote box config set escalation.profile=consul",
+            "imperium config set escalation {}",
+            "imperium config set escalation.* x",
+            "imperium config set escal*.profile consul",
+            "bash -c 'imperium config set escalation.profile consul'",
+        ];
+        let open = [
+            "imperium config get escalation.profile",
+            "imperium config get routing.prefer",
+        ];
+        for mode in PermissionMode::ALL {
+            for line in floored {
+                let target = Target::Command(line.to_string());
+                assert!(safety_floor(CallKind::Execute, &target), "{line}");
+                if mode == PermissionMode::Plan {
+                    // Plan mode runs no command at all.
+                    assert_ne!(
+                        decide_call(mode, CallKind::Execute, Some(RuleAction::Allow), true),
+                        Decision::Run,
+                        "{mode} {line}"
+                    );
+                    continue;
+                }
+                for rule in [None, Some(RuleAction::Allow)] {
+                    assert_eq!(
+                        decide_call(mode, CallKind::Execute, rule, true),
+                        Decision::Ask { sticky: false },
+                        "{mode} {rule:?} {line}"
+                    );
+                }
+            }
+            for line in open {
+                let target = Target::Command(line.to_string());
+                assert!(!safety_floor(CallKind::Execute, &target), "{line}");
+            }
         }
     }
 
