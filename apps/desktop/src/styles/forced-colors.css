@@ -37,6 +37,8 @@
   .layout-toggle[aria-pressed="true"]:hover:not(:disabled),
   .panel-pin[aria-pressed="true"],
   .budget-row[aria-pressed="true"],
+  .md-toggle[aria-pressed="true"],
+  .md-toggle[aria-pressed="true"]:hover:not(:disabled),
   button.tile-choice[aria-checked="true"],
   .compare-models label.on,
   .layout-window-zone.active {

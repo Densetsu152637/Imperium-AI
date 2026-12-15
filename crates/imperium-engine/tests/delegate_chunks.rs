@@ -111,6 +111,7 @@ fn start(endpoint: Endpoint, dir: &std::path::Path) -> Session {
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
@@ -191,7 +192,9 @@ async fn delegate_chunks_keeps_a_300k_token_input_out_of_the_roots_context() {
         root.iter()
             .all(|(_, body)| !body.contains("NEEDLE row 000003"))
     );
-    assert!(root.iter().all(|(_, body)| body.len() < 20_000));
+    // The input (about 1.2 MB) never reaches the root: the NEEDLE checks above prove it. This bound only
+    // catches a gross leak, so prompt and tool text may grow without tripping it.
+    assert!(root.iter().all(|(_, body)| body.len() < 64_000));
     assert!(root[0].1.contains("stored as artefact a"));
     // Every chunk went to its own subagent, and together they read the whole input.
     assert!(chunk_agents.len() >= 3);

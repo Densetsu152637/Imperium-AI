@@ -277,6 +277,9 @@ pub struct DispatchCall {
     pub arguments: String,
     /// The frame's scope, from Imperium's own record of the frame.
     pub scope: Arc<Scope>,
+    /// The frame's budget ledger (Ratio's, of the evaluation that made the call): what a
+    /// subagent the call starts is carved from and charged to.
+    pub ledger: super::FrameLedger,
     /// Starts the call, or withdraws it while it waits.
     pub gate: Arc<CallGate>,
     /// The session's approval desk (a dispatcher without a broker of its own asks here).
@@ -560,11 +563,17 @@ impl super::RatioHost {
         }
         let n = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         let tools_narrowed = scope.tools != self.scope.tools;
+        let width = scope.width;
         Ok(Begun::Dispatch(DispatchCall {
             id: format!("ratio-{n}"),
             name: tool.to_owned(),
             arguments,
             scope,
+            ledger: super::FrameLedger {
+                ledgers: frame.ledgers.clone(),
+                node: frame.node,
+                width,
+            },
             gate: Arc::new(CallGate::default()),
             desk: Arc::clone(&self.desk),
             tools_narrowed,
@@ -668,6 +677,11 @@ impl super::RatioHost {
                     name,
                     arguments: c.arguments.value.clone(),
                     scope: Arc::clone(scope),
+                    ledger: super::FrameLedger {
+                        ledgers: frame.ledgers.clone(),
+                        node: frame.node,
+                        width: scope.width,
+                    },
                     gate: Arc::new(CallGate::default()),
                     desk: Arc::clone(&self.desk),
                     tools_narrowed: scope.tools != self.scope.tools,

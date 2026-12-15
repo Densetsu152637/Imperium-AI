@@ -88,7 +88,7 @@ function Diff({ diff }: { diff: RunDiff }) {
   );
 }
 
-const runLinesCount = (preview: PluginPreview): number => preview.hooks.length + preview.servers.length;
+const runLinesCount = (preview: PluginPreview): number => preview.hooks.length + preview.servers.length + preview.harnesses.length;
 
 export function TrustView({
   preview,
@@ -117,7 +117,7 @@ export function TrustView({
 }) {
   const back = useRef<HTMLButtonElement>(null);
   useEffect(() => back.current?.focus(), []);
-  const { hooks, servers } = runLines(preview);
+  const { hooks, servers, harnesses } = runLines(preview);
   const approvable = needsApproval(preview);
   const upToDate = action === "update" && isUpToDate(preview);
   // A folder or skill is approved as it is (nothing to compare with); a marketplace plugin as the marketplace offers it now.
@@ -153,12 +153,13 @@ export function TrustView({
       </div>
       {approvable && (runLinesCount(preview) > 0 ? (
         <Notice tone="warn" title="Approving lets this plugin run what is listed below">
-          It runs on your computer with your permissions, outside Imperium's tool sandbox. This list shows what the plugin declares. Any script it
-          runs can still fetch and run more code.
+          {preview.hooks.length + preview.servers.length > 0
+            ? "It runs on your computer with your permissions, outside Imperium's tool sandbox. This list shows what the plugin declares. Any script it runs can still fetch and run more code."
+            : "A Ratio harness runs in the Ratio interpreter as the session's agent loop, with this plugin's trust. This list shows what the plugin declares."}
         </Notice>
       ) : (
         <Notice tone="warn" title={`Approving lets this ${preview.source_kind === "skill" ? "skill" : "plugin"} add to every later session`}>
-          An agent installed it. It runs no hook or server, but the agents, skills and commands listed below reach every session, and agents follow what they say.
+          An agent installed it. It runs no hook, server or harness, but the agents, skills and commands listed below reach every session, and agents follow what they say.
         </Notice>
       ))}
       {preview.source_kind === "folder" && (
@@ -176,7 +177,8 @@ export function TrustView({
       )}
       <Lines title="Hooks" lines={hooks} />
       <Lines title="MCP servers" lines={servers} />
-      {!approvable && <p className="connectors-note">This plugin has no hooks or servers, so there is nothing to approve. It adds only skills, commands or agents.</p>}
+      <Lines title="Ratio harnesses (run with the plugin's trust)" lines={harnesses} />
+      {!approvable && <p className="connectors-note">This plugin has no hooks, servers or harnesses, so there is nothing to approve. It adds only skills, commands or agents.</p>}
       <dl className="plugin-facts">
         {facts.map(([label, value]) =>
           value ? (

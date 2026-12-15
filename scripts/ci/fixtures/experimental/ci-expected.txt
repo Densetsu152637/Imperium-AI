@@ -1,0 +1,16 @@
+detect
+docs
+workflows
+rust
+web
+python-cas
+server image (${{ matrix.arch }})
+presence-e2e
+deny
+script-worker
+limits
+confine (ubuntu-24.04)
+source branch
+stable-markers
+CI gate
+CI gate (experimental)
