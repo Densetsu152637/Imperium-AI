@@ -45,22 +45,7 @@ impl RatioHost {
         let opts = options_of(&req.options);
         let (mut seam, sampling_dropped) =
             self.seam_for(frame, &entry, opts.as_ref(), req.temperature)?;
-        if req.require_schema && req.schema.is_none() {
-            return Err(HostError::Invalid {
-                message: "a schema is required and none was given".to_owned(),
-            });
-        }
-        // A schema that is not JSON is never written to a request, so it cannot be enforced.
-        if req.require_schema
-            && req
-                .schema
-                .as_deref()
-                .is_some_and(|s| serde_json::from_str::<serde_json::Value>(s).is_err())
-        {
-            return Err(HostError::Invalid {
-                message: "the required schema is not valid JSON".to_owned(),
-            });
-        }
+        check_required_schema(req)?;
         // A schema is sent only where the backend can enforce it; a call that requires the
         // enforcement fails here, before anything is sent or spent.
         let can_enforce = structured_of(&entry);
@@ -104,12 +89,10 @@ impl RatioHost {
             models::chat_messages(&req.rendered)?
         };
         let input_estimate = estimate_tokens(&models::rendered_text(&req.rendered));
-        let prompt_tokens = entry.model.local.then(|| {
-            raw.as_deref().map_or_else(
-                || crate::runtime::whole(crate::runtime::prompt_tokens(&messages, [])),
-                |prompt| u32::try_from(crate::runtime::text_tokens(prompt)).unwrap_or(u32::MAX),
-            )
-        });
+        let prompt_tokens = entry
+            .model
+            .local
+            .then(|| local_prompt_tokens(&messages, raw.as_deref()));
         Ok(self.start_stream(
             frame,
             cx,
@@ -273,6 +256,36 @@ impl RatioHost {
             }
         }
     }
+}
+
+/// Refuses a call that requires its reply schema when none was given or the one given is not
+/// JSON (a schema that is not JSON is never written to a request, so it cannot be enforced).
+fn check_required_schema(req: &ModelRequest) -> Result<(), HostError> {
+    if req.require_schema && req.schema.is_none() {
+        return Err(HostError::Invalid {
+            message: "a schema is required and none was given".to_owned(),
+        });
+    }
+    if req.require_schema
+        && req
+            .schema
+            .as_deref()
+            .is_some_and(|s| serde_json::from_str::<serde_json::Value>(s).is_err())
+    {
+        return Err(HostError::Invalid {
+            message: "the required schema is not valid JSON".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// The tokens a local model's slot reserves room for: the chat messages' estimate, or a raw
+/// completion's prompt as one message.
+fn local_prompt_tokens(messages: &[ChatMessage], raw: Option<&str>) -> u32 {
+    raw.map_or_else(
+        || crate::runtime::whole(crate::runtime::prompt_tokens(messages, [])),
+        |prompt| u32::try_from(crate::runtime::text_tokens(prompt)).unwrap_or(u32::MAX),
+    )
 }
 
 /// The `opts` argument of a request, if the program gave one.

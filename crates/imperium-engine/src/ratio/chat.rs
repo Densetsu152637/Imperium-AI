@@ -181,6 +181,27 @@ impl ChatCall {
     }
 }
 
+/// The labels a `model.chat` carries (its conversation's and its options'), refused when they
+/// would reach a hosted model.
+fn chat_labels(
+    view: &ConvView,
+    req: &RatioChatRequest,
+    entry: &ModelEntry,
+    name: &str,
+) -> Result<Labels, HostError> {
+    let labels = view.labels
+        | req
+            .options
+            .iter()
+            .fold(Labels::NONE, |acc, (_, v)| acc | v.scan());
+    if (req.secret || !labels.is_empty()) && entry.location != Location::Local {
+        return Err(HostError::secrecy(format!(
+            "Imperium refuses a labelled conversation to the hosted model `{name}`"
+        )));
+    }
+    Ok(labels)
+}
+
 /// The messages a `model.chat` sends for the conversation's `view` (its system message first),
 /// and Imperium's estimate of the request's input with the offered `tools`.
 fn request_messages(view: &ConvView, tools: &[imperium_api::ToolSpec]) -> (Vec<ChatMessage>, u64) {
@@ -246,29 +267,13 @@ impl RatioHost {
         } else {
             self.convs.owner(&frame.path)
         };
-        let name = req
-            .model
-            .as_ref()
-            .map(|m| m.0.to_string())
-            .or_else(|| self.frame_model(frame).map(|m| m.name.clone()))
-            .ok_or_else(|| HostError::NotFound {
-                message: "no model in this session".to_owned(),
-            })?;
+        let name = self.chat_model_name(frame, req)?;
         let entry = self.model(&name)?.clone();
         entry.refuse_unavailable()?;
         let view = self.convs.view(&owner, id)?;
         self.refuse_pending(id)?;
         let tools = self.offered_specs(frame, req.tools.as_ref());
-        let labels = view.labels
-            | req
-                .options
-                .iter()
-                .fold(Labels::NONE, |acc, (_, v)| acc | v.scan());
-        if (req.secret || !labels.is_empty()) && entry.location != Location::Local {
-            return Err(HostError::secrecy(format!(
-                "Imperium refuses a labelled conversation to the hosted model `{name}`"
-            )));
-        }
+        let labels = chat_labels(&view, req, &entry, &name)?;
         let opts = options_of(&req.options);
         let (seam, sampling_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
         self.admit(frame, &entry)?;
@@ -329,6 +334,21 @@ impl RatioHost {
             main,
             remote,
         })
+    }
+
+    /// The name of the model a `model.chat` calls: the request's, else the frame's.
+    fn chat_model_name(
+        &self,
+        frame: &FrameCtx,
+        req: &RatioChatRequest,
+    ) -> Result<String, HostError> {
+        req.model
+            .as_ref()
+            .map(|m| m.0.to_string())
+            .or_else(|| self.frame_model(frame).map(|m| m.name.clone()))
+            .ok_or_else(|| HostError::NotFound {
+                message: "no model in this session".to_owned(),
+            })
     }
 
     /// Refuses a model call on a conversation that holds tool calls nobody answered yet.
