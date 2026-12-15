@@ -174,7 +174,7 @@ impl Supervisor {
     ) -> Result<LocalLease, String> {
         let Load {
             backend,
-            mut placement,
+            placement,
             cache_room,
             victims,
             call,
@@ -185,27 +185,116 @@ impl Supervisor {
             drafting,
             why,
         } = load;
-        // A pool cut to keep the layers on the GPU beside the loaded models: one agent may use
-        // at most all of it. `launch` stays what the settings ask, so the model is not taken
-        // for stale.
-        let squeezed = served_pool < launch.pool_tokens;
-        let served = ModelLaunch {
-            pool_tokens: served_pool,
-            context: if squeezed {
-                launch.context.min(served_pool.max(1))
-            } else {
-                launch.context
-            },
-            ..launch.clone()
-        };
-        if squeezed {
-            tracing::info!(model = %model.id, pool_tokens = served_pool, wanted = launch.pool_tokens, "the KV pool is cut to keep every layer on the GPU beside the loaded models");
-        }
+        let (served, squeezed) = squeezed_launch(model, &launch, served_pool);
         let replaced = !victims.is_empty();
         let swapping = self
             .swap_out_detached(victims, why, Some(&model.id), swapping)
             .await?;
         lock(&self.waits).insert(holder.to_string(), LocalWait::Loading);
+        let boot = Boot {
+            model,
+            backend: &backend,
+            served: &served,
+            drafting: &drafting,
+            cpu_pinned,
+            squeezed,
+            cause,
+        };
+        let booted = match self
+            .boot_server(&boot, &launch, placement, cache_room)
+            .await
+        {
+            Ok(booted) => booted,
+            Err(failure) => return Err(self.fail_load(swapping, &boot, failure)),
+        };
+        let key = self
+            .slot_files
+            .as_ref()
+            .filter(|_| backend.slot_aware())
+            .map(|_| slot_files::model_key(model, &launch));
+        let pool = SlotPool::new(
+            booted.server.base_url().to_string(),
+            &served,
+            backend.slot_aware(),
+            backend.requires_max_tokens(),
+            Arc::clone(&self.changed),
+        );
+        let restorable = key.map_or(0, |key| self.reserve_saved_slots(&pool, key));
+        let lease = first_lease(&pool, request, holder, priority)?;
+        // Settings changed while it loaded: it serves this call, then restarts once free.
+        let now = self.launch(&model.id);
+        let stale = launch.restarts_for(&now);
+        launch.max_output_tokens = now.max_output_tokens;
+        pool.max_output_tokens
+            .store(now.max_output_tokens, Ordering::SeqCst);
+        let server = Arc::clone(&booted.server);
+        let seconds = booted.seconds;
+        let bytes = booted.placement.vram_bytes + booted.placement.ram_bytes;
+        let loaded = loaded_entry(&boot, holder, booted, pool, key, launch, stale);
+        {
+            let mut state = lock(&self.state);
+            state.load_seconds.insert(model.id.clone(), seconds);
+            state.set_admitted(call, true);
+            state.loaded.insert(model.id.clone(), loaded);
+        }
+        drop(swapping);
+        self.changed.notify_waiters();
+        if replaced || restorable > 0 {
+            self.emit(SwapEvent {
+                direction: SwapDirection::In,
+                model_id: model.id.clone(),
+                seconds,
+                bytes,
+                slots: restorable,
+                reason: if replaced { "swap" } else { "restore" },
+            });
+        }
+        let restore = Restore {
+            server,
+            key,
+            intact: false,
+        };
+        Ok(self.restore(&model.id, holder, lease, restore, cause).await)
+    }
+
+    /// Lets go of the swap, wakes the waiters and records the failed load; returns the error.
+    fn fail_load(
+        &self,
+        swapping: OwnedMutexGuard<()>,
+        boot: &Boot<'_>,
+        failure: BootFailure,
+    ) -> String {
+        drop(swapping);
+        self.changed.notify_waiters();
+        self.record(
+            Move::failed(
+                boot.load_action(),
+                boot.cause,
+                failure.error.message.clone(),
+            )
+            .took(failure.seconds, 0),
+        );
+        failure.error.message
+    }
+
+    /// Starts the server for `boot` with the placement the plan chose and the prompt cache sized
+    /// from `cache_room`, and records the load as done; on failure says how long it took.
+    async fn boot_server(
+        &self,
+        boot: &Boot<'_>,
+        launch: &ModelLaunch,
+        mut placement: Placement,
+        cache_room: Budget,
+    ) -> Result<Booted, BootFailure> {
+        let Boot {
+            model,
+            backend,
+            drafting,
+            served,
+            cpu_pinned,
+            cause,
+            ..
+        } = *boot;
         // The prompt cache takes what the setting asks of the RAM left after the model, and
         // counts against the budget like the model does.
         let cache_ram_mb = if backend.slot_aware() {
@@ -215,8 +304,86 @@ impl Supervisor {
         };
         let cache_bytes = cache_ram_mb * MIB;
         placement.ram_bytes += cache_bytes;
+        let mut draft_notice = drafting.notice().map(str::to_string);
+        if let Some(notice) = &draft_notice {
+            tracing::warn!(model = %model.id, notice, "the configured draft model is not used");
+        }
+        let mut spec = self.launch_spec(boot, launch, &placement, cache_ram_mb);
+        self.announce_load(boot, launch, &placement, &spec);
+        let started = Instant::now();
+        let (launched, mut draft_dropped) = self
+            .start_server(
+                boot,
+                &mut spec,
+                &mut placement,
+                cache_bytes,
+                &mut draft_notice,
+            )
+            .await;
+        let mut draft_used = spec
+            .draft
+            .as_ref()
+            .and(drafting.draft())
+            .map(|draft| draft.model.id.clone());
+        let server: Arc<dyn Server> = match launched {
+            Ok(server) => Arc::from(server),
+            Err(error) => {
+                return Err(BootFailure {
+                    error,
+                    seconds: started.elapsed().as_secs_f64(),
+                });
+            }
+        };
+        if draft_used.is_some()
+            && let Some(reason) = self.draft_unused(model, drafting, &*server).await
+        {
+            draft_notice = Some(reason);
+            draft_used = None;
+            draft_dropped = true;
+        }
+        // A draft that is not loaded holds no memory: release what the plan reserved for it.
+        if draft_dropped && let Some(draft) = drafting.draft() {
+            release_draft(&mut placement, draft.memory(served.pool_tokens, cpu_pinned));
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        self.record(
+            Move::done(boot.load_action(), cause)
+                .took(seconds, placement.vram_bytes + placement.ram_bytes)
+                .detail(load_detail(
+                    model,
+                    &placement,
+                    served.pool_tokens,
+                    &draft_used,
+                    &draft_notice,
+                )),
+        );
+        Ok(Booted {
+            server,
+            placement,
+            cache_bytes,
+            draft_used,
+            draft_notice,
+            seconds,
+        })
+    }
+
+    /// What `boot.model` is started with.
+    fn launch_spec(
+        &self,
+        boot: &Boot<'_>,
+        launch: &ModelLaunch,
+        placement: &Placement,
+        cache_ram_mb: u64,
+    ) -> LaunchSpec {
+        let Boot {
+            model,
+            backend,
+            served,
+            drafting,
+            cpu_pinned,
+            ..
+        } = *boot;
         let files = self.slot_files.as_ref().filter(|_| backend.slot_aware());
-        let key = files.map(|_| slot_files::model_key(model, &launch));
         // The runtime's own arguments, then the model's, as the plan captured them: a settings
         // change while this loads marks the new server stale instead of half-applying.
         let mut extra_args = backend.extra_args();
@@ -228,14 +395,10 @@ impl Supervisor {
                 .iter()
                 .cloned(),
         );
-        let mut draft_notice = drafting.notice().map(str::to_string);
-        if let Some(notice) = &draft_notice {
-            tracing::warn!(model = %model.id, notice, "the configured draft model is not used");
-        }
-        let mut spec = LaunchSpec {
-            backend: Arc::clone(&backend),
+        LaunchSpec {
+            backend: Arc::clone(backend),
             format: model.format,
-            gpu_memory_utilization: backend.gpu_memory_utilization(&placement, self.budget()),
+            gpu_memory_utilization: backend.gpu_memory_utilization(placement, self.budget()),
             draft: drafting.draft().map(|draft| DraftSpec {
                 path: draft.model.path.clone(),
                 max: draft.max,
@@ -261,7 +424,25 @@ impl Supervisor {
             cache_ram_mb,
             slot_save_path: files.map(|files| lock(files).dir().to_path_buf()),
             extra_args,
-        };
+        }
+    }
+
+    /// Records whether the model's experts are split between the GPU and the CPU, and logs the
+    /// load about to start.
+    fn announce_load(
+        &self,
+        boot: &Boot<'_>,
+        launch: &ModelLaunch,
+        placement: &Placement,
+        spec: &LaunchSpec,
+    ) {
+        let Boot {
+            model,
+            served,
+            cpu_pinned,
+            squeezed,
+            ..
+        } = *boot;
         {
             let mut split = lock(&self.experts_split);
             if spec.cpu_moe_layers > 0 {
@@ -270,24 +451,40 @@ impl Supervisor {
                 split.remove(&model.id);
             }
         }
-        tracing::info!(model = %model.id, gpu_layers = placement.gpu_layers, cpu_moe_layers = spec.cpu_moe_layers, cpu_pinned, slots = launch.slots, pool_tokens = served.pool_tokens, context = served.context, squeezed, cache_ram_mb, "loading local model");
+        tracing::info!(model = %model.id, gpu_layers = placement.gpu_layers, cpu_moe_layers = spec.cpu_moe_layers, cpu_pinned, slots = launch.slots, pool_tokens = served.pool_tokens, context = served.context, squeezed, cache_ram_mb = spec.cache_ram_mb, "loading local model");
         if launch.pool_clamped {
             tracing::warn!(model = %model.id, pool_tokens = launch.pool_tokens, "the model's fixed KV pool does not fit beside its weights on the GPU; it is cut to what fits so the layers stay on the GPU");
         }
         if !cpu_pinned && !placement.all_layers_on_gpu && self.budget().vram_bytes > 0 {
             tracing::warn!(model = %model.id, gpu_layers = placement.gpu_layers, "the model's weights do not fit on the GPU beside what is loaded; some layers run on the CPU");
         }
-        let started = Instant::now();
-        // A quick failure, such as the process exiting while it starts, is tried once more; one
-        // that ran out the launcher's time is not. With a draft, a second quick failure is
-        // tried once without it (the draft may be what the server refused); only if that start
-        // works is the draft held to blame and left out until the settings or models change.
-        let mut launched = self.launcher.launch(&spec).await;
+    }
+
+    /// Starts the server for `spec`. A quick failure, such as the process exiting while it
+    /// starts, is tried once more; one that ran out the launcher's time is not. With a draft, a
+    /// second quick failure is tried once without it (the draft may be what the server
+    /// refused); only if that start works is the draft held to blame and left out until the
+    /// settings or models change (`draft_notice` says so, and the flag returned is set).
+    async fn start_server(
+        &self,
+        boot: &Boot<'_>,
+        spec: &mut LaunchSpec,
+        placement: &mut Placement,
+        cache_bytes: u64,
+        draft_notice: &mut Option<String>,
+    ) -> (Result<Box<dyn Server>, LaunchError>, bool) {
+        let Boot {
+            model,
+            drafting,
+            cpu_pinned,
+            ..
+        } = *boot;
+        let mut launched = self.launcher.launch(spec).await;
         if let Err(error) = &launched
             && !error.timed_out
         {
             tracing::warn!(model = %model.id, %error, "could not start the model; trying once more");
-            launched = self.launcher.launch(&spec).await;
+            launched = self.launcher.launch(spec).await;
         }
         let mut draft_dropped = false;
         if let Err(error) = &launched
@@ -298,7 +495,7 @@ impl Supervisor {
             let message = error.message.clone();
             tracing::warn!(model = %model.id, error = %message, draft = %draft.model.id, "could not start the model with its draft; trying without it");
             spec.draft = None;
-            launched = self.launcher.launch(&spec).await;
+            launched = self.launcher.launch(spec).await;
             if launched.is_ok() {
                 let reason = speculative::skipped(
                     &draft.model.id,
@@ -306,7 +503,7 @@ impl Supervisor {
                 );
                 lock(&self.draft_failed)
                     .insert(model.id.clone(), (draft.model.id.clone(), reason.clone()));
-                draft_notice = Some(reason);
+                *draft_notice = Some(reason);
                 draft_dropped = true;
             }
         }
@@ -319,153 +516,182 @@ impl Supervisor {
             && !prior.all_layers_on_gpu
             && (placement.all_layers_on_gpu || prior.gpu_layers < placement.gpu_layers)
         {
-            tracing::warn!(model = %model.id, error = %error, from_layers = layers_on_gpu(model, &placement), to_layers = layers_on_gpu(model, &prior), "could not start the model with more layers on the GPU; it starts as it ran before");
+            tracing::warn!(model = %model.id, error = %error, from_layers = layers_on_gpu(model, placement), to_layers = layers_on_gpu(model, &prior), "could not start the model with more layers on the GPU; it starts as it ran before");
             spec.gpu_layers = prior.gpu_layers;
             spec.cpu_moe_layers = if cpu_pinned { 0 } else { prior.cpu_moe_layers };
-            placement = Placement {
+            *placement = Placement {
                 ram_bytes: prior.ram_bytes + cache_bytes,
                 ..prior
             };
-            launched = self.launcher.launch(&spec).await;
+            launched = self.launcher.launch(spec).await;
         }
-        let mut draft_used = spec
-            .draft
-            .as_ref()
-            .and(drafting.draft())
-            .map(|draft| draft.model.id.clone());
-        let load_action = Action::Load {
-            model: model.id.clone(),
-        };
-        let server: Arc<dyn Server> = match launched {
-            Ok(server) => Arc::from(server),
-            Err(error) => {
-                drop(swapping);
-                self.changed.notify_waiters();
-                self.record(
-                    Move::failed(load_action, cause, error.message.clone())
-                        .took(started.elapsed().as_secs_f64(), 0),
-                );
-                return Err(error.message);
-            }
-        };
-        // llama-server survives a draft it cannot use (a vocabulary that does not match, a model
-        // that cannot roll its cache back): it logs the failure and runs without speculation.
-        // Ask the running server, and hold the draft to blame when it is not in use.
-        if draft_used.is_some()
-            && let Some(draft) = drafting.draft()
-            && server.speculating().await == Some(false)
-        {
-            let reason = speculative::skipped(
-                &draft.model.id,
-                "llama-server started without speculative decoding (the draft's vocabulary does \
-                 not match the model's, or the model cannot roll its cache back; see its log)",
-            );
-            tracing::warn!(model = %model.id, notice = %reason, "the draft model is not in use");
-            lock(&self.draft_failed)
-                .insert(model.id.clone(), (draft.model.id.clone(), reason.clone()));
-            draft_notice = Some(reason);
-            draft_used = None;
-            draft_dropped = true;
-        }
-        // A draft that is not loaded holds no memory: release what the plan reserved for it.
-        if draft_dropped && let Some(draft) = drafting.draft() {
-            release_draft(&mut placement, draft.memory(served.pool_tokens, cpu_pinned));
-        }
-        let seconds = started.elapsed().as_secs_f64();
-        self.record(
-            Move::done(load_action, cause)
-                .took(seconds, placement.vram_bytes + placement.ram_bytes)
-                .detail(format!(
-                    "{} of {} layers on the GPU, KV pool {} tokens{}",
-                    placement.gpu_layers,
-                    model
-                        .info
-                        .block_count
-                        .map_or_else(|| "?".to_string(), |n| n.to_string()),
-                    served.pool_tokens,
-                    match (&draft_used, &draft_notice) {
-                        (Some(draft), _) => format!(", draft model {draft}"),
-                        (None, Some(notice)) => format!(". {notice}"),
-                        (None, None) => String::new(),
-                    }
-                )),
-        );
-        let pool = SlotPool::new(
-            server.base_url().to_string(),
-            &served,
-            backend.slot_aware(),
-            backend.requires_max_tokens(),
-            Arc::clone(&self.changed),
-        );
-        let restorable = key.map_or(0, |key| self.reserve_saved_slots(&pool, key));
-        let reservation = pool.reservation(request);
-        let tokens = match &pool.tokens {
-            Some(tokens) => Some(
-                Arc::clone(tokens)
-                    .try_acquire_many_owned(reservation.tokens)
-                    .map_err(|_| "a new server has no free tokens".to_string())?,
-            ),
-            None => None,
-        };
-        let slot = Arc::clone(&pool.permits)
-            .try_acquire_owned()
-            .map_err(|_| "a new server has no free slot".to_string())?;
-        let granted = Granted {
-            slot,
-            tokens,
-            max_tokens: reservation.max_tokens,
-        };
-        let (lease, _) = pool.lease(granted, holder, priority)?;
-        // Settings changed while it loaded: it serves this call, then restarts once free.
-        let now = self.launch(&model.id);
-        let stale = launch.restarts_for(&now);
-        launch.max_output_tokens = now.max_output_tokens;
-        pool.max_output_tokens
-            .store(now.max_output_tokens, Ordering::SeqCst);
-        {
-            let mut state = lock(&self.state);
-            state.load_seconds.insert(model.id.clone(), seconds);
-            state.set_admitted(call, true);
-            state.loaded.insert(
-                model.id.clone(),
-                Loaded {
-                    server: Arc::clone(&server),
-                    runtime: backend.id().to_string(),
-                    pool,
-                    placement,
-                    cache_bytes,
-                    cpu_pinned,
-                    key,
-                    loaded_at: Instant::now(),
-                    batch: HashSet::from([holder.to_string()]),
-                    launch,
-                    stale,
-                    growing: false,
-                    squeezed,
-                    promoting: false,
-                    crashed: false,
-                    draft: draft_used,
-                    draft_notice,
-                },
-            );
-        }
-        drop(swapping);
-        self.changed.notify_waiters();
-        if replaced || restorable > 0 {
-            self.emit(SwapEvent {
-                direction: SwapDirection::In,
-                model_id: model.id.clone(),
-                seconds,
-                bytes: placement.vram_bytes + placement.ram_bytes,
-                slots: restorable,
-                reason: if replaced { "swap" } else { "restore" },
-            });
-        }
-        let restore = Restore {
-            server,
-            key,
-            intact: false,
-        };
-        Ok(self.restore(&model.id, holder, lease, restore, cause).await)
+        (launched, draft_dropped)
     }
+
+    /// llama-server survives a draft it cannot use (a vocabulary that does not match, a model
+    /// that cannot roll its cache back): it logs the failure and runs without speculation. Asks
+    /// the running server, and holds the draft to blame when it is not in use; returns why.
+    async fn draft_unused(
+        &self,
+        model: &LocalModel,
+        drafting: &Drafting,
+        server: &dyn Server,
+    ) -> Option<String> {
+        let draft = drafting.draft()?;
+        if server.speculating().await != Some(false) {
+            return None;
+        }
+        let reason = speculative::skipped(
+            &draft.model.id,
+            "llama-server started without speculative decoding (the draft's vocabulary does \
+             not match the model's, or the model cannot roll its cache back; see its log)",
+        );
+        tracing::warn!(model = %model.id, notice = %reason, "the draft model is not in use");
+        lock(&self.draft_failed).insert(model.id.clone(), (draft.model.id.clone(), reason.clone()));
+        Some(reason)
+    }
+}
+
+/// What a load starts its server from.
+#[derive(Clone, Copy)]
+struct Boot<'a> {
+    model: &'a LocalModel,
+    backend: &'a Arc<dyn RuntimeBackend>,
+    /// What the server is started with: `launch`, its pool cut when `squeezed`.
+    served: &'a ModelLaunch,
+    drafting: &'a Drafting,
+    cpu_pinned: bool,
+    squeezed: bool,
+    cause: Reason,
+}
+
+impl Boot<'_> {
+    fn load_action(&self) -> Action {
+        Action::Load {
+            model: self.model.id.clone(),
+        }
+    }
+}
+
+/// A server that started, with the placement and draft it ended up with.
+struct Booted {
+    server: Arc<dyn Server>,
+    placement: Placement,
+    cache_bytes: u64,
+    draft_used: Option<String>,
+    draft_notice: Option<String>,
+    seconds: f64,
+}
+
+/// A server that did not start, and how long the attempts took.
+struct BootFailure {
+    error: LaunchError,
+    seconds: f64,
+}
+
+/// A pool cut to keep the layers on the GPU beside the loaded models: one agent may use at most
+/// all of it. `launch` stays what the settings ask, so the model is not taken for stale.
+/// Returns what the server is started with and whether the pool was cut.
+fn squeezed_launch(
+    model: &LocalModel,
+    launch: &ModelLaunch,
+    served_pool: u32,
+) -> (ModelLaunch, bool) {
+    let squeezed = served_pool < launch.pool_tokens;
+    let served = ModelLaunch {
+        pool_tokens: served_pool,
+        context: if squeezed {
+            launch.context.min(served_pool.max(1))
+        } else {
+            launch.context
+        },
+        ..launch.clone()
+    };
+    if squeezed {
+        tracing::info!(model = %model.id, pool_tokens = served_pool, wanted = launch.pool_tokens, "the KV pool is cut to keep every layer on the GPU beside the loaded models");
+    }
+    (served, squeezed)
+}
+
+/// The loaded-set entry of a server that started for `holder`.
+fn loaded_entry(
+    boot: &Boot<'_>,
+    holder: &str,
+    booted: Booted,
+    pool: Arc<SlotPool>,
+    key: Option<u64>,
+    launch: ModelLaunch,
+    stale: bool,
+) -> Loaded {
+    Loaded {
+        server: booted.server,
+        runtime: boot.backend.id().to_string(),
+        pool,
+        placement: booted.placement,
+        cache_bytes: booted.cache_bytes,
+        cpu_pinned: boot.cpu_pinned,
+        key,
+        loaded_at: Instant::now(),
+        batch: HashSet::from([holder.to_string()]),
+        launch,
+        stale,
+        growing: false,
+        squeezed: boot.squeezed,
+        promoting: false,
+        crashed: false,
+        draft: booted.draft_used,
+        draft_notice: booted.draft_notice,
+    }
+}
+
+/// The detail line of a finished load.
+fn load_detail(
+    model: &LocalModel,
+    placement: &Placement,
+    pool_tokens: u32,
+    draft_used: &Option<String>,
+    draft_notice: &Option<String>,
+) -> String {
+    format!(
+        "{} of {} layers on the GPU, KV pool {} tokens{}",
+        placement.gpu_layers,
+        model
+            .info
+            .block_count
+            .map_or_else(|| "?".to_string(), |n| n.to_string()),
+        pool_tokens,
+        match (draft_used, draft_notice) {
+            (Some(draft), _) => format!(", draft model {draft}"),
+            (None, Some(notice)) => format!(". {notice}"),
+            (None, None) => String::new(),
+        }
+    )
+}
+
+/// The first slot (and tokens) of a new server, leased to `holder`.
+fn first_lease(
+    pool: &Arc<SlotPool>,
+    request: &LocalRequest,
+    holder: &str,
+    priority: Priority,
+) -> Result<LocalLease, String> {
+    let reservation = pool.reservation(request);
+    let tokens = match &pool.tokens {
+        Some(tokens) => Some(
+            Arc::clone(tokens)
+                .try_acquire_many_owned(reservation.tokens)
+                .map_err(|_| "a new server has no free tokens".to_string())?,
+        ),
+        None => None,
+    };
+    let slot = Arc::clone(&pool.permits)
+        .try_acquire_owned()
+        .map_err(|_| "a new server has no free slot".to_string())?;
+    let granted = Granted {
+        slot,
+        tokens,
+        max_tokens: reservation.max_tokens,
+    };
+    let (lease, _) = pool.lease(granted, holder, priority)?;
+    Ok(lease)
 }
