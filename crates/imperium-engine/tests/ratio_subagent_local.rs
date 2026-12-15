@@ -356,7 +356,16 @@ async fn emperor(slots: u32) -> (Arc<Runtime>, Arc<Client>, Vec<(bool, String)>)
     }
     drop(session);
     // The session's task ends once its handle is gone.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ended = tokio::time::Instant::now() + Duration::from_secs(10);
+    let both = |dropped: &[String]| {
+        dropped.contains(&"s/root/p0".to_owned())
+            && dropped
+                .iter()
+                .any(|h| h.starts_with("s/t") && h.ends_with("/p0"))
+    };
+    while !both(&lock(&runtime.dropped)) && tokio::time::Instant::now() < ended {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     (runtime, client, finished)
 }
 
