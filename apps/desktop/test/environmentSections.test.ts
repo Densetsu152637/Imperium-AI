@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { readSplit } from "./splitSource.ts";
+
 import { agentDraftDirty, draftOfPermissions, suggestionsLabel } from "../src/sessions/agents.ts";
 import {
   closeAction,
@@ -23,7 +25,7 @@ import {
 } from "../src/environments/environmentSections.ts";
 
 const ids = (kind: { creating: boolean; builtin: boolean }) => sectionsFor(kind).map((section) => section.id);
-const read = (file: string) => readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+const read = readSplit;
 
 test("an existing environment shows every section, in order", () => {
   assert.deepEqual(ids({ creating: false, builtin: false }), [
@@ -153,7 +155,7 @@ test("the window is built on the shared modal and asks before discarding", () =>
   assert.ok(source.includes("<Dialog"));
   assert.ok(!source.includes("createPortal"));
   assert.ok(source.includes("Discard changes?"));
-  assert.ok(source.includes("if (!event.repeat) requestClose(true)"));
+  assert.ok(source.includes("if (!event.repeat) a.requestClose(true)"));
 });
 
 test("the worktrees folder is trimmed, and a change is only what differs from the saved value", () => {
