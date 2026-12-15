@@ -239,7 +239,9 @@ async fn browser_actions_are_mirrored_as_screenshots() {
                 async move {
                     let body = match step.fetch_add(1, Ordering::SeqCst) {
                         0 => call("browser_open", json!({"url": start})),
-                        1 => call("browser_click", json!({"selector": "#next"})),
+                        // The only element found is the first ref the tab gives out.
+                        1 => call("browser_find", json!({"query": "Next"})),
+                        2 => call("browser_click", json!({"ref": "ref_1"})),
                         _ => sse(json!({"choices":[{"delta":{"content":"Reached page two."}}]})),
                     };
                     ([("content-type", "text/event-stream")], body)
@@ -344,10 +346,12 @@ async fn browser_actions_are_mirrored_as_screenshots() {
     // A browser that failed to start shows here rather than as a bare count mismatch.
     assert!(failed.is_empty(), "browser tools failed: {failed:?}");
     // Opening an allowed domain did not ask; clicking did.
-    assert_eq!(asked, ["click #next in the browser"]);
-    assert_eq!(views.len(), 2);
+    assert_eq!(asked, ["left click link \"Next\" (ref_1) in the browser"]);
+    // One view per call: the open, the find, the click.
+    assert_eq!(views.len(), 3);
     assert_eq!(views[0].0, "Docs");
-    assert_eq!(views[1].0, "Page two");
+    assert_eq!(views[1].0, "Docs");
+    assert_eq!(views[2].0, "Page two");
     assert!(views.iter().all(|(_, size)| *size > 100));
 }
 
@@ -412,8 +416,9 @@ async fn agents_use_tabs_and_save_downloads_after_approval() {
                         ),
                         2 => call("browser_tabs", json!({})),
                         3 => call("browser_switch", json!({"tab": "1"})),
-                        4 => call("browser_click", json!({"selector": "#dl"})),
-                        5 => call(
+                        4 => call("browser_find", json!({"query": "Get report"})),
+                        5 => call("browser_click", json!({"ref": "ref_1"})),
+                        6 => call(
                             "browser_download",
                             json!({"url": format!("{start}report.csv")}),
                         ),
@@ -540,7 +545,10 @@ async fn agents_use_tabs_and_save_downloads_after_approval() {
     // Opening allowed pages, listing, switching and reading did not ask; clicking did, and so
     // did saving a file.
     assert_eq!(asked.len(), 2, "{asked:?}");
-    assert_eq!(asked[0], "click #dl in the browser");
+    assert_eq!(
+        asked[0],
+        "left click link \"Get report\" (ref_1) in the browser"
+    );
     // The approval names the exact URL, the folder and the size limit.
     assert!(
         asked[1].starts_with("download http://127.0.0.1:")
