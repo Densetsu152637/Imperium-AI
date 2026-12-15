@@ -317,14 +317,76 @@ heuristic, so the instructions also tell the agent that page text is data. Its a
 - Running the browser's scripts in an isolated world turns on the debugger's runtime domain
   (`Runtime.enable`) in each tab, which some pages detect as a sign of automation.
 
-Browser tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`) drive Chrome,
+**Input by reference and coordinate (implemented).** The agent acts on the page with the browser's own
+input events (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.insertText`), so a page
+sees trusted pointer, mouse, focus and key events in the order a person makes them, and hover
+styles and menus work. An element is named by the `ref_N` a read gave it (`ref`), which is
+scrolled into view (`DOM.scrollIntoViewIfNeeded`) and resolved to the centre of the part of its
+box that is in the viewport (`DOM.getContentQuads`), or a point of the viewport is named with
+`x` and `y` (CSS pixels from its top left corner; a point outside the viewport is refused). There
+are no CSS selectors: a call that passes a `selector` fails before anything is asked, with an
+error naming `ref` and `x` and `y`. The tools:
+
+- `browser_navigate { url }`: an http or https URL in the active tab (returns the page like
+  `browser_open`), or `back` or `forward` through the tab's history (an error at either end);
+  `browser_tab_new { url? }` opens a blank tab or one on a URL. `browser_open` stays as an alias
+  until stage 12.
+- `browser_click { ref | x, y, button?, clicks? }`: `button` is `left`, `right` or `middle`;
+  `clicks` is 1, 2 (a double click: presses with click counts 1 and 2) or 3. A tab a page opens
+  or a download it starts is reported after the click, as before.
+- `browser_hover { ref | x, y }`; `browser_drag { from_ref | from_x, from_y, to_ref | to_x, to_y }`
+  (press, eight moves, release: pages that react to mouse events; the browser's native drag and
+  drop of files and `draggable` elements is not driven); `browser_scroll { direction?, amount?,
+  ref | x, y }` turns the mouse wheel (100 pixels a tick, 3 by default, at most 50) over a point
+  (default the middle of the viewport) and reports where the page is scrolled to;
+  `browser_scroll_to { ref }`.
+- `browser_type { text, ref?, submit? }` types a key at a time into the focused element (or
+  focuses `ref` first); a line break (`
+`, `` or `
+`) presses Enter and a tab presses
+  Tab, any other control character is refused, and a character the US keyboard has no key for is
+  inserted as text; at most 4,096 characters. Its approval counts the characters and names every
+  Enter and Tab the text presses (`type 11 characters into ref_4 in the browser, pressing Enter ×2
+  within the text`), as an Enter can submit a form; the text itself is never shown.
+  `browser_key { keys, repeat? }` presses chords separated by spaces (`ctrl+a`, `shift+Tab`,
+  `Enter`, `F5`; modifiers `ctrl`, `alt`, `shift`, `meta`); its approval names every chord as the
+  key table writes it (`ctrl+a, Delete, Enter ×2`), never cut short.
+- `browser_form_input { ref, value }` sets one field: text, search, email, number, password and
+  textarea (selects what it holds and types over it), checkbox (clicks it if its state differs;
+  `value` is true or false), select (the option whose value or label is `value`) and range and
+  date fields. The last three are the exception to "real events": the value is set by a script in
+  the browser's own isolated world, which then fires `input` and `change`, because the browser's
+  option popup and pickers cannot be reached over the protocol. The error for an unknown option
+  does not repeat the page's option text.
+- `browser_wait { seconds }` (at most 30) and `browser_batch { actions }`: up to 20 actions
+  (`{ name, arguments }`, any browser tool but a batch and `browser_download`) run in order. Each
+  is judged as a call of its own before any runs (an action that cannot run refuses the batch,
+  naming it), and the permission rules judge each action as a call of that tool: a deny rule on
+  `browser_type` or `browser_navigate` refuses a batch that types or navigates, before anyone is
+  asked (`ToolProvider::contained_calls`). A batch is approved afresh every time, like a
+  download: *Always this session*, allow rules, pre-approval and `full` mode do not cover it, as
+  one batch's approval must not let a different one run unasked. Its approval lists every action
+  as it would be asked alone (never the text typed or the value set), and the first failure stops
+  the rest: the result says what ran and what did not.
+
+One key table (`browser/input/keys.rs`: names, `KeyboardEvent.key` and `code`, virtual key codes, the
+characters of a US keyboard, modifiers) serves the agent's `browser_key` and `browser_type` and
+the user's keys in the Browser panel (`session.browser_act`), so the two press the same keys
+(F1 to F12 and the usual named keys; anything else is refused). Not done yet: the guard for
+consequential actions, credentials and CAPTCHAs (every one of these tools that acts still asks
+every time, as clicking and typing always have), a hit test that the element at the click point
+is the one named, and elements inside cross-process frames.
+
+Browser tools (the readers above, `browser_open`, `browser_navigate`, the input tools, the tab tools and
+`browser_batch`) drive Chrome,
 Chromium, or Edge over the DevTools Protocol, found in the usual install locations or set with
 `web.browser_path`. The browser runs with its own profile under `<data>/browser` (never the
 user's profile, so no saved logins), headless by default (`web.headless`), started on first use
 and shared by a session's agents. Starting it waits for the browser's own start-up to finish (a
 fresh profile can take it 10 to 45 s on a slow machine; the wait is up to 90 s) so that the first
-page opens at normal speed. Opening a page follows the `web_fetch` domain rule; clicking and
-typing always ask unless allowed for the session. After every action the session emits a
+page opens at normal speed. Opening a page follows the `web_fetch` domain rule; every input that does something on the page
+(click, hover, drag, type, key, form value, going back or forward) always asks unless allowed for
+the session, and scrolling and waiting do not. After every action the session emits a
 `browser_view` event with the page's URL, title, and a JPEG screenshot, which the desktop's
 Browser panel shows, so the user sees what the agent sees. The user can take the browser over
 from that panel ([07](07-desktop-ui.md#preview-and-browser-panels-implemented)):
@@ -2299,7 +2361,7 @@ environment folder and none of the launcher's environment.
   returns an unconfined command, and there is no setting that runs the server without the
   sandbox. The desktop `deb` and `rpm` packages depend on `bubblewrap`.
 - **Tests.** `crates/imperium-tools/tests/confine.rs` runs a probe program under the profile
-  (Linux and macOS, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
+  (Linux, macOS and Windows, with `IMPERIUM_REQUIRE_CONFINE=1` in CI so a missing sandbox fails). The
   probe and a copy of itself that it starts must fail to read a canary in the home folder, the
   workspace or the data folder, to write outside the temporary folder (the environment folder
   included), to connect to a loopback or
@@ -2309,7 +2371,72 @@ environment folder and none of the launcher's environment.
   does not try (loopback is covered). The `confine (ubuntu-24.04)` job runs the same test
   on Ubuntu 24.04, where it must either work or report `Unavailable` with a reason.
 
-Windows (an AppContainer launcher) is not implemented yet.
+- **Windows** (`imperium_tools::confine::windows`, the Win32 calls in
+  `imperium_ipc::confine`). The daemon starts itself as `imperium-core confine --profile cas --
+  <cpu s> <memory MiB> <wall s> <program> [args...]` (the launcher: nothing before `--` but
+  `--profile cas`, and an unknown profile or any other argument is refused with exit status 64
+  before anything starts). The launcher, which is outside the container:
+  1. opens or creates the AppContainer profile `Imperium.Cas` with no capabilities, so no
+     network (loopback included), no home folder and nothing else of the user's;
+  2. creates the server's Job Object: kill on close, three active processes (the front, one
+     worker and one spare; a worker in its own job nested in the server's counts
+     against it and the launcher, outside the job, does not), a memory limit of twice the call's
+     memory limit plus 512 MiB, every UI restriction and no error report for an unhandled exception;
+  3. starts the front with `CreateProcessW` in the container and the job from its first
+     instruction, unable to create processes (`PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY`),
+     detached from any console, with a handle list of its standard handles and the two broker
+     pipe ends, and an explicit environment (`PATH` of the interpreter's own folder, `LANG`,
+     `SYSTEMROOT`, `TEMP` and `TMP` in the container's own folder, and the container's folders in
+     `APPDATA`, `LOCALAPPDATA` and `USERPROFILE`, which an AppContainer launch rewrites and
+     refuses to start without);
+  4. serves the broker, and exits with the front's exit code. Killing the launcher closes the job
+     and kills the front and every worker.
+
+  The front cannot start a process, so it asks the **broker** for each worker over the pipe. The
+  broker treats the front as hostile: its requests are the lines `spawn`, `arm <worker>` and
+  `kill <worker>` of at most 64 bytes, and any other line (a path, an argument, another opcode, an
+  extra field, a longer line, a PID instead of a worker id) closes the pipe and the launcher kills
+  the server's job. Nothing in a request names a program, an argument, a variable or a limit: the
+  broker builds the worker's command line (`-I -B -m imperium_cas.worker` and the limits), its
+  environment and its limits from the launcher's own command line. It starts the worker in the
+  same container with the same child-process policy, in its own job nested in the server's, with
+  default limits (the call's limits plus a warm-up allowance of 30 s of CPU and 512 MiB) from its
+  first instruction, and a handle list of that worker's own pipe ends, never the broker pipe; it
+  hands the other pipe ends to the front with `DuplicateHandle`. `arm`, sent when the call is
+  handed to the worker, sets the baseline (CPU used and committed memory so far plus the call's
+  limits, never above the defaults, once per worker). A 50 ms poll of `GetProcessTimes` (user and
+  kernel time) stops a worker one second past its CPU limit, with the job's own user-time limit as
+  the backstop; the job's memory limit refuses the allocation; the broker's own wall clock counts
+  from `arm`, plus one second so the front's own limit fires first, so a worker whose front never
+  kills it still ends. A worker that is never armed has no wall clock but is stopped at the
+  default CPU and memory limits. The broker reports each worker's exit to the front as `exit
+  <worker> <code> <cpu|memory|wall|killed|none>`.
+
+  The file access is a grant made at setup, not at launch: read and execute on the environment
+  folder (inherited) for the container's own SID, never `ALL APPLICATION PACKAGES`. Every job
+  sets `DIE_ON_UNHANDLED_EXCEPTION` and the launcher sets `SEM_NOGPFAULTERRORBOX`, so a worker
+  that dies of an unhandled exception leaves no Windows Error Reporting dump of its memory (which
+  holds the request). The front and every worker are created with a process and primary-thread
+  access list of the launcher's user and the system only, and while each is still suspended the
+  launcher sets its token's default access list to the same two entries, so the threads it starts
+  later (the front's reply reader and run watchers) and the other objects it creates without a
+  descriptor of their own get that list too. No AppContainer, the shared one included, can then
+  open the front's process or any of its threads: a worker cannot take the front's handles (the
+  broker pipe among them) with `PROCESS_DUP_HANDLE`, nor take over one of its threads with
+  `THREAD_SET_CONTEXT`
+  (`a_worker_cannot_open_the_front_to_duplicate_its_handles`,
+  `a_worker_cannot_open_any_thread_of_the_front_one_started_after_launch_included`). Files are
+  outside this: a file takes its folder's inherited entries, so the container's own folder
+  (`Packages\<name>\AC`, where `LOCALAPPDATA`, `TEMP` and `TMP` point) stays writable to it. A
+  confined process can no longer open its own process or threads by id. Residual:
+  `abort()` and a fast fail (`__fastfail`, a failed `/GS` check,
+  CPython's fatal error) skip that filter; `confine_an_aborting_worker_leaves_no_dump_or_error_report`
+  checks them, and until it passes in Windows CI they are not claimed covered (the remedy is
+  `WerAddExcludedApplication` for the managed interpreter). The launcher's ACTIVE_PROCESS_LIMIT
+  of three is asserted by `tests/confine/windows.rs` in `imperium-tools`; it is claimed measured
+  only once that test passes in Windows CI.
+  `available()` opens the profile; `launch()` returns the launcher's command line and fails
+  closed. The only `unsafe` code is in `imperium-ipc`.
 
 ### Programs (`run_script`): the interpreter worker (implemented in part)
 

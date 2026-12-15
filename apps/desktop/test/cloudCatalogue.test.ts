@@ -24,6 +24,8 @@ import {
   startingTier,
 } from "../src/models/cloudCatalogue.ts";
 
+import { appSource } from "./appSource.ts";
+
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
 
 const model = (over: Partial<CloudCatalogueModel> = {}): CloudCatalogueModel => ({
@@ -93,8 +95,8 @@ test("opening the picker asks for the catalogue exactly once, however often the 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(seen.length, 1);
   // The app hands the picker one caller per connection, not a new function each render.
-  assert.match(src("App.tsx"), /const cloudCall = useMemo\(\(\) => \(client \?.*\), \[client\]\);/);
-  assert.match(src("App.tsx"), /call=\{cloudCall\}/);
+  assert.match(appSource(), /const cloudCall = useMemo\(\(\) => \(client \?.*\), \[client\]\);/);
+  assert.match(appSource(), /call=\{cloudCall\}/);
 });
 
 test("model-table prices are US dollars, never a bare dollar sign", () => {
@@ -176,7 +178,7 @@ test("the picker adds through the app's own connection and reads through the web
   const picker = src("panels/CloudModelPicker.tsx");
   assert.match(picker, /addCloudModel\(callAsUser,/);
   assert.match(picker, /fetchOnOpen\(callRef\.current,/);
-  const app = src("App.tsx");
+  const app = appSource();
   assert.match(app, /callAsUser=\{\(method, params\) => userCaller\.call\(method, params \?\? \{\}\)\}/);
 });
 
