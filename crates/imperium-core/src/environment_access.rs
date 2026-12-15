@@ -335,7 +335,7 @@ mod tests {
         let allow = rule(FOLDER_TOOL, "/work/**", RuleAction::Allow);
         assert_eq!(folder_decision(&[], &[], "/work/a"), Decision::Ask);
         assert_eq!(
-            folder_decision(&[allow.clone()], &[], "/work/a"),
+            folder_decision(std::slice::from_ref(&allow), &[], "/work/a"),
             Decision::Allow
         );
         assert_eq!(folder_decision(&[], &[allow], "/other/a"), Decision::Ask);

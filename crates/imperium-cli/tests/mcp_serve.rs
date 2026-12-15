@@ -2341,3 +2341,234 @@ async fn a_removal_deletes_the_confirmed_repositorys_files_only() {
     assert!(!models.join("acme/tiny-GGUF/tiny-Q4_K_M.gguf").exists());
     assert!(models.join("acme/twin-GGUF/tiny-Q4_K_M.gguf").is_file());
 }
+
+// Preconfigured environments and requests to widen them ---------------------------------------
+
+/// The user's own environment with `folders`, made as the app would.
+async fn user_environment(user: &mut Client, name: &str, folders: &[&std::path::Path]) -> String {
+    use imperium_protocol::methods::{EnvironmentCreate, EnvironmentCreateParams};
+    let created = user
+        .call::<EnvironmentCreate>(EnvironmentCreateParams {
+            name: name.into(),
+            folders: folders
+                .iter()
+                .map(|folder| folder.to_string_lossy().into_owned())
+                .collect(),
+            ..EnvironmentCreateParams::default()
+        })
+        .await
+        .unwrap();
+    created.id
+}
+
+/// Plays the user in the app: approves or declines the first request that waits.
+async fn answer_approval(user: &mut Client, approve: bool) {
+    use imperium_protocol::methods::{
+        ApprovalList, ApprovalListParams, ApprovalRespond, ApprovalRespondParams,
+    };
+    for _ in 0..200 {
+        let waiting = user
+            .call::<ApprovalList>(ApprovalListParams {})
+            .await
+            .unwrap();
+        if let Some(request) = waiting.approvals.first() {
+            let answered = user
+                .call::<ApprovalRespond>(ApprovalRespondParams {
+                    id: request.id,
+                    approve,
+                    text: None,
+                })
+                .await
+                .unwrap();
+            assert!(answered.found);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no approval was requested");
+}
+
+#[tokio::test]
+async fn a_session_starts_in_a_preconfigured_environment_with_all_its_folders() {
+    use imperium_protocol::methods::{EnvironmentList, EnvironmentListParams};
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let config = format!("{}[ratio]\nenabled = true\n", CONFIG.replace("{URL}", &url));
+    let endpoint = start_daemon(daemon_with(&config, data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut user = user_client(&endpoint).await;
+    let (one, two, three) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let id = user_environment(
+        &mut user,
+        "Imperium",
+        &[one.path(), two.path(), three.path()],
+    )
+    .await;
+    let before = user
+        .call::<EnvironmentList>(EnvironmentListParams {})
+        .await
+        .unwrap()
+        .environments
+        .len();
+
+    // By name, by id and in a harness: the same environment, never a temporary one.
+    for (arguments, harness_name) in [
+        (json!({"environment": "imperium"}), None),
+        (json!({"environment": id}), None),
+        (
+            json!({"environment": "Imperium", "harness": "consul"}),
+            Some("consul"),
+        ),
+    ] {
+        let started = harness.ok("start_session", arguments).await;
+        assert_eq!(started["environment_id"], id.as_str(), "{started}");
+        assert_eq!(started["folders"].as_array().unwrap().len(), 3, "{started}");
+        assert_eq!(started["harness"].as_str(), harness_name, "{started}");
+    }
+    let after = user
+        .call::<EnvironmentList>(EnvironmentListParams {})
+        .await
+        .unwrap()
+        .environments
+        .len();
+    assert_eq!(before, after, "no environment was made for the sessions");
+}
+
+#[tokio::test]
+async fn a_folder_is_requested_refused_or_approved_by_the_user_not_the_harness() {
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut user = user_client(&endpoint).await;
+    let (first, extra) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    user_environment(&mut user, "Work", &[first.path()]).await;
+    let folder = extra.path().to_string_lossy().into_owned();
+
+    // Asked and not answered: pending, and the environment is as it was.
+    let pending = harness
+        .ok(
+            "add_environment_folder",
+            json!({"environment": "Work", "folder": folder}),
+        )
+        .await;
+    assert_eq!(pending["status"], "pending", "{pending}");
+    assert!(pending["approval_id"].is_u64());
+    let listed = harness.ok("list_environments", json!({})).await;
+    let work = |listed: &Value| {
+        listed["environments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|env| env["name"] == "Work")
+            .unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(work(&listed), 1);
+
+    // The user approves in the app; the folder arrives.
+    answer_approval(&mut user, true).await;
+    let mut folders = 1;
+    for _ in 0..200 {
+        folders = work(&harness.ok("list_environments", json!({})).await);
+        if folders == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(folders, 2);
+
+    // Waiting for the answer returns it; a decline changes nothing.
+    let other = tempfile::tempdir().unwrap();
+    let answering = tokio::spawn({
+        let endpoint = endpoint.clone();
+        async move { answer_approval(&mut user_client(&endpoint).await, false).await }
+    });
+    let declined = harness
+        .ok(
+            "add_environment_folder",
+            json!({"environment": "Work", "folder": other.path().to_string_lossy(), "wait_timeout_s": 30}),
+        )
+        .await;
+    answering.await.unwrap();
+    assert_eq!(declined["status"], "denied", "{declined}");
+
+    // Never handed out, whatever anyone answers: the daemon's own data folder.
+    let (failed, refused) = harness
+        .tool(
+            "add_environment_folder",
+            json!({"environment": "Work", "folder": data.path().to_string_lossy()}),
+        )
+        .await;
+    assert!(failed, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("permission denied"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_memory_entry_is_requested_and_written_when_the_user_approves() {
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let config = CONFIG
+        .replace("{URL}", &url)
+        .replace("[memory]\nenabled = false\n", "");
+    let endpoint = start_daemon(daemon_with(&config, data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut user = user_client(&endpoint).await;
+    let folder = tempfile::tempdir().unwrap();
+    let id = user_environment(&mut user, "Work", &[folder.path()]).await;
+    let entry = json!({"environment": "Work", "name": "build-notes", "description": "how to build",
+                       "type": "project", "body": "Run cargo test -q first."});
+
+    let answering = tokio::spawn({
+        let endpoint = endpoint.clone();
+        async move { answer_approval(&mut user_client(&endpoint).await, true).await }
+    });
+    let mut waiting = entry.clone();
+    waiting["wait_timeout_s"] = json!(30);
+    let applied = harness.ok("add_environment_memory", waiting).await;
+    answering.await.unwrap();
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let file = data
+        .path()
+        .join("data")
+        .join("workspaces")
+        .join(&id)
+        .join("Memory.md");
+    let written = std::fs::read_to_string(&file)
+        .or_else(|_| {
+            // The workspaces root is wherever the daemon keeps it: find the file under the data.
+            let found = walk(data.path(), "Memory.md");
+            std::fs::read_to_string(found.expect("a Memory.md under the data folder"))
+        })
+        .unwrap();
+    assert!(written.contains("build-notes") && written.contains("Run cargo test -q first."));
+
+    let mut bad = entry;
+    bad["name"] = json!("Not Kebab");
+    let (failed, error) = harness.tool("add_environment_memory", bad).await;
+    assert!(failed, "{error}");
+}
+
+/// The first file called `name` under `dir`.
+fn walk(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, name)
+        } else {
+            (path.file_name()? == name).then_some(path)
+        }
+    })
+}
