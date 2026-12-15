@@ -8,6 +8,7 @@ import type { Modules } from "./placement.ts";
 import { layoutWithoutRemoved } from "./removedPanels.ts";
 import { introduceClosed } from "./closedPanels.ts";
 import { DEFAULT_CLOSED, readModules, sanitizeOverrides, type Overrides } from "./shapes.ts";
+import { cell } from "../shared/cell.ts";
 
 export type Layout = {
   /** Proportions per split, by key ("columns", "stack.left", ...). */
@@ -71,55 +72,65 @@ const EMPTY: Layout = {
 
 const LEGACY_PREFIX = "imperium.layout.";
 
-let layout: Layout | null = null;
+const layout = cell<Layout | null>(null);
 
 /** The saved document with the newer fields made sound: a damaged one falls back to its default. */
 function read(saved: Partial<Layout> | undefined): Layout {
   return { ...EMPTY, ...saved, introduced: Array.isArray(saved?.introduced) ? saved.introduced : saved ? [] : [...DEFAULT_CLOSED], modules: readModules(saved?.modules, false) ?? {}, overrides: sanitizeOverrides(saved?.overrides) };
 }
 
-export function getLayout(): Layout {
-  if (!layout) {
-    const saved = getDoc<Partial<Layout>>("layout");
-    layout = read(saved);
-    // Built-in panels that are gone (removedPanels.ts) are forgotten, once, wherever they were.
-    const current = layoutWithoutRemoved(layout);
-    if (current) {
-      layout = current;
-      setDoc("layout", layout);
+/** Split sizes that used to be kept per key in local storage, taken out of it (what could be read before any failure). */
+function takeLegacySizes(): Record<string, number[]> {
+  const sizes: Record<string, number[]> = {};
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(LEGACY_PREFIX)) continue;
+      const saved = JSON.parse(localStorage.getItem(key) ?? "null") as number[] | null;
+      if (Array.isArray(saved)) sizes[key.slice(LEGACY_PREFIX.length)] = saved;
+      localStorage.removeItem(key);
     }
-    // A saved layout meets the panels that start closed once; a new one already has them closed.
-    const introduced = saved ? introduceClosed(layout) : null;
-    if (introduced) {
-      layout = introduced;
-      setDoc("layout", layout);
-    }
-    if (!saved) {
-      // Split sizes used to be kept per key in local storage; bring them over once.
-      try {
-        for (const key of Object.keys(localStorage)) {
-          if (!key.startsWith(LEGACY_PREFIX)) continue;
-          const sizes = JSON.parse(localStorage.getItem(key) ?? "null") as number[] | null;
-          if (Array.isArray(sizes)) layout.sizes[key.slice(LEGACY_PREFIX.length)] = sizes;
-          localStorage.removeItem(key);
-        }
-      } catch {
-        // Nothing to bring over.
-      }
-      setDoc("layout", layout);
-    }
+  } catch {
+    // Nothing to bring over.
   }
-  return layout;
+  return sizes;
+}
+
+/** Reads the saved layout, settling it once: removed panels forgotten, closed-by-default panels introduced, legacy sizes brought over. */
+function load(): Layout {
+  const saved = getDoc<Partial<Layout>>("layout");
+  const fresh = read(saved);
+  // Built-in panels that are gone (removedPanels.ts) are forgotten, once, wherever they were.
+  const current = layoutWithoutRemoved(fresh);
+  if (current) setDoc("layout", current);
+  const kept = current ?? fresh;
+  // A saved layout meets the panels that start closed once; a new one already has them closed.
+  const introduced = saved ? introduceClosed(kept) : null;
+  if (introduced) setDoc("layout", introduced);
+  const settled = introduced ?? kept;
+  if (saved) return settled;
+  // Split sizes used to be kept per key in local storage; bring them over once.
+  const brought = { ...settled, sizes: { ...settled.sizes, ...takeLegacySizes() } };
+  setDoc("layout", brought);
+  return brought;
+}
+
+export function getLayout(): Layout {
+  const cached = layout.get();
+  if (cached) return cached;
+  const loaded = load();
+  layout.set(loaded);
+  return loaded;
 }
 
 // Only the main window writes the layout; the others read the copy it broadcasts.
 subscribeDoc("layout", () => {
-  layout = read(getDoc<Partial<Layout>>("layout"));
+  layout.set(read(getDoc<Partial<Layout>>("layout")));
 });
 
 export function updateLayout(patch: Partial<Layout>): void {
-  layout = { ...getLayout(), ...patch };
-  setDoc("layout", layout);
+  const next = { ...getLayout(), ...patch };
+  layout.set(next);
+  setDoc("layout", next);
 }
 
 /**

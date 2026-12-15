@@ -1,0 +1,106 @@
+/* Session header: icon, title, status, and the usage-limit controls */
+.session-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  min-height: var(--control-h);
+}
+
+.session-title {
+  flex: 1 1 12rem;
+  min-width: 0;
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Stop / Resume: halt or continue all of a session's work */
+.stopped-banner button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.resume-now,
+.stop-session {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  font-size: var(--fs-md);
+}
+
+.stop-session svg,
+.resume-now svg,
+.stopped-banner svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+/* Shown while the user has the session stopped, above the queue and the composer */
+.stopped-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-3);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-md);
+  line-height: var(--lh-ui);
+}
+
+/* The archived note's look is sidebar.css's; only its place in the column is set above. */
+.session > .archived-note {
+  padding: var(--sp-2) var(--sp-3);
+}
+
+.usage-limits {
+  font-size: var(--fs-sm);
+}
+
+.usage-limits form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-4);
+}
+
+.usage-limits label {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.usage-limits input {
+  padding: 0 var(--sp-2);
+  min-height: var(--control-h-sm);
+  font-size: var(--fs-sm);
+}
+
+.usage-limits input[type="number"] {
+  width: 4.5rem;
+}
+
+.usage-actions {
+  display: inline-flex;
+  gap: var(--sp-2);
+  margin-left: auto;
+}
+
+@container (max-width: 26rem) {
+  .usage-limits form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .usage-actions {
+    margin-left: 0;
+  }
+}

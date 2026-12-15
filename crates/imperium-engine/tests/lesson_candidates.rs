@@ -36,8 +36,22 @@ fn is_subagent(body: &Value) -> bool {
         .is_some_and(|system| system.starts_with("You are an Imperium subagent"))
 }
 
-/// A subagent's final message: a valid block carrying one lesson.
-fn report() -> String {
+/// A subagent's final message: a valid block carrying `count` lessons (one keeps the plain
+/// trigger; more get distinct ones).
+fn report_of(count: usize) -> String {
+    let lessons: Vec<Value> = (0..count)
+        .map(|n| {
+            json!({
+                "trigger": if count == 1 {
+                    "Running the whole suite before a narrow check".to_string()
+                } else {
+                    format!("Running the whole suite before a narrow check {n}")
+                },
+                "lesson": "Run the narrow check first.",
+                "evidence": "the full run took an hour"
+            })
+        })
+        .collect();
     let result = json!({
         "schema": "doctrine-result/1",
         "task_id": "t1",
@@ -46,16 +60,16 @@ fn report() -> String {
         "commits": [],
         "paths": [],
         "next_action": {"action": "review", "owner": "root"},
-        "lessons": [{
-            "trigger": "Running the whole suite before a narrow check",
-            "lesson": "Run the narrow check first.",
-            "evidence": "the full run took an hour"
-        }]
+        "lessons": lessons
     });
     format!("Done.\n\n```json\n{result}\n```")
 }
 
 async fn serve() -> String {
+    serve_with(1).await
+}
+
+async fn serve_with(lessons: usize) -> String {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| async move {
@@ -66,7 +80,7 @@ async fn serve() -> String {
                 .unwrap_or_default();
             let said = last["content"].as_str().unwrap_or_default().to_string();
             let reply = if is_subagent(&body) {
-                text(&report())
+                text(&report_of(lessons))
             } else if last["role"] == "user" {
                 call("spawn", "spawn_agent", json!({"brief": "work"}))
             } else if said.starts_with("started t1") {
@@ -100,6 +114,29 @@ fn start_with(
     environment: Option<EnvironmentMemory>,
     pre_approved: Vec<String>,
     plan: bool,
+) -> Session {
+    start_full(
+        url,
+        work,
+        data,
+        policy,
+        environment,
+        pre_approved,
+        plan,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_full(
+    url: &str,
+    work: &std::path::Path,
+    data: &std::path::Path,
+    policy: WritePolicy,
+    environment: Option<EnvironmentMemory>,
+    pre_approved: Vec<String>,
+    plan: bool,
+    resume: bool,
 ) -> Session {
     let workspace = Workspace::new(work).unwrap();
     if plan {
@@ -150,11 +187,12 @@ fn start_with(
         enforce: imperium_config::Enforce::Warn,
         pre_approved,
         launcher: None,
-        resume: false,
+        resume,
         resume_policy: imperium_engine::default_resume_policy(),
         instructions: None,
         personality: None,
         max_steps: 8,
+        loop_guard: Default::default(),
         auto_compact: false,
         auto_compact_at: None,
         attended: true,
@@ -455,4 +493,70 @@ async fn the_status_returns_to_idle_once_the_lesson_is_answered() {
         status = session.status().0;
     }
     assert_eq!(status, SessionStatus::Idle);
+}
+
+#[tokio::test]
+async fn an_answered_lesson_request_does_not_leave_the_session_asking_after_a_restart() {
+    // Two lessons: the second is asked only after the first is answered, which waits for the
+    // root's turn to complete, so its request is journalled after `turn_completed` and nothing
+    // but its end can clear it on replay.
+    let url = serve_with(2).await;
+    let work = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let session = start(&url, work.path(), data.path(), WritePolicy::Ask);
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let mut turn_done = false;
+    let mut waiting = Vec::new();
+    let mut answered = 0;
+    while answered < 2 {
+        let event = tokio::time::timeout(Duration::from_secs(15), events.recv())
+            .await
+            .expect("both lessons were asked about")
+            .unwrap();
+        match event.event {
+            SessionEvent::TurnCompleted { .. } if event.agent_id == "root" => turn_done = true,
+            SessionEvent::PermissionRequested { request_id, .. } => waiting.push(request_id),
+            _ => {}
+        }
+        if turn_done {
+            for request_id in waiting.drain(..) {
+                session
+                    .respond(request_id, PermissionDecision::Deny)
+                    .unwrap();
+                answered += 1;
+            }
+        }
+    }
+    // Both ends are journalled before the session is dropped.
+    let journal = work.path().join(".sessions/s.jsonl");
+    for _ in 0..100 {
+        let text = std::fs::read_to_string(&journal).unwrap_or_default();
+        if text.matches("permission_withdrawn").count() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&journal)
+            .unwrap()
+            .matches("permission_withdrawn")
+            .count(),
+        2
+    );
+    assert_ne!(session.status().0, SessionStatus::NeedsAttention);
+    drop(events);
+    drop(session);
+
+    let resumed = start_full(
+        &url,
+        work.path(),
+        data.path(),
+        WritePolicy::Ask,
+        None,
+        Vec::new(),
+        false,
+        true,
+    );
+    assert_ne!(resumed.status().0, SessionStatus::NeedsAttention);
 }

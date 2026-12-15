@@ -196,7 +196,7 @@ fn a_wrong_start_time_makes_the_supervisor_exit_at_once() {
 fn sigterm_to_the_supervisor_ends_every_descendant() {
     let dir = work_dir();
     let pty = Pty::spawn(spec(BASH, &BASH_ARGS, dir.path())).unwrap();
-    pty.write(b"sleep 60 & echo JOB:$!:END\n").unwrap();
+    pty.write(b"sleep 60 & echo JOB:$(jobs -p):END\n").unwrap();
     let job = wait_for_number(&pty, "JOB:", ":END");
     assert!(alive(job));
     kill_process(pid_of(pty.pid().unwrap()), Signal::TERM).unwrap();
@@ -208,8 +208,28 @@ fn sigterm_to_the_supervisor_ends_every_descendant() {
 fn a_fork_loop_is_gone_after_end_within_the_bound() {
     let dir = work_dir();
     let script = "while :; do sleep 60 & done";
+    // Adopting into a unit must not chase a loop that forks faster than it walks: the spawn
+    // returns at once, far inside BOUND.
+    let begun = Instant::now();
     let pty = Pty::spawn(spec(SHELL, &["-c", script], dir.path())).unwrap();
+    assert!(
+        begun.elapsed() < BOUND / 2,
+        "spawning a fork loop took {:?}",
+        begun.elapsed()
+    );
     let supervisor = pty.pid().unwrap();
+    // The walk settled: with a unit, no descendant of the supervisor sits outside its cgroup (a
+    // walk that gave up would have refused the spawn).
+    let cgroup_of = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+    let unit_cgroup = cgroup_of(supervisor).expect("the supervisor's cgroup");
+    for member in session_members(supervisor) {
+        if let Some(own) = cgroup_of(member) {
+            assert_eq!(
+                own, unit_cgroup,
+                "process {member} is outside the terminal's unit"
+            );
+        }
+    }
     wait_until("the loop to be forking", || {
         session_members(supervisor).len() > 20
     });

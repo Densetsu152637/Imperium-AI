@@ -113,6 +113,7 @@ async fn start(root: Vec<Step>, sub: Vec<Step>, mode: PermissionMode, push: Suba
         instructions: None,
         personality: None,
         max_steps: 20,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
