@@ -103,7 +103,10 @@ function parseColour(text: string, name: string): Colour {
 
 /** `top` painted over an opaque colour. Not rounded, so a composite of composites carries no rounding error. */
 const over = (top: Colour, under: Rgb): Rgb => top.rgb.map((c, i) => c * top.alpha + under[i] * (1 - top.alpha)) as Rgb;
-const channel = (c: number) => ((c /= 255) <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+const channel = (c: number) => {
+  const s = c / 255;
+  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+};
 const luminance = ([r, g, b]: Rgb) => 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b);
 function ratio(a: Rgb, b: Rgb): number {
   const [x, y] = [luminance(a), luminance(b)];
