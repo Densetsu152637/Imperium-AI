@@ -1244,7 +1244,7 @@ stage 1 starts (threat-model case 3 relies on it). Met: #240 merged into `experi
   it; a pid reused between the client opening the pipe and the accept is not detected (review
   finding). `has_exited` treats only `WAIT_TIMEOUT` as alive. Check 7 is `may_count`, called after the verifier gives a
   kind: a `dev` approval is exempt, anything else needs `option_env!("IMPERIUM_SIGNED_BUILD")`, a
-  release build, and `current_exe` under `dirs_sys::known_folder(FOLDERID_ProgramFiles)`.
+  release build, and `current_exe` under `imperium_pty::known_folder::program_files_dir()`.
   Decisions: the peer's environment is not read on Windows (user decision; the app checks its
   own in stage 8b); **no workflow sets `IMPERIUM_SIGNED_BUILD`**, because no step Authenticode-signs
   Windows builds yet, and setting it in the shared "Build desktop bundles" step would mark

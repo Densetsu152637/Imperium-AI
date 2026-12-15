@@ -148,6 +148,7 @@ fn start_with(
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         auto_compact,
         auto_compact_at: None,
         attended: true,

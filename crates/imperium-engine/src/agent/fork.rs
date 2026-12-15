@@ -21,9 +21,11 @@ use crate::knowledge::{
 };
 use crate::session::Shared;
 
-/// The tools a fork may call: reads and the web. Everything else is refused where the call is
-/// dispatched (docs/21-knowledge-agents.md, K4).
-const FORK_TOOLS: [&str; 9] = [
+/// The tools a fork may call: reads and the web, and `run_script` (its program's own calls are
+/// held to this same list, so a fork's program reads and searches and nothing else). Everything
+/// else is refused where the call is dispatched (docs/21-knowledge-agents.md, K4).
+const FORK_TOOLS: [&str; 10] = [
+    "run_script",
     "read_file",
     "list_dir",
     "glob",
@@ -47,6 +49,9 @@ pub(super) struct ForkInfo {
     used_web: AtomicBool,
     /// Its slot was saved under its last lease.
     saved: AtomicBool,
+    /// The frozen tool list it answers with offers `run_script` (its source was offered it), so
+    /// the fork may run programs.
+    pub(super) program: bool,
 }
 
 impl ForkInfo {
@@ -115,6 +120,7 @@ pub(crate) async fn run_fork(shared: Arc<Shared>, request: ForkRequest) -> ForkR
         stop,
     } = request;
     let tools: Vec<ToolSpec> = frozen.tools.iter().map(FrozenTool::spec).collect();
+    let program = tools.iter().any(|tool| tool.name == "run_script");
     let mut messages = vec![ChatMessage::System {
         content: frozen.system,
     }];
@@ -139,6 +145,7 @@ pub(crate) async fn run_fork(shared: Arc<Shared>, request: ForkRequest) -> ForkR
         stop,
         used_web: AtomicBool::new(false),
         saved: AtomicBool::new(false),
+        program,
     });
     let result = agent.answer_loop(&tools, max_steps).await;
     shared.inboxes.close(&fork_id);

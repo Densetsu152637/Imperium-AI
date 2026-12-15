@@ -28,10 +28,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use imperium_api::cloud_host;
-use imperium_cloud_api::account::{NoticeList, UsageGroupBy, UsageReport};
-use imperium_cloud_api::key::{ApiKey, redact};
-use imperium_cloud_api::oauth::{AccountInfo, IdentityProvider};
-use imperium_cloud_api::routes;
+use imperium_cloud_client::account::{NoticeList, UsageGroupBy, UsageReport};
+use imperium_cloud_client::key::{ApiKey, redact};
+use imperium_cloud_client::oauth::{AccountInfo, IdentityProvider};
+use imperium_cloud_client::routes;
 use imperium_config::{CloudSecret, CloudSecrets, IMPERIUM_ENDPOINT};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
@@ -300,7 +300,7 @@ fn gateway(state: &DaemonState) -> Result<String, String> {
         .filter(|url| !url.trim().is_empty())
         .unwrap_or_else(cloud_host::default_base_url);
     cloud_host::check(&url).map_err(|refusal| refusal.message().to_string())?;
-    Ok(imperium_cloud_api::origin(&url))
+    Ok(imperium_cloud_client::origin(&url))
 }
 
 /// The HTTP client for the gateway: certificate verification on (the default), no redirects
@@ -316,7 +316,7 @@ fn http() -> Result<reqwest::Client, String> {
 
 /// `application/x-www-form-urlencoded` text of `pairs`.
 fn form(pairs: &[(&str, String)]) -> String {
-    use imperium_cloud_api::oauth::percent_encode;
+    use imperium_cloud_client::oauth::percent_encode;
     pairs
         .iter()
         .map(|(name, value)| format!("{}={}", percent_encode(name), percent_encode(value)))
@@ -530,7 +530,7 @@ pub(crate) async fn usage(
         return Ok(answer.clone());
     }
     for date in [&params.from, &params.to].into_iter().flatten() {
-        if !imperium_cloud_api::account::is_date(date) {
+        if !imperium_cloud_client::account::is_date(date) {
             return Err(invalid("dates are YYYY-MM-DD"));
         }
     }
@@ -787,7 +787,7 @@ pub(crate) async fn sign_out(state: Arc<DaemonState>) -> Result<CloudSignOutResu
     };
     if let Some(key) = key {
         let origin = gateway(&state)
-            .unwrap_or_else(|_| imperium_cloud_api::origin(&cloud_host::default_base_url()));
+            .unwrap_or_else(|_| imperium_cloud_client::origin(&cloud_host::default_base_url()));
         match revoke(&origin, &key).await {
             Ok(()) => result.revoked = true,
             Err(error) => {
@@ -900,7 +900,7 @@ fn start_revoker(state: &Arc<DaemonState>) {
             tokio::time::sleep(wait).await;
             let Some(state) = weak.upgrade() else { return };
             let secrets = secrets(&state);
-            let origin = imperium_cloud_api::origin(&cloud_host::default_base_url());
+            let origin = imperium_cloud_client::origin(&cloud_host::default_base_url());
             let mut revoked = Vec::new();
             for key in pending_revocations(&secrets) {
                 if revoke(&origin, &key).await.is_ok() {
@@ -1058,7 +1058,7 @@ mod tests {
             Arc::new(imperium_config::MemorySecrets::new());
         let secrets = CloudSecrets::new(Arc::clone(&store));
         let key = ApiKey::from_body(
-            imperium_cloud_api::key::KeyKind::Test,
+            imperium_cloud_client::key::KeyKind::Test,
             "aB3dE5gH7jK9mN1pQ3sT5vW7yZ012345",
         )
         .unwrap();

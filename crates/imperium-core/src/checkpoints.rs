@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::safe_git::{self, command, run, run_with_input, text};
 use crate::state::DaemonState;
+use imperium_tools::file_locks;
 
 /// Where checkpoint refs live in a repository.
 pub(crate) const REF_PREFIX: &str = "refs/imperium/checkpoints";
@@ -52,6 +53,23 @@ pub(crate) type Files = BTreeMap<String, Entry>;
 /// are not read again.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct HashCache(HashMap<String, (u64, u128, String)>);
+
+/// The non-empty NUL-separated records of git's `-z` output that are valid UTF-8.
+fn nul_records(out: &[u8]) -> impl Iterator<Item = &str> {
+    out.split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| std::str::from_utf8(record).ok())
+}
+
+/// Whether the recorded repository root `recorded` is the folder `top`.
+pub(crate) fn same_folder(recorded: &str, top: &Path) -> bool {
+    let (recorded, top) = (Path::new(recorded), top);
+    if cfg!(any(windows, target_os = "macos")) {
+        recorded.to_string_lossy().to_lowercase() == top.to_string_lossy().to_lowercase()
+    } else {
+        recorded == top
+    }
+}
 
 /// Whether a path from git is a plain relative path inside the working tree.
 pub(crate) fn safe_relative(path: &str) -> bool {
@@ -116,34 +134,37 @@ pub(crate) fn scan_files(
         },
     };
     let staged = git(command(top).args(["ls-files", "-z", "--stage"]), None)?;
-    let mut tracked: HashMap<String, Entry> = HashMap::new();
-    for record in staged.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
-        let Ok(record) = std::str::from_utf8(record) else {
-            continue;
-        };
-        let Some((meta, path)) = record.split_once('\t') else {
-            continue;
-        };
-        let mut parts = meta.split(' ');
-        if let (Some(mode), Some(sha)) = (parts.next(), parts.next()) {
-            tracked.entry(path.to_string()).or_insert(Entry {
-                mode: mode.to_string(),
-                sha: sha.to_string(),
-            });
-        }
-    }
+    // The first stage entry of a path wins (a conflicted path lists several).
+    let tracked: HashMap<String, Entry> = nul_records(&staged)
+        .filter_map(|record| {
+            let (meta, path) = record.split_once('\t')?;
+            let mut parts = meta.split(' ');
+            let (mode, sha) = (parts.next()?, parts.next()?);
+            Some((
+                path.to_string(),
+                Entry {
+                    mode: mode.to_string(),
+                    sha: sha.to_string(),
+                },
+            ))
+        })
+        .fold(HashMap::new(), |mut tracked, (path, entry)| {
+            tracked.entry(path).or_insert(entry);
+            tracked
+        });
     let others = git(
         command(top).args(["ls-files", "-z", "--others", "--exclude-standard"]),
         None,
     )?;
-    let mut paths: BTreeSet<String> = tracked.keys().cloned().collect();
-    for path in others.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
-        if let Ok(path) = std::str::from_utf8(path)
-            && !path.ends_with('/')
-        {
-            paths.insert(path.to_string());
-        }
-    }
+    let paths: BTreeSet<String> = tracked
+        .keys()
+        .cloned()
+        .chain(
+            nul_records(&others)
+                .filter(|path| !path.ends_with('/'))
+                .map(str::to_string),
+        )
+        .collect();
     let now = SystemTime::now();
     let mut files = Files::new();
     let mut to_hash: Vec<(String, String, u64, u128, bool)> = Vec::new();
@@ -237,11 +258,10 @@ pub(crate) fn scan_files(
             truncated = true;
             break;
         }
-        let mut input = Vec::new();
-        for (path, ..) in batch {
-            input.extend_from_slice(path.as_bytes());
-            input.push(b'\n');
-        }
+        let input: Vec<u8> = batch
+            .iter()
+            .flat_map(|(path, ..)| path.bytes().chain(std::iter::once(b'\n')))
+            .collect();
         let out = run_with_input(command(top).args(hash_flags).arg("--stdin-paths"), input)?;
         let out = String::from_utf8_lossy(&out);
         let shas: Vec<&str> = out.lines().collect();
@@ -319,11 +339,15 @@ fn link_bytes(target: &Path) -> Vec<u8> {
 /// repository's own), returning the tree's id.
 pub(crate) fn write_tree(top: &Path, files: &Files, index: &Path) -> Result<String, String> {
     let _ = std::fs::remove_file(index);
-    let mut input = Vec::new();
-    for (path, entry) in files {
-        input.extend_from_slice(format!("{} {}\t{path}", entry.mode, entry.sha).as_bytes());
-        input.push(0);
-    }
+    let input: Vec<u8> = files
+        .iter()
+        .flat_map(|(path, entry)| {
+            format!("{} {}\t{path}", entry.mode, entry.sha)
+                .into_bytes()
+                .into_iter()
+                .chain(std::iter::once(0))
+        })
+        .collect();
     let result = run_with_input(
         command(top)
             .env("GIT_INDEX_FILE", index)
@@ -358,26 +382,22 @@ pub(crate) fn commit_tree(
 /// The files in commit `commit`'s tree.
 pub(crate) fn commit_files(top: &Path, commit: &str) -> Result<Files, String> {
     let out = run(command(top).args(["ls-tree", "-r", "-z", "--full-tree", commit]))?;
-    let mut files = Files::new();
-    for record in out.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
-        let Ok(record) = std::str::from_utf8(record) else {
-            continue;
-        };
-        let Some((meta, path)) = record.split_once('\t') else {
-            continue;
-        };
-        let parts: Vec<&str> = meta.split(' ').collect();
-        if let [mode, _kind, sha] = parts[..] {
-            files.insert(
+    Ok(nul_records(&out)
+        .filter_map(|record| {
+            let (meta, path) = record.split_once('\t')?;
+            let parts: Vec<&str> = meta.split(' ').collect();
+            let [mode, _kind, sha] = parts[..] else {
+                return None;
+            };
+            Some((
                 path.to_string(),
                 Entry {
                     mode: mode.to_string(),
                     sha: sha.to_string(),
                 },
-            );
-        }
-    }
-    Ok(files)
+            ))
+        })
+        .collect())
 }
 
 /// A blob's contents, as stored.
@@ -469,26 +489,33 @@ pub(crate) fn restore(
     cache: &mut HashCache,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let current = working_files(top, cache)?;
-    let mut restored = Vec::new();
-    let mut removed = Vec::new();
-    let mut errors = Vec::new();
-    for (path, entry) in &current {
-        if entry.mode != "160000" && !target.contains_key(path) {
-            match remove_file(top, path) {
-                Ok(full) => removed.push(full.display().to_string()),
-                Err(error) => errors.push(error),
-            }
-        }
-    }
-    for (path, entry) in target {
-        if entry.mode == "160000" || current.get(path) == Some(entry) {
-            continue;
-        }
-        match write_file(top, path, entry) {
-            Ok(full) => restored.push(full.display().to_string()),
-            Err(error) => errors.push(error),
-        }
-    }
+    // Every file about to be written or removed is locked first, in sorted key order, and only
+    // once none is held by a tool (a tool holding one makes this let everything go and wait).
+    let keys: Vec<_> = current
+        .iter()
+        .filter(|(path, entry)| entry.mode != "160000" && !target.contains_key(*path))
+        .map(|(path, _)| path)
+        .chain(target.iter().filter_map(|(path, entry)| {
+            (entry.mode != "160000" && current.get(path) != Some(entry)).then_some(path)
+        }))
+        .filter(|path| safe_relative(path))
+        .filter_map(|path| file_locks::key_for(&top.join(path)).ok())
+        .collect();
+    let _locks = file_locks::lock_many_blocking(&keys);
+    // Removals first, then writes; every file is tried and the errors are reported together.
+    let (removed, mut errors) = shown_paths(
+        current
+            .iter()
+            .filter(|&(path, entry)| entry.mode != "160000" && !target.contains_key(path))
+            .map(|(path, _)| remove_file(top, path)),
+    );
+    let (restored, write_errors) = shown_paths(
+        target
+            .iter()
+            .filter(|&(path, entry)| entry.mode != "160000" && current.get(path) != Some(entry))
+            .map(|(path, entry)| write_file(top, path, entry)),
+    );
+    errors.extend(write_errors);
     if errors.is_empty() {
         Ok((restored, removed))
     } else {
@@ -497,6 +524,23 @@ pub(crate) fn restore(
             errors.join("; ")
         ))
     }
+}
+
+/// Splits the outcomes of file operations into the paths that were done (as shown) and the
+/// errors of those that failed, each in order.
+fn shown_paths(
+    results: impl Iterator<Item = Result<PathBuf, String>>,
+) -> (Vec<String>, Vec<String>) {
+    results.fold(
+        (Vec::new(), Vec::new()),
+        |(mut done, mut errors), result| {
+            match result {
+                Ok(full) => done.push(full.display().to_string()),
+                Err(error) => errors.push(error),
+            }
+            (done, errors)
+        },
+    )
 }
 
 /// A checkpoint's record, beside the session's journal.
@@ -515,9 +559,7 @@ struct Record {
 
 /// The paths whose entries differ between `before` and `after`, submodules aside.
 pub(crate) fn differing(before: &Files, after: &Files) -> Vec<String> {
-    let mut paths: BTreeSet<&String> = BTreeSet::new();
-    paths.extend(before.keys());
-    paths.extend(after.keys());
+    let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     paths
         .into_iter()
         .filter(|path| {
@@ -633,16 +675,17 @@ impl SessionCheckpoints {
 
     /// The repositories, and how many of the session's folders are in none.
     fn repositories_and_unwatched(&self) -> (Vec<PathBuf>, usize) {
-        let mut tops: Vec<PathBuf> = Vec::new();
-        let mut unwatched = 0;
-        for folder in &self.folders {
-            match safe_git::toplevel(folder) {
-                Some(top) if !tops.contains(&top) => tops.push(top),
-                Some(_) => {}
-                None => unwatched += 1,
-            }
-        }
-        (tops, unwatched)
+        self.folders.iter().fold(
+            (Vec::<PathBuf>::new(), 0),
+            |(mut tops, unwatched), folder| match safe_git::toplevel(folder) {
+                Some(top) if !tops.contains(&top) => {
+                    tops.push(top);
+                    (tops, unwatched)
+                }
+                Some(_) => (tops, unwatched),
+                None => (tops, unwatched + 1),
+            },
+        )
     }
 
     /// The files git would see in the working tree at `top`, with the session's hash cache.
@@ -727,22 +770,25 @@ impl SessionCheckpoints {
             "Imperium checkpoint {number} of session {}\n\n{headline}",
             self.session_id
         );
-        let mut repos = Vec::new();
-        for (index, snapshot) in snapshots.iter().enumerate() {
-            let commit = commit_tree(
-                &snapshot.top,
-                &snapshot.tree,
-                snapshot.parent.as_deref(),
-                &message,
-            )?;
-            let name = reference(&self.session_id, number, index);
-            run(command(&snapshot.top).args(["update-ref", &name, &commit]))?;
-            repos.push(CheckpointRepo {
-                root: snapshot.top.display().to_string(),
-                commit,
-                reference: name,
-            });
-        }
+        let repos = snapshots
+            .iter()
+            .enumerate()
+            .map(|(index, snapshot)| {
+                let commit = commit_tree(
+                    &snapshot.top,
+                    &snapshot.tree,
+                    snapshot.parent.as_deref(),
+                    &message,
+                )?;
+                let name = reference(&self.session_id, number, index);
+                run(command(&snapshot.top).args(["update-ref", &name, &commit]))?;
+                Ok(CheckpointRepo {
+                    root: snapshot.top.display().to_string(),
+                    commit,
+                    reference: name,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
         let conversation = kind == "turn";
         if let (true, Some(messages)) = (conversation, messages.as_deref()) {
@@ -779,10 +825,10 @@ impl SessionCheckpoints {
 
     /// Records the files as they are now as a `rewind` checkpoint.
     fn keep_now(&self, inner: &mut Inner, repos: &[PathBuf]) -> Result<SessionCheckpoint, String> {
-        let mut snapshots = Vec::new();
-        for top in repos {
-            snapshots.push(self.snapshot(inner, top)?);
-        }
+        let snapshots = repos
+            .iter()
+            .map(|top| self.snapshot(inner, top))
+            .collect::<Result<Vec<_>, _>>()?;
         let offset = std::fs::metadata(&self.journal).map_or(0, |meta| meta.len());
         let taken = Pending {
             prompt: String::new(),
@@ -821,10 +867,10 @@ impl SessionCheckpoints {
         let Some(checked) = check().map_err(not_merged)? else {
             return Ok(None);
         };
-        let mut snapshots = Vec::new();
-        for top in repos {
-            snapshots.push(self.snapshot(&mut inner, top).map_err(not_merged)?);
-        }
+        let snapshots = repos
+            .iter()
+            .map(|top| self.snapshot(&mut inner, top).map_err(not_merged))
+            .collect::<Result<Vec<_>, _>>()?;
         let before: Vec<(PathBuf, Files)> = snapshots
             .iter()
             .map(|snapshot| (snapshot.top.clone(), snapshot.files.clone()))
@@ -845,13 +891,15 @@ impl SessionCheckpoints {
             Err(error) => error,
         };
         // Put back what was written, with the lock still held, so nothing sees half a merge.
-        let mut failed = Vec::new();
-        for (top, files) in &before {
-            let cache = inner.caches.entry(top.clone()).or_default();
-            if let Err(restoring) = restore(top, files, cache) {
-                failed.push(format!("{}: {restoring}", top.display()));
-            }
-        }
+        let failed: Vec<String> = before
+            .iter()
+            .filter_map(|(top, files)| {
+                let cache = inner.caches.entry(top.clone()).or_default();
+                restore(top, files, cache)
+                    .err()
+                    .map(|restoring| format!("{}: {restoring}", top.display()))
+            })
+            .collect();
         if failed.is_empty() {
             Err(not_merged(format!(
                 "{error}; the files were put back as they were"
@@ -868,16 +916,47 @@ impl SessionCheckpoints {
 
     /// The files the session's turns changed from checkpoint `since` on, by repository root.
     pub(crate) fn touched_since(&self, since: u32) -> HashMap<String, BTreeSet<String>> {
-        let mut touched: HashMap<String, BTreeSet<String>> = HashMap::new();
-        for record in self.records() {
-            if record.checkpoint.number < since {
-                continue;
-            }
-            for (root, paths) in record.touched {
-                touched.entry(root).or_default().extend(paths);
-            }
+        self.records()
+            .into_iter()
+            .filter(|record| record.checkpoint.number >= since)
+            .flat_map(|record| record.touched)
+            .fold(
+                HashMap::<String, BTreeSet<String>>::new(),
+                |mut touched, (root, paths)| {
+                    touched.entry(root).or_default().extend(paths);
+                    touched
+                },
+            )
+    }
+
+    /// The file `path` (relative, `/`-separated) of the repository at `top` as the session's last
+    /// checkpoint that covers the repository held it: `None` when no checkpoint covers it,
+    /// `Some(None)` when the checkpoint has no such file (it is new since).
+    pub(crate) fn baseline_of(&self, top: &Path, path: &str) -> Option<Option<Vec<u8>>> {
+        let record = self.records().into_iter().rev().find(|record| {
+            record
+                .checkpoint
+                .repos
+                .iter()
+                .any(|repo| same_folder(&repo.root, top))
+        })?;
+        let repo = record
+            .checkpoint
+            .repos
+            .iter()
+            .find(|repo| same_folder(&repo.root, top))?;
+        let files = commit_files(top, &repo.commit).ok()?;
+        match files.get(path) {
+            Some(entry) => Some(blob(top, &entry.sha).ok()),
+            None => Some(None),
         }
-        touched
+    }
+
+    /// Whether a turn of the session that has ended changed `path` of the repository at `top`.
+    pub(crate) fn touched_in(&self, top: &Path, path: &str) -> bool {
+        self.touched_since(0)
+            .iter()
+            .any(|(root, paths)| same_folder(root, top) && paths.contains(path))
     }
 
     /// Puts the files back to checkpoint `record`, first keeping them as they are as a `rewind`
@@ -944,16 +1023,17 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
 
     fn before_turn(&self, prompt: &str) {
         let mut inner = self.lock();
-        let mut snapshots = Vec::new();
         let (tops, unwatched) = self.repositories_and_unwatched();
-        for top in tops {
-            match self.snapshot(&mut inner, &top) {
-                Ok(snapshot) => snapshots.push(snapshot),
+        let snapshots: Vec<Snapshot> = tops
+            .into_iter()
+            .filter_map(|top| match self.snapshot(&mut inner, &top) {
+                Ok(snapshot) => Some(snapshot),
                 Err(error) => {
                     tracing::warn!(session = %self.session_id, repo = %top.display(), %error, "could not checkpoint the repository");
+                    None
                 }
-            }
-        }
+            })
+            .collect();
         let begun = self
             .begun
             .lock()
@@ -1018,41 +1098,14 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
             unwatched,
             ..Default::default()
         };
-        for (top, before, mut cache) in recorded {
-            let options = Scan {
-                read_only: true,
-                deadline: Some(deadline),
-                before: Some(&before),
-                stop_after: limit,
-            };
-            let scanned = scan_files(&top, &mut cache, &options)
-                .map_err(|error| format!("the files could not be compared: {error}"))?;
-            scan.truncated |= scanned.truncated;
-            let mut paths: BTreeSet<&String> = scanned.files.keys().collect();
-            if !scanned.truncated {
-                paths.extend(before.keys());
-            }
-            for path in paths {
-                if !safe_relative(path) {
-                    continue;
-                }
-                let (was, now) = (before.get(path), scanned.files.get(path));
-                if was == now
-                    || was.is_some_and(|entry| entry.mode == "160000")
-                    || now.is_some_and(|entry| entry.mode == "160000")
-                {
-                    continue;
-                }
-                let large = scanned.large.contains(path);
-                scan.changes.push(imperium_engine::FileChange {
-                    path: top.join(path),
-                    before: was.map(|entry| entry.sha.clone()),
-                    after: now
-                        .map(|entry| entry.sha.clone())
-                        .filter(|sha| !sha.is_empty()),
-                    large,
-                });
-            }
+        // Each repository in turn; the first that cannot be compared ends the scan.
+        for compared in recorded
+            .into_iter()
+            .map(|(top, before, cache)| changed_files(&top, &before, cache, limit, deadline))
+        {
+            let (truncated, changes) = compared?;
+            scan.truncated |= truncated;
+            scan.changes.extend(changes);
         }
         Ok(scan)
     }
@@ -1070,21 +1123,24 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
         let Some(pending) = inner.pending.take() else {
             return;
         };
-        let mut touched = BTreeMap::new();
-        for snapshot in &pending.snapshots {
-            let cache = inner.caches.entry(snapshot.top.clone()).or_default();
-            match working_files(&snapshot.top, cache) {
-                Ok(files) => {
-                    let changed = differing(&snapshot.files, &files);
-                    if !changed.is_empty() {
-                        touched.insert(snapshot.top.display().to_string(), changed);
+        let touched: BTreeMap<String, Vec<String>> = pending
+            .snapshots
+            .iter()
+            .filter_map(|snapshot| {
+                let cache = inner.caches.entry(snapshot.top.clone()).or_default();
+                match working_files(&snapshot.top, cache) {
+                    Ok(files) => Some((
+                        snapshot.top.display().to_string(),
+                        differing(&snapshot.files, &files),
+                    ))
+                    .filter(|(_, changed)| !changed.is_empty()),
+                    Err(error) => {
+                        tracing::warn!(session = %self.session_id, %error, "could not list the repository's files after the turn");
+                        None
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(session = %self.session_id, %error, "could not list the repository's files after the turn");
-                }
-            }
-        }
+            })
+            .collect();
         if touched.is_empty() {
             return;
         }
@@ -1094,24 +1150,64 @@ impl imperium_engine::TurnCheckpoints for SessionCheckpoints {
     }
 }
 
+/// The files of the repository at `top` that differ from `before`, as the turn's changes, and
+/// whether the scan stopped early (`limit` changes were passed).
+fn changed_files(
+    top: &Path,
+    before: &Files,
+    mut cache: HashCache,
+    limit: usize,
+    deadline: std::time::Instant,
+) -> Result<(bool, Vec<imperium_engine::FileChange>), String> {
+    let options = Scan {
+        read_only: true,
+        deadline: Some(deadline),
+        before: Some(before),
+        stop_after: limit,
+    };
+    let scanned = scan_files(top, &mut cache, &options)
+        .map_err(|error| format!("the files could not be compared: {error}"))?;
+    let mut paths: BTreeSet<&String> = scanned.files.keys().collect();
+    if !scanned.truncated {
+        paths.extend(before.keys());
+    }
+    let changes = paths
+        .into_iter()
+        .filter(|path| safe_relative(path))
+        .filter_map(|path| {
+            let (was, now) = (before.get(path), scanned.files.get(path));
+            let unchanged = was == now
+                || was.is_some_and(|entry| entry.mode == "160000")
+                || now.is_some_and(|entry| entry.mode == "160000");
+            (!unchanged).then(|| imperium_engine::FileChange {
+                path: top.join(path),
+                before: was.map(|entry| entry.sha.clone()),
+                after: now
+                    .map(|entry| entry.sha.clone())
+                    .filter(|sha| !sha.is_empty()),
+                large: scanned.large.contains(path),
+            })
+        })
+        .collect();
+    Ok((scanned.truncated, changes))
+}
+
 /// Deletes a session's checkpoints: their refs in each repository and their records.
 pub(crate) fn forget(data_dir: &Path, session_id: &str) {
     let dir = records_dir(data_dir, session_id);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
-    let mut repos: BTreeSet<String> = BTreeSet::new();
-    for entry in entries.flatten() {
-        let Some(record) = std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|text| serde_json::from_str::<Record>(&text).ok())
-        else {
-            continue;
-        };
-        for repo in record.checkpoint.repos {
-            repos.insert(repo.root);
-        }
-    }
+    let repos: BTreeSet<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            std::fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| serde_json::from_str::<Record>(&text).ok())
+        })
+        .flat_map(|record| record.checkpoint.repos)
+        .map(|repo| repo.root)
+        .collect();
     let prefix = format!("{REF_PREFIX}/{session_id}/");
     // The review's bases: `refs/imperium/review/<session>` and `<session>-<k>`.
     let review = format!("{}/{session_id}", crate::review::REF_PREFIX);
@@ -1702,5 +1798,45 @@ mod tests {
         let (_, id) = git(&top, &["hash-object", &secret]);
         let (stored, _) = git(&top, &["cat-file", "-e", &id]);
         assert!(!stored, "the outside file was not stored");
+    }
+
+    #[test]
+    fn nul_records_skip_empty_and_non_utf8_records() {
+        let out = b"a\0\0b c\0\xff\xfe\0d";
+        assert_eq!(nul_records(out).collect::<Vec<_>>(), ["a", "b c", "d"]);
+    }
+
+    #[test]
+    fn file_outcomes_are_split_into_paths_and_errors_in_order() {
+        let results = vec![
+            Ok(PathBuf::from("one")),
+            Err("first".to_string()),
+            Ok(PathBuf::from("two")),
+            Err("second".to_string()),
+        ];
+        let (done, errors) = shown_paths(results.into_iter());
+        assert_eq!(done, ["one", "two"]);
+        assert_eq!(errors, ["first", "second"]);
+    }
+
+    #[test]
+    fn differing_lists_each_changed_path_once_and_skips_submodules() {
+        let entry = |mode: &str, sha: &str| Entry {
+            mode: mode.into(),
+            sha: sha.into(),
+        };
+        let before = Files::from([
+            ("same".to_string(), entry("100644", "1")),
+            ("edited".to_string(), entry("100644", "1")),
+            ("gone".to_string(), entry("100644", "1")),
+            ("module".to_string(), entry("160000", "1")),
+        ]);
+        let after = Files::from([
+            ("same".to_string(), entry("100644", "1")),
+            ("edited".to_string(), entry("100644", "2")),
+            ("new".to_string(), entry("100644", "3")),
+            ("module".to_string(), entry("160000", "2")),
+        ]);
+        assert_eq!(differing(&before, &after), ["edited", "gone", "new"]);
     }
 }

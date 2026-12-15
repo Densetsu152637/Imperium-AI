@@ -54,6 +54,13 @@ pub struct AgentDef {
     /// A model id or spec, or `inherit` (the delegating agent's model); `None`: the delegation's
     /// ordinary routing.
     pub model: Option<String>,
+    /// Skills the agent starts with, as the file lists them under `skills` (a full name such as
+    /// `doctrine:coding`, or a bare one). The engine loads each through the skill loader when
+    /// the agent starts, so its text is in the agent's first request.
+    pub skills: Vec<String>,
+    /// The namespace of a pack's agents (the pack's `skills_prefix`): the agent is
+    /// `<namespace>:<name>`. `None` for every other source, whose agents are bare.
+    pub namespace: Option<String>,
     /// The agent's instructions: the file's body.
     pub prompt: String,
     /// `harness`: the loop the agent runs, `native` or `ratio:<package>` (a harness profile,
@@ -68,11 +75,62 @@ pub struct AgentDef {
     pub path: PathBuf,
 }
 
+impl AgentDef {
+    /// `<namespace>:<name>` for a pack's agent, else the bare name.
+    pub fn full_name(&self) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{namespace}:{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+impl AgentDef {
+    /// Appends the text of each skill the file lists to the agent's instructions, loaded with
+    /// `load` (the skill loader: a skill's name to its text), so the agent starts with them. A
+    /// skill that cannot be loaded is left out and reported in the returned notes.
+    pub fn preload_skills(&mut self, load: &dyn Fn(&str) -> Result<String, String>) -> Vec<String> {
+        let mut notes = Vec::new();
+        for skill in self.skills.clone() {
+            match load(&skill) {
+                Ok(text) => self
+                    .prompt
+                    .push_str(&format!("
+
+## Preloaded skill: {skill}
+
+{text}")),
+                Err(error) => notes.push(format!(
+                    "the agent {}: the skill {skill} could not be preloaded ({error}), so it was                      left out",
+                    self.full_name()
+                )),
+            }
+        }
+        notes
+    }
+}
+
+/// The agent `name` names among `agents`: the full name first (so a user's `critic` and a
+/// pack's `doctrine:critic` are each reached by their own), then a bare name that exactly one
+/// agent has. A bare name several namespaced agents share finds none: use a full name.
+pub fn find<'a>(agents: &'a [AgentDef], name: &str) -> Option<&'a AgentDef> {
+    if let Some(agent) = agents.iter().find(|agent| agent.full_name() == name) {
+        return Some(agent);
+    }
+    let mut bare = agents.iter().filter(|agent| agent.name == name);
+    match (bare.next(), bare.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 /// An `agents/` folder to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentFolder {
     pub dir: PathBuf,
     pub origin: String,
+    /// The namespace of its agents (a pack's `skills_prefix`).
+    pub namespace: Option<String>,
 }
 
 impl AgentFolder {
@@ -80,6 +138,20 @@ impl AgentFolder {
         AgentFolder {
             dir,
             origin: origin.into(),
+            namespace: None,
+        }
+    }
+
+    /// A pack's `agents/` folder (origin `pack:<name>`): its agents are `<prefix>:<name>` when
+    /// the pack has a prefix, as its skills are.
+    pub fn pack(dir: PathBuf, pack_name: &str, prefix: Option<&str>) -> Self {
+        AgentFolder {
+            dir,
+            origin: format!("pack:{pack_name}"),
+            namespace: prefix
+                .map(str::trim)
+                .filter(|prefix| !prefix.is_empty())
+                .map(str::to_string),
         }
     }
 }
@@ -96,35 +168,36 @@ enum Value {
 /// The fields of a front matter, in file order.
 type Fields = Vec<(String, Value)>;
 
-/// Reads agent files from `folders`, lowest precedence first: an agent of the same name in a
-/// later folder replaces an earlier one. Returns the agents by name, and what to tell the user
+/// Reads agent files from `folders`, lowest precedence first: an agent of the same full name in
+/// a later folder replaces an earlier one. Returns the agents by name, and what to tell the user
 /// (a file that could not be used, and the keys it has that are ignored).
 pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
     let mut agents: BTreeMap<String, AgentDef> = BTreeMap::new();
     let mut notices = Vec::new();
     for folder in folders {
-        let mut files = Vec::new();
-        collect_files(&folder.dir, 0, &mut files);
+        let mut files = collect_files(&folder.dir, 0);
         files.sort();
         // Names seen in this folder, so two files of one source do not silently shadow.
         let mut here: BTreeMap<String, PathBuf> = BTreeMap::new();
         for file in files {
             let (agent, mut found) = read_file(&file, &folder.origin);
             notices.append(&mut found);
-            let Some(agent) = agent else {
+            let Some(mut agent) = agent else {
                 continue;
             };
-            if let Some(first) = here.get(&agent.name) {
+            agent.namespace = folder.namespace.clone();
+            let full = agent.full_name();
+            if let Some(first) = here.get(&full) {
                 notices.push(format!(
                     "{}: the agent {} is already defined by {}, so this file was ignored",
                     file.display(),
-                    agent.name,
+                    full,
                     first.display()
                 ));
                 continue;
             }
-            here.insert(agent.name.clone(), file);
-            agents.insert(agent.name.clone(), agent);
+            here.insert(full.clone(), file);
+            agents.insert(full, agent);
         }
     }
     (agents.into_values().collect(), notices)
@@ -132,28 +205,33 @@ pub fn discover(folders: &[AgentFolder]) -> (Vec<AgentDef>, Vec<String>) {
 
 /// How many Markdown files a folder holds (what an untrusted project would have offered).
 pub fn count_files(dir: &Path) -> usize {
-    let mut files = Vec::new();
-    collect_files(dir, 0, &mut files);
-    files.len()
+    collect_files(dir, 0).len()
 }
 
-fn collect_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+/// The Markdown files in `dir` and in its sub-folders down to [`MAX_DEPTH`], in directory order.
+fn collect_files(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Vec::new();
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            if depth < MAX_DEPTH {
-                collect_files(&path, depth + 1, out);
-            }
-        } else if path.extension().is_some_and(|extension| extension == "md") {
-            out.push(path);
-        }
-    }
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let kind = entry.file_type().ok()?;
+            Some(if kind.is_dir() {
+                if depth < MAX_DEPTH {
+                    collect_files(&path, depth + 1)
+                } else {
+                    Vec::new()
+                }
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                vec![path]
+            } else {
+                Vec::new()
+            })
+        })
+        .flatten()
+        .collect()
 }
 
 fn read_file(path: &Path, origin: &str) -> (Option<AgentDef>, Vec<String>) {
@@ -192,13 +270,15 @@ fn read_file(path: &Path, origin: &str) -> (Option<AgentDef>, Vec<String>) {
     }
     match parse(&text, origin, path) {
         Ok((agent, ignored)) => {
-            let mut notices = Vec::new();
-            if !ignored.is_empty() {
-                notices.push(format!(
-                    "{shown}: ignored the unsupported front matter key(s) {}",
-                    ignored.join(", ")
-                ));
-            }
+            let notices = (!ignored.is_empty())
+                .then(|| {
+                    format!(
+                        "{shown}: ignored the unsupported front matter key(s) {}",
+                        ignored.join(", ")
+                    )
+                })
+                .into_iter()
+                .collect();
             (Some(agent), notices)
         }
         Err(error) => (None, vec![format!("{shown}: {error}, so it was skipped")]),
@@ -231,6 +311,7 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
     let mut description = None;
     let mut tools = None;
     let mut model = None;
+    let mut skills = Vec::new();
     let mut harness = None;
     let mut harness_settings = BTreeMap::new();
     for (key, value) in fields {
@@ -238,23 +319,21 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
             "name" => name = Some(scalar(&key, value)?),
             "description" => description = Some(scalar(&key, value)?),
             "model" => model = Some(scalar(&key, value)?),
+            // A repeated `skills` key adds to the earlier items (the YAML reader already folds
+            // repeats, so this holds one value).
+            "skills" => {
+                let listed = list_field("skills", value)?;
+                // Fold so duplicates within `listed` are dropped too, as the old loop did.
+                skills = listed.into_iter().fold(skills, |mut acc, item| {
+                    if !acc.contains(&item) {
+                        acc.push(item);
+                    }
+                    acc
+                });
+            }
             "harness" => harness = Some(harness_field(scalar(&key, value)?)?),
             "harness_settings" => harness_settings = settings_field(value)?,
-            "tools" => {
-                let items: Vec<String> = match value {
-                    Value::Text(text) => text.split(',').map(str::to_string).collect(),
-                    Value::List(items) => items,
-                    Value::Map(_) => return Err("tools must be text or a list".into()),
-                };
-                let mut listed: Vec<String> = Vec::new();
-                for item in items {
-                    let item = item.trim().to_string();
-                    if !item.is_empty() && !listed.contains(&item) {
-                        listed.push(item);
-                    }
-                }
-                tools = Some(listed);
-            }
+            "tools" => tools = Some(list_field("tools", value)?),
             _ => ignored.push(key.clone()),
         }
     }
@@ -285,6 +364,8 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
         no_tools: tools.as_ref().is_some_and(Vec::is_empty),
         tools: tools.filter(|tools| !tools.is_empty()),
         model,
+        skills,
+        namespace: None,
         prompt,
         harness,
         harness_settings,
@@ -292,6 +373,26 @@ pub fn parse(text: &str, origin: &str, path: &Path) -> Result<(AgentDef, Vec<Str
         path: path.to_path_buf(),
     };
     Ok((agent, ignored))
+}
+
+/// The items of a `skills` or `tools` value (comma-separated text or a list): trimmed, without
+/// blanks, each kept once in first-seen order.
+fn list_field(key: &str, value: Value) -> Result<Vec<String>, String> {
+    let items: Vec<String> = match value {
+        Value::Text(text) => text.split(',').map(str::to_string).collect(),
+        Value::List(items) => items,
+        Value::Map(_) => return Err(format!("{key} must be text or a list")),
+    };
+    Ok(items
+        .into_iter()
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .fold(Vec::new(), |mut listed, item| {
+            if !listed.contains(&item) {
+                listed.push(item);
+            }
+            listed
+        }))
 }
 
 fn scalar(key: &str, value: Value) -> Result<String, String> {
@@ -356,6 +457,8 @@ pub fn builtin_profiles(packages: &[&str]) -> Vec<AgentDef> {
             tools: None,
             no_tools: false,
             model: None,
+            skills: Vec::new(),
+            namespace: None,
             prompt: String::new(),
             harness: Some(format!("ratio:user:{name}")),
             harness_settings: BTreeMap::new(),
@@ -413,24 +516,24 @@ pub fn resolve_tool<'a>(name: &str, offered: &'a [String]) -> Vec<&'a str> {
 
 /// The lines of the root's index: name, description (the first line, shortened) and source.
 pub(crate) fn index_lines(agents: &[AgentDef]) -> String {
-    let mut text = String::new();
-    for agent in agents.iter().take(INDEX_LIMIT) {
+    let listed = agents.iter().take(INDEX_LIMIT).map(|agent| {
         let first = agent
             .description
             .lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
             .unwrap_or_default();
-        let mut shown: String = first.chars().take(INDEX_CHARS).collect();
-        if first.chars().count() > INDEX_CHARS {
-            shown.push_str("...");
-        }
-        text.push_str(&format!("- {}: {shown}\n", agent.name));
-    }
-    if agents.len() > INDEX_LIMIT {
-        text.push_str(&format!("- ... and {} more\n", agents.len() - INDEX_LIMIT));
-    }
-    text
+        let shown: String = first.chars().take(INDEX_CHARS).collect();
+        let dots = if first.chars().count() > INDEX_CHARS {
+            "..."
+        } else {
+            ""
+        };
+        format!("- {}: {shown}{dots}\n", agent.full_name())
+    });
+    let more = (agents.len() > INDEX_LIMIT)
+        .then(|| format!("- ... and {} more\n", agents.len() - INDEX_LIMIT));
+    listed.chain(more).collect()
 }
 
 // ---- Front matter: the YAML subset agent files use ----
@@ -623,20 +726,20 @@ fn block_scalar(lines: &[&str], index: &mut usize, folded: bool) -> String {
         .map(|line| line.get(indent..).unwrap_or("").trim_end())
         .collect();
     let text = if folded {
-        let mut out = String::new();
-        let mut break_pending = false;
-        for line in &dedented {
-            if line.is_empty() {
-                break_pending = true;
-                continue;
-            }
-            if !out.is_empty() {
-                out.push(if break_pending { '\n' } else { ' ' });
-            }
-            break_pending = false;
-            out.push_str(line);
-        }
-        out
+        // Folded: lines join with a space, a blank line between them becomes a newline.
+        dedented
+            .iter()
+            .fold((String::new(), false), |(mut out, break_pending), line| {
+                if line.is_empty() {
+                    return (out, true);
+                }
+                if !out.is_empty() {
+                    out.push(if break_pending { '\n' } else { ' ' });
+                }
+                out.push_str(line);
+                (out, false)
+            })
+            .0
     } else {
         dedented.join("\n")
     };
@@ -876,13 +979,15 @@ mod tests {
     #[test]
     fn unknown_keys_are_ignored_and_reported() {
         let (agent, ignored) = parse(
-            "---\nname: a\ndescription: d\ncolor: blue\nskills:\n  - x\n---\nBody",
+            "---\nname: a\ndescription: d\ncolor: blue\nhooks:\n  - x\nskills:\n  - x\n---\nBody",
             "user",
             Path::new("a.md"),
         )
         .unwrap();
         assert_eq!(agent.name, "a");
-        assert_eq!(ignored, vec!["color".to_string(), "skills".to_string()]);
+        // `skills` is honoured (preloaded at start), so it is not among the ignored keys.
+        assert_eq!(ignored, vec!["color".to_string(), "hooks".to_string()]);
+        assert_eq!(agent.skills, ["x"]);
     }
 
     #[test]
@@ -1064,5 +1169,60 @@ mod tests {
         assert!(text.contains("...") && !text.contains("second line"));
         assert!(!text.contains("SECRET"));
         assert_eq!(text.lines().count(), 1);
+    }
+
+    #[test]
+    fn a_list_field_is_trimmed_without_blanks_and_without_repeats() {
+        let text = Value::Text(" read_file, grep ,, read_file ,grep".into());
+        assert_eq!(list_field("tools", text).unwrap(), ["read_file", "grep"]);
+        let list = Value::List(vec!["a".into(), " ".into(), "b".into(), "a".into()]);
+        assert_eq!(list_field("skills", list).unwrap(), ["a", "b"]);
+        let table = Value::Map(vec![("k".into(), "v".into())]);
+        assert_eq!(
+            list_field("skills", table).unwrap_err(),
+            "skills must be text or a list"
+        );
+    }
+
+    #[test]
+    fn the_index_shortens_a_long_description_and_counts_the_agents_it_leaves_out() {
+        let agent = |name: String, description: String| AgentDef {
+            name,
+            description,
+            tools: None,
+            no_tools: false,
+            model: None,
+            skills: Vec::new(),
+            namespace: None,
+            prompt: "p".into(),
+            harness: None,
+            harness_settings: BTreeMap::new(),
+            origin: "user".into(),
+            path: PathBuf::new(),
+        };
+        let long = "x".repeat(INDEX_CHARS + 5);
+        let agents: Vec<AgentDef> = (0..INDEX_LIMIT + 2)
+            .map(|n| agent(format!("a{n}"), format!("\n  {long}\nsecond line")))
+            .collect();
+        let text = index_lines(&agents);
+        let expected_first = format!("- a0: {}...", "x".repeat(INDEX_CHARS));
+        assert_eq!(text.lines().next(), Some(expected_first.as_str()));
+        assert_eq!(text.lines().count(), INDEX_LIMIT + 1);
+        assert_eq!(text.lines().last(), Some("- ... and 2 more"));
+    }
+
+    #[test]
+    fn markdown_files_are_collected_down_to_the_depth_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut deep = dir.path().to_path_buf();
+        for level in 0..=MAX_DEPTH + 1 {
+            deep = deep.join(format!("d{level}"));
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("a.md"), "x").unwrap();
+        }
+        std::fs::write(dir.path().join("note.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("top.md"), "x").unwrap();
+        // The top folder's file, and the `a.md` of each of the MAX_DEPTH folders below it.
+        assert_eq!(count_files(dir.path()), 1 + MAX_DEPTH);
     }
 }

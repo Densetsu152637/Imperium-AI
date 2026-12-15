@@ -190,7 +190,7 @@ test("the persisted global layout forgets the panel everywhere: columns, closed,
   assert.ok(columns.every((column) => !column.panels.includes("local-models")));
   // A layout that never had it is left alone (and not written back).
   assert.equal(layoutWithoutRemoved({ ...next }), null);
-  assert.match(src("layout/state.ts"), /layoutWithoutRemoved\(layout\)/);
+  assert.match(src("layout/state.ts"), /layoutWithoutRemoved\(fresh\)/);
 });
 
 test("an imported preset that places the panel opens without it", () => {

@@ -1,0 +1,28 @@
+/* A detached panel's window: the panel fills it under its own header (layout/PanelWindow.tsx). */
+.app-panel .panel-window {
+  background: var(--bg);
+}
+
+.app-panel .panel-window > .panel-header {
+  position: static;
+  width: auto;
+  height: var(--panel-header-h);
+  padding: 0 var(--sp-3);
+  overflow: visible;
+  clip-path: none;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.panel-pin[aria-pressed="true"] {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.panel-pin[aria-pressed="true"] .lucide {
+  fill: currentColor;
+}
+
+.settings-row-note.error {
+  color: var(--danger);
+}

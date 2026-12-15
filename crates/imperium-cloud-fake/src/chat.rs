@@ -6,18 +6,18 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use imperium_cloud_api::catalogue::{Capabilities, ModelEntry, ModelList, Pricing, RoutePolicy};
-use imperium_cloud_api::chat::{
+use imperium_cloud_client::catalogue::{Capabilities, ModelEntry, ModelList, Pricing, RoutePolicy};
+use imperium_cloud_client::chat::{
     ChatChunk, ChatRequest, ChatResponse, Choice, ChunkChoice, CompletionTokensDetails, Content,
     Delta, FinishReason, FunctionCall, FunctionDelta, Message, PromptTokensDetails, Role, ToolCall,
     ToolCallDelta, ToolChoice, ToolChoiceMode, ToolType, Usage,
 };
-use imperium_cloud_api::currency::Currency;
-use imperium_cloud_api::error::{CapKind, Charge, ErrorBody, ErrorCode};
-use imperium_cloud_api::key::ApiKey;
-use imperium_cloud_api::policy::{DATA_POLICY_HEADER, DataPolicy, REQUEST_ID_HEADER, RequestId};
-use imperium_cloud_api::scenario::Scenario;
-use imperium_cloud_api::sse::{DONE_EVENT, encode_event};
+use imperium_cloud_client::currency::Currency;
+use imperium_cloud_client::error::{CapKind, Charge, ErrorBody, ErrorCode};
+use imperium_cloud_client::key::ApiKey;
+use imperium_cloud_client::policy::{DATA_POLICY_HEADER, DataPolicy, REQUEST_ID_HEADER, RequestId};
+use imperium_cloud_client::scenario::Scenario;
+use imperium_cloud_client::sse::{DONE_EVENT, encode_event};
 
 use crate::util::{api_error, json_response, unix_now};
 use crate::world::{
