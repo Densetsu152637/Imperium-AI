@@ -538,7 +538,7 @@ and the last third kept past it), a traceback of at most 2,000 characters when t
 failed, and a summary line ("(12 tool calls: read_file ×10, grep ×2; 1 failed: grep, #7)") go back
 to the model. `eval` and `exec` are refused before the program starts.
 
-**Every call is a real call.** The driver (`agent/script.rs`) builds each call of the program
+**Every call is a real call.** The driver (`agent/script/run.rs`) builds each call of the program
 into an ordinary tool call with the id `<program call id>:<n>` and runs it through the same path
 as a direct call, so the fork, launcher, named-agent, profile and universe refusals, `tool.before`
 and `tool.after` hooks (a hook on `run_script` gates the program as a whole; the calls it makes
