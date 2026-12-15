@@ -4,14 +4,17 @@
 //! followed, Windows' `\\?\` prefix dropped), but a pattern is written by a person, who may name
 //! the same folder another way: `C:/Users/RUNNER~1/...`, a junction, or `/tmp` on macOS (a link
 //! to `/private/tmp`). Compared only as written, such a deny rule would never match and the call
-//! would go through. So the folder a pattern starts with (the part before its first glob
-//! character) is resolved on disk too, and:
+//! would go through. So for a deny or ask rule the folder a pattern starts with (the part
+//! before its first glob character) is resolved on disk too, and the rule matches when either
+//! spelling matches; when the folder cannot be resolved it still matches as written, so it
+//! fails closed.
 //!
-//! - a deny or ask rule matches when either spelling matches, and still matches as written when
-//!   its folder cannot be resolved, so it fails closed;
-//! - an allow rule matches only its resolved spelling, so a spelling that names some other
-//!   place on disk never allows more than the place it resolves to. It is compared as written
-//!   only when nothing of its folder exists to resolve.
+//! An allow rule is never resolved: it matches only as written (a `\\?\` prefix aside). Its
+//! folder is resolved at every match, so resolving it would let anyone who can replace that
+//! folder (or a parent) with a link redirect the allow anywhere. An allow written through a
+//! link therefore matches nothing, and the call asks.
+//!
+//! A link inside the glob part of a deny pattern (`C:/a/*/link/**`) is not resolved.
 
 use std::path::{Component, Path};
 
@@ -31,17 +34,29 @@ pub(super) fn rule_path_matches(
     if !is_absolute_pattern(written) {
         return path_matches(written, absolute, relative);
     }
-    let resolved = resolved_spellings(written);
-    let resolved_hit = resolved
+    let plain = without_verbatim(written);
+    let as_written =
+        path_matches(written, absolute, relative) || path_matches(&plain, absolute, None);
+    if as_written || rule.action == RuleAction::Allow {
+        return as_written;
+    }
+    resolved_spellings(&plain)
         .iter()
-        .any(|pattern| path_matches(pattern, absolute, None));
-    match rule.action {
-        RuleAction::Allow if !resolved.is_empty() => resolved_hit,
-        _ => resolved_hit || path_matches(written, absolute, relative),
+        .any(|pattern| path_matches(pattern, absolute, None))
+}
+
+/// `path` (with `/` separators) without Windows' verbatim prefix: `//?/C:/x` becomes `C:/x` and
+/// `//?/UNC/server/share` becomes `//server/share`. Other paths are returned unchanged.
+fn without_verbatim(path: &str) -> String {
+    match path.strip_prefix("//?/") {
+        Some(unc) if unc.starts_with("UNC/") => format!("//{}", &unc["UNC/".len()..]),
+        Some(local) => local.to_string(),
+        None => path.to_string(),
     }
 }
 
-/// The resolved spellings of an absolute `pattern` (home expanded, `/` separators): its literal
+/// The resolved spellings of an absolute `pattern` (home expanded, `/` separators, no verbatim
+/// prefix): its literal
 /// folder resolved on disk, with the rest of the pattern after it. The folder is the part
 /// before the first glob character, cut back to a whole segment (the whole pattern when it has
 /// no glob). When that folder does not exist, its nearest existing parent is resolved and the
@@ -60,12 +75,11 @@ fn resolved_spellings(pattern: &str) -> Vec<String> {
         return Vec::new();
     };
     let shown = real.display().to_string().replace('\\', "/");
-    let spellings = match shown.strip_prefix("//?/") {
-        Some(unc) if unc.starts_with("UNC/") => {
-            vec![format!("//{}", &unc["UNC/".len()..]), shown.clone()]
-        }
-        Some(local) => vec![local.to_string()],
-        None => vec![shown],
+    let plain = without_verbatim(&shown);
+    let spellings = if shown.starts_with("//?/UNC/") {
+        vec![plain, shown]
+    } else {
+        vec![plain]
     };
     spellings
         .into_iter()
@@ -195,13 +209,43 @@ mod tests {
     }
 
     #[test]
-    fn an_allow_written_through_a_link_allows_only_where_it_resolves() {
+    fn an_allow_written_through_a_link_allows_nothing() {
         let (_dir, real, other, link) = layout();
         let allow = rule(&format!("{}/**", written(&link)), RuleAction::Allow);
-        assert!(rule_path_matches(&allow, &target(&real.join("a")), None));
+        // Targets are resolved, so an allow written through a link matches none: the call asks.
+        assert!(!rule_path_matches(&allow, &target(&link.join("a")), None));
+        assert!(!rule_path_matches(&allow, &target(&real.join("a")), None));
         assert!(!rule_path_matches(&allow, &target(&other.join("a")), None));
-        // The link's own spelling is not a resolved path, so the allow does not match it.
-        assert!(!rule_path_matches(&allow, &written(&link.join("a")), None));
+        // Written resolved, it allows its folder.
+        let allow = rule(&format!("{}/**", target(&real)), RuleAction::Allow);
+        assert!(rule_path_matches(&allow, &target(&link.join("a")), None));
+    }
+
+    #[test]
+    fn an_allowed_folder_relinked_elsewhere_allows_nothing_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let (allowed, elsewhere) = (dir.path().join("allowed"), dir.path().join("elsewhere"));
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(elsewhere.join("secret")).unwrap();
+        let allow = rule(&format!("{}/**", target(&allowed)), RuleAction::Allow);
+        // The folder is replaced by a link after the rule was written.
+        std::fs::remove_dir(&allowed).unwrap();
+        link_folder(&elsewhere, &allowed);
+        for path in [allowed.join("secret"), elsewhere.join("secret")] {
+            assert!(!rule_path_matches(&allow, &target(&path), None), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_verbatim_prefix_is_dropped_before_matching() {
+        assert_eq!(without_verbatim("//?/C:/x/**"), "C:/x/**");
+        assert_eq!(without_verbatim("//?/UNC/srv/share/x"), "//srv/share/x");
+        assert_eq!(without_verbatim("/tmp/x"), "/tmp/x");
+        let (_dir, real, _other, link) = layout();
+        let deny = rule(&format!(r"\\?\{}\**", link.display()), RuleAction::Deny);
+        assert!(rule_path_matches(&deny, &target(&real.join("a")), None));
+        let allow = rule(&format!(r"\\?\{}\**", target(&real)), RuleAction::Allow);
+        assert!(rule_path_matches(&allow, &target(&real.join("a")), None));
     }
 
     #[test]

@@ -147,6 +147,16 @@ fn path_pattern(path: &std::path::Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+/// `path` resolved (links and short names followed, no `\\?\` prefix), as an allow rule must
+/// name a folder: allow rules match only as written.
+fn resolved_pattern(path: &std::path::Path) -> String {
+    let shown = path.canonicalize().unwrap().display().to_string();
+    let shown = shown
+        .strip_prefix(r"\\?\")
+        .map_or(shown.clone(), str::to_string);
+    shown.replace('\\', "/")
+}
+
 async fn eventually(mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
         if done() {
@@ -208,8 +218,19 @@ async fn only_a_rule_that_names_the_tool_lets_a_folder_in_unasked() {
         .approvals()
         .respond(asked["approval_id"].as_u64().unwrap(), false);
 
+    // An allow written through a link (the temporary folder may be one) matches nothing.
+    if !path_pattern(allowed.path()).eq_ignore_ascii_case(&resolved_pattern(allowed.path())) {
+        fx.rules(json!([{"tool": "environment_add_folder",
+                         "pattern": path_pattern(allowed.path()), "action": "allow"}]))
+            .await;
+        let asked = fx.request_folder(allowed.path(), 0).await.unwrap();
+        assert_eq!(asked["status"], "pending", "{asked}");
+        fx.state
+            .approvals()
+            .respond(asked["approval_id"].as_u64().unwrap(), false);
+    }
     fx.rules(json!([{"tool": "environment_add_folder",
-                     "pattern": path_pattern(allowed.path()), "action": "allow"}]))
+                     "pattern": resolved_pattern(allowed.path()), "action": "allow"}]))
         .await;
     let added = fx.request_folder(allowed.path(), 0).await.unwrap();
     assert_eq!(added["status"], "applied", "{added}");
