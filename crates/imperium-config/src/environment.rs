@@ -763,6 +763,10 @@ impl EnvironmentConfig {
                     "plugin marketplaces come only from your own config: a repository would \
                      choose what you browse and install from"
                 }
+                "escalation" => {
+                    "a repository cannot bind or change escalation (a takeover of a task that keeps \
+                     being rejected): only your own config.toml binds it"
+                }
                 "schedules" | "projects" => {
                     "schedules and project agents are attached to an environment from your own \
                      config"

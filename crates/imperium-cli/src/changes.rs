@@ -5,7 +5,7 @@ use imperium_protocol::methods::{
     ConfigChange, ConfigChanges, ConfigChangesParams, ConfigUndo, ConfigUndoParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 pub fn list() -> anyhow::Result<()> {
     block_on(async {
