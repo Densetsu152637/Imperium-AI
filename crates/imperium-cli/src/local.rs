@@ -18,7 +18,7 @@ use imperium_protocol::methods::{
     RuntimeStatusResult, RuntimeUpdate, RuntimeUpdateCheck, RuntimeUpdateParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// `path` made absolute against the current folder, as the daemon needs.
 fn absolute(path: &Path) -> anyhow::Result<String> {

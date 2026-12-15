@@ -1,5 +1,5 @@
 // Messages waiting for the agent while it works, and what each can still do. Pure, so the rules
-// are tested without a window (test/queue.test.ts); SessionPanel draws them and App.tsx sends
+// are tested without a window (test/queue.test.ts); SessionPanel draws them and app/sessions/messaging.ts sends
 // the changes as `session.queue`. Every window (detached panels too) follows `queue_changed`,
 // so a change made in one shows in all.
 

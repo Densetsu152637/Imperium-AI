@@ -127,7 +127,10 @@ pub static SETTINGS: &[SettingDef] = &[
     def("daemon.port", "Port", Integer, "Port of the local WebSocket listener; 0 picks a free port at each start."),
     def("daemon.server", "Server mode", Bool, "Run as a server: plugin approvals, turning auto-merge on, trust and prompt grants of mods, and the container tier are refused, and clients are told. The server image sets it through IMPERIUM_DAEMON__SERVER, which config.toml cannot override."),
     def("daemon.socket", "Local socket", Bool, "Also listen on a local socket only your user can open (a Unix domain socket, or a Windows named pipe), speaking the same protocol with the same token, which the `imperium` command needs for evaluation runs and the desktop app for plugin approvals, and which an SSH forward can reach. On by default."),
-    def("agents.max_steps", "Steps per turn", Integer, "Model calls an agent may make in one turn before it stops."),
+    def("agents.max_steps", "Steps per turn", Integer, "Model calls an agent may make in one turn before it stops; 0 (the default) is no cap. Token, cost and time budgets and the loop guard still end a turn."),
+    def("agents.loop_detection", "Loop detection", Bool, "Watch each turn for an agent going round in circles (the same call with the same result, a cycle of 2 to 4 calls, or the same reply with no new tool result). The first detection tells the agent to change approach and shows a notice; a second in the same turn ends the turn (needs attention)."),
+    def("agents.loop_repeat_limit", "Loop repeat limit", Integer, "How many times the same call with the same result, a cycle, or a reply must repeat to count as a loop (at least 2)."),
+    def("agents.loop_window", "Loop window", Integer, "How many recent calls the same-call check looks at."),
     def("agents.resume_days", "Resume sessions (days)", Integer, "Sessions active within this many days continue after the daemon restarts."),
     live(def("sessions.worktree_dir", "Worktree folder", PathKind, "Deprecated: use worktrees.location. Where sessions started in a git worktree put it, as <folder>/<repo>/<branch>; an absolute folder without { or }. Only the user changes it, as with worktrees.*. Empty: inside the repository, in .worktrees/<branch> (excluded from git). While worktrees.location is in-repo, a folder set here still applies, as worktrees.location = custom with this layout; with any other worktrees.location it has no effect and the config warnings say so. Settings → Worktrees moves it there (Move to Worktrees settings, which rewrites only your config.toml); the settings window no longer shows it.")),
     live(choice("worktrees.mode", "Worktrees for new sessions (default)", &["off", "on-request", "per-session"], "When sessions start on a git worktree: off (a request for one shares the folders instead, with a warning in the session.create result; writer subagents share the session's folders too), on-request (a session asks with worktree: true, and a writer subagent with access: write; today's behaviour), or per-session (every new session in a git environment starts on one unless it asks not to). A session's writers keep the worktree settings it started with: a change reaches them from the next session.")),
@@ -157,6 +160,9 @@ pub static SETTINGS: &[SettingDef] = &[
     def("routing.long_context_tokens", "Long context (tokens)", Integer, "Context window a model needs to count as long-context for a task that requires it."),
     def("routing.escalation_attempts", "Escalation retries", Integer, "Times a failed subagent is retried on a stronger route (a rule's escalate list, else the next tier up); Off by default (0): each retry is another model run and is charged to its budget. An unsure local model is never retried on a hosted one."),
     def("routing.knowledge_model", "Knowledge agent model", STRING, "The model subagents meant to be kept as knowledge agents prefer, as a model table id or <endpoint>:<model>. Empty prefers Emperor when it is installed. A model that is turned off, missing or not in the model table falls back to normal routing, with a note."),
+    def("escalation.profile", "Escalation profile", STRING, "The harness profile (one of your own agent files, or a built-in one such as consul) that takes over a subagent task that keeps being rejected: it continues that task from where it stands, with the same conversation, tools, permission mode, budget and location, at most once per task. Empty (the default) binds nothing. Only you set it, in your own config.toml: an agent, a project file, the environment or the app settings file cannot, and changing it asks you every time."),
+    def("escalation.kinds", "Escalation counts", StringList, "Which rejections count toward a takeover: approval_declined (you declined an approval), tool_failed (a tool did not run or returned an error) and critic_rejected (a critic the engine started for that task refused its result). Default: critic_rejected only."),
+    def("escalation.threshold", "Escalation threshold", Integer, "Counted rejections of one subagent task within one turn that start a takeover (1 to 10). Default 2. The count is per task, never across tasks."),
     def("knowledge.enabled", "Knowledge agents", Bool, "Let agents keep finished research subagents as knowledge agents and ask them questions instead of reading the same files again."),
     def("knowledge.max_per_session", "Knowledge agents per session", Integer, "Most knowledge agents one session keeps."),
     def("knowledge.parallel_answers", "Parallel answers", Integer, "Questions one knowledge agent answers at once on a hosted model (a local model always answers one at a time)."),
@@ -176,6 +182,7 @@ pub static SETTINGS: &[SettingDef] = &[
     def("runtime.llamacpp.parallel", "Parallel slots", Integer, "Slots per loaded model (agents served at once)."),
     choice("runtime.llamacpp.cache_type", "KV cache type", &["f16", "q8_0", "q4_0"], "Precision of the KV cache."),
     def("runtime.llamacpp.idle_unload_s", "Idle unload (seconds)", Integer, "Seconds an unused model stays loaded."),
+    def("runtime.llamacpp.gpu_rebalance", "Rebalance GPU offload", Bool, "Re-plan how many layers of each running llama.cpp model sit on the GPU as VRAM frees up. A model that started with layers on the CPU restarts, once its calls have drained and its saved slots are restored, with more (or all) of them on the GPU. Never moves layers off the GPU; at most one upgrade per model per 5 minutes."),
     def("runtime.llamacpp.ram_headroom_mb", "RAM headroom (MB)", Integer, "System memory kept free when placing models."),
     def("runtime.llamacpp.extra_args", "Extra llama-server arguments", StringList, "Arguments added to every llama-server, such as --flash-attn on."),
     def("runtime.vllm.command", "vLLM command", STRING, "The vllm executable for Hugging Face model folders (Linux, and Windows through WSL2). Empty uses the managed environment (`imperium runtime vllm setup`) when there is one, else `vllm` on PATH; `vllm` forces the one on PATH."),
@@ -217,6 +224,12 @@ pub static SETTINGS: &[SettingDef] = &[
     live(def("limits.watchdog.reserve_mb", "Watchdog reserve (MiB)", STRING, "Free memory the watchdog keeps: auto (8% of RAM, at least 2 GiB) or a number of MiB.")),
     def("hardware.vram_mb", "VRAM override (MB)", Integer, "Overrides the probed GPU memory; empty uses the probe."),
     def("hardware.ram_mb", "RAM override (MB)", Integer, "Overrides the probed system memory; empty uses the probe."),
+    def("gpu.enabled", "GPU compute profile", Bool, "While a local model, training run or media job uses the GPU, select the saved compute profile; select your own again when the last stops. Imperium only selects saved profiles; it never changes clocks. If Afterburner is not running, the first job can wait up to 10 seconds for the switch."),
+    choice("gpu.backend", "GPU profile backend", &["afterburner"], "The program that selects the saved profile."),
+    def("gpu.afterburner_path", "Afterburner executable", PathKind, "MSIAfterburner.exe, started with -ProfileN."),
+    def("gpu.compute_profile", "Compute profile (1-5)", Integer, "The saved profile to use while the GPU computes, such as one at stock clocks. Unset keeps switching off."),
+    def("gpu.restore_profile", "Your profile (1-5)", Integer, "The saved profile to select when the last GPU job stops. Unset keeps switching off."),
+    def("gpu.max_clock_mhz", "Clock warning (MHz)", Integer, "Warn when the GPU's graphics clock is above this as a job starts. Empty never warns."),
     def("mcp.trusted_projects", "Trusted MCP projects", PathList, "Project folders whose .mcp.json servers may start."),
     def("extensions.plugin_dirs", "Plugin folders", PathList, "More plugin folders (Claude Code layout), besides <config>/plugins."),
     def("extensions.disabled_plugins", "Disabled plugins", StringList, "Plugins, by name, whose skills, commands, hooks, and servers are not loaded."),
@@ -1109,6 +1122,64 @@ socket_dir = \"/run/imperium\"
         assert_eq!(
             from_env.daemon.socket_dir,
             Some(std::path::PathBuf::from("/srv/run"))
+        );
+    }
+
+    /// The remote TLS listener is configured only by the user's own `config.toml` and the
+    /// environment: the app settings file and a process an agent started cannot turn it on or
+    /// name its token.
+    #[test]
+    fn the_remote_listener_is_configured_only_by_the_user_file_and_the_environment() {
+        let (_home, paths) = home();
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let planted = "[remote.tls]
+listen = \"0.0.0.0:7443\"
+allow_non_loopback = true
+token_secret = \"planted\"
+";
+        std::fs::write(paths.app_models_file(), planted).unwrap();
+        let config = load(&paths, None, owned(&[])).unwrap();
+        let settings = config.settings().unwrap();
+        assert_eq!(settings.remote.tls, crate::RemoteTlsSettings::default());
+        assert!(
+            config
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("remote.tls")),
+            "{:?}",
+            config.warnings()
+        );
+
+        // A process the daemon started for an agent carries the spawn mark: its variables are
+        // ignored for the listener.
+        let spawned = load(
+            &paths,
+            None,
+            owned(&[
+                ("IMPERIUM_SPAWNED_BY_DAEMON", "1"),
+                ("IMPERIUM_REMOTE__TLS__LISTEN", "0.0.0.0:7443"),
+            ]),
+        )
+        .unwrap()
+        .settings()
+        .unwrap();
+        assert_eq!(spawned.remote.tls.listen, None);
+
+        std::fs::write(paths.user_config_file(), planted).unwrap();
+        let settings = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
+        assert_eq!(settings.remote.tls.listen.as_deref(), Some("0.0.0.0:7443"));
+        assert!(settings.remote.tls.allow_non_loopback);
+        let from_env = load(
+            &paths,
+            None,
+            owned(&[("IMPERIUM_REMOTE__TLS__LISTEN", "127.0.0.1:7443")]),
+        )
+        .unwrap()
+        .settings()
+        .unwrap();
+        assert_eq!(
+            from_env.remote.tls.listen.as_deref(),
+            Some("127.0.0.1:7443")
         );
     }
 

@@ -185,6 +185,7 @@ fn settings() -> LlamaCppSettings {
         min_residency_s: 0,
         max_swaps_per_min: 100,
         swap_gain: 2.0,
+        gpu_rebalance: true,
         max_wait_s: 600,
         extra_args: Vec::new(),
     }
@@ -694,6 +695,7 @@ async fn a_session_parked_on_an_approval_holds_no_claim() {
         instructions: None,
         personality: None,
         max_steps: 10,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

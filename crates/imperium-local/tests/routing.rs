@@ -169,6 +169,7 @@ fn supervisor(launcher: Arc<FakeLlama>, vram_gib: u64) -> Arc<Supervisor> {
         min_residency_s: 30,
         max_swaps_per_min: 6,
         swap_gain: 2.0,
+        gpu_rebalance: true,
         max_wait_s: 600,
         extra_args: Vec::new(),
     };
@@ -260,6 +261,7 @@ async fn delegate(local: Arc<Supervisor>) -> Vec<String> {
         instructions: None,
         personality: None,
         max_steps: 10,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

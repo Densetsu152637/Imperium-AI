@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use imperium_api::{BillingCurrency, Charged, ChatMessage, Effort, ToolSpec};
-use imperium_cloud_api::currency::Currency;
-use imperium_cloud_api::error::Charge;
-use imperium_cloud_api::policy::{DataPolicy, RequestId};
+use imperium_cloud_client::currency::Currency;
+use imperium_cloud_client::error::Charge;
+use imperium_cloud_client::policy::{DataPolicy, RequestId};
 use imperium_cloud_fake::{ChatFailure, FakeCloud, IdState, MidStreamKind, Recorded};
 use imperium_models::{
     ChatClient, ChatRequest, CloudFailureKind, Completion, Endpoint, ImperiumClient,
@@ -415,8 +415,8 @@ async fn answering(status: u16, body: &'static str, hits: Arc<AtomicU64>) -> End
     let origin = format!("http://{}", listener.local_addr().unwrap());
     imperium_api::cloud_host::allow_test_origin(&origin);
     tokio::spawn(async move { axum::serve(listener, app).await });
-    let key = imperium_cloud_api::key::ApiKey::from_body(
-        imperium_cloud_api::key::KeyKind::Test,
+    let key = imperium_cloud_client::key::ApiKey::from_body(
+        imperium_cloud_client::key::KeyKind::Test,
         "abcdefghijklmnopqrstuvwxyz012345",
     )
     .unwrap();
@@ -499,8 +499,8 @@ async fn a_redirect_is_not_followed() {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     imperium_api::cloud_host::allow_test_origin(&origin);
     tokio::spawn(async move { axum::serve(listener, source).await });
-    let key = imperium_cloud_api::key::ApiKey::from_body(
-        imperium_cloud_api::key::KeyKind::Test,
+    let key = imperium_cloud_client::key::ApiKey::from_body(
+        imperium_cloud_client::key::KeyKind::Test,
         "abcdefghijklmnopqrstuvwxyz012345",
     )
     .unwrap();
