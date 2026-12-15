@@ -617,12 +617,23 @@ impl Environments {
 
     /// Adds an existing folder; one already in the environment is left where it is.
     pub fn add_folder(&self, id: &str, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
+        self.add_folder_stored(id, folder).map(|(env, _)| env)
+    }
+
+    /// [`Self::add_folder`], also returning the folder as it was stored (the path the store
+    /// resolved `folder` to), so a caller can tell what its own call kept.
+    pub fn add_folder_stored(
+        &self,
+        id: &str,
+        folder: &str,
+    ) -> Result<(EnvironmentInfo, String), EnvironmentError> {
         let runtime = self
             .get(id)
             .ok_or_else(|| EnvironmentError::NotFound(id.to_string()))?
             .runtime;
         let folder = folder_for(&runtime, folder)?;
-        self.change_one(id, |env| {
+        let stored = folder.clone();
+        let env = self.change_one(id, |env| {
             if !env
                 .folders
                 .iter()
@@ -631,7 +642,8 @@ impl Environments {
                 env.folders.push(folder);
             }
             Ok(())
-        })
+        })?;
+        Ok((env, stored))
     }
 
     /// Removes a folder (compared as the same folder, whatever its spelling). The folder need

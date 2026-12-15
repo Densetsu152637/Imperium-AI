@@ -221,28 +221,19 @@ fn apply_folder(
             Some(env),
         );
     }
-    let before = env.folders.clone();
-    let env = state
+    let (env, stored) = state
         .environments()
-        .add_folder(id, approved)
+        .add_folder_stored(id, approved)
         .map_err(invalid)?;
-    // The store resolves the path once more: what it kept must be what the user approved.
-    let strays: Vec<String> = env
-        .folders
-        .iter()
-        .filter(|kept| !before.iter().any(|known| folders::same_folder(known, kept)))
-        .filter(|kept| !folders::same_folder(kept, approved))
-        .cloned()
-        .collect();
-    if !strays.is_empty() {
-        for stray in &strays {
-            let _ = state.environments().remove_folder(id, stray);
+    // The store resolves the path once more: what this call kept must be what the user approved.
+    if !folders::same_folder(&stored, approved) {
+        if let Err(error) = state.environments().remove_folder(id, &stored) {
+            tracing::warn!(environment = %id, folder = %stored, "the stray folder could not be removed: {error}");
         }
         state.announce_environments();
-        tracing::warn!(environment = %id, %approved, ?strays, "the store kept another folder than the approved one");
+        tracing::warn!(environment = %id, %approved, %stored, "the store kept another folder than the approved one");
         return Err(refuse(format!(
-            "{approved} became {} when it was stored; nothing was added, so request it again",
-            strays.join(", ")
+            "{approved} became {stored} when it was stored; nothing was added, so request it again"
         )));
     }
     state.sync_environment_agent(id);
