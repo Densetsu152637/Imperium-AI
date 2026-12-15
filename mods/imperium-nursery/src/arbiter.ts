@@ -360,87 +360,86 @@ function handleShot(s: PetsArbiter, env: Env, name: string, source: string | nul
   enqueue(s, env, { name, source, notBefore: sh.until })
 }
 
-function apply(s: PetsArbiter, env: Env, ev: PetEvent, now: number): void {
-  const wakeUp = (): void => {
-    if (!s.isHidden && s.shown.name === 'sleeping' && s.shown.kind === 'loop') wake(s, env, null, now)
-  }
-  switch (ev.type) {
-    case 'tick':
-      return
-    case 'start':
-      if (s.isHidden && !s.isHiding) reveal(s, env, now, 'waving')
-      return
-    case 'show':
-      if (s.isHiding) s.queued = { name: 'pop-out', source: null, notBefore: s.shown.until ?? now }
-      else if (s.isHidden) reveal(s, env, now, null)
-      return
-    case 'hide':
-      if (s.isHidden || s.isHiding) return
-      s.queued = null
-      if (isPlayable(env, 'duck-in')) {
-        playOnce(s, env, 'duck-in', now, null)
-        s.isHiding = true
-      } else {
-        s.isHidden = true
-        enterLoop(s, env, 'idle', now, null)
-      }
-      return
-    case 'loop': {
-      const src = ensureSource(s, ev.source, now)
-      if (src.base !== ev.name) src.since = now
-      src.base = ev.name
-      if (ev.name) wakeUp()
-      return
+/** Wakes a sleeping, visible pet; any event that shows a person's work calls it. */
+function wakeUp(s: PetsArbiter, env: Env, now: number): void {
+  if (!s.isHidden && s.shown.name === 'sleeping' && s.shown.kind === 'loop') wake(s, env, null, now)
+}
+
+type Handler<K extends PetEvent['type']> = (s: PetsArbiter, env: Env, ev: Extract<PetEvent, { type: K }>, now: number) => void
+
+/** One handler per event type, resolved by `apply`. */
+const HANDLERS: { [K in PetEvent['type']]: Handler<K> } = {
+  tick: () => {},
+  start: (s, env, _ev, now) => {
+    if (s.isHidden && !s.isHiding) reveal(s, env, now, 'waving')
+  },
+  show: (s, env, _ev, now) => {
+    if (s.isHiding) s.queued = { name: 'pop-out', source: null, notBefore: s.shown.until ?? now }
+    else if (s.isHidden) reveal(s, env, now, null)
+  },
+  hide: (s, env, _ev, now) => {
+    if (s.isHidden || s.isHiding) return
+    s.queued = null
+    if (isPlayable(env, 'duck-in')) {
+      playOnce(s, env, 'duck-in', now, null)
+      s.isHiding = true
+    } else {
+      s.isHidden = true
+      enterLoop(s, env, 'idle', now, null)
     }
-    case 'ensure': {
-      const src = ensureSource(s, ev.source, now)
-      if (!src.base) {
-        src.base = ev.name
-        src.since = now
-        wakeUp()
-      }
-      return
-    }
-    case 'overlay': {
-      const src = ensureSource(s, ev.source, now)
-      if (src.over !== ev.name) src.since = now
-      src.over = ev.name
-      if (ev.name) wakeUp()
-      return
-    }
-    case 'spawn': {
-      const src = ensureSource(s, ev.source, now)
+  },
+  loop: (s, env, ev, now) => {
+    const src = ensureSource(s, ev.source, now)
+    if (src.base !== ev.name) src.since = now
+    src.base = ev.name
+    if (ev.name) wakeUp(s, env, now)
+  },
+  ensure: (s, env, ev, now) => {
+    const src = ensureSource(s, ev.source, now)
+    if (!src.base) {
       src.base = ev.name
       src.since = now
-      wakeUp()
-      return
+      wakeUp(s, env, now)
     }
-    case 'end':
-      if (ev.source === 'main') {
-        const m = ensureSource(s, 'main', now)
-        m.base = null
-        m.over = null
-        m.waits = {}
-        m.since = now
-      } else delete s.sources[ev.source]
-      return
-    case 'block': {
-      ensureSource(s, ev.source, now).waits[ev.id] = now
-      wakeUp()
-      return
+  },
+  overlay: (s, env, ev, now) => {
+    const src = ensureSource(s, ev.source, now)
+    if (src.over !== ev.name) src.since = now
+    src.over = ev.name
+    if (ev.name) wakeUp(s, env, now)
+  },
+  spawn: (s, env, ev, now) => {
+    const src = ensureSource(s, ev.source, now)
+    src.base = ev.name
+    src.since = now
+    wakeUp(s, env, now)
+  },
+  end: (s, _env, ev, now) => {
+    if (ev.source === 'main') {
+      const m = ensureSource(s, 'main', now)
+      m.base = null
+      m.over = null
+      m.waits = {}
+      m.since = now
+    } else delete s.sources[ev.source]
+  },
+  block: (s, env, ev, now) => {
+    ensureSource(s, ev.source, now).waits[ev.id] = now
+    wakeUp(s, env, now)
+  },
+  unblock: (s, _env, ev, now) => {
+    const src = s.sources[ev.source]
+    if (src) {
+      delete src.waits[ev.id]
+      src.since = now
     }
-    case 'unblock': {
-      const src = s.sources[ev.source]
-      if (src) {
-        delete src.waits[ev.id]
-        src.since = now
-      }
-      return
-    }
-    case 'shot':
-      handleShot(s, env, ev.name, ev.source, now)
-      return
-  }
+  },
+  shot: (s, env, ev, now) => handleShot(s, env, ev.name, ev.source, now),
+}
+
+function apply(s: PetsArbiter, env: Env, ev: PetEvent, now: number): void {
+  const handler = HANDLERS[ev.type] as Handler<PetEvent['type']>
+  handler(s, env, ev, now)
 }
 
 /** Applies `ev` at `now`: first every elapsed transition, then the event, then what it sets off. */
