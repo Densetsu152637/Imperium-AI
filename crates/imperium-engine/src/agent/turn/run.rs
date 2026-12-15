@@ -306,6 +306,10 @@ impl Agent {
         if self.pause_requested() {
             return ControlFlow::Break(self.pause_turn(run.total, step - 1, &run.reply));
         }
+        // A takeover of this task (escalation) continues it as the next turn.
+        if self.takeover_due() {
+            return ControlFlow::Break(self.stop_for_takeover(run.total, step - 1));
+        }
         self.take_steering().await;
         self.take_background_notices();
         // A compaction is a model call too: a used-up budget stops it, and the turn.

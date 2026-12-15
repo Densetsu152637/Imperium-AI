@@ -4,7 +4,7 @@ use imperium_protocol::methods::{
     LeaseKind, LifetimeMode, LifetimeStatus, SystemLifetime, SystemLifetimeParams, WorkKind,
 };
 
-use crate::{block_on, connect_existing};
+use crate::rpc::{block_on, connect_existing};
 
 pub fn status() -> anyhow::Result<()> {
     block_on(async {

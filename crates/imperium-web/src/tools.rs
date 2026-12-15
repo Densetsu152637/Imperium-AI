@@ -3,7 +3,9 @@
 
 use std::path::PathBuf;
 
-use imperium_api::{ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec, parse_arguments};
+use imperium_api::{
+    ContainedCall, ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec, parse_arguments,
+};
 use imperium_tools::Workspace;
 use serde::Deserialize;
 use url::Url;
@@ -135,10 +137,23 @@ pub(crate) fn may_follow_to(
 }
 
 impl ToolProvider for WebTools {
-    /// A download is approved afresh every time: not covered by "allow for the session", allow
-    /// rules, pre-approval or full mode (a deny rule or plan mode still refuses it).
+    /// The browser's own answer (a download and a batch are approved afresh every time); a
+    /// browser tool asks afresh while the browser is off, as nothing can judge it.
     fn always_asks(&self, name: &str) -> bool {
-        name == "browser_download"
+        name.starts_with("browser_")
+            && self
+                .browser_tools()
+                .is_none_or(|browser| browser.always_asks(name))
+    }
+
+    /// The browser's own answer (a batch's actions).
+    fn contained_calls(&self, name: &str, arguments: &str) -> Result<Vec<ContainedCall>, String> {
+        match self.browser_tools() {
+            Some(browser) if name.starts_with("browser_") => {
+                browser.contained_calls(name, arguments)
+            }
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// `web_fetch` and `web_search` only read: they change nothing locally or remotely (a GET,
@@ -307,8 +322,18 @@ mod tests {
                 "browser_get_text",
                 "browser_open",
                 "browser_read",
+                "browser_navigate",
                 "browser_click",
+                "browser_hover",
+                "browser_drag",
+                "browser_scroll",
+                "browser_scroll_to",
                 "browser_type",
+                "browser_key",
+                "browser_form_input",
+                "browser_wait",
+                "browser_tab_new",
+                "browser_batch",
                 "browser_tabs",
                 "browser_switch",
                 "browser_close"
@@ -339,7 +364,9 @@ mod tests {
         assert!(!check("web_fetch", r#"{"url":"https://docs.rs/x"}"#).ask);
         assert!(check("web_fetch", r#"{"url":"https://other.org/"}"#).ask);
         assert!(!check("web_search", r#"{"query":"q"}"#).ask);
-        assert!(check("browser_click", r#"{"selector":"a"}"#).ask);
+        assert!(check("browser_click", r#"{"ref":"ref_1"}"#).ask);
+        // A selector is refused, before anything is asked.
+        assert!(tools.check("browser_click", r#"{"selector":"a"}"#).is_err());
         assert!(!check("browser_read", "").ask);
         assert_eq!(check("browser_read", "").summary, "read the browser page");
         assert!(tools.check("web_fetch", "{").is_err());

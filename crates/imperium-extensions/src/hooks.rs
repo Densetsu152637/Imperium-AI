@@ -24,14 +24,27 @@
 //! exactly those arguments and no shell; without `args` the command goes through the shell. A
 //! hook may also block with `{"hookSpecificOutput": {"permissionDecision": "deny", ...}}`.
 
+mod config;
+mod run;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde_json::Value;
+
+pub use config::{ConfiguredHook, SUBAGENT_STOP_FIELDS, SUBAGENT_STOP_MISSING, parse_hooks_json};
+#[cfg(test)]
+use run::all_loopback;
+#[cfg(test)]
+use run::answer;
+use run::hook_input;
+use run::run_http;
+use run::run_one;
+use run::set_field;
+pub use run::{MAX_OUTPUT_REPLACEMENT_BYTES, check_url};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// What an HTTP hook gets by default: it holds up the session's turn while it runs.
@@ -41,17 +54,28 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 /// Most of an HTTP hook's answer that is read.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
+/// When a hook runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HookEvent {
+    /// A session started.
     SessionStart,
+    /// The user submitted a prompt; a hook may block or rewrite it.
     PromptSubmit,
+    /// A tool is about to run; a hook may block or rewrite the call.
     ToolBefore,
+    /// A tool ran.
     ToolAfter,
+    /// A subagent was started.
     AgentSpawn,
+    /// A subagent finished.
     AgentComplete,
+    /// A session ended.
     SessionEnd,
+    /// A turn started.
     TurnStart,
+    /// A turn ended.
     TurnEnd,
+    /// A tool call asked the user for permission.
     PermissionRequested,
     /// A review, review comment or conversation comment arrived on a pull request bound to the
     /// session whose auto-fix switch is on, with `address_review` among the responders. Raised by
@@ -62,6 +86,7 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// The event's name in configuration and hook payloads, such as `tool.before`.
     pub fn as_str(self) -> &'static str {
         match self {
             HookEvent::SessionStart => "session.start",
@@ -116,8 +141,10 @@ impl HookEvent {
     }
 }
 
+/// One hook: what it listens to, what it runs, and how long it may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hook {
+    /// The event the hook runs on.
     pub event: HookEvent,
     /// Tool names this hook applies to, `|`-separated; empty or `*` matches every tool.
     pub matcher: String,
@@ -129,9 +156,11 @@ pub struct Hook {
     pub args: Option<Vec<String>>,
     /// Where an HTTP hook POSTs its payload instead of running `command`.
     pub http: Option<HttpTarget>,
+    /// The longest the hook may run before it is stopped.
     pub timeout: Duration,
     /// Working directory; the project folder when unset.
     pub cwd: Option<PathBuf>,
+    /// Where the hook came from: the user's configuration or `plugin:<name>`.
     pub origin: String,
     /// Whether the hook's rewrites are honoured: true for the user's own configuration, false
     /// for a plugin an agent installed.
@@ -159,6 +188,7 @@ type SecretReader = dyn Fn(&str) -> Option<String> + Send + Sync;
 pub struct Secrets(Arc<SecretReader>);
 
 impl Secrets {
+    /// A reader that looks a secret up by name.
     pub fn new(read: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
         Secrets(Arc::new(read))
     }
@@ -173,7 +203,9 @@ impl fmt::Debug for Secrets {
 /// What blocking hooks decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
+    /// The action may go ahead.
     Allow,
+    /// A hook refused the action; holds the reason.
     Block(String),
 }
 
@@ -200,6 +232,7 @@ impl Answer {
 /// The hooks' decision on an event that may be rewritten, with any rewrite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rewriting {
+    /// Whether the action may go ahead.
     pub verdict: Verdict,
     /// For `tool.before`: the tool's new arguments (an object), after every hook that rewrote
     /// them, each seeing the last one's result. Never set with a block.
@@ -266,6 +299,7 @@ pub struct Hooks {
 }
 
 impl Hooks {
+    /// A set of hooks that runs them in order, with no secret reader.
     pub fn new(hooks: Vec<Hook>) -> Self {
         Hooks {
             hooks,
@@ -281,6 +315,7 @@ impl Hooks {
         self
     }
 
+    /// Whether there are no hooks.
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
     }
@@ -292,6 +327,7 @@ impl Hooks {
             .any(|hook| hook.event == event && hook.matches(tool))
     }
 
+    /// How many hooks there are.
     pub fn len(&self) -> usize {
         self.hooks.len()
     }
@@ -430,556 +466,6 @@ impl Hooks {
             updated_output,
         }
     }
-}
-
-/// The JSON a hook is shown: `payload` with the event, the working folder and the tool added.
-fn hook_input(
-    payload: &Value,
-    event: HookEvent,
-    tool: Option<&str>,
-    project_dir: &std::path::Path,
-) -> Value {
-    let mut input = payload.clone();
-    if let Some(object) = input.as_object_mut() {
-        object.insert("hook_event".into(), event.as_str().into());
-        if let Some(name) = event.claude_name() {
-            object.insert("hook_event_name".into(), name.into());
-        }
-        object
-            .entry("cwd")
-            .or_insert_with(|| project_dir.display().to_string().into());
-        if let Some(tool) = tool {
-            object.insert("tool_name".into(), tool.into());
-        }
-    }
-    input
-}
-
-/// Sets `key` in a hook's input when that input is a JSON object.
-fn set_field(input: &mut Value, key: &str, value: Value) {
-    if let Some(object) = input.as_object_mut() {
-        object.insert(key.into(), value);
-    }
-}
-
-async fn run_one(hook: &Hook, input: &Value, cwd: &std::path::Path) -> Result<Answer, String> {
-    let mut command = match &hook.args {
-        Some(args) => imperium_tools::program(&hook.command, args),
-        None => imperium_tools::shell(&hook.command),
-    };
-    if let Some(root) = &hook.plugin_env_root {
-        // `env_clear` also drops the spawn mark `shell` set: it comes back with the allowlist.
-        command
-            .env_clear()
-            .envs(imperium_mcp::servers::plugin_child_env())
-            .env("CLAUDE_PLUGIN_ROOT", root);
-    }
-    // A hook does not inherit the GitHub CLI's login.
-    for name in ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"] {
-        command.env_remove(name);
-    }
-    command
-        .current_dir(cwd)
-        .env("IMPERIUM_PROJECT_DIR", cwd)
-        .env("CLAUDE_PROJECT_DIR", cwd);
-    // A hook runs in a unit of its own (the `hook` class) when the daemon has caps: its whole
-    // tree is held to them and stopped with it, at the timeout too. A cap that stops it is a
-    // failure like any other, with the limit in the reason.
-    let scope = imperium_tools::CapScope::default();
-    let label = hook.describe();
-    let spec = imperium_tools::RunSpec::new(imperium_tools::CapClass::Hook, &label, &scope, None)
-        .with_clean_env(hook.plugin_env_root.is_some());
-    let output = imperium_tools::run_capped(
-        command,
-        spec,
-        Some(input.to_string().as_bytes()),
-        hook.timeout,
-    )
-    .await
-    .map_err(|error| match error {
-        imperium_tools::ToolError::Timeout(_) => {
-            format!("timed out after {} s", hook.timeout.as_secs())
-        }
-        other => other.to_string(),
-    })?;
-    if let Some(limited) = &output.limited {
-        return Err(format!("stopped: {limited}"));
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    match output.code {
-        Some(0) => Ok(answer(&String::from_utf8_lossy(&output.stdout))),
-        Some(2) => Ok(Answer::block(if stderr.is_empty() {
-            "blocked by a hook".into()
-        } else {
-            stderr
-        })),
-        code => Err(format!("exited with {code:?}: {stderr}")),
-    }
-}
-
-/// Largest rewritten tool input or prompt that is taken.
-const MAX_REWRITE_BYTES: usize = 1024 * 1024;
-
-/// Largest replacement result a `tool.after` hook may give. A longer one is refused (the result
-/// stays as the tool returned it), not cut: a hook that wants less must send less.
-pub const MAX_OUTPUT_REPLACEMENT_BYTES: usize = 64 * 1024;
-
-/// A hook's answer: `{"decision": "block" | "deny", "reason": "..."}` blocks; anything else
-/// allows, and may carry `"updated_input"` (an object), `"updated_prompt"` (a string) or
-/// `"updated_output"` (a string, at most [`MAX_OUTPUT_REPLACEMENT_BYTES`]), which a block never
-/// does.
-fn answer(text: &str) -> Answer {
-    let decision: Option<Value> = serde_json::from_str(text.trim()).ok();
-    let blocked = decision
-        .as_ref()
-        .and_then(|d| d.get("decision"))
-        .and_then(Value::as_str)
-        .is_some_and(|d| d == "block" || d == "deny");
-    if blocked {
-        let reason = decision
-            .as_ref()
-            .and_then(|d| d.get("reason"))
-            .and_then(Value::as_str)
-            .unwrap_or("blocked by a hook");
-        return Answer::block(reason.to_string());
-    }
-    if decision
-        .as_ref()
-        .and_then(|d| d.get("continue"))
-        .and_then(Value::as_bool)
-        == Some(false)
-    {
-        tracing::warn!("a hook answered continue: false, which is not supported and is ignored");
-    }
-    // Claude Code's `hookSpecificOutput`: a `permissionDecision` of `deny` blocks the call.
-    // `additionalContext`, and `ask` or `defer`, have no counterpart here and are only logged.
-    if let Some(specific) = decision.as_ref().and_then(|d| d.get("hookSpecificOutput")) {
-        match specific.get("permissionDecision").and_then(Value::as_str) {
-            Some("deny") => {
-                let reason = specific
-                    .get("permissionDecisionReason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("blocked by a hook");
-                return Answer::block(reason.to_string());
-            }
-            Some(other @ ("ask" | "allow" | "defer")) => {
-                tracing::warn!(
-                    decision = other,
-                    "a hook answered permissionDecision {other}, which is not supported; the call goes on under Imperium's own permission rules"
-                );
-            }
-            _ => {}
-        }
-        if specific.get("additionalContext").is_some() {
-            tracing::warn!(
-                "a hook answered hookSpecificOutput.additionalContext, which is not supported; the text is not added to the conversation"
-            );
-        }
-    }
-    let updated_input = decision
-        .as_ref()
-        .and_then(|d| d.get("updated_input"))
-        .filter(|input| input.is_object() && input.to_string().len() <= MAX_REWRITE_BYTES)
-        .cloned();
-    let updated_prompt = decision
-        .as_ref()
-        .and_then(|d| d.get("updated_prompt"))
-        .and_then(Value::as_str)
-        .filter(|prompt| !prompt.trim().is_empty() && prompt.len() <= MAX_REWRITE_BYTES)
-        .map(str::to_string);
-    let updated_output = decision
-        .as_ref()
-        .and_then(|d| d.get("updated_output"))
-        .and_then(Value::as_str)
-        .filter(|output| {
-            let fits = output.len() <= MAX_OUTPUT_REPLACEMENT_BYTES;
-            if !fits {
-                tracing::warn!(
-                    bytes = output.len(),
-                    "a replacement tool result was refused: it is over the size limit"
-                );
-            }
-            fits && !output.trim().is_empty()
-        })
-        .map(str::to_string);
-    Answer {
-        verdict: Verdict::Allow,
-        updated_input,
-        updated_prompt,
-        updated_output,
-    }
-}
-
-/// Checks an HTTP hook's URL: `https`, or `http` to this machine, and no credentials in it.
-pub fn check_url(text: &str) -> Result<reqwest::Url, String> {
-    let url =
-        reqwest::Url::parse(text).map_err(|error| format!("the hook URL is invalid: {error}"))?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(
-            "the hook URL must not hold credentials; use a header with ${secret:name}".into(),
-        );
-    }
-    let host = url.host_str().ok_or("the hook URL has no host")?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = bare.eq_ignore_ascii_case("localhost")
-        || bare
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if loopback => Ok(url),
-        "http" => Err("an HTTP hook must use https, or http to this machine".into()),
-        other => Err(format!("an HTTP hook cannot use {other}:")),
-    }
-}
-
-/// Replaces each `${secret:name}` in a header value with the keychain secret of that name.
-fn expand_secrets(value: &str, secrets: Option<&Secrets>) -> Result<String, String> {
-    const OPEN: &str = "${secret:";
-    let mut out = String::new();
-    let mut rest = value;
-    while let Some(start) = rest.find(OPEN) {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + OPEN.len()..];
-        let end = after
-            .find('}')
-            .ok_or("a header has an unterminated ${secret:...}")?;
-        let name = &after[..end];
-        let read = secrets.ok_or("a header uses ${secret:...} but no keychain is available")?;
-        let secret = (read.0)(name).ok_or_else(|| format!("no keychain secret named {name}"))?;
-        if secret.chars().any(char::is_control) {
-            return Err(format!(
-                "the keychain secret {name} has a control character, which a header cannot hold"
-            ));
-        }
-        out.push_str(&secret);
-        rest = &after[end + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
-}
-
-/// Whether there is at least one address and every one is loopback.
-fn all_loopback(addrs: &[std::net::SocketAddr]) -> bool {
-    !addrs.is_empty() && addrs.iter().all(|addr| addr.ip().is_loopback())
-}
-
-/// POSTs the payload to an HTTP hook. The request goes to the configured URL only: redirects
-/// are not followed, so a server cannot send the payload (or a secret header) on to another
-/// host. The whole exchange, body included, is bounded by the hook's timeout.
-async fn run_http(
-    hook: &Hook,
-    target: &HttpTarget,
-    input: &Value,
-    secrets: Option<&Secrets>,
-) -> Result<Answer, String> {
-    let url = check_url(&target.url)?;
-    // No proxy, whatever the environment says: the payload goes straight to the URL.
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(hook.timeout);
-    if url.scheme() == "http"
-        && let Some(host) = url.host_str()
-        && host.eq_ignore_ascii_case("localhost")
-    {
-        // Plain http goes only to this machine: resolve the name now, require every address
-        // to be loopback, and connect to exactly those (a second lookup could answer otherwise).
-        let port = url.port_or_known_default().unwrap_or(80);
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|error| format!("could not resolve {host}: {error}"))?
-            .collect();
-        if !all_loopback(&addrs) {
-            return Err(format!("{host} does not resolve only to this machine"));
-        }
-        builder = builder.resolve_to_addrs(host, &addrs);
-    }
-    let client = builder.build().map_err(|error| error.to_string())?;
-    let mut request = client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(input.to_string());
-    for (name, value) in &target.headers {
-        request = request.header(name.as_str(), expand_secrets(value, secrets)?);
-    }
-    let mut response = request
-        .send()
-        .await
-        .map_err(|error| error.without_url().to_string())?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(if status.is_redirection() {
-            format!("answered {status}; HTTP hooks do not follow redirects")
-        } else {
-            format!("answered {status}")
-        });
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| error.without_url().to_string())?
-    {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_RESPONSE_BYTES {
-            return Err("the answer is larger than 64 KiB".into());
-        }
-    }
-    Ok(answer(&String::from_utf8_lossy(&body)))
-}
-
-/// `[[hooks]]` entries in Imperium configuration.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ConfiguredHook {
-    pub event: String,
-    #[serde(default)]
-    pub matcher: String,
-    /// The command to run; or `url`, not both.
-    #[serde(default)]
-    pub command: String,
-    /// An HTTP hook's endpoint (see [`check_url`]).
-    #[serde(default)]
-    pub url: Option<String>,
-    /// An HTTP hook's extra headers; values may use `${secret:name}`.
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
-    #[serde(default)]
-    pub timeout_s: Option<u64>,
-}
-
-impl ConfiguredHook {
-    pub fn into_hook(self, origin: &str) -> Result<Hook, String> {
-        let event = HookEvent::parse(&self.event)
-            .ok_or_else(|| format!("unknown hook event {:?}", self.event))?;
-        let http = match (self.url, self.command.trim().is_empty()) {
-            (Some(url), true) => {
-                check_url(&url)?;
-                for name in self.headers.keys() {
-                    if matches!(
-                        name.to_ascii_lowercase().as_str(),
-                        "host" | "content-length" | "content-type"
-                    ) {
-                        return Err(format!("the header {name} cannot be set on a hook"));
-                    }
-                }
-                Some(HttpTarget {
-                    url,
-                    headers: self.headers,
-                })
-            }
-            (Some(_), false) => return Err("a hook has a command or a url, not both".into()),
-            (None, true) => return Err("a hook needs a command or a url".into()),
-            (None, false) => None,
-        };
-        let default = if http.is_some() {
-            DEFAULT_HTTP_TIMEOUT
-        } else {
-            DEFAULT_TIMEOUT
-        };
-        Ok(Hook {
-            event,
-            matcher: self.matcher,
-            command: self.command,
-            args: None,
-            http,
-            timeout: self
-                .timeout_s
-                .map_or(default, |s| Duration::from_secs(s).min(MAX_TIMEOUT)),
-            cwd: None,
-            origin: origin.to_string(),
-            may_rewrite: true,
-            plugin_env_root: None,
-        })
-    }
-}
-
-/// Claude Code tools that Imperium has no equivalent for. A matcher naming one never matches.
-const UNMAPPED_CLAUDE_TOOLS: &[&str] = &["SubagentHandback"];
-
-/// What a `SubagentStop` hook is sent (Claude Code's field names, plus Imperium's `task_id`,
-/// `ok` and `report`), for the documentation and the tests.
-pub const SUBAGENT_STOP_FIELDS: &[&str] = &[
-    "hook_event_name",
-    "session_id",
-    "cwd",
-    "agent_id",
-    "agent_type",
-    "stop_hook_active",
-    "last_assistant_message",
-    "task_id",
-    "ok",
-    "report",
-];
-
-/// The fields Claude Code sends a `SubagentStop` hook that Imperium does not: its transcript
-/// files and per-prompt state do not exist here.
-pub const SUBAGENT_STOP_MISSING: &[&str] = &[
-    "transcript_path",
-    "agent_transcript_path",
-    "permission_mode",
-    "prompt_id",
-    "effort",
-    "scratchpad_dir",
-];
-
-/// Entry keys Claude Code defines that Imperium reads, or that change nothing it does.
-const KNOWN_ENTRY_KEYS: &[&str] = &[
-    "type",
-    "command",
-    "args",
-    "timeout",
-    "shell",
-    "statusMessage",
-];
-
-#[derive(Deserialize)]
-struct HooksFile {
-    #[serde(default)]
-    hooks: BTreeMap<String, Vec<HooksGroup>>,
-}
-#[derive(Deserialize)]
-struct HooksGroup {
-    #[serde(default)]
-    matcher: String,
-    #[serde(default)]
-    hooks: Vec<HooksEntry>,
-}
-#[derive(Deserialize)]
-struct HooksEntry {
-    #[serde(rename = "type", default)]
-    kind: String,
-    #[serde(default)]
-    command: String,
-    #[serde(default)]
-    args: Option<Vec<String>>,
-    #[serde(default)]
-    timeout: Option<u64>,
-    #[serde(flatten)]
-    rest: BTreeMap<String, Value>,
-}
-
-/// What to tell the user about a `Stop` or `SubagentStop` event, which Imperium runs differently
-/// from Claude Code.
-fn stop_notice(name: &str, origin: &str) -> Option<String> {
-    match name {
-        "SubagentStop" => Some(format!(
-            "{origin}: SubagentStop hooks run when a subagent finishes and cannot hold it back; Claude Code sends {} that Imperium does not",
-            SUBAGENT_STOP_MISSING.join(", ")
-        )),
-        "Stop" => Some(format!(
-            "{origin}: Stop hooks run when a subagent finishes, not when the main agent does"
-        )),
-        _ => None,
-    }
-}
-
-/// A notice for each token of a tool matcher that names a Claude Code tool Imperium lacks.
-fn matcher_notices<'a>(
-    matcher: &'a str,
-    name: &'a str,
-    origin: &'a str,
-) -> impl Iterator<Item = String> + 'a {
-    matcher
-        .split('|')
-        .map(str::trim)
-        .filter(|token| UNMAPPED_CLAUDE_TOOLS.contains(token))
-        .map(move |token| {
-            format!(
-                "{origin}: a {name} matcher names {token}, a Claude Code tool Imperium does not have, so it never matches that tool"
-            )
-        })
-}
-
-/// Why an entry is not taken (it is skipped, with this as the notice), or `None` when it is.
-fn entry_refusal(entry: &HooksEntry, origin: &str) -> Option<String> {
-    if entry.kind == "http" {
-        Some(format!(
-            "{origin}: HTTP hooks come only from the user's configuration"
-        ))
-    } else if entry.kind != "command" || entry.command.is_empty() {
-        Some(format!("{origin}: only command hooks are supported"))
-    } else {
-        None
-    }
-}
-
-/// A notice for an entry that names a shell other than bash (and so runs through the platform
-/// shell anyway).
-fn shell_notice(entry: &HooksEntry, origin: &str) -> Option<String> {
-    entry
-        .rest
-        .get("shell")
-        .and_then(Value::as_str)
-        .filter(|shell| entry.args.is_none() && *shell != "bash")
-        .map(|shell| {
-            format!(
-                "{origin}: the hook shell {shell} is not supported; the command runs through the platform shell"
-            )
-        })
-}
-
-/// Parses a Claude Code `hooks.json` (`{"hooks": {"PreToolUse": [{"matcher", "hooks": [...]}]}}`).
-/// `${CLAUDE_PLUGIN_ROOT}` is replaced with `plugin_root` in the command and in each of `args`
-/// (an entry with `args` starts `command` as a program with those arguments and no shell).
-/// Unsupported events, entry fields, and matchers naming tools Imperium lacks are reported.
-pub fn parse_hooks_json(
-    text: &str,
-    plugin_root: &std::path::Path,
-    origin: &str,
-) -> Result<(Vec<Hook>, Vec<String>), String> {
-    let file: HooksFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    let root = plugin_root.display().to_string();
-    let expand = |text: &str| text.replace("${CLAUDE_PLUGIN_ROOT}", &root);
-    let mut hooks = Vec::new();
-    let mut skipped = Vec::new();
-    let mut ignored_keys = std::collections::BTreeSet::new();
-    for (name, groups) in file.hooks {
-        let Some(event) = HookEvent::parse(&name) else {
-            skipped.push(format!("{origin}: hook event {name} is not supported"));
-            continue;
-        };
-        skipped.extend(stop_notice(&name, origin));
-        for group in groups {
-            if matches!(event, HookEvent::ToolBefore | HookEvent::ToolAfter) {
-                skipped.extend(matcher_notices(&group.matcher, &name, origin));
-            }
-            for entry in group.hooks {
-                if let Some(refusal) = entry_refusal(&entry, origin) {
-                    skipped.push(refusal);
-                    continue;
-                }
-                skipped.extend(shell_notice(&entry, origin));
-                ignored_keys.extend(
-                    entry
-                        .rest
-                        .keys()
-                        .filter(|key| !KNOWN_ENTRY_KEYS.contains(&key.as_str()))
-                        .cloned(),
-                );
-                hooks.push(Hook {
-                    event,
-                    matcher: group.matcher.clone(),
-                    command: expand(&entry.command),
-                    args: entry
-                        .args
-                        .map(|args| args.iter().map(|arg| expand(arg)).collect()),
-                    http: None,
-                    may_rewrite: false,
-                    timeout: entry.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs),
-                    cwd: None,
-                    origin: origin.to_string(),
-                    plugin_env_root: None,
-                });
-            }
-        }
-    }
-    skipped.extend(
-        ignored_keys
-            .into_iter()
-            .map(|key| format!("{origin}: the hook field {key} is not supported and is ignored")),
-    );
-    Ok((hooks, skipped))
 }
 
 #[cfg(test)]

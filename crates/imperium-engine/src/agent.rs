@@ -51,6 +51,7 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod rejections;
 mod result;
 mod sampling;
 mod scoping;
@@ -67,7 +68,7 @@ pub(crate) use catalog::{CALL_TOOL, TOOL_SEARCH, effective_call, first_sentence}
 #[cfg(test)]
 pub(crate) use catalog::{test_call, test_proxied};
 use delegation::*;
-pub(crate) use delegation::{cancel_subagent, resume_subagent};
+pub(crate) use delegation::{cancel_subagent, resume_subagent, resume_subagent_as};
 pub(crate) use fork::run_fork;
 use memory::*;
 use prompts::*;
