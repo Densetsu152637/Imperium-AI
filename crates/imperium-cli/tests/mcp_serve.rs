@@ -220,6 +220,18 @@ impl Harness {
     }
 }
 
+/// A project folder spelled as the daemon's folder guard resolves it: canonical, without the
+/// verbatim `\\?\` prefix. A Windows runner's temp dir sits under the home folder with an 8.3
+/// short name (`C:\Users\RUNNER~1`), which the guard judges by spelling and refuses as another
+/// user's home; its long form is a folder inside the user's own home, which is allowed.
+fn folder(dir: &tempfile::TempDir) -> String {
+    let resolved = dir.path().canonicalize().unwrap().display().to_string();
+    match resolved.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => rest.to_string(),
+        _ => resolved,
+    }
+}
+
 const CONFIG: &str = "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{URL}\"\n\
     [permissions]\nmode = \"ask\"\n[workflow]\nenabled = false\n[memory]\nenabled = false\n";
 
@@ -307,7 +319,7 @@ async fn a_task_is_handed_over_and_a_tool_smoke_tested() {
         .ok(
             "start_session",
             json!({
-                "project_dir": project.path().to_string_lossy(),
+                "project_dir": folder(&project),
                 "prompt": "please read the notes",
                 "wait_timeout_s": 30,
             }),
@@ -389,7 +401,7 @@ async fn a_permission_request_waits_for_an_explicit_answer() {
         .ok(
             "start_session",
             json!({
-                "project_dir": project.path().to_string_lossy(),
+                "project_dir": folder(&project),
                 "prompt": "please write the report",
             }),
         )
@@ -490,10 +502,7 @@ async fn an_unfinished_turn_times_out_without_failing() {
     let (mut harness, _data) = harness().await;
     // A session that was never sent anything has no turn to wait for: the wait times out.
     let idle = harness
-        .ok(
-            "start_session",
-            json!({"project_dir": project.path().to_string_lossy()}),
-        )
+        .ok("start_session", json!({"project_dir": folder(&project)}))
         .await;
     let waited = harness
         .ok(
@@ -518,7 +527,7 @@ async fn a_timed_out_wait_continues_from_its_cursor_to_the_end_of_the_turn() {
         .ok(
             "start_session",
             json!({
-                "project_dir": project.path().to_string_lossy(),
+                "project_dir": folder(&project),
                 "prompt": "please answer slowly",
                 "wait_timeout_s": 1,
             }),
@@ -552,7 +561,7 @@ async fn two_queued_messages_are_waited_for_one_after_the_other() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(), "prompt": "please answer slowly"}),
+            json!({"project_dir": folder(&project), "prompt": "please answer slowly"}),
         )
         .await;
     let session_id = started["session_id"].as_str().unwrap().to_string();
@@ -589,7 +598,7 @@ async fn a_steering_message_waits_for_the_running_turn() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(), "prompt": "please answer slowly"}),
+            json!({"project_dir": folder(&project), "prompt": "please answer slowly"}),
         )
         .await;
     let session_id = started["session_id"].as_str().unwrap().to_string();
@@ -637,7 +646,7 @@ async fn a_session_starts_in_a_chosen_harness_and_an_unknown_one_is_refused() {
     let endpoint = start_daemon(daemon_with(&config, data.path())).await;
     let mut harness = initialized(Harness::start(&endpoint).await).await;
     let project = tempfile::tempdir().unwrap();
-    let dir = project.path().to_string_lossy().into_owned();
+    let dir = folder(&project);
 
     let (failed, error) = harness
         .tool(
@@ -759,7 +768,7 @@ async fn the_harness_never_answers_an_mcp_servers_sampling_request() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(), "prompt": "use the w server"}),
+            json!({"project_dir": folder(&project), "prompt": "use the w server"}),
         )
         .await;
     let session_id = started["session_id"].as_str().unwrap().to_string();
@@ -869,7 +878,7 @@ async fn bridged(allow_write: bool, approval_timeout: Duration) -> Bridged {
     )
     .unwrap();
     let options = BridgeOptions {
-        project_dir: Some(project.path().display().to_string()),
+        project_dir: Some(folder(&project)),
         allow_write,
         approval_timeout,
         ..BridgeOptions::default()
@@ -1218,7 +1227,7 @@ async fn the_harness_never_answers_a_request_to_install_an_extension() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(), "prompt": "install the skill"}),
+            json!({"project_dir": folder(&project), "prompt": "install the skill"}),
         )
         .await;
     let session_id = started["session_id"].as_str().unwrap().to_string();
@@ -1532,7 +1541,7 @@ async fn a_wait_carries_on_after_the_daemon_connection_drops() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "please answer slowly"}),
         )
         .await;
@@ -1569,7 +1578,7 @@ async fn a_call_after_the_connection_dropped_works_again_on_a_new_one() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "hello", "wait_timeout_s": 30}),
         )
         .await;
@@ -1586,7 +1595,7 @@ async fn reply_text_streams_as_progress_for_a_call_that_asked_for_it() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "please answer slowly"}),
         )
         .await;
@@ -1627,7 +1636,7 @@ async fn nothing_streams_for_a_call_without_a_progress_token() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "please answer slowly"}),
         )
         .await;
@@ -1805,7 +1814,7 @@ async fn a_cancelled_call_sends_no_progress_and_no_result() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "please answer slowly"}),
         )
         .await;
@@ -2190,7 +2199,7 @@ async fn session_files_are_shown_only_to_the_connection_that_started_the_session
         .ok(
             "create_environment",
             json!({"name": "Files test",
-                   "folders": [project.path().to_string_lossy()],
+                   "folders": [folder(&project)],
                    "model": "fake:other"}),
         )
         .await;

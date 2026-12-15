@@ -1241,7 +1241,9 @@ mod tests {
         let again = format!("{}{}", path(&two), std::path::MAIN_SEPARATOR);
         let (kept, stored, added) = envs.add_folder_stored(&env.id, &again).unwrap();
         assert!(!added, "an existing folder is not this call's to roll back");
-        assert_eq!((kept.folders.len(), stored), (2, path(&two)));
+        // The store keeps the canonical folder (on macOS a temp dir under /var is /private/var).
+        let canonical = plain(&two.path().canonicalize().unwrap());
+        assert_eq!((kept.folders.len(), stored), (2, canonical));
     }
 
     #[test]
