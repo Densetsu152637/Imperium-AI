@@ -13,8 +13,10 @@
 //! when either says no. The default is not the caller's request, so when it cannot run (Ratio
 //! off, `aedile` missing, the connection not on the local socket) the session starts in the
 //! native loop and the result's `note` says why. A `harness.select` of the user's own other than
-//! `native` is the user's default for new sessions and is left to the daemon.
+//! `native` is the user's default for new sessions and is left to the daemon; a `harness.select`
+//! of `native` reads the same as none, so the caller opts out with `profile: "native"`.
 
+use imperium_protocol::jsonrpc::codes;
 use serde_json::{Map, Value, json};
 
 use super::{Hub, text_arg};
@@ -87,13 +89,29 @@ async fn create_default(hub: &Hub, params: Map<String, Value>) -> Result<Created
                     profile: DEFAULT.into(),
                     note: None,
                 }),
-                // Only a refusal of the profile itself (the daemon's words name its `harness`
-                // field) falls back; any other error would be the same in the native loop.
-                Err(error) if error.contains("harness") => native(hub, params, error).await,
+                // Only a refusal of the profile itself falls back; any other error would be the
+                // same in the native loop.
+                Err(error) if refuses_default(&error) => native(hub, params, error).await,
                 Err(error) => Err(error),
             }
         }
     }
+}
+
+/// Whether a `session.create` error (as the hub words it) is the daemon refusing the default
+/// profile itself. The daemon has no structured kind for this: a harness that does not resolve
+/// shares invalid params (-32602) with a bad folder or environment, and the gate shares
+/// forbidden (-32005) with every user-only call. So the code and the daemon's exact words are
+/// matched together: the gate's "select a session's harness" (`rpc/sessions.rs`
+/// `create_session`) and `select_harness`'s "the harness aedile was refused" (`state/harness.rs`,
+/// `ratio.enabled` off). Anything else, including a profile that fails to compile, is returned.
+fn refuses_default(error: &str) -> bool {
+    let code = |code: i32| format!("imperium-core returned error {code}: ");
+    let forbidden =
+        error.starts_with(&code(codes::FORBIDDEN)) && error.contains("select a session's harness");
+    let refused = error.starts_with(&code(codes::INVALID_PARAMS))
+        && error.contains(&format!("the harness {DEFAULT} was refused"));
+    forbidden || refused
 }
 
 /// What a session started without a profile runs, as far as `harnesses.list` tells.
@@ -217,4 +235,26 @@ async fn known_profile(hub: &Hub, name: &str) -> Result<String, String> {
             profiles.join(", ")
         }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_daemons_own_refusals_of_the_default_fall_back() {
+        let gate = "imperium-core returned error -32005: only a process of your own on the local                     socket may select a session's harness, and this connection is not on it";
+        let ratio_off = "imperium-core returned error -32602: the harness aedile was refused:                          `ratio.enabled` is off";
+        assert!(refuses_default(gate));
+        assert!(refuses_default(ratio_off));
+        for other in [
+            "imperium-core returned error -32602: no such folder: /x/harness",
+            "imperium-core returned error -32005: a paired device cannot select a session's harness",
+            "imperium-core returned error -32004: the harness aedile was refused",
+            "could not connect to imperium-core: harness",
+        ] {
+            let expected = other.contains("-32005") && other.contains("select a session's harness");
+            assert_eq!(refuses_default(other), expected, "{other}");
+        }
+    }
 }

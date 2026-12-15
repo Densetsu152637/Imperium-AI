@@ -39,6 +39,10 @@ pub enum ClientError {
     Connect(Box<tungstenite::Error>),
     #[error("imperium-core returned error {}: {}", .0.code, .0.message)]
     Rpc(ErrorObject),
+    /// The daemon answers at its loopback URL, but its local socket refused a client that may
+    /// use only the socket ([`Route::Socket`]): no new daemon would fix that.
+    #[error("{0}")]
+    LocalSocket(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     /// The daemon could not be started, or did not start listening in time.

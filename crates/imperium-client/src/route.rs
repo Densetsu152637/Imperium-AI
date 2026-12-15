@@ -7,7 +7,9 @@
 //! permission request: the MCP server) must not land on loopback TCP by accident: there those
 //! calls are refused. [`Route::Socket`] keeps such a client on the socket, waiting out a pipe
 //! whose instances are all busy (a daemon that is starting, with several clients reconnecting
-//! at once) instead of falling back.
+//! at once) instead of falling back. When the socket fails otherwise while the daemon answers
+//! at its URL, the error says the daemon runs and its socket refused the client
+//! ([`ClientError::LocalSocket`]), rather than leaving the caller to start another daemon.
 
 use std::time::{Duration, Instant};
 
@@ -45,9 +47,46 @@ impl Client {
     ) -> Result<Self, ClientError> {
         match (route, &endpoint.socket) {
             (Route::Socket, Some(address)) => {
-                Self::connect_socket_patiently(address, &endpoint.token, endpoint.pid, client).await
+                let socket = Self::connect_socket_patiently(
+                    address,
+                    &endpoint.token,
+                    endpoint.pid,
+                    client.clone(),
+                )
+                .await;
+                match socket {
+                    Err(error @ ClientError::Connect(_)) => {
+                        Err(Self::why_not_the_socket(endpoint, client, error).await)
+                    }
+                    other => other,
+                }
             }
             _ => Self::connect(endpoint, client).await,
+        }
+    }
+
+    /// The error for a local socket that would not connect: when the daemon still answers at its
+    /// loopback URL it is running and only its socket refused this client, so the error says so
+    /// ([`ClientError::LocalSocket`], which a caller does not answer by starting a daemon);
+    /// otherwise the daemon is not up, and the socket's own error stands.
+    async fn why_not_the_socket(
+        endpoint: &DaemonEndpoint,
+        client: Peer,
+        error: ClientError,
+    ) -> ClientError {
+        if endpoint.url.is_empty() {
+            return error;
+        }
+        let loopback = DaemonEndpoint {
+            socket: None,
+            ..endpoint.clone()
+        };
+        match Self::connect(&loopback, client).await {
+            Ok(_) => ClientError::LocalSocket(format!(
+                "imperium-core is running, but its local socket {} refused this connection                  ({error}); this client connects only over the local socket, not loopback TCP",
+                endpoint.socket.as_deref().unwrap_or_default()
+            )),
+            Err(_) => error,
         }
     }
 

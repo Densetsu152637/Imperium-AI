@@ -5,7 +5,7 @@
 
 mod support;
 
-use imperium_cli::client::{Client, Route};
+use imperium_cli::client::{Client, ClientError, Route};
 use serde_json::json;
 use support::mcp::{Mcp, config, daemon_with, me, running_profile, start_daemon};
 
@@ -28,28 +28,35 @@ async fn the_mcp_server_connects_over_the_local_socket_only() {
     assert!(error.contains("-32005"), "{error}");
     assert!(!error.contains("loopback TCP"), "{error}");
 
-    // A socket that does not answer is an error on this route, never a fallback to TCP, while
-    // the ordinary route falls back.
+    // A socket that does not answer is an error on this route, never a fallback to TCP, and
+    // the error says the daemon runs (its URL answers) while its socket refused; the ordinary
+    // route falls back.
     let mut dead = endpoint.clone();
-    dead.socket = Some(
-        data.path()
-            .join("missing.sock")
-            .to_string_lossy()
-            .into_owned(),
-    );
+    dead.socket = Some(missing_socket(data.path()));
     #[cfg(windows)]
-    {
-        dead.socket = Some(r"\.\pipe\imperium-test-no-such-pipe".into());
-    }
-    assert!(
-        Client::connect_via(&dead, me(), Route::Socket)
-            .await
-            .is_err()
-    );
+    assert!(dead.socket.as_deref().unwrap().starts_with(r"\\.\pipe\"));
+    let error = Client::connect_via(&dead, me(), Route::Socket)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ClientError::LocalSocket(_)), "{error}");
+    assert!(error.to_string().contains("is running"), "{error}");
     let fallback = Client::connect_via(&dead, me(), Route::SocketFirst)
         .await
         .unwrap();
     assert!(!fallback.on_local_socket());
+
+    // On Windows the daemon's real pipe, served by another process than the endpoint names, is
+    // opened and then refused before the token is sent: the route reached the pipe itself.
+    #[cfg(windows)]
+    {
+        let mut other = endpoint.clone();
+        other.pid = other.pid.wrapping_add(4);
+        let error = Client::connect_via(&other, me(), Route::Socket)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::LocalSocket(_)), "{error}");
+        assert!(error.to_string().contains("not the daemon"), "{error}");
+    }
 }
 
 #[tokio::test]
@@ -84,4 +91,13 @@ async fn a_client_on_loopback_tcp_may_not_choose_a_profile() {
         running_profile(&endpoint, id).await.as_deref(),
         Some("native")
     );
+}
+
+/// A local socket address nothing listens on: a named pipe's on Windows, a file's elsewhere.
+fn missing_socket(data: &std::path::Path) -> String {
+    if cfg!(windows) {
+        format!(r"\\.\pipe\imperium-test-missing-{}", std::process::id())
+    } else {
+        data.join("missing.sock").to_string_lossy().into_owned()
+    }
 }

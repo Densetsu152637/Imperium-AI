@@ -32,7 +32,7 @@ pub fn daemon_with(config: &str, data: &std::path::Path) -> Arc<DaemonState> {
     ])
     .settings()
     .unwrap();
-    // An in-memory secret store: a session in a Ratio harness keeps a key in the store.
+    // An in-memory secret store: a session in a Ratio profile keeps a key in the store.
     DaemonState::with_secrets(
         Paths::under(data),
         settings,
