@@ -1223,7 +1223,13 @@ action: `allow` (run without asking), `ask` (ask even where the tool would not),
   stay within a path segment, `**` crosses segments, and `dir/**` also matches `dir`. A pattern
   without `/` matches the file name at any depth (`.env`, `*.pem`); an absolute pattern (or one
   starting with `~`) matches the absolute path; any other matches the path relative to the
-  working directory. Matching ignores case on Windows.
+  working directory. Matching ignores case on Windows. The path a call names is resolved
+  (links, junctions and Windows short names followed) before matching, and so is the folder an
+  absolute pattern starts with (the part before its first glob character), so another spelling
+  of the same folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches: a deny or
+  ask rule matches when either its written or its resolved spelling matches (and as written if
+  its folder cannot be resolved), and an allow rule matches only where it resolves to, so a
+  spelling that points elsewhere never allows more than its target.
 - **Other tools** (MCP tools, web and browser tools, memory, and the app config tools
   `set_model_card`, `install_extension`, `uninstall_extension`): only rules without a pattern
   match. `set_model_card` runs without asking by default. `install_extension` and
