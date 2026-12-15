@@ -1904,7 +1904,9 @@ permissions as before.
   without a needed capability is skipped, even when named, and the notice gives the reason; when
   none qualifies the session's model carries on.
 - **Escalation (off by default).** Each retry is another model run, usually on a dearer
-  model, charged to that model's budget, so `routing.escalation_attempts` defaults to `0`. Set
+  model, charged to that model's budget, so `routing.escalation_attempts` defaults to `0`. (This retry
+  on a stronger model is not [escalation takeover](03-agent-engine.md#escalation-takeover-implemented-the-mechanism),
+  where a harness profile the user bound resumes the same task on the same model.) Set
   it to turn escalation on: a subagent that fails, or whose report's first line is exactly
   `CONFIDENCE: LOW` (the subagent prompt asks for it when the task is beyond the model), is run
   again with its report appended to the brief on a stronger route, up to that many times. The

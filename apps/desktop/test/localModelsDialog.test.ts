@@ -4,7 +4,7 @@
 // global layout, an imported preset, a repository's layout file) drop the panel without error.
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { reconcile } from "../src/layout/arrangement.ts";
@@ -17,6 +17,9 @@ import { TOUR_STEPS } from "../src/tour/tourSteps.ts";
 import { appSource } from "./appSource.ts";
 
 const src = (path: string) => readFileSync(new URL(`../src/${path}`, import.meta.url), "utf8");
+/** The model dialog as one text: the dialog and its hooks and parts in models/config (the dialog is split by responsibility). */
+const dialogSource = () =>
+  [src("models/ModelConfigDialog.tsx"), ...readdirSync(new URL("../src/models/config/", import.meta.url)).map((name) => src(`models/config/${name}`))].join("\n");
 
 const GIB = 1024 ** 3;
 
@@ -80,7 +83,7 @@ test("rows and their state are keyed by path, so two repositories' models with o
 test("saving a model's switch on the page drops that model's unsaved switch in the dialog", () => {
   const page = src("models/local/LocalOverview.tsx");
   assert.match(page, /onSwitched\?\.\(spec\);\s*onChanged\(\);/);
-  const dialog = src("models/ModelConfigDialog.tsx");
+  const dialog = dialogSource();
   assert.match(dialog, /onModelSwitched=\{\(spec\) =>[\s\S]*?setLocalSwitches\(\(\{ \[spec\]: _saved, \.\.\.rest \}\) => rest\)/);
 });
 
@@ -95,7 +98,7 @@ test("models.remove may be made through the app's own connection", () => {
 // ---- The dialog opens on the page -------------------------------------------------------------
 
 test("the dialog opened on its local tab with no model shows the Local models page", () => {
-  const dialog = src("models/ModelConfigDialog.tsx");
+  const dialog = dialogSource();
   assert.match(dialog, /useState<string \| null>\(target\.id \?\? null\)/);
   assert.match(dialog, /const overview = tab === "local" && selected === null;/);
   assert.match(dialog, /\{overview && \(\s*<LocalOverview/);
@@ -120,7 +123,7 @@ test("the titlebar's tool group has the Local models button, which opens the dia
   assert.match(group, /aria-expanded=\{localPageOpen\}/);
   assert.match(group, /onClick=\{\(\) => \(localPageOpen \? setModelDialog\(null\) : openLocalModels\(\)\)\}/);
   assert.match(app, /onLocalPage=\{setLocalPageOpen\}/);
-  const dialog = src("models/ModelConfigDialog.tsx");
+  const dialog = dialogSource();
   assert.match(dialog, /useEffect\(\(\) => \{\s*setTab\(target\.tab\);\s*setSelected\(target\.id \?\? null\);\s*\}, \[target\]\);/);
   assert.match(dialog, /useEffect\(\(\) => pageShown\.current\?\.\(overview\), \[overview\]\);/);
   assert.match(dialog, /useEffect\(\(\) => \(\) => pageShown\.current\?\.\(false\), \[\]\);/);

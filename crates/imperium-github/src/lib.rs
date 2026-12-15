@@ -4,7 +4,7 @@
 //! for the pull-request card and its auto-merge and review-comment work: GraphQL and REST to
 //! `https://api.github.com` with a token that cannot be printed.
 
-#![warn(unreachable_pub)]
+#![warn(unreachable_pub, missing_docs)]
 
 pub mod git;
 mod http;
@@ -29,8 +29,11 @@ use serde_json::Value;
 /// A pull request whose latest commit has at least one failed check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailingPr {
+    /// The pull request's number.
     pub number: u64,
+    /// The pull request's head branch.
     pub branch: String,
+    /// The commit the failed checks ran on.
     pub head_sha: String,
     /// Names of the failed checks.
     pub checks: Vec<String>,
@@ -50,6 +53,7 @@ pub fn is_credential_error(error: &str) -> bool {
     .any(|marker| error.contains(marker))
 }
 
+/// A pending call on a GitHub source; resolves to the result, or the scrubbed error message.
 pub type GhFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
 const UNSUPPORTED: &str = "is not supported by this GitHub source";
