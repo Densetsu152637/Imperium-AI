@@ -3,7 +3,7 @@
 //!
 //! Each entry pins how many production lines of a file name a process API, so a second spawn in
 //! a file that already has one changes its count and fails the test just as a spawn in a new file
-//! does. Code in a trailing `#[cfg(test)] mod` is not production and is not counted. An entry
+//! does. Code in a trailing `#[cfg(test)] mod`, and a module folder's `tests.rs`, is not production and is not counted. An entry
 //! whose file has fewer lines than listed fails too, so the list cannot rot. Spawning through an
 //! alias (`use std::process::Command as C`) is caught by the `Command as ` marker.
 //!
@@ -33,12 +33,12 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-cli/src/remote.rs", 3, USER),
     ("crates/imperium-client/src/launch.rs", 3, USER),
     ("crates/imperium-core/src/checkpoints.rs", 1, BUILDS),
-    ("crates/imperium-core/src/cloud/mod.rs", 4, ONE_SHOT),
+    ("crates/imperium-core/src/cloud/opener.rs", 4, ONE_SHOT),
     ("crates/imperium-core/src/extension_install.rs", 1, BUILDS),
     ("crates/imperium-core/src/files/open.rs", 1, ONE_SHOT),
     ("crates/imperium-core/src/llama_runtime.rs", 1, MODELS),
     ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
-    ("crates/imperium-core/src/review.rs", 3, BUILDS),
+    ("crates/imperium-core/src/review/pull_request.rs", 3, BUILDS),
     ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
     ("crates/imperium-core/src/state/workspaces.rs", 4, ONE_SHOT),
     ("crates/imperium-core/src/writers.rs", 1, BUILDS),
@@ -137,7 +137,9 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             sources(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && path.file_name().is_none_or(|name| name != "tests.rs")
+        {
             out.push(path);
         }
     }
