@@ -1,6 +1,7 @@
 //! How a turn reaches its model: clients, local slots, budgets and the call's accounting.
 
 use super::*;
+use crate::runtime::{CallSpec, CallTicket};
 
 impl Agent {
     /// Tokens the next call's prompt is expected to take, for a local model's reservation: the
@@ -30,50 +31,22 @@ impl Agent {
         holder: &str,
         prompt_tokens: u32,
         uncapped: bool,
-    ) -> Result<(Arc<dyn ChatClient>, Option<LocalLease>), String> {
+    ) -> Result<CallTicket, String> {
         self.client_for(&self.model, holder, Some(prompt_tokens), uncapped)
             .await
     }
 
     /// A client for one call to `model`, with the slot held on a local model until the lease
     /// is dropped. `prompt_tokens` is the call's estimated prompt; `None` reserves the whole
-    /// context (a summary or a measurement outside the turn loop).
+    /// context (a summary or a measurement outside the turn loop). Waits for a slot when every
+    /// one is busy, and loads the model first if it is not loaded.
     pub(in crate::agent) async fn client_for(
         &self,
         model: &ResolvedModel,
         holder: &str,
         prompt_tokens: Option<u32>,
         uncapped: bool,
-    ) -> Result<(Arc<dyn ChatClient>, Option<LocalLease>), String> {
-        let (endpoint, lease) = self
-            .endpoint(model, holder, prompt_tokens, uncapped)
-            .await?;
-        let kind = &model.kind;
-        let client = self
-            .shared
-            .clients
-            .build(kind, &self.shared.http, endpoint)
-            .ok_or_else(|| format!("no model client for endpoint kind {kind:?}"))?;
-        Ok((client, lease))
-    }
-
-    /// Where to send one call to `model`, with the slot held on a local model. Waits for a slot
-    /// when every one is busy, and loads the model first if it is not loaded.
-    pub(in crate::agent) async fn endpoint(
-        &self,
-        model: &ResolvedModel,
-        holder: &str,
-        prompt_tokens: Option<u32>,
-        uncapped: bool,
-    ) -> Result<(Endpoint, Option<LocalLease>), String> {
-        if !model.local {
-            return Ok((model.endpoint.clone(), None));
-        }
-        let local = self
-            .shared
-            .local
-            .as_deref()
-            .ok_or("local models are not available: no llama.cpp runtime is configured")?;
+    ) -> Result<CallTicket, String> {
         // A session a person ran now, or that waited out its deferral, ranks as the user's.
         let priority =
             if self.shared.background.is_some() && !self.shared.controls.run_now().released() {
@@ -81,45 +54,21 @@ impl Agent {
             } else {
                 Priority::Interactive
             };
-        let acquire = local.acquire_with(
-            &model.model,
-            holder,
-            LocalRequest {
-                priority,
-                prompt_tokens,
-                uncapped,
-            },
-        );
-        tokio::pin!(acquire);
-        // Says why the call waits, each time the reason changes (or, for a slot, how many are
-        // in use), so clients can show it.
-        let mut told: (Option<imperium_api::LocalWait>, Option<u32>) = (None, None);
-        let lease = loop {
-            tokio::select! {
-                lease = &mut acquire => break lease,
-                () = tokio::time::sleep(WAIT_REASON_POLL) => {
-                    let reason = local.wait_reason(holder);
-                    let in_use = slot_wait_in_use(reason, local.slots_in_use(&model.model));
-                    if (reason, in_use) != told {
-                        if let Some(reason) = reason {
-                            self.emit(SessionEvent::LocalModelWaiting {
-                                agent_id: self.id.clone(),
-                                model: model.model.clone(),
-                                reason: wait_reason(reason),
-                                slots_in_use: in_use,
-                            });
-                        }
-                        told = (reason, in_use);
-                    }
-                }
-            }
-        }
-        .map_err(|error| format!("could not load local model {}: {error}", model.model))?;
-        let endpoint = Endpoint {
-            base_url: lease.base_url.clone(),
-            api_key: None,
-        };
-        Ok((endpoint, Some(lease)))
+        self.shared
+            .runtime
+            .open(
+                CallSpec {
+                    model,
+                    holder,
+                    prompt_tokens,
+                    uncapped,
+                    priority,
+                    agent: &self.id,
+                },
+                &|event| self.emit(event),
+            )
+            .await
+            .map_err(String::from)
     }
 
     /// Why the next call to this agent's model must not happen.
@@ -175,31 +124,8 @@ impl Agent {
         error: &imperium_models::ModelError,
         spec: &str,
     ) {
-        let charged = error.charged();
-        if charged.is_none() && !error.cost_unknown() {
-            return;
-        }
-        let usage = Usage {
-            charged,
-            ..Usage::default()
-        };
-        self.emit(SessionEvent::ModelCallCompleted {
-            model: spec.to_string(),
-            usage: token_usage(&usage),
-            duration_ms: 0,
-            queue_wait_ms: None,
-            time_to_first_token_ms: None,
-            tokens_per_sec: None,
-            cost_usd: usage.cost(None),
-            cost_currency: currency_of(&usage),
-        });
-        if charged.is_none() {
-            self.emit(SessionEvent::Notice {
-                message: format!(
-                    "a call to {spec} was charged by an amount that is not known yet; the usage \
-                     reconciliation books it"
-                ),
-            });
+        for event in self.shared.runtime.failed(spec, error) {
+            self.emit(event);
         }
     }
 
@@ -207,6 +133,7 @@ impl Agent {
         usage.cost(self.model.pricing.as_ref())
     }
 
+    /// The event for this agent's finished model call; see [`ModelRuntime::completed`].
     pub(in crate::agent) fn call_telemetry(
         &self,
         usage: &Usage,
@@ -214,28 +141,8 @@ impl Agent {
         first_token: Option<Instant>,
         queue_wait: Option<std::time::Duration>,
     ) -> SessionEvent {
-        let duration = started.elapsed();
-        let (tokens_per_sec, measured) = generation_speed(
-            usage.completion_tokens,
-            duration,
-            first_token.map(|first| first.elapsed()),
-        );
-        // The local runtime keeps the measured speed per model, which routing and the model
-        // listing report; only a real generation window goes into it.
-        if let Some(generating) = measured
-            && let Some(local) = self.local_models()
-        {
-            local.record_throughput(&self.model.model, usage.completion_tokens, generating);
-        }
-        SessionEvent::ModelCallCompleted {
-            model: self.model.spec.clone(),
-            usage: token_usage(usage),
-            duration_ms: millis(duration),
-            queue_wait_ms: queue_wait.map(millis),
-            time_to_first_token_ms: first_token.map(|first| millis(first - started)),
-            tokens_per_sec,
-            cost_usd: self.cost(usage),
-            cost_currency: currency_of(usage),
-        }
+        self.shared
+            .runtime
+            .completed(&self.model, usage, started, first_token, queue_wait)
     }
 }

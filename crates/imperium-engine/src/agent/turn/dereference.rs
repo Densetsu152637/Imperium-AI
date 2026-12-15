@@ -92,9 +92,10 @@ impl Agent {
         request: &[ChatMessage],
         budget: u32,
     ) -> Result<Completion, String> {
-        let (client, lease) = self.client_for(model, holder, prompt_tokens, false).await?;
+        let ticket = self.client_for(model, holder, prompt_tokens, false).await?;
         let mut ignore = |_: &str| {};
-        let result = client
+        let result = ticket
+            .client
             .stream(
                 ChatRequest {
                     model: &model.model,
@@ -102,9 +103,8 @@ impl Agent {
                     tools: &[],
                     slot: None,
                     max_tokens: Some(
-                        lease
-                            .as_ref()
-                            .and_then(|lease| lease.max_tokens)
+                        ticket
+                            .max_tokens()
                             .map_or(budget, |reserved| reserved.min(budget)),
                     ),
                     // A rewrite needs no deliberation: no reasoning control is sent.
@@ -114,7 +114,7 @@ impl Agent {
             )
             .await
             .map_err(|error| error.to_string());
-        drop(lease);
+        drop(ticket);
         result
     }
 }

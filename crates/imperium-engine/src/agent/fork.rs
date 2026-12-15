@@ -227,24 +227,24 @@ impl Agent {
             if let Some(why) = self.hold_unless_cancelled(&mut attached, &holder).await {
                 return self.ended(ForkEnd::Stopped(why), usage, calls);
             }
-            let (result, started, queue_wait, lease) = loop {
+            let (result, started, queue_wait, ticket) = loop {
                 // Every call is checked against the budgets, charged to the knowledge agent's
                 // model.
                 if let Some(message) = self.budget_stop().await {
                     return self.ended(ForkEnd::Failed(message), usage, calls);
                 }
                 let prompt_tokens = self.prompt_estimate(&texts);
-                let (client, lease) = match self.client(&holder, prompt_tokens, false).await {
-                    Ok(taken) => taken,
+                let ticket = match self.client(&holder, prompt_tokens, false).await {
+                    Ok(ticket) => ticket,
                     Err(message) => return self.ended(ForkEnd::Failed(message), usage, calls),
                 };
-                let queue_wait = lease.as_ref().map(|lease| lease.waited);
+                let queue_wait = ticket.queue_wait();
                 let request = ChatRequest {
                     model: &self.model.model,
                     messages: &self.messages,
                     tools,
-                    slot: lease.as_ref().and_then(|lease| lease.slot),
-                    max_tokens: lease.as_ref().and_then(|lease| lease.max_tokens),
+                    slot: ticket.slot(),
+                    max_tokens: ticket.max_tokens(),
                     effort: self.request_effort(),
                 };
                 let started = Instant::now();
@@ -252,22 +252,22 @@ impl Agent {
                 let mut stop = self.shared.controls.stop_signal();
                 let mut cancel = self.cancel_signal();
                 let streamed = tokio::select! {
-                    result = client.stream(request, &mut ignore) => Streamed::Done(result),
+                    result = ticket.client.stream(request, &mut ignore) => Streamed::Done(result),
                     () = cancelled(&mut cancel) => Streamed::Paused,
                     Ok(_) = stop.wait_for(|stopped| *stopped) => Streamed::Stopped,
                 };
                 match streamed {
-                    // The lease is kept until the reply is read: a final reply saves the slot
+                    // The ticket is kept until the reply is read: a final reply saves the slot
                     // under it.
-                    Streamed::Done(result) => break (result, started, queue_wait, lease),
+                    Streamed::Done(result) => break (result, started, queue_wait, ticket),
                     Streamed::Paused => {
-                        drop(lease);
+                        drop(ticket);
                         let why = self.stop_reason().unwrap_or(Stop::Cancelled);
                         return self.ended(ForkEnd::Stopped(why), usage, calls);
                     }
                     // The session was stopped: the request is sent again on resume.
                     Streamed::Stopped => {
-                        drop(lease);
+                        drop(ticket);
                         if let Some(why) = self.hold_unless_cancelled(&mut attached, &holder).await
                         {
                             return self.ended(ForkEnd::Stopped(why), usage, calls);
@@ -314,11 +314,8 @@ impl Agent {
             // best effort.
             if tool_calls.is_empty()
                 && !self.shared.knowledge.closed()
-                && let (Some(slot), Some(local), Some(fork)) = (
-                    lease.as_ref().and_then(|lease| lease.slot),
-                    self.local_models(),
-                    &self.fork,
-                )
+                && let (Some(slot), Some(local), Some(fork)) =
+                    (ticket.slot(), self.local_models(), &self.fork)
                 && local
                     .save_leased(&self.model.model, &holder, slot)
                     .await
@@ -327,7 +324,7 @@ impl Agent {
                 // Only a save that worked spares the after-the-fact one.
                 fork.saved.store(true, Ordering::SeqCst);
             }
-            drop(lease);
+            drop(ticket);
             if tool_calls.is_empty() {
                 let end = if text.trim().is_empty() {
                     ForkEnd::Failed("the model replied with nothing".into())
