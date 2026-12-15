@@ -770,7 +770,7 @@ mod trim_tests {
         };
         assert_eq!(
             super::manifest_notice(&manifest, 8_192),
-            "Workflow context: required context over 25% of the 8192-token window is only              suggested: a.md, b.md; not found in the workflow pack, so skipped: gone.md"
+            "Workflow context: required context over 25% of the 8192-token window is only suggested: a.md, b.md; not found in the workflow pack, so skipped: gone.md"
         );
     }
 }
