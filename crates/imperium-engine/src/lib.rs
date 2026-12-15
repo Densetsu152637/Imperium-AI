@@ -21,6 +21,7 @@ mod instructions;
 mod journal;
 mod knowledge;
 mod launcher;
+mod loop_guard;
 mod model;
 mod plan;
 mod queue;
@@ -64,6 +65,7 @@ pub use instructions::{INIT_FILE, init_prompt};
 pub use journal::{journalled_model, messages_path, read_events as journal_events};
 pub use knowledge::{KnowledgeAnswer, KnowledgeConfig, ModelAvailability};
 pub use launcher::{LaunchFuture, LaunchRequest, SessionLauncher};
+pub use loop_guard::LoopGuardConfig;
 pub use model::{
     CatalogModel, ModelError, ResolvedModel, Routed, TaskRequest, escalate, resolve_model, route,
     route_noted,

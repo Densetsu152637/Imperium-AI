@@ -16,6 +16,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { PermissionSet, SessionSummary } from "@imperium/protocol";
 
 import type { DaemonConnection } from "@imperium/client";
+import { cell } from "../shared/cell.ts";
 
 /** The Tauri command bridge, injected so a test can stand in for it. */
 export type Bridge = { inside: boolean; invoke: (command: string, args: Record<string, unknown>) => Promise<unknown> };
@@ -27,11 +28,11 @@ export type Caller = { call<Result>(method: string, params?: unknown): Promise<R
 export const appBridge = (): Bridge => ({ inside: isTauri(), invoke });
 
 /** The daemon this window is attached to (set when it connects), named to the app on each call. */
-let attached: DaemonConnection | null = null;
+const attached = cell<DaemonConnection | null>(null);
 
 /** Records the daemon this window is attached to; `null` when it disconnects. */
 export const attachDaemon = (connection: DaemonConnection | null) => {
-  attached = connection;
+  attached.set(connection);
 };
 
 /**
@@ -44,7 +45,7 @@ export async function callAsUser<Result>(
   method: string,
   params: unknown,
   bridge: Bridge = appBridge(),
-  daemon: string | null = attached?.token ?? null,
+  daemon: string | null = attached.get()?.token ?? null,
 ): Promise<Result> {
   if (!bridge.inside) return client.call<Result>(method, params);
   if (!daemon) throw new Error("This window is not connected to imperium-core.");
@@ -54,7 +55,7 @@ export async function callAsUser<Result>(
 /** A caller that sends each call through the app's own connection (see `callAsUser`). */
 export const userCaller = {
   call: <Result,>(method: string, params: unknown = {}): Promise<Result> => {
-    const daemon = attached?.token;
+    const daemon = attached.get()?.token;
     if (!daemon) return Promise.reject(new Error("This window is not connected to imperium-core."));
     return invoke<Result>("runtime_user_call", { method, params, daemon });
   },
@@ -91,6 +92,6 @@ export const turnCallerFor = (
  * pull request named for another.
  */
 export const withAttachedDaemon =
-  (call: Bridge["invoke"], daemon: () => string | null = () => attached?.token ?? null): Bridge["invoke"] =>
+  (call: Bridge["invoke"], daemon: () => string | null = () => attached.get()?.token ?? null): Bridge["invoke"] =>
   (command, args) =>
     call(command, { ...args, daemon: daemon() ?? "" });
