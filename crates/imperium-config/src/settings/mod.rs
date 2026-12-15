@@ -248,6 +248,17 @@ impl Settings {
         self.limits.validate()?;
         self.worktrees.validate()?;
         self.sessions.validate_worktree_dir()?;
+        self.validate_endpoints_and_plugins()?;
+        self.validate_catalog()?;
+        self.validate_routing_and_schedules()?;
+        self.validate_resume_and_web()?;
+        self.validate_voice_and_isolation()?;
+        self.validate_github_and_runtime()?;
+        self.validate_models()
+    }
+
+    /// Endpoint, marketplace and reserved-endpoint checks.
+    fn validate_endpoints_and_plugins(&self) -> Result<(), String> {
         if let Some((id, _)) = self
             .endpoints
             .iter()
@@ -292,6 +303,11 @@ impl Settings {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Model catalog checks.
+    fn validate_catalog(&self) -> Result<(), String> {
         let mut seen = std::collections::BTreeSet::new();
         for entry in &self.models.catalog {
             if !seen.insert(entry.id.as_str()) {
@@ -377,6 +393,11 @@ impl Settings {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Routing rule, schedule and project checks.
+    fn validate_routing_and_schedules(&self) -> Result<(), String> {
         for (index, rule) in self.routing.rules.iter().enumerate() {
             if let Some(unknown) = rule
                 .use_models
@@ -438,6 +459,11 @@ impl Settings {
                 ));
             }
         }
+        Ok(())
+    }
+
+    /// Resume and web checks.
+    fn validate_resume_and_web(&self) -> Result<(), String> {
         if !matches!(
             self.resume.mode.as_str(),
             "wait_for_reset" | "at_time" | "retry_every" | "stop"
@@ -475,6 +501,11 @@ impl Settings {
         {
             return Err("web.download_dir must be an absolute folder (or empty)".into());
         }
+        Ok(())
+    }
+
+    /// Voice, web and isolation checks.
+    fn validate_voice_and_isolation(&self) -> Result<(), String> {
         if !matches!(self.voice.local.gpu.as_str(), "auto" | "off") {
             return Err("voice.local.gpu must be auto or off".into());
         }
@@ -511,6 +542,11 @@ impl Settings {
         if self.daemon.server && self.isolation.tier == "container" {
             return Err(CONTAINER_TIER_ON_SERVER.into());
         }
+        Ok(())
+    }
+
+    /// GitHub, download directory, runtime and MCP server checks.
+    fn validate_github_and_runtime(&self) -> Result<(), String> {
         if !matches!(self.github.autofix.push.as_str(), "ask" | "auto") {
             return Err("github.autofix.push must be ask or auto".into());
         }
@@ -543,7 +579,7 @@ impl Settings {
                 ));
             }
         }
-        self.validate_models()
+        Ok(())
     }
 }
 
