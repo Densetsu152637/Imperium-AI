@@ -938,6 +938,20 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   the elastic pools item under the one KV pool. The supervisor executes each action (`Supervisor::execute`) and refuses one that would
   move a model or slot in use, or an idle unload of a model used again since it was planned. The
   supervisor no longer runs an idle-unload timer or a settings-restart task of its own.
+- **Hardware-Lock knows what stays resident.** While a model is loaded the daemon keeps one
+  *external holder* record for its server in the Hardware-Lock folder
+  (`~/.claude/hardware-lock/v2/external/imperium-<pid>.json`, or under
+  `IMPERIUM_HARDWARE_LOCK_ROOT` when Hardware-Lock has its `lockRoot` option set), labelled
+  `imperium runtime: <model> resident`, with the model's VRAM and, when it is offloaded to the CPU,
+  its RAM, in MiB (`crates/imperium-core/src/runtime_lock.rs`). The record is keyed to the server's
+  process id: Hardware-Lock counts it as a lease while that process runs and deletes it once the
+  process is gone, so a crash never strands VRAM, and the daemon removes it on unload. It is rewritten
+  when the model's memory changes and is best effort: with no Hardware-Lock folder nothing is
+  written, and a failure never fails a load. **An agent task on an already-resident model asks the
+  lock for `gpu` compute only** (for example `amounts: { gpu: 50 }`), not `vram`: the memory is
+  already granted to the runtime, and asking for it again counts it twice and queues the task behind
+  its own idle model. Ask for `vram` only for memory the task adds itself, such as a model the
+  runtime does not hold.
 - **Calls ask it.** A call whose model is not loaded asks the installed `ResidencyPolicy` what to
   swap out. The controller installs `CorePolicy`: the arbiter's rules above (never a model in
   use, the GPU rule and the critic exception, `min_residency_s`, the swaps per minute,
