@@ -3338,6 +3338,7 @@ dependencies = [
  "imperium-api",
  "imperium-config",
  "imperium-engine",
+ "imperium-limits",
  "imperium-models",
  "imperium-protocol",
  "imperium-tools",
