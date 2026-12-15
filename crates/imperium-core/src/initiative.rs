@@ -2033,4 +2033,63 @@ mod tests {
         );
         assert_eq!(list.len(), 5 + KEEP_CLOSED);
     }
+
+    #[test]
+    fn ages_are_worded_by_size() {
+        let now = 10 * DAY_MS;
+        assert_eq!(ago(now, now), "just now");
+        assert_eq!(ago(now, now - 60_000), "just now");
+        assert_eq!(ago(now, now - 2 * 60_000), "2 min ago");
+        assert_eq!(ago(now, now - 119 * 60_000), "119 min ago");
+        assert_eq!(ago(now, now - 120 * 60_000), "2 h ago");
+        assert_eq!(ago(now, now - 2879 * 60_000), "47 h ago");
+        assert_eq!(ago(now, now - 2880 * 60_000), "2 d ago");
+        assert_eq!(ago(now, now + 5), "just now");
+    }
+
+    #[test]
+    fn titles_compare_by_letters_and_digits_only() {
+        assert_eq!(normal("Tidy  the roadmap!"), "tidytheroadmap");
+        assert_eq!(normal("ÄB-1"), "äb1");
+        assert_eq!(normal("--"), "");
+    }
+
+    #[test]
+    fn a_digest_is_kept_only_during_a_review() {
+        let book = book();
+        let refused = book.set_digest("e", "s".into(), Vec::new()).unwrap_err();
+        assert_eq!(
+            refused,
+            "no initiative review is running; send a reminder only when the daemon asks for one"
+        );
+        review(&book, 1);
+        book.set_digest("e", "left".into(), Vec::new()).unwrap();
+        assert_eq!(book.snapshot("e").digest.unwrap().summary, "left");
+        assert!(book.take_review("e").unwrap().digest_given);
+        book.forget_agent("e");
+        assert_eq!(
+            book.set_digest("e", "s".into(), Vec::new()).unwrap_err(),
+            "this agent was deleted"
+        );
+    }
+
+    #[test]
+    fn the_session_limits_say_which_one_is_reached() {
+        let book = book();
+        let first = book.begin_start("e", 2, 1).unwrap();
+        assert_eq!(
+            book.begin_start("e", 2, 1).unwrap_err(),
+            "1 session(s) you started are still running (initiative.max_concurrent); wait for a report"
+        );
+        let guard = first.commit("s1");
+        assert_eq!(book.running("e"), 1);
+        drop(guard);
+        let second = book.begin_start("e", 2, 1).unwrap();
+        drop(second.commit("s2"));
+        assert_eq!(
+            book.begin_start("e", 2, 5).unwrap_err(),
+            "2 session(s) were started on your initiative today (initiative.max_sessions_per_day); suggest the rest with suggest_work"
+        );
+        assert_eq!(book.started_today("e"), 2);
+    }
 }

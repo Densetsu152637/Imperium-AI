@@ -2146,4 +2146,122 @@ enabled = false
         assert_eq!((counts.passed, counts.failed, counts.pending), (1, 2, 1));
         assert_eq!(counts.failing_names, ["bevil", "d"]);
     }
+
+    fn open_pr() -> imperium_github::PrStatus {
+        imperium_github::PrStatus {
+            node_id: "n".into(),
+            number: 7,
+            title: "t\u{202e}itle".into(),
+            url: "https://evil.example/".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_ref: "feature".into(),
+            head_sha: "0123456789abcdef".into(),
+            base_ref: "main".into(),
+            is_in_merge_queue: false,
+            review_decision: Some("APPROVED".into()),
+            mergeable: "MERGEABLE".into(),
+            merge_state: "CLEAN".into(),
+            auto_merge: None,
+            checks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_wire_status_is_built_from_what_github_reported() {
+        let settings: Result<MergeSettings, String> = Err("no".into());
+        let status = build("o/r", 7, &open_pr(), Some(&settings), true);
+        assert_eq!(status.url, "https://github.com/o/r/pull/7");
+        assert_eq!(status.title, "title");
+        assert_eq!(status.state, PrState::Open);
+        assert_eq!(status.review, PrReview::Approved);
+        assert_eq!(status.mergeable, PrConflictState::Mergeable);
+        assert_eq!(status.merge_state, "clean");
+        assert!(status.auto_archive_on_close);
+        assert!(!status.auto_merge.enabled);
+        assert_eq!(
+            status.auto_merge.reason_unavailable.as_deref(),
+            Some("this token cannot read the repository's merge settings")
+        );
+
+        let mut merged = open_pr();
+        merged.state = "MERGED".into();
+        assert_eq!(
+            build("o/r", 7, &merged, None, false)
+                .auto_merge
+                .reason_unavailable
+                .as_deref(),
+            Some("the pull request is merged")
+        );
+        let mut closed = open_pr();
+        closed.state = "CLOSED".into();
+        assert_eq!(build("o/r", 7, &closed, None, false).state, PrState::Closed);
+        let mut draft = open_pr();
+        draft.is_draft = true;
+        let draft = build("o/r", 7, &draft, None, false);
+        assert_eq!(draft.state, PrState::Draft);
+        assert_eq!(
+            draft.auto_merge.reason_unavailable.as_deref(),
+            Some("GitHub refuses auto-merge on a draft; mark it ready for review")
+        );
+        let mut queued = open_pr();
+        queued.is_in_merge_queue = true;
+        queued.review_decision = Some("CHANGES_REQUESTED".into());
+        queued.mergeable = "CONFLICTING".into();
+        let queued = build("o/r", 7, &queued, None, false);
+        assert_eq!(queued.merge_state, "queued");
+        assert_eq!(queued.review, PrReview::ChangesRequested);
+        assert_eq!(queued.mergeable, PrConflictState::Conflicting);
+        assert_eq!(
+            queued.auto_merge.reason_unavailable.as_deref(),
+            Some("this pull request is in the merge queue")
+        );
+    }
+
+    #[test]
+    fn merge_methods_convert_both_ways_and_have_names() {
+        for (github, wire, name) in [
+            (
+                imperium_github::MergeMethod::Squash,
+                PrMergeMethod::Squash,
+                "squash",
+            ),
+            (
+                imperium_github::MergeMethod::Merge,
+                PrMergeMethod::Merge,
+                "merge",
+            ),
+            (
+                imperium_github::MergeMethod::Rebase,
+                PrMergeMethod::Rebase,
+                "rebase",
+            ),
+        ] {
+            assert_eq!(method(github), wire);
+            assert_eq!(github_method(wire), github);
+            assert_eq!(method_name(wire), name);
+        }
+    }
+
+    #[test]
+    fn small_text_helpers_keep_their_output() {
+        assert_eq!(short("0123456789abcdef"), "01234567");
+        assert_eq!(short("abc"), "abc");
+        assert_eq!(pr_url("o/r", 3), "https://github.com/o/r/pull/3");
+        assert_eq!(
+            key_of("Owner/Repo", 3),
+            Key {
+                repo: "owner/repo".into(),
+                number: 3
+            }
+        );
+        assert_eq!(
+            refusal("Pull request is in clean status"),
+            "GitHub will not queue auto-merge on a pull request that can already be merged: merge it yourself"
+        );
+        assert_eq!(refusal("bad\u{202e}\nthing"), "badthing");
+        assert_eq!(authority_end("github.com/o/r"), 10);
+        assert_eq!(authority_end("evil.com?@github.com/o/r"), 8);
+        assert_eq!(authority_end("github.com"), 10);
+    }
 }
