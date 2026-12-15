@@ -243,3 +243,119 @@ fn an_unparseable_results_file_is_set_aside_not_overwritten() {
         b"{ not json"
     );
 }
+
+fn need(prompt: &super::prompts::Prompt) -> u64 {
+    u64::from(prompt.estimate() + prompt.max_tokens) * 2
+}
+
+fn names(prompts: &[&super::prompts::Prompt]) -> Vec<&'static str> {
+    prompts.iter().map(|prompt| prompt.name).collect()
+}
+
+#[test]
+fn a_context_keeps_the_prompts_it_holds_twice_over() {
+    use super::measure::usable_prompts;
+    let [short, medium, long] = &super::prompts::PROMPTS;
+    assert_eq!(
+        names(&usable_prompts(None)),
+        ["short", "medium", "long"],
+        "no planned context keeps all"
+    );
+    assert_eq!(
+        names(&usable_prompts(Some(need(long)))),
+        ["short", "medium", "long"]
+    );
+    assert_eq!(
+        names(&usable_prompts(Some(need(long) - 1))),
+        ["short", "medium"]
+    );
+    assert_eq!(names(&usable_prompts(Some(need(medium) - 1))), ["short"]);
+    assert_eq!(names(&usable_prompts(Some(need(short)))), ["short"]);
+    assert!(usable_prompts(Some(need(short) - 1)).is_empty());
+}
+
+fn finished(action: Action, ok: bool, seconds: f64) -> imperium_local::residency::Move {
+    imperium_local::residency::Move {
+        action,
+        reason: imperium_local::residency::Reason::Call,
+        ok,
+        detail: None,
+        seconds,
+        bytes: 0,
+    }
+}
+
+#[test]
+fn the_load_time_adds_the_successful_loads_of_that_model_only() {
+    use super::measure::seconds_loading;
+    let load = |model: &str| Action::Load {
+        model: model.into(),
+    };
+    let (sender, mut moves) = tokio::sync::broadcast::channel(8);
+    assert_eq!(seconds_loading(&mut moves, "m"), None);
+    sender.send(finished(load("m"), true, 1.5)).unwrap();
+    sender.send(finished(load("other"), true, 9.0)).unwrap();
+    sender.send(finished(load("m"), false, 4.0)).unwrap();
+    sender
+        .send(finished(Action::Unload { model: "m".into() }, true, 7.0))
+        .unwrap();
+    sender.send(finished(load("m"), true, 2.0)).unwrap();
+    assert_eq!(seconds_loading(&mut moves, "m"), Some(3.5));
+    assert_eq!(seconds_loading(&mut moves, "m"), None, "read once");
+}
+
+#[test]
+fn a_model_sits_on_the_gpu_in_part_or_on_the_cpu() {
+    use super::measure::placement;
+    use imperium_local::supervisor::LoadedStatus;
+    let status = |gpu_layers: u32, all: bool| LoadedStatus {
+        cpu_moe_layers: 0,
+        model_id: "m".into(),
+        runtime: "llamacpp".into(),
+        base_url: String::new(),
+        pid: None,
+        slots: 1,
+        slots_in_use: 0,
+        queued: 0,
+        gpu_layers,
+        all_layers_on_gpu: all,
+        vram_bytes: 0,
+        ram_bytes: 0,
+        idle_for: None,
+        unload_in: None,
+        claimed: false,
+        cpu_pinned: false,
+        context: 8192,
+        pool_tokens: 8192,
+        pool_reserved_tokens: 0,
+        pool_elastic: false,
+        squeezed: false,
+        stale: false,
+        draft: None,
+        draft_notice: None,
+        crashed: false,
+    };
+    assert_eq!(placement(Some(&status(32, true))), "gpu");
+    assert_eq!(placement(Some(&status(10, false))), "partial");
+    assert_eq!(placement(Some(&status(0, false))), "cpu");
+    assert_eq!(placement(None), "cpu");
+}
+
+#[test]
+fn the_request_is_pinned_to_the_leases_slot_for_llama_cpp_only() {
+    use super::measure::request_body;
+    let [short, ..] = &super::prompts::PROMPTS;
+    let lease = |slot, cap| imperium_api::LocalLease::new("http://x/v1".into(), slot, cap, ());
+    let body = request_body("m", "llamacpp", short, &lease(Some(2), Some(50)));
+    assert_eq!(body["model"], "m");
+    assert_eq!(body["max_tokens"], 50, "the lease's cap is lower");
+    assert_eq!(body["id_slot"], 2);
+    assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+    assert_eq!(body["seed"], 1);
+    assert_eq!(body["stream_options"]["include_usage"], true);
+    assert_eq!(body["messages"][0]["content"], short.text());
+    let uncapped = request_body("m", "vllm", short, &lease(Some(2), None));
+    assert_eq!(uncapped["max_tokens"], short.max_tokens);
+    assert!(uncapped.get("id_slot").is_none());
+    assert!(uncapped.get("chat_template_kwargs").is_none());
+}

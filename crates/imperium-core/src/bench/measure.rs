@@ -1,5 +1,11 @@
 //! Measuring one model from the real stream.
 
+use imperium_api::LocalLease;
+use imperium_local::residency::Move;
+use imperium_local::supervisor::LoadedStatus;
+use tokio::sync::broadcast::Receiver;
+
+use super::memory::Peak;
 use super::*;
 
 pub(super) fn wait_text(wait: Option<LocalWait>, level: Load) -> &'static str {
@@ -20,6 +26,8 @@ pub(super) fn wait_text(wait: Option<LocalWait>, level: Load) -> &'static str {
     }
 }
 
+/// Measures one model: loads it through the residency path as a background call, sends the
+/// usable prompts and returns what the stream showed, with the memory peak of the whole run.
 pub(super) async fn measure_model(
     state: &Arc<DaemonState>,
     run_id: &str,
@@ -28,7 +36,6 @@ pub(super) async fn measure_model(
 ) -> Result<BenchResult, String> {
     let local = state.local_runtime().ok_or("no local models are set up")?;
     let supervisor = Arc::clone(&local.supervisor);
-    let bench = state.bench();
     let row = state
         .local_models()
         .models
@@ -38,38 +45,13 @@ pub(super) async fn measure_model(
     // Reading starts before anything loads, so the load's own memory is in the peak.
     let memory = MemoryWatch::start(Arc::clone(&supervisor), id.to_string());
 
-    // A cold start is wanted to time the load: a model that has sat idle past the interactive
-    // hold is unloaded first, by the residency controller, which also refuses while anything
-    // uses it. A model used more recently, or any model while the machine is saturated, is
-    // left loaded and its load is not timed.
-    let hold = Duration::from_secs(state.settings().load.interactive_hold_min * 60);
-    let idle_long_enough = supervisor
-        .loaded()
-        .iter()
-        .find(|loaded| loaded.model_id == id)
-        .is_some_and(|loaded| loaded.idle_for.is_some_and(|idle| idle > hold));
-    if cold && idle_long_enough && state.load_view().level() != Load::Saturated {
-        bench.update(state, run_id, |run| {
-            run.step = Some("unloading the idle model to time its load".into());
-        });
-        let _ = state.unload_local_model(id).await;
-    }
+    unload_idle_for_cold_start(state, &supervisor, run_id, id, cold).await;
     let loaded_before = supervisor
         .loaded()
         .iter()
         .any(|loaded| loaded.model_id == id);
 
-    let usable: Vec<&Prompt> = {
-        let context = supervisor.planned_context(id);
-        PROMPTS
-            .iter()
-            .filter(|prompt| {
-                context.is_none_or(|context| {
-                    u64::from(prompt.estimate() + prompt.max_tokens) * 2 <= context
-                })
-            })
-            .collect()
-    };
+    let usable = usable_prompts(supervisor.planned_context(id));
     if usable.is_empty() {
         return Err("the model's context is too small for any benchmark prompt".into());
     }
@@ -86,107 +68,33 @@ pub(super) async fn measure_model(
         prompt_tokens: Some(reserve),
         uncapped: false,
     };
-    let acquiring = supervisor.acquire_with(id, &caller, request);
-    tokio::pin!(acquiring);
-    let lease = loop {
-        tokio::select! {
-            acquired = &mut acquiring => break acquired.map_err(|error| {
-                format!("could not load {id}: {error}")
-            })?,
-            () = tokio::time::sleep(STEP_INTERVAL) => {
-                let text = wait_text(supervisor.wait_reason(&caller), state.load_view().level());
-                bench.update(state, run_id, |run| {
-                    if run.step.as_deref() != Some(text) {
-                        run.step = Some(text.into());
-                    }
-                });
-            }
-        }
-    };
+    let lease = acquire_lease(state, &supervisor, run_id, id, &caller, request).await?;
     // The machine as the model's turn began (the worse of this and the level after the last
     // prompt is stored, since a busy machine spoils the numbers).
     let mut level = state.load_view().level();
 
-    // The load the call made, from the runtime's own record of it.
-    let mut load_s = None;
-    loop {
-        match moves.try_recv() {
-            Ok(done) => {
-                if done.ok && matches!(&done.action, Action::Load { model } if model == id) {
-                    load_s = Some(load_s.unwrap_or(0.0) + done.seconds);
-                }
-            }
-            Err(TryRecvError::Lagged(_)) => {}
-            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
-        }
-    }
-    if loaded_before {
-        // It was loaded before the call, so nothing was timed.
-        load_s = None;
-    }
-
+    // The load the call made, from the runtime's own record of it; a model that was loaded
+    // before the call had nothing timed.
+    let load_s = seconds_loading(&mut moves, id).filter(|_| !loaded_before);
     let status = supervisor
         .loaded()
         .into_iter()
         .find(|loaded| loaded.model_id == id);
-    let placement = match &status {
-        Some(loaded) if loaded.all_layers_on_gpu => "gpu",
-        Some(loaded) if loaded.gpu_layers > 0 => "partial",
-        _ => "cpu",
-    };
+    let placement = placement(status.as_ref());
 
     let first_limit = match supervisor.launch(id).max_wait_s {
         0 => DEFAULT_FIRST_TOKEN_LIMIT,
         seconds => Duration::from_secs(seconds),
     };
-    let http = reqwest::Client::new();
-    let url = format!("{}/chat/completions", lease.base_url.trim_end_matches('/'));
-    let mut measured = Vec::new();
-    let count = usable.len();
-    for (index, prompt) in usable.into_iter().enumerate() {
-        bench.update(state, run_id, |run| {
-            run.step = Some(format!("prompt {} of {count} ({})", index + 1, prompt.name));
-        });
-        let mut body = json!({
-            "model": id,
-            "messages": [{"role": "user", "content": prompt.text()}],
-            "max_tokens": lease
-                .max_tokens
-                .map_or(prompt.max_tokens, |cap| cap.min(prompt.max_tokens)),
-            "temperature": 0,
-            "seed": 1,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-            "cache_prompt": false,
-        });
-        if row.runtime == "llamacpp" {
-            if let Some(slot) = lease.slot {
-                body["id_slot"] = json!(slot);
-            }
-            // A thinking model answers at once, so the numbers are of the same kind for all.
-            body["chat_template_kwargs"] = json!({"enable_thinking": false});
-        }
-        let streamed = stream_once(&http, &url, &body, first_limit, IDLE_LIMIT)
-            .await
-            .map_err(|error| format!("the {} prompt failed: {error}", prompt.name))?;
-        measured.push(prompt_result(prompt, &streamed));
-    }
+    let measured =
+        measure_prompts(state, run_id, id, &row.runtime, &lease, usable, first_limit).await?;
     level = level.max(state.load_view().level());
     drop(lease);
     let peak = memory.finish();
-    // The peak refines the planner's memory estimate for this model on this machine.
     if measured.is_empty() {
         return Err("no prompt was measured".into());
     }
-    // Only a run that answered its prompts refines the planner's memory estimate for this
-    // model on this machine.
-    if let Some(factor) = supervisor.record_measured_memory(id, peak.ram, peak.vram) {
-        tracing::info!(
-            model = id,
-            factor_permille = factor,
-            "memory estimate calibrated"
-        );
-    }
+    calibrate_memory(&supervisor, id, &peak);
     let (ttft_ms, prompt_tok_s, gen_tok_s) = summarise(&measured);
     let (fingerprint, hardware) = current_fingerprints(state, &row.runtime);
     Ok(BenchResult {
@@ -207,6 +115,163 @@ pub(super) async fn measure_model(
         prompts: measured,
         error: None,
     })
+}
+
+/// A cold start is wanted to time the load: a model that has sat idle past the interactive
+/// hold is unloaded first, by the residency controller, which also refuses while anything
+/// uses it. A model used more recently, or any model while the machine is saturated, is
+/// left loaded and its load is not timed.
+async fn unload_idle_for_cold_start(
+    state: &Arc<DaemonState>,
+    supervisor: &Supervisor,
+    run_id: &str,
+    id: &str,
+    cold: bool,
+) {
+    let hold = Duration::from_secs(state.settings().load.interactive_hold_min * 60);
+    let idle_long_enough = supervisor
+        .loaded()
+        .iter()
+        .find(|loaded| loaded.model_id == id)
+        .is_some_and(|loaded| loaded.idle_for.is_some_and(|idle| idle > hold));
+    if cold && idle_long_enough && state.load_view().level() != Load::Saturated {
+        state.bench().update(state, run_id, |run| {
+            run.step = Some("unloading the idle model to time its load".into());
+        });
+        let _ = state.unload_local_model(id).await;
+    }
+}
+
+/// The prompts a model's planned context can hold, a prompt and its reply twice over; all of
+/// them while no context is planned.
+pub(super) fn usable_prompts(context: Option<u64>) -> Vec<&'static Prompt> {
+    PROMPTS
+        .iter()
+        .filter(|prompt| {
+            context.is_none_or(|context| {
+                u64::from(prompt.estimate() + prompt.max_tokens) * 2 <= context
+            })
+        })
+        .collect()
+}
+
+/// Waits for the call's lease on the model, telling the run what it waits for while it does.
+async fn acquire_lease(
+    state: &Arc<DaemonState>,
+    supervisor: &Supervisor,
+    run_id: &str,
+    id: &str,
+    caller: &str,
+    request: LocalRequest,
+) -> Result<LocalLease, String> {
+    let acquiring = supervisor.acquire_with(id, caller, request);
+    tokio::pin!(acquiring);
+    loop {
+        tokio::select! {
+            acquired = &mut acquiring => break acquired.map_err(|error| {
+                format!("could not load {id}: {error}")
+            }),
+            () = tokio::time::sleep(STEP_INTERVAL) => {
+                let text = wait_text(supervisor.wait_reason(caller), state.load_view().level());
+                state.bench().update(state, run_id, |run| {
+                    if run.step.as_deref() != Some(text) {
+                        run.step = Some(text.into());
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// The seconds the successful loads of `id` took among the moves received so far; `None` when
+/// there were none.
+pub(super) fn seconds_loading(moves: &mut Receiver<Move>, id: &str) -> Option<f64> {
+    let mut load_s = None;
+    loop {
+        match moves.try_recv() {
+            Ok(done) => {
+                if done.ok && matches!(&done.action, Action::Load { model } if model == id) {
+                    load_s = Some(load_s.unwrap_or(0.0) + done.seconds);
+                }
+            }
+            Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
+    load_s
+}
+
+/// Where the model's layers are: all on the GPU, some of them, or none.
+pub(super) fn placement(status: Option<&LoadedStatus>) -> &'static str {
+    match status {
+        Some(loaded) if loaded.all_layers_on_gpu => "gpu",
+        Some(loaded) if loaded.gpu_layers > 0 => "partial",
+        _ => "cpu",
+    }
+}
+
+/// Sends each prompt through the lease and measures its stream, telling the run which prompt
+/// it is on.
+async fn measure_prompts(
+    state: &Arc<DaemonState>,
+    run_id: &str,
+    id: &str,
+    runtime: &str,
+    lease: &LocalLease,
+    usable: Vec<&Prompt>,
+    first_limit: Duration,
+) -> Result<Vec<BenchPrompt>, String> {
+    let http = reqwest::Client::new();
+    let url = format!("{}/chat/completions", lease.base_url.trim_end_matches('/'));
+    let mut measured = Vec::new();
+    let count = usable.len();
+    for (index, prompt) in usable.into_iter().enumerate() {
+        state.bench().update(state, run_id, |run| {
+            run.step = Some(format!("prompt {} of {count} ({})", index + 1, prompt.name));
+        });
+        let body = request_body(id, runtime, prompt, lease);
+        let streamed = stream_once(&http, &url, &body, first_limit, IDLE_LIMIT)
+            .await
+            .map_err(|error| format!("the {} prompt failed: {error}", prompt.name))?;
+        measured.push(prompt_result(prompt, &streamed));
+    }
+    Ok(measured)
+}
+
+/// The chat request for one prompt: a fixed seed and no sampling, so runs compare.
+pub(super) fn request_body(id: &str, runtime: &str, prompt: &Prompt, lease: &LocalLease) -> Value {
+    let mut body = json!({
+        "model": id,
+        "messages": [{"role": "user", "content": prompt.text()}],
+        "max_tokens": lease
+            .max_tokens
+            .map_or(prompt.max_tokens, |cap| cap.min(prompt.max_tokens)),
+        "temperature": 0,
+        "seed": 1,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "cache_prompt": false,
+    });
+    if runtime == "llamacpp" {
+        if let Some(slot) = lease.slot {
+            body["id_slot"] = json!(slot);
+        }
+        // A thinking model answers at once, so the numbers are of the same kind for all.
+        body["chat_template_kwargs"] = json!({"enable_thinking": false});
+    }
+    body
+}
+
+/// Only a run that answered its prompts refines the planner's memory estimate for this model on
+/// this machine.
+fn calibrate_memory(supervisor: &Supervisor, id: &str, peak: &Peak) {
+    if let Some(factor) = supervisor.record_measured_memory(id, peak.ram, peak.vram) {
+        tracing::info!(
+            model = id,
+            factor_permille = factor,
+            "memory estimate calibrated"
+        );
+    }
 }
 
 /// One prompt's numbers from its stream. Without a usage report the prompt's size is only an
