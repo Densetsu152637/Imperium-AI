@@ -1620,6 +1620,32 @@ nothing runs. Still without twins: the safety floor in plan, default and acceptE
 ask and auto modes, agent installs (only an unknown tool's refusal is covered) and bridged
 calls.
 
+**A subagent's harness** (RatioHost stage 6,
+[03](03-agent-engine.md#subagents-on-a-ratio-harness-implemented-in-part)) gets a session scope
+no wider than its parent's: the meet, in every dimension (tools, mode, rules, folders,
+location, `sees`, caps, depth, width, heap, attended), of its own authority and the parent's,
+where the parent's is Imperium's record of the frame whose `spawn_agent` call started it, or the
+delegating agent's own authority. Each turn's tokens, cost and model calls are carved from what
+that frame has left (its `spawn_agent` `budget`, else a 1 / min(width, 4) share), held on the
+frame's ledger while it runs and charged back what it spent, so a frame's children together
+never spend more than its cap. Carves are read and held under one host lock, so carves made at
+once never share a remainder. Residual risk: Ratio v0.7.0 offers a host no checked reservation
+of arbitrary amounts, and its own admissions do not take that lock, so a model call a parallel
+branch of the same frame admits between a carve's read and its hold can overcommit the frame
+by that one call. It needs a Ratio follow-up: a checked `try_hold` of arbitrary amounts under
+the ledger lock. A resumed run is within its resumer's authority too, and a narrower frame
+cannot message a wider running harness subagent. Its frame is one deeper than the parent's (a parent at the depth limit starts none) and
+never writes memory. Its calls then pass the four steps above on
+its own agent, so the session's rules, floor and approvals apply as for any call. Which package
+it may run is decided before it starts: only with `ratio.enabled`, only an offered package when
+a model or a project's, plugin's or pack's agent file names it, never a plugin's or project's
+package before their gates. Tests check Ratio's own `check_within` against the parent for
+every combination of parents and subagents, with a twin per dimension that fails when the
+subagent is widened in it, and run a scripted harness subagent end to end: its report reaches
+the parent, an agent file's narrower tools hold, a refused harness starts nothing, a cancelled
+one stops and reports so (also before its first turn), and one started from a harness frame
+narrowed in its budget and attendance has that frame's cap and is unattended.
+
 ### Git rules (implemented)
 
 Two rules about git come from the agent policy and are enforced by the floor, not left to

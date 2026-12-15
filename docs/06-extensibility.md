@@ -508,7 +508,14 @@ You review code. Report only problems you can point to ...
   that sets a `harness` replaces one, and one that does not (a plain subagent) cannot: those names
   are reserved, so it never turns `--harness consul` into a native run. A selected profile's
   `model`, `tools` and body apply to the session's root as they do to a subagent
-  ([03](03-agent-engine.md#ratio-harness-selection-implemented)). For example:
+  ([03](03-agent-engine.md#ratio-harness-selection-implemented)). A file spawned as a subagent
+  (`spawn_agent`'s `agent`) runs its `harness` too, as that agent, with the tools it lists and
+  never more authority than its parent (RatioHost stage 6,
+  [03](03-agent-engine.md#subagents-on-a-ratio-harness-implemented-in-part)): your own file
+  names any package and configures it with `harness_settings`; a plugin's, a project's or a
+  workflow pack's names only a package `harness.offered` lists, and its `harness_settings` are
+  ignored. An `aedile-code` file of yours (`harness: ratio:user:aedile`) picks Aedile's `code`
+  craft by its name. For example:
 
   ```markdown
   ---
