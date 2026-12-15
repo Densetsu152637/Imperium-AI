@@ -52,23 +52,34 @@ const MANIFEST_FILE: &str = ".claude-plugin/plugin.json";
 /// Where a marketplace install records its entry inside the plugin folder.
 pub const ENTRY_FILE: &str = ".claude-plugin/marketplace-entry.json";
 
+/// A plugin as it was loaded from its folder.
 #[derive(Debug, Clone)]
 pub struct Plugin {
+    /// The plugin's name.
     pub name: String,
     /// The manifest's description; empty when it has none.
     pub description: String,
+    /// The plugin's version, if it states one.
     pub version: Option<String>,
     /// The plugin's own claims about itself: unverified.
     pub author: Option<Author>,
+    /// The plugin's home page.
     pub homepage: Option<String>,
+    /// The plugin's source repository.
     pub repository: Option<String>,
+    /// The plugin's licence.
     pub license: Option<String>,
+    /// Words the plugin is found by.
     pub keywords: Vec<String>,
+    /// The plugin's folder.
     pub root: PathBuf,
+    /// The hooks the plugin declares.
     pub hooks: Vec<Hook>,
+    /// The MCP servers the plugin declares.
     pub servers: Vec<ServerSpec>,
     /// Folders the manifest declared besides `commands/` and `agents/`, inside the plugin.
     pub extra_commands: Vec<PathBuf>,
+    /// Folders the manifest declared besides `agents/`, inside the plugin.
     pub extra_agents: Vec<PathBuf>,
     /// Whether the plugin was in the `downloaded` set when loaded.
     pub downloaded: bool,
@@ -90,6 +101,7 @@ pub struct PluginSecrets(std::sync::Arc<SecretLookup>);
 type SecretLookup = dyn Fn(&str, &str) -> Option<String> + Send + Sync;
 
 impl PluginSecrets {
+    /// Secrets looked up by `(plugin, variable)` through `lookup`.
     pub fn new(lookup: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) -> Self {
         PluginSecrets(std::sync::Arc::new(lookup))
     }
@@ -112,18 +124,22 @@ impl std::fmt::Debug for PluginSecrets {
 }
 
 impl Plugin {
+    /// The plugin's origin label, `plugin:<name>`.
     pub fn origin(&self) -> String {
         format!("plugin:{}", self.name)
     }
 
+    /// The plugin's `skills/` folder.
     pub fn skills_dir(&self) -> PathBuf {
         self.root.join("skills")
     }
 
+    /// The plugin's `commands/` folder.
     pub fn commands_dir(&self) -> PathBuf {
         self.root.join("commands")
     }
 
+    /// The plugin's `agents/` folder.
     pub fn agents_dir(&self) -> PathBuf {
         self.root.join("agents")
     }
@@ -132,8 +148,11 @@ impl Plugin {
 /// Who wrote a plugin or owns a marketplace.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Author {
+    /// The author's name.
     pub name: String,
+    /// The author's email address.
     pub email: Option<String>,
+    /// The author's web address.
     pub url: Option<String>,
 }
 
@@ -178,9 +197,13 @@ pub enum Declared {
 /// The components a manifest or marketplace entry names beyond the default folders.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Components {
+    /// Command paths, as written.
     pub commands: Vec<String>,
+    /// Agent paths, as written.
     pub agents: Vec<String>,
+    /// Hook declarations.
     pub hooks: Vec<Declared>,
+    /// MCP server declarations.
     pub mcp_servers: Vec<Declared>,
 }
 
@@ -198,20 +221,30 @@ impl Components {
 /// and left out; a metadata field of the wrong type is left out without a report.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Fields {
+    /// The plugin's name, when it states one.
     pub name: Option<String>,
+    /// What the plugin does; empty when it has no description.
     pub description: String,
+    /// The plugin's version.
     pub version: Option<String>,
+    /// The plugin's author.
     pub author: Option<Author>,
+    /// The plugin's home page.
     pub homepage: Option<String>,
+    /// The plugin's source repository.
     pub repository: Option<String>,
+    /// The plugin's licence.
     pub license: Option<String>,
+    /// Words the plugin is found by.
     pub keywords: Vec<String>,
     /// The names of the options in `userConfig`, which Imperium does not ask for.
     pub user_config: Vec<String>,
+    /// The components named beyond the default folders.
     pub components: Components,
 }
 
 impl Fields {
+    /// Reads the fields from `value`; what is wrong with a component field is added to `notes`.
     pub fn from_value(value: &Value, notes: &mut Vec<String>) -> Fields {
         let text = |key: &str| {
             value
@@ -808,7 +841,9 @@ fn unsupported_outputs(hooks: &[Hook], root: &Path, origin: &str) -> Vec<String>
 /// version, and digesting.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunSummary {
+    /// The hooks the plugin would run.
     pub hooks: Vec<HookRun>,
+    /// The MCP servers the plugin would start.
     pub servers: Vec<ServerRun>,
     /// The Ratio packages of the plugin's `harnesses/` folder (their names; the content hash
     /// covers the files). Left out of the canonical JSON when empty, so the digest of a plugin
@@ -864,10 +899,12 @@ fn unroot(value: &mut Value, root: &str) {
     }
 }
 
+/// One hook a plugin would run, for showing before it is installed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HookRun {
     /// The Imperium event name (`tool.before`).
     pub event: String,
+    /// The tool names the hook applies to.
     pub matcher: String,
     /// The command line with `${CLAUDE_PLUGIN_ROOT}` expanded; empty for an HTTP hook. With
     /// `args` it is the program they are passed to.
@@ -877,6 +914,7 @@ pub struct HookRun {
     /// `args` has a different digest than before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
+    /// Where an HTTP hook POSTs its payload.
     pub url: Option<String>,
     /// Starts a launcher that fetches more code.
     pub launcher: bool,
@@ -906,16 +944,20 @@ impl HookRun {
     }
 }
 
+/// One MCP server a plugin would start, for showing before it is installed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ServerRun {
     /// The namespaced name (`<plugin>_<server>`).
     pub name: String,
     /// `stdio` or `http`.
     pub transport: String,
+    /// The program a stdio server runs.
     pub command: Option<String>,
+    /// The program's arguments.
     pub args: Vec<String>,
     /// Names, never values, of the environment a stdio server is given.
     pub env_names: Vec<String>,
+    /// An HTTP server's address.
     pub url: Option<String>,
     /// Names, never values, of the headers an HTTP server sends.
     pub header_names: Vec<String>,

@@ -41,17 +41,28 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(300);
 /// Most of an HTTP hook's answer that is read.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
+/// When a hook runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HookEvent {
+    /// A session started.
     SessionStart,
+    /// The user submitted a prompt; a hook may block or rewrite it.
     PromptSubmit,
+    /// A tool is about to run; a hook may block or rewrite the call.
     ToolBefore,
+    /// A tool ran.
     ToolAfter,
+    /// A subagent was started.
     AgentSpawn,
+    /// A subagent finished.
     AgentComplete,
+    /// A session ended.
     SessionEnd,
+    /// A turn started.
     TurnStart,
+    /// A turn ended.
     TurnEnd,
+    /// A tool call asked the user for permission.
     PermissionRequested,
     /// A review, review comment or conversation comment arrived on a pull request bound to the
     /// session whose auto-fix switch is on, with `address_review` among the responders. Raised by
@@ -62,6 +73,7 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// The event's name in configuration and hook payloads, such as `tool.before`.
     pub fn as_str(self) -> &'static str {
         match self {
             HookEvent::SessionStart => "session.start",
@@ -116,8 +128,10 @@ impl HookEvent {
     }
 }
 
+/// One hook: what it listens to, what it runs, and how long it may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hook {
+    /// The event the hook runs on.
     pub event: HookEvent,
     /// Tool names this hook applies to, `|`-separated; empty or `*` matches every tool.
     pub matcher: String,
@@ -129,9 +143,11 @@ pub struct Hook {
     pub args: Option<Vec<String>>,
     /// Where an HTTP hook POSTs its payload instead of running `command`.
     pub http: Option<HttpTarget>,
+    /// The longest the hook may run before it is stopped.
     pub timeout: Duration,
     /// Working directory; the project folder when unset.
     pub cwd: Option<PathBuf>,
+    /// Where the hook came from: the user's configuration or `plugin:<name>`.
     pub origin: String,
     /// Whether the hook's rewrites are honoured: true for the user's own configuration, false
     /// for a plugin an agent installed.
@@ -159,6 +175,7 @@ type SecretReader = dyn Fn(&str) -> Option<String> + Send + Sync;
 pub struct Secrets(Arc<SecretReader>);
 
 impl Secrets {
+    /// A reader that looks a secret up by name.
     pub fn new(read: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
         Secrets(Arc::new(read))
     }
@@ -173,7 +190,9 @@ impl fmt::Debug for Secrets {
 /// What blocking hooks decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
+    /// The action may go ahead.
     Allow,
+    /// A hook refused the action; holds the reason.
     Block(String),
 }
 
@@ -200,6 +219,7 @@ impl Answer {
 /// The hooks' decision on an event that may be rewritten, with any rewrite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rewriting {
+    /// Whether the action may go ahead.
     pub verdict: Verdict,
     /// For `tool.before`: the tool's new arguments (an object), after every hook that rewrote
     /// them, each seeing the last one's result. Never set with a block.
@@ -266,6 +286,7 @@ pub struct Hooks {
 }
 
 impl Hooks {
+    /// A set of hooks that runs them in order, with no secret reader.
     pub fn new(hooks: Vec<Hook>) -> Self {
         Hooks {
             hooks,
@@ -281,6 +302,7 @@ impl Hooks {
         self
     }
 
+    /// Whether there are no hooks.
     pub fn is_empty(&self) -> bool {
         self.hooks.is_empty()
     }
@@ -292,6 +314,7 @@ impl Hooks {
             .any(|hook| hook.event == event && hook.matches(tool))
     }
 
+    /// How many hooks there are.
     pub fn len(&self) -> usize {
         self.hooks.len()
     }
@@ -732,7 +755,9 @@ async fn run_http(
 /// `[[hooks]]` entries in Imperium configuration.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConfiguredHook {
+    /// The event's name, such as `tool.before`.
     pub event: String,
+    /// The tool names the hook applies to, `|`-separated; empty or `*` matches every tool.
     #[serde(default)]
     pub matcher: String,
     /// The command to run; or `url`, not both.
@@ -744,11 +769,13 @@ pub struct ConfiguredHook {
     /// An HTTP hook's extra headers; values may use `${secret:name}`.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// How long the hook may run, in seconds; capped at five minutes, with a default when unset.
     #[serde(default)]
     pub timeout_s: Option<u64>,
 }
 
 impl ConfiguredHook {
+    /// Checks the entry and turns it into a [`Hook`]; `origin` says where it came from.
     pub fn into_hook(self, origin: &str) -> Result<Hook, String> {
         let event = HookEvent::parse(&self.event)
             .ok_or_else(|| format!("unknown hook event {:?}", self.event))?;

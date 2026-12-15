@@ -42,6 +42,7 @@ const SUPPORTED_FIELDS: &[&str] = &[
     "version",
 ];
 
+/// A skill: instructions an agent loads by name when its task calls for them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
     /// The name in the skill's front matter (or its folder name): the bare name.
@@ -49,6 +50,7 @@ pub struct Skill {
     /// The plugin or pack namespace: a skill with one is named `<prefix>:<name>` in the index
     /// and for `load_skill`, where the bare name also works while it is unique.
     pub prefix: Option<String>,
+    /// What the skill is for, as its front matter says.
     pub description: String,
     /// The folder holding `SKILL.md` and its resources.
     pub dir: PathBuf,
@@ -79,6 +81,7 @@ pub struct Skill {
 /// wildcards), and what is in its parentheses (`Bash(git diff *)`), if anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllowedTool {
+    /// The tool's name.
     pub tool: String,
     /// A command pattern or a path pattern; `None` for the whole tool (`Bash`, `Bash()`,
     /// `Bash(*)`).
@@ -160,7 +163,9 @@ impl Skill {
 /// A folder of skills, where it came from, and the namespace and root its skills have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillSource {
+    /// The folder holding the skills.
     pub folder: PathBuf,
+    /// Where the folder came from, such as `user`, `project` or `plugin:<name>`.
     pub origin: String,
     /// Namespace of its skills (`<prefix>:<skill>`).
     pub prefix: Option<String>,

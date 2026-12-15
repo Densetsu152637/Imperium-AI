@@ -127,13 +127,16 @@ pub fn find<'a>(agents: &'a [AgentDef], name: &str) -> Option<&'a AgentDef> {
 /// An `agents/` folder to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentFolder {
+    /// The folder to read.
     pub dir: PathBuf,
+    /// Where the folder came from, such as `user`, `project` or `plugin:<name>`.
     pub origin: String,
     /// The namespace of its agents (a pack's `skills_prefix`).
     pub namespace: Option<String>,
 }
 
 impl AgentFolder {
+    /// A folder with no namespace.
     pub fn new(dir: PathBuf, origin: impl Into<String>) -> Self {
         AgentFolder {
             dir,

@@ -6,7 +6,7 @@
 //! `prompt.submit` hook may be a security check, so every hook is active from the start (they
 //! cost no context and run nothing until their event).
 
-#![warn(unreachable_pub)]
+#![warn(unreachable_pub, missing_docs)]
 
 pub mod activation;
 pub mod agents;
@@ -33,6 +33,7 @@ pub use skills::{Skill, SkillSource};
 pub struct Sources {
     /// The user's configuration folder: `skills/`, `commands/`, and `plugins/` inside it.
     pub config_dir: PathBuf,
+    /// The project folder.
     pub project_dir: PathBuf,
     /// More plugin folders (each a plugin, or a folder of plugins). These may include folders an
     /// environment's configuration added, so a plugin found only here is not the user's own.
@@ -46,6 +47,7 @@ pub struct Sources {
     pub disabled_plugins: Vec<String>,
     /// `[[hooks]]` from the user's configuration.
     pub hooks: Vec<ConfiguredHook>,
+    /// How long a plugin's MCP server may take to answer a request.
     pub server_timeout: Duration,
     /// Load skills and plugins on first use; off, everything loads up front.
     pub lazy: bool,
@@ -83,8 +85,11 @@ pub struct SkillGate {
 /// Everything extensions contribute to a session.
 #[derive(Debug, Clone, Default)]
 pub struct Extensions {
+    /// The skills found, after precedence.
     pub skills: Vec<Skill>,
+    /// The hooks to run, from the user's configuration and from plugins.
     pub hooks: Hooks,
+    /// The slash commands found.
     pub commands: Vec<SlashCommand>,
     /// Named subagents, by name, after precedence (see [`agents`]).
     pub agents: Vec<AgentDef>,
