@@ -22,12 +22,10 @@ pub(super) const ANSWER_REMOVED: [&str; 4] = [
     "proxy-authenticate",
 ];
 
-/// Parses an answer head strictly and rewrites it for the browser. `head_request` is whether
-/// the request was a `HEAD`, whose answer has no body whatever its headers say.
-pub(super) fn parse_answer(head: &[u8], head_request: bool) -> Result<Answer, Fail> {
-    let text = head.strip_suffix(b"\r\n\r\n").ok_or(BAD_ANSWER)?;
-    let lines = split_lines(text);
-    let first = lines.first().ok_or(BAD_ANSWER)?;
+/// The status code of an answer's status line (`HTTP/1.1 200 OK`), strictly. A `101` is refused:
+/// the proxy never asks for a protocol switch (it refuses `Upgrade`), so one is not an answer
+/// to anything it sent.
+fn answer_status(first: &[u8]) -> Result<u16, Fail> {
     let status_text = first
         .strip_prefix(b"HTTP/1.1 ")
         .or_else(|| first.strip_prefix(b"HTTP/1.0 "))
@@ -49,6 +47,42 @@ pub(super) fn parse_answer(head: &[u8], head_request: bool) -> Result<Answer, Fa
     if status == 101 {
         return Err(BAD_ANSWER);
     }
+    Ok(status)
+}
+
+/// How an answer's body is framed: none for an interim answer, a `HEAD`, `204` and `304`, else
+/// by the last transfer coding, else by the stated length, else until the connection closes.
+fn answer_body(
+    interim: bool,
+    head_request: bool,
+    status: u16,
+    last_coding: Option<String>,
+    lengths: &[u64],
+) -> Body {
+    if interim || head_request || status == 204 || status == 304 {
+        Body::Done
+    } else if let Some(coding) = last_coding {
+        if coding == "chunked" {
+            Body::Chunked(Chunk::START)
+        } else {
+            Body::UntilClose
+        }
+    } else {
+        match lengths.first() {
+            Some(0) => Body::Done,
+            Some(length) => Body::Length(*length),
+            None => Body::UntilClose,
+        }
+    }
+}
+
+/// Parses an answer head strictly and rewrites it for the browser. `head_request` is whether
+/// the request was a `HEAD`, whose answer has no body whatever its headers say.
+pub(super) fn parse_answer(head: &[u8], head_request: bool) -> Result<Answer, Fail> {
+    let text = head.strip_suffix(b"\r\n\r\n").ok_or(BAD_ANSWER)?;
+    let lines = split_lines(text);
+    let first = lines.first().ok_or(BAD_ANSWER)?;
+    let status = answer_status(first)?;
     let interim = status < 200;
     let mut out = Vec::with_capacity(head.len() + 24);
     out.extend_from_slice(first);
@@ -105,21 +139,7 @@ pub(super) fn parse_answer(head: &[u8], head_request: bool) -> Result<Answer, Fa
     if lengths.windows(2).any(|pair| pair[0] != pair[1]) {
         return Err(BAD_ANSWER);
     }
-    let body = if interim || head_request || status == 204 || status == 304 {
-        Body::Done
-    } else if let Some(coding) = last_coding {
-        if coding == "chunked" {
-            Body::Chunked(Chunk::START)
-        } else {
-            Body::UntilClose
-        }
-    } else {
-        match lengths.first() {
-            Some(0) => Body::Done,
-            Some(length) => Body::Length(*length),
-            None => Body::UntilClose,
-        }
-    };
+    let body = answer_body(interim, head_request, status, last_coding, &lengths);
     Ok(Answer {
         head: out,
         interim,
