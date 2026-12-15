@@ -1,5 +1,5 @@
 // The environments the window knows, the one new sessions start in, and the icons the session
-// header takes from them. The daemon connection fills the list in (App.tsx).
+// header takes from them. The daemon connection fills the list in (app/connection/).
 
 import { useMemo, useRef, useState } from "react";
 

@@ -1,5 +1,5 @@
 // The first-run tour: whether it is showing, whether it started by itself, and the first-run
-// start once the interface is up (App.tsx draws it).
+// start once the interface is up (app/view/Dialogs.tsx draws it).
 
 import { useEffect, useRef, useState } from "react";
 
