@@ -83,6 +83,10 @@ async fn serve(versions: &[&'static rustls::SupportedProtocolVersion]) -> Server
                 // through the header callback. A client that stopped before the upgrade sends
                 // nothing, and `accept_hdr_async` then fails without calling it.
                 let headers = Arc::clone(&record);
+                // The `Callback` trait fixes this closure's error type to tungstenite's
+                // `ErrorResponse` (136 bytes); it cannot be boxed from here, and this closure only
+                // ever returns `Ok`.
+                #[allow(clippy::result_large_err)]
                 let callback = move |request: &Request, response: Response| {
                     let mut seen = headers.lock().unwrap();
                     seen.upgrades += 1;
