@@ -145,104 +145,115 @@ impl Supervisor {
         };
         drop(idle);
         let now = tokio::time::Instant::now();
-        let candidates: Vec<(String, Placement, u32, Instant)> = {
-            let state = lock(&self.state);
-            // A call waiting for a model to load is about to take memory: leave it be.
-            if state
-                .calls
-                .iter()
-                .any(|call| !call.admitted && !state.loaded.contains_key(&call.model))
-            {
-                return Vec::new();
-            }
-            let mut ids: Vec<String> = state.loaded.keys().cloned().collect();
-            ids.sort();
-            let seen = (ids, self.budget().vram_bytes);
-            {
-                let mut rebalance = lock(&self.rebalance);
-                let due = rebalance
-                    .looked
-                    .is_none_or(|at| now.duration_since(at) >= REBALANCE_EVERY)
-                    || rebalance.seen.as_ref() != Some(&seen);
-                if !due {
-                    return Vec::new();
-                }
-                rebalance.looked = Some(now);
-                rebalance.seen = Some(seen);
-            }
-            let rebalance = lock(&self.rebalance);
-            let found = state
-                .loaded
-                .iter()
-                .filter(|(id, entry)| {
-                    entry.runtime == backend::LLAMA_CPP
-                        && !entry.cpu_pinned
-                        && !entry.placement.all_layers_on_gpu
-                        && !entry.has_crashed()
-                        && !(entry.stale || entry.growing || entry.promoting)
-                        && rebalance.not_before.get(*id).is_none_or(|at| now >= *at)
-                })
-                .map(|(id, entry)| {
-                    (
-                        id.clone(),
-                        entry.placement,
-                        entry.pool.pool_tokens,
-                        entry.loaded_at,
-                    )
-                })
-                .collect();
-            drop(rebalance);
-            found
+        let Some(candidates) = self.upgrade_candidates(now) else {
+            return Vec::new();
         };
-        let mut started = Vec::new();
-        for (id, now_placed, pool_tokens, loaded_at) in candidates {
-            let Some(model) = self.model(&id) else {
-                continue;
-            };
-            let Some((best, pool)) = self.estimate_in(&model, false) else {
-                continue;
-            };
-            if pool < pool_tokens || !clearly_more_on_gpu(&model, &now_placed, &best) {
-                continue;
-            }
-            let mut state = lock(&self.state);
-            let Some(entry) = state.loaded.get_mut(&id) else {
-                continue;
-            };
-            if entry.loaded_at != loaded_at || entry.stale || entry.growing || entry.promoting {
-                continue;
-            }
-            entry.stale = true;
-            entry.promoting = true;
-            let from = Placement {
-                ram_bytes: entry.placement.ram_bytes.saturating_sub(entry.cache_bytes),
-                ..entry.placement
-            };
-            drop(state);
-            let upgrade = GpuUpgrade {
-                model_id: id.clone(),
-                from_layers: layers_on_gpu(&model, &from),
-                to_layers: layers_on_gpu(&model, &best),
-            };
-            tracing::info!(model = %id, from_layers = upgrade.from_layers, to_layers = upgrade.to_layers, reason = "vram_freed", "more of the model fits on the GPU now; it restarts with them once its running calls are done");
-            let mut rebalance = lock(&self.rebalance);
-            rebalance.draining.insert(
-                id.clone(),
-                Upgrade {
-                    since: now,
-                    from,
-                    to: best,
-                    loaded_at,
-                },
-            );
-            rebalance.fallback.insert(id.clone(), from);
-            rebalance.not_before.insert(id, now + REBALANCE_COOLDOWN);
-            started.push(upgrade);
-        }
+        let started: Vec<GpuUpgrade> = candidates
+            .into_iter()
+            .filter_map(|candidate| self.start_upgrade(now, candidate))
+            .collect();
         if !started.is_empty() {
             self.changed.notify_waiters();
         }
         started
+    }
+
+    /// The loaded llama.cpp models running partly on the CPU that are due a look: `None` while a
+    /// call waits for a model to load, or when nothing changed since the last look and it is
+    /// not yet time for the next.
+    fn upgrade_candidates(&self, now: tokio::time::Instant) -> Option<Vec<UpgradeCandidate>> {
+        let state = lock(&self.state);
+        // A call waiting for a model to load is about to take memory: leave it be.
+        if state
+            .calls
+            .iter()
+            .any(|call| !call.admitted && !state.loaded.contains_key(&call.model))
+        {
+            return None;
+        }
+        let mut ids: Vec<String> = state.loaded.keys().cloned().collect();
+        ids.sort();
+        let seen = (ids, self.budget().vram_bytes);
+        {
+            let mut rebalance = lock(&self.rebalance);
+            let due = rebalance
+                .looked
+                .is_none_or(|at| now.duration_since(at) >= REBALANCE_EVERY)
+                || rebalance.seen.as_ref() != Some(&seen);
+            if !due {
+                return None;
+            }
+            rebalance.looked = Some(now);
+            rebalance.seen = Some(seen);
+        }
+        let rebalance = lock(&self.rebalance);
+        let found = state
+            .loaded
+            .iter()
+            .filter(|(id, entry)| {
+                entry.runtime == backend::LLAMA_CPP
+                    && !entry.cpu_pinned
+                    && !entry.placement.all_layers_on_gpu
+                    && !entry.has_crashed()
+                    && !(entry.stale || entry.growing || entry.promoting)
+                    && rebalance.not_before.get(*id).is_none_or(|at| now >= *at)
+            })
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    entry.placement,
+                    entry.pool.pool_tokens,
+                    entry.loaded_at,
+                )
+            })
+            .collect();
+        drop(rebalance);
+        Some(found)
+    }
+
+    /// Flags `candidate` to restart with clearly more of its layers on the GPU, if they fit now
+    /// and it was not changed since it was found; returns the upgrade started.
+    fn start_upgrade(
+        &self,
+        now: tokio::time::Instant,
+        (id, now_placed, pool_tokens, loaded_at): UpgradeCandidate,
+    ) -> Option<GpuUpgrade> {
+        let model = self.model(&id)?;
+        let (best, pool) = self.estimate_in(&model, false)?;
+        if pool < pool_tokens || !clearly_more_on_gpu(&model, &now_placed, &best) {
+            return None;
+        }
+        let mut state = lock(&self.state);
+        let entry = state.loaded.get_mut(&id)?;
+        if entry.loaded_at != loaded_at || entry.stale || entry.growing || entry.promoting {
+            return None;
+        }
+        entry.stale = true;
+        entry.promoting = true;
+        let from = Placement {
+            ram_bytes: entry.placement.ram_bytes.saturating_sub(entry.cache_bytes),
+            ..entry.placement
+        };
+        drop(state);
+        let upgrade = GpuUpgrade {
+            model_id: id.clone(),
+            from_layers: layers_on_gpu(&model, &from),
+            to_layers: layers_on_gpu(&model, &best),
+        };
+        tracing::info!(model = %id, from_layers = upgrade.from_layers, to_layers = upgrade.to_layers, reason = "vram_freed", "more of the model fits on the GPU now; it restarts with them once its running calls are done");
+        let mut rebalance = lock(&self.rebalance);
+        rebalance.draining.insert(
+            id.clone(),
+            Upgrade {
+                since: now,
+                from,
+                to: best,
+                loaded_at,
+            },
+        );
+        rebalance.fallback.insert(id.clone(), from);
+        rebalance.not_before.insert(id, now + REBALANCE_COOLDOWN);
+        Some(upgrade)
     }
 
     /// Restarts the models whose calls have drained and loads them again at once, with their
@@ -494,3 +505,7 @@ fn clearly_more_on_gpu(model: &LocalModel, now: &Placement, best: &Placement) ->
     let (now, best) = (layers_on_gpu(model, now), layers_on_gpu(model, best));
     best > now && u64::from(best) * 4 >= u64::from(now) * 5
 }
+
+/// A running model that may get more of its layers on the GPU: its id, placement, KV pool size
+/// and when it was loaded.
+type UpgradeCandidate = (String, Placement, u32, Instant);
