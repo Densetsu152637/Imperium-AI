@@ -122,14 +122,13 @@ async fn serve(versions: &[&'static rustls::SupportedProtocolVersion]) -> Server
     Server { address, pin, seen }
 }
 
-fn endpoint(server: &Server, pin: Option<SpkiPin>, token: &str) -> DaemonEndpoint {
+fn endpoint(server: &Server, token: &str) -> DaemonEndpoint {
     DaemonEndpoint {
         url: format!("wss://127.0.0.1:{}/rpc", server.address.port()),
         token: token.into(),
         pid: 0,
         protocol: PROTOCOL_VERSION,
         socket: None,
-        pin: pin.map(|pin| pin.to_string()),
     }
 }
 
@@ -145,7 +144,7 @@ fn assert_no_token(error: &ClientError) {
 #[tokio::test]
 async fn a_matching_pin_connects_and_sends_the_token_in_the_upgrade() {
     let server = serve(&[&rustls::version::TLS13]).await;
-    let client = Client::connect(&endpoint(&server, Some(server.pin), TOKEN), me())
+    let client = Client::connect_pinned(&endpoint(&server, TOKEN), Some(server.pin), me())
         .await
         .unwrap();
     assert!(client.daemon().server);
@@ -158,7 +157,7 @@ async fn a_mismatched_pin_fails_before_any_request_is_sent() {
     let server = serve(&[&rustls::version::TLS13]).await;
     let other = serve(&[&rustls::version::TLS13]).await;
     assert_ne!(server.pin, other.pin);
-    let error = Client::connect(&endpoint(&server, Some(other.pin), TOKEN), me())
+    let error = Client::connect_pinned(&endpoint(&server, TOKEN), Some(other.pin), me())
         .await
         .unwrap_err();
     assert!(
@@ -175,7 +174,7 @@ async fn a_mismatched_pin_fails_before_any_request_is_sent() {
 #[tokio::test]
 async fn a_self_signed_certificate_without_a_pin_is_refused() {
     let server = serve(&[&rustls::version::TLS13]).await;
-    let error = Client::connect(&endpoint(&server, None, TOKEN), me())
+    let error = Client::connect_pinned(&endpoint(&server, TOKEN), None, me())
         .await
         .unwrap_err();
     assert!(
@@ -190,7 +189,7 @@ async fn a_self_signed_certificate_without_a_pin_is_refused() {
 #[tokio::test]
 async fn tls_1_2_is_refused_even_with_the_right_pin() {
     let server = serve(&[&rustls::version::TLS12]).await;
-    let error = Client::connect(&endpoint(&server, Some(server.pin), TOKEN), me())
+    let error = Client::connect_pinned(&endpoint(&server, TOKEN), Some(server.pin), me())
         .await
         .unwrap_err();
     assert_no_token(&error);
@@ -225,9 +224,11 @@ async fn a_tls_remote_is_never_tried_in_plain_text() {
         pid: 0,
         protocol: PROTOCOL_VERSION,
         socket: None,
-        pin: Some(format!("sha256/{}=", "A".repeat(43))),
     };
-    let error = Client::connect(&endpoint, me()).await.unwrap_err();
+    let pin = format!("sha256/{}=", "A".repeat(43)).parse().unwrap();
+    let error = Client::connect_pinned(&endpoint, Some(pin), me())
+        .await
+        .unwrap_err();
     assert_no_token(&error);
     settle().await;
     let bytes = received.lock().unwrap().clone();
@@ -249,7 +250,7 @@ async fn a_tls_remote_is_never_tried_in_plain_text() {
 #[tokio::test]
 async fn no_request_is_made_without_a_token_or_with_a_pin_on_plain_ws() {
     let server = serve(&[&rustls::version::TLS13]).await;
-    let error = Client::connect(&endpoint(&server, Some(server.pin), ""), me())
+    let error = Client::connect_pinned(&endpoint(&server, ""), Some(server.pin), me())
         .await
         .unwrap_err();
     assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
@@ -262,10 +263,11 @@ async fn no_request_is_made_without_a_token_or_with_a_pin_on_plain_ws() {
 
     let plain = DaemonEndpoint {
         url: "ws://127.0.0.1:1/rpc".into(),
-        pin: Some(server.pin.to_string()),
-        ..endpoint(&server, None, TOKEN)
+        ..endpoint(&server, TOKEN)
     };
-    let error = Client::connect(&plain, me()).await.unwrap_err();
+    let error = Client::connect_pinned(&plain, Some(server.pin), me())
+        .await
+        .unwrap_err();
     assert!(matches!(error, ClientError::Protocol(_)), "{error:?}");
     assert_no_token(&error);
 }
@@ -279,7 +281,6 @@ async fn the_token_is_not_sent_in_the_clear_to_another_machine() {
         pid: 0,
         protocol: PROTOCOL_VERSION,
         socket: None,
-        pin: None,
     };
     let error = tokio::time::timeout(Duration::from_secs(5), Client::connect(&endpoint, me()))
         .await
@@ -298,9 +299,11 @@ async fn an_address_with_a_user_name_or_another_scheme_is_refused() {
     ] {
         let endpoint = DaemonEndpoint {
             url: url.clone(),
-            ..endpoint(&server, Some(server.pin), TOKEN)
+            ..endpoint(&server, TOKEN)
         };
-        let error = Client::connect(&endpoint, me()).await.unwrap_err();
+        let error = Client::connect_pinned(&endpoint, Some(server.pin), me())
+            .await
+            .unwrap_err();
         assert!(!format!("{error} {error:?}").contains(TOKEN), "{url}");
     }
     settle().await;

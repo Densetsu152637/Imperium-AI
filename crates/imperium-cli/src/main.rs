@@ -41,7 +41,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use imperium_cli::client::launch::{Launch, LeaseRequest, attach, attach_to, find_daemon};
+use imperium_cli::client::launch::{Launch, LeaseRequest, attach, find_daemon};
 use imperium_cli::client::{Client, ClientError, read_endpoint};
 use imperium_cli::mcp_bridge::BridgeOptions;
 use imperium_config::{Paths, SecretName, SecretStore};
@@ -1700,9 +1700,9 @@ async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, Str
     // as the agent waits on it, and starts no daemon.
     let spawned_by_daemon = std::env::var_os(SPAWNED_MARK).is_some();
     if let Some(name) = remote
-        && let Some(record) = remote::tls_record(&paths, name)?
+        && let Some(connected) = remote::connect_tls(&paths, name, kind, spawned_by_daemon).await?
     {
-        return connect_tls_remote(name, record, kind, spawned_by_daemon).await;
+        return Ok(connected);
     }
     let launch = if remote.is_none() && start && !spawned_by_daemon {
         daemon_launch(&paths)
@@ -1725,38 +1725,6 @@ async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, Str
         Err(error @ ClientError::Connect(_)) => Err(anyhow::Error::new(error).context(format!(
             "imperium-core did not answer; it may have stopped without removing {}",
             file.display()
-        ))),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Connects to the recorded TLS remote `name`: its token comes from this machine's secret store,
-/// and the server is verified against the recorded pin (or the platform's roots) before anything
-/// is sent. Nothing is started, retried or downgraded.
-async fn connect_tls_remote(
-    name: &str,
-    record: imperium_protocol::discovery::DaemonEndpoint,
-    kind: LeaseKind,
-    spawned_by_daemon: bool,
-) -> anyhow::Result<(Client, String)> {
-    let endpoint = remote::with_token(record, name, &open_secrets()?)?;
-    let me = Peer {
-        name: "imperium-cli".into(),
-        version: BUILD_VERSION.into(),
-    };
-    // The remote daemon is on another machine, where this process id means nothing.
-    let lease = (!spawned_by_daemon).then(|| LeaseRequest {
-        kind,
-        label: lease_label(),
-        pid: None,
-    });
-    let url = endpoint.url.clone();
-    match attach_to(endpoint, me, lease).await {
-        Ok((client, endpoint)) => Ok((client, endpoint.url)),
-        Err(error @ ClientError::Tls(_)) => Err(anyhow::Error::new(error)
-            .context(format!("the remote {name} ({url}) was not trusted"))),
-        Err(error @ ClientError::Connect(_)) => Err(anyhow::Error::new(error).context(format!(
-            "could not reach the remote {name} at {url}: the server may be down, the address wrong, or the token refused"
         ))),
         Err(error) => Err(error.into()),
     }

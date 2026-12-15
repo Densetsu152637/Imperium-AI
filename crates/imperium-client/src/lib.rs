@@ -116,26 +116,31 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connects with the endpoint's token and performs `system.handshake`, as
+    /// [`Client::connect_pinned`] with no pin: a `wss://` URL is then verified by the platform's
+    /// certificate roots.
+    pub async fn connect(endpoint: &DaemonEndpoint, client: Peer) -> Result<Self, ClientError> {
+        Self::connect_pinned(endpoint, None, client).await
+    }
+
     /// Connects with the endpoint's token and performs `system.handshake`.
     ///
     /// A `wss://` URL is a remote TLS listener: it is reached over verified TLS 1.3 only (see
-    /// [`Client::connect_tls`]; the endpoint's `pin` decides who is trusted), never through a
+    /// [`Client::connect_tls`]; `pin` decides who is trusted), never through a
     /// local socket and never over a plain connection, and without a token it is not tried.
     /// Otherwise, when the endpoint names a local socket, that is tried first (and used alone
     /// when there is no URL, as for a socket forwarded over SSH); then the loopback URL is. A
     /// `ws://` URL that is not on this machine is refused, so a token is never sent in the clear
     /// to another host, and a pin on a `ws://` URL is an error, not something to ignore.
-    pub async fn connect(endpoint: &DaemonEndpoint, client: Peer) -> Result<Self, ClientError> {
+    pub async fn connect_pinned(
+        endpoint: &DaemonEndpoint,
+        pin: Option<SpkiPin>,
+        client: Peer,
+    ) -> Result<Self, ClientError> {
         if is_wss(&endpoint.url) {
-            let pin = endpoint
-                .pin
-                .as_deref()
-                .map(str::parse::<SpkiPin>)
-                .transpose()
-                .map_err(|error| ClientError::Protocol(format!("the recorded pin: {error}")))?;
             return Self::connect_tls(&endpoint.url, pin, &endpoint.token, client).await;
         }
-        if endpoint.pin.is_some() {
+        if pin.is_some() {
             return Err(ClientError::Protocol(
                 "a pin applies to a wss:// address, and this endpoint's is not one".into(),
             ));
@@ -700,7 +705,6 @@ mod tests {
             pid: 1,
             protocol: PROTOCOL_VERSION,
             socket: None,
-            pin: None,
         }
     }
 

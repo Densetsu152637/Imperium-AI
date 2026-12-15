@@ -910,7 +910,6 @@ mod tests {
             pid: 1,
             protocol: PROTOCOL_VERSION,
             socket: None,
-            pin: None,
         };
         let error = local_socket(&endpoint).unwrap_err();
         assert!(error.contains("never over loopback TCP"), "{error}");

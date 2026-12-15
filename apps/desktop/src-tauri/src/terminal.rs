@@ -1429,7 +1429,6 @@ mod tests {
             pid: 1,
             protocol: imperium_protocol::PROTOCOL_VERSION,
             socket: None,
-            pin: None,
         };
         let error = local_only(&endpoint).unwrap_err();
         assert!(error.contains("no local socket") && error.contains("never over loopback TCP"));

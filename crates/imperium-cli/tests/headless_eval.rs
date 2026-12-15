@@ -71,7 +71,6 @@ impl Daemon {
             pid: std::process::id(),
             socket: None,
             protocol: PROTOCOL_VERSION,
-            pin: None,
         };
         tokio::spawn(imperium_core::serve(
             listener,
@@ -966,7 +965,6 @@ async fn the_command_evaluates_over_the_local_socket_but_not_over_tcp() {
         pid: std::process::id(),
         socket: Some(listener.address()),
         protocol: PROTOCOL_VERSION,
-        pin: None,
     };
     tokio::spawn(imperium_core::serve_ipc(
         listener,
@@ -994,7 +992,6 @@ async fn the_command_evaluates_over_the_local_socket_but_not_over_tcp() {
         pid: std::process::id(),
         socket: None,
         protocol: PROTOCOL_VERSION,
-        pin: None,
     };
     tokio::spawn(imperium_core::serve(
         listener,
@@ -2087,7 +2084,6 @@ async fn old_daemon() -> (DaemonEndpoint, Arc<Mutex<Vec<String>>>) {
             major: 0,
             minor: 76,
         },
-        pin: None,
     };
     tokio::spawn(async move { axum::serve(listener, app).await });
     (endpoint, asked)

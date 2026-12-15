@@ -179,17 +179,18 @@ enum Attempt {
 
 async fn attempt(endpoint_file: &Path, peer: &Peer, lease: Option<&LeaseRequest>) -> Attempt {
     match read_endpoint(endpoint_file) {
-        Ok(endpoint) => attempt_at(endpoint, peer, lease).await,
+        Ok(endpoint) => attempt_at(endpoint, None, peer, lease).await,
         Err(error) => Attempt::NotUp(error.into()),
     }
 }
 
 async fn attempt_at(
     endpoint: DaemonEndpoint,
+    pin: Option<SpkiPin>,
     peer: &Peer,
     lease: Option<&LeaseRequest>,
 ) -> Attempt {
-    let mut client = match Client::connect(&endpoint, peer.clone()).await {
+    let mut client = match Client::connect_pinned(&endpoint, pin, peer.clone()).await {
         Ok(client) => client,
         Err(error @ (ClientError::Connect(_) | ClientError::Protocol(_))) => {
             return Attempt::NotUp(error);
@@ -219,14 +220,15 @@ fn is_stopping(error: &ClientError) -> bool {
 
 /// Connects to the daemon `endpoint` names, once, and takes `lease` on it: for an endpoint the
 /// caller completed itself, such as a `wss://` remote whose token it read from the secret store
-/// (the endpoint file never holds one). Nothing is started and nothing is retried: a failure,
+/// (the endpoint file never holds one) and whose server `pin` it recorded. Nothing is started and nothing is retried: a failure,
 /// including a TLS server that fails verification, is returned as it is.
 pub async fn attach_to(
     endpoint: DaemonEndpoint,
+    pin: Option<SpkiPin>,
     peer: Peer,
     lease: Option<LeaseRequest>,
 ) -> Result<(Client, DaemonEndpoint), ClientError> {
-    match attempt_at(endpoint, &peer, lease.as_ref()).await {
+    match attempt_at(endpoint, pin, &peer, lease.as_ref()).await {
         Attempt::Attached(client, endpoint) => Ok((*client, endpoint)),
         Attempt::NotUp(error) | Attempt::Failed(error) => Err(error),
     }

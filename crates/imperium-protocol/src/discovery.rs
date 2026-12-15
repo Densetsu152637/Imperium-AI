@@ -25,11 +25,6 @@ pub struct DaemonEndpoint {
     /// a Unix socket's path, or a Windows named pipe's name. The token is the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
-    /// For a `wss://` remote, the pin of its certificate's key, `sha256/<base64>` of the
-    /// SubjectPublicKeyInfo (what `imperium server info` prints). Without one the platform's
-    /// certificate roots decide. A file format, not a wire change; never a secret.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pin: Option<String>,
 }
 
 impl std::fmt::Debug for DaemonEndpoint {
@@ -40,9 +35,22 @@ impl std::fmt::Debug for DaemonEndpoint {
             .field("pid", &self.pid)
             .field("protocol", &self.protocol)
             .field("socket", &self.socket)
-            .field("pin", &self.pin)
             .finish()
     }
+}
+
+/// A recorded remote: the endpoint of a `wss://` listener (or an SSH forward) and, for a TLS
+/// remote, the pin of its certificate's key. Its own type, so the endpoint a daemon writes stays
+/// as it was: the file holds the endpoint's fields and `pin` side by side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRecord {
+    #[serde(flatten)]
+    pub endpoint: DaemonEndpoint,
+    /// `sha256/<base64>` of the SubjectPublicKeyInfo (what `imperium server info` prints). Without
+    /// one the platform's certificate roots decide. A file format, not a wire change; never a
+    /// secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
 }
 
 /// Why a daemon endpoint could not be read.
@@ -75,6 +83,15 @@ impl std::error::Error for EndpointError {}
 
 /// Reads the endpoint file a running daemon writes on startup.
 pub fn read_endpoint(path: &Path) -> Result<DaemonEndpoint, EndpointError> {
+    read_json(path)
+}
+
+/// Reads a recorded remote (`imperium remote add`), which is an endpoint file plus its pin.
+pub fn read_remote(path: &Path) -> Result<RemoteRecord, EndpointError> {
+    read_json(path)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, EndpointError> {
     let unreadable = |reason: String| EndpointError::Unreadable {
         path: path.to_path_buf(),
         reason,
@@ -98,44 +115,43 @@ mod tests {
             pid: 1,
             protocol: crate::PROTOCOL_VERSION,
             socket: None,
-            pin: None,
         };
         assert!(!format!("{endpoint:?}").contains("s3cret-token"));
     }
 
+    fn tls_remote(pin: Option<&str>) -> RemoteRecord {
+        RemoteRecord {
+            endpoint: DaemonEndpoint {
+                url: "wss://box.example:7443/rpc".into(),
+                token: String::new(),
+                pid: 0,
+                protocol: crate::PROTOCOL_VERSION,
+                socket: None,
+            },
+            pin: pin.map(str::to_string),
+        }
+    }
+
     #[test]
     fn a_recorded_tls_remote_carries_a_pin_and_no_token() {
-        let endpoint = DaemonEndpoint {
-            url: "wss://box.example:7443/rpc".into(),
-            token: String::new(),
-            pid: 0,
-            protocol: crate::PROTOCOL_VERSION,
-            socket: None,
-            pin: Some("sha256/AAAA".into()),
-        };
-        let text = serde_json::to_string(&endpoint).unwrap();
+        let record = tls_remote(Some("sha256/AAAA"));
+        let text = serde_json::to_string(&record).unwrap();
         assert!(!text.contains("token"), "{text}");
+        assert_eq!(serde_json::from_str::<RemoteRecord>(&text).unwrap(), record);
+        // The same file is still an endpoint file: the pin is not part of it.
         assert_eq!(
             serde_json::from_str::<DaemonEndpoint>(&text).unwrap(),
-            endpoint
+            record.endpoint
         );
     }
 
     #[test]
-    fn a_daemon_file_without_a_pin_still_reads() {
-        let endpoint = DaemonEndpoint {
-            url: "ws://127.0.0.1:1/rpc".into(),
-            token: "t".into(),
-            pid: 1,
-            protocol: crate::PROTOCOL_VERSION,
-            socket: None,
-            pin: None,
-        };
-        let text = serde_json::to_string(&endpoint).unwrap();
+    fn a_daemon_file_without_a_pin_still_reads_as_a_remote() {
+        let text = serde_json::to_string(&tls_remote(None).endpoint).unwrap();
         assert!(!text.contains("pin"), "{text}");
         assert_eq!(
-            serde_json::from_str::<DaemonEndpoint>(&text).unwrap(),
-            endpoint
+            serde_json::from_str::<RemoteRecord>(&text).unwrap(),
+            tls_remote(None)
         );
     }
 }

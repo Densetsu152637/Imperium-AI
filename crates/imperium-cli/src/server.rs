@@ -187,7 +187,6 @@ mod tests {
                 pid: 42,
                 socket: Some(SOCKET_FILE.into()),
                 protocol: imperium_protocol::PROTOCOL_VERSION,
-                pin: None,
             };
             std::fs::write(
                 Paths::socket_dir_endpoint_file(&folder),
