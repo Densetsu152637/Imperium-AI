@@ -550,6 +550,161 @@ pub fn guess_parameters(size_bytes: u64, quant: &str) -> u64 {
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
+/// How one variant sits on the machine: its size with the projector, its KV cache and its
+/// parameter count, and how it fits.
+struct Sizing {
+    size: u64,
+    kv: u64,
+    parameters: u64,
+    fit: Fit,
+    cpu_moe_layers: u32,
+}
+
+/// Sizes `variant` of `candidate` for a KV cache of `context` tokens; `None` when it does not fit.
+fn size_variant(
+    candidate: &Ranked,
+    variant: &Variant,
+    extra: u64,
+    context: u32,
+    budget: Budget,
+) -> Option<Sizing> {
+    let size = variant.size_bytes() + extra;
+    let parameters = candidate
+        .parameters
+        .unwrap_or_else(|| guess_parameters(variant.size_bytes(), &variant.name));
+    let kv = match &candidate.kv {
+        Some(shape) => shape.bytes(u64::from(context), crate::context::CacheType::F16),
+        None => kv_allowance(Some(parameters), size, context),
+    };
+    let experts = candidate
+        .experts
+        .map(|share| share.experts(variant.size_bytes()))
+        .unwrap_or_default();
+    let overhead = candidate
+        .kv
+        .as_ref()
+        .map_or(crate::planner::RUNTIME_OVERHEAD_BYTES, |shape| {
+            shape.overhead(u64::from(context))
+        });
+    let (fit, cpu_moe_layers) = fit_moe(size, kv, overhead, variant.weights, budget, experts);
+    (fit != Fit::None).then_some(Sizing {
+        size,
+        kv,
+        parameters,
+        fit,
+        cpu_moe_layers,
+    })
+}
+
+/// The sentence saying why a variant was recommended.
+fn recommendation_reason(
+    candidate: &Ranked,
+    sizing: &Sizing,
+    known: bool,
+    context: u32,
+    budget: Budget,
+) -> String {
+    let Sizing {
+        size,
+        kv,
+        parameters,
+        fit,
+        cpu_moe_layers,
+    } = *sizing;
+    format!(
+        "{}: {:.1} GiB of weights and {} {:.1} GiB of KV cache for {context} tokens, \
+         against {:.1} GiB of VRAM and {:.1} GiB of RAM; about {:.1}B parameters{}{}{}",
+        match fit {
+            Fit::Gpu => "fits on the GPU".to_string(),
+            Fit::GpuExpertsInRam => format!(
+                "fits on the GPU with the experts of its first {cpu_moe_layers} layers in RAM \
+                 (--n-cpu-moe {cpu_moe_layers})"
+            ),
+            Fit::Partial => "fits with some layers on the CPU".to_string(),
+            _ => "runs on the CPU only".to_string(),
+        },
+        size as f64 / GIB,
+        if candidate.kv.is_some() {
+            "(from its header)"
+        } else {
+            "an allowance of"
+        },
+        kv as f64 / GIB,
+        budget.vram_bytes as f64 / GIB,
+        budget.ram_bytes as f64 / GIB,
+        parameters as f64 / 1e9,
+        match candidate.source {
+            Source::Curated => "; from the curated list",
+            Source::Search => "",
+        },
+        if known {
+            ""
+        } else {
+            "; the uploader is not a publisher Imperium knows: check the repository"
+        },
+        if candidate.gated {
+            "; gated: the token in use has access"
+        } else {
+            ""
+        },
+    )
+}
+
+/// How a variant is preferred within its repository: a low-bit build last, then the better fit,
+/// then [`QUANT_PREFERENCE`], then the smaller.
+type VariantKey = (bool, Fit, usize, u64);
+
+/// The best variant of `candidate` that fits, with its preference key.
+fn best_variant(
+    candidate: &Ranked,
+    budget: Budget,
+    context: u32,
+) -> Option<(VariantKey, Recommendation)> {
+    let extra = if candidate.mmproj {
+        projector_size(&candidate.files)
+    } else {
+        0
+    };
+    let mut best: Option<(VariantKey, Recommendation)> = None;
+    for variant in variants(&candidate.files) {
+        if variant.weights == Weights::Safetensors && !cfg!(target_os = "linux") {
+            continue;
+        }
+        let Some(sizing) = size_variant(candidate, &variant, extra, context, budget) else {
+            continue;
+        };
+        // A 1- or 2-bit build loses much of the model: any fitting 3-bit or larger one wins.
+        let key = (
+            low_bit(&variant.name),
+            sizing.fit,
+            quant_rank(&variant),
+            sizing.size,
+        );
+        if best.as_ref().is_some_and(|(best_key, _)| *best_key <= key) {
+            continue;
+        }
+        let known = known_publisher(&candidate.repo);
+        let reason = recommendation_reason(candidate, &sizing, known, context, budget);
+        best = Some((
+            key,
+            Recommendation {
+                repo: candidate.repo.clone(),
+                variant: variant.name.clone(),
+                weights: variant.weights,
+                model_id: variant.model_id(&candidate.repo),
+                size_bytes: sizing.size,
+                fit: sizing.fit,
+                cpu_moe_layers: sizing.cpu_moe_layers,
+                parameters: Some(sizing.parameters),
+                source: candidate.source,
+                known_publisher: known,
+                reason,
+            },
+        ));
+    }
+    best
+}
+
 /// Ranks `candidates` for a machine with `budget` (see [`Budget::total`]) and a KV cache of
 /// `context` tokens, best first, at most `limit`, one variant per repository:
 ///
@@ -576,100 +731,7 @@ pub fn recommend(
         if ranked.iter().any(|(_, r)| r.repo == candidate.repo) {
             continue;
         }
-        let extra = if candidate.mmproj {
-            projector_size(&candidate.files)
-        } else {
-            0
-        };
-        let mut best: Option<((bool, Fit, usize, u64), Recommendation)> = None;
-        for variant in variants(&candidate.files) {
-            if variant.weights == Weights::Safetensors && !cfg!(target_os = "linux") {
-                continue;
-            }
-            let size = variant.size_bytes() + extra;
-            let parameters = candidate
-                .parameters
-                .unwrap_or_else(|| guess_parameters(variant.size_bytes(), &variant.name));
-            let kv = match &candidate.kv {
-                Some(shape) => shape.bytes(u64::from(context), crate::context::CacheType::F16),
-                None => kv_allowance(Some(parameters), size, context),
-            };
-            let experts = candidate
-                .experts
-                .map(|share| share.experts(variant.size_bytes()))
-                .unwrap_or_default();
-            let overhead = candidate
-                .kv
-                .as_ref()
-                .map_or(crate::planner::RUNTIME_OVERHEAD_BYTES, |shape| {
-                    shape.overhead(u64::from(context))
-                });
-            let (fit, cpu_moe_layers) =
-                fit_moe(size, kv, overhead, variant.weights, budget, experts);
-            if fit == Fit::None {
-                continue;
-            }
-            // A 1- or 2-bit build loses much of the model: any fitting 3-bit or larger one wins.
-            let key = (low_bit(&variant.name), fit, quant_rank(&variant), size);
-            if best.as_ref().is_some_and(|(best_key, _)| *best_key <= key) {
-                continue;
-            }
-            let known = known_publisher(&candidate.repo);
-            let reason = format!(
-                "{}: {:.1} GiB of weights and {} {:.1} GiB of KV cache for {context} tokens, \
-                 against {:.1} GiB of VRAM and {:.1} GiB of RAM; about {:.1}B parameters{}{}{}",
-                match fit {
-                    Fit::Gpu => "fits on the GPU".to_string(),
-                    Fit::GpuExpertsInRam => format!(
-                        "fits on the GPU with the experts of its first {cpu_moe_layers} layers in RAM \
-                         (--n-cpu-moe {cpu_moe_layers})"
-                    ),
-                    Fit::Partial => "fits with some layers on the CPU".to_string(),
-                    _ => "runs on the CPU only".to_string(),
-                },
-                size as f64 / GIB,
-                if candidate.kv.is_some() {
-                    "(from its header)"
-                } else {
-                    "an allowance of"
-                },
-                kv as f64 / GIB,
-                budget.vram_bytes as f64 / GIB,
-                budget.ram_bytes as f64 / GIB,
-                parameters as f64 / 1e9,
-                match candidate.source {
-                    Source::Curated => "; from the curated list",
-                    Source::Search => "",
-                },
-                if known {
-                    ""
-                } else {
-                    "; the uploader is not a publisher Imperium knows: check the repository"
-                },
-                if candidate.gated {
-                    "; gated: the token in use has access"
-                } else {
-                    ""
-                },
-            );
-            best = Some((
-                key,
-                Recommendation {
-                    repo: candidate.repo.clone(),
-                    variant: variant.name.clone(),
-                    weights: variant.weights,
-                    model_id: variant.model_id(&candidate.repo),
-                    size_bytes: size,
-                    fit,
-                    cpu_moe_layers,
-                    parameters: Some(parameters),
-                    source: candidate.source,
-                    known_publisher: known,
-                    reason,
-                },
-            ));
-        }
-        if let Some(((_, fit, _, _), recommendation)) = best {
+        if let Some(((_, fit, _, _), recommendation)) = best_variant(candidate, budget, context) {
             let key = (
                 fit,
                 std::cmp::Reverse(recommendation.parameters.unwrap_or(0)),
