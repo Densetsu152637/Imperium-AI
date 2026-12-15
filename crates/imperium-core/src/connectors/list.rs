@@ -26,14 +26,49 @@ pub(crate) fn list(state: &DaemonState) -> McpListResult {
     );
     problems.append(&mut plugin_problems);
 
+    let (skills, held, mut skill_problems) = discover_skills(state, &plugins, config_dir);
+    problems.append(&mut skill_problems);
+
+    // Named agents of plugins and the user (a project's are loaded per session, for trusted
+    // projects only).
+    let agent_folders = agent_folders(&plugins, &settings.extensions.disabled_plugins, config_dir);
+    let (agents, mut agent_problems) = imperium_extensions::agents::discover(&agent_folders);
+    problems.append(&mut agent_problems);
+
+    let gate =
+        crate::plugin_records::gate(state.paths(), crate::plugin_records::production_verifier());
+    let plugins = plugins
+        .iter()
+        .map(|plugin| plugin_info(state, plugin, &gate, &settings.extensions.disabled_plugins))
+        .collect();
+    McpListResult {
+        servers,
+        plugins,
+        skills: skill_infos(skills, held),
+        agents: agent_infos(agents),
+        user_file: state.paths().user_config_file().display().to_string(),
+        problems,
+    }
+}
+
+/// The skills of the user and of the plugins that load, and those an agent installed that the
+/// user has not approved, which are not loaded: they are listed after the others, with why, so
+/// the desktop app can offer to approve them.
+fn discover_skills(
+    state: &DaemonState,
+    plugins: &[imperium_extensions::plugins::Plugin],
+    config_dir: &Path,
+) -> (
+    Vec<imperium_extensions::Skill>,
+    Vec<(imperium_extensions::Skill, String)>,
+    Vec<String>,
+) {
     let mut skill_dirs = vec![(config_dir.join("skills"), "user".to_string())];
     skill_dirs.extend(
         plugins
             .iter()
             .map(|plugin| (plugin.skills_dir(), plugin.origin())),
     );
-    // Skills an agent installed and the user has not approved are not loaded: they are listed
-    // after the others, with why, so the desktop app can offer to approve them.
     let skill_gate =
         crate::skill_records::gate(state.paths(), crate::plugin_records::production_verifier());
     let withheld_dirs: Vec<PathBuf> = skill_gate
@@ -41,9 +76,8 @@ pub(crate) fn list(state: &DaemonState) -> McpListResult {
         .iter()
         .map(|withheld| withheld.folder.clone())
         .collect();
-    let (skills, mut skill_problems) =
+    let (skills, problems) =
         imperium_extensions::skills::discover_gated(&skill_dirs, &withheld_dirs, &skill_gate.agent);
-    problems.append(&mut skill_problems);
     let held: Vec<(imperium_extensions::Skill, String)> = skill_gate
         .withheld
         .iter()
@@ -59,78 +93,78 @@ pub(crate) fn list(state: &DaemonState) -> McpListResult {
                 .map(|skill| (skill, withheld.reason.clone()))
         })
         .collect();
+    (skills, held, problems)
+}
 
-    // Named agents of plugins and the user (a project's are loaded per session, for trusted
-    // projects only).
-    let agent_folders = agent_folders(&plugins, &settings.extensions.disabled_plugins, config_dir);
-    let (agents, mut agent_problems) = imperium_extensions::agents::discover(&agent_folders);
-    problems.append(&mut agent_problems);
-
-    let gate =
-        crate::plugin_records::gate(state.paths(), crate::plugin_records::production_verifier());
-    let plugins = plugins
+/// One plugin as `mcp.list` shows it: its record, whether it is withheld and what it holds.
+fn plugin_info(
+    state: &DaemonState,
+    plugin: &imperium_extensions::plugins::Plugin,
+    gate: &crate::plugin_records::Gate,
+    disabled: &[String],
+) -> PluginInfo {
+    let record = crate::plugin_records::record_for(state.paths(), &plugin.root);
+    let withheld = gate
+        .withheld
         .iter()
-        .map(|plugin| {
-            let record = crate::plugin_records::record_for(state.paths(), &plugin.root);
-            let withheld = gate
-                .withheld
-                .iter()
-                .find(|withheld| withheld.folder == plugin.root);
-            PluginInfo {
-                id: record.as_ref().and_then(|record| record.id.clone()),
-                origin: record.as_ref().map(|record| record.origin.as_str().into()),
-                withheld: withheld.is_some(),
-                withheld_reason: withheld.map(|withheld| withheld.reason.clone()),
-                name: plugin.name.clone(),
-                root: plugin.root.display().to_string(),
-                enabled: !settings.extensions.disabled_plugins.contains(&plugin.name),
-                skills: count(&plugin.skills_dir(), |path| path.join("SKILL.md").is_file()),
-                commands: count(&plugin.commands_dir(), |path| {
-                    path.extension().is_some_and(|extension| extension == "md")
-                }),
-                hooks: u32::try_from(plugin.hooks.len()).unwrap_or(u32::MAX),
-                servers: plugin
-                    .servers
-                    .iter()
-                    .map(|server| server.name.clone())
-                    .collect(),
-                installed_from: crate::extension_install::read_source(&plugin.root),
-            }
-        })
-        .collect();
-    McpListResult {
-        servers,
-        plugins,
-        skills: skills
-            .into_iter()
-            .map(|skill| (skill, None))
-            .chain(
-                held.into_iter()
-                    .map(|(skill, reason)| (skill, Some(reason))),
-            )
-            .map(|(skill, withheld_reason)| SkillInfo {
-                name: skill.name,
-                description: skill.description,
-                installed_from: crate::extension_install::read_source(&skill.dir),
-                origin: skill.origin,
-                dir: skill.dir.display().to_string(),
-                withheld_reason,
-            })
+        .find(|withheld| withheld.folder == plugin.root);
+    PluginInfo {
+        id: record.as_ref().and_then(|record| record.id.clone()),
+        origin: record.as_ref().map(|record| record.origin.as_str().into()),
+        withheld: withheld.is_some(),
+        withheld_reason: withheld.map(|withheld| withheld.reason.clone()),
+        name: plugin.name.clone(),
+        root: plugin.root.display().to_string(),
+        enabled: !disabled.contains(&plugin.name),
+        skills: count(&plugin.skills_dir(), |path| path.join("SKILL.md").is_file()),
+        commands: count(&plugin.commands_dir(), |path| {
+            path.extension().is_some_and(|extension| extension == "md")
+        }),
+        hooks: u32::try_from(plugin.hooks.len()).unwrap_or(u32::MAX),
+        servers: plugin
+            .servers
+            .iter()
+            .map(|server| server.name.clone())
             .collect(),
-        agents: agents
-            .into_iter()
-            .map(|agent| AgentFileInfo {
-                name: agent.name,
-                description: agent.description,
-                origin: agent.origin,
-                path: agent.path.display().to_string(),
-                tools: agent.tools,
-                model: agent.model,
-            })
-            .collect(),
-        user_file: state.paths().user_config_file().display().to_string(),
-        problems,
+        installed_from: crate::extension_install::read_source(&plugin.root),
     }
+}
+
+/// The loaded skills, then the withheld ones with the reason each is withheld.
+pub(super) fn skill_infos(
+    skills: Vec<imperium_extensions::Skill>,
+    held: Vec<(imperium_extensions::Skill, String)>,
+) -> Vec<SkillInfo> {
+    skills
+        .into_iter()
+        .map(|skill| (skill, None))
+        .chain(
+            held.into_iter()
+                .map(|(skill, reason)| (skill, Some(reason))),
+        )
+        .map(|(skill, withheld_reason)| SkillInfo {
+            name: skill.name,
+            description: skill.description,
+            installed_from: crate::extension_install::read_source(&skill.dir),
+            origin: skill.origin,
+            dir: skill.dir.display().to_string(),
+            withheld_reason,
+        })
+        .collect()
+}
+
+fn agent_infos(agents: Vec<imperium_extensions::AgentDef>) -> Vec<AgentFileInfo> {
+    agents
+        .into_iter()
+        .map(|agent| AgentFileInfo {
+            name: agent.name,
+            description: agent.description,
+            origin: agent.origin,
+            path: agent.path.display().to_string(),
+            tools: agent.tools,
+            model: agent.model,
+        })
+        .collect()
 }
 
 /// Where named agents are read from, lowest precedence first: enabled plugins' `agents/`, then the

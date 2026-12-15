@@ -168,3 +168,36 @@ fn saving_from_the_form_keeps_the_files_sampling_and_new_servers_start_without_i
     save(&state, params("fresh", true)).unwrap();
     assert!(!current(&state).unwrap().mcp.servers["fresh"].sampling);
 }
+
+#[test]
+fn skills_list_loaded_first_then_withheld_with_their_reason() {
+    use super::list::skill_infos;
+    let skill = |name: &str| imperium_extensions::Skill {
+        name: name.into(),
+        prefix: None,
+        description: format!("about {name}"),
+        dir: std::path::PathBuf::from(format!("/skills/{name}")),
+        root: None,
+        origin: "user".into(),
+        hint: None,
+        eager: false,
+        allowed_tools: None,
+        model_invocable: true,
+        user_invocable: true,
+        argument_hint: None,
+    };
+    let rows = skill_infos(
+        vec![skill("a"), skill("b")],
+        vec![(skill("held"), "not approved".into())],
+    );
+    let listed: Vec<_> = rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.withheld_reason.as_deref()))
+        .collect();
+    assert_eq!(
+        listed,
+        [("a", None), ("b", None), ("held", Some("not approved"))]
+    );
+    assert_eq!(rows[0].description, "about a");
+    assert_eq!(rows[0].origin, "user");
+}
