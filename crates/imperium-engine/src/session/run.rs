@@ -30,30 +30,67 @@ pub(super) async fn run(
     started: Started,
     model: Arc<Mutex<Option<String>>>,
 ) {
-    let Started {
-        bridge,
-        emitter,
-        inboxes,
-        agents,
-        slot,
-        effort,
-        replay,
-        root_agent,
-        tool_edits,
-        tool_watch,
-        ratio_harness,
-        escalation,
-        subagent_harnesses,
-        script,
-        #[cfg(feature = "testing")]
-        read_gate,
-    } = started;
-    let checkpoints = config.checkpoints.clone();
-    for message in config.notices {
-        emitter.emit(ROOT_AGENT, SessionEvent::Notice { message });
+    let loaded_skills = announce_start(&config, &started.emitter).await;
+    let settings = LoopSettings {
+        id: config.id.clone(),
+        model: config.model.clone(),
+        journal_path: config.journal_path.clone(),
+        resume: config.resume,
+        auto_compact: config.auto_compact,
+        checkpoints: config.checkpoints.clone(),
+    };
+    let (shared, bridge, root_agent) = build_shared(config, started, loaded_skills);
+    shared
+        .hook(
+            HookEvent::SessionStart,
+            None,
+            json!({"session_id": settings.id, "project_dir": shared.workspace.root_display(), "harness": harness_name(&shared)}),
+        )
+        .await;
+    let first = settings.model.clone();
+    let Some(mut root) =
+        open_root(&shared, first, &root_agent, &mut commands, &model, &bridge).await
+    else {
+        return session_ended(&shared, &settings.id, "closed");
+    };
+    let messages_path = crate::journal::messages_path(&settings.journal_path);
+    if settings.resume {
+        restore_root(&shared, &mut root, &messages_path);
     }
-    // Providers start before the first turn (MCP servers connect); messages sent meanwhile
-    // wait in the command queue.
+    let queue = shared.inboxes.open(ROOT_AGENT);
+    let mut stop = shared.controls.stop_signal();
+    let mut idle = Loop {
+        shared: &shared,
+        bridge: &bridge,
+        commands: &mut commands,
+        model: &model,
+        settings: &settings,
+        messages_path,
+    };
+    loop {
+        let message = match idle.next_message(&mut root, &queue, &mut stop).await {
+            Next::Message(message) => message,
+            Next::Again => continue,
+            Next::End(reason) => return session_ended(&shared, &settings.id, reason),
+        };
+        if let Err(reason) = idle.take_turn(&mut root, message).await {
+            return session_ended(&shared, &settings.id, reason);
+        }
+    }
+}
+
+/// Tells the session's start before its first turn: the notices it was given, the providers
+/// (MCP servers connect) and the plugins that start now. Returns the skills a resumed session
+/// had loaded. Messages sent meanwhile wait in the command queue.
+async fn announce_start(config: &SessionConfig, emitter: &Emitter) -> HashSet<(String, String)> {
+    for message in &config.notices {
+        emitter.emit(
+            ROOT_AGENT,
+            SessionEvent::Notice {
+                message: message.clone(),
+            },
+        );
+    }
     for provider in &config.tools {
         for message in provider.start().await {
             emitter.emit(ROOT_AGENT, SessionEvent::Notice { message });
@@ -64,10 +101,25 @@ pub(super) async fn run(
     for message in config.extensions.plugins.start(&activated).await {
         emitter.emit(ROOT_AGENT, SessionEvent::Notice { message });
     }
+    loaded_skills
+}
+
+/// The state every agent of the session shares, made from its configuration and what its task
+/// starts with. Also the bridge's results and the root agent's definition, which the loop uses.
+fn build_shared(
+    config: SessionConfig,
+    started: Started,
+    loaded_skills: HashSet<(String, String)>,
+) -> (
+    Arc<Shared>,
+    Arc<BridgeResults>,
+    Option<imperium_extensions::AgentDef>,
+) {
     // The folder the session made at its start, when large results are saved in it.
     let spill_dir = (config.harness.result_spill && config.workspace.runtime().is_none())
         .then(|| crate::spill::results_dir(&config.journal_path))
         .filter(|dir| !crate::spill::is_link(dir) && dir.is_dir());
+    let emitter = started.emitter;
     let shared = Arc::new(Shared {
         session_id: config.id.clone(),
         controls: Arc::clone(&emitter.controls),
@@ -128,49 +180,53 @@ pub(super) async fn run(
         chunk_gate: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
         chunk_agents: AtomicUsize::new(0),
         snapshot_ready: tokio::sync::watch::channel(true).0,
-        checkpoints: checkpoints.clone(),
+        checkpoints: config.checkpoints,
         activity: crate::turn_changes::TurnActivity::default(),
-        effort,
+        effort: started.effort,
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
-        replay,
-        ratio_harness: Mutex::new(ratio_harness),
-        escalation: crate::escalation::Escalation::new(escalation),
-        subagent_harnesses,
+        replay: started.replay,
+        ratio_harness: Mutex::new(started.ratio_harness),
+        escalation: crate::escalation::Escalation::new(started.escalation),
+        subagent_harnesses: started.subagent_harnesses,
         subagent_ratio: Mutex::new(HashMap::new()),
         ratio_cancels: Mutex::new(HashMap::new()),
-        script,
+        script: started.script,
         #[cfg(feature = "testing")]
-        read_gate,
-        tool_edits: (tool_watch.is_some()
-            || tool_edits != imperium_protocol::methods::ToolEdits::default())
-        .then(|| crate::tool_edits::ToolEditing::new(tool_edits, tool_watch)),
-        inboxes,
+        read_gate: started.read_gate,
+        tool_edits: (started.tool_watch.is_some()
+            || started.tool_edits != imperium_protocol::methods::ToolEdits::default())
+        .then(|| crate::tool_edits::ToolEditing::new(started.tool_edits, started.tool_watch)),
+        inboxes: started.inboxes,
         // Task ids continue after those of earlier runs, whose state is kept.
-        next_task: AtomicU32::new(agents.last_task_number()),
-        agents,
+        next_task: AtomicU32::new(started.agents.last_task_number()),
+        agents: started.agents,
     });
-    let _ = slot.0.set(Arc::clone(&shared));
-    shared
-        .hook(
-            HookEvent::SessionStart,
-            None,
-            json!({"session_id": config.id, "project_dir": shared.workspace.root_display(), "harness": harness_name(&shared)}),
-        )
-        .await;
-    let mut root = match config.model {
+    let _ = started.slot.0.set(Arc::clone(&shared));
+    (shared, started.bridge, started.root_agent)
+}
+
+/// The root agent: on the session's first model, or on the one a person picks (the session
+/// waits for it), named for the definition it was started as. `None` when the session closed
+/// while it waited.
+async fn open_root(
+    shared: &Arc<Shared>,
+    first: Option<ResolvedModel>,
+    root_agent: &Option<imperium_extensions::AgentDef>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    model: &Mutex<Option<String>>,
+    bridge: &BridgeResults,
+) -> Option<Agent> {
+    let mut root = match first {
         Some(first) => Agent::new(
             ROOT_AGENT.into(),
-            Arc::clone(&shared),
+            Arc::clone(shared),
             first,
             true,
             "root".into(),
         ),
-        None => match wait_for_model(&shared, &mut commands, &model, &bridge).await {
-            Some(root) => root,
-            None => return session_ended(&shared, &config.id, "closed"),
-        },
+        None => wait_for_model(shared, commands, model, bridge).await?,
     };
-    if let Some(def) = &root_agent {
+    if let Some(def) = root_agent {
         let (named, notes) = root.into_named_root(def);
         root = named;
         for message in notes {
@@ -179,305 +235,56 @@ pub(super) async fn run(
                 .emit(ROOT_AGENT, SessionEvent::Notice { message });
         }
     }
-    let messages_path = crate::journal::messages_path(&config.journal_path);
-    if config.resume {
-        if let Some(messages) = std::fs::read_to_string(&messages_path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-        {
-            root.restore(messages);
-        }
-        shared
-            .emitter
-            .with_history(|history| root.rebuild_loaded(history, root.messages()));
-        shared
-            .emitter
-            .with_history(|history| root.restore_labels(history));
-        // A switch the restart came between and no turn followed is fitted by the next turn.
-        if shared.emitter.switched_since_last_turn() {
-            root.mark_unfitted();
-        }
-        // A turn the restart cut off never finished; say so, so clients stop waiting for it.
-        if shared.emitter.turn_was_running() {
-            shared.emitter.emit(
-                ROOT_AGENT,
-                SessionEvent::TurnFailed {
-                    message: "the daemon stopped during this turn".into(),
-                },
-            );
-        }
-        // Subagents the restart cut off end their task, and can be resumed from where they
-        // last saved their conversation.
-        let interrupted = shared.agents.running_subagents();
-        for id in &interrupted {
-            shared.emitter.emit(
-                id,
-                SessionEvent::TaskFinished {
-                    task_id: id.clone(),
-                    ok: false,
-                    report: "The daemon stopped while this subagent was working. Resume it with \
-                             a follow-up to continue from where it was."
-                        .into(),
-                    usage: Default::default(),
-                    cost_usd: None,
-                    result: None,
-                    at_ms: Some(imperium_api::time::unix_ms()),
-                },
-            );
-        }
-        shared.agents.mark_interrupted(&interrupted);
+    Some(root)
+}
+
+/// Brings a resumed session's root agent back to where the restart cut it off.
+fn restore_root(shared: &Shared, root: &mut Agent, messages_path: &std::path::Path) {
+    if let Some(messages) = std::fs::read_to_string(messages_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+    {
+        root.restore(messages);
     }
-    let queue = shared.inboxes.open(ROOT_AGENT);
-    let auto_compact = config.auto_compact;
-    let mut stop = shared.controls.stop_signal();
-    loop {
-        // Messages that waited for the last turn run first, in order; while the user has the
-        // session stopped they keep waiting, and new ones join them.
-        let stopped = *stop.borrow_and_update();
-        let next = if stopped { None } else { queue.pop() };
-        let (message_id, text, attachments, user_typed) = match next {
-            Some(message) => (
-                message.id,
-                message.text,
-                message.attachments,
-                message.user_typed,
-            ),
-            None => match tokio::select! {
-                // Stopped or resumed while waiting here: look again, so a message that arrives
-                // after a stop waits for the resume instead of starting a turn.
-                _ = stop.changed() => continue,
-                command = commands.recv() => command,
-            } {
-                // `stopped` was read before the wait: a stop that came in during it (and
-                // raced this message in the select) counts too.
-                Some(Command::Message(message)) if stopped || *stop.borrow() => {
-                    shared.inboxes.queue_for_root(message);
-                    continue;
-                }
-                Some(Command::Message(message)) => (
-                    message.id,
-                    message.text,
-                    message.attachments,
-                    message.user_typed,
-                ),
-                // Subagents still running after their parent's turn may be waiting for this.
-                Some(Command::Respond {
-                    request_id,
-                    decision,
-                }) => {
-                    respond(&shared, request_id, decision);
-                    continue;
-                }
-                // Between turns: the switch applies from the next one, which loads the model
-                // and fits the conversation to it; nothing is loaded now.
-                Some(Command::SetHarness { harness, reply }) => {
-                    *lock(&shared.ratio_harness) = harness;
-                    let _ = reply.send(Ok(()));
-                    continue;
-                }
-                Some(Command::SetModel {
-                    model: target,
-                    reply,
-                }) => {
-                    let fit = root.select_model(*target);
-                    *lock(&model) = Some(root.model().spec.clone());
-                    *lock(&shared.root_model) = Some(root.model().clone());
-                    let _ = reply.send(Ok(fit));
-                    continue;
-                }
-                Some(Command::Compact { reply }) => {
-                    // Commands that arrive meanwhile are answered (a switch is refused as
-                    // busy); Stop ends a summary that never comes.
-                    let mut compacting_open = true;
-                    let Ok(result) = busy_wait(
-                        root.compact_now(),
-                        &shared,
-                        &bridge,
-                        &mut commands,
-                        &mut compacting_open,
-                    )
-                    .await
-                    else {
-                        return session_ended(&shared, &config.id, "stopped");
-                    };
-                    if result.is_ok() {
-                        save_messages(
-                            &shared,
-                            &config.journal_path,
-                            &messages_path,
-                            root.messages(),
-                            true,
-                        );
-                    }
-                    let _ = reply.send(result);
-                    continue;
-                }
-                Some(Command::Answer {
-                    request_id,
-                    answers,
-                }) => {
-                    shared.questions.resolve(request_id, answers);
-                    continue;
-                }
-                // A tool call from the MCP bridge: it runs here, between turns.
-                Some(Command::RunTool(run)) => {
-                    if !run_bridged_calls(&mut root, &shared, &bridge, &mut commands, run).await {
-                        return session_ended(&shared, &config.id, "closed");
-                    }
-                    continue;
-                }
-                None => return session_ended(&shared, &config.id, "closed"),
+    shared
+        .emitter
+        .with_history(|history| root.rebuild_loaded(history, root.messages()));
+    shared
+        .emitter
+        .with_history(|history| root.restore_labels(history));
+    // A switch the restart came between and no turn followed is fitted by the next turn.
+    if shared.emitter.switched_since_last_turn() {
+        root.mark_unfitted();
+    }
+    // A turn the restart cut off never finished; say so, so clients stop waiting for it.
+    if shared.emitter.turn_was_running() {
+        shared.emitter.emit(
+            ROOT_AGENT,
+            SessionEvent::TurnFailed {
+                message: "the daemon stopped during this turn".into(),
             },
-        };
-        // From here until the message's turn ends (or is given up on), the message it answers can
-        // be told: a message taken off the queue is never out of sight.
-        shared.controls.set_turn_message(Some(message_id));
-        // Until the turn itself runs, the session is just as busy: whatever the steps before it
-        // await (hooks, loading the model, compacting for it) must not leave commands unanswered.
-        let mut handles_open = true;
-        let Ok(prepared) = busy_wait(
-            shared.prepare_prompt(text, user_typed),
-            &shared,
-            &bridge,
-            &mut commands,
-            &mut handles_open,
-        )
-        .await
-        else {
-            return session_ended(&shared, &config.id, "stopped");
-        };
-        let Some(text) = prepared else {
-            shared.controls.set_turn_message(None);
-            continue;
-        };
-        // A task's rejections are counted within one root turn (escalation).
-        shared.escalation.begin_turn();
-        shared.observe_in(
-            &shared.workspace,
-            HookEvent::TurnStart,
-            None,
-            json!({"session_id": config.id, "prompt": text, "harness": harness_name(&shared)}),
         );
-        if root.fit_pending() {
-            // The first turn on a model switched to: measure the conversation with it (loading
-            // a local model) and compact it if it does not fit, before the message is added.
-            let Ok(settled) = busy_wait(
-                root.settle_model(),
-                &shared,
-                &bridge,
-                &mut commands,
-                &mut handles_open,
-            )
-            .await
-            else {
-                return session_ended(&shared, &config.id, "stopped");
-            };
-            match settled {
-                Ok(Some(fit)) if fit.compaction.is_some() => {
-                    save_messages(
-                        &shared,
-                        &config.journal_path,
-                        &messages_path,
-                        root.messages(),
-                        true,
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    let spec = root.model().spec.clone();
-                    shared
-                        .emitter
-                        .emit(ROOT_AGENT, SessionEvent::TurnStarted { text, attachments });
-                    shared.emitter.emit(
-                        ROOT_AGENT,
-                        SessionEvent::TurnFailed {
-                            message: format!(
-                                "{spec} could not take this message: {error}. Send it again, \
-                                 or pick another model."
-                            ),
-                        },
-                    );
-                    shared.controls.set_turn_message(None);
-                    continue;
-                }
-            }
-        } else if auto_compact {
-            // Over the budget, older turns are summarised before the new message is added.
-            let Ok(fitted) = busy_wait(
-                root.fit_current(),
-                &shared,
-                &bridge,
-                &mut commands,
-                &mut handles_open,
-            )
-            .await
-            else {
-                return session_ended(&shared, &config.id, "stopped");
-            };
-            match fitted {
-                Ok(fit) if fit.compaction.is_some() => {
-                    save_messages(
-                        &shared,
-                        &config.journal_path,
-                        &messages_path,
-                        root.messages(),
-                        true,
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => shared.emitter.emit(
-                    ROOT_AGENT,
-                    SessionEvent::Notice {
-                        message: format!("The conversation could not be compacted: {error}"),
-                    },
-                ),
-            }
-        }
-        shared.activity.reset();
-        let snapshot = checkpoints
-            .clone()
-            .map(|checkpoints| shared.snapshot_in_background(checkpoints, text.clone()));
-        let recalled = shared.recall(&text);
-        {
-            let turn = root.run_turn_with(text, attachments, recalled);
-            tokio::pin!(turn);
-            loop {
-                tokio::select! {
-                    _ = &mut turn => break,
-                    command = commands.recv(), if handles_open => {
-                        if serve_busy(command, &shared, &bridge, &mut handles_open) {
-                            return session_ended(&shared, &config.id, "stopped");
-                        }
-                    }
-                }
-            }
-        }
-        shared.controls.set_turn_message(None);
-        save_messages(
-            &shared,
-            &config.journal_path,
-            &messages_path,
-            root.messages(),
-            false,
-        );
-        if let Some(checkpoints) = checkpoints.clone() {
-            // What the turn changed is found against the files as they were: after they are
-            // recorded, even for a turn that ended before the checkpoint was done.
-            if let Some(snapshot) = snapshot {
-                let _ = snapshot.await;
-            }
-            let _ = tokio::task::spawn_blocking(move || checkpoints.after_turn()).await;
-        }
-        shared.observe_in(
-            &shared.workspace,
-            HookEvent::TurnEnd,
-            None,
-            json!({"session_id": config.id, "harness": harness_name(&shared)}),
-        );
-        if !handles_open {
-            return session_ended(&shared, &config.id, "closed");
-        }
     }
+    // Subagents the restart cut off end their task, and can be resumed from where they
+    // last saved their conversation.
+    let interrupted = shared.agents.running_subagents();
+    for id in &interrupted {
+        shared.emitter.emit(
+            id,
+            SessionEvent::TaskFinished {
+                task_id: id.clone(),
+                ok: false,
+                report: "The daemon stopped while this subagent was working. Resume it with \
+                         a follow-up to continue from where it was."
+                    .into(),
+                usage: Default::default(),
+                cost_usd: None,
+                result: None,
+                at_ms: Some(imperium_api::time::unix_ms()),
+            },
+        );
+    }
+    shared.agents.mark_interrupted(&interrupted);
 }
 
 /// Passes the user's answer to a permission request on. An answer to a request that was taken
