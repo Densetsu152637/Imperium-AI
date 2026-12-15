@@ -1,4 +1,7 @@
-//! Loading one plugin folder: its manifest, hooks and MCP servers.
+//! Loading one plugin folder: its manifest, hooks and MCP servers. This is the per-folder step
+//! that [`super::discover_with`] runs for each folder; `crate::load_with_secrets` assembles a
+//! whole session from many sources and calls it only through that, so the two share no code
+//! path to merge.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

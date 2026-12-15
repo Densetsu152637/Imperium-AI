@@ -359,6 +359,54 @@ fn read_flag(
     }
 }
 
+/// The problem to report when `skill` is not loaded because its name is taken: the skill that
+/// shadows it. The same folder reached through two sources is not a clash, so it reports nothing.
+fn shadow_problem(
+    skills: &[Skill],
+    skill: &Skill,
+    yields_to_bare: bool,
+    file: &Path,
+) -> Option<String> {
+    let winner = skills
+        .iter()
+        .find(|other| other.full_name() == skill.full_name())
+        .or_else(|| {
+            skills
+                .iter()
+                .find(|other| yields_to_bare && other.name == skill.name)
+        });
+    winner
+        .filter(|first| !same_folder(&first.dir, &skill.dir))
+        .map(|first| {
+            format!(
+                "{}: the skill {} is shadowed by {} ({}) and is not loaded",
+                file.display(),
+                skill.full_name(),
+                first.dir.display(),
+                first.origin
+            )
+        })
+}
+
+/// The problem to report for front matter fields that are not supported and so ignored.
+fn unsupported_fields_problem(
+    fields: &std::collections::BTreeMap<String, String>,
+    file: &Path,
+) -> Option<String> {
+    let unsupported: Vec<&str> = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !SUPPORTED_FIELDS.contains(key))
+        .collect();
+    (!unsupported.is_empty()).then(|| {
+        format!(
+            "{}: front matter field(s) {} are not supported and ignored",
+            file.display(),
+            unsupported.join(", ")
+        )
+    })
+}
+
 /// Reads the skill in `dir` into `skills`, unless its name is taken.
 fn read_skill(
     dir: PathBuf,
@@ -435,39 +483,11 @@ fn read_skill(
         other.full_name() == skill.full_name() || (yields_to_bare && other.name == skill.name)
     });
     if taken {
-        let winner = skills
-            .iter()
-            .find(|other| other.full_name() == skill.full_name())
-            .or_else(|| {
-                skills
-                    .iter()
-                    .find(|other| yields_to_bare && other.name == skill.name)
-            });
-        // The same folder reached through two sources is not a clash.
-        if let Some(first) = winner.filter(|first| !same_folder(&first.dir, &skill.dir)) {
-            problems.push(format!(
-                "{}: the skill {} is shadowed by {} ({}) and is not loaded",
-                file.display(),
-                skill.full_name(),
-                first.dir.display(),
-                first.origin
-            ));
-        }
+        problems.extend(shadow_problem(skills, &skill, yields_to_bare, &file));
         return;
     }
     problems.extend(flag_problems);
-    let unsupported: Vec<&str> = fields
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !SUPPORTED_FIELDS.contains(key))
-        .collect();
-    if !unsupported.is_empty() {
-        problems.push(format!(
-            "{}: front matter field(s) {} are not supported and ignored",
-            file.display(),
-            unsupported.join(", ")
-        ));
-    }
+    problems.extend(unsupported_fields_problem(&fields, &file));
     skills.push(skill);
 }
 
