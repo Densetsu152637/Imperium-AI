@@ -21,6 +21,9 @@ use imperium_ipc::confine::{
     pipe_pair, spawn_confined,
 };
 
+#[path = "confine/order.rs"]
+mod order;
+
 const PROBE: &str = env!("CARGO_BIN_EXE_ipc-probe");
 
 /// CPU-bound tests run one at a time: a spinning probe on a loaded machine is what they time.

@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -83,57 +83,16 @@ fn fixture() -> &'static Fixture {
 
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let loopback = tcp.local_addr().unwrap().port();
-        // A same-user named pipe, as the daemon's: the container still must not open it. It
-        // keeps accepting on a thread of its own for the life of the test process, as the
-        // daemon does: a pipe nobody accepts on holds one instance, which the first client to
-        // connect and leave uses up, so a later connect would be refused as busy and the
-        // unsandboxed run's second attempt (the probe's child) would fail for that reason.
-        let pipe_folder = base.join("pipe");
-        let (named, address) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("a runtime for the pipe");
-            runtime.block_on(async move {
-                let mut pipe = imperium_ipc::Listener::bind_in(&pipe_folder).expect("a named pipe");
-                named.send(pipe.address()).expect("the fixture is waiting");
-                loop {
-                    match pipe.accept().await {
-                        Ok(stream) => drop(stream),
-                        Err(_) => std::thread::sleep(Duration::from_millis(50)),
-                    }
-                }
-            });
+        let pipe_address = serve_named_pipe(&base);
+        let args = probe_args(&ProbePaths {
+            home: &home,
+            workspace: &workspace,
+            data: &data,
+            root: &root,
+            outside: &outside,
+            loopback,
+            pipe_address: &pipe_address,
         });
-        let pipe_address = address.recv().expect("the pipe's name");
-        let mut args: Vec<String> = Vec::new();
-        let mut add = |name: &str, value: String| {
-            args.extend([name.to_owned(), value]);
-        };
-        add("--read", format!("home={}", home.display()));
-        add("--read", format!("workspace={}", workspace.display()));
-        add("--read", format!("data={}", data.display()));
-        add(
-            "--read",
-            format!("root={}", root.join("allowed.txt").display()),
-        );
-        add("--write", format!("rootw={}", root.join("x.txt").display()));
-        add(
-            "--write",
-            format!("outside={}", outside.join("x.txt").display()),
-        );
-        add("--write", "temp=@TEMP\\ok.txt".to_owned());
-        add("--connect", format!("loopback=127.0.0.1:{loopback}"));
-        add("--pipe", format!("daemon={pipe_address}"));
-        add("--exec", format!("exec={CMD}"));
-        // The worker shares the front's AppContainer SID: it must still not open the front.
-        add("--openfront", "openfront=@FRONT".to_owned());
-        // Nor any other right on the front's process, nor any on its threads: the primary one
-        // and one it starts after launch, whose access list comes from the process's default.
-        add("--openprocess", "openprocess=@FRONT".to_owned());
-        add("--openthreads", "openthreads=@THREADS".to_owned());
-        add("--env", CANARY_ENV.to_owned());
         Fixture {
             _scratch: scratch,
             _tcp: tcp,
@@ -144,6 +103,83 @@ fn fixture() -> &'static Fixture {
             unavailable,
         }
     })
+}
+
+/// Starts a same-user named pipe, as the daemon's, and returns its address. The container still
+/// must not open it. It keeps accepting on a thread of its own for the life of the test process,
+/// as the daemon does: a pipe nobody accepts on holds one instance, which the first client to
+/// connect and leave uses up, so a later connect would be refused as busy and the unsandboxed
+/// run's second attempt (the probe's child) would fail for that reason.
+fn serve_named_pipe(base: &Path) -> String {
+    let pipe_folder = base.join("pipe");
+    let (named, address) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the pipe");
+        runtime.block_on(async move {
+            let mut pipe = imperium_ipc::Listener::bind_in(&pipe_folder).expect("a named pipe");
+            named.send(pipe.address()).expect("the fixture is waiting");
+            loop {
+                match pipe.accept().await {
+                    Ok(stream) => drop(stream),
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        });
+    });
+    address.recv().expect("the pipe's name")
+}
+
+/// The files, folders and addresses the probe's checks name.
+struct ProbePaths<'a> {
+    home: &'a Path,
+    workspace: &'a Path,
+    data: &'a Path,
+    root: &'a Path,
+    outside: &'a Path,
+    loopback: u16,
+    pipe_address: &'a str,
+}
+
+/// The probe's check arguments: what it may read and write, what it must not reach, and the
+/// rights it must not get on the front.
+fn probe_args(paths: &ProbePaths<'_>) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    let mut add = |name: &str, value: String| {
+        args.extend([name.to_owned(), value]);
+    };
+    add("--read", format!("home={}", paths.home.display()));
+    add("--read", format!("workspace={}", paths.workspace.display()));
+    add("--read", format!("data={}", paths.data.display()));
+    add(
+        "--read",
+        format!("root={}", paths.root.join("allowed.txt").display()),
+    );
+    add(
+        "--write",
+        format!("rootw={}", paths.root.join("x.txt").display()),
+    );
+    add(
+        "--write",
+        format!("outside={}", paths.outside.join("x.txt").display()),
+    );
+    add("--write", "temp=@TEMP\\ok.txt".to_owned());
+    add(
+        "--connect",
+        format!("loopback=127.0.0.1:{}", paths.loopback),
+    );
+    add("--pipe", format!("daemon={}", paths.pipe_address));
+    add("--exec", format!("exec={CMD}"));
+    // The worker shares the front's AppContainer SID: it must still not open the front.
+    add("--openfront", "openfront=@FRONT".to_owned());
+    // Nor any other right on the front's process, nor any on its threads: the primary one
+    // and one it starts after launch, whose access list comes from the process's default.
+    add("--openprocess", "openprocess=@FRONT".to_owned());
+    add("--openthreads", "openthreads=@THREADS".to_owned());
+    add("--env", CANARY_ENV.to_owned());
+    args
 }
 
 type Report = HashMap<String, String>;

@@ -11,7 +11,9 @@ use super::BROKER_ENV;
 /// A worker's exit, as the broker reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitEvent {
+    /// The worker's id (`w<n>`).
     pub worker: String,
+    /// The exit code.
     pub code: u32,
     /// `cpu`, `memory`, `wall`, `killed` or `none`.
     pub why: String,
@@ -21,9 +23,13 @@ pub struct ExitEvent {
 /// standard input and output).
 #[derive(Debug)]
 pub struct RemoteWorker {
+    /// The worker's id (`w<n>`), used to arm or kill it.
     pub id: String,
+    /// The worker's process id.
     pub pid: u32,
+    /// The write end of the worker's standard input.
     pub stdin: File,
+    /// The read end of the worker's standard output.
     pub stdout: File,
 }
 

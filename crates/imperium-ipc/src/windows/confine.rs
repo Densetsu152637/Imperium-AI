@@ -33,7 +33,10 @@ pub use front::{
 pub use job::{Job, JobLimits};
 pub use spawn::{ConfinedChild, Inheritable, SpawnSpec, pipe_pair, spawn_confined};
 #[cfg(feature = "test-support")]
-pub use spawn::{can_duplicate_handles_of, current_thread_id, process_rights_on, thread_rights_on};
+pub use spawn::{
+    can_duplicate_handles_of, current_thread_id, process_rights_on, take_spawn_trace,
+    thread_rights_on,
+};
 
 use std::ffi::{OsStr, OsString};
 use std::io;

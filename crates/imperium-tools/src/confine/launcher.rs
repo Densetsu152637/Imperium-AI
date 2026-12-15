@@ -12,10 +12,15 @@ use std::path::PathBuf;
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LauncherArgs {
+    /// The CPU limit of a worker's call, in seconds.
     pub cpu_seconds: u32,
+    /// The memory limit of a worker's call, in MiB.
     pub memory_mib: u32,
+    /// The wall-clock limit of a worker's call, in seconds.
     pub wall_seconds: u32,
+    /// The front's program.
     pub program: PathBuf,
+    /// The front's arguments after the program.
     pub args: Vec<OsString>,
 }
 

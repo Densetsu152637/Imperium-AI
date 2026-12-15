@@ -71,8 +71,11 @@ const QUEUE: usize = 64;
 /// worker are the limit plus the allowance; arming sets the baseline from what it has used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerLimits {
+    /// CPU seconds a call may use once armed.
     pub cpu_seconds: u32,
+    /// Committed memory a call may add once armed, in MiB.
     pub memory_mib: u32,
+    /// Wall-clock seconds a call may take once armed.
     pub wall_seconds: u32,
     /// CPU time the worker may use before it is armed (importing SymPy).
     pub warmup_cpu_seconds: u32,
@@ -83,14 +86,19 @@ pub struct WorkerLimits {
 /// What a broker starts and how. All of it comes from the launcher's own command line.
 #[derive(Debug)]
 pub struct BrokerConfig {
+    /// The AppContainer the workers run in.
     pub container: Arc<AppContainer>,
     /// The job the workers' jobs nest in (the server's), outermost.
     pub server_job: Option<Arc<Job>>,
     /// The worker's program, an absolute path, and its whole command line after it.
     pub program: PathBuf,
+    /// The worker's arguments after the program.
     pub args: Vec<OsString>,
+    /// The worker's whole environment.
     pub env: Vec<(OsString, OsString)>,
+    /// The worker's working folder.
     pub cwd: PathBuf,
+    /// The limits every worker starts with.
     pub limits: WorkerLimits,
 }
 

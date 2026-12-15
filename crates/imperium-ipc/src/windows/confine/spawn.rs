@@ -82,6 +82,7 @@ impl Inheritable {
 /// What to start.
 #[derive(Debug)]
 pub struct SpawnSpec<'a> {
+    /// The AppContainer the process runs in.
     pub container: &'a AppContainer,
     /// The program, an absolute path.
     pub program: &'a Path,
@@ -89,6 +90,7 @@ pub struct SpawnSpec<'a> {
     pub args: &'a [OsString],
     /// The whole environment: nothing is inherited.
     pub env: &'a [(OsString, OsString)],
+    /// The working folder, an absolute path.
     pub cwd: &'a Path,
     /// The jobs the process is put in before it runs an instruction, outermost first. The first
     /// is the job it is created in; it is then assigned to the others in order while it is still
@@ -113,6 +115,32 @@ pub struct ConfinedChild {
 /// The first four attributes the process starts with.
 const ATTRIBUTES: u32 = 4;
 
+/// Records `step` in the calling thread's launch trace (see [`take_spawn_trace`]); nothing in a
+/// build without `test-support`.
+#[cfg(feature = "test-support")]
+fn note(step: &'static str) {
+    TRACE.with(|trace| trace.borrow_mut().push(step));
+}
+
+/// Records nothing: the launch trace exists only with `test-support`.
+#[cfg(not(feature = "test-support"))]
+fn note(_step: &'static str) {}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static TRACE: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The security-relevant steps of this thread's `spawn_confined` calls since the last call, in
+/// the order they ran: `create_suspended`, `restrict_default_dacl`, one `assign_job` per inner
+/// job, `resume`, or `terminate` when a step failed (the process then never ran). A test pins
+/// that order with it.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn take_spawn_trace() -> Vec<&'static str> {
+    TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
+}
+
 /// Starts the program in the AppContainer, detached from any console (a console would start a
 /// `conhost` process, which the jobs' process limits refuse: the process would then die with
 /// `STATUS_DLL_INIT_FAILED`). The environment must hold `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP`
@@ -120,69 +148,25 @@ const ATTRIBUTES: u32 = 4;
 /// and rewrites `LOCALAPPDATA`, `TEMP` and `TMP` to the container's own folders under the
 /// `LOCALAPPDATA` it is given.
 ///
-/// Starts the program in the AppContainer. The process starts with no capability, in `spec.jobs`
-/// from its first instruction, unable to create processes, with only the handles of `spec.stdio`
-/// and `spec.inherit`, and with `spec.env` as its whole environment.
+/// The process starts with no capability, in `spec.jobs` from its first instruction, unable to
+/// create processes, with only the handles of `spec.stdio` and `spec.inherit`, and with
+/// `spec.env` as its whole environment. The order is fixed: it is created suspended in the
+/// outermost job, its default access list is restricted, it is assigned to the inner jobs, and
+/// only then resumed; a failure in any of those steps terminates it unrun.
 pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
-    if !spec.program.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the program must be an absolute path",
-        ));
-    }
-    if spec.jobs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a confined process needs a job",
-        ));
-    }
+    let (outermost, inner) = checked_jobs(spec)?;
     let application = wide(spec.program.as_os_str())?;
-    let mut line: Vec<u16> = Vec::new();
-    push_arg(&mut line, spec.program.as_os_str())?;
-    for arg in spec.args {
-        line.push(u16::from(b' '));
-        push_arg(&mut line, arg)?;
-    }
-    line.push(0);
+    let mut line = command_line(spec)?;
     let env = environment_block(spec.env)?;
     let cwd = wide(spec.cwd.as_os_str())?;
-    // The new process and its threads are open to the launcher's user and the system, and to no
-    // AppContainer. By default Windows also lets the process's own AppContainer open it, so the
-    // front and every worker (one SID) could open each other with `PROCESS_DUP_HANDLE` and take
-    // any handle they hold, the broker pipe among them. An AppContainer is checked against the
-    // list a second time, as its own SID and `ALL APPLICATION PACKAGES`, so leaving both out
-    // refuses it everything, whatever the user's entry grants. The same list becomes the
-    // process's default for what it creates later (`restrict_default_dacl`): its later threads
-    // most of all, which would otherwise be open to the shared AppContainer.
-    let owner_only =
-        Descriptor::from_sddl(&format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?))?;
+    let owner_only = owner_only_descriptor()?;
     let protected = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: owner_only.0,
         bInheritHandle: 0,
     };
+    let handles = StdioHandles::new(spec)?;
 
-    // The null device stands in for a missing standard handle, opened inheritable once here.
-    let null = if spec.stdio.iter().any(Option::is_none) {
-        Some(null_device()?)
-    } else {
-        None
-    };
-    let stdio: Vec<HANDLE> = spec
-        .stdio
-        .iter()
-        .map(|slot| match (slot, &null) {
-            (Some(handle), _) => handle.raw(),
-            (None, Some(null)) => null.raw(),
-            (None, None) => std::ptr::null_mut(),
-        })
-        .collect();
-    let mut listed: Vec<HANDLE> = stdio.clone();
-    listed.extend(spec.inherit.iter().map(|handle| handle.raw()));
-    listed.sort_by_key(|handle| *handle as usize);
-    listed.dedup();
-
-    let (outermost, inner) = spec.jobs.split_first().expect("checked above");
     let jobs: Vec<HANDLE> = vec![outermost.raw()];
     let mut capabilities = SECURITY_CAPABILITIES {
         AppContainerSid: spec.container.sid_ptr(),
@@ -191,8 +175,127 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
         Reserved: 0,
     };
     let mut child_policy: u32 = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+    // The locals above outlive the `CreateProcessW` call inside `create_suspended`, as the
+    // attribute list requires.
+    let attributes =
+        build_attribute_list(&mut capabilities, &jobs, &mut child_policy, &handles.listed)?;
+    let suspended = create_suspended(
+        &CreateInputs {
+            application: &application,
+            env: &env,
+            cwd: &cwd,
+            protected: &protected,
+            stdio: &handles.stdio,
+        },
+        &mut line,
+        attributes,
+    )?;
+    let child = ConfinedChild {
+        process: suspended.process,
+        pid: suspended.pid,
+    };
+    let started = start_in_jobs(&child, &suspended.thread, inner, &owner_only);
+    drop(owner_only);
+    if let Err(error) = started {
+        note("terminate");
+        let _ = child.terminate(1);
+        return Err(error);
+    }
+    drop(suspended.thread);
+    Ok(child)
+}
 
-    // The attribute list: its size first, then the memory, then the four attributes.
+/// The jobs of `spec`, split into the outermost (the one the process is created in) and the inner
+/// ones, after refusing a program path that is not absolute and an empty job list.
+fn checked_jobs<'a>(spec: &SpawnSpec<'a>) -> io::Result<(&'a Job, &'a [&'a Job])> {
+    if !spec.program.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the program must be an absolute path",
+        ));
+    }
+    match spec.jobs.split_first() {
+        Some((outermost, inner)) => Ok((outermost, inner)),
+        None => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a confined process needs a job",
+        )),
+    }
+}
+
+/// The nul-terminated command line: the program, then each argument, quoted.
+fn command_line(spec: &SpawnSpec<'_>) -> io::Result<Vec<u16>> {
+    let mut line: Vec<u16> = Vec::new();
+    push_arg(&mut line, spec.program.as_os_str())?;
+    for arg in spec.args {
+        line.push(u16::from(b' '));
+        push_arg(&mut line, arg)?;
+    }
+    line.push(0);
+    Ok(line)
+}
+
+/// The descriptor for the new process and its threads: open to the launcher's user and the
+/// system, and to no AppContainer. By default Windows also lets the process's own AppContainer
+/// open it, so the front and every worker (one SID) could open each other with
+/// `PROCESS_DUP_HANDLE` and take any handle they hold, the broker pipe among them. An
+/// AppContainer is checked against the list a second time, as its own SID and `ALL APPLICATION
+/// PACKAGES`, so leaving both out refuses it everything, whatever the user's entry grants. The
+/// same list becomes the process's default for what it creates later (`restrict_default_dacl`):
+/// its later threads most of all, which would otherwise be open to the shared AppContainer.
+fn owner_only_descriptor() -> io::Result<Descriptor> {
+    Descriptor::from_sddl(&format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?))
+}
+
+/// The handles the process starts with: its three standard handles and the handle list.
+struct StdioHandles {
+    /// Keeps the null device open while its handle stands in for a missing standard handle.
+    _null: Option<Inheritable>,
+    /// Standard input, output and error, in that order.
+    stdio: Vec<HANDLE>,
+    /// Every handle the process inherits (the standard ones and `spec.inherit`), sorted and
+    /// without duplicates.
+    listed: Vec<HANDLE>,
+}
+
+impl StdioHandles {
+    /// The null device stands in for a missing standard handle, opened inheritable once here.
+    fn new(spec: &SpawnSpec<'_>) -> io::Result<StdioHandles> {
+        let null = if spec.stdio.iter().any(Option::is_none) {
+            Some(null_device()?)
+        } else {
+            None
+        };
+        let stdio: Vec<HANDLE> = spec
+            .stdio
+            .iter()
+            .map(|slot| match (slot, &null) {
+                (Some(handle), _) => handle.raw(),
+                (None, Some(null)) => null.raw(),
+                (None, None) => std::ptr::null_mut(),
+            })
+            .collect();
+        let mut listed: Vec<HANDLE> = stdio.clone();
+        listed.extend(spec.inherit.iter().map(|handle| handle.raw()));
+        listed.sort_by_key(|handle| *handle as usize);
+        listed.dedup();
+        Ok(StdioHandles {
+            _null: null,
+            stdio,
+            listed,
+        })
+    }
+}
+
+/// The attribute list with its four attributes: the AppContainer, the outermost job, the
+/// child-process policy and the handle list. The values behind the pointers must outlive the
+/// list's use in `CreateProcessW`.
+fn build_attribute_list(
+    capabilities: &mut SECURITY_CAPABILITIES,
+    jobs: &[HANDLE],
+    child_policy: &mut u32,
+    listed: &[HANDLE],
+) -> io::Result<AttributeList> {
     let mut size = 0usize;
     // SAFETY: a null list with a size out pointer only asks how many bytes the list needs; the
     // call fails with ERROR_INSUFFICIENT_BUFFER by design, so its result is ignored.
@@ -204,82 +307,99 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
     let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
     let list: LPPROC_THREAD_ATTRIBUTE_LIST = memory.as_mut_ptr().cast();
     // SAFETY: `list` points at `size` writable bytes, suitably aligned, that outlive every use
-    // of the list (until `DeleteProcThreadAttributeList` below).
+    // of the list (the guard below owns them and deletes the list before freeing them).
     if unsafe { InitializeProcThreadAttributeList(list, ATTRIBUTES, 0, &mut size) } == 0 {
         return Err(os_error("InitializeProcThreadAttributeList"));
     }
-    let attributes = AttributeList(list);
-    let set = |attribute: u32, value: *const std::ffi::c_void, bytes: usize, what: &str| {
-        // SAFETY: `list` is an initialised attribute list; `value` points at `bytes` readable
-        // bytes of a local that outlives the `CreateProcessW` call below, as the API requires.
-        let ok = unsafe {
-            UpdateProcThreadAttribute(
-                attributes.0,
-                0,
-                attribute as usize,
-                value,
-                bytes,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-            )
-        };
-        if ok == 0 { Err(os_error(what)) } else { Ok(()) }
+    let attributes = AttributeList {
+        list,
+        _memory: memory,
     };
-    set(
+    attributes.set(
         PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-        std::ptr::from_mut(&mut capabilities).cast(),
+        std::ptr::from_mut(capabilities).cast(),
         size_of::<SECURITY_CAPABILITIES>(),
         "UpdateProcThreadAttribute (security capabilities)",
     )?;
-    set(
+    attributes.set(
         PROC_THREAD_ATTRIBUTE_JOB_LIST,
         jobs.as_ptr().cast(),
-        jobs.len() * size_of::<HANDLE>(),
+        std::mem::size_of_val(jobs),
         "UpdateProcThreadAttribute (job list)",
     )?;
-    set(
+    attributes.set(
         PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
-        std::ptr::from_mut(&mut child_policy).cast(),
+        std::ptr::from_mut(child_policy).cast(),
         size_of::<u32>(),
         "UpdateProcThreadAttribute (child process policy)",
     )?;
-    set(
+    attributes.set(
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         listed.as_ptr().cast(),
-        listed.len() * size_of::<HANDLE>(),
+        std::mem::size_of_val(listed),
         "UpdateProcThreadAttribute (handle list)",
     )?;
+    Ok(attributes)
+}
 
+/// The buffers and descriptor `CreateProcessW` reads, other than the command line it may edit.
+struct CreateInputs<'a> {
+    /// The program, wide and nul-terminated.
+    application: &'a [u16],
+    /// The environment block.
+    env: &'a [u16],
+    /// The working folder, wide and nul-terminated.
+    cwd: &'a [u16],
+    /// The owner-only descriptor for the process and its threads.
+    protected: &'a SECURITY_ATTRIBUTES,
+    /// Standard input, output and error.
+    stdio: &'a [HANDLE],
+}
+
+/// A process created suspended: its handles and id.
+struct Suspended {
+    process: OwnedHandle,
+    thread: OwnedHandle,
+    pid: u32,
+}
+
+/// Creates the process suspended, in the outermost job (the job-list attribute), and consumes
+/// the attribute list once the call returns.
+fn create_suspended(
+    inputs: &CreateInputs<'_>,
+    line: &mut [u16],
+    attributes: AttributeList,
+) -> io::Result<Suspended> {
     // SAFETY: an all-zero STARTUPINFOEXW is valid (integers and null pointers); the fields the
     // call reads are set below.
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = stdio[0];
-    startup.StartupInfo.hStdOutput = stdio[1];
-    startup.StartupInfo.hStdError = stdio[2];
-    startup.lpAttributeList = attributes.0;
+    startup.StartupInfo.hStdInput = inputs.stdio[0];
+    startup.StartupInfo.hStdOutput = inputs.stdio[1];
+    startup.StartupInfo.hStdError = inputs.stdio[2];
+    startup.lpAttributeList = attributes.list;
     // SAFETY: an all-zero PROCESS_INFORMATION is valid; the call fills it.
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the application name, command line (writable, as the API may edit it), working
     // folder and environment block are nul-terminated buffers that outlive the call; the
     // startup structure points at an initialised attribute list whose values outlive the call;
     // every handle in the list is inheritable and valid; `protected` points at a descriptor that
-    // `owner_only` keeps alive past the call (Windows copies it into the new objects). The
+    // the caller keeps alive past the call (Windows copies it into the new objects). The
     // process starts in its jobs.
     let ok = unsafe {
         CreateProcessW(
-            application.as_ptr(),
+            inputs.application.as_ptr(),
             line.as_mut_ptr(),
-            std::ptr::from_ref(&protected),
-            std::ptr::from_ref(&protected),
+            std::ptr::from_ref(inputs.protected),
+            std::ptr::from_ref(inputs.protected),
             1,
             EXTENDED_STARTUPINFO_PRESENT
                 | CREATE_UNICODE_ENVIRONMENT
                 | DETACHED_PROCESS
                 | CREATE_SUSPENDED,
-            env.as_ptr().cast(),
-            cwd.as_ptr(),
+            inputs.env.as_ptr().cast(),
+            inputs.cwd.as_ptr(),
             std::ptr::from_ref(&startup.StartupInfo),
             &mut info,
         )
@@ -288,47 +408,41 @@ pub fn spawn_confined(spec: &SpawnSpec<'_>) -> io::Result<ConfinedChild> {
     if ok == 0 {
         return Err(os_error("CreateProcessW"));
     }
-    // SAFETY: CreateProcessW succeeded, so both handles are new and owned by nothing else. The
-    // thread handle is not needed.
-    let (process, thread) = unsafe {
-        (
-            OwnedHandle::from_raw_handle(info.hProcess),
-            OwnedHandle::from_raw_handle(info.hThread),
-        )
-    };
-    let child = ConfinedChild {
-        process,
-        pid: info.dwProcessId,
-    };
-    // Restrict what it creates and nest the inner jobs in the outermost one before it runs; on
-    // any failure it dies unrun.
-    let started = restrict_default_dacl(&child.process, &owner_only)
-        .and_then(|()| {
-            inner.iter().try_for_each(|job| {
-                // SAFETY: both handles are valid; the process is suspended and in the job before
-                // this one.
-                if unsafe { AssignProcessToJobObject(job.raw(), raw(&child.process)) } == 0 {
-                    Err(os_error("AssignProcessToJobObject"))
-                } else {
-                    Ok(())
-                }
-            })
-        })
-        .and_then(|()| {
-            // SAFETY: the thread handle is the new process's primary thread, owned here.
-            if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
-                Err(os_error("ResumeThread"))
-            } else {
-                Ok(())
-            }
-        });
-    drop(owner_only);
-    if let Err(error) = started {
-        let _ = child.terminate(1);
-        return Err(error);
+    note("create_suspended");
+    // SAFETY: CreateProcessW succeeded, so both handles are new and owned by nothing else.
+    Ok(unsafe {
+        Suspended {
+            process: OwnedHandle::from_raw_handle(info.hProcess),
+            thread: OwnedHandle::from_raw_handle(info.hThread),
+            pid: info.dwProcessId,
+        }
+    })
+}
+
+/// Restricts what the suspended `child` creates, nests it in the `inner` jobs in order and only
+/// then resumes its primary `thread`. On any failure the caller terminates it unrun.
+fn start_in_jobs(
+    child: &ConfinedChild,
+    thread: &OwnedHandle,
+    inner: &[&Job],
+    owner_only: &Descriptor,
+) -> io::Result<()> {
+    note("restrict_default_dacl");
+    restrict_default_dacl(&child.process, owner_only)?;
+    for job in inner {
+        note("assign_job");
+        // SAFETY: both handles are valid; the process is suspended and in the job before this
+        // one.
+        if unsafe { AssignProcessToJobObject(job.raw(), raw(&child.process)) } == 0 {
+            return Err(os_error("AssignProcessToJobObject"));
+        }
     }
-    drop(thread);
-    Ok(child)
+    note("resume");
+    // SAFETY: the thread handle is the new process's primary thread, owned by the caller.
+    if unsafe { ResumeThread(raw(thread)) } == u32::MAX {
+        return Err(os_error("ResumeThread"));
+    }
+    Ok(())
 }
 
 /// Sets the default access list of `process`'s token (suspended, so it has created nothing yet)
@@ -378,14 +492,46 @@ fn restrict_default_dacl(process: &OwnedHandle, descriptor: &Descriptor) -> io::
     Ok(())
 }
 
-/// The attribute list, deleted on drop.
-struct AttributeList(LPPROC_THREAD_ATTRIBUTE_LIST);
+/// The attribute list and the memory behind it; the list is deleted on drop, before the memory
+/// is freed.
+struct AttributeList {
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _memory: Vec<usize>,
+}
+
+impl AttributeList {
+    /// Sets one attribute; `value` must point at `bytes` readable bytes that outlive the
+    /// `CreateProcessW` call that uses the list.
+    fn set(
+        &self,
+        attribute: u32,
+        value: *const std::ffi::c_void,
+        bytes: usize,
+        what: &str,
+    ) -> io::Result<()> {
+        // SAFETY: `self.list` is an initialised attribute list; `value` points at `bytes`
+        // readable bytes of a caller local that outlives the `CreateProcessW` call, as the API
+        // requires.
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                self.list,
+                0,
+                attribute as usize,
+                value,
+                bytes,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        if ok == 0 { Err(os_error(what)) } else { Ok(()) }
+    }
+}
 
 impl Drop for AttributeList {
     fn drop(&mut self) {
         // SAFETY: the list was initialised and is deleted once; the memory behind it is still
-        // alive (the vector outlives this guard).
-        unsafe { DeleteProcThreadAttributeList(self.0) };
+        // alive (a field, freed after this drop).
+        unsafe { DeleteProcThreadAttributeList(self.list) };
     }
 }
 
