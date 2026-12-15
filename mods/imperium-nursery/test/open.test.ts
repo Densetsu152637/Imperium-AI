@@ -70,6 +70,7 @@ test("Enter opens; arrows, space and modified Enter do not", () => {
   expect(opensOnKey(key("Enter", { ctrlKey: true }))).toBe(false);
   expect(opensOnKey(key("ArrowLeft"))).toBe(false);
   expect(opensOnKey(key(" "))).toBe(false);
+  expect(opensOnKey(key("Enter", { repeat: true }))).toBe(false);
 });
 
 test("openSession asks the app to select the linked session and reports the answer", async () => {

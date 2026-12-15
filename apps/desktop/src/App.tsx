@@ -165,6 +165,7 @@ import { FirstUseTips } from "./tour/FirstUseTips";
 import { Tour } from "./tour/Tour";
 import { HelpMenu } from "./tour/HelpMenu";
 import { useTour } from "./tour/useTour";
+import { acceptsSelect } from "./mods/selectRequest";
 import { emitPanelEvent, detachedPanelId, listenPanelEvents, openPanelWindow } from "./shared/panelWindows";
 import { ConnectorsWindow } from "./connectors/ConnectorsWindow";
 import { PluginsWindow } from "./plugins/PluginsWindow";
@@ -1716,8 +1717,10 @@ export function App() {
     return listenPanelEvents((event) => {
       if (event.kind === "dock") forget(event.id);
       else if (event.kind === "select") {
-        if (sessionsRef.current[event.sessionId]) selectSessionRef.current(event.sessionId);
-        void focusMainWindow();
+        if (acceptsSelect(sessionsRef.current, event.sessionId)) {
+          selectSessionRef.current(event.sessionId);
+          void focusMainWindow();
+        }
       }
       else if (event.kind === "pinned" || event.kind === "bounds") {
         setDetached((all) => {

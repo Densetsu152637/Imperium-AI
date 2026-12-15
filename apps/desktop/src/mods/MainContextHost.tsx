@@ -57,7 +57,7 @@ function appHost(mod: ModInfo, bus: ModBus, latest: { current: ModHost }, change
         case "sessions.selected":
           return selected;
         case "sessions.select":
-          return selectSession(latest.current, params);
+          return selectSession(latest.current, params, mod.id);
         case "pets.list":
           return petList(daemon());
         case "pets.strip":

@@ -48,7 +48,8 @@ function shell(ctx: ModContext, room: Room): { bar: HTMLElement; summary: HTMLEl
   const bar = el("div", "bar");
   const summary = el("div", "summary");
   const empty = el("div", "empty");
-  root.append(style, bar, summary, empty, room.el);
+  const hint = el("div", "hint", "Double-click a pet, or focus it and press Enter, to open its session.");
+  root.append(style, bar, summary, hint, empty, room.el);
   ctx.panel(ctx.panelId).render(root);
   return { bar, summary, empty };
 }

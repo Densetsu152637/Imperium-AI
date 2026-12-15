@@ -309,7 +309,7 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
           case "sessions.selected":
             return selected;
           case "sessions.select":
-            return selectSession(latest.current, params);
+            return selectSession(latest.current, params, mod.id);
           case "pets.list":
             return petList(await daemon());
           case "pets.strip":

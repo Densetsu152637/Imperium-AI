@@ -46,6 +46,7 @@ body { margin: 0; padding: 0; }
   .bar select, .bar input:not([type="checkbox"]), .bar button { width: 100%; }
 }
 .summary { color: var(--muted); }
+.hint { color: var(--muted); font-size: 0.85em; }
 .empty { color: var(--muted); padding: 4px 0; text-align: center; }
 .empty:empty { display: none; }
 .room { position: relative; flex: 1 0 auto; min-height: 160px; overflow: hidden; border-radius: var(--radius, 6px); background: linear-gradient(to bottom, transparent 0%, color-mix(in srgb, var(--panel) 80%, transparent) 100%); border: 1px solid var(--border); }
@@ -249,7 +250,8 @@ export class Room {
         cell.text = entry.label;
         cell.label.textContent = entry.label;
         cell.el.title = entry.label;
-        cell.el.querySelector("button")?.setAttribute("aria-label", `Pat ${entry.label}`);
+        cell.el.querySelector("button")?.setAttribute("aria-label", this.opts.onOpen && entry.kind !== "extra" ? `${entry.label}: Enter opens its session, Space pats` : `Pat ${entry.label}`);
+        if (this.opts.onOpen && entry.kind !== "extra") cell.el.querySelector("button")?.setAttribute("aria-keyshortcuts", "Enter");
       }
     }
     if (this.width === 0) this.resize(this.el.clientWidth, this.el.clientHeight);
@@ -324,7 +326,6 @@ export class Room {
     const hit = make("button", "hit") as HTMLButtonElement;
     hit.type = "button";
     hit.style.width = "100%";
-    if (this.opts.onOpen && kind !== "extra") hit.title = "Double-click or press Enter to open its session";
     hit.addEventListener("click", () => {
       const cell = this.cells.get(key);
       if (cell?.swallow) cell.swallow = false;
