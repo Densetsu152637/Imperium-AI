@@ -63,7 +63,9 @@ export function usePluginsState(client: DaemonClient | null, environment: string
 export type PluginsState = ReturnType<typeof usePluginsState>;
 
 /** Where focus and scroll go: the search box once, the top on a new view, the opening card on closing a detail. */
-export function usePluginsFocus({ tab, detail, searchRef, bodyRef, returnTo }: PluginsState): void {
+export function usePluginsFocus(state: PluginsState): void {
+  // The refs are read off the state here, not the parameter, so writing `.current` is not a parameter write.
+  const { tab, detail, searchRef, bodyRef, returnTo } = state;
   // The search box takes focus once, when the window opens (not on every tab change).
   useEffect(() => {
     if (tab !== "marketplaces") searchRef.current?.focus();
@@ -133,7 +135,8 @@ export function usePluginsRunner(s: PluginsState) {
 export type PluginsRunner = ReturnType<typeof usePluginsRunner>;
 
 /** Each part loads on its own, so a failure in one leaves the others usable (and ends its spinner). */
-export function usePluginsLoad({ api, generation, setInstalled, setOffers, setError, setMarketplaces, setBrowse, setSkills }: PluginsState): void {
+export function usePluginsLoad(state: PluginsState): void {
+  const { api, generation, setInstalled, setOffers, setError, setMarketplaces, setBrowse, setSkills } = state;
   useEffect(() => {
     if (!api) return;
     const token = ++generation.current;
