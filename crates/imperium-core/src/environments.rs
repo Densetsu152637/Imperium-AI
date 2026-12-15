@@ -617,22 +617,24 @@ impl Environments {
 
     /// Adds an existing folder; one already in the environment is left where it is.
     pub fn add_folder(&self, id: &str, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
-        self.add_folder_stored(id, folder).map(|(env, _)| env)
+        self.add_folder_stored(id, folder).map(|(env, ..)| env)
     }
 
-    /// [`Self::add_folder`], also returning the folder as it was stored (the path the store
-    /// resolved `folder` to), so a caller can tell what its own call kept.
+    /// [`Self::add_folder`], also returning the folder as the store resolved it and whether this
+    /// call added it (false when the environment already had it), so a caller can tell what its
+    /// own call kept.
     pub fn add_folder_stored(
         &self,
         id: &str,
         folder: &str,
-    ) -> Result<(EnvironmentInfo, String), EnvironmentError> {
+    ) -> Result<(EnvironmentInfo, String, bool), EnvironmentError> {
         let runtime = self
             .get(id)
             .ok_or_else(|| EnvironmentError::NotFound(id.to_string()))?
             .runtime;
         let folder = folder_for(&runtime, folder)?;
         let stored = folder.clone();
+        let mut added = false;
         let env = self.change_one(id, |env| {
             if !env
                 .folders
@@ -640,10 +642,11 @@ impl Environments {
                 .any(|known| same_in(&runtime, known, &folder))
             {
                 env.folders.push(folder);
+                added = true;
             }
             Ok(())
         })?;
-        Ok((env, stored))
+        Ok((env, stored, added))
     }
 
     /// Removes a folder (compared as the same folder, whatever its spelling). The folder need
@@ -1225,6 +1228,20 @@ mod tests {
 
     fn store(dir: &Path) -> Environments {
         Environments::load(dir.join("environments.json"))
+    }
+
+    #[test]
+    fn a_call_says_whether_it_added_the_folder_or_found_it_there() {
+        let data = tempfile::tempdir().unwrap();
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let envs = store(data.path());
+        let env = new(&envs, "Work", None, &[path(&one)]).unwrap();
+        let (_, _, added) = envs.add_folder_stored(&env.id, &path(&two)).unwrap();
+        assert!(added);
+        let again = format!("{}{}", path(&two), std::path::MAIN_SEPARATOR);
+        let (kept, stored, added) = envs.add_folder_stored(&env.id, &again).unwrap();
+        assert!(!added, "an existing folder is not this call's to roll back");
+        assert_eq!((kept.folders.len(), stored), (2, path(&two)));
     }
 
     #[test]

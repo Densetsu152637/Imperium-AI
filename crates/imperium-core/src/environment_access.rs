@@ -221,17 +221,19 @@ fn apply_folder(
             Some(env),
         );
     }
-    let (env, stored) = state
+    let (env, stored, added) = state
         .environments()
         .add_folder_stored(id, approved)
         .map_err(invalid)?;
     // The store resolves the path once more: what this call kept must be what the user approved.
     if !folders::same_folder(&stored, approved) {
-        if let Err(error) = state.environments().remove_folder(id, &stored) {
-            tracing::warn!(environment = %id, folder = %stored, "the stray folder could not be removed: {error}");
+        if rolls_back(added) {
+            if let Err(error) = state.environments().remove_folder(id, &stored) {
+                tracing::warn!(environment = %id, folder = %stored, "the stray folder could not be removed: {error}");
+            }
+            state.announce_environments();
         }
-        state.announce_environments();
-        tracing::warn!(environment = %id, %approved, %stored, "the store kept another folder than the approved one");
+        tracing::warn!(environment = %id, %approved, %stored, added, "the store resolved another folder than the approved one");
         return Err(refuse(format!(
             "{approved} became {stored} when it was stored; nothing was added, so request it again"
         )));
@@ -244,6 +246,12 @@ fn apply_folder(
         format!("{approved} was added to {} by {by}", env.name),
         Some(env),
     )
+}
+
+/// Whether a mismatched folder is taken out again: only one this call added. A folder the
+/// environment already had was the user's, and stays.
+fn rolls_back(added: bool) -> bool {
+    added
 }
 
 /// `environments.request_memory`.
@@ -378,6 +386,15 @@ async fn ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mismatch_removes_only_what_the_call_added() {
+        assert!(rolls_back(true));
+        assert!(
+            !rolls_back(false),
+            "an entry the environment already had stays"
+        );
+    }
 
     #[cfg(windows)]
     #[test]
