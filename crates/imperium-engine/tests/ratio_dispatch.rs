@@ -452,6 +452,7 @@ async fn run(case: &Case, runner: Runner) -> Seen {
             instructions: None,
             personality: None,
             max_steps: case.max_steps,
+            loop_guard: Default::default(),
             auto_compact: false,
             auto_compact_at: None,
             attended: true,

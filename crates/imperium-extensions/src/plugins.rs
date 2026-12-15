@@ -810,6 +810,11 @@ fn unsupported_outputs(hooks: &[Hook], root: &Path, origin: &str) -> Vec<String>
 pub struct RunSummary {
     pub hooks: Vec<HookRun>,
     pub servers: Vec<ServerRun>,
+    /// The Ratio packages of the plugin's `harnesses/` folder (their names; the content hash
+    /// covers the files). Left out of the canonical JSON when empty, so the digest of a plugin
+    /// without harnesses is what it was before they counted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<String>,
     /// The plugin folder the commands and URLs above are expanded with. Shown strings keep it;
     /// the canonical JSON and the digest put `${CLAUDE_PLUGIN_ROOT}` back, so the same plugin
     /// in another folder has the same digest.
@@ -946,7 +951,36 @@ pub fn runs(plugin: &Plugin) -> RunSummary {
             })
             .collect(),
         servers: plugin.declared.clone(),
+        harnesses: harness_names(&plugin.root),
         root: plugin.root.display().to_string(),
+    }
+}
+
+/// The entries of `<root>/harnesses` (Ratio packages the plugin ships), sorted; a `harnesses`
+/// that is itself a link is reported as one entry, so it still counts as code and is never
+/// followed. Empty when the folder is missing or empty.
+pub fn harness_names(root: &Path) -> Vec<String> {
+    let folder = root.join("harnesses");
+    if std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return vec!["(a link)".to_owned()];
+    }
+    let mut names: Vec<String> = std::fs::read_dir(&folder)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+impl Plugin {
+    /// Whether loading the plugin runs code: a hook, an MCP server or a Ratio harness. Every
+    /// check that asks whether a plugin needs approval uses this.
+    pub fn runs_code(&self) -> bool {
+        !self.hooks.is_empty() || !self.servers.is_empty() || !harness_names(&self.root).is_empty()
     }
 }
 
