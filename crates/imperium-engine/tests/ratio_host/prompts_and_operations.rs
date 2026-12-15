@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const PROBE: &str = r#"meta { name: "probe", version: "0.1.0", description: "RatioHost test probe: one model call" }
 
-pub(super) const PROBE_MODEL: ModelRef = "probe"
+const PROBE_MODEL: ModelRef = "probe"
 
 @turn
 pub harness turn(turn: Turn) -> Reply
