@@ -86,8 +86,9 @@ Crate sizes (src / tests lines): `imperium-core` 36,650 / 18,260; `imperium-loca
 9,053 / 0. `apps/desktop/src` has 58 loose files at its root next to `panels/`,
 `components/`, `layout/`, `mods/`, `commands/` and `daemon/`.
 
-Not split: files of 1,000–2,000 lines that hold one cohesive thing (`initiative.rs`,
-`browser.rs`, `vllm_env.rs`, `oauth.rs`, `secrets_file.rs`).
+Not split: files of 1,000–2,000 lines that hold one cohesive thing (`browser.rs`,
+`vllm_env.rs`, `oauth.rs`, `secrets_file.rs`). `initiative.rs` and `pr_monitor.rs` were split later
+by responsibility into `initiative/` and `pr_monitor/`.
 
 ### Duplicated helpers
 
