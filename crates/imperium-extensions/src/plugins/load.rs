@@ -7,21 +7,12 @@ use std::time::Duration;
 use imperium_mcp::{ServerSpec, mcp_json};
 use serde_json::{Map, Value};
 
-use super::ENTRY_FILE;
-use super::MANIFEST_FILE;
-use super::Plugin;
-use super::PluginSecrets;
-use super::discover::declared_folders;
-use super::discover::inside;
-use super::manifest::Components;
-use super::manifest::Declared;
-use super::manifest::Fields;
-use super::summary::ServerRun;
-use super::summary::declare;
-use super::summary::is_variable;
-use super::summary::required_references;
-use super::summary::secret_variables;
-use super::summary::use_defaults;
+use super::discover::{declared_folders, inside};
+use super::manifest::{Components, Declared, Fields};
+use super::summary::{
+    ServerRun, declare, is_variable, required_references, secret_variables, use_defaults,
+};
+use super::{ENTRY_FILE, MANIFEST_FILE, Plugin, PluginSecrets};
 use crate::hooks::{Hook, parse_hooks_json};
 
 /// The JSON each `hooks` or `mcpServers` source holds: the default file when it exists, then the

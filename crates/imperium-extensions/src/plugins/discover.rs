@@ -4,12 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::ENTRY_FILE;
-use super::MANIFEST_FILE;
-use super::Plugin;
-use super::PluginSecrets;
-use super::SOURCE_FILE;
 use super::load::load;
+use super::{ENTRY_FILE, MANIFEST_FILE, Plugin, PluginSecrets, SOURCE_FILE};
 
 /// Loads each plugin folder in `dirs` (folders that themselves hold plugins are searched one
 /// level down). Returns the plugins and problems worth telling the user about. A plugin whose
