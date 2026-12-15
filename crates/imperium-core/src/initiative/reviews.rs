@@ -1,0 +1,200 @@
+//! What the book keeps about a review in flight: its state, the issues it was shown, the reports it
+//! waits for and the user's chat.
+
+use imperium_api::time::unix_ms;
+use imperium_protocol::initiative::Initiative;
+use std::collections::HashSet;
+
+use super::{InitiativeBook, REPORT_GRACE_MS, Report, Review, lock};
+
+impl InitiativeBook {
+    /// Starts a review; false when one is already running.
+    pub(crate) fn begin_review(&self, agent_id: &str, review: Review) -> bool {
+        let mut live = lock(&self.inner.live);
+        if live.reviews.contains_key(agent_id) {
+            return false;
+        }
+        live.reviews.insert(agent_id.to_string(), review);
+        true
+    }
+
+    /// Ends a review, handing it back to say how.
+    pub(crate) fn take_review(&self, agent_id: &str) -> Option<Review> {
+        let mut live = lock(&self.inner.live);
+        live.forge.remove(agent_id);
+        live.reviews.remove(agent_id)
+    }
+
+    /// Notes the issues and pull requests the running review was shown.
+    pub(crate) fn set_forge_refs(&self, agent_id: &str, refs: HashSet<String>) {
+        let mut live = lock(&self.inner.live);
+        if live.reviews.contains_key(agent_id) {
+            live.forge.insert(agent_id.to_string(), refs);
+        }
+    }
+
+    /// Whether the running review was shown issues or pull requests (even none that passed the
+    /// filters): text other people wrote is then in its context.
+    pub(crate) fn forge_shown(&self, agent_id: &str) -> bool {
+        lock(&self.inner.live).forge.contains_key(agent_id)
+    }
+
+    /// Whether `source` is an issue or pull request the running review showed the agent
+    /// (`owner/name#12`, any letter case).
+    pub(crate) fn is_forge_ref(&self, agent_id: &str, source: &str) -> bool {
+        let source = source.trim().to_lowercase();
+        lock(&self.inner.live)
+            .forge
+            .get(agent_id)
+            .is_some_and(|refs| refs.iter().any(|known| known.to_lowercase() == source))
+    }
+
+    /// The mode a running review has (`suggest` or `act`).
+    pub(crate) fn review_mode(&self, agent_id: &str) -> Option<Initiative> {
+        lock(&self.inner.live)
+            .reviews
+            .get(agent_id)
+            .map(|review| review.mode)
+    }
+
+    /// Whether a review is in flight for the agent.
+    pub(crate) fn is_reviewing(&self, agent_id: &str) -> bool {
+        lock(&self.inner.live).reviews.contains_key(agent_id)
+    }
+
+    /// Whether the review's own turn has started.
+    pub(crate) fn review_started(&self, agent_id: &str) -> bool {
+        lock(&self.inner.live)
+            .reviews
+            .get(agent_id)
+            .is_some_and(|review| review.started)
+    }
+
+    /// Notes that the review's own turn has started.
+    pub(super) fn mark_review_started(&self, agent_id: &str) {
+        if let Some(review) = lock(&self.inner.live).reviews.get_mut(agent_id) {
+            review.started = true;
+        }
+    }
+
+    /// Adds what the agent says in the review's own turn to the review's reply.
+    pub(super) fn push_review_text(&self, agent_id: &str, text: &str) {
+        if let Some(review) = lock(&self.inner.live).reviews.get_mut(agent_id)
+            && review.started
+        {
+            review.reply.push_str(text);
+        }
+    }
+
+    /// Whether `id` is a session started on an agent's own initiative.
+    pub(crate) fn is_initiative_session(&self, id: &str) -> bool {
+        lock(&self.inner.live).sessions.contains(id)
+    }
+
+    /// Notes the id of a report the daemon is about to send the agent. The agent's turn on the
+    /// message with that id is a follow-up: it follows the initiative limits. The note is made
+    /// before the message is sent and kept (on disk too) until the message is answered.
+    pub(crate) fn register_report(&self, agent_id: &str, message_id: &str) {
+        if self.gone(agent_id) {
+            return;
+        }
+        self.change(agent_id, |agent| {
+            agent.reports.push(Report {
+                message_id: message_id.to_string(),
+                at: unix_ms(),
+            });
+        });
+    }
+
+    /// Whether the message with this id is a report the daemon sent the agent.
+    pub(super) fn is_report(&self, agent_id: &str, message_id: &str) -> bool {
+        self.read(agent_id, |agent| {
+            agent
+                .reports
+                .iter()
+                .any(|report| report.message_id == message_id)
+        })
+    }
+
+    /// Forgets the reports that were answered: those neither in `keep` (the agent's queue and
+    /// the message it is handling) nor registered within the grace period.
+    pub(super) fn keep_reports(&self, agent_id: &str, keep: &[String]) {
+        let now = unix_ms();
+        let changed = {
+            let mut book = lock(&self.inner.book);
+            book.agents.get_mut(agent_id).is_some_and(|agent| {
+                let before = agent.reports.len();
+                agent.reports.retain(|report| {
+                    keep.contains(&report.message_id)
+                        || now.saturating_sub(report.at) < REPORT_GRACE_MS
+                });
+                agent.reports.len() != before
+            })
+        };
+        if changed {
+            Self::save(&self.inner);
+        }
+    }
+
+    /// Notes (or clears) the session a review is in flight on.
+    pub(super) fn set_review_marker(&self, agent_id: &str, session_id: Option<&str>) {
+        if self.gone(agent_id) {
+            return;
+        }
+        self.change(agent_id, |agent| {
+            agent.review_session = session_id.map(str::to_string);
+        });
+    }
+
+    /// The session the written-down review marker names, if the agent has one.
+    pub(super) fn review_marker(&self, agent_id: &str) -> Option<String> {
+        self.read(agent_id, |agent| agent.review_session.clone())
+    }
+
+    /// Notes that the user talked to the agent.
+    pub(super) fn note_user_chat(&self, agent_id: &str, at: u64) {
+        lock(&self.inner.live)
+            .chats
+            .insert(agent_id.to_string(), at);
+    }
+
+    /// Whether the user talked to the agent in the last `within_ms`.
+    pub(crate) fn chatted_within(&self, agent_id: &str, within_ms: u64) -> bool {
+        lock(&self.inner.live)
+            .chats
+            .get(agent_id)
+            .is_some_and(|at| unix_ms().saturating_sub(*at) < within_ms)
+    }
+
+    /// Records how a review ended. Nothing is written for an agent that was deleted.
+    pub(crate) fn finish_review(
+        &self,
+        agent_id: &str,
+        at: u64,
+        digest_attempted: bool,
+        error: Option<String>,
+    ) {
+        if self.gone(agent_id) {
+            return;
+        }
+        self.change(agent_id, |agent| {
+            agent.last_review_at = Some(at);
+            if digest_attempted {
+                agent.last_digest_at = Some(at);
+            }
+            agent.last_error = error;
+        });
+    }
+
+    /// Makes the agent's next review (and reminder) a full interval away from `at` (after `act` is
+    /// turned on).
+    pub(crate) fn postpone_review(&self, agent_id: &str, at: u64) {
+        if self.gone(agent_id) {
+            return;
+        }
+        self.change(agent_id, |agent| {
+            agent.last_review_at = Some(at);
+            agent.last_digest_at = Some(at);
+        });
+    }
+}
