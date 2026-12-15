@@ -244,14 +244,15 @@ pub fn list_lines(paths: &Paths) -> Vec<String> {
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        let Ok(endpoint) = imperium_protocol::discovery::read_endpoint(&path) else {
+        let Ok(record) = imperium_protocol::discovery::read_remote(&path) else {
             continue;
         };
-        let line = if is_tls(&endpoint) {
+        let endpoint = &record.endpoint;
+        let line = if is_tls(&record) {
             format!(
                 "{name}\ttls\t{}\t{}",
                 endpoint.url,
-                endpoint.pin.as_deref().map_or_else(
+                record.pin.as_deref().map_or_else(
                     || "platform roots (no pin)".to_string(),
                     |pin| format!("pinned {pin}")
                 )
@@ -372,6 +373,7 @@ mod tls_tests {
     use imperium_protocol::methods::{Peer, Ping, PingParams};
 
     use super::*;
+    use crate::remote::{refuse_tls_name, write_private};
 
     /// Visible ASCII, 64 characters: what the server takes as a token.
     const TOKEN: &str = "sentinel0123456789abcdef0123456789abcdef0123456789abcdefABCDEFGH";
@@ -491,7 +493,7 @@ mod tls_tests {
         // The token joins the record only in memory, when connecting, and Debug hides it.
         let record = tls_record(&paths, "box").unwrap().unwrap();
         let full = with_token(record, "box", &secrets).unwrap();
-        assert_eq!(full.token, TOKEN);
+        assert_eq!(full.endpoint.token, TOKEN);
         assert!(!format!("{full:?}").contains(TOKEN));
 
         // A second add does not replace it, and a bad one stores nothing.
@@ -592,9 +594,7 @@ mod tls_tests {
         let record = tls_record(&paths, "box").unwrap().unwrap();
         let record = with_token(record, "box", &secrets).unwrap();
         let pin = recorded_pin(&record).unwrap();
-        let (mut client, _) = attach_to(record.endpoint, pin, me(), None)
-            .await
-            .unwrap();
+        let (mut client, _) = attach_to(record.endpoint, pin, me(), None).await.unwrap();
         assert_eq!(client.daemon().daemon.name, "imperium-core");
         client.call::<Ping>(PingParams {}).await.unwrap();
     }

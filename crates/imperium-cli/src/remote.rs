@@ -11,8 +11,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use imperium_config::{Paths, SecretName, SecretStore};
-use imperium_protocol::discovery::{DaemonEndpoint, RemoteRecord};
+use imperium_config::Paths;
+use imperium_protocol::discovery::DaemonEndpoint;
 
 /// Where forwarded remote endpoints are recorded.
 pub fn endpoint_file(paths: &Paths, name: &str) -> PathBuf {

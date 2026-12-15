@@ -16,7 +16,7 @@ use imperium_protocol::discovery::{DaemonEndpoint, read_endpoint};
 use imperium_protocol::jsonrpc::codes;
 use imperium_protocol::methods::{LeaseKind, Peer};
 
-use crate::{Client, ClientError};
+use crate::{Client, ClientError, SpkiPin};
 
 /// How long a freshly started daemon may take to listen.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
