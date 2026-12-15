@@ -95,7 +95,10 @@ fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMa
         let turn = holders
             .borrow_mut()
             .entry(model.model.clone())
-            .or_insert_with(|| side.model_runtime.turn(model, &side.holder))
+            .or_insert_with(|| {
+                side.model_runtime
+                    .turn(model, &side.holder, model.model == side.model.model)
+            })
             .clone();
         ModelEntry::new(name, model.clone(), Arc::clone(&side.model_runtime), card)
             .calling_as(

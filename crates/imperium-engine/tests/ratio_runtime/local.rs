@@ -114,6 +114,8 @@ struct Runtime {
     peak: AtomicUsize,
     acquired: Mutex<Vec<(String, LocalRequest)>>,
     attached: AtomicUsize,
+    /// Each attachment as (model, holder).
+    attachments: Mutex<Vec<(String, String)>>,
     sleeping: Arc<AtomicUsize>,
 }
 
@@ -126,6 +128,7 @@ impl Runtime {
             peak: AtomicUsize::new(0),
             acquired: Mutex::default(),
             attached: AtomicUsize::new(0),
+            attachments: Mutex::default(),
             sleeping: Arc::default(),
         })
     }
@@ -157,8 +160,12 @@ impl LocalModels for Runtime {
         Some(8_192)
     }
 
-    fn attach(&self, _model: &str, _holder: &str) -> LocalPresence {
+    fn attach(&self, model: &str, holder: &str) -> LocalPresence {
         self.attached.fetch_add(1, Ordering::SeqCst);
+        self.attachments
+            .lock()
+            .unwrap()
+            .push((model.to_owned(), holder.to_owned()));
         LocalPresence::untracked()
     }
 
@@ -238,7 +245,7 @@ fn entry_host(
                 Priority::Interactive,
                 Arc::new(move |event| told.lock().unwrap().push(event)),
             )
-            .with_turn_holders(),
+            .with_turn_holders(true),
     ];
     config.usage = Some(usage.clone() as Arc<dyn UsageSink>);
     (RatioHost::new(config), usage, events)
@@ -448,13 +455,21 @@ fn a_reply_cut_by_the_reservation_after_deltas_is_max_tokens_with_a_notice_and_n
         Some(100),
         "sent with the reservation, as the program set no cap"
     );
-    let notices = events
+    let notices: Vec<String> = events
         .lock()
         .unwrap()
         .iter()
-        .filter(|e| matches!(e, SessionEvent::Notice { .. }))
-        .count();
-    assert_eq!(notices, 1);
+        .filter_map(|e| match e {
+            SessionEvent::Notice { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "the reply of the local model m was cut where the room reserved for it ended; ask for a longer reply with `max_tokens` to take more"
+        ]
+    );
 }
 
 #[test]
@@ -528,4 +543,83 @@ fn a_call_is_never_opened_uncapped_twice() {
     // Opened uncapped for the cap, so the overflow is not a reason to open it again.
     assert_eq!(runtime_.acquired.lock().unwrap().len(), 2);
     assert_eq!(client.seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn an_empty_reply_cut_by_the_reservation_is_sent_again_but_one_cut_by_the_programs_cap_is_not() {
+    let rt = runtime();
+    let (runtime_, client) = (Runtime::new(2, Some(100)), Arc::new(Local::default()));
+    client
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Step::Reply("", "length"));
+    let (host, _, _) = local_host(&rt, &runtime_, &client, "root");
+    let (deltas, end) = drain(&mut call(&host, request("m")));
+    assert_eq!(deltas, ["ok"], "the reservation's cut is made good once");
+    assert!(matches!(end, StreamItem::End(_)), "{end:?}");
+    assert_eq!(client.seen.lock().unwrap().len(), 2);
+
+    let (runtime_, client) = (Runtime::new(2, Some(500)), Arc::new(Local::default()));
+    client
+        .script
+        .lock()
+        .unwrap()
+        .push_back(Step::Reply("", "length"));
+    let (host, _, _) = local_host(&rt, &runtime_, &client, "root");
+    let mut req = request("m");
+    req.max_tokens = Some(50);
+    let (deltas, end) = drain(&mut call(&host, req));
+    assert!(deltas.is_empty());
+    assert!(
+        matches!(end, StreamItem::End(ref e) if e.finish == Finish::MaxTokens),
+        "the program's own cap is its own to handle: {end:?}"
+    );
+    assert_eq!(client.seen.lock().unwrap().len(), 1, "not sent again");
+}
+
+#[test]
+fn a_local_alias_keeps_the_roots_claim_and_gets_holders_of_its_own() {
+    let rt = runtime();
+    let (runtime_, client) = (Runtime::new(4, Some(500)), Arc::new(Local::default()));
+    let mut clients = ChatClients::default();
+    let served: Arc<dyn ChatClient> = Arc::clone(&client) as Arc<dyn ChatClient>;
+    clients.register("llamacpp", move |_http, _endpoint| Arc::clone(&served));
+    let models = Arc::new(ModelRuntime::new(
+        clients,
+        reqwest::Client::new(),
+        Some(Arc::clone(&runtime_) as Arc<dyn LocalModels>),
+    ));
+    let mut config = HostConfig::new(rt.handle().clone(), scope());
+    let entry = |name: &str, model: ResolvedModel, own: bool| {
+        ModelEntry::new(name, model, Arc::clone(&models), card(true))
+            .calling_as("root", "s/root", Priority::Interactive, Arc::new(|_| {}))
+            .with_turn_holders(own)
+    };
+    config.models = vec![
+        entry("m", local_model(), true),
+        entry("big", model("local:big", "big", "llamacpp", true), false),
+    ];
+    let host = RatioHost::new(config);
+    let attachments = |runtime_: &Runtime| runtime_.attachments.lock().unwrap().clone();
+    // The alias is declared but not called: only the root's holder is attached, to the root's
+    // model.
+    assert_eq!(
+        attachments(&runtime_),
+        [("q".to_owned(), "s/root".to_owned())]
+    );
+
+    let (_, end) = drain(&mut call(&host, request("big")));
+    assert!(matches!(end, StreamItem::End(_)), "{end:?}");
+    // Called: its holders are its own, named after it, attached at the call; the root's holder
+    // never moves to the alias's model.
+    assert_eq!(runtime_.holders(), ["s/root/big/p0"]);
+    let attached = attachments(&runtime_);
+    assert!(attached.contains(&("big".to_owned(), "s/root/big/p0".to_owned())));
+    assert!(
+        !attached
+            .iter()
+            .any(|(model, holder)| model == "big" && holder == "s/root"),
+        "{attached:?}"
+    );
 }

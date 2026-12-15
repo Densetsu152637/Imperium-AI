@@ -112,10 +112,15 @@ impl ModelEntry {
     }
 
     /// Makes a local model's calls under a fresh set of holders for this entry's agent (see
-    /// [`TurnHolders`]); an endpoint model has none.
+    /// [`TurnHolders`]); an endpoint model has none. `own` is whether the model is the
+    /// agent's own, which is called under the agent's holder; another model's holders are named
+    /// after it and attached at its first call.
     #[must_use]
-    pub fn with_turn_holders(mut self) -> Self {
-        self.calls.holders = self.calls.runtime.turn(&self.model, &self.calls.holder);
+    pub fn with_turn_holders(mut self, own: bool) -> Self {
+        self.calls.holders = self
+            .calls
+            .runtime
+            .turn(&self.model, &self.calls.holder, own);
         self
     }
 

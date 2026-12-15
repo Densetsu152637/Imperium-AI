@@ -88,17 +88,7 @@ impl Drop for Held {
             state.epoch
         };
         // Idle from here: if nothing opens within the time, the turn steps aside.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let owner = Arc::downgrade(&self.owner);
-        let after = self.owner.idle_after;
-        runtime.spawn(async move {
-            tokio::time::sleep(after).await;
-            if let Some(owner) = owner.upgrade() {
-                owner.step_aside(epoch);
-            }
-        });
+        self.owner.arm(epoch);
     }
 }
 
@@ -109,6 +99,7 @@ impl TurnHolders {
         local: Arc<dyn LocalModels>,
         model: &str,
         agent_holder: &str,
+        attach_main: bool,
         pool: usize,
         cap: Arc<Semaphore>,
         idle_after: Duration,
@@ -120,11 +111,11 @@ impl TurnHolders {
             .iter()
             .enumerate()
             .map(|(i, name)| Marks {
-                working: (i == 0).then(|| local.attach(model, name)),
+                working: (i == 0 && attach_main).then(|| local.attach(model, name)),
                 asleep: None,
             })
             .collect();
-        Arc::new(TurnHolders {
+        let turn = Arc::new(TurnHolders {
             local,
             model: model.to_owned(),
             gates: names.iter().map(|_| Arc::default()).collect(),
@@ -138,7 +129,26 @@ impl TurnHolders {
                 idle: false,
             }),
             idle_after,
-        })
+        });
+        // A turn that makes no call at all steps aside too, from its start.
+        turn.arm(0);
+        turn
+    }
+
+    /// Steps the turn aside after the idle time if nothing opens before then (`epoch` is the
+    /// state of the turn it was armed in).
+    fn arm(self: &Arc<Self>, epoch: u64) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let owner = Arc::downgrade(self);
+        let after = self.idle_after;
+        runtime.spawn(async move {
+            tokio::time::sleep(after).await;
+            if let Some(owner) = owner.upgrade() {
+                owner.step_aside(epoch);
+            }
+        });
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -270,11 +280,27 @@ mod tests {
             Arc::clone(&marks) as Arc<dyn LocalModels>,
             "m",
             "s/root",
+            true,
             pool,
             Arc::new(Semaphore::new(pool)),
             IDLE_STEP_ASIDE,
         );
         (turn, marks)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_never_calls_steps_aside_too() {
+        let (turn, marks) = holders(2);
+        assert_eq!(marks.working.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(IDLE_STEP_ASIDE - Duration::from_secs(1)).await;
+        assert_eq!(marks.waiting.load(Ordering::SeqCst), 0, "not yet");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            marks.waiting.load(Ordering::SeqCst),
+            1,
+            "the attached holder sleeps"
+        );
+        drop(turn);
     }
 
     #[tokio::test]

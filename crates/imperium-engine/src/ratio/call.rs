@@ -404,8 +404,10 @@ fn resend_uncapped(
     }
     let wanted = match ended {
         Ended::Done(Err(error)) => error.is_context_overflow(),
+        // Only a cut the reservation made: the program's own cap ending a reply is its own.
         Ended::Done(Ok(sent)) => {
-            sent.completion.text.is_empty()
+            state.cut
+                && sent.completion.text.is_empty()
                 && sent.completion.finish_reason.as_deref() == Some("length")
         }
         _ => false,
@@ -469,7 +471,7 @@ fn settle_reply(
             let calls = &req.entry.calls;
             (calls.emit)(SessionEvent::Notice {
                 message: format!(
-                    "the reply of the local model {} was cut where the room reserved for it                      ended; ask for a longer reply with `max_tokens` to take more",
+                    "the reply of the local model {} was cut where the room reserved for it ended; ask for a longer reply with `max_tokens` to take more",
                     req.entry.name
                 ),
             });

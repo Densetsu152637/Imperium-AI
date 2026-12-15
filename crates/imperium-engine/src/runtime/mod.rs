@@ -161,13 +161,14 @@ impl ModelRuntime {
     }
 
     /// The holders of `agent_holder`'s turn on `model`, when it runs on the local runtime; see
-    /// [`TurnHolders`]. The session's cap on the model's concurrent calls is `k = max(1,
+    /// [`TurnHolders`]; `own` is whether it is the agent's own model. The session's cap on the model's concurrent calls is `k = max(1,
     /// slots / 2)`, and the pool has `k` holders; `k` is 1 while the runtime cannot say how many
     /// slots the model has.
     pub(crate) fn turn(
         &self,
         model: &ResolvedModel,
         agent_holder: &str,
+        own: bool,
     ) -> Option<Arc<TurnHolders>> {
         if !model.local {
             return None;
@@ -183,10 +184,20 @@ impl ModelRuntime {
                 .entry(model.model.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(k))),
         );
+        // The agent's own model is called under the agent's own holder, attached for the turn.
+        // Another model (an alias) gets holders named after it, attached at its first call: the
+        // runtime keeps one model per holder name, so sharing the agent's would re-point the
+        // agent's mid-turn claim at the other model.
+        let (base, attach_main) = if own {
+            (agent_holder.to_owned(), true)
+        } else {
+            (format!("{agent_holder}/{}", model.model), false)
+        };
         Some(TurnHolders::new(
             local,
             &model.model,
-            agent_holder,
+            &base,
+            attach_main,
             k,
             cap,
             holders::IDLE_STEP_ASIDE,
