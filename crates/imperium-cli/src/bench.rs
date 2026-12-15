@@ -9,7 +9,7 @@ use imperium_protocol::methods::{
     ModelBenchCancelParams, ModelBenchParams, ModelBenchResults, ModelBenchResultsParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
