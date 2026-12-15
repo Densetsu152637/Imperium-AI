@@ -4,7 +4,7 @@ use super::limits::Limited;
 use super::server::Server;
 use super::spawn::start;
 use super::{McpTool, ServerSpec, content_text};
-use crate::client::{McpError, Sampling, TokenSource};
+use crate::client::{Client, McpError, Sampling, TokenSource};
 use crate::extras::{self, ToolKind};
 use imperium_api::{PromptInfo, Sampler, ToolSpec};
 use serde_json::{Value, json};
@@ -181,118 +181,167 @@ impl McpServers {
         });
         // A stdio server a cap stopped is started again here, within the restart rule.
         let (client, watch) = server.client().await?;
-        let ask =
-            |method: &'static str, params: Value| client.request_with(method, params, sampling);
-        // Set when a request failed on the transport rather than the server answering: the
-        // case in which a cap may have stopped the server.
-        let transport = AtomicBool::new(false);
-        let fail = |error: McpError| {
-            transport.store(true, Ordering::SeqCst);
-            error.to_string()
+        let call = ToolCall {
+            client: &client,
+            sampling,
+            server: &server.name,
+            transport: AtomicBool::new(false),
         };
-        let page = |arguments: &Value| match arguments.get("cursor").and_then(Value::as_str) {
-            Some(cursor) => json!({"cursor": cursor}),
-            None => json!({}),
-        };
-        let result: Result<String, String> = async {
-            match tool.kind {
-                ToolKind::Remote => {
-                    let result = ask(
-                        "tools/call",
-                        json!({"name": tool.name, "arguments": arguments}),
-                    )
-                    .await
-                    .map_err(fail)?;
-                    let text = content_text(&result);
-                    if result.get("isError").and_then(Value::as_bool) == Some(true) {
-                        Err(text)
-                    } else {
-                        Ok(text)
-                    }
-                }
-                ToolKind::ResourcesList => {
-                    let params = page(&arguments);
-                    let first = params.get("cursor").is_none();
-                    let listed = ask("resources/list", params).await.map_err(fail)?;
-                    // Templates come with the first page; a server without them is not an error.
-                    let templates = if first {
-                        ask("resources/templates/list", json!({})).await.ok()
-                    } else {
-                        None
-                    };
-                    Ok(extras::frame(
-                        "listing",
-                        &server.name,
-                        ("of", "resources"),
-                        &extras::resources_listing(&listed, templates.as_ref()),
-                    ))
-                }
-                ToolKind::ResourcesRead => {
-                    let uri = arguments
-                        .get("uri")
-                        .and_then(Value::as_str)
-                        .filter(|uri| !uri.is_empty())
-                        .ok_or("uri is required")?;
-                    let read = ask("resources/read", json!({"uri": uri}))
-                        .await
-                        .map_err(fail)?;
-                    Ok(extras::frame(
-                        "resource",
-                        &server.name,
-                        ("uri", uri),
-                        &extras::resource_text(&read),
-                    ))
-                }
-                ToolKind::PromptsList => {
-                    let listed = ask("prompts/list", page(&arguments)).await.map_err(fail)?;
-                    Ok(extras::frame(
-                        "listing",
-                        &server.name,
-                        ("of", "prompts"),
-                        &extras::prompts_listing(&listed),
-                    ))
-                }
-                ToolKind::PromptsGet => {
-                    let name = arguments
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .filter(|name| !name.is_empty())
-                        .ok_or("name is required")?;
-                    // Prompt arguments are text; other JSON values are sent as their JSON.
-                    let given: serde_json::Map<String, Value> = arguments
-                        .get("arguments")
-                        .and_then(Value::as_object)
-                        .into_iter()
-                        .flatten()
-                        .map(|(key, value)| {
-                            let text = value
-                                .as_str()
-                                .map_or_else(|| value.to_string(), str::to_string);
-                            (key.clone(), Value::String(text))
-                        })
-                        .collect();
-                    let got = ask("prompts/get", json!({"name": name, "arguments": given}))
-                        .await
-                        .map_err(fail)?;
-                    Ok(extras::frame(
-                        "prompt",
-                        &server.name,
-                        ("name", name),
-                        &extras::prompt_text(&got),
-                    ))
-                }
-            }
-        }
-        .await;
+        let result = call.run(tool, &arguments).await;
         match result {
             // A call in flight when a cap stopped the server fails with the cap's own text.
-            Err(message) if transport.load(Ordering::SeqCst) => {
+            Err(message) if call.transport.load(Ordering::SeqCst) => {
                 Err(Server::stopped_by_cap(watch.as_ref())
                     .await
                     .unwrap_or(message))
             }
             other => other,
         }
+    }
+}
+
+/// A page of a listing: the cursor of the arguments, if they carry one.
+fn page(arguments: &Value) -> Value {
+    match arguments.get("cursor").and_then(Value::as_str) {
+        Some(cursor) => json!({"cursor": cursor}),
+        None => json!({}),
+    }
+}
+
+/// One tool call in flight on one server.
+struct ToolCall<'a> {
+    client: &'a Client,
+    sampling: Option<Sampling<'a>>,
+    server: &'a str,
+    /// Set when a request failed on the transport rather than the server answering: the case in
+    /// which a cap may have stopped the server.
+    transport: AtomicBool,
+}
+
+impl ToolCall<'_> {
+    /// Makes a request, answering the server's sampling requests meanwhile.
+    async fn ask(&self, method: &'static str, params: Value) -> Result<Value, McpError> {
+        self.client
+            .request_with(method, params, self.sampling)
+            .await
+    }
+
+    /// A transport failure as the call's error text.
+    fn fail(&self, error: McpError) -> String {
+        self.transport.store(true, Ordering::SeqCst);
+        error.to_string()
+    }
+
+    /// Runs the call of one kind of tool.
+    async fn run(&self, tool: &McpTool, arguments: &Value) -> Result<String, String> {
+        match tool.kind {
+            ToolKind::Remote => self.remote(&tool.name, arguments).await,
+            ToolKind::ResourcesList => self.resources_list(arguments).await,
+            ToolKind::ResourcesRead => self.resources_read(arguments).await,
+            ToolKind::PromptsList => self.prompts_list(arguments).await,
+            ToolKind::PromptsGet => self.prompts_get(arguments).await,
+        }
+    }
+
+    /// A tool the server itself offers.
+    async fn remote(&self, name: &str, arguments: &Value) -> Result<String, String> {
+        let result = self
+            .ask("tools/call", json!({"name": name, "arguments": arguments}))
+            .await
+            .map_err(|error| self.fail(error))?;
+        let text = content_text(&result);
+        if result.get("isError").and_then(Value::as_bool) == Some(true) {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+
+    /// The built-in listing of the server's resources.
+    async fn resources_list(&self, arguments: &Value) -> Result<String, String> {
+        let params = page(arguments);
+        let first = params.get("cursor").is_none();
+        let listed = self
+            .ask("resources/list", params)
+            .await
+            .map_err(|error| self.fail(error))?;
+        // Templates come with the first page; a server without them is not an error.
+        let templates = if first {
+            self.ask("resources/templates/list", json!({})).await.ok()
+        } else {
+            None
+        };
+        Ok(extras::frame(
+            "listing",
+            self.server,
+            ("of", "resources"),
+            &extras::resources_listing(&listed, templates.as_ref()),
+        ))
+    }
+
+    /// The built-in read of one resource.
+    async fn resources_read(&self, arguments: &Value) -> Result<String, String> {
+        let uri = arguments
+            .get("uri")
+            .and_then(Value::as_str)
+            .filter(|uri| !uri.is_empty())
+            .ok_or("uri is required")?;
+        let read = self
+            .ask("resources/read", json!({"uri": uri}))
+            .await
+            .map_err(|error| self.fail(error))?;
+        Ok(extras::frame(
+            "resource",
+            self.server,
+            ("uri", uri),
+            &extras::resource_text(&read),
+        ))
+    }
+
+    /// The built-in listing of the server's prompts.
+    async fn prompts_list(&self, arguments: &Value) -> Result<String, String> {
+        let listed = self
+            .ask("prompts/list", page(arguments))
+            .await
+            .map_err(|error| self.fail(error))?;
+        Ok(extras::frame(
+            "listing",
+            self.server,
+            ("of", "prompts"),
+            &extras::prompts_listing(&listed),
+        ))
+    }
+
+    /// The built-in fetch of one prompt.
+    async fn prompts_get(&self, arguments: &Value) -> Result<String, String> {
+        let name = arguments
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or("name is required")?;
+        // Prompt arguments are text; other JSON values are sent as their JSON.
+        let given: serde_json::Map<String, Value> = arguments
+            .get("arguments")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| {
+                let text = value
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_string);
+                (key.clone(), Value::String(text))
+            })
+            .collect();
+        let got = self
+            .ask("prompts/get", json!({"name": name, "arguments": given}))
+            .await
+            .map_err(|error| self.fail(error))?;
+        Ok(extras::frame(
+            "prompt",
+            self.server,
+            ("name", name),
+            &extras::prompt_text(&got),
+        ))
     }
 }
 

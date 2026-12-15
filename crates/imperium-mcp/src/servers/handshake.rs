@@ -6,28 +6,8 @@ use crate::extras::{self, ToolKind};
 use imperium_api::PromptInfo;
 use serde_json::{Value, json};
 
-pub(super) async fn initialize(
-    client: &Client,
-    spec: &ServerSpec,
-) -> Result<(Vec<McpTool>, Vec<PromptInfo>), McpError> {
-    let init = client
-        .request(
-            "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": if spec.sampling { json!({"sampling": {}}) } else { json!({}) },
-                "clientInfo": {"name": "imperium", "version": env!("CARGO_PKG_VERSION")},
-            }),
-        )
-        .await?;
-    let Some(capabilities) = init.get("capabilities") else {
-        return Err(McpError::Protocol(
-            "initialize returned no capabilities".into(),
-        ));
-    };
-    client
-        .notify("notifications/initialized", json!({}))
-        .await?;
+/// Every tool the server offers itself, following `nextCursor`.
+async fn list_tools(client: &Client, spec: &ServerSpec) -> Result<Vec<McpTool>, McpError> {
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     loop {
@@ -72,6 +52,11 @@ pub(super) async fn initialize(
             break;
         }
     }
+    Ok(tools)
+}
+
+/// Adds the tools that list and read the resources and prompts of a server that offers them.
+fn add_extra_tools(tools: &mut Vec<McpTool>, capabilities: &Value, spec: &ServerSpec) {
     // A server that offers resources or prompts gets tools to list and read them. They are
     // named like its own tools, so the agent's MCP allowlist, the local-files lock, the
     // permission rules, and the server's `allow` list govern them the same way.
@@ -109,6 +94,34 @@ pub(super) async fn initialize(
             });
         }
     }
+}
+
+/// The MCP handshake, then the tools the server offers and the prompts it offers as slash
+/// commands.
+pub(super) async fn initialize(
+    client: &Client,
+    spec: &ServerSpec,
+) -> Result<(Vec<McpTool>, Vec<PromptInfo>), McpError> {
+    let init = client
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": if spec.sampling { json!({"sampling": {}}) } else { json!({}) },
+                "clientInfo": {"name": "imperium", "version": env!("CARGO_PKG_VERSION")},
+            }),
+        )
+        .await?;
+    let Some(capabilities) = init.get("capabilities") else {
+        return Err(McpError::Protocol(
+            "initialize returned no capabilities".into(),
+        ));
+    };
+    client
+        .notify("notifications/initialized", json!({}))
+        .await?;
+    let mut tools = list_tools(client, spec).await?;
+    add_extra_tools(&mut tools, capabilities, spec);
     // A server that offers prompts also offers them to the user as slash commands. A listing
     // that fails costs the commands, not the server.
     let prompts = if capabilities.get("prompts").is_some() {
