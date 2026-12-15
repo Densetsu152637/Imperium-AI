@@ -5,8 +5,8 @@ use super::*;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RatioSettings {
-    /// Whether a non-native harness may run at all, headless runs included. Off by default
-    /// until RatioHost's security review.
+    /// Whether a non-native harness may run at all, headless runs included. On by default;
+    /// set `enabled = false` to refuse every non-native harness.
     pub enabled: bool,
     /// What happens at a package's trust sites (Ratio chapter 03): `allow`, `ask` or `deny`.
     pub trust: RatioTrust,
@@ -32,7 +32,7 @@ pub struct RatioSettings {
 impl Default for RatioSettings {
     fn default() -> Self {
         RatioSettings {
-            enabled: false,
+            enabled: true,
             trust: RatioTrust::Ask,
             trusted_projects: Vec::new(),
             secrets: RatioSecrets::default(),
