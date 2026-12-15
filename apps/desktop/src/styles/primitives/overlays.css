@@ -1,0 +1,278 @@
+/* ---- Card ---- */
+.card {
+  padding: var(--sp-4);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.card.interactive {
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast) var(--ease-standard),
+    background-color var(--dur-fast) var(--ease-standard);
+}
+
+.card.interactive:hover {
+  background: color-mix(in srgb, var(--surface-raised), var(--text) 3%);
+  border-color: var(--border-strong);
+}
+
+.card.interactive:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* A badge's explanation is visually hidden text inside it: the badge keeps it in its own box. */
+.badge:has(> .visually-hidden) {
+  position: relative;
+}
+
+/* ---- Focusable text with a tooltip (a badge or wait line that explains itself) ---- */
+.badge[tabindex]:focus-visible,
+.wait-text[tabindex]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* ---- ToastHost: the corner stack, with the model downloads card under the toasts ---- */
+.toast-host {
+  position: fixed;
+  right: var(--sp-4);
+  bottom: var(--sp-4);
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  width: min(calc(380 * var(--px)), calc(100vw - 2 * var(--sp-4)));
+  pointer-events: none;
+}
+
+.toast-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+/* No toasts: take no room, so the downloads card sits at the corner without a gap above it. The
+   list stays rendered (no display: none), so the polite live region exists before a toast arrives. */
+.toast-list:empty {
+  height: 0;
+  margin-top: calc(-1 * var(--sp-2));
+  overflow: hidden;
+}
+
+.toast-list > .toast,
+.toast-host > .download-tray {
+  pointer-events: auto;
+  border-radius: var(--radius);
+  box-shadow: var(--elev-2);
+  overflow-wrap: anywhere;
+}
+
+.toast {
+  border: 1px solid var(--border-strong);
+  animation: rise-in var(--dur-base) var(--ease-enter);
+}
+
+/* The toast is the surface (glass.css tier 3); its notice draws only the icon, words and action. */
+.toast > .notice-box {
+  margin: 0;
+  background: transparent;
+  border-color: transparent;
+}
+
+.toast .notice-action {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+/* ---- SegmentedControl: one pill of choices; the checked one is raised, with weight and an edge ---- */
+.segmented {
+  display: inline-flex;
+  gap: var(--sp-1);
+  padding: calc(2 * var(--px));
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-full);
+}
+
+.segmented-option {
+  min-height: calc(var(--control-h) - 2 * var(--px) - 2px);
+  padding: 0 var(--sp-3);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-full);
+  color: var(--text-muted);
+  font-size: var(--fs-md);
+}
+
+.segmented-option:hover:not(:disabled, .checked) {
+  background: var(--state-hover);
+  color: var(--text);
+}
+
+.segmented-option:active:not(:disabled, .checked) {
+  background: var(--state-press);
+}
+
+.segmented-option.checked {
+  background: var(--surface-raised);
+  border-color: var(--border-strong);
+  color: var(--text);
+  font-weight: var(--fw-medium);
+}
+
+.segmented-option.checked:hover:not(:disabled) {
+  background: var(--surface-raised-hover);
+}
+
+/* ---- Meter (.ui-meter, namespaced so a view's own .meter cannot collide): label and reading over a track; the fill's tone follows the thresholds ---- */
+.ui-meter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.ui-meter-head {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+.ui-meter-label {
+  color: var(--text);
+}
+
+.ui-meter-value {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-meter-track {
+  display: block;
+  height: calc(6 * var(--px));
+  overflow: hidden;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-full);
+}
+
+/* The fill is the full track scaled to the reading, so a change animates a transform only. */
+.ui-meter-fill {
+  display: block;
+  height: 100%;
+  background: var(--text-muted);
+  transform: scaleX(var(--meter-fill));
+  transform-origin: left center;
+  transition: transform var(--dur-base) var(--ease-standard);
+}
+
+.ui-meter.tone-warn .ui-meter-fill {
+  background: var(--warn);
+}
+
+.ui-meter.tone-danger .ui-meter-fill {
+  background: var(--danger);
+}
+
+/* ---- ApprovalCard: who asks, what exactly, its scope, then Allow and Deny (a tier 2 card) ---- */
+.approval-card-item {
+  list-style: none;
+}
+
+.approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--elev-1);
+  font-size: var(--fs-md);
+}
+
+.approval-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.approval-card-origin,
+.approval-card-scope {
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.approval-card-summary,
+.approval-card-scope {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The exact command in a code well: opaque on every tier, scrolled sideways rather than wrapped. */
+.approval-card-command {
+  margin: 0;
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.approval-card-details > summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.approval-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+
+.approval-card-more[aria-expanded="true"] .lucide {
+  transform: rotate(180deg);
+}
+
+.approval-card-always {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  animation: fade-in var(--dur-base) var(--ease-enter);
+}
+
+.approval-card-always-text {
+  margin: 0;
+  padding-left: var(--sp-3);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.approval-card-decision {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: 0;
+  color: var(--text-muted);
+  font-weight: var(--fw-medium);
+}
+
+.approval-card-decision.allow,
+.approval-card-decision.allow_always {
+  color: var(--ok);
+}
+
+.approval-card-decision.deny {
+  color: var(--danger);
+}

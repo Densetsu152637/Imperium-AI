@@ -7,6 +7,7 @@ import { test } from "node:test";
 import type { Arrangement } from "../src/layout/arrangement.ts";
 import { applyMove, panelMoves } from "../src/layout/moves.ts";
 import { activeModules, canHost, dropPanel, hostOf, placeInto, sameModules, takeOut, type Placement } from "../src/layout/placement.ts";
+import { sequence } from "../src/shared/cell.ts";
 
 const isModule = (id: string) => id.startsWith("mod:");
 const ARRANGEMENT: Arrangement = [
@@ -15,8 +16,8 @@ const ARRANGEMENT: Arrangement = [
   { id: "right", panels: ["agents", "models", "mod:nursery:pets", "mod:clock:tick"] },
 ];
 const PLACEMENT: Placement = { arrangement: ARRANGEMENT, modules: {} };
-let counter = 0;
-const newId = () => `column-${++counter}`;
+const nextId = sequence();
+const newId = () => `column-${nextId()}`;
 const everything = () => true;
 const title = (id: string) => id;
 

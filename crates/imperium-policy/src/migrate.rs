@@ -125,11 +125,10 @@ fn patternless(pattern: &str) -> bool {
 /// held back and what is widened.
 #[must_use]
 pub fn convert_rules(rules: &[PermissionRule], scope: Scope) -> Conversion {
-    let mut out = Conversion::default();
-    for rule in rules {
+    rules.iter().fold(Conversion::default(), |mut out, rule| {
         convert_one(rule, scope, &mut out);
-    }
-    out
+        out
+    })
 }
 
 fn convert_one(rule: &PermissionRule, scope: Scope, out: &mut Conversion) {
@@ -331,12 +330,11 @@ fn program_name(word: &str) -> String {
     let word = word.trim_matches(|c| c == '"' || c == '\'');
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
     let lower = name.to_ascii_lowercase();
-    for suffix in [".exe", ".cmd", ".bat"] {
-        if lower.ends_with(suffix) {
-            return name[..name.len() - suffix.len()].to_string();
-        }
-    }
-    name.to_string()
+    [".exe", ".cmd", ".bat"]
+        .into_iter()
+        .find(|suffix| lower.ends_with(suffix))
+        .map_or(name, |suffix| &name[..name.len() - suffix.len()])
+        .to_string()
 }
 
 fn command(source: &Source<'_>, pattern: &str, out: &mut Conversion) {
@@ -367,10 +365,12 @@ fn command(source: &Source<'_>, pattern: &str, out: &mut Conversion) {
         .enumerate()
         .any(|(index, word)| word.contains(['*', '?']) && !(lone_star && index == words.len() - 1));
     let question = words.iter().any(|word| word.contains('?'));
-    let mut inner = words.join(" ");
-    if !lone_star && !wild_word {
-        inner.push_str(" *");
-    }
+    let joined = words.join(" ");
+    let inner = if !lone_star && !wild_word {
+        format!("{joined} *")
+    } else {
+        joined
+    };
     let text = format!("Bash({inner})");
     let why = if pattern.contains('\\') {
         Some("it holds a backslash, which Claude Code's patterns read as an escape".to_string())
@@ -666,26 +666,30 @@ pub fn precedence_changes(
         let (a, b) = (a.trim(), b.trim());
         a == b || (patternless(a) && patternless(b))
     };
-    let mut lines = Vec::new();
-    for own in environment {
-        for other in global {
-            if own.action < other.action
-                && own.tool.trim() == other.tool.trim()
-                && same_pattern(&own.pattern, &other.pattern)
-            {
-                let line = format!(
+    let overridden = environment.iter().flat_map(|own| {
+        global
+            .iter()
+            .filter(move |other| {
+                own.action < other.action
+                    && own.tool.trim() == other.tool.trim()
+                    && same_pattern(&own.pattern, &other.pattern)
+            })
+            .map(move |other| {
+                format!(
                     "your environment's `{}` used to override your global `{}`; the {} now wins",
                     describe(own),
                     describe(other),
                     action_name(other.action)
-                );
-                if !lines.contains(&line) {
-                    lines.push(line);
-                }
-            }
+                )
+            })
+    });
+    // Each line once, in the order first seen.
+    overridden.fold(Vec::new(), |mut lines, line| {
+        if !lines.contains(&line) {
+            lines.push(line);
         }
-    }
-    lines
+        lines
+    })
 }
 
 // ---- the report ----
@@ -757,147 +761,187 @@ const UNASKED_CHANGES: [&str; 6] = [
 /// precedence changes, each repository's rules, and every change to what runs unasked.
 #[must_use]
 pub fn report(input: &ReportInput) -> Report {
-    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
-    let mut needs_attention = 0;
     let global = input
         .scopes
         .first()
         .filter(|scope| scope.scope == Scope::User)
         .map(|scope| scope.legacy.as_slice())
         .unwrap_or_default();
-    for scope in &input.scopes {
-        let conversion = convert_rules(&scope.legacy, scope.scope);
-        let mut lines = Vec::new();
-        for (name, list) in [
-            ("allow", &conversion.allow),
-            ("ask", &conversion.ask),
-            ("deny", &conversion.deny),
-        ] {
-            for rule in list {
-                lines.push(format!("{name} {rule}"));
-            }
-        }
-        for rule in &scope.needs_review {
-            needs_attention += 1;
-            lines.push(format!(
-                "needs review, not applied: {rule} (kept in your file for review)"
-            ));
-        }
-        needs_attention += own_lists(scope, &mut lines);
-        for review in &conversion.review {
-            needs_attention += 1;
-            lines.push(format!(
-                "needs review, not applied: {} (from {}): {}",
-                review.rule, review.from, review.why
-            ));
-        }
-        for note in &conversion.notes {
-            lines.push(format!("changed: {note}"));
-        }
-        if scope.scope == Scope::Environment {
-            for line in precedence_changes(global, &scope.legacy) {
-                lines.push(format!("changed: {line}"));
-            }
-        }
-        if lines.is_empty() {
-            lines.push("nothing to convert".to_string());
-        }
-        sections.push((scope.label.clone(), lines));
-    }
-    for repository in &input.repositories {
-        let mut lines = Vec::new();
-        for rule in &repository.ask {
-            lines.push(format!("ask {rule}"));
-        }
-        for rule in &repository.deny {
-            lines.push(format!("deny {rule}"));
-        }
-        for rule in &repository.held_allow {
-            needs_attention += 1;
-            lines.push(format!(
-                "awaiting trust, not applied: allow {rule} (applies only after you trust this repository for exactly these rules)"
-            ));
-        }
-        for line in &repository.ignored {
-            lines.push(format!("ignored: {line}"));
-        }
-        for file in &repository.malformed {
-            needs_attention += 1;
-            lines.push(format!(
-                "not valid, adds nothing: {file} (its ask and deny rules are not in force)"
-            ));
-        }
-        if lines.is_empty() {
-            continue;
-        }
-        sections.push((format!("repository {}", repository.label), lines));
-    }
-    let mut unasked: Vec<String> = UNASKED_CHANGES.iter().map(ToString::to_string).collect();
-    if !input.isolation_tier_set {
-        unasked.push(
-            "isolation: isolation.tier is not set, so it moves from policy to os where the OS supports it, with a notice"
-                .to_string(),
-        );
-    }
-    for repository in &input.repositories {
-        if !repository.held_allow.is_empty() {
-            unasked.push(format!(
-                "repository {}: {} allow rule(s) await your trust",
-                repository.label,
-                repository.held_allow.len()
-            ));
-        }
-    }
-    sections.push(("what runs unasked changes".to_string(), unasked));
+    let scopes = input
+        .scopes
+        .iter()
+        .map(|scope| scope_section(scope, global));
+    let repositories = input.repositories.iter().filter_map(repository_section);
+    let (mut sections, needs_attention) = scopes.chain(repositories).fold(
+        (Vec::new(), 0),
+        |(mut sections, attention), (section, needs)| {
+            sections.push(section);
+            (sections, attention + needs)
+        },
+    );
+    sections.push((
+        "what runs unasked changes".to_string(),
+        unasked_changes(input),
+    ));
     Report {
         sections,
         needs_attention,
     }
 }
 
+/// One scope's section of the report and how many of its rules need attention.
+fn scope_section(scope: &ScopeInput, global: &[PermissionRule]) -> ((String, Vec<String>), usize) {
+    let conversion = convert_rules(&scope.legacy, scope.scope);
+    let converted = [
+        ("allow", &conversion.allow),
+        ("ask", &conversion.ask),
+        ("deny", &conversion.deny),
+    ]
+    .into_iter()
+    .flat_map(|(name, list)| list.iter().map(move |rule| format!("{name} {rule}")));
+    let kept = scope
+        .needs_review
+        .iter()
+        .map(|rule| format!("needs review, not applied: {rule} (kept in your file for review)"));
+    let (own, own_attention) = own_lists(scope);
+    let held = conversion.review.iter().map(|review| {
+        format!(
+            "needs review, not applied: {} (from {}): {}",
+            review.rule, review.from, review.why
+        )
+    });
+    let notes = conversion
+        .notes
+        .iter()
+        .map(|note| format!("changed: {note}"));
+    let precedence = (scope.scope == Scope::Environment)
+        .then(|| precedence_changes(global, &scope.legacy))
+        .into_iter()
+        .flatten()
+        .map(|line| format!("changed: {line}"));
+    let mut lines: Vec<String> = converted
+        .chain(kept)
+        .chain(own)
+        .chain(held)
+        .chain(notes)
+        .chain(precedence)
+        .collect();
+    if lines.is_empty() {
+        lines.push("nothing to convert".to_string());
+    }
+    let attention = scope.needs_review.len() + own_attention + conversion.review.len();
+    ((scope.label.clone(), lines), attention)
+}
+
+/// A repository's section of the report and how many of its files or rules need attention;
+/// `None` when it has nothing to report.
+fn repository_section(repository: &RepositoryInput) -> Option<((String, Vec<String>), usize)> {
+    let lines: Vec<String> = repository
+        .ask
+        .iter()
+        .map(|rule| format!("ask {rule}"))
+        .chain(repository.deny.iter().map(|rule| format!("deny {rule}")))
+        .chain(repository.held_allow.iter().map(|rule| {
+            format!(
+                "awaiting trust, not applied: allow {rule} (applies only after you trust this repository for exactly these rules)"
+            )
+        }))
+        .chain(
+            repository
+                .ignored
+                .iter()
+                .map(|line| format!("ignored: {line}")),
+        )
+        .chain(repository.malformed.iter().map(|file| {
+            format!("not valid, adds nothing: {file} (its ask and deny rules are not in force)")
+        }))
+        .collect();
+    (!lines.is_empty()).then(|| {
+        let attention = repository.held_allow.len() + repository.malformed.len();
+        (
+            (format!("repository {}", repository.label), lines),
+            attention,
+        )
+    })
+}
+
+/// The lines of the "what runs unasked changes" section.
+fn unasked_changes(input: &ReportInput) -> Vec<String> {
+    let isolation = (!input.isolation_tier_set).then(|| {
+        "isolation: isolation.tier is not set, so it moves from policy to os where the OS supports it, with a notice"
+            .to_string()
+    });
+    let awaiting = input
+        .repositories
+        .iter()
+        .filter(|repository| !repository.held_allow.is_empty())
+        .map(|repository| {
+            format!(
+                "repository {}: {} allow rule(s) await your trust",
+                repository.label,
+                repository.held_allow.len()
+            )
+        });
+    UNASKED_CHANGES
+        .iter()
+        .map(ToString::to_string)
+        .chain(isolation)
+        .chain(awaiting)
+        .collect()
+}
+
 /// Lists a scope's own new-shape lists, each rule read with [`Rule::parse`]: a rule that parses
 /// is listed as written (with its warning, if any), one that does not is listed as not valid.
-/// Nothing decides a call from these lists yet. Returns how many need attention.
-fn own_lists(scope: &ScopeInput, lines: &mut Vec<String>) -> usize {
-    let mut attention = 0;
-    for (kind, name, list) in [
+/// Nothing decides a call from these lists yet. Returns the lines and how many need attention.
+fn own_lists(scope: &ScopeInput) -> (Vec<String>, usize) {
+    let rules = [
         (RuleKind::Allow, "allow", &scope.allow),
         (RuleKind::Ask, "ask", &scope.ask),
         (RuleKind::Deny, "deny", &scope.deny),
-    ] {
-        for text in list {
-            match Rule::parse(text, kind) {
-                Ok(rule) => {
-                    lines.push(format!(
-                        "yours, read but not yet applied: {name} {}",
-                        rule.as_str()
-                    ));
-                    if let Some(warning) = rule.warning() {
-                        lines.push(format!("warning: {name} {}: {warning}", rule.as_str()));
-                    }
-                }
-                Err(error) => {
-                    attention += 1;
-                    lines.push(format!(
-                        "not valid, never applied: {name} {} ({error})",
-                        text.trim()
-                    ));
-                }
-            }
+    ]
+    .into_iter()
+    .flat_map(|(kind, name, list)| list.iter().map(move |text| (kind, name, text)))
+    .map(|(kind, name, text)| match Rule::parse(text, kind) {
+        Ok(rule) => {
+            let listed = format!("yours, read but not yet applied: {name} {}", rule.as_str());
+            let warning = rule
+                .warning()
+                .map(|warning| format!("warning: {name} {}: {warning}", rule.as_str()));
+            (
+                std::iter::once(listed).chain(warning).collect::<Vec<_>>(),
+                0,
+            )
         }
-    }
-    for folder in &scope.additional_directories {
+        Err(error) => (
+            vec![format!(
+                "not valid, never applied: {name} {} ({error})",
+                text.trim()
+            )],
+            1,
+        ),
+    });
+    let folders = scope.additional_directories.iter().map(|folder| {
         if folder.trim().is_empty() {
-            attention += 1;
-            lines.push("not valid, never applied: an empty additionalDirectories entry".into());
+            (
+                vec!["not valid, never applied: an empty additionalDirectories entry".to_string()],
+                1,
+            )
         } else {
-            lines.push(format!(
-                "yours, read but not yet applied: additional folder {}",
-                folder.trim()
-            ));
+            (
+                vec![format!(
+                    "yours, read but not yet applied: additional folder {}",
+                    folder.trim()
+                )],
+                0,
+            )
         }
-    }
-    attention
+    });
+    rules
+        .chain(folders)
+        .fold((Vec::new(), 0), |(mut lines, attention), (more, needs)| {
+            lines.extend(more);
+            (lines, attention + needs)
+        })
 }
 
 impl Report {

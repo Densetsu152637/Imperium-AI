@@ -148,6 +148,7 @@ fn start_sized(
             instructions: None,
             personality: None,
             max_steps: 20,
+            loop_guard: Default::default(),
             auto_compact: false,
             auto_compact_at: None,
             attended: false,

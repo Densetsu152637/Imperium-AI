@@ -78,8 +78,15 @@ expose = []
 personality = "marcus_aurelius"
 
 [agents]
-# Model calls an agent may make in one turn before it stops.
-max_steps = 50
+# Model calls an agent may make in one turn before it stops; 0 is no cap.
+max_steps = 0
+# Watch each turn for an agent going round in circles: the first detection tells it to change
+# approach, the second ends the turn.
+loop_detection = true
+# How many times the same call (with the same result), cycle of calls, or reply must repeat.
+loop_repeat_limit = 3
+# How many recent calls the same-call check looks at.
+loop_window = 12
 # Sessions active within this many days continue after the daemon restarts.
 resume_days = 7
 
@@ -1128,8 +1135,8 @@ pub struct RatioSettings {
     pub enabled: bool,
     /// What happens at a package's trust sites (Ratio chapter 03): `allow`, `ask` or `deny`.
     pub trust: RatioTrust,
-    /// Project folders whose `.imperium/harnesses/` are loaded (project packages arrive in a
-    /// later RatioHost stage; the list is read now so an environment cannot set it).
+    /// Project folders whose `.imperium/harnesses/` load as `project:<name>`. Only the user's
+    /// own configuration sets it: an environment's file cannot.
     pub trusted_projects: Vec<PathBuf>,
     /// Secrecy labels (Ratio chapter 03), opt-in.
     pub secrets: RatioSecrets,
@@ -2755,7 +2762,11 @@ pub struct DaemonSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentSettings {
+    /// Model calls one turn may make; 0 is no cap.
     pub max_steps: u32,
+    pub loop_detection: bool,
+    pub loop_repeat_limit: u32,
+    pub loop_window: u32,
     pub resume_days: u64,
 }
 
