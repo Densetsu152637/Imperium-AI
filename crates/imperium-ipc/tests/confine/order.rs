@@ -53,7 +53,9 @@ fn confine_a_process_is_created_suspended_restricted_and_in_every_job_before_it_
 
 #[test]
 fn confine_a_process_whose_job_assignment_fails_is_terminated_and_never_resumed() {
-    // Two jobs that are not nested in each other: the assignment to the second is refused.
+    // Both jobs carry UI restrictions (`nested` is false), and Windows refuses to nest a job with
+    // UI restrictions in another that has them, so the assignment to the second fails.
+    assert!(!JobLimits::default().nested);
     let first = Job::create(JobLimits::default()).unwrap();
     let second = Job::create(JobLimits::default()).unwrap();
     let (trace, ok) = launch_trace(&[&first, &second]);

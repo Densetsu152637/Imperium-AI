@@ -95,8 +95,9 @@ pub struct SpawnSpec<'a> {
     /// The jobs the process is put in before it runs an instruction, outermost first. The first
     /// is the job it is created in; it is then assigned to the others in order while it is still
     /// suspended, so each job becomes a child of the one before it. (A job list with several
-    /// unrelated jobs is refused by `CreateProcessW` with `ERROR_NOT_SUPPORTED`, and so is
-    /// assigning a process to a job that is not nested in its current one.)
+    /// unrelated jobs is refused by `CreateProcessW` with `ERROR_NOT_SUPPORTED`. Assigning a
+    /// process to another job nests that job in its current one, which Windows refuses when both
+    /// jobs carry UI restrictions: only a job created `nested` (without them) can be assigned.)
     pub jobs: &'a [&'a Job],
     /// The standard input, output and error, or `None` for the null device.
     pub stdio: [Option<&'a Inheritable>; 3],
