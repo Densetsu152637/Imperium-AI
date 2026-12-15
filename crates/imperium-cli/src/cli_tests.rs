@@ -77,17 +77,27 @@ mod no_enabling_path {
         assert!(all.iter().any(|(path, _)| path == " pr automerge off"));
     }
 
+    /// Every `.rs` file under `dir`, the command modules in `commands/` included.
+    fn rust_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(rust_files(&path));
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+        files
+    }
+
     /// The only auto-merge call the command line makes is the one that turns it off, and it
     /// never asks for the challenge that turning it on needs.
     #[test]
     fn the_source_sends_no_enabling_call() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut seen = 0;
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_none_or(|ext| ext != "rs") {
-                continue;
-            }
+        for path in rust_files(&dir) {
             let source = std::fs::read_to_string(&path).unwrap();
             // This test's own text names them.
             let source = source.split("mod no_enabling_path").next().unwrap();
