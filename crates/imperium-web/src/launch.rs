@@ -69,6 +69,8 @@ mod platform {
     use std::path::Path;
     use std::process::Stdio;
 
+    use imperium_tools::{Ended, SpawnIo, Supervised, start_supervised};
+
     pub(super) fn name(pid: u32) -> Option<String> {
         #[cfg(target_os = "linux")]
         {
@@ -114,51 +116,51 @@ mod platform {
         result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
-    /// The browser's process, the leader of a process group of its own that its helper
-    /// processes share; dropping it kills the group.
+    /// The browser's process: in a cap unit (the `browser` class) when the daemon has caps for
+    /// it, which stops everything it started; else the leader of a process group of its own
+    /// that its helper processes share. Dropping it kills everything it started.
     pub(crate) struct Process {
-        child: tokio::process::Child,
-        pid: u32,
-        /// The leader was waited for, so its id may be another process's by now.
-        reaped: bool,
+        process: Supervised,
     }
 
     impl Process {
         /// How it exited, once it has.
         pub(crate) fn exited(&mut self) -> Option<String> {
-            match self.child.try_wait() {
-                Ok(Some(status)) => {
-                    self.reaped = true;
-                    Some(status.to_string())
-                }
-                Ok(None) => None,
-                Err(error) => Some(format!("unknown ({error})")),
-            }
+            self.process.ended().map(|ended| match ended {
+                Ended::Exited(Some(code)) => format!("exit status: {code}"),
+                Ended::Exited(None) => "exit status: unknown".to_owned(),
+                Ended::Limited(text) => format!("stopped: {text}"),
+                Ended::Stopped => "stopped".to_owned(),
+            })
         }
 
         pub(crate) fn id(&self) -> Option<u32> {
-            Some(self.pid)
+            self.process.id()
         }
 
-        /// Kills the whole group, and waits up to `limit` for the leader to be gone, so what
-        /// the browser held (its profile folder) is let go of when this returns.
+        /// Kills the whole group (or unit), and waits up to `limit` for the leader to be gone,
+        /// so what the browser held (its profile folder) is let go of when this returns.
         pub(crate) fn kill_and_wait(&mut self, limit: std::time::Duration) {
             self.kill_group();
+            self.process.stop();
             let deadline = std::time::Instant::now() + limit;
             while self.exited().is_none() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
 
+        /// Outside a unit, the browser's helpers share its process group: a signal to it
+        /// reaches them. Only while the leader has not ended (and so not been waited for), so
+        /// its id still names it.
         fn kill_group(&self) {
-            if self.reaped {
+            if self.process.in_unit() || self.process.ended().is_some() {
                 return;
             }
-            let Ok(group) = libc::pid_t::try_from(self.pid) else {
+            let Some(Ok(group)) = self.process.id().map(libc::pid_t::try_from) else {
                 return;
             };
             // SAFETY: a plain signal to the process group this process leads; the leader has
-            // not been waited for, so its id still names it.
+            // not ended, so its id still names it.
             unsafe { libc::killpg(group, libc::SIGKILL) };
         }
     }
@@ -180,28 +182,36 @@ mod platform {
         let writes = OwnedFd::from(writes);
         let (read_fd, write_fd) = (reads.as_raw_fd(), writes.as_raw_fd());
         let mut command = tokio::process::Command::new(program);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log.try_clone()?))
-            .stderr(Stdio::from(log))
-            .process_group(0)
-            .kill_on_drop(true);
-        // SAFETY: the closure runs in the child between fork and exec and makes only
-        // async-signal-safe calls (fcntl, dup2, close) on descriptors this function owns, which
-        // stay open until `spawn` has returned.
-        unsafe {
-            command.pre_exec(move || place(read_fd, write_fd));
-        }
-        let child = command.spawn()?;
+        command.args(args);
+        // In a unit when the daemon has caps for the browser, else on its own. Either way the
+        // browser's ends are placed at fd 3 and 4 by a hook that runs last: a unit starts
+        // behind a launcher on Linux that drops hooks set on the command itself, and marks
+        // every descriptor beyond stdio close-on-exec first.
+        let scope = imperium_tools::CapScope::default();
+        let run = imperium_tools::RunSpec::new(
+            imperium_tools::CapClass::Browser,
+            "the browser",
+            &scope,
+            None,
+        );
+        let io = SpawnIo::new(
+            Stdio::null(),
+            Stdio::from(log.try_clone()?),
+            Stdio::from(log),
+        )
+        .after_wrap(move |command| {
+            // SAFETY: the closure runs in the child between fork and exec and makes only
+            // async-signal-safe calls (fcntl, dup2, close) on descriptors the caller owns,
+            // which stay open until `spawn` has returned.
+            unsafe {
+                command.pre_exec(move || place(read_fd, write_fd));
+            }
+        });
+        let started = start_supervised(command, run, io)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
         drop((reads, writes));
-        let pid = child
-            .id()
-            .ok_or_else(|| std::io::Error::other("the browser has no id"))?;
         Ok(Process {
-            child,
-            pid,
-            reaped: false,
+            process: started.process,
         })
     }
 

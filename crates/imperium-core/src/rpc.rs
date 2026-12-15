@@ -676,7 +676,7 @@ impl EvalSessions {
 /// `error` with any Imperium key in its message masked: an error can quote what
 /// a caller sent or a tool printed.
 fn masked_error(mut error: ErrorObject) -> ErrorObject {
-    if let std::borrow::Cow::Owned(message) = imperium_cloud_api::key::redact(&error.message) {
+    if let std::borrow::Cow::Owned(message) = imperium_cloud_client::key::redact(&error.message) {
         error.message = message;
     }
     error
@@ -1982,7 +1982,9 @@ mod tests {
     /// `session.run_tool`.
     #[tokio::test]
     async fn file_reads_are_answered_only_to_the_users_own_process() {
-        use imperium_protocol::methods::{FilesList, FilesRead, FilesRoots};
+        use imperium_protocol::methods::{
+            FilesBaseline, FilesList, FilesLocate, FilesRead, FilesRoots, FilesStat,
+        };
         let calls = || {
             [
                 (FilesRoots::NAME, json!({"session_id": "no-such-session"})),
@@ -1992,6 +1994,18 @@ mod tests {
                 ),
                 (
                     FilesRead::NAME,
+                    json!({"session_id": "no-such-session", "root": 0, "path": "a.txt"}),
+                ),
+                (
+                    FilesLocate::NAME,
+                    json!({"session_id": "no-such-session", "path": "a.txt"}),
+                ),
+                (
+                    FilesStat::NAME,
+                    json!({"session_id": "no-such-session", "files": []}),
+                ),
+                (
+                    FilesBaseline::NAME,
                     json!({"session_id": "no-such-session", "root": 0, "path": "a.txt"}),
                 ),
             ]

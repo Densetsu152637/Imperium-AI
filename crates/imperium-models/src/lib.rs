@@ -23,7 +23,7 @@ pub use client::{
 };
 pub use imperium::{ImperiumClient, ImperiumOptions, new_request_id};
 pub use seam::{
-    Applied, Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob, ToolChoice,
-    takes_temperature,
+    Applied, Enforced, RequestSeam, SamplingFields, SeamCompletion, SeamSupport, TokenLogprob,
+    ToolChoice, takes_temperature,
 };
 pub use sse::DataLines;

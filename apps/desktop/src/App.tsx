@@ -94,7 +94,7 @@ import { useRepoLayout } from "./layout/useRepoLayout";
 import { downloadNotice, initiativeNotice, sessionNotice, updateNotice } from "./shared/attention";
 import { budgetNotice, budgetStop } from "./models/budgets";
 import { focusMainWindow, notify, onNoticeOpened } from "./shared/notify";
-import { failureNotice, type FailureToast } from "./shared/failureNotices";
+import { failureNotice } from "./shared/failureNotices";
 import { FailureToasts } from "./shared/FailureToasts";
 import {
   EnvironmentsPanel,
@@ -180,7 +180,7 @@ import { UpdateControl, useUpdates } from "./shared/UpdateControl";
 import { cachedSessions, type Cache } from "./shared/cache";
 import { ConnectionBanner, type Status } from "./shared/ConnectionBanner";
 import { useLaunchFocus, useWindows } from "./shared/useWindows";
-import { Badge } from "@imperium/ui";
+import { Badge, useConfirm, type Toast } from "@imperium/ui";
 import { IconButton } from "./components/IconButton";
 import { Menu } from "./components/Menu";
 import { attachDaemon, callAsUser, turnCallerFor, userCaller, widensRules, withAttachedDaemon } from "./daemon/userCall";
@@ -339,7 +339,9 @@ export function App() {
   // Downloads already announced, so repeated progress reports for a finished one stay quiet.
   const announcedDownloads = useRef(new Set<string>());
   const failureMemory = useRef(new Map<string, number>());
-  const [failureToasts, setFailureToasts] = useState<FailureToast[]>([]);
+  const [failureToasts, setFailureToasts] = useState<Toast[]>([]);
+  // The app's own questions (spend past a budget, save a transcript with a warning): ConfirmDialog.
+  const [confirmDialog, confirm] = useConfirm();
   const dismissFailureToast = useCallback((id: string) => setFailureToasts((all) => all.filter((t) => t.id !== id)), []);
   // Icons chosen per folder before environments, carried over when folders become environments.
   const folderIcons = useProjectIcons();
@@ -426,7 +428,7 @@ export function App() {
           // Only failures, once per repeat window: a toast, and a system notice when in the background.
           const shown = isDetached ? null : failureNotice(notification.params as AutofixEventParams, failureMemory.current, Date.now());
           if (shown) {
-            setFailureToasts((all) => [...all.slice(-3), shown.toast]);
+            setFailureToasts((all) => [...all.slice(-3), { ...shown.toast, tone: "danger" }]);
             if (shown.notice) void notify(shown.notice, settingsRef.current);
           }
           return;
@@ -647,22 +649,27 @@ export function App() {
   const mainMods = useMainContextMods(mods, (mod) => modEnabled(settings, mod), modBus, modHost);
 
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-  const report = (error: unknown) => window.alert(message(error));
+  // A failed action with no place of its own is a toast (docs/22, States): what failed as the
+  // title, the error's own words as the body. Never the browser's alert.
+  const toastCount = useRef(0);
+  const report = (error: unknown, title = "Something went wrong") =>
+    setFailureToasts((all) => [...all.slice(-3), { id: `report:${++toastCount.current}`, tone: "danger", title, body: message(error) }]);
+  const fail = (title: string) => (error: unknown) => report(error, title);
 
   const respondToApproval = (id: number, approve: boolean) => {
     // Approving is the user's own call: the daemon answers it only on the app's own connection.
     if (!client) return;
     userCaller
       .call("approvals.respond", { id, approve })
-      .then(() => setApprovals((all) => all.filter((a) => a.id !== id)), report);
+      .then(() => setApprovals((all) => all.filter((a) => a.id !== id)), fail("Could not answer the approval"));
   };
 
   const refreshLocalModels = () => {
-    client?.call<LocalModelListResult>("models.local").then(setLocalModels, report);
+    client?.call<LocalModelListResult>("models.local").then(setLocalModels, fail("Could not load the local models"));
   };
 
   const refreshModels = () => {
-    client?.call<ModelListResult>("models.list").then(setModelTable, report);
+    client?.call<ModelListResult>("models.list").then(setModelTable, fail("Could not load the models"));
     refreshLocalModels();
   };
 
@@ -679,7 +686,7 @@ export function App() {
   const envActions: EnvironmentActions = {
     onEdit: (id) => setEnvWindow({ id }),
     onSetPinned: (env, pinned) => {
-      client?.call<EnvironmentInfo>("environments.update", { id: env.id, pinned }).then(replaceEnvironment, report);
+      client?.call<EnvironmentInfo>("environments.update", { id: env.id, pinned }).then(replaceEnvironment, fail("Could not pin the environment"));
     },
     onDelete: (id) => setEnvWindow({ id, confirmDelete: true }),
   };
@@ -690,7 +697,7 @@ export function App() {
         setSessions((all) =>
           all[sessionId] ? { ...all, [sessionId]: { ...all[sessionId], summary: { ...all[sessionId].summary, pinned } } } : all,
         ),
-      report,
+      fail("Could not pin the session"),
     );
   };
 
@@ -700,13 +707,13 @@ export function App() {
       setSessions((all) =>
         all[sessionId] ? { ...all, [sessionId]: { ...all[sessionId], summary: { ...all[sessionId].summary, title } } } : all,
       );
-    control(sessionId, { action: "rename", title }).catch(report);
+    control(sessionId, { action: "rename", title }).catch(fail("Could not rename the session"));
   };
 
   /** Archives a session, or resumes an archived one (which this window then follows afresh). */
   const setSessionArchived = (sessionId: string, archived: boolean) => {
     if (!archived) known.current.delete(sessionId);
-    control(sessionId, { action: archived ? "archive" : "unarchive" }).catch(report);
+    control(sessionId, { action: archived ? "archive" : "unarchive" }).catch(fail("Could not change the session's archive state"));
   };
 
   /** Starts a session on a worktree's folder (the Worktrees panel's Open); `session.created` brings it into the list. */
@@ -714,7 +721,7 @@ export function App() {
     if (!client) return;
     callAsUser<SessionCreateResult>(client, "session.create", { project_dir: row.path })
       .then((created) => window.setTimeout(() => setSelected(created.session_id), 1000))
-      .catch(report);
+      .catch(fail("Could not open the worktree"));
   };
 
   /** Deletes the session being asked about: only the app's own shell may ask the daemon to (`session_erase`). */
@@ -727,7 +734,9 @@ export function App() {
   /** Saves a session's transcript as Markdown or JSON through the save dialog (a download in a browser). */
   const exportSessionTranscript = (sessionId: string, format: "markdown" | "json") => {
     if (!client) return;
-    exportSession(client, sessionId, format).catch(report);
+    const confirmWarning = (warning: string) =>
+      confirm({ title: "Save the transcript anyway?", body: warning, confirmLabel: "Save anyway", tone: "danger" });
+    exportSession(client, sessionId, format, confirmWarning).catch(fail("Could not export the transcript"));
   };
 
   const showEnvironment = (id: string) => {
@@ -842,7 +851,7 @@ export function App() {
       setSelected(made.session_id);
       // Branched at a message of the user's: it comes back to the composer to edit.
       if (made.prompt) setPrefill({ sessionId: made.session_id, text: made.prompt, nonce: Date.now() });
-    })().catch(report);
+    })().catch(fail("Could not branch the session"));
   };
 
   /** Sends one message to a branch of the selected session on each model, and shows the replies side by side. */
@@ -875,7 +884,7 @@ export function App() {
         setSelected(sessionId);
         if (merge) openMerge(sessionId);
       })
-      .catch(report);
+      .catch(fail("Could not keep the branch"));
   };
 
   /** The merge dialog's state: the branch, the daemon's dry run (then the merge's own result) and why it refused. */
@@ -931,10 +940,12 @@ export function App() {
     caller.call("session.builtin", params).catch((error: unknown) => {
       const stop = budgetStop(error);
       // A used-up budget that asks first: go ahead only when the user confirms.
-      if (stop?.action === "ask" && window.confirm(stop.message)) {
-        caller.call("session.builtin", { ...params, confirm_budget: true }).catch(report);
+      if (stop?.action === "ask") {
+        void confirm({ title: "Run past the budget?", body: stop.message, confirmLabel: "Run anyway", cancelLabel: "Don't run" }).then(
+          (yes) => yes && caller.call("session.builtin", { ...params, confirm_budget: true }).catch(fail("Could not run the command")),
+        );
       } else if (!stop || stop.action === "block") {
-        report(error);
+        report(error, "Could not run the command");
       }
     });
   };
@@ -973,7 +984,7 @@ export function App() {
         return true;
       }
       changeSession(id, (session) => updateSent(session, undefined));
-      if (!stop || stop.action === "block") report(error);
+      if (!stop || stop.action === "block") report(error, "Could not send the message");
       return false;
     }
   };
@@ -991,7 +1002,7 @@ export function App() {
     const params: SessionSendParams = { session_id: id, text: sent.text, mode: "queue", confirm_budget: true, typed: true };
     turnCaller(id, client).call("session.send", params).catch((error: unknown) => {
       changeSession(id, (session) => updateSent(session, undefined));
-      report(error);
+      report(error, "Could not send the message");
     });
   };
 
@@ -1002,7 +1013,7 @@ export function App() {
    */
   const changeQueued = (id: string, change: QueueChange) => {
     if (!client || !selected) return;
-    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change)).catch(report);
+    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change)).catch(fail("Could not change the queued message"));
   };
 
   /** Opens a subagent's log in the main panel (`null`: back to the session's transcript). */
@@ -1035,14 +1046,14 @@ export function App() {
     };
     turnCaller(selected, client).call("session.send", params).catch((error: unknown) => {
       if (finishedMeanwhile(error)) void followUp();
-      else report(error);
+      else report(error, "Could not send the message to the agent");
     });
   };
 
   /** Edits, removes, or steers a message waiting for a running subagent. */
   const changeAgentQueued = (agentId: string, id: string, change: QueueChange) => {
     if (!client || !selected) return;
-    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change, agentId)).catch(report);
+    turnCaller(selected, client).call("session.queue", queueParams(selected, id, change, agentId)).catch(fail("Could not change the agent's queued message"));
   };
 
   /** Ends a paused subagent without resuming it; it reports through `task_finished`. */
@@ -1050,7 +1061,7 @@ export function App() {
     if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
     const params: SessionAgentCancelParams = { session_id: selected, agent_id: agentId };
     return client.call("session.agent_cancel", params).catch((error: unknown) => {
-      report(error);
+      report(error, "Could not cancel the agent");
       throw error;
     });
   };
@@ -1060,7 +1071,7 @@ export function App() {
     if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
     const params: SessionAgentResumeParams = { session_id: selected, agent_id: agentId, text };
     return turnCaller(params.session_id, client).call("session.agent_resume", params).catch((error: unknown) => {
-      report(error);
+      report(error, "Could not resume the agent");
       throw error;
     });
   };
@@ -1073,7 +1084,7 @@ export function App() {
         ? { session_id: selected, agent_id: agentId, retire: true }
         : { session_id: selected, agent_id: agentId, topic, retire: false };
     return client.call("session.agent_knowledge", params).catch((error: unknown) => {
-      report(error);
+      report(error, "Could not update the knowledge agent");
       throw error;
     });
   };
@@ -1083,7 +1094,7 @@ export function App() {
     if (!client || !selected) return Promise.reject(new Error("Not connected to imperium-core."));
     const params: SessionAgentAskParams = { session_id: selected, agent_id: agentId, question };
     return turnCaller(params.session_id, client).call("session.agent_ask", params).catch((error: unknown) => {
-      report(error);
+      report(error, "Could not ask the agent");
       throw error;
     });
   };
@@ -1091,7 +1102,7 @@ export function App() {
   const respond = (requestId: number, decision: PermissionDecision) => {
     if (!client || !selected) return;
     setSessions((all) => ({ ...all, [selected]: markAnswered(all[selected], requestId) }));
-    userCaller.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(report);
+    userCaller.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(fail("Could not send your answer"));
   };
 
   /** "Always allow": saves the suggested rule (in the session's environment), then allows the request. */
@@ -1104,13 +1115,13 @@ export function App() {
         setSessions((all) => ({ ...all, [sessionId]: markAnswered(all[sessionId], requestId) }));
         return userCaller.call("session.respond", { session_id: sessionId, request_id: requestId, decision: "allow" });
       })
-      .catch(report);
+      .catch(fail("Could not save the permission rule"));
   };
 
   const answer = (requestId: number, answers: string[]) => {
     if (!client || !selected) return;
     setSessions((all) => ({ ...all, [selected]: markQuestionsAnswered(all[selected], requestId) }));
-    userCaller.call("session.answer", { session_id: selected, request_id: requestId, answers }).catch(report);
+    userCaller.call("session.answer", { session_id: selected, request_id: requestId, answers }).catch(fail("Could not send your answers"));
   };
 
   const control = (sessionId: string, params: Partial<Omit<SessionControlParams, "session_id">>) => {
@@ -1143,17 +1154,17 @@ export function App() {
         all[id] ? { ...all, [id]: { ...all[id], summary: { ...all[id].summary, resume_policy: policy } } } : all,
       );
     } catch (error) {
-      report(error);
+      report(error, "Could not change when the session resumes");
     }
   };
 
   const resumeNow = () => {
-    if (selected) control(selected, { action: "resume_now" }).catch(report);
+    if (selected) control(selected, { action: "resume_now" }).catch(fail("Could not resume the session"));
   };
 
   /** Stops all of the selected session's work, or resumes it; the status follows `status_changed`. */
   const stopSession = (stop: boolean) => {
-    if (selected) control(selected, { action: stop ? "stop" : "resume" }).catch(report);
+    if (selected) control(selected, { action: stop ? "stop" : "resume" }).catch(fail("Could not stop or resume the session"));
   };
 
   /** Switches the selected session's model without loading it; the next message loads it and
@@ -1479,7 +1490,7 @@ export function App() {
     { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={envView ? envId : null} onOpen={openWorktree} /> },
     { id: "preview", title: "Preview", body: <PreviewPanel session={session} /> },
     { id: "browser", title: "Browser", body: <BrowserPanel session={session} client={client} /> },
-    { id: "files", title: "Files", body: <FilesPanel model={files} onNewSession={newSessionView} />, menu: filesMenu(files) },
+    { id: "files", title: "Files", body: <FilesPanel model={files} client={client} onNewSession={newSessionView} />, menu: filesMenu(files) },
     ...modPanels("right"),
   ];
   // Approvals appear in the main window only while something waits, but a detached one stays.
@@ -1633,8 +1644,8 @@ export function App() {
       selectSession,
       setPinned: setSessionPinned,
       setArchived: setSessionArchived,
-      compact: (id) => void control(id, { action: "compact" }).catch(report),
-      setModel: (spec) => void setModel(spec).catch(report),
+      compact: (id) => void control(id, { action: "compact" }).catch(fail("Could not compact the session")),
+      setModel: (spec) => void setModel(spec).catch(fail("Could not change the model")),
       openSettings: (section) => {
         setSettingsRequest(section ? { section } : null);
         setShowSettings(true);
@@ -1939,7 +1950,7 @@ export function App() {
           }}
           onStartTour={startTour}
           onModelsChanged={refreshModels}
-          onModsChanged={() => client?.call<ModListResult>("mods.list").then(setMods, report)}
+          onModsChanged={() => client?.call<ModListResult>("mods.list").then(setMods, fail("Could not reload the mods"))}
           onResetLayout={() => {
             // The layout that applies here goes back to the default: the global one, or this environment's own.
             const next = editShape(shapes, envId, { ...DEFAULT_SHAPE, hidden: [...DEFAULT_CLOSED] });
@@ -2020,7 +2031,7 @@ export function App() {
           onListing={(next) => {
             setLocalModels(next);
             // The model table shows local rows as off or on with the switches.
-            client?.call<ModelListResult>("models.list").then(setModelTable, report);
+            client?.call<ModelListResult>("models.list").then(setModelTable, fail("Could not load the models"));
           }}
           onOpenBrowser={() => {
             setModelDialog(null);
@@ -2053,6 +2064,7 @@ export function App() {
         {/* Every model download, wherever it started, until it ends (models/downloads). */}
         {!isDetached && <DownloadTray client={client} />}
       </FailureToasts>
+      {confirmDialog}
       {editingLayout && (
         <div className="layout-editor-bar" role="region" aria-label="Layout editor">
           <span className="muted">

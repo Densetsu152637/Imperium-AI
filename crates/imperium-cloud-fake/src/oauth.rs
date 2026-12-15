@@ -7,13 +7,13 @@ use axum::extract::rejection::{FormRejection, QueryRejection};
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use imperium_cloud_api::oauth::{
+use imperium_cloud_client::oauth::{
     AUTH_CODE_TTL_SECS, AccountInfo, AuthorizeQuery, DEVICE_CODE_TTL_SECS, DeviceAuthorization,
     DeviceCodeRequest, DeviceKeyKind, OAuthError, OAuthErrorCode, TokenRequest, TokenResponse,
     challenge_s256, is_loopback_redirect, is_valid_verifier, redirect_with_code,
     redirect_with_error,
 };
-use imperium_cloud_api::scenario::Scenario;
+use imperium_cloud_client::scenario::Scenario;
 
 use crate::util::{json_response, no_store, oauth_error, random_base62, random_from};
 use crate::world::{

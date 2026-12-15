@@ -65,8 +65,8 @@ use windows_sys::Win32::{
         SystemServices::{JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT},
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, OpenProcess, OpenThread,
-            PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, THREAD_SUSPEND_RESUME,
-            TerminateProcess,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ResumeThread,
+            THREAD_SUSPEND_RESUME, TerminateProcess,
         },
     },
 };
@@ -465,6 +465,68 @@ impl Limits {
         ))
     }
 
+    /// Puts the running process `pid` (a terminal's shell, which ConPTY cannot start suspended)
+    /// in a new unit. Descendants it started before this call are not in the unit, which is the
+    /// terminal plan's reason for walking the tree as well.
+    pub(crate) fn adopt(&self, spec: UnitSpec, pid: u32) -> Result<Arc<UnitOs>, LimitError> {
+        let job = Job::new().map_err(|err| LimitError::new("job", err))?;
+        let key = self.inner.next_key.fetch_add(1, Ordering::Relaxed);
+        job.limit(&spec.caps, false)
+            .and_then(|()| job.associate(&self.inner.port, key))
+            .map_err(|err| LimitError::new("job", err))?;
+        let in_total = !matches!(spec.class, Class::Terminal | Class::Model);
+        let session = match (&spec.session, in_total) {
+            (Some(name), true) => Some(self.inner.session(name)?),
+            _ => None,
+        };
+        // SAFETY: a plain query; the handle is closed by `Handle`'s drop.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if raw.is_null() {
+            return Err(LimitError::new("adopt", io::Error::last_os_error()));
+        }
+        let process = Handle(raw);
+        let os = Arc::new(UnitOs {
+            job,
+            caps: Mutex::new(spec.caps),
+            session: spec.session.filter(|_| in_total),
+            in_total,
+            shared: Shared::default(),
+            snapshot: Mutex::new(Duration::ZERO),
+            handle: process,
+        });
+        lock(&self.inner.keys).insert(key, Target::Unit(Arc::downgrade(&os)));
+        let handle = os.handle.0;
+        let assigned = (|| -> Result<(), LimitError> {
+            if in_total {
+                self.inner
+                    .total
+                    .job
+                    .assign_raw(handle)
+                    .map_err(|err| LimitError::new("assign", err))?;
+            }
+            if let Some(group) = &session {
+                group
+                    .job
+                    .assign_raw(handle)
+                    .map_err(|err| LimitError::new("assign", err))?;
+            }
+            os.job
+                .assign_raw(handle)
+                .map_err(|err| LimitError::new("assign", err))
+        })();
+        if let Err(err) = assigned {
+            lock(&self.inner.keys).remove(&key);
+            return Err(err);
+        }
+        Ok(os)
+    }
+
     /// Whether `pid` is in the session's job (tests of the nesting order).
     pub(crate) fn session_contains(&self, session: &str, pid: u32) -> io::Result<bool> {
         let group = lock(&self.inner.sessions).get(session).cloned();
@@ -576,10 +638,11 @@ fn port_loop(inner: &Inner) {
         match target {
             Some(Target::Unit(unit)) => {
                 if let Some(unit) = unit.upgrade() {
+                    let caps = unit.caps();
                     let (kind, value) = if limit {
-                        (Limit::Memory, unit.caps.memory_bytes)
+                        (Limit::Memory, caps.memory_bytes)
                     } else {
-                        (Limit::Processes, unit.caps.processes.map(u64::from))
+                        (Limit::Processes, caps.processes.map(u64::from))
                     };
                     unit.shared.limit(kind, value.unwrap_or_default());
                     unit.job.terminate();
@@ -703,7 +766,7 @@ impl Prepared {
         // for the first message.
         let os = Arc::new(UnitOs {
             job,
-            caps: spec.caps,
+            caps: Mutex::new(spec.caps),
             session: spec.session.filter(|_| in_total),
             in_total,
             shared: Shared::default(),
@@ -860,7 +923,8 @@ fn processes() -> io::Result<Vec<(u32, String)>> {
 #[derive(Debug)]
 pub(crate) struct UnitOs {
     job: Job,
-    caps: Caps,
+    /// The caps the job carries; [`UnitOs::set_caps`] changes them in place.
+    caps: Mutex<Caps>,
     session: Option<String>,
     in_total: bool,
     pub(crate) shared: Shared,
@@ -870,6 +934,20 @@ pub(crate) struct UnitOs {
 }
 
 impl UnitOs {
+    /// The caps the unit's job carries now.
+    pub(crate) fn caps(&self) -> Caps {
+        *lock(&self.caps)
+    }
+
+    /// Sets the unit's caps on its existing job (R7: nothing is moved).
+    pub(crate) fn set_caps(&self, caps: Caps) -> Result<(), LimitError> {
+        self.job
+            .limit(&caps, false)
+            .map_err(|err| LimitError::new("caps", err))?;
+        *lock(&self.caps) = caps;
+        Ok(())
+    }
+
     /// The names of the processes in the unit's job now.
     pub(crate) fn process_names(&self) -> Vec<String> {
         processes()
@@ -904,7 +982,7 @@ impl UnitOs {
     }
 
     pub(crate) fn not_enforced(&self) -> Vec<Limit> {
-        if self.caps.tasks.is_some() {
+        if self.caps().tasks.is_some() {
             vec![Limit::Tasks]
         } else {
             Vec::new()

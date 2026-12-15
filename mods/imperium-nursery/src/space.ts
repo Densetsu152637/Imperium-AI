@@ -3,7 +3,9 @@
 // the middle of a pet's feet; y is the floor depth, so a larger y is nearer and is drawn in front.
 // Time and randomness are injected, like the arbiter's.
 
+/** A point in the room, in px. */
 export type Pos = { x: number; y: number };
+/** A width and height, in px. */
 export type Size = { width: number; height: number };
 
 /** The space a pet takes around its feet: half its width, the sprite above, the label below, and a margin. */
@@ -14,12 +16,15 @@ export type Bounds = { minX: number; maxX: number; minY: number; maxY: number };
 
 /** Walking speed in px per second while roaming and while playing. */
 export const SPEED = 22;
+/** Walking speed in px per second while playing together. */
 export const PLAY_SPEED = 50;
 /** The least area a pet needs in the room, in px squared. */
 export const AREA_PER_PET = 9_000;
+/** The shortest a room is drawn, in px. */
 export const MIN_ROOM_HEIGHT = 220;
 /** Two pets closer than this (x, y) push each other apart, gently enough that they may overlap; depth counts for less than width. */
 export const SEP_X = 34;
+/** The depth (y) distance under which two pets push each other apart. */
 export const SEP_Y = 14;
 /** How fast overlapping pets move apart, in px per second at full overlap. */
 export const SEP_RATE = 70;
@@ -95,6 +100,7 @@ export function fitMetrics(room: Size, count: number, base: Metrics, min = MIN_S
   return { scale: min, metrics: scaleMetrics(base, min, false) };
 }
 
+/** The scale pets are drawn at so `count` of them fit `room`; see `fitMetrics`. */
 export const fitScale = (room: Size, count: number, base: Metrics, min = MIN_SCALE): number => fitMetrics(room, count, base, min).scale;
 
 /**
@@ -130,6 +136,7 @@ export function boundsOf(room: Size, m: Metrics): Bounds {
   return { minX, maxX, minY, maxY };
 }
 
+/** The point of `b` nearest to `p`. */
 export const clampTo = (b: Bounds, p: Pos): Pos => ({ x: Math.min(b.maxX, Math.max(b.minX, p.x)), y: Math.min(b.maxY, Math.max(b.minY, p.y)) });
 
 /** The height a room of `width` needs for `count` pets: the minimum area each, never below `min`. */
@@ -156,10 +163,13 @@ export function roomHeightFor(count: number, width: number, base: Metrics): numb
 /** Time to stand still before the next walk: 2 to 8 seconds. */
 export const pauseDelay = (rand: () => number): number => 2000 + Math.floor(rand() * 6000);
 
+/** A roaming pet: where it is (x, y), where it walks to (tx, ty), and when it moves on (`nextAt`, ms). */
 export type Roamer = { x: number; y: number; tx: number; ty: number; nextAt: number };
 
+/** A roamer standing at `p` that waits a random pause before its first walk. */
 export const newRoamer = (p: Pos, now: number, rand: () => number): Roamer => ({ x: p.x, y: p.y, tx: p.x, ty: p.y, nextAt: now + pauseDelay(rand) });
 
+/** The straight-line distance between two points, in px. */
 export const distance = (a: Pos, b: Pos): number => Math.hypot(a.x - b.x, a.y - b.y);
 
 /** A spot anywhere in the room at least `minTravel` px from `from` when one turns up in a few tries. */
