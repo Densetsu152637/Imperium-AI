@@ -20,7 +20,7 @@ import { getLayout } from "../../layout/state";
 import { setModelAliases } from "../../models/modelNames";
 import { environmentOf } from "../../panels/NavigationPanels";
 import { loadSettings } from "../../settings/settings";
-import { migrateProjects, sessionOptions } from "../migrateProjects";
+import { migrateProjects, sessionOptions, type MigrationRef } from "../migrateProjects";
 import type { ConnectionSinks } from "./sinks";
 
 /** A restored session: its id and its state rebuilt from the daemon's history. */
@@ -64,7 +64,7 @@ async function restoreSessions(client: DaemonClient): Promise<Restored> {
 export async function loadDaemonState(
   client: DaemonClient,
   sinks: ConnectionSinks,
-  known: { current: Set<string> },
+  knownRef: { current: Set<string> },
   live: () => boolean,
   events: EventBuffer,
 ): Promise<Restored> {
@@ -73,7 +73,7 @@ export async function loadDaemonState(
   const local = await client.call<LocalModelListResult>("models.local");
   setModelAliases(table.models, local.models);
   const restored = await restoreSessions(client);
-  known.current = new Set(restored.map(([id]) => id));
+  knownRef.current = new Set(restored.map(([id]) => id));
   sinks.setSessions(Object.fromEntries(restored));
   sinks.setModelTable(table);
   sinks.setLocalModels(local);
@@ -107,11 +107,12 @@ const environmentToSelect = (selected: string | null, envs: EnvironmentInfo[], r
 };
 
 /** The environments of this daemon, with project folders known from before migrated the first time. */
-export const listEnvironments = (client: DaemonClient, sinks: ConnectionSinks, restored: Restored): Promise<EnvironmentInfo[]> =>
+export const listEnvironments = (client: DaemonClient, sinks: ConnectionSinks, restored: Restored, migrationRef: MigrationRef): Promise<EnvironmentInfo[]> =>
   migrateProjects(
     client,
     restored.map(([, s]) => s.summary.project_dir),
     sinks.folderIconsRef.current,
+    migrationRef,
   );
 
 /** Puts the environments in the window and selects one; asks which of them can start on worktrees. */

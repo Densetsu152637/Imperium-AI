@@ -3,7 +3,7 @@
 
 import { useCallback, useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from "react";
 
-import type { SessionEventParams } from "@imperium/protocol";
+import type { EnvironmentInfo, SessionEventParams } from "@imperium/protocol";
 import { DaemonClient, applyEvent, type DaemonConnection } from "@imperium/client";
 
 import { findDaemon, rememberDevConnection } from "../../daemon/connection";
@@ -55,6 +55,7 @@ export function useConnection(windowSinks: ConnectionSinks, setStatus: Dispatch<
   const { isDetached, modBus } = windowSinks;
   const generation = useRef(0);
   const known = useRef(new Set<string>());
+  const migration = useRef<Promise<EnvironmentInfo[]> | null>(null);
   const current = useRef<DaemonClient | null>(null);
   // Downloads already announced, so repeated progress reports for a finished one stay quiet.
   const announcedDownloads = useRef(new Set<string>());
@@ -85,7 +86,7 @@ export function useConnection(windowSinks: ConnectionSinks, setStatus: Dispatch<
       if (connection) rememberDevConnection(connection);
       const sinks = latest.current;
       const restored = await loadDaemonState(client, sinks, known, live, listen(client, sinks, { known, announcedDownloads }, live, setStatus));
-      const envs = await listEnvironments(client, sinks, restored);
+      const envs = await listEnvironments(client, sinks, restored, migration);
       if (!live()) return;
       showEnvironments(client, sinks, envs, restored, live);
       setStatus({ kind: "connected", client });

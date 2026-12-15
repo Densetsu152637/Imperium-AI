@@ -12,7 +12,8 @@ import { cleanName } from "../sessions/agents";
 /** What the shared session logic takes from the app: models are named by their aliases (modelNames.ts). */
 export const sessionOptions: SessionOptions = { modelName: (model) => modelName(modelAliases(), model) };
 
-let migrating: Promise<EnvironmentInfo[]> | null = null;
+/** The migration under way in a window, shared by its connections so a double mount migrates once. */
+export type MigrationRef = { current: Promise<EnvironmentInfo[]> | null };
 
 /** Makes `folder` an environment unless one of `envs` already has it; a folder the daemon refuses is left behind. */
 async function adoptFolder(client: DaemonClient, envs: EnvironmentInfo[], folder: string, icons: ProjectIcons): Promise<EnvironmentInfo[]> {
@@ -38,11 +39,11 @@ async function adoptFolder(client: DaemonClient, envs: EnvironmentInfo[], folder
  * Lists the environments. The first time, each project folder known from before environments
  * (opened here, or used by a session) becomes an environment of its own, keeping its icon.
  */
-export function migrateProjects(client: DaemonClient, sessionFolders: string[], icons: ProjectIcons): Promise<EnvironmentInfo[]> {
+export function migrateProjects(client: DaemonClient, sessionFolders: string[], icons: ProjectIcons, migrationRef: MigrationRef): Promise<EnvironmentInfo[]> {
   const list = async () => (await client.call<EnvironmentListResult>("environments.list")).environments;
   if (getLayout().environmentsMigrated) return list();
   // React's development double-mount connects twice; migrate once.
-  migrating ??= (async () => {
+  migrationRef.current ??= (async () => {
     const listed = await list();
     const layout = getLayout();
     const folders = [...layout.folders, ...(layout.project ? [layout.project] : []), ...sessionFolders];
@@ -54,7 +55,7 @@ export function migrateProjects(client: DaemonClient, sessionFolders: string[], 
     updateLayout({ environmentsMigrated: true });
     return envs;
   })().finally(() => {
-    migrating = null;
+    migrationRef.current = null;
   });
-  return migrating;
+  return migrationRef.current;
 }
