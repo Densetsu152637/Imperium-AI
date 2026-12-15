@@ -2295,29 +2295,39 @@ impl Supervisor {
         draft: Option<&Draft>,
         placement: &Placement,
     ) -> u32 {
-        // The draft's context follows the pool: its KV cache grows with it, the rest does not.
-        let per_token = model
+        let has_per_token = model
             .info
             .kv_bytes_per_token_kv(
                 planner::cache_element_bytes(&launch.cache_type_k),
                 planner::cache_element_bytes(&launch.cache_type_v),
             )
-            .map(|per_token| per_token + draft.map_or(0, Draft::kv_bytes_per_token));
-        // The overhead as planned, calibrated or not.
-        let cpu = self.cpu_slots(&model.id).is_some();
-        let overhead = Footprint::of(model, launch)
-            .calibrated(self.memory_factor(&model.id, cpu))
-            .overhead_bytes;
-        let weights = model.size_bytes + overhead + draft.map_or(0, Draft::fixed_bytes);
-        match per_token {
-            Some(per_token) if per_token > 0 => {
-                let kv = placement.required_bytes.saturating_sub(weights);
-                u32::try_from(kv / per_token)
-                    .unwrap_or(u32::MAX)
-                    .min(launch.pool_tokens)
-            }
-            _ => launch.pool_tokens,
+            .is_some_and(|per_token| per_token > 0);
+        if !has_per_token {
+            return launch.pool_tokens;
         }
+        // The largest pool whose whole footprint (the overhead grows with the pool too) is what
+        // `placement` was made for: the placer cut the pool until it fitted. Never below the
+        // working pool the placer keeps, so a model is never offered with no context.
+        let cpu = self.cpu_slots(&model.id).is_some();
+        let factor = self.memory_factor(&model.id, cpu);
+        let floor = launch
+            .pool_tokens
+            .min(context::MIN_WORKING_CONTEXT.min(launch.context))
+            .max(1);
+        context::largest_fitting(floor, launch.pool_tokens, |tokens| {
+            drafted_footprint(
+                model,
+                &ModelLaunch {
+                    pool_tokens: tokens,
+                    ..launch.clone()
+                },
+                draft,
+                cpu,
+                factor,
+            )
+            .required_bytes()
+                <= placement.required_bytes
+        })
     }
 
     /// What `model` needs and where it would go on an empty machine when started with `launch`.
@@ -6328,6 +6338,32 @@ mod tests {
             .into_iter()
             .find(|m| m.id == "main")
             .unwrap()
+    }
+
+    #[test]
+    fn a_pool_cut_to_fit_is_never_reported_as_no_context() {
+        // A pool far larger than the GPU holds (as for a two-slot model with a 262144-token
+        // pool): the placer cuts it, and the estimate must give back the tokens that fit, not
+        // zero because the overhead of the whole pool was taken off the cut one.
+        let mut llama = settings();
+        llama.context = 131_072.into();
+        llama.pool_tokens = Some(262_144);
+        llama.slots = Some(2);
+        llama.cache_type = "q8_0".into();
+        let supervisor = plain_supervisor(&big_machine(), vec![model("main", 6)]);
+        let supervisor = Supervisor::start(
+            supervisor.models(),
+            llama,
+            Runtimes::default(),
+            &big_machine(),
+            Arc::new(FakeLauncher::default()),
+        );
+        let main = the_main(&supervisor);
+        let (_, pool) = supervisor.estimate(&main).expect("the model fits");
+        assert!(
+            (context::MIN_WORKING_CONTEXT..262_144).contains(&pool),
+            "pool {pool}"
+        );
     }
 
     #[test]

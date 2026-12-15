@@ -46,7 +46,7 @@ win32job = "2.1.0"
 # Test helpers for the process-wide lists the daemon registers (`forget_daemon_paths`), and the
 # confinement probe binary. Enabled only by this crate's own dev-dependency below; no production
 # build turns it on.
-test-support = []
+test-support = ["imperium-ipc/test-support"]
 # Barriers the file locks' tests park code at (`file_locks::hooks`). Enabled only by dev-dependencies.
 test-hooks = []
 
