@@ -1438,7 +1438,9 @@ impl imperium_engine::ratio::SubagentHarnesses for SubagentRegistry {
         let mut settings = self.settings.clone();
         let mut notices = Vec::new();
         let resolved = match by {
-            HarnessNamer::Model => resolve_offered(name, &self.offered, &self.config_dir)?,
+            HarnessNamer::Model => {
+                resolve_offered(name, &self.offered, &self.config_dir, &Sources::none())?
+            }
             HarnessNamer::AgentFile {
                 origin,
                 settings: own,
@@ -1447,12 +1449,13 @@ impl imperium_engine::ratio::SubagentHarnesses for SubagentRegistry {
                 let resolved = if trusted {
                     resolve(name, &self.config_dir)?
                 } else {
-                    resolve_offered(name, &self.offered, &self.config_dir).map_err(|error| {
-                        format!(
-                            "a {origin} agent file may name only a package harness.offered \
+                    resolve_offered(name, &self.offered, &self.config_dir, &Sources::none())
+                        .map_err(|error| {
+                            format!(
+                                "a {origin} agent file may name only a package harness.offered \
                              lists: {error}"
-                        )
-                    })?
+                            )
+                        })?
                 };
                 if !own.is_empty() {
                     if trusted {
