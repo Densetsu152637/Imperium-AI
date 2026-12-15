@@ -1250,6 +1250,11 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": "github.autofix.push", "value": "auto"}),
             ),
+            // The escalation binding: which profile takes over a rejected task.
+            (
+                ConfigSet::NAME,
+                json!({"key": "escalation.profile", "value": "consul"}),
+            ),
             // Caps on every process Imperium starts: a raised cap, the mode and the watchdog.
             (
                 ConfigSet::NAME,
@@ -1908,6 +1913,71 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
         assert!(connection.state.devices().list().is_empty(), "{who}");
         assert!(!crate::openai::status(&connection.state).enabled, "{who}");
+    }
+
+    /// Binding, changing or unbinding escalation (`escalation.*`, set or unset with a null value)
+    /// is the user's own call: a paired phone (even one whose scopes name `config.set`), a token
+    /// holder that is not the user (a mod's page, a forwarded client, loopback TCP) and a process
+    /// an agent ran are refused, and nothing is written. (A daemon in server mode cannot tell
+    /// callers apart and leaves every widening setting to its token holders.)
+    #[tokio::test]
+    async fn escalation_is_bound_only_by_the_users_own_process() {
+        let calls = [
+            ("escalation.profile", json!("consul")),
+            ("escalation.profile", json!(null)),
+            ("escalation.kinds", json!(["tool_failed"])),
+            ("escalation.threshold", json!(1)),
+            ("escalation", json!({"profile": "consul"})),
+        ];
+        let check = |connection: &mut Connection, who: &'static str| {
+            let file = connection.state.paths().user_config_file();
+            let before = std::fs::read_to_string(&file).ok();
+            let codes: Vec<Option<i32>> = (10..)
+                .zip(calls.iter())
+                .map(|(id, (key, value))| {
+                    let handled = connection.handle_text(&request(
+                        id,
+                        ConfigSet::NAME,
+                        json!({"key": key, "value": value}),
+                    ));
+                    error_code(&handled)
+                })
+                .collect();
+            assert!(
+                codes
+                    .iter()
+                    .all(|code| matches!(code, Some(codes::FORBIDDEN | codes::USER_ONLY_SETTING))),
+                "{who}: {codes:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
+        };
+        // A token holder that is not the user's own process (a mod's page, loopback TCP).
+        let mut token_holder = handshaken();
+        check(&mut token_holder, "token holder");
+        // A paired phone whose scopes name config.set.
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut phone = Connection::restricted(state, vec![Handshake::NAME, ConfigSet::NAME]);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        check(&mut phone, "paired device");
+        // The user's own process binds it and the daemon applies it.
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let bound = user.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"key": "escalation.profile", "value": "consul"}),
+        ));
+        assert_eq!(error_code(&bound), None, "{:?}", bound.response);
+        let written = std::fs::read_to_string(user.state.paths().user_config_file()).unwrap();
+        assert!(
+            written.contains("profile") && written.contains("consul"),
+            "{written}"
+        );
     }
 
     /// Pairing a phone, unpairing one, listing them, and the OpenAI-compatible API's settings and

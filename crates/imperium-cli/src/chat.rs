@@ -29,7 +29,8 @@ use imperium_protocol::session::{
 };
 use tokio::sync::mpsc;
 
-use crate::{block_on, connect, thinking};
+use crate::rpc::{block_on, connect};
+use crate::thinking;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -1247,6 +1248,8 @@ impl Chat {
             SessionEvent::ModelChanged { .. }
             | SessionEvent::ContextCompacted { .. }
             | SessionEvent::QueueChanged { .. } => {}
+            // Escalation's ledger; a client view of it is a later node.
+            SessionEvent::AgentRejected { .. } => {}
         }
     }
 
