@@ -277,6 +277,103 @@ pub fn use_server(path: Option<std::path::PathBuf>, build: Option<String>) -> an
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * MIB;
 
+/// Prints the GPUs and the RAM the daemon sees.
+fn print_hardware(hardware: Option<&imperium_protocol::methods::HardwareInfo>) {
+    let Some(hardware) = hardware else {
+        return;
+    };
+    for gpu in &hardware.gpus {
+        println!(
+            "GPU  {} ({}): {:.1} of {:.1} GiB free",
+            gpu.name,
+            gpu.vendor,
+            gpu.vram_free_bytes as f64 / GIB,
+            gpu.vram_total_bytes as f64 / GIB
+        );
+    }
+    println!(
+        "RAM  {:.1} of {:.1} GiB available, {} cores{}{}",
+        hardware.ram_available_bytes as f64 / GIB,
+        hardware.ram_total_bytes as f64 / GIB,
+        hardware.cpu_cores,
+        if hardware.unified_memory {
+            ", unified memory"
+        } else {
+            ""
+        },
+        if hardware.overridden {
+            " (from [hardware] settings)"
+        } else {
+            ""
+        },
+    );
+}
+
+/// Prints one model row of `imperium models`.
+fn print_model(listing: &LocalModelListResult, model: &imperium_protocol::methods::LocalModelRow) {
+    let state = if model.loaded {
+        let queue = match model.queued {
+            0 => String::new(),
+            queued => format!(", {queued} waiting"),
+        };
+        format!(
+            "loaded, {}/{} slots busy{queue}",
+            model.slots_in_use, model.slots
+        )
+    } else {
+        match model.placement.as_str() {
+            "cpu" if model.cpu_lane => "CPU lane (pinned to RAM)".into(),
+            "partial" => format!(
+                "fits partially ({} GPU layers)",
+                model.gpu_layers.unwrap_or(0)
+            ),
+            "none" => "does not fit".into(),
+            placement => format!("fits on {placement}"),
+        }
+    };
+    let state = match &model.problem {
+        Some(problem) => format!("cannot run here: {problem}"),
+        None => state,
+    };
+    let default = listing
+        .default_model
+        .as_deref()
+        .is_some_and(|spec| spec == format!("{}:{}", model.runtime, model.id));
+    let speed = model
+        .tokens_per_s
+        .map_or_else(String::new, |rate| format!(", {rate:.1} tok/s"));
+    let state = if model.enabled {
+        state
+    } else if listing.local_enabled {
+        format!("off (switched off); {state}")
+    } else {
+        format!("off (local models are off); {state}")
+    };
+    println!(
+        "{:<40} {:>8} {:>7.1} GiB  needs {:>6.1} GiB  {}{}",
+        format!("{}:{}", model.runtime, model.id),
+        model.quantization.as_deref().unwrap_or("?"),
+        model.size_bytes as f64 / GIB,
+        model.required_bytes as f64 / GIB,
+        state,
+        speed
+    );
+    if let Some(alias) = &model.alias {
+        println!("    \"{alias}\"");
+    }
+    if let Some(repo) = &model.repo {
+        println!(
+            "    {repo}{}{}",
+            if model.mmproj.is_some() {
+                " · vision"
+            } else {
+                ""
+            },
+            if default { " · default" } else { "" }
+        );
+    }
+}
+
 pub fn list() -> anyhow::Result<()> {
     block_on(async {
         let (mut client, _) = connect().await?;
@@ -290,33 +387,7 @@ pub fn list() -> anyhow::Result<()> {
             println!("or download one with `imperium models pull <owner/name>`.");
             return Ok(());
         }
-        if let Some(hardware) = &listing.hardware {
-            for gpu in &hardware.gpus {
-                println!(
-                    "GPU  {} ({}): {:.1} of {:.1} GiB free",
-                    gpu.name,
-                    gpu.vendor,
-                    gpu.vram_free_bytes as f64 / GIB,
-                    gpu.vram_total_bytes as f64 / GIB
-                );
-            }
-            println!(
-                "RAM  {:.1} of {:.1} GiB available, {} cores{}{}",
-                hardware.ram_available_bytes as f64 / GIB,
-                hardware.ram_total_bytes as f64 / GIB,
-                hardware.cpu_cores,
-                if hardware.unified_memory {
-                    ", unified memory"
-                } else {
-                    ""
-                },
-                if hardware.overridden {
-                    " (from [hardware] settings)"
-                } else {
-                    ""
-                },
-            );
-        }
+        print_hardware(listing.hardware.as_ref());
         if let Some(runtime) = &listing.runtime {
             println!(
                 "llama.cpp {} ({}): {}",
@@ -336,67 +407,7 @@ pub fn list() -> anyhow::Result<()> {
             println!("No GGUF models in {}", listing.folders.join(", "));
         }
         for model in &listing.models {
-            let state = if model.loaded {
-                let queue = match model.queued {
-                    0 => String::new(),
-                    queued => format!(", {queued} waiting"),
-                };
-                format!(
-                    "loaded, {}/{} slots busy{queue}",
-                    model.slots_in_use, model.slots
-                )
-            } else {
-                match model.placement.as_str() {
-                    "cpu" if model.cpu_lane => "CPU lane (pinned to RAM)".into(),
-                    "partial" => format!(
-                        "fits partially ({} GPU layers)",
-                        model.gpu_layers.unwrap_or(0)
-                    ),
-                    "none" => "does not fit".into(),
-                    placement => format!("fits on {placement}"),
-                }
-            };
-            let state = match &model.problem {
-                Some(problem) => format!("cannot run here: {problem}"),
-                None => state,
-            };
-            let default = listing
-                .default_model
-                .as_deref()
-                .is_some_and(|spec| spec == format!("{}:{}", model.runtime, model.id));
-            let speed = model
-                .tokens_per_s
-                .map_or_else(String::new, |rate| format!(", {rate:.1} tok/s"));
-            let state = if model.enabled {
-                state
-            } else if listing.local_enabled {
-                format!("off (switched off); {state}")
-            } else {
-                format!("off (local models are off); {state}")
-            };
-            println!(
-                "{:<40} {:>8} {:>7.1} GiB  needs {:>6.1} GiB  {}{}",
-                format!("{}:{}", model.runtime, model.id),
-                model.quantization.as_deref().unwrap_or("?"),
-                model.size_bytes as f64 / GIB,
-                model.required_bytes as f64 / GIB,
-                state,
-                speed
-            );
-            if let Some(alias) = &model.alias {
-                println!("    \"{alias}\"");
-            }
-            if let Some(repo) = &model.repo {
-                println!(
-                    "    {repo}{}{}",
-                    if model.mmproj.is_some() {
-                        " · vision"
-                    } else {
-                        ""
-                    },
-                    if default { " · default" } else { "" }
-                );
-            }
+            print_model(&listing, model);
         }
         for skipped in &listing.skipped {
             println!("skipped {}: {}", skipped.path, skipped.reason);
