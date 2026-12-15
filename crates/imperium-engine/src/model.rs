@@ -2511,7 +2511,7 @@ tier = "basic"
                 &self.routing,
                 &fallback(),
                 request,
-                self.floor,
+                self.floor.max(self.tier),
                 local,
             );
             format!(
@@ -2607,7 +2607,10 @@ tier = "basic"
         let i = by(&mut cases, "builtin-off");
         cases[i].routing.builtin_rules = false;
         let i = by(&mut cases, "lane-idle");
-        cases[i].local = Some(lane_local());
+        cases[i].local = Some(ScoredLocal(vec![
+            ("small", Availability::Fits, 0, 0, None),
+            ("large", Availability::Loaded, 0, 0, None),
+        ]));
         let i = by(&mut cases, "lane-backed-up");
         cases[i].routing.max_queue_wait_s = 100;
         cases[i].local = Some(lane_local());
@@ -2623,19 +2626,28 @@ tier = "basic"
         let i = by(&mut cases, "queue-skip");
         cases[i].routing.max_queue_wait_s = 10;
         cases[i].local = Some(lane_local());
+        let slow = || {
+            ScoredLocal(vec![
+                ("small", Availability::Fits, 0, 0, Some(1.0)),
+                ("large", Availability::Loaded, 0, 0, Some(1.0)),
+            ])
+        };
         let i = by(&mut cases, "location-all-backed-up");
         cases[i].routing.max_queue_wait_s = 10;
         cases[i].location = Some(Location::Local);
         cases[i].deadline_s = Some(5);
-        cases[i].local = Some(lane_local());
+        cases[i].local = Some(ScoredLocal(vec![
+            ("small", Availability::Fits, 0, 20, Some(1000.0)),
+            ("large", Availability::Loaded, 0, 300, Some(1000.0)),
+        ]));
         let i = by(&mut cases, "location-deadline-unmeetable");
         cases[i].location = Some(Location::Local);
         cases[i].deadline_s = Some(5);
-        cases[i].local = Some(lane_local());
+        cases[i].local = Some(slow());
         let i = by(&mut cases, "deadline-moves-to-hosted");
         cases[i].routing.prefer = Preference::Local;
         cases[i].deadline_s = Some(5);
-        cases[i].local = Some(lane_local());
+        cases[i].local = Some(slow());
         let i = by(&mut cases, "cost-score-tie");
         cases[i].routing.cost_score = true;
         cases[i].local = Some(ScoredLocal(vec![
@@ -2654,7 +2666,33 @@ tier = "basic"
         assert_eq!(got, CHARACTERISATION_GOLDEN, "{got:#?}");
     }
 
-    const CHARACTERISATION_GOLDEN: &[&str] = &[];
+    const CHARACTERISATION_GOLDEN: &[&str] = &[
+        "plain: local fell_back=false notes=[]",
+        "strong: big fell_back=false notes=[]",
+        "cloud-preferred: mid fell_back=false notes=[]",
+        "named: big fell_back=false notes=[]",
+        "named-local-without-runtime: mid fell_back=false notes=[]",
+        "local-strong: session fell_back=true notes=[]",
+        "floor-above-request-tier: big fell_back=false notes=[]",
+        "rule-use-models: mid fell_back=false notes=[]",
+        "rule-tier-and-location: mid fell_back=false notes=[]",
+        "builtin-menial: local fell_back=false notes=[]",
+        "builtin-hard: frontier fell_back=false notes=[]",
+        "builtin-off: local fell_back=false notes=[]",
+        "lane-idle: large fell_back=false notes=[critique tasks prefer the CPU lane: sent to large]",
+        "lane-backed-up: small fell_back=false notes=[no CPU-lane row can take the critique task now, so it was routed by tier]",
+        "knowledge-emperor: big fell_back=false notes=[knowledge agents prefer big: the task was sent to it]",
+        "knowledge-missing-model: local fell_back=false notes=[routing.knowledge_model nowhere is not available (turned off, missing from the model folders, or not in the model table), so the knowledge task was routed normally]",
+        "knowledge-model-too-low: session fell_back=true notes=[routing.knowledge_model big cannot take the knowledge task now (queue, tier or location), so it was routed normally]",
+        "vision: mid fell_back=false notes=[routing skipped local (it reads no images (its row lacks the tag `vision`)); big (it reads no images (its row lacks the tag `vision`))]",
+        "no-tools: local fell_back=false notes=[]",
+        "long-context: session fell_back=true notes=[routing skipped mid (its context window of 1000 tokens is under 5000); local (its context window is unknown, and 5000 tokens are needed); big (its context window is unknown, and 5000 tokens are needed)]",
+        "queue-skip: small fell_back=false notes=[routing skipped large (its expected queue wait of 300 s is over the 10 s limit (routing.max_queue_wait_s))]",
+        "location-all-backed-up: large fell_back=false notes=[no model in the task's location could meet its 5 s deadline, so the deadline was not applied | every model in the task's location was backed up, so the queue limit was not applied]",
+        "location-deadline-unmeetable: large fell_back=false notes=[no model in the task's location could meet its 5 s deadline, so the deadline was not applied]",
+        "deadline-moves-to-hosted: mid fell_back=false notes=[routing skipped small (it would start after 0 s and run about 2000 s, past the task's 5 s deadline); large (it would start after 0 s and run about 2000 s, past the task's 5 s deadline) | the deadline moved this task to a paid hosted model: mid]",
+        "cost-score-tie: small fell_back=false notes=[]",
+    ];
 }
 
 #[cfg(test)]
