@@ -228,7 +228,7 @@ impl Browser {
 
     /// Sends a CDP command to the active tab and waits for its result, skipping events in
     /// between.
-    async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(super) async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.call_within(LOAD_TIMEOUT, method, params).await
     }
 
@@ -245,7 +245,7 @@ impl Browser {
     }
 
     /// Evaluates a JavaScript expression and returns its value.
-    async fn evaluate(&mut self, expression: &str) -> Result<Value, String> {
+    pub(super) async fn evaluate(&mut self, expression: &str) -> Result<Value, String> {
         self.evaluate_as(expression, false).await
     }
 
@@ -335,7 +335,7 @@ impl Browser {
 
     /// Waits until the active page has loaded. A page that is between documents (a world that
     /// cannot be made yet) is waited for too, within the limit.
-    async fn wait_until_loaded(&mut self) -> Result<(), String> {
+    pub(super) async fn wait_until_loaded(&mut self) -> Result<(), String> {
         let deadline = Instant::now() + LOAD_TIMEOUT;
         while Instant::now() < deadline {
             match self.evaluate("document.readyState").await {
@@ -416,6 +416,23 @@ impl Browser {
         }
         self.navigate(url).await?;
         self.wait_until_loaded().await
+    }
+
+    /// Opens a tab (which becomes the active one), on `url` if given, and waits for it to load.
+    pub(crate) async fn new_tab(&mut self, url: Option<&str>) -> Result<(), String> {
+        if let Some(url) = url
+            && !(url.starts_with("http://") || url.starts_with("https://"))
+        {
+            return Err(format!("{url} is not an http or https URL"));
+        }
+        // Pages that opened tabs of their own count towards the limit.
+        self.sync_tabs().await?;
+        self.create_tab().await?;
+        if let Some(url) = url {
+            self.navigate(url).await?;
+            self.wait_until_loaded().await?;
+        }
+        Ok(())
     }
 
     async fn navigate(&mut self, url: &str) -> Result<(), String> {
@@ -929,7 +946,7 @@ impl Browser {
 
     /// Which document the active tab shows: its main frame's loader id, which the browser
     /// gives each navigation (a new site's process included), and no page script can set.
-    async fn loader(&mut self) -> Result<String, String> {
+    pub(super) async fn loader(&mut self) -> Result<String, String> {
         let tree = self.call("Page.getFrameTree", json!({})).await?;
         tree["frameTree"]["frame"]["loaderId"]
             .as_str()
@@ -1005,8 +1022,17 @@ impl Browser {
             .map(|document| page_model::assigned_slots(&document))
     }
 
+    /// The role and name the active tab's last read gave a ref, for the approval of an action
+    /// on it.
+    pub(crate) fn ref_label(&self, reference: &str) -> Option<String> {
+        self.refs
+            .get(&self.active)?
+            .label_of(reference)
+            .map(str::to_string)
+    }
+
     /// The refs the active tab has given out.
-    fn refs_mut(&mut self) -> &mut RefMap {
+    pub(super) fn refs_mut(&mut self) -> &mut RefMap {
         let live: Vec<u32> = self.tabs.iter().map(|tab| tab.label).collect();
         self.refs.retain(|label, _| live.contains(label));
         self.refs.entry(self.active).or_default()
@@ -1151,7 +1177,9 @@ impl Browser {
         }
     }
 
-    /// Clicks the first element matching a CSS selector.
+    /// Test fixtures' shortcut (the tools take refs and coordinates): clicks the first element
+    /// matching a CSS selector.
+    #[cfg(test)]
     pub async fn click(&mut self, selector: &str) -> Result<String, String> {
         let selector = serde_json::to_string(selector).map_err(|error| error.to_string())?;
         let outcome = self
@@ -1171,8 +1199,10 @@ impl Browser {
         Ok(outcome)
     }
 
-    /// Types into the first element matching a CSS selector, optionally submitting its form.
-    pub async fn type_text(
+    /// Test fixtures' shortcut: types into the first element matching a CSS selector,
+    /// optionally submitting its form.
+    #[cfg(test)]
+    pub async fn type_into(
         &mut self,
         selector: &str,
         text: &str,
@@ -1213,52 +1243,22 @@ impl Browser {
                     .filter(|url| !url.trim().is_empty())
                     .map(http_url)
                     .transpose()?;
-                self.sync_tabs().await?;
-                self.create_tab().await?;
-                if let Some(url) = url {
-                    self.navigate(&url).await?;
-                }
+                self.new_tab(url.as_deref()).await?;
             }
             BrowserAction::SwitchTab { tab } => self.switch_tab(tab).await?,
             BrowserAction::CloseTab { tab } => self.close_tab(tab).await?,
-            BrowserAction::Back => self.go_in_history(-1).await?,
-            BrowserAction::Forward => self.go_in_history(1).await?,
+            BrowserAction::Back => {
+                self.go_in_history(-1).await?;
+            }
+            BrowserAction::Forward => {
+                self.go_in_history(1).await?;
+            }
             BrowserAction::Reload => {
                 self.call("Page.reload", json!({})).await?;
             }
-            BrowserAction::Click { x, y } => {
-                let size = self
-                    .evaluate("JSON.stringify([innerWidth, innerHeight])")
-                    .await?;
-                let [width, height]: [f64; 2] =
-                    serde_json::from_str(size.as_str().unwrap_or("[0,0]"))
-                        .map_err(|error| error.to_string())?;
-                let (x, y) = (x.clamp(0.0, 1.0) * width, y.clamp(0.0, 1.0) * height);
-                for kind in ["mousePressed", "mouseReleased"] {
-                    self.call(
-                        "Input.dispatchMouseEvent",
-                        json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}),
-                    )
-                    .await?;
-                }
-            }
-            BrowserAction::Type { text } => {
-                self.call("Input.insertText", json!({"text": text})).await?;
-            }
-            BrowserAction::Key { key } => {
-                let (code, virtual_key, text) = key_parts(key)
-                    .ok_or_else(|| format!("{key} is not a key the browser can press"))?;
-                for kind in ["keyDown", "keyUp"] {
-                    let mut params = json!({
-                        "type": kind, "key": key, "code": code,
-                        "windowsVirtualKeyCode": virtual_key,
-                    });
-                    if kind == "keyDown" && !text.is_empty() {
-                        params["text"] = json!(text);
-                    }
-                    self.call("Input.dispatchKeyEvent", params).await?;
-                }
-            }
+            BrowserAction::Click { x, y } => self.click_fraction(*x, *y).await?,
+            BrowserAction::Type { text } => self.type_text(text).await?,
+            BrowserAction::Key { key } => self.press_keys(key, 1).await?,
             BrowserAction::Scroll { dy } => {
                 let dy = if dy.is_finite() { *dy } else { 0.0 };
                 self.evaluate(&format!("window.scrollBy(0, {dy})")).await?;
@@ -1269,19 +1269,21 @@ impl Browser {
         self.wait_until_loaded().await
     }
 
-    /// Moves `step` entries through the page's history; a page at the end of it stays put.
-    async fn go_in_history(&mut self, step: i64) -> Result<(), String> {
+    /// Moves `step` entries through the page's history; false (and nothing done) for a page at
+    /// the end of it.
+    pub(super) async fn go_in_history(&mut self, step: i64) -> Result<bool, String> {
         let history = self.call("Page.getNavigationHistory", json!({})).await?;
         let current = history["currentIndex"].as_i64().unwrap_or(0);
         let entry = history["entries"]
             .as_array()
             .and_then(|entries| entries.get(usize::try_from(current + step).ok()?))
             .and_then(|entry| entry["id"].as_i64());
-        if let Some(id) = entry {
-            self.call("Page.navigateToHistoryEntry", json!({"entryId": id}))
-                .await?;
-        }
-        Ok(())
+        let Some(id) = entry else {
+            return Ok(false);
+        };
+        self.call("Page.navigateToHistoryEntry", json!({"entryId": id}))
+            .await?;
+        Ok(true)
     }
 }
 
@@ -1335,26 +1337,6 @@ fn http_url(url: &str) -> Result<String, String> {
         Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => Ok(parsed.to_string()),
         _ => Err(format!("{url} is not an http or https URL")),
     }
-}
-
-/// The DOM `code`, Windows virtual key code, and typed text of the keys a user can press.
-fn key_parts(key: &str) -> Option<(&'static str, u32, &'static str)> {
-    Some(match key {
-        "Enter" => ("Enter", 13, "\r"),
-        "Tab" => ("Tab", 9, ""),
-        "Backspace" => ("Backspace", 8, ""),
-        "Delete" => ("Delete", 46, ""),
-        "Escape" => ("Escape", 27, ""),
-        "ArrowUp" => ("ArrowUp", 38, ""),
-        "ArrowDown" => ("ArrowDown", 40, ""),
-        "ArrowLeft" => ("ArrowLeft", 37, ""),
-        "ArrowRight" => ("ArrowRight", 39, ""),
-        "Home" => ("Home", 36, ""),
-        "End" => ("End", 35, ""),
-        "PageUp" => ("PageUp", 33, ""),
-        "PageDown" => ("PageDown", 34, ""),
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
@@ -1625,7 +1607,7 @@ mod tests {
         assert!(text.contains("0 clicks"), "{text}");
         browser.click("#add").await.unwrap();
         assert!(browser.read().await.unwrap().contains("1 click"));
-        browser.type_text("#name", "Ada", false).await.unwrap();
+        browser.type_into("#name", "Ada", false).await.unwrap();
         let view = browser.view().await.unwrap();
         assert_eq!(view.title, "Hello Ada");
         assert!(view.screenshot.len() > 100);

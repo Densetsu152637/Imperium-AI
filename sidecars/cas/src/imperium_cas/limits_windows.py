@@ -21,9 +21,9 @@ armed when the worker reports ready: CPU used so far + the CPU limit, and commit
 + the memory limit, the same baseline as Linux. Arming only lowers the limits.
 
 This is the front creating processes, which production rejects (inside the
-AppContainer the front cannot start processes, and the broker, not built yet, owns the jobs).
+AppContainer the front cannot start processes, and the broker owns the jobs).
 It is used by the tests on Windows, so every test worker there runs limited, and by a front
-started with `IMPERIUM_CAS_WINDOWS_JOBS=1` until the broker exists.
+started with `IMPERIUM_CAS_WINDOWS_JOBS=1` outside the launcher.
 """
 
 import ctypes
