@@ -159,7 +159,7 @@ def start_daemon() -> subprocess.Popen:
     raise Failed("the daemon wrote no endpoint with a local socket")
 
 
-def plugin_list(environment: Optional[str] = None) -> Dict[str, Tuple[str, str]]:
+def plugin_list(environment: Optional[str] = None) -> Dict[str, Tuple[str, Optional[str]]]:
     """`imperium plugin list` (for an environment, when given) as {name: (state, approval)}."""
     listed = {}
     current = None
