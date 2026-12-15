@@ -163,6 +163,23 @@ impl Drop for Charge {
 /// How the one attempt at a call ended.
 type Attempted = Ended<Result<SeamCompletion, ModelError>>;
 
+/// Why a call got no ticket.
+enum NotOpened {
+    Cancelled,
+    Deadline,
+    Closed(CallError),
+}
+
+impl NotOpened {
+    fn into_ended(self) -> Attempted {
+        match self {
+            NotOpened::Cancelled => Ended::Cancelled,
+            NotOpened::Deadline => Ended::Deadline,
+            NotOpened::Closed(error) => Ended::Closed(error),
+        }
+    }
+}
+
 /// What a call remembers across its attempts.
 #[derive(Default)]
 struct CallState {
@@ -187,13 +204,13 @@ async fn open_for(
     cx: &EffectCtx,
     req: &StreamRequest,
     state: &mut CallState,
-) -> Result<Opened, Attempted> {
+) -> Result<Opened, NotOpened> {
     let calls = &req.entry.calls;
     let held = match calls.holders.as_ref().filter(|_| req.entry.model.local) {
         Some(holders) => tokio::select! {
             held = holders.take(req.route) => Some(held),
-            () = cx.cancel.cancelled() => return Err(Ended::Cancelled),
-            () = sleep_until(cx.deadline) => return Err(Ended::Deadline),
+            () = cx.cancel.cancelled() => return Err(NotOpened::Cancelled),
+            () = sleep_until(cx.deadline) => return Err(NotOpened::Deadline),
         },
         None => None,
     };
@@ -218,7 +235,7 @@ async fn open_ticket(
     req: &StreamRequest,
     holder: &str,
     uncapped: bool,
-) -> Result<CallTicket, Attempted> {
+) -> Result<CallTicket, NotOpened> {
     let calls = &req.entry.calls;
     let spec = CallSpec {
         model: &req.entry.model,
@@ -229,9 +246,9 @@ async fn open_ticket(
         agent: &calls.agent,
     };
     tokio::select! {
-        opened = calls.runtime.open(spec, &*calls.emit) => opened.map_err(Ended::Closed),
-        () = cx.cancel.cancelled() => Err(Ended::Cancelled),
-        () = sleep_until(cx.deadline) => Err(Ended::Deadline),
+        opened = calls.runtime.open(spec, &*calls.emit) => opened.map_err(NotOpened::Closed),
+        () = cx.cancel.cancelled() => Err(NotOpened::Cancelled),
+        () = sleep_until(cx.deadline) => Err(NotOpened::Deadline),
     }
 }
 
@@ -270,7 +287,7 @@ async fn attempt(
     state.cut = false;
     let (_held, ticket) = match open_for(cx, req, state).await {
         Ok(opened) => opened,
-        Err(ended) => return ended,
+        Err(not_opened) => return not_opened.into_ended(),
     };
     charged.queue_wait = ticket.queue_wait();
     let over = Arc::new(tokio::sync::Notify::new());
