@@ -630,6 +630,58 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
     let _ = tx.send(item);
 }
 
+/// The last item of a call whose reply came back: its text (when the client gave it whole),
+/// its extras and its usage, charged.
+fn settle_reply(
+    sent: SeamCompletion,
+    mut charged: Charge,
+    req: &StreamRequest,
+    counts: &Counts,
+    tx: &mpsc::UnboundedSender<StreamItem>,
+) -> StreamItem {
+    let labels = req.labels;
+    {
+        let mut extras = req.extras.lock().unwrap_or_else(PoisonError::into_inner);
+        extras.tokens = sent.logprobs;
+        extras.enforced = sent.enforced;
+        extras.tool_calls.clone_from(&sent.completion.tool_calls);
+    }
+    let completion = sent.completion;
+    // A client that does not stream gives the whole reply at the end.
+    if counts.deltas.load(Ordering::SeqCst) == 0 && !completion.text.is_empty() {
+        if counts.take(&completion.text) {
+            let _ = tx.send(StreamItem::Delta(Labelled::new(
+                completion.text.clone(),
+                labels,
+            )));
+        } else {
+            let usage = charged.estimate();
+            charged.charge(&usage);
+            return over_bound(usage);
+        }
+    }
+    let usage = match completion.usage {
+        Some(u) => {
+            charged.reported = Some(u);
+            Usage {
+                input_tokens: u.prompt_tokens,
+                output_tokens: u.completion_tokens,
+                cost: cost_of(&req.entry.card, u.prompt_tokens, u.completion_tokens),
+            }
+        }
+        None => charged.estimate(),
+    };
+    charged.charge(&usage);
+    let finish = if !completion.tool_calls.is_empty() {
+        Finish::ToolCalls
+    } else if completion.finish_reason.as_deref() == Some("length") {
+        Finish::MaxTokens
+    } else {
+        Finish::Done
+    };
+    StreamItem::End(StreamEnd { usage, finish })
+}
+
 /// The stream's last item for how the call ended, charging its usage.
 fn settle(
     ended: Attempted,
@@ -638,55 +690,13 @@ fn settle(
     counts: &Counts,
     tx: &mpsc::UnboundedSender<StreamItem>,
 ) -> StreamItem {
-    let labels = req.labels;
     // A reply that passed a bound fails whichever way the request's future ended.
     let ended = match ended {
         Ended::Done(_) if counts.over.load(Ordering::SeqCst) => Ended::Over,
         ended => ended,
     };
     match ended {
-        Ended::Done(Ok(sent)) => {
-            {
-                let mut extras = req.extras.lock().unwrap_or_else(PoisonError::into_inner);
-                extras.tokens = sent.logprobs;
-                extras.enforced = sent.enforced;
-                extras.tool_calls.clone_from(&sent.completion.tool_calls);
-            }
-            let completion = sent.completion;
-            // A client that does not stream gives the whole reply at the end.
-            if counts.deltas.load(Ordering::SeqCst) == 0 && !completion.text.is_empty() {
-                if counts.take(&completion.text) {
-                    let _ = tx.send(StreamItem::Delta(Labelled::new(
-                        completion.text.clone(),
-                        labels,
-                    )));
-                } else {
-                    let usage = charged.estimate();
-                    charged.charge(&usage);
-                    return over_bound(usage);
-                }
-            }
-            let usage = match completion.usage {
-                Some(u) => {
-                    charged.reported = Some(u);
-                    Usage {
-                        input_tokens: u.prompt_tokens,
-                        output_tokens: u.completion_tokens,
-                        cost: cost_of(&req.entry.card, u.prompt_tokens, u.completion_tokens),
-                    }
-                }
-                None => charged.estimate(),
-            };
-            charged.charge(&usage);
-            let finish = if !completion.tool_calls.is_empty() {
-                Finish::ToolCalls
-            } else if completion.finish_reason.as_deref() == Some("length") {
-                Finish::MaxTokens
-            } else {
-                Finish::Done
-            };
-            StreamItem::End(StreamEnd { usage, finish })
-        }
+        Ended::Done(Ok(sent)) => settle_reply(sent, charged, req, counts, tx),
         Ended::Done(Err(e)) => {
             let usage = charged.estimate();
             charged.charge(&usage);

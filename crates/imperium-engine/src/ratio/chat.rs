@@ -181,6 +181,27 @@ impl ChatCall {
     }
 }
 
+/// The messages a `model.chat` sends for the conversation's `view` (its system message first),
+/// and Imperium's estimate of the request's input with the offered `tools`.
+fn request_messages(view: &ConvView, tools: &[imperium_api::ToolSpec]) -> (Vec<ChatMessage>, u64) {
+    let mut messages = Vec::with_capacity(view.messages.len() + 1);
+    if !view.system.is_empty() {
+        messages.push(ChatMessage::System {
+            content: view.system.clone(),
+        });
+    }
+    messages.extend(view.messages.iter().map(chat_message));
+    let input_estimate = messages
+        .iter()
+        .map(|m| estimate_tokens(&m.to_wire().to_string()))
+        .sum::<u64>()
+        + tools
+            .iter()
+            .map(|t| estimate_tokens(&t.to_wire().to_string()))
+            .sum::<u64>();
+    (messages, input_estimate)
+}
+
 impl RatioHost {
     /// `context.current()`: the frame's conversation by its `context` setting (a block's is
     /// its nearest non-block ancestor's).
@@ -236,16 +257,7 @@ impl RatioHost {
         let entry = self.model(&name)?.clone();
         entry.refuse_local()?;
         let view = self.convs.view(&owner, id)?;
-        let pending = self.convs.pending_calls(id)?;
-        if let Some(call) = pending.first() {
-            return Err(HostError::Invalid {
-                message: format!(
-                    "conversation {id} has unanswered tool calls (`{}` to `{}` first): dispatch \
-                     or refuse each before the next model call",
-                    call.id, call.name
-                ),
-            });
-        }
+        self.refuse_pending(id)?;
         let tools = self.offered_specs(frame, req.tools.as_ref());
         let labels = view.labels
             | req
@@ -271,21 +283,7 @@ impl RatioHost {
         } else {
             view
         };
-        let mut messages = Vec::with_capacity(view.messages.len() + 1);
-        if !view.system.is_empty() {
-            messages.push(ChatMessage::System {
-                content: view.system.clone(),
-            });
-        }
-        messages.extend(view.messages.iter().map(chat_message));
-        let input_estimate = messages
-            .iter()
-            .map(|m| estimate_tokens(&m.to_wire().to_string()))
-            .sum::<u64>()
-            + tools
-                .iter()
-                .map(|t| estimate_tokens(&t.to_wire().to_string()))
-                .sum::<u64>();
+        let (messages, input_estimate) = request_messages(&view, &tools);
         let remote = entry.location != Location::Local;
         let stream = self.start_stream(
             frame,
@@ -314,6 +312,21 @@ impl RatioHost {
             main,
             remote,
         })
+    }
+
+    /// Refuses a model call on a conversation that holds tool calls nobody answered yet.
+    fn refuse_pending(&self, id: i64) -> Result<(), HostError> {
+        let pending = self.convs.pending_calls(id)?;
+        if let Some(call) = pending.first() {
+            return Err(HostError::Invalid {
+                message: format!(
+                    "conversation {id} has unanswered tool calls (`{}` to `{}` first): dispatch \
+                     or refuse each before the next model call",
+                    call.id, call.name
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// The specs a `model.chat` offers: the agent's tools that the frame's set (from Imperium's

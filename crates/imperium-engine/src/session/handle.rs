@@ -2,6 +2,24 @@
 
 use super::*;
 
+/// The folder large tool results are saved in beside the journal, which every agent of a
+/// session on this machine may read; made empty here, even if nothing is ever saved. `None`
+/// when results stay in the conversation (or the folder is a link, which is never used).
+fn made_spill_dir(config: &SessionConfig) -> Option<std::path::PathBuf> {
+    (config.harness.result_spill && config.workspace.runtime().is_none())
+        .then(|| crate::spill::results_dir(&config.journal_path))
+        .filter(|dir| {
+            // Made empty here, even if nothing is ever saved. A link is never used.
+            let made = crate::spill::refuse_link(dir)
+                .and_then(|()| std::fs::create_dir_all(dir))
+                .and_then(|()| crate::spill::refuse_link(dir));
+            if let Err(error) = &made {
+                tracing::warn!(%error, "large tool results stay in the conversation");
+            }
+            made.is_ok()
+        })
+}
+
 impl Session {
     /// Starts the session's root agent task. Must be called from within a Tokio runtime.
     pub fn spawn(config: SessionConfig) -> std::io::Result<Self> {
@@ -10,20 +28,7 @@ impl Session {
 
     /// [`Session::spawn`] with [`SessionOptions`]: hooks only an evaluation harness uses.
     pub fn spawn_with(mut config: SessionConfig, options: SessionOptions) -> std::io::Result<Self> {
-        // Large tool results are saved in a folder beside the journal, which every agent of a
-        // session on this machine may read.
-        let spill_dir = (config.harness.result_spill && config.workspace.runtime().is_none())
-            .then(|| crate::spill::results_dir(&config.journal_path))
-            .filter(|dir| {
-                // Made empty here, even if nothing is ever saved. A link is never used.
-                let made = crate::spill::refuse_link(dir)
-                    .and_then(|()| std::fs::create_dir_all(dir))
-                    .and_then(|()| crate::spill::refuse_link(dir));
-                if let Err(error) = &made {
-                    tracing::warn!(%error, "large tool results stay in the conversation");
-                }
-                made.is_ok()
-            });
+        let spill_dir = made_spill_dir(&config);
         if let Some(dir) = &spill_dir {
             config.workspace = config.workspace.with_results_dir(dir);
         }

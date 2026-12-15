@@ -210,6 +210,34 @@ fn a_temperature_goes_only_where_it_is_applied() {
     );
 }
 
+/// A call's `opts` carrying `fields` as its sampling.
+fn sampling(fields: Vec<(&str, Value)>) -> Vec<(Arc<str>, Value)> {
+    vec![(
+        Arc::from("opts"),
+        Value::record(vec![("sampling", Value::record(fields).unwrap())]).unwrap(),
+    )]
+}
+
+/// Every sampling field a call may set.
+fn all_sampling() -> Vec<(Arc<str>, Value)> {
+    sampling(vec![
+        ("top_p", Value::float(0.9)),
+        ("top_k", Value::int(40)),
+        ("seed", Value::int(7)),
+        ("min_p", Value::float(0.05)),
+        ("frequency_penalty", Value::float(0.5)),
+    ])
+}
+
+/// A client that sends the temperature and every sampling field.
+fn sampling_support() -> SeamSupport {
+    SeamSupport {
+        temperature: true,
+        sampling: SamplingFields::ALL,
+        ..SeamSupport::default()
+    }
+}
+
 /// The sampling fields beyond the temperature (`top_p`, `top_k`, `seed`, `min_p`,
 /// `frequency_penalty`) a call sets in `opts.sampling` go to a client that sends them and a model
 /// that takes them; a reasoning model and a client that sends none are sent none, and the program
@@ -217,26 +245,8 @@ fn a_temperature_goes_only_where_it_is_applied() {
 #[test]
 fn per_call_sampling_goes_only_where_it_is_applied() {
     let rt = runtime();
-    let sampling = |fields: Vec<(&str, Value)>| {
-        vec![(
-            Arc::from("opts"),
-            Value::record(vec![("sampling", Value::record(fields).unwrap())]).unwrap(),
-        )]
-    };
-    let all = || {
-        sampling(vec![
-            ("top_p", Value::float(0.9)),
-            ("top_k", Value::int(40)),
-            ("seed", Value::int(7)),
-            ("min_p", Value::float(0.05)),
-            ("frequency_penalty", Value::float(0.5)),
-        ])
-    };
-    let support = SeamSupport {
-        temperature: true,
-        sampling: SamplingFields::ALL,
-        ..SeamSupport::default()
-    };
+    let all = all_sampling;
+    let support = sampling_support();
     let client = endpoint(support);
     let host = new_host(
         &rt,
@@ -319,8 +329,13 @@ fn per_call_sampling_goes_only_where_it_is_applied() {
         "{:?}",
         host.notices()
     );
+}
 
-    // A value out of range fails the call; nothing is sent.
+/// A sampling value out of its range fails the call before anything is sent.
+#[test]
+fn a_sampling_value_out_of_range_fails_the_call_and_sends_nothing() {
+    let rt = runtime();
+    let client = endpoint(sampling_support());
     let host = new_host(
         &rt,
         vec![entry(

@@ -48,53 +48,9 @@ impl UsageSink for Spent {
     }
 }
 
-/// Runs one turn of `harness` for the message `text` (or, for a subagent with a task, its
-/// `@task` entry).
-pub(crate) async fn run(
-    harness: &Harness,
-    side: AgentSide,
-    text: &str,
-    index: i64,
-) -> (HarnessTurn, Usage) {
-    let spent = Arc::new(Spent {
-        total: Mutex::default(),
-        calls: std::sync::atomic::AtomicU64::new(0),
-    });
-    // A subagent started from a harness frame runs on what that frame has left.
-    let carved = side
-        .carve
-        .as_ref()
-        .map(|turn| turn.carve.begin(turn.frame.as_ref()))
-        .transpose();
-    let scope = carved.and_then(|carved| match scope::scope(harness, &side) {
-        Ok(mut scope) => {
-            if let Some(carved) = &carved {
-                scope.budget = scope.budget.meet(&carved.caps);
-            }
-            Ok((scope, carved))
-        }
-        Err(message) => {
-            // Nothing ran: the hold is given back uncharged.
-            if let Some(carved) = carved {
-                carved.complete(Amounts::default());
-            }
-            Err(message)
-        }
-    });
-    let (scope, carved) = match scope {
-        Ok(scope) => scope,
-        Err(message) => {
-            let turn = HarnessTurn {
-                reply: Err(("Denied".to_owned(), message)),
-                notices: Vec::new(),
-                record: RunRecord::default(),
-                tape: None,
-                labels: ::ratio::Labels::NONE,
-            };
-            return (turn, Usage::default());
-        }
-    };
-    let mut config = HostConfig::new(side.runtime.clone(), scope);
+/// The models a harness turn may name and the names that resolve to them: the run's own model
+/// as `root`, the aliases, and each alias that names a model id of its own.
+fn turn_models(harness: &Harness, side: &AgentSide) -> (Vec<ModelEntry>, BTreeMap<String, String>) {
     // What the card says the backend enforces and returns is what the client does (an `ncm:`
     // row, which has no schema route, enforces none).
     let support = side.model_runtime.seam_support(&side.model);
@@ -156,34 +112,14 @@ pub(crate) async fn run(
             }
         }
     }
-    config.models = models;
-    config.aliases = aliases;
-    config.gate = side.gate.clone();
-    config.usage = Some(spent.clone() as Arc<dyn UsageSink>);
-    config.headless = harness.headless;
-    config.harness_settings = harness.settings.clone();
-    config.changes = side.changes.clone();
-    config.system_default = side.system.clone();
-    config.history = side.history.clone();
-    // Only the packages Imperium ships and the user's own may replace the system prompt.
-    config.entry_package = harness.program.name.clone();
-    config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");
-    config.text = side.text.clone();
-    config.observer = side.observer.clone();
-    config.dispatcher = side.dispatcher.clone();
-    config.redact_key = Some(harness.keys.redact());
-    config.tool_specs = side.tools.clone();
-    config.info = side.info.clone();
-    config.plan = side.plan.clone();
-    let host = RatioHost::new(config);
-    let input = match side.task.clone() {
-        Some(task) => EntryInput::Task(task),
-        None => EntryInput::Turn(TurnInput {
-            message: text.to_owned(),
-            index,
-            resumed: false,
-        }),
-    };
+    (models, aliases)
+}
+
+/// The harness's store, opened on the first turn that needs it, and what opening said.
+fn open_store(
+    harness: &Harness,
+    side: &AgentSide,
+) -> (Option<Arc<::ratio::SessionStore>>, Vec<String>) {
     let mut opened = Vec::new();
     let store = {
         let mut slot = harness.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -198,28 +134,19 @@ pub(crate) async fn run(
         }
         slot.as_ref().map(AgentStore::store)
     };
-    let tape = harness.tape.as_ref().map(|tape| match tape {
-        HarnessTape::Record => TapeMode::Record {
-            key: harness.keys.tape(),
-        },
-        HarnessTape::Replay(text) => TapeMode::Replay {
-            tape: text.clone(),
-            key: harness.keys.tape(),
-        },
-    });
-    // Dropped with the turn (its task aborted, its session gone): the evaluation is cancelled,
-    // as an explicit cancellation of the token would.
-    let mut cancel_on_drop = cancel::CancelOnDrop(Some(side.cancel.clone()));
-    let outcome = crate::ratio::run_entry(
-        &host,
-        &harness.program,
-        &input,
-        harness.limits,
-        side.cancel.clone(),
-        TurnExtras { store, tape },
-    )
-    .await;
-    cancel_on_drop.disarm();
+    (store, opened)
+}
+
+/// The turn as `outcome` ended it, with the harness's records committed, `opened`'s notices
+/// first, the watch told, and the carved budget settled with what the turn spent.
+fn finish_turn(
+    harness: &Harness,
+    host: &RatioHost,
+    outcome: Result<crate::ratio::TurnOutcome, String>,
+    mut opened: Vec<String>,
+    spent: &Spent,
+    carved: Option<carve::CarveHold>,
+) -> (HarnessTurn, RatioUsage) {
     let mut turn = match outcome {
         Ok(outcome) => HarnessTurn {
             labels: match &outcome.reply {
@@ -265,6 +192,114 @@ pub(crate) async fn run(
             ..Amounts::default()
         });
     }
+    (turn, spent)
+}
+
+/// How the harness records or replays its tape this turn, if it does.
+fn tape_mode(harness: &Harness) -> Option<TapeMode> {
+    harness.tape.as_ref().map(|tape| match tape {
+        HarnessTape::Record => TapeMode::Record {
+            key: harness.keys.tape(),
+        },
+        HarnessTape::Replay(text) => TapeMode::Replay {
+            tape: text.clone(),
+            key: harness.keys.tape(),
+        },
+    })
+}
+
+/// Runs one turn of `harness` for the message `text` (or, for a subagent with a task, its
+/// `@task` entry).
+pub(crate) async fn run(
+    harness: &Harness,
+    side: AgentSide,
+    text: &str,
+    index: i64,
+) -> (HarnessTurn, Usage) {
+    let spent = Arc::new(Spent {
+        total: Mutex::default(),
+        calls: std::sync::atomic::AtomicU64::new(0),
+    });
+    // A subagent started from a harness frame runs on what that frame has left.
+    let carved = side
+        .carve
+        .as_ref()
+        .map(|turn| turn.carve.begin(turn.frame.as_ref()))
+        .transpose();
+    let scope = carved.and_then(|carved| match scope::scope(harness, &side) {
+        Ok(mut scope) => {
+            if let Some(carved) = &carved {
+                scope.budget = scope.budget.meet(&carved.caps);
+            }
+            Ok((scope, carved))
+        }
+        Err(message) => {
+            // Nothing ran: the hold is given back uncharged.
+            if let Some(carved) = carved {
+                carved.complete(Amounts::default());
+            }
+            Err(message)
+        }
+    });
+    let (scope, carved) = match scope {
+        Ok(scope) => scope,
+        Err(message) => {
+            let turn = HarnessTurn {
+                reply: Err(("Denied".to_owned(), message)),
+                notices: Vec::new(),
+                record: RunRecord::default(),
+                tape: None,
+                labels: ::ratio::Labels::NONE,
+            };
+            return (turn, Usage::default());
+        }
+    };
+    let mut config = HostConfig::new(side.runtime.clone(), scope);
+    let (models, aliases) = turn_models(harness, &side);
+    config.models = models;
+    config.aliases = aliases;
+    config.gate = side.gate.clone();
+    config.usage = Some(spent.clone() as Arc<dyn UsageSink>);
+    config.headless = harness.headless;
+    config.harness_settings = harness.settings.clone();
+    config.changes = side.changes.clone();
+    config.system_default = side.system.clone();
+    config.history = side.history.clone();
+    // Only the packages Imperium ships and the user's own may replace the system prompt.
+    config.entry_package = harness.program.name.clone();
+    config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");
+    config.text = side.text.clone();
+    config.observer = side.observer.clone();
+    config.dispatcher = side.dispatcher.clone();
+    config.redact_key = Some(harness.keys.redact());
+    config.tool_specs = side.tools.clone();
+    config.info = side.info.clone();
+    config.plan = side.plan.clone();
+    let host = RatioHost::new(config);
+    let input = match side.task.clone() {
+        Some(task) => EntryInput::Task(task),
+        None => EntryInput::Turn(TurnInput {
+            message: text.to_owned(),
+            index,
+            resumed: false,
+        }),
+    };
+    let (store, opened) = open_store(harness, &side);
+    let tape = tape_mode(harness);
+    // Dropped with the turn (its task aborted, its session gone): the evaluation is cancelled,
+    // as an explicit cancellation of the token would.
+    let mut cancel_on_drop = cancel::CancelOnDrop(Some(side.cancel.clone()));
+    let outcome = crate::ratio::run_entry(
+        &host,
+        &harness.program,
+        &input,
+        harness.limits,
+        side.cancel.clone(),
+        TurnExtras { store, tape },
+    )
+    .await;
+    cancel_on_drop.disarm();
+    let (turn, spent) = finish_turn(harness, &host, outcome, opened, &spent, carved);
     let usage = Usage {
         prompt_tokens: spent.input_tokens,
         completion_tokens: spent.output_tokens,
