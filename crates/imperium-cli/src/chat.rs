@@ -1244,6 +1244,8 @@ impl Chat {
             SessionEvent::ModelChanged { .. }
             | SessionEvent::ContextCompacted { .. }
             | SessionEvent::QueueChanged { .. } => {}
+            // Escalation's ledger; a client view of it is a later node.
+            SessionEvent::AgentRejected { .. } => {}
         }
     }
 
