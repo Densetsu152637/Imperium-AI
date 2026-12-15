@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use imperium_api::{
-    BrowserTabView, ToolCheck, ToolContext, ToolEvent, ToolFuture, ToolProvider, ToolSpec,
-    parse_arguments,
+    BrowserTabView, ContainedCall, ToolCheck, ToolContext, ToolEvent, ToolFuture, ToolProvider,
+    ToolSpec, parse_arguments,
 };
 use imperium_policy::permissions::{CallKind, Target, safety_floor};
 use imperium_protocol::methods::BrowserAction;
@@ -550,9 +550,8 @@ impl BrowserTools {
     }
 
     /// Judges every action of a batch as a call of its own (its arguments, and whether it asks),
-    /// before any of them runs: one that cannot run refuses the whole batch, naming it. The
-    /// batch asks if any action does.
-    fn check_batch(&self, arguments: &str) -> Result<(String, bool), String> {
+    /// before any of them runs: one that cannot run refuses the whole batch, naming it.
+    fn batch_items(&self, arguments: &str) -> Result<Vec<(String, ToolCheck)>, String> {
         let batch: BatchArgs = parse_arguments(arguments)?;
         if batch.actions.is_empty() {
             return Err("actions is empty: list the browser tools to run, in order".into());
@@ -560,30 +559,41 @@ impl BrowserTools {
         if batch.actions.len() > MAX_BATCH {
             return Err(format!("a batch runs at most {MAX_BATCH} actions"));
         }
-        let mut lines = Vec::new();
-        let mut ask = false;
-        for (index, item) in batch.actions.iter().enumerate() {
-            let number = index + 1;
-            if !batchable(&item.name) {
-                return Err(format!(
-                    "action {number}: {} cannot run in a batch (a batch runs the other browser \
-                     tools, not a batch or a download)",
-                    escaped(&item.name)
-                ));
-            }
-            let checked = self
-                .check(&item.name, &item.arguments())
-                .map_err(|error| format!("action {number} ({}): {error}", item.name))?;
-            ask |= checked.ask;
-            lines.push(format!("{number}. {}", checked.summary));
-        }
+        batch
+            .actions
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let number = index + 1;
+                if !batchable(&item.name) {
+                    return Err(format!(
+                        "action {number}: {} cannot run in a batch (a batch runs the other                          browser tools, not a batch or a download)",
+                        escaped(&item.name)
+                    ));
+                }
+                self.check(&item.name, &item.arguments())
+                    .map(|checked| (item.name.clone(), checked))
+                    .map_err(|error| format!("action {number} ({}): {error}", item.name))
+            })
+            .collect()
+    }
+
+    /// What the approval of a batch says: every action, in order, as it would be asked alone.
+    /// A batch always asks (see `always_asks`), whatever its actions are.
+    fn check_batch(&self, arguments: &str) -> Result<(String, bool), String> {
+        let items = self.batch_items(arguments)?;
+        let lines: Vec<String> = items
+            .iter()
+            .enumerate()
+            .map(|(index, (_, checked))| format!("{}. {}", index + 1, checked.summary))
+            .collect();
         Ok((
             format!(
                 "run {} browser actions in order, stopping at the first that fails: {}",
-                batch.actions.len(),
+                items.len(),
                 lines.join("; ")
             ),
-            ask,
+            true,
         ))
     }
 
@@ -758,10 +768,28 @@ pub(crate) fn size_label(bytes: u64) -> String {
 }
 
 impl ToolProvider for BrowserTools {
-    /// A download is approved afresh every time: not covered by "allow for the session", allow
-    /// rules, pre-approval or full mode (a deny rule or plan mode still refuses it).
+    /// A download and a batch are approved afresh every time: not covered by "allow for the
+    /// session", allow rules, pre-approval or full mode (a deny rule or plan mode still refuses
+    /// them). A download writes a file; a batch's actions differ from call to call, so allowing
+    /// one batch must not let the next run unasked.
     fn always_asks(&self, name: &str) -> bool {
-        name == "browser_download"
+        matches!(name, "browser_download" | "browser_batch")
+    }
+
+    /// A batch's actions, so the permission rules judge each as a call of its own: a deny rule
+    /// on `browser_type` refuses a batch that types.
+    fn contained_calls(&self, name: &str, arguments: &str) -> Result<Vec<ContainedCall>, String> {
+        if name != "browser_batch" {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .batch_items(arguments)?
+            .into_iter()
+            .map(|(name, checked)| ContainedCall {
+                name,
+                ask: checked.ask,
+            })
+            .collect())
     }
 
     fn instructions(&self) -> Option<&str> {

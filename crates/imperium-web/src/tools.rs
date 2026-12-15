@@ -3,7 +3,9 @@
 
 use std::path::PathBuf;
 
-use imperium_api::{ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec, parse_arguments};
+use imperium_api::{
+    ContainedCall, ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec, parse_arguments,
+};
 use imperium_tools::Workspace;
 use serde::Deserialize;
 use url::Url;
@@ -135,10 +137,23 @@ pub(crate) fn may_follow_to(
 }
 
 impl ToolProvider for WebTools {
-    /// A download is approved afresh every time: not covered by "allow for the session", allow
-    /// rules, pre-approval or full mode (a deny rule or plan mode still refuses it).
+    /// The browser's own answer (a download and a batch are approved afresh every time); a
+    /// browser tool asks afresh while the browser is off, as nothing can judge it.
     fn always_asks(&self, name: &str) -> bool {
-        name == "browser_download"
+        name.starts_with("browser_")
+            && self
+                .browser_tools()
+                .is_none_or(|browser| browser.always_asks(name))
+    }
+
+    /// The browser's own answer (a batch's actions).
+    fn contained_calls(&self, name: &str, arguments: &str) -> Result<Vec<ContainedCall>, String> {
+        match self.browser_tools() {
+            Some(browser) if name.starts_with("browser_") => {
+                browser.contained_calls(name, arguments)
+            }
+            _ => Ok(Vec::new()),
+        }
     }
 
     fn instructions(&self) -> Option<&str> {

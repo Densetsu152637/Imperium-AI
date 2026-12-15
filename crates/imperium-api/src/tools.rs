@@ -72,6 +72,15 @@ pub struct ToolCheck {
     pub command: Option<String>,
 }
 
+/// One call made inside another (see [`ToolProvider::contained_calls`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainedCall {
+    /// The tool it calls, as its own permission rules name it.
+    pub name: String,
+    /// Whether it asks the user by default, as its own [`ToolCheck::ask`] says.
+    pub ask: bool,
+}
+
 /// One open tab of the session's browser, as reported with [`ToolEvent::BrowserView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserTabView {
@@ -239,6 +248,15 @@ pub trait ToolProvider: Send + Sync + fmt::Debug {
     /// Reads a call's arguments and says how to check it. An error goes back to the model
     /// before any hook runs.
     fn check(&self, name: &str, arguments: &str) -> Result<ToolCheck, String>;
+
+    /// The calls a call to `name` makes inside it (a batch's actions), each judged by the
+    /// permission rules as a call of its own before the call itself is asked or run: a deny rule
+    /// (or anything else that would refuse one of them) refuses the whole call. Called only for
+    /// a call whose [`check`](Self::check) passed; an error refuses the call, as nothing inside
+    /// it could be judged. None unless overridden.
+    fn contained_calls(&self, _name: &str, _arguments: &str) -> Result<Vec<ContainedCall>, String> {
+        Ok(Vec::new())
+    }
 
     /// Runs a call that passed its checks.
     fn call<'a>(

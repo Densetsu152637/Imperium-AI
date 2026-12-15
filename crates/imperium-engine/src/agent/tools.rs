@@ -775,6 +775,9 @@ impl Agent {
         if let Decision::Refuse(why) = decision {
             return finish(false, refused(why, &summary));
         }
+        if let Some(refusal) = self.refused_inside(provider, name, arguments, &summary) {
+            return finish(false, refusal);
+        }
         if matches!(decision, Decision::Ask { .. }) && self.fork.is_some() {
             return finish(false, fork::ask_refusal(&summary));
         }
@@ -851,6 +854,39 @@ impl Agent {
         };
         let output = self.after_tool(name, arguments, ok, output).await;
         self.tool_finished(call, name, ok, output, Some(started))
+    }
+
+    /// Why a provider call is refused for a call it makes inside it (a batch's action): each is
+    /// judged by the permission rules as a call of its own, so a deny rule on a tool reaches it
+    /// inside a batch too. `None` when every one of them may run (or be asked).
+    fn refused_inside(
+        &self,
+        provider: &dyn ToolProvider,
+        name: &str,
+        arguments: &str,
+        summary: &str,
+    ) -> Option<String> {
+        let permissions = self.workspace.permissions();
+        let inside = match provider.contained_calls(name, arguments) {
+            Ok(inside) => inside,
+            Err(error) => return Some(format!("error: {error}")),
+        };
+        inside.into_iter().enumerate().find_map(|(index, inner)| {
+            let judged = permissions.judge(
+                self.caller(),
+                &inner.name,
+                &Target::Other,
+                CallKind::Other { asks: inner.ask },
+                Some(provider.always_asks(&inner.name)),
+            );
+            match judged.decision {
+                Decision::Refuse(why) => Some(refused(
+                    why,
+                    &format!("{summary} (action {}, {})", index + 1, inner.name),
+                )),
+                _ => None,
+            }
+        })
     }
 
     /// Announces a tool call that is about to run; returns when it started.

@@ -570,16 +570,55 @@ async fn a_batch_judges_each_item_and_stops_at_the_first_failure() {
     assert!(!error.contains("Action 3"), "{error}");
     assert_state(&state(&tools).await, "clicks=3");
 
-    // A batch of only reading and scrolling does not ask.
+    // Even a batch of only reading and scrolling asks: a batch is approved afresh every time.
     let quiet = json!({"actions": [
         {"name": "browser_scroll", "arguments": {}},
         {"name": "browser_wait", "arguments": {"seconds": 0}},
     ]});
     assert!(
-        !tools
+        tools
             .check("browser_batch", &quiet.to_string())
             .unwrap()
             .ask
+    );
+}
+
+#[test]
+fn a_batch_asks_every_time_and_puts_each_action_to_the_rules() {
+    let tools = super::read_tests::tools_without_browser();
+    // "Always this session" for one batch must not let the next, different one run unasked.
+    assert!(tools.always_asks("browser_batch"));
+    assert!(!tools.always_asks("browser_click"));
+    let batch = json!({"actions": [
+        {"name": "browser_scroll", "arguments": {}},
+        {"name": "browser_type", "arguments": {"text": "hi"}},
+        {"name": "browser_navigate", "arguments": {"url": "https://other.example/"}},
+    ]})
+    .to_string();
+    // Each action is offered to the permission rules as the call it is, so a deny rule on
+    // browser_type or browser_navigate reaches inside the batch.
+    let inside: Vec<(String, bool)> = tools
+        .contained_calls("browser_batch", &batch)
+        .unwrap()
+        .into_iter()
+        .map(|call| (call.name, call.ask))
+        .collect();
+    assert_eq!(
+        inside,
+        [
+            ("browser_scroll".to_string(), false),
+            ("browser_type".to_string(), true),
+            ("browser_navigate".to_string(), true),
+        ]
+    );
+    // A batch that cannot be judged is refused, not waved through with nothing to judge.
+    let bad = json!({"actions": [{"name": "browser_click", "arguments": {}}]}).to_string();
+    assert!(tools.contained_calls("browser_batch", &bad).is_err());
+    assert!(
+        tools
+            .contained_calls("browser_click", r#"{"ref":"ref_1"}"#)
+            .unwrap()
+            .is_empty()
     );
 }
 

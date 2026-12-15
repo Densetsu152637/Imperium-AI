@@ -341,9 +341,16 @@ error naming `ref` and `x` and `y`. The tools:
   (default the middle of the viewport) and reports where the page is scrolled to;
   `browser_scroll_to { ref }`.
 - `browser_type { text, ref?, submit? }` types a key at a time into the focused element (or
-  focuses `ref` first); a character the US keyboard has no key for is inserted as text; at most
-  4,096 characters. `browser_key { keys, repeat? }` presses chords separated by spaces (`ctrl+a`,
-  `shift+Tab`, `Enter`, `F5`; modifiers `ctrl`, `alt`, `shift`, `meta`).
+  focuses `ref` first); a line break (`
+`, `` or `
+`) presses Enter and a tab presses
+  Tab, any other control character is refused, and a character the US keyboard has no key for is
+  inserted as text; at most 4,096 characters. Its approval counts the characters and names every
+  Enter and Tab the text presses (`type 11 characters into ref_4 in the browser, pressing Enter ×2
+  within the text`), as an Enter can submit a form; the text itself is never shown.
+  `browser_key { keys, repeat? }` presses chords separated by spaces (`ctrl+a`, `shift+Tab`,
+  `Enter`, `F5`; modifiers `ctrl`, `alt`, `shift`, `meta`); its approval names every chord as the
+  key table writes it (`ctrl+a, Delete, Enter ×2`), never cut short.
 - `browser_form_input { ref, value }` sets one field: text, search, email, number, password and
   textarea (selects what it holds and types over it), checkbox (clicks it if its state differs;
   `value` is true or false), select (the option whose value or label is `value`) and range and
@@ -354,11 +361,15 @@ error naming `ref` and `x` and `y`. The tools:
 - `browser_wait { seconds }` (at most 30) and `browser_batch { actions }`: up to 20 actions
   (`{ name, arguments }`, any browser tool but a batch and `browser_download`) run in order. Each
   is judged as a call of its own before any runs (an action that cannot run refuses the batch,
-  naming it), the batch asks if any action asks and its approval lists them all (never the text
-  typed or the value set), and the first failure stops the rest: the result says what ran and
-  what did not.
+  naming it), and the permission rules judge each action as a call of that tool: a deny rule on
+  `browser_type` or `browser_navigate` refuses a batch that types or navigates, before anyone is
+  asked (`ToolProvider::contained_calls`). A batch is approved afresh every time, like a
+  download: *Always this session*, allow rules, pre-approval and `full` mode do not cover it, as
+  one batch's approval must not let a different one run unasked. Its approval lists every action
+  as it would be asked alone (never the text typed or the value set), and the first failure stops
+  the rest: the result says what ran and what did not.
 
-One key table (`browser/input.rs`: names, `KeyboardEvent.key` and `code`, virtual key codes, the
+One key table (`browser/input/keys.rs`: names, `KeyboardEvent.key` and `code`, virtual key codes, the
 characters of a US keyboard, modifiers) serves the agent's `browser_key` and `browser_type` and
 the user's keys in the Browser panel (`session.browser_act`), so the two press the same keys
 (F1 to F12 and the usual named keys; anything else is refused). Not done yet: the guard for
