@@ -1,5 +1,5 @@
 // The Settings window's pane map (src/settings/sections.ts) over every key in the registry
-// (crates/imperium-config/src/registry.rs): each key shows in exactly one pane that the sidebar
+// (crates/imperium-config/src/registry/table.rs): each key shows in exactly one pane that the sidebar
 // has, search finds it, no key is editable from two panes, and the deprecated
 // `sessions.worktree_dir` shows nowhere while the registry (and so `imperium config set`) keeps it.
 // Run with `pnpm test` (node's test runner).
@@ -18,8 +18,8 @@ type Entry = { key: string; section: string; label: string; description: string 
 
 /** Every row of the registry's SETTINGS table, as config.describe would list it. */
 function registry(): Entry[] {
-  const source = readFileSync(join(root, "crates/imperium-config/src/registry.rs"), "utf8");
-  const table = source.slice(source.indexOf("pub static SETTINGS"), source.indexOf("/// The setting with this dotted key."));
+  const source = readFileSync(join(root, "crates/imperium-config/src/registry/table.rs"), "utf8");
+  const table = source.slice(source.indexOf("pub static SETTINGS"));
   const rows = [...table.matchAll(/\b(?:def|choice)\("([a-z0-9_.]+)", "([^"]+)",/g)];
   return rows.map(([, key, label]) => ({ key, label, section: key.split(".")[0], description: "" }));
 }
