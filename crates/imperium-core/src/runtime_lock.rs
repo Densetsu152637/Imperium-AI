@@ -31,6 +31,8 @@ const MODEL_LABEL_CHARS: usize = 120;
 /// What the record says it is for.
 const REASON: &str = "model kept loaded between sessions; agents on it ask for gpu compute only";
 const MIB: u64 = 1024 * 1024;
+/// How far a process's start time may be from the record's.
+const START_SLACK_MS: u64 = 10_000;
 
 /// What one loaded model server holds, in the units Hardware-Lock leases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,14 +50,22 @@ impl Holding {
     }
 }
 
-/// The folder Hardware-Lock keeps its state in, from the environment: `override_root` (the
+/// `<home>/.claude/hardware-lock`, where Hardware-Lock keeps its state by default.
+fn home_root(home: Option<OsString>) -> Option<PathBuf> {
+    home.filter(|h| !h.is_empty())
+        .map(|h| Path::new(&h).join(".claude").join("hardware-lock"))
+}
+
+/// The folder Hardware-Lock keeps its state in: `override_root` (the
 /// `IMPERIUM_HARDWARE_LOCK_ROOT` variable) when set and non-empty, else `<home>/.claude/hardware-lock`.
+/// A test build (the unit tests, and the integration tests that enable the `testing` feature)
+/// never falls back to the home folder, so running the tests cannot touch the installed
+/// daemon's records; a test that wants the registration points the override at a temp folder.
 fn lock_root(override_root: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     match override_root.filter(|v| !v.is_empty()) {
         Some(root) => Some(PathBuf::from(root)),
-        None => home
-            .filter(|h| !h.is_empty())
-            .map(|h| Path::new(&h).join(".claude").join("hardware-lock")),
+        None if cfg!(any(test, feature = "testing")) => None,
+        None => home_root(home),
     }
 }
 
@@ -172,7 +182,7 @@ struct Registrar {
     written: BTreeMap<u32, Written>,
     /// Reads what a pid is from the process table (a stub in tests).
     identify: fn(u32) -> Option<(String, u64)>,
-    /// Records left by an earlier daemon are cleared at the first look at a lock folder.
+    /// Records that stand for no running server are cleared at the first look at a lock folder.
     cleared: bool,
 }
 
@@ -190,20 +200,48 @@ impl Registrar {
         }
     }
 
-    /// Deletes the records an earlier daemon left (its servers are gone with it, or are not
-    /// this daemon's to hold), assuming one daemon per user. Failures are logged.
+    /// Deletes the records that no longer stand for a running server: one whose process is gone
+    /// or is another program (its image or start time differs), one that cannot be read, and the
+    /// temp files of an interrupted write. A record of a live server (another daemon's) stays.
+    /// Failures are logged.
     fn clear_stale(&self) {
         let Ok(entries) = std::fs::read_dir(self.folder()) else {
             return;
         };
         for entry in entries.filter_map(Result::ok) {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let ours = name.starts_with("imperium-")
-                && (name.ends_with(".json") || name.ends_with(".tmp"));
-            if ours && let Err(error) = std::fs::remove_file(entry.path()) {
+            if !name.starts_with("imperium-") {
+                continue;
+            }
+            let stale = if name.ends_with(".tmp") {
+                true
+            } else if name.ends_with(".json") {
+                !std::fs::read_to_string(entry.path())
+                    .is_ok_and(|text| self.describes_a_live_process(&text))
+            } else {
+                false
+            };
+            if stale && let Err(error) = std::fs::remove_file(entry.path()) {
                 tracing::debug!(%name, %error, "could not clear a stale Hardware-Lock holder record");
             }
         }
+    }
+
+    /// Whether the record in `text` names a process that runs now with the image and start time
+    /// the record declares (the start time to within a few seconds).
+    fn describes_a_live_process(&self, text: &str) -> bool {
+        let Ok(r) = serde_json::from_str::<serde_json::Value>(text) else {
+            return false;
+        };
+        let (Some(pid), Some(image), Some(started)) = (
+            r["pid"].as_u64().and_then(|p| u32::try_from(p).ok()),
+            r["image"].as_str(),
+            r["procStartedAt"].as_u64(),
+        ) else {
+            return false;
+        };
+        (self.identify)(pid)
+            .is_some_and(|(name, start)| name == image && start.abs_diff(started) <= START_SLACK_MS)
     }
 
     fn folder(&self) -> PathBuf {
@@ -248,6 +286,10 @@ impl Registrar {
         } else {
             BTreeMap::new()
         };
+        // A record deleted behind our back (by hand, or `/hwlock break`) is written again.
+        let folder = self.folder();
+        self.written
+            .retain(|pid, _| folder.join(format!("imperium-{pid}.json")).exists());
         let (write, remove) = changes(&self.written, &wanted);
         for pid in remove {
             match self.remove(pid) {
@@ -399,11 +441,17 @@ mod tests {
             Some(PathBuf::from("D:/locks"))
         );
         assert_eq!(
-            lock_root(Some("".into()), Some("/home/me".into())),
+            home_root(Some("/home/me".into())),
             Some(Path::new("/home/me").join(".claude").join("hardware-lock"))
         );
-        assert_eq!(lock_root(None, None), None);
-        assert_eq!(lock_root(None, Some("".into())), None);
+        assert_eq!(home_root(None), None);
+        assert_eq!(home_root(Some("".into())), None);
+    }
+
+    #[test]
+    fn a_test_build_never_falls_back_to_the_real_lock_folder() {
+        assert_eq!(lock_root(None, Some("/home/me".into())), None);
+        assert_eq!(lock_root(Some("".into()), home_var()), None);
     }
 
     #[test]
@@ -503,17 +551,56 @@ mod tests {
     }
 
     #[test]
-    fn records_an_earlier_daemon_left_are_cleared_once_and_a_pid_that_is_gone_gets_no_record() {
+    fn only_records_of_servers_that_are_gone_or_replaced_are_cleared_at_the_first_look() {
         let root = tempfile::tempdir().expect("dir");
         let folder = root.path().join("v2").join("external");
         std::fs::create_dir_all(&folder).expect("folder");
-        std::fs::write(folder.join("imperium-99.json"), "{}").expect("old");
+        let rec = |pid: u32, image: &str, started: u64| {
+            serde_json::json!({"pid": pid, "image": image, "procStartedAt": started}).to_string()
+        };
+        // stub: pid p is "llama-server.exe" started at 1000 * p ms.
+        std::fs::write(
+            folder.join("imperium-10.json"),
+            rec(10, "llama-server.exe", 10_000),
+        )
+        .expect("live");
+        std::fs::write(
+            folder.join("imperium-11.json"),
+            rec(11, "chrome.exe", 11_000),
+        )
+        .expect("other image");
+        std::fs::write(
+            folder.join("imperium-12.json"),
+            rec(12, "llama-server.exe", 99_000),
+        )
+        .expect("other start");
+        std::fs::write(folder.join("imperium-13.json"), "not json").expect("garbage");
+        std::fs::write(folder.join("imperium-14.tmp"), "x").expect("temp");
         std::fs::write(folder.join("other-1.json"), "{}").expect("foreign");
-        let mut registrar = Registrar::with_identity(root.path().to_path_buf(), |_| None);
+        let mut registrar = Registrar::with_identity(root.path().to_path_buf(), stub);
         registrar.sync(&[]);
-        assert!(!folder.join("imperium-99.json").exists());
-        assert!(folder.join("other-1.json").exists());
+        let mut left = files_in(root.path());
+        left.sort();
+        assert_eq!(left, ["imperium-10.json", "other-1.json"]);
+    }
+
+    #[test]
+    fn a_pid_that_is_gone_gets_no_record() {
+        let root = tempfile::tempdir().expect("dir");
+        let mut registrar = Registrar::with_identity(root.path().to_path_buf(), |_| None);
         registrar.sync(&[status("m", Some(5), GIB, 0)]);
-        assert!(!folder.join("imperium-5.json").exists());
+        assert!(files_in(root.path()).is_empty());
+    }
+
+    #[test]
+    fn a_record_deleted_behind_our_back_is_written_again_on_the_next_look() {
+        let root = tempfile::tempdir().expect("dir");
+        let mut registrar = Registrar::with_identity(root.path().to_path_buf(), stub);
+        let loaded = [status("m", Some(7), GIB, 0)];
+        registrar.sync(&loaded);
+        let path = root.path().join("v2/external/imperium-7.json");
+        std::fs::remove_file(&path).expect("delete");
+        registrar.sync(&loaded);
+        assert!(path.exists());
     }
 }
