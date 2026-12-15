@@ -8,11 +8,13 @@ import type { PrMergeMethod, PrStatus } from "@imperium/protocol";
 
 import { plain } from "../shared/plainText.ts";
 
+/** The colour tone of a badge or row. */
 export type Tone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
 /** Which glyph the state badge shows. */
 export type StateIcon = "open" | "draft" | "merged" | "closed";
 
+/** The checks of a pull request, ready to show. */
 export type CheckView = {
   /** The headline: `2 failing`, `1 running`, `All 5 passing`, `No checks`. */
   label: string;
@@ -26,6 +28,7 @@ export type CheckView = {
   more: number;
 };
 
+/** A switch of the card, ready to show. */
 export type SwitchView = {
   /** The switch's accessible name. */
   label: string;
@@ -48,6 +51,7 @@ export type AutoMergeSettings = {
   preferred: PrMergeMethod | null;
 };
 
+/** The settings when the daemon reports none: auto-merge allowed, no preferred method. */
 export const DEFAULT_AUTO_MERGE_SETTINGS: AutoMergeSettings = { allowed: true, preferred: null };
 
 const METHODS: readonly PrMergeMethod[] = ["squash", "merge", "rebase"];
@@ -68,8 +72,10 @@ export function chooseMethod(allowed: readonly PrMergeMethod[], preferred: PrMer
   return METHODS.find((method) => allowed.includes(method)) ?? null;
 }
 
+/** One merge method in the picker. */
 export type MethodOption = { value: PrMergeMethod; label: string };
 
+/** Everything the pull request card shows, derived from the daemon's status. */
 export type PrCardView = {
   title: string;
   /** `owner/repo#12`. */
@@ -198,6 +204,7 @@ const AUTO_MERGE_ON = "GitHub merges it when its checks and reviews pass. Imperi
 const AUTO_MERGE_SETTING_OFF = "Auto-merge is turned off in your settings (github.automerge.allowed).";
 const METHODS_UNKNOWN = "The repository's merge methods could not be read.";
 
+/** Why auto-merge is unavailable on a draft pull request. */
 export const DRAFT_HINT = "GitHub does not allow auto-merge on a draft. Mark the pull request ready for review first.";
 
 function autoMergeHint(status: PrStatus): string | null {
@@ -271,6 +278,7 @@ export function nextStatus(current: PrStatus | null, incoming: PrStatus | null, 
   return incoming.updated_at >= current.updated_at ? incoming : current;
 }
 
+/** The result of checking the bind field: the address to bind, or why it is refused. */
 export type BindInput = { ok: true; url: string } | { ok: false; reason: string };
 
 const BIND_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:\/(?:files|commits|checks))?\/?(?:[?#].*)?$/;
