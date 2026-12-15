@@ -191,6 +191,7 @@ fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
         instructions: None,
         personality: None,
         max_steps: 8,
+        loop_guard: Default::default(),
         auto_compact: false,
         auto_compact_at: None,
         attended: true,

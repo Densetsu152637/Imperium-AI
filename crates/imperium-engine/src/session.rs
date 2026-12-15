@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use imperium_api::{Effort, PermissionMode, ToolProvider};
-use imperium_cloud_api::key::StreamRedactor;
+use imperium_cloud_client::key::StreamRedactor;
 use imperium_config::RoutingSettings;
 use imperium_protocol::methods::SessionHold;
 use imperium_protocol::session::{
@@ -88,7 +88,10 @@ pub struct SessionConfig {
     pub resume: bool,
     /// How turns wait when usage runs out, unless the session overrides it.
     pub resume_policy: ResumePolicy,
+    /// Model calls one turn may make; 0 is no cap (`agents.max_steps`).
     pub max_steps: u32,
+    /// Loop detection for each turn (`agents.loop_*`).
+    pub loop_guard: crate::LoopGuardConfig,
     /// Compact the root conversation at the start of a turn when it has grown past the model's
     /// context budget (for long-lived sessions such as an environment's persistent agent).
     pub auto_compact: bool,
@@ -139,6 +142,12 @@ pub struct SessionOptions {
     pub tool_watch: Option<Arc<dyn crate::ToolWatch>>,
     /// Runs the root agent's turns as this Ratio harness instead of the native loop.
     pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    /// The user's binding of escalation, a takeover of a subagent task that keeps being rejected.
+    /// `None` (the default) binds nothing: the engine records and emits nothing for it.
+    pub escalation: Option<crate::escalation::EscalationConfig>,
+    /// Resolves the Ratio harness a subagent names (`spawn_agent`'s `harness`, an agent file's
+    /// `harness`). Without one, no subagent runs a harness.
+    pub subagent_harnesses: Option<Arc<dyn crate::ratio::SubagentHarnesses>>,
     /// Starts the programs of `run_script` (code mode). Without one the tool is never offered,
     /// whatever `harness.code_mode` says: an evaluation session, for one, is given none.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
@@ -166,6 +175,12 @@ enum Command {
     },
     /// Compact the root agent's conversation now.
     Compact { reply: FitReply },
+    /// Run the root agent's next turns as this Ratio harness (`None`: the native loop).
+    /// Refused while a turn runs.
+    SetHarness {
+        harness: Option<Arc<crate::ratio::Harness>>,
+        reply: oneshot::Sender<Result<(), SwitchError>>,
+    },
     Answer {
         request_id: u64,
         answers: Vec<String>,
@@ -380,6 +395,8 @@ impl Session {
                 tool_edits: options.tool_edits,
                 tool_watch: options.tool_watch,
                 ratio_harness: options.ratio_harness,
+                escalation: options.escalation,
+                subagent_harnesses: options.subagent_harnesses,
                 script: options.script,
                 #[cfg(feature = "testing")]
                 read_gate: options.read_gate,
@@ -443,6 +460,23 @@ impl Session {
                 model: Box::new(model),
                 reply,
             })
+            .map_err(|_| SwitchError::Closed)?;
+        answer.await.map_err(|_| SwitchError::Closed)?
+    }
+
+    /// Runs the root agent's next turns as `harness` (`None`: the native loop). Refused with
+    /// [`SwitchError::Busy`] while a turn runs: a switch takes effect at a turn boundary.
+    ///
+    /// # Errors
+    ///
+    /// While a turn runs, or once the session has ended.
+    pub async fn set_harness(
+        &self,
+        harness: Option<Arc<crate::ratio::Harness>>,
+    ) -> Result<(), SwitchError> {
+        let (reply, answer) = oneshot::channel();
+        self.commands
+            .send(Command::SetHarness { harness, reply })
             .map_err(|_| SwitchError::Closed)?;
         answer.await.map_err(|_| SwitchError::Closed)?
     }
@@ -859,7 +893,8 @@ impl Session {
             .get()
             .ok_or("the session is still starting; try again in a moment")?;
         // Nobody awaits a subagent the user resumed: its report is its `task_finished`.
-        let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text)?;
+        // The user's follow-up is charged to no harness frame (only to the subagent's budget).
+        let (_handle, model) = crate::agent::resume_subagent(shared, agent_id, text, None, None)?;
         Ok(model)
     }
 
@@ -914,7 +949,8 @@ impl Session {
         }
     }
 
-    /// Ends a paused (or otherwise finished) subagent without resuming it.
+    /// Ends a paused (or otherwise finished) subagent without resuming it, or cancels a harness
+    /// subagent while its turn runs (it reports as cancelled when it stops).
     pub fn cancel_agent(&self, agent_id: &str) -> Result<(), String> {
         let shared = self
             .shared
@@ -1014,6 +1050,7 @@ pub(crate) struct Shared {
     /// table (`models.default`, a hosted model named by hand).
     pub root_model: Mutex<Option<ResolvedModel>>,
     pub max_steps: u32,
+    pub loop_guard: crate::LoopGuardConfig,
     pub auto_compact_at: Option<f64>,
     /// The harness aids for small models (`[harness]`).
     pub harness: imperium_config::HarnessSettings,
@@ -1090,8 +1127,19 @@ pub(crate) struct Shared {
     pub knowledge: crate::knowledge::Knowledge,
     /// Answers subagents from recordings (an evaluation harness), when set.
     pub replay: Option<Arc<dyn crate::SubagentReplay>>,
-    /// The Ratio harness the root agent's turns run, when set.
-    pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    /// The Ratio harness the root agent's turns run, when set; replaced only between turns
+    /// (`Session::set_harness`).
+    pub ratio_harness: Mutex<Option<Arc<crate::ratio::Harness>>>,
+    /// The escalation binding and ledger (inert when the user bound nothing).
+    pub escalation: crate::escalation::Escalation,
+    /// Resolves the harness a subagent names, when subagents may run one.
+    pub subagent_harnesses: Option<Arc<dyn crate::ratio::SubagentHarnesses>>,
+    /// The harness each harness subagent runs, by its id: kept for its follow-ups.
+    pub(crate) subagent_ratio: Mutex<HashMap<String, crate::agent::SubagentRatio>>,
+    /// The cancellation of each harness subagent whose run (its turns before it reports) is
+    /// under way, by its id, with the sequence number of the entry that registered it
+    /// ([`crate::ratio::CancelEntry`]).
+    pub(crate) ratio_cancels: crate::ratio::RunEntries,
     /// Starts the programs of `run_script`; `None` when code mode is not available.
     pub script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     /// Held by every read of a parallel run before it reads (tests only).
@@ -1243,6 +1291,8 @@ struct Started {
     tool_edits: imperium_protocol::methods::ToolEdits,
     tool_watch: Option<Arc<dyn crate::ToolWatch>>,
     ratio_harness: Option<Arc<crate::ratio::Harness>>,
+    escalation: Option<crate::escalation::EscalationConfig>,
+    subagent_harnesses: Option<Arc<dyn crate::ratio::SubagentHarnesses>>,
     script: Option<Arc<dyn imperium_script::ScriptRunner>>,
     #[cfg(feature = "testing")]
     read_gate: Option<Arc<dyn crate::ReadGate>>,
@@ -1268,6 +1318,8 @@ async fn run(
         tool_edits,
         tool_watch,
         ratio_harness,
+        escalation,
+        subagent_harnesses,
         script,
         #[cfg(feature = "testing")]
         read_gate,
@@ -1307,6 +1359,7 @@ async fn run(
         local: config.local,
         root_model: Mutex::new(config.model.clone()),
         max_steps: config.max_steps,
+        loop_guard: config.loop_guard,
         auto_compact_at: config.auto_compact_at,
         harness: config.harness,
         attachments: config.attachments,
@@ -1353,7 +1406,11 @@ async fn run(
         effort,
         knowledge: crate::knowledge::Knowledge::new(config.knowledge),
         replay,
-        ratio_harness,
+        ratio_harness: Mutex::new(ratio_harness),
+        escalation: crate::escalation::Escalation::new(escalation),
+        subagent_harnesses,
+        subagent_ratio: Mutex::new(HashMap::new()),
+        ratio_cancels: Mutex::new(HashMap::new()),
         script,
         #[cfg(feature = "testing")]
         read_gate,
@@ -1370,7 +1427,7 @@ async fn run(
         .hook(
             HookEvent::SessionStart,
             None,
-            json!({"session_id": config.id, "project_dir": shared.workspace.root_display()}),
+            json!({"session_id": config.id, "project_dir": shared.workspace.root_display(), "harness": harness_name(&shared)}),
         )
         .await;
     let mut root = match config.model {
@@ -1486,6 +1543,11 @@ async fn run(
                 }
                 // Between turns: the switch applies from the next one, which loads the model
                 // and fits the conversation to it; nothing is loaded now.
+                Some(Command::SetHarness { harness, reply }) => {
+                    *lock(&shared.ratio_harness) = harness;
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
                 Some(Command::SetModel {
                     model: target,
                     reply,
@@ -1561,11 +1623,13 @@ async fn run(
             shared.controls.set_turn_message(None);
             continue;
         };
+        // A task's rejections are counted within one root turn (escalation).
+        shared.escalation.begin_turn();
         shared.observe_in(
             &shared.workspace,
             HookEvent::TurnStart,
             None,
-            json!({"session_id": config.id, "prompt": text}),
+            json!({"session_id": config.id, "prompt": text, "harness": harness_name(&shared)}),
         );
         if root.fit_pending() {
             // The first turn on a model switched to: measure the conversation with it (loading
@@ -1681,7 +1745,7 @@ async fn run(
             &shared.workspace,
             HookEvent::TurnEnd,
             None,
-            json!({"session_id": config.id}),
+            json!({"session_id": config.id, "harness": harness_name(&shared)}),
         );
         if !handles_open {
             return session_ended(&shared, &config.id, "closed");
@@ -1728,6 +1792,9 @@ fn serve_busy(
         // Never while busy: the conversation is in use. Answered at once, so a picker never
         // waits on a turn (or the model call before it) that is stuck.
         Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
+            let _ = reply.send(Err(SwitchError::Busy));
+        }
+        Some(Command::SetHarness { reply, .. }) => {
             let _ = reply.send(Err(SwitchError::Busy));
         }
         Some(Command::RunTool(run)) => bridge.finish(
@@ -1831,6 +1898,9 @@ async fn run_bridged_calls(
                         Some(Command::SetModel { reply, .. } | Command::Compact { reply }) => {
                             let _ = reply.send(Err(SwitchError::Busy));
                         }
+                        Some(Command::SetHarness { reply, .. }) => {
+                            let _ = reply.send(Err(SwitchError::Busy));
+                        }
                         // Every handle is gone: nobody can answer, so deny what is pending.
                         None => {
                             open = false;
@@ -1847,6 +1917,14 @@ async fn run_bridged_calls(
     open
 }
 
+/// What the root agent runs, for hooks' `harness` field: `native` or the pinned package's
+/// qualified name.
+fn harness_name(shared: &Shared) -> String {
+    lock(&shared.ratio_harness)
+        .as_ref()
+        .map_or_else(|| "native".to_owned(), |h| h.program.name.clone())
+}
+
 /// Starts the `session.end` hooks as the session's task finishes: `reason` is `closed` (every
 /// handle was dropped) or `stopped`. They run detached, so ending never waits for them.
 fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
@@ -1855,7 +1933,7 @@ fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
         &shared.workspace,
         HookEvent::SessionEnd,
         None,
-        json!({"session_id": session_id, "reason": reason}),
+        json!({"session_id": session_id, "reason": reason, "harness": harness_name(shared)}),
     );
 }
 
@@ -1894,6 +1972,10 @@ async fn wait_for_model(
                 request_id,
                 answers,
             } => shared.questions.resolve(request_id, answers),
+            Command::SetHarness { harness, reply } => {
+                *lock(&shared.ratio_harness) = harness;
+                let _ = reply.send(Ok(()));
+            }
             Command::SetModel {
                 model: target,
                 reply,
@@ -2033,13 +2115,13 @@ impl KeyMask {
     }
 }
 
-/// `event` with every key in its text masked ([`imperium_cloud_api::key::redact`] over its JSON
+/// `event` with every key in its text masked ([`imperium_cloud_client::key::redact`] over its JSON
 /// form, which keeps the JSON valid: a key is base62 inside one string).
 fn masked(event: SessionEvent) -> SessionEvent {
     let Ok(text) = serde_json::to_string(&event) else {
         return event;
     };
-    match imperium_cloud_api::key::redact(&text) {
+    match imperium_cloud_client::key::redact(&text) {
         std::borrow::Cow::Borrowed(_) => event,
         std::borrow::Cow::Owned(masked) => {
             serde_json::from_str(&masked).unwrap_or_else(|_| SessionEvent::Notice {
@@ -2069,13 +2151,6 @@ impl Emitter {
         let changed = self.controls.observe(&event);
         self.record(event);
         if let Some(status) = changed {
-            self.emit_raw(ROOT_AGENT, status);
-        }
-    }
-
-    /// Ends one wait of `agent_id` for an answer, and reports the status change it causes.
-    pub(crate) fn resolve_asking(&self, agent_id: &str) {
-        if let Some(status) = self.controls.resolve_asking(agent_id) {
             self.emit_raw(ROOT_AGENT, status);
         }
     }
@@ -2115,7 +2190,7 @@ impl Emitter {
 pub(crate) struct PermissionBroker {
     next_id: AtomicU64,
     denying: AtomicBool,
-    pending: Mutex<HashMap<u64, oneshot::Sender<PermissionDecision>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     /// The latest requests taken back unanswered ([`PermissionBroker::cancel`]), oldest first and
     /// at most [`WITHDRAWN_KEPT`]: an answer to one is expired.
     withdrawn: Mutex<std::collections::VecDeque<u64>>,
@@ -2124,6 +2199,16 @@ pub(crate) struct PermissionBroker {
 /// How many withdrawn requests the broker remembers, to refuse a late answer as expired. An
 /// answer to an older one finds no pending request and is ignored all the same.
 const WITHDRAWN_KEPT: usize = 64;
+
+/// How a permission request ended, as the engine sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reply {
+    /// A client answered it.
+    Decided(PermissionDecision),
+    /// Nobody did: the session was stopped, every client went away or a wake was given up, and
+    /// the broker denied it. The model sees a denial all the same, but no person declined.
+    Unanswered,
+}
 
 /// What became of an answer to a permission request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2138,12 +2223,12 @@ pub(crate) enum Resolved {
 
 impl PermissionBroker {
     /// Registers a request; the receiver resolves with the user's answer.
-    pub(crate) fn request(&self) -> (u64, oneshot::Receiver<PermissionDecision>) {
+    pub(crate) fn request(&self) -> (u64, oneshot::Receiver<Reply>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (answer, receiver) = oneshot::channel();
         let mut pending = lock(&self.pending);
         if self.denying.load(Ordering::Relaxed) {
-            let _ = answer.send(PermissionDecision::Deny);
+            let _ = answer.send(Reply::Unanswered);
         } else {
             pending.insert(id, answer);
         }
@@ -2152,7 +2237,7 @@ impl PermissionBroker {
 
     fn resolve(&self, id: u64, decision: PermissionDecision) -> Resolved {
         if let Some(answer) = lock(&self.pending).remove(&id) {
-            let _ = answer.send(decision);
+            let _ = answer.send(Reply::Decided(decision));
             return Resolved::Answered;
         }
         if self.expired(id) {
@@ -2190,7 +2275,7 @@ impl PermissionBroker {
     fn deny_pending(&self) {
         let mut pending = lock(&self.pending);
         for (_, answer) in pending.drain() {
-            let _ = answer.send(PermissionDecision::Deny);
+            let _ = answer.send(Reply::Unanswered);
         }
     }
 
@@ -2199,7 +2284,7 @@ impl PermissionBroker {
         let mut pending = lock(&self.pending);
         self.denying.store(true, Ordering::Relaxed);
         for (_, answer) in pending.drain() {
-            let _ = answer.send(PermissionDecision::Deny);
+            let _ = answer.send(Reply::Unanswered);
         }
     }
 }
@@ -2762,7 +2847,10 @@ mod tests {
         );
         assert!(!broker.cancel(second));
         assert!(!broker.expired(second));
-        assert_eq!(answer.try_recv(), Ok(PermissionDecision::Allow));
+        assert_eq!(
+            answer.try_recv(),
+            Ok(Reply::Decided(PermissionDecision::Allow))
+        );
         // An answer to a request nobody made is neither.
         assert_eq!(
             broker.resolve(9_999, PermissionDecision::Deny),
@@ -2775,5 +2863,22 @@ mod tests {
         }
         assert!(!broker.expired(first));
         assert_eq!(lock(&broker.withdrawn).len(), WITHDRAWN_KEPT);
+        // A denial nobody gave (the broker's own, as the session stops or loses its clients) is
+        // no answer: it is told apart from a person's decline. `deny_all` stops the broker taking
+        // requests, so this runs on a broker of its own, after the checks above.
+        let broker = PermissionBroker::default();
+        let (pending, mut waiting) = broker.request();
+        broker.deny_pending();
+        assert_eq!(waiting.try_recv(), Ok(Reply::Unanswered));
+        assert_eq!(
+            broker.resolve(pending, PermissionDecision::Deny),
+            Resolved::Unknown
+        );
+        let (_, mut later) = broker.request();
+        assert!(later.try_recv().is_err());
+        broker.deny_all();
+        assert_eq!(later.try_recv(), Ok(Reply::Unanswered));
+        let (_, mut after) = broker.request();
+        assert_eq!(after.try_recv(), Ok(Reply::Unanswered));
     }
 }

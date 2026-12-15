@@ -1,0 +1,45 @@
+/* Narrow canvas: tighter gutters around the conversation and composer. */
+@container (max-width: 36rem) {
+  .session,
+  .new-session-view {
+    --session-gutter: var(--session-gutter-narrow);
+  }
+
+  .conversation > .message.user {
+    max-width: 92%;
+  }
+}
+
+/* Settings that change how text and motion behave everywhere: the transcript's prose. */
+.prose {
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
+  font-family: var(--font-prose, var(--font-ui));
+}
+
+.budget-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: 0 var(--sp-2);
+  min-height: calc(18 * var(--px));
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+
+.budget-mark svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.budget-mark.near {
+  color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.budget-mark.over {
+  color: var(--danger);
+  background: var(--danger-soft);
+}

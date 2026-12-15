@@ -37,6 +37,21 @@ store = "auto"
 # The folder `store = "directory"` reads: the secret named `x` is the file `<directory>/x`.
 directory = "/run/secrets"
 
+[remote.tls]
+# The remote TLS listener (docs/02-architecture.md#remote-tls-listener): serves JSON-RPC on
+# `/rpc` over TLS 1.3 to clients holding the remote token. Off unless `listen` is set, such as
+# "127.0.0.1:7443". Every key here is read only from your own config.toml and the environment.
+# listen = "127.0.0.1:7443"
+# Allows a `listen` address other computers can reach (the server image's compose override
+# sets it, because the container's own interface is not the host's).
+allow_non_loopback = false
+# The secret holding the token clients present: at least 32 bytes, or the listener stays off.
+token_secret = "imperium-remote-token"
+# The secrets holding an operator's PEM certificate (chain) and key. Without both, the daemon
+# makes a P-256 key and a self-signed certificate under `<data>/tls/` and keeps them.
+cert_secret = "imperium-tls-cert"
+key_secret = "imperium-tls-key"
+
 [api.openai_compatible]
 # Serve the local models (and the hosted ones listed in `expose`) to other tools as an
 # OpenAI-compatible API on `bind`:`port`. Off by default.
@@ -63,8 +78,15 @@ expose = []
 personality = "marcus_aurelius"
 
 [agents]
-# Model calls an agent may make in one turn before it stops.
-max_steps = 50
+# Model calls an agent may make in one turn before it stops; 0 is no cap.
+max_steps = 0
+# Watch each turn for an agent going round in circles: the first detection tells it to change
+# approach, the second ends the turn.
+loop_detection = true
+# How many times the same call (with the same result), cycle of calls, or reply must repeat.
+loop_repeat_limit = 3
+# How many recent calls the same-call check looks at.
+loop_window = 12
 # Sessions active within this many days continue after the daemon restarts.
 resume_days = 7
 
@@ -128,6 +150,10 @@ max_swaps_per_min = 6
 # Idle models are swapped out for a model that fits beside them only when it gets this many
 # times the GPU memory alone; 1.0 swaps whenever it gets more, so subagents run fully on the GPU.
 swap_gain = 2.0
+# Re-plan each running llama.cpp model's GPU offload as VRAM frees up: a model started with some
+# layers on the CPU restarts with more (or all) on the GPU once the room is there and its calls
+# have drained. Never moves layers off the GPU; at most one upgrade per model per 5 minutes.
+gpu_rebalance = true
 # Longest a call waits for room or a slot on a local model before it fails.
 max_wait_s = 600
 
@@ -154,6 +180,9 @@ pub struct Settings {
     pub runtime: RuntimeSettings,
     #[serde(default)]
     pub hardware: HardwareSettings,
+    /// `[gpu]`: compute clock profiles while a GPU job runs (see docs/plans/gpu-clock-profiles.md).
+    #[serde(default)]
+    pub gpu: GpuSettings,
     #[serde(default)]
     pub mcp: McpSettings,
     #[serde(default)]
@@ -186,6 +215,9 @@ pub struct Settings {
     pub voice: VoiceSettings,
     #[serde(default)]
     pub phone: PhoneSettings,
+    /// `[remote.tls]`: the remote TLS listener (see docs/02).
+    #[serde(default)]
+    pub remote: RemoteSettings,
     /// `[api.openai_compatible]`: the local API server for other tools (see docs/04).
     #[serde(default)]
     pub api: ApiSettings,
@@ -217,6 +249,11 @@ pub struct Settings {
     /// own config turns it on; an environment's config can only turn it off.
     #[serde(default)]
     pub ratio: RatioSettings,
+    /// `[escalation]`: the user's opt-in to a takeover of a subagent task that keeps being
+    /// rejected (see docs/03-agent-engine.md#escalation-takeover). Nothing is bound by default;
+    /// read only from the user's own `config.toml`.
+    #[serde(default)]
+    pub escalation: EscalationSettings,
     /// `[knowledge]`: knowledge agents, subagents kept so others can ask them questions (see
     /// docs/21-knowledge-agents.md).
     #[serde(default)]
@@ -607,6 +644,7 @@ impl Settings {
             ));
         }
         self.runtime.ncm.validate()?;
+        self.escalation.validate()?;
         let swap_gain = self.runtime.llamacpp.swap_gain;
         if !swap_gain.is_finite() || swap_gain < 1.0 {
             return Err(format!(
@@ -872,8 +910,24 @@ pub struct HarnessSettings {
     pub tool_loading: HarnessMode,
     /// Tag the material each unit of work (a plan step, a finished subagent task) loads, so it
     /// can leave the conversation when the unit ends. `auto` is on for an agent whose own model
-    /// runs on this machine. Off by default; with it off the conversation is unchanged.
+    /// runs on this machine, never for a knowledge agent. Off by default; with it off the
+    /// conversation is unchanged. A project's files cannot set it (they ignore every
+    /// `[harness]` key); an agent may only lower it (see [`HarnessSettings::narrows`]).
     pub task_scope: HarnessMode,
+    /// Most tokens a scope's summary may take once the scope is ejected. A project's files
+    /// cannot set it (they ignore every `[harness]` key); an agent may only lower it.
+    pub task_scope_summary_tokens: u32,
+    /// A scope whose results are smaller than this many tokens is not ejected: a summary would
+    /// save little. A project's files cannot set it; an agent may only raise it (fewer scopes
+    /// leave).
+    pub task_scope_min_tokens: u32,
+    /// Most MiB the scope store may take in all, for one session: it bounds what leaves the
+    /// session. A project's files cannot set it; an agent may only lower it.
+    pub task_scope_store_mib: u32,
+    /// Most MiB one scope may take in the store; a scope past it is not ejected.
+    /// [`HarnessSettings::task_scope_per_scope_bytes`] never reports more than the whole store.
+    /// A project's files cannot set it; an agent may only lower it.
+    pub task_scope_max_mib: u32,
     /// Save a tool result too large for the conversation to a file in the session's results
     /// folder and show the agent a preview and the path (docs/03-agent-engine.md#large-tool-results).
     pub result_spill: bool,
@@ -926,9 +980,13 @@ pub struct HarnessSettings {
     pub script_code_chars: u32,
     /// `[harness.settings."<package>"]`: short text values a Ratio package reads with
     /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
-    /// configuration only. The rest of `[harness]` is the
-    /// aids above; `select` and `offered` join them when harness selection lands.
+    /// configuration only.
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
+    /// The harness new sessions run: `native` (or unset), a harness profile, a package name or
+    /// the absolute path of a `.ratio` file. Needs `ratio.enabled`; the user's own to set.
+    pub select: Option<String>,
+    /// The packages a model may name (patterns such as `std:*`), the user's own to set.
+    pub offered: Vec<String>,
 }
 
 impl Default for HarnessSettings {
@@ -946,6 +1004,10 @@ impl Default for HarnessSettings {
             clarify_below: 0.7,
             tool_loading: HarnessMode::Off,
             task_scope: HarnessMode::Off,
+            task_scope_summary_tokens: 300,
+            task_scope_min_tokens: 1_500,
+            task_scope_store_mib: 512,
+            task_scope_max_mib: 64,
             result_spill: true,
             result_spill_min_chars: 4000,
             adaptive_effort: false,
@@ -963,7 +1025,70 @@ impl Default for HarnessSettings {
             script_output_chars: 6000,
             script_code_chars: 20_000,
             settings: BTreeMap::new(),
+            select: None,
+            offered: vec!["std:*".into()],
         }
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+impl HarnessSettings {
+    /// Whether setting `key` to `value` (null: back to the default) only narrows what the
+    /// task-scope settings let leave the session, so an agent may do it: `task_scope` no higher
+    /// than now (`off` < `auto` < `on`), the summary size and the two store sizes no higher,
+    /// the smallest scope to eject no lower. Any other key, or a value of another kind, is
+    /// not a narrowing.
+    pub fn narrows(&self, key: &str, value: &serde_json::Value) -> bool {
+        let defaults = HarnessSettings::default();
+        let number = |default: u32| -> Option<u32> {
+            match value {
+                serde_json::Value::Null => Some(default),
+                other => other.as_u64().and_then(|n| u32::try_from(n).ok()),
+            }
+        };
+        let rank = |mode: HarnessMode| match mode {
+            HarnessMode::Off => 0,
+            HarnessMode::Auto => 1,
+            HarnessMode::On => 2,
+        };
+        match key {
+            "harness.task_scope" => {
+                let new = match value {
+                    serde_json::Value::Null => Some(defaults.task_scope),
+                    serde_json::Value::String(text) => match text.as_str() {
+                        "off" => Some(HarnessMode::Off),
+                        "auto" => Some(HarnessMode::Auto),
+                        "on" => Some(HarnessMode::On),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                new.is_some_and(|new| rank(new) <= rank(self.task_scope))
+            }
+            "harness.task_scope_summary_tokens" => number(defaults.task_scope_summary_tokens)
+                .is_some_and(|new| new <= self.task_scope_summary_tokens),
+            "harness.task_scope_store_mib" => number(defaults.task_scope_store_mib)
+                .is_some_and(|new| new <= self.task_scope_store_mib),
+            "harness.task_scope_max_mib" => number(defaults.task_scope_max_mib)
+                .is_some_and(|new| new <= self.task_scope_max_mib),
+            "harness.task_scope_min_tokens" => number(defaults.task_scope_min_tokens)
+                .is_some_and(|new| new >= self.task_scope_min_tokens),
+            _ => false,
+        }
+    }
+
+    /// Most bytes the scope store may take for one session.
+    pub fn task_scope_store_bytes(&self) -> u64 {
+        u64::from(self.task_scope_store_mib) * MIB
+    }
+
+    /// Most bytes one scope may take in the store: `task_scope_max_mib`, never above the whole
+    /// store.
+    pub fn task_scope_per_scope_bytes(&self) -> u64 {
+        u64::from(self.task_scope_max_mib)
+            .min(u64::from(self.task_scope_store_mib))
+            .saturating_mul(MIB)
     }
 }
 
@@ -1006,14 +1131,229 @@ impl Default for AttachmentSettings {
     }
 }
 
+/// The kinds of rejection a subagent task can collect (`agent_rejected`).
+pub const ESCALATION_KINDS: [&str; 3] = ["approval_declined", "tool_failed", "critic_rejected"];
+
+/// The most rejections `escalation.threshold` may name.
+pub const ESCALATION_MAX_THRESHOLD: u32 = 10;
+
+/// `[escalation]`: the binding of the escalation hook (docs/03, "Escalation takeover"). Every key
+/// is the user's alone: it is read only from the user's own `config.toml` (the app settings file,
+/// the environment, a project's files and an environment's config cannot set it), and changing
+/// one needs a person's approval in every permission mode.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct EscalationSettings {
+    /// The harness profile that takes over a task, a name from the user's own agent files or the
+    /// built-in profiles (never a project's or a plugin's). Empty (the default): nothing is bound
+    /// and the engine behaves as if escalation did not exist.
+    pub profile: String,
+    /// The rejection kinds that count (`approval_declined`, `tool_failed`, `critic_rejected`).
+    /// Default: `critic_rejected` only.
+    pub kinds: Vec<String>,
+    /// Counted rejections of one task within one turn that fire the hook. Default 2 (1 to 10).
+    pub threshold: u32,
+}
+
+impl Default for EscalationSettings {
+    fn default() -> Self {
+        EscalationSettings {
+            profile: String::new(),
+            kinds: vec!["critic_rejected".into()],
+            threshold: 2,
+        }
+    }
+}
+
+impl EscalationSettings {
+    /// Whether the user bound escalation to a profile.
+    pub fn bound(&self) -> bool {
+        !self.profile.trim().is_empty()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for kind in &self.kinds {
+            if !ESCALATION_KINDS.contains(&kind.as_str()) {
+                return Err(format!(
+                    "escalation.kinds names {kind:?}; the kinds are {}",
+                    ESCALATION_KINDS.join(", ")
+                ));
+            }
+        }
+        if self.bound() && self.kinds.is_empty() {
+            return Err(
+                "escalation.kinds must name at least one kind when a profile is bound".into(),
+            );
+        }
+        if !(1..=ESCALATION_MAX_THRESHOLD).contains(&self.threshold) {
+            return Err(format!(
+                "escalation.threshold must be between 1 and {ESCALATION_MAX_THRESHOLD}, not {}",
+                self.threshold
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// `[ratio]`: Ratio harnesses. Every key is the user's to set:
 /// an environment's `.imperium/config.toml` can only narrow it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RatioSettings {
     /// Whether a non-native harness may run at all, headless runs included. Off by default
     /// until RatioHost's security review.
     pub enabled: bool,
+    /// What happens at a package's trust sites (Ratio chapter 03): `allow`, `ask` or `deny`.
+    pub trust: RatioTrust,
+    /// Project folders whose `.imperium/harnesses/` load as `project:<name>`. Only the user's
+    /// own configuration sets it: an environment's file cannot.
+    pub trusted_projects: Vec<PathBuf>,
+    /// Secrecy labels (Ratio chapter 03), opt-in.
+    pub secrets: RatioSecrets,
+    /// Path globs whose contents are secret.
+    pub secret_paths: Vec<String>,
+    /// Command prefixes whose output is secret.
+    pub secret_commands: Vec<String>,
+    /// `debug`, `info`, `warn` or `error`.
+    pub log_level: String,
+    /// The interpreter's limits for one turn of a harness.
+    pub limits: RatioLimits,
+    /// Packages a model writes during a session (Ratio chapter 07).
+    pub authored: RatioAuthored,
+    /// Most live harness positions streamed to a client per second (at most 60).
+    pub live_view_rate: u32,
+}
+
+impl Default for RatioSettings {
+    fn default() -> Self {
+        RatioSettings {
+            enabled: false,
+            trust: RatioTrust::Ask,
+            trusted_projects: Vec::new(),
+            secrets: RatioSecrets::default(),
+            secret_paths: Vec::new(),
+            secret_commands: Vec::new(),
+            log_level: "info".into(),
+            limits: RatioLimits::default(),
+            authored: RatioAuthored::default(),
+            live_view_rate: 10,
+        }
+    }
+}
+
+/// `ratio.trust`: what a trust site does, from the loosest to the strictest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RatioTrust {
+    Allow,
+    #[default]
+    Ask,
+    Deny,
+}
+
+impl RatioTrust {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RatioTrust::Allow => "allow",
+            RatioTrust::Ask => "ask",
+            RatioTrust::Deny => "deny",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<RatioTrust> {
+        match text {
+            "allow" => Some(RatioTrust::Allow),
+            "ask" => Some(RatioTrust::Ask),
+            "deny" => Some(RatioTrust::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// `ratio.secrets`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioSecrets {
+    pub enabled: bool,
+}
+
+/// `ratio.limits`: an interpreter's limits for one turn (Ratio chapter 08). An environment can
+/// only lower each one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioLimits {
+    pub steps: u64,
+    pub heap_mb: u64,
+    pub call_depth: u64,
+    pub depth: u64,
+    pub width: u64,
+    pub tool_calls: u64,
+    pub min_reply_tokens: u64,
+}
+
+impl Default for RatioLimits {
+    fn default() -> Self {
+        RatioLimits {
+            steps: 5_000_000,
+            heap_mb: 64,
+            call_depth: 512,
+            depth: 8,
+            width: 16,
+            tool_calls: 500,
+            min_reply_tokens: 256,
+        }
+    }
+}
+
+impl RatioLimits {
+    /// Every limit by its key, for narrowing leaf by leaf.
+    pub fn entries_mut(&mut self) -> [(&'static str, &mut u64); 7] {
+        [
+            ("steps", &mut self.steps),
+            ("heap_mb", &mut self.heap_mb),
+            ("call_depth", &mut self.call_depth),
+            ("depth", &mut self.depth),
+            ("width", &mut self.width),
+            ("tool_calls", &mut self.tool_calls),
+            ("min_reply_tokens", &mut self.min_reply_tokens),
+        ]
+    }
+}
+
+/// `ratio.authored`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioAuthored {
+    pub enabled: bool,
+    pub contained_budget: RatioContainedBudget,
+}
+
+impl Default for RatioAuthored {
+    fn default() -> Self {
+        RatioAuthored {
+            enabled: true,
+            contained_budget: RatioContainedBudget::default(),
+        }
+    }
+}
+
+/// `ratio.authored.contained_budget`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RatioContainedBudget {
+    pub tokens: u64,
+    pub model_calls: u64,
+    pub wall_s: u64,
+}
+
+impl Default for RatioContainedBudget {
+    fn default() -> Self {
+        RatioContainedBudget {
+            tokens: 50_000,
+            model_calls: 20,
+            wall_s: 120,
+        }
+    }
 }
 
 /// `[sessions]`: how sessions are started, and when they are archived on their own (see
@@ -1506,6 +1846,65 @@ pub struct PhoneSettings {
     /// fingerprint first.
     #[serde(default)]
     pub allow_lan: bool,
+}
+
+/// `[remote]`: how clients on other computers reach the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RemoteSettings {
+    pub tls: RemoteTlsSettings,
+}
+
+/// `[remote.tls]`: the remote TLS listener (docs/02-architecture.md#remote-tls-listener). Off
+/// unless `listen` is set. Read only from the user's own `config.toml` and the environment.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RemoteTlsSettings {
+    /// The address to listen on (`ip:port`); unset, the listener is off. Refused unless it is a
+    /// loopback address or `allow_non_loopback` is set.
+    pub listen: Option<String>,
+    /// Allows a `listen` address that is not loopback.
+    pub allow_non_loopback: bool,
+    /// The secret holding the token a client presents; one shorter than 32 bytes is refused.
+    pub token_secret: SecretName,
+    /// The secret holding the operator's PEM certificate (with its chain).
+    pub cert_secret: SecretName,
+    /// The secret holding the operator's PEM private key.
+    pub key_secret: SecretName,
+}
+
+/// What the daemon records when it starts the remote TLS listener, for `imperium server info`:
+/// where it listens and the pin clients are given. Nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RemoteTlsInfo {
+    pub address: String,
+    /// `sha256/<base64>` of the certificate's SubjectPublicKeyInfo.
+    pub pin: String,
+    /// The daemon that wrote it.
+    pub pid: u32,
+}
+
+impl RemoteTlsInfo {
+    /// The file it is kept in under the data folder, beside a generated certificate.
+    pub fn file(data_dir: &Path) -> PathBuf {
+        data_dir.join("tls").join("listener.json")
+    }
+}
+
+/// The default name of the remote listener's token secret.
+pub const REMOTE_TOKEN_SECRET: &str = "imperium-remote-token";
+
+impl Default for RemoteTlsSettings {
+    fn default() -> Self {
+        let name = |name: &str| name.parse().expect("a valid, unreserved secret name");
+        RemoteTlsSettings {
+            listen: None,
+            allow_non_loopback: false,
+            token_secret: name(REMOTE_TOKEN_SECRET),
+            cert_secret: name("imperium-tls-cert"),
+            key_secret: name("imperium-tls-key"),
+        }
+    }
 }
 
 /// Servers the daemon offers to other programs, beside its JSON-RPC socket.
@@ -2433,7 +2832,11 @@ pub struct DaemonSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentSettings {
+    /// Model calls one turn may make; 0 is no cap.
     pub max_steps: u32,
+    pub loop_detection: bool,
+    pub loop_repeat_limit: u32,
+    pub loop_window: u32,
     pub resume_days: u64,
 }
 
@@ -2872,6 +3275,10 @@ pub struct LlamaCppSettings {
     /// How many times the GPU memory a model must get alone, over beside idle models, for them
     /// to be swapped out for it.
     pub swap_gain: f64,
+    /// Re-plans a running model's GPU offload when VRAM frees up: it restarts, once its calls
+    /// have drained, with more of its layers on the GPU.
+    #[serde(default = "default_true")]
+    pub gpu_rebalance: bool,
     /// Longest a call waits for room or a slot on a local model.
     pub max_wait_s: u64,
     /// Extra arguments passed to every `llama-server`.
@@ -2899,6 +3306,84 @@ pub struct HardwareSettings {
     pub vram_mb: Option<u64>,
     #[serde(default)]
     pub ram_mb: Option<u64>,
+}
+
+/// Where MSI Afterburner usually installs its executable.
+pub const AFTERBURNER_DEFAULT_PATH: &str =
+    r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe";
+/// Afterburner saves five profiles, selected with `-Profile1` to `-Profile5`.
+pub const GPU_PROFILE_SLOTS: std::ops::RangeInclusive<u8> = 1..=5;
+
+/// The program that switches the GPU's clock profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuBackend {
+    /// MSI Afterburner: `MSIAfterburner.exe -ProfileN`.
+    Afterburner,
+}
+
+/// `[gpu]`: switch the GPU to a saved compute profile while a local model, training run or media
+/// job uses it, and back to the user's own profile when the last one stops. Imperium only
+/// selects profiles the user saved in the backend; it never sets clocks itself. Off by default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct GpuSettings {
+    pub enabled: bool,
+    pub backend: GpuBackend,
+    /// The Afterburner executable.
+    pub afterburner_path: PathBuf,
+    /// The saved profile (1 to 5) to select while the GPU is in use: the user's stock or
+    /// otherwise compute-stable one. Unset keeps switching off.
+    #[serde(deserialize_with = "deserialize_profile")]
+    pub compute_profile: Option<u8>,
+    /// The saved profile (1 to 5) to select when the last GPU job stops: the user's own. Unset
+    /// keeps switching off, so Imperium never leaves the GPU on a profile it cannot undo.
+    #[serde(deserialize_with = "deserialize_profile")]
+    pub restore_profile: Option<u8>,
+    /// Highest graphics clock (MHz) `nvidia-smi` may report before a job's start is warned about.
+    pub max_clock_mhz: Option<u32>,
+}
+
+/// Reads a saved-profile number, refusing anything outside [`GPU_PROFILE_SLOTS`] with a message
+/// that names the range (a bare `u8` would fail the whole config with "expected u8" for 300).
+fn deserialize_profile<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<i64>::deserialize(deserializer)?;
+    match value {
+        None => Ok(None),
+        Some(n) => u8::try_from(n)
+            .ok()
+            .filter(|p| GPU_PROFILE_SLOTS.contains(p))
+            .map(Some)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "gpu profile {n} is not a saved profile; use a number from 1 to 5"
+                ))
+            }),
+    }
+}
+
+impl Default for GpuSettings {
+    fn default() -> Self {
+        GpuSettings {
+            enabled: false,
+            backend: GpuBackend::Afterburner,
+            afterburner_path: PathBuf::from(AFTERBURNER_DEFAULT_PATH),
+            compute_profile: None,
+            restore_profile: None,
+            max_clock_mhz: None,
+        }
+    }
+}
+
+impl GpuSettings {
+    /// Whether profile switching is on and both profiles are valid saved-profile numbers.
+    pub fn switching(&self) -> bool {
+        let valid = |p: Option<u8>| p.is_some_and(|p| GPU_PROFILE_SLOTS.contains(&p));
+        self.enabled && valid(self.compute_profile) && valid(self.restore_profile)
+    }
 }
 
 /// One row of the model table, written as `[[models.catalog]]`.
@@ -3410,4 +3895,74 @@ fn default_endpoint_kind() -> String {
 pub struct SecretRef {
     #[serde(deserialize_with = "crate::secrets::deserialize_stored")]
     pub secret: SecretName,
+}
+
+#[cfg(test)]
+mod task_scope_tests {
+    use super::*;
+
+    #[test]
+    fn task_scope_sizes_default_to_the_engine_constants() {
+        let harness = HarnessSettings::default();
+        assert_eq!(harness.task_scope, HarnessMode::Off);
+        assert_eq!(harness.task_scope_summary_tokens, 300);
+        assert_eq!(harness.task_scope_min_tokens, 1_500);
+        assert_eq!(harness.task_scope_store_bytes(), 512 * MIB);
+        assert_eq!(harness.task_scope_per_scope_bytes(), 64 * MIB);
+    }
+
+    #[test]
+    fn a_file_without_the_new_keys_loads_with_their_defaults() {
+        let harness: HarnessSettings = toml::from_str(
+            "task_scope = \"auto\"
+clarify = \"off\"
+unknown_key = 1",
+        )
+        .unwrap();
+        assert_eq!(harness.task_scope, HarnessMode::Auto);
+        assert_eq!(harness.clarify, HarnessMode::Off);
+        assert_eq!(harness.task_scope_summary_tokens, 300);
+        assert_eq!(harness.task_scope_store_mib, 512);
+    }
+
+    #[test]
+    fn the_sizes_round_trip_and_a_scope_never_outgrows_the_store() {
+        let harness: HarnessSettings = toml::from_str(
+            "task_scope_summary_tokens = 150
+task_scope_min_tokens = 800
+             task_scope_store_mib = 32
+task_scope_max_mib = 128",
+        )
+        .unwrap();
+        assert_eq!(harness.task_scope_summary_tokens, 150);
+        assert_eq!(harness.task_scope_min_tokens, 800);
+        assert_eq!(harness.task_scope_per_scope_bytes(), 32 * MIB);
+        let again: HarnessSettings = toml::from_str(&toml::to_string(&harness).unwrap()).unwrap();
+        assert_eq!(again, harness);
+    }
+
+    #[test]
+    fn an_agent_may_only_narrow_what_task_scopes_let_leave() {
+        use serde_json::json;
+        let mut harness = HarnessSettings {
+            task_scope: HarnessMode::Auto,
+            ..HarnessSettings::default()
+        };
+        assert!(harness.narrows("harness.task_scope", &json!("off")));
+        assert!(harness.narrows("harness.task_scope", &json!("auto")));
+        assert!(!harness.narrows("harness.task_scope", &json!("on")));
+        assert!(!harness.narrows("harness.task_scope", &json!(true)));
+        assert!(harness.narrows("harness.task_scope", &json!(null)));
+        harness.task_scope = HarnessMode::Off;
+        assert!(!harness.narrows("harness.task_scope", &json!("auto")));
+        assert!(harness.narrows("harness.task_scope_summary_tokens", &json!(100)));
+        assert!(!harness.narrows("harness.task_scope_summary_tokens", &json!(301)));
+        assert!(harness.narrows("harness.task_scope_store_mib", &json!(512)));
+        assert!(!harness.narrows("harness.task_scope_store_mib", &json!(513)));
+        assert!(!harness.narrows("harness.task_scope_max_mib", &json!(65)));
+        assert!(harness.narrows("harness.task_scope_min_tokens", &json!(3000)));
+        assert!(!harness.narrows("harness.task_scope_min_tokens", &json!(100)));
+        assert!(!harness.narrows("harness.task_scope_min_tokens", &json!("x")));
+        assert!(!harness.narrows("harness.clarify", &json!("off")));
+    }
 }

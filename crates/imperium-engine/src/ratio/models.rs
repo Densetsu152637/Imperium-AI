@@ -21,7 +21,7 @@ use ::ratio::host::{
     StreamEnd, StreamItem, Usage,
 };
 use ::ratio::interp::prompt::{Rendered, Role};
-use imperium_api::ChatMessage;
+use imperium_api::{ChatMessage, ToolCall as ApiToolCall, ToolSpec};
 use imperium_models::{
     ChatClient, ChatRequest, Enforced, RawRequest, RequestSeam, StreamDelta, TokenLogprob,
 };
@@ -127,6 +127,22 @@ pub(super) fn cost_of(card: &Card, input: u64, output: u64) -> u64 {
 pub trait UsageSink: Send + Sync {
     /// A model call to `spec` used `usage` (also a cancelled or failed one).
     fn charge(&self, spec: &str, usage: &Usage);
+    /// The same, with how long the call took; told once per call, in place of
+    /// [`charge`](Self::charge), which it calls unless a sink wants the time too.
+    fn charge_call(&self, spec: &str, usage: &Usage, _duration: std::time::Duration) {
+        self.charge(spec, usage);
+    }
+    /// [`charge_call`](Self::charge_call) that also names the model id the call went to, which
+    /// it calls unless a sink wants the id too.
+    fn charge_model_call(
+        &self,
+        spec: &str,
+        _model_id: &str,
+        usage: &Usage,
+        duration: std::time::Duration,
+    ) {
+        self.charge_call(spec, usage, duration);
+    }
 }
 
 /// Resolves at `at`, or never. Only polled inside a task on Imperium's runtime.
@@ -164,6 +180,8 @@ impl<T> Drop for Task<T> {
 pub(super) struct StreamRequest {
     pub(super) entry: ModelEntry,
     pub(super) messages: Vec<ChatMessage>,
+    /// The tools the request offers the model (a `model.chat`'s; empty for every other).
+    pub(super) tools: Vec<ToolSpec>,
     pub(super) max_tokens: Option<u64>,
     /// The request's input as Imperium counts it, for the usage of a reply whose provider
     /// reported none.
@@ -211,6 +229,8 @@ impl Observe {
 pub(super) struct Extras {
     pub(super) tokens: Option<Vec<TokenLogprob>>,
     pub(super) enforced: Option<Enforced>,
+    /// The tool calls the model made, in its order.
+    pub(super) tool_calls: Vec<ApiToolCall>,
 }
 
 /// The stream [`super::RatioHost`] gives Ratio: the chat client's stream, run on Imperium's
@@ -315,9 +335,11 @@ pub(super) fn start(
 struct Charge {
     sink: Option<Arc<dyn UsageSink>>,
     spec: String,
+    model_id: String,
     card: Card,
     input: u64,
     counts: Arc<Counts>,
+    started: std::time::Instant,
     done: bool,
 }
 
@@ -338,7 +360,7 @@ impl Charge {
         }
         self.done = true;
         if let Some(sink) = &self.sink {
-            sink.charge(&self.spec, usage);
+            sink.charge_model_call(&self.spec, &self.model_id, usage, self.started.elapsed());
         }
     }
 }
@@ -367,9 +389,11 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
     let mut charged = Charge {
         sink: req.usage.clone(),
         spec: req.entry.spec.clone(),
+        model_id: req.entry.model_id.clone(),
         card: req.entry.card,
         input: req.input_estimate,
         counts: Arc::clone(&counts),
+        started,
         done: false,
     };
     let over = Arc::new(tokio::sync::Notify::new());
@@ -379,7 +403,7 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
         let request = ChatRequest {
             model: &req.entry.model_id,
             messages: &req.messages,
-            tools: &[],
+            tools: &req.tools,
             slot: None,
             max_tokens,
             effort: None,
@@ -431,6 +455,7 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
                 let mut extras = req.extras.lock().unwrap_or_else(PoisonError::into_inner);
                 extras.tokens = sent.logprobs;
                 extras.enforced = sent.enforced;
+                extras.tool_calls.clone_from(&sent.completion.tool_calls);
             }
             let completion = sent.completion;
             // A client that does not stream gives the whole reply at the end.
@@ -466,7 +491,9 @@ async fn run(cx: EffectCtx, req: StreamRequest, tx: mpsc::UnboundedSender<Stream
                 None => charged.estimate(),
             };
             charged.charge(&usage);
-            let finish = if completion.finish_reason.as_deref() == Some("length") {
+            let finish = if !completion.tool_calls.is_empty() {
+                Finish::ToolCalls
+            } else if completion.finish_reason.as_deref() == Some("length") {
                 Finish::MaxTokens
             } else {
                 Finish::Done

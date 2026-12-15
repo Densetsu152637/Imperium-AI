@@ -1,5 +1,7 @@
-// The markup fixtures of the moved components: each renders to static HTML that `snapshots.json`
-// holds as recorded from the desktop's copies before they moved, so the move changed no markup.
+// The markup fixtures of the shared components: each renders to static HTML that `snapshots.json`
+// holds. They were first recorded from the desktop's copies before PH/1b moved them, so the move
+// changed no markup; UIX/2 recorded them again where it changed markup on purpose (the badge's
+// tooltip, the wait line's tooltips, the approval card) and added its new components.
 
 import { Check, Cloud } from "lucide-react";
 import type { ComponentType, ReactElement } from "react";
@@ -38,6 +40,7 @@ export type WaitExtras = { stopShortcut?: string; modelAliases?: ReadonlyMap<str
 
 export function cases(c: Components, extras: WaitExtras = {}): Record<string, ReactElement> {
   const { Badge, EmptyState, Notice, ThinkingBlock, ToolCall, ToolGroup, ToolState, WaitLine, ApprovalCard } = c;
+  const { ConfirmDialog, InfoTip, Meter, SegmentedControl, ToastHost } = c;
   const noop = () => {};
   return {
     "ToolState running": <ToolState ok={null} />,
@@ -62,5 +65,35 @@ export function cases(c: Components, extras: WaitExtras = {}): Record<string, Re
     "WaitLine resume now": <WaitLine view={wait({ action: "resume_now" })} onResumeNow={noop} {...extras} />,
     "WaitLine budget": <WaitLine view={wait({ action: "budget" })} onBudget={noop} {...extras} />,
     "ApprovalCard": <ApprovalCard approval={{ id: 7, kind: "shell", summary: "Run cargo test", requested_at: "2026-01-01T00:00:00Z" }} onRespond={noop} />,
+    "ApprovalCard full": (
+      <ApprovalCard
+        kind="run_command"
+        origin="Fix the parser · Imperium"
+        summary="Run a command"
+        command="npm run lint"
+        scope="This command only, this time"
+        details={<p>Asked by the root agent.</p>}
+        always={[{ label: "Always this command, this session", description: "Runs this exact command line again without asking.", onSelect: noop }]}
+        onAllow={noop}
+        onDeny={noop}
+      />
+    ),
+    "ApprovalCard answered": <ApprovalCard summary="Run a command" command="rm -rf target" answered="deny" />,
+    "ConfirmDialog": <ConfirmDialog title="Rotate the API token?" body="Tools using the old token stop working." confirmLabel="Rotate token" tone="danger" onConfirm={noop} onCancel={noop} />,
+    "InfoTip closed": <InfoTip label="About capped">Capped sessions ask before each tool.</InfoTip>,
+    "Meter": <Meter label="Memory" value={12} max={16} valueText="12 of 16 GB" high={12} danger={15} />,
+    "Meter bare": <Meter label="Context" value={0.2} valueText="20 %" showLabel={false} />,
+    "SegmentedControl": (
+      <SegmentedControl label="Theme" value="dark" onChange={noop} options={[{ value: "system", label: "System" }, { value: "dark", label: "Dark" }, { value: "light", label: "Light", disabled: true }]} />
+    ),
+    "ToastHost": (
+      <ToastHost
+        toasts={[
+          { id: "a", tone: "danger", title: "Could not send the message", body: "Imperium Core is not connected.", action: { label: "Retry", onSelect: noop } },
+          { id: "b", tone: "ok", title: "Saved" },
+        ]}
+        onDismiss={noop}
+      />
+    ),
   };
 }

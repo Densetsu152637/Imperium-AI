@@ -12,7 +12,7 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 getrandom = "0.4.3"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 # The Imperium key format, to mask a key wherever it would enter a transcript.
-imperium-cloud-api = { path = "../imperium-cloud-api" }
+imperium-cloud-client = { path = "../imperium-cloud-client" }
 imperium-config = { version = "0.2.0", path = "../imperium-config" }
 imperium-extensions = { version = "0.2.0", path = "../imperium-extensions" }
 imperium-media = { version = "0.2.0", path = "../imperium-media" }
@@ -27,7 +27,7 @@ imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
 # Ratio, the language the harnesses are written in, at the shared pin: the release tag whose
 # commit `harnesses/RATIO_REV` names
 # (scripts/ci/check-ratio-pin.sh checks they agree). Not on crates.io.
-ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.6.0" }
+ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.7.0" }
 reqwest = "0.13.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -59,6 +59,6 @@ imperium-memory = { path = "../imperium-memory" }
 imperium-web = { path = "../imperium-web", features = ["test-support"] }
 imperium-workflow = { path = "../imperium-workflow" }
 # Ratio's host contract suite (`ratio::host_tests`), run against `RatioHost`.
-ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.6.0", features = ["host-tests"] }
+ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.7.0", features = ["host-tests"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }

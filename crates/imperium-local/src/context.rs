@@ -211,9 +211,13 @@ impl KvShape {
     /// pattern, a period (`sliding_window_pattern`), or the period llama.cpp fixes for the
     /// architecture; multi-head latent attention caches the latent and the rotary part once per
     /// layer (llama.cpp keeps the values as a view of it). A window with no known pattern, and
-    /// state-space hybrids, are counted as full attention and marked not exact.
+    /// state-space hybrids that do not say which layers hold attention are counted as full
+    /// attention and marked not exact; one that gives `full_attention_interval` counts only
+    /// those layers.
     pub fn from_gguf(info: &crate::gguf::GgufInfo) -> Result<KvShape, String> {
-        let layers = info.block_count.ok_or("the header gives no layer count")?;
+        let total_layers = info.block_count.ok_or("the header gives no layer count")?;
+        // A hybrid model's linear-attention layers keep a small fixed state, not a cache.
+        let layers = info.kv_layers().unwrap_or(total_layers);
         if let Some(rank) = info.kv_lora_rank {
             let rope = info.rope_dimension_count.unwrap_or(0);
             return Ok(KvShape {
@@ -270,7 +274,7 @@ impl KvShape {
                 ),
             },
         };
-        if info.ssm {
+        if info.ssm && info.full_attention_interval.is_none() {
             shape.exact = false;
             shape.note = Some(
                 "a hybrid model with state-space layers; every layer counted as attention".into(),
@@ -398,6 +402,7 @@ mod tests {
             min_residency_s: 30,
             max_swaps_per_min: 6,
             swap_gain: 2.0,
+            gpu_rebalance: true,
             max_wait_s: 600,
             extra_args: Vec::new(),
         }
@@ -600,6 +605,15 @@ mod tests {
         let mut hybrid = gguf("granitehybrid", 40, 32, 8, 4096);
         hybrid.ssm = true;
         assert!(!KvShape::from_gguf(&hybrid).unwrap().exact);
+        // One that says which layers hold attention is exact, and counts only those.
+        hybrid.full_attention_interval = Some(4);
+        let shape = KvShape::from_gguf(&hybrid).unwrap();
+        assert!(shape.exact);
+        assert_eq!(shape.full_elements, 10 * 8 * 2 * (4096 / 32));
+        assert_eq!(
+            shape.bytes_per_token(CacheType::Q8_0).0 * 16 / 17,
+            shape.full_elements
+        );
         assert!(KvShape::from_gguf(&crate::gguf::GgufInfo::default()).is_err());
     }
 

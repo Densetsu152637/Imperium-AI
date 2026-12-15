@@ -33,7 +33,7 @@ import {
   addMention,
   addUploading,
   baseName,
-  canSend,
+  canSend as canSendAttachments,
   markFailed,
   markReady,
   pastedName,
@@ -73,6 +73,8 @@ import {
   type PttEvent,
   type PttState,
 } from "../sessions/voice";
+import { canSend as canSendComposer, restoreAfterFailure, shouldClearDraft } from "./composerSend";
+import { sequence } from "../shared/cell.ts";
 
 /** The most a browser uploads in one `session.attach` (the daemon connection takes about 16 MiB per message). */
 const UPLOAD_LIMIT = 12 * 1024 * 1024;
@@ -94,10 +96,12 @@ type Props = {
   onCommand?: (command: BuiltinCommand, args: string) => void;
   /** Text to put in the message box (a message branched from, to edit); `nonce` repeats it. */
   prefill?: { text: string; nonce: number } | null;
+  /** The daemon is unreachable: Send is disabled and says why. */
+  offline?: boolean;
 };
 
-let nextKey = 0;
-const chipKey = () => `chip-${++nextKey}`;
+const nextKey = sequence();
+const chipKey = () => `chip-${nextKey()}`;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
@@ -116,6 +120,7 @@ export function Composer({
   onCommentsSent,
   onCommand,
   prefill = null,
+  offline = false,
 }: Props) {
   const settings = useSettings();
   const [draft, setDraft] = useState("");
@@ -141,6 +146,10 @@ export function Composer({
   const [slashPicked, setSlashPicked] = useState(0);
   // Esc closed the `/` picker; it opens again once the message no longer starts with a name.
   const [slashDismissed, setSlashDismissed] = useState(false);
+
+  // The session shown now, so a send that fails after a switch gives nothing back here.
+  const sessionRef = useRef(sessionId);
+  sessionRef.current = sessionId;
 
   // A different session starts with an empty composer.
   useEffect(() => {
@@ -434,12 +443,12 @@ export function Composer({
   // ---- Sending ----
 
   // Comments alone make a message, once nothing is still uploading.
-  const ready = canSend(draft, chips) || (comments.length > 0 && !chips.some((chip) => chip.state === "uploading"));
+  const ready = canSendAttachments(draft, chips) || (comments.length > 0 && !chips.some((chip) => chip.state === "uploading"));
   // While the agent works the composer stays open and sending always queues the message for
   // after the turn; a queued message's Steer button moves it into the running turn. The one
   // shortcut that steers directly is Ctrl+Shift+Enter.
   const send = (mode: SendMode = "queue") => {
-    if (!ready) return;
+    if (!canSendComposer(ready, offline)) return;
     const slash = chips.length === 0 && comments.length === 0 ? parseSlash(draft) : null;
     if (slash && onCommand) {
       onCommand(builtinOf(slash.command), slash.rest);
@@ -455,6 +464,19 @@ export function Composer({
           if (ok !== false) onCommentsSent?.(ids);
         }, () => undefined);
       }
+      // A send that failed gives the message back, unless something new was typed meanwhile:
+      // the message box never loses text silently (FIX-SEND).
+      const sentDraft = draft;
+      const sentChips = chips;
+      const sentTo = sessionId;
+      const restore = () => {
+        const here = sessionRef.current === sentTo;
+        setDraft((current) => restoreAfterFailure(current, sentDraft, here));
+        setChips((current) => restoreAfterFailure(current, sentChips, here));
+      };
+      void Promise.resolve(result).then((ok) => {
+        if (!shouldClearDraft(ok)) restore();
+      }, restore);
     }
     setDraft("");
     setChips([]);
@@ -662,10 +684,10 @@ export function Composer({
           type="submit"
           icon={busy ? ListPlus : ArrowUp}
           label={busy ? "Queue" : "Send"}
-          tooltip={busy ? "Queue for after this turn (Enter)" : "Send (Enter)"}
+          tooltip={offline ? "Not connected to imperium-core" : busy ? "Queue for after this turn (Enter)" : "Send (Enter)"}
           variant="primary"
           className="send"
-          disabled={!ready}
+          disabled={!ready || offline}
         />
       </form>
     </div>

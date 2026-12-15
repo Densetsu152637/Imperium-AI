@@ -9,9 +9,11 @@ on:
       - .github/workflows/build.yml
       - .github/workflows/bundle-check.yml
       - scripts/ci/build-desktop.sh
+      - scripts/ci/build-matrix.sh
       - scripts/ci/package-cli.sh
       - scripts/ci/install-linux-deps.sh
       - scripts/ci/check-linux-packages.sh
+      - scripts/ci/check-nsis-hooks.sh
       - rust-toolchain.toml
       - Cargo.lock
       - apps/desktop/src-tauri/**

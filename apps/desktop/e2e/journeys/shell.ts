@@ -192,7 +192,8 @@ export const J14: Journey = {
     await page.keyboard.press("Enter");
     await expect(palette).toHaveCount(0);
     await expect(session.getByRole("heading", { name: "Write the changelog" })).toBeVisible();
-    // Today the palette leaves focus on the page itself after it switches session.
+    // Today the palette leaves focus on the page itself after it switches session; a deliberate
+    // target (the session's heading or region) comes with the shell's restyle (UIX/3).
     await knownGap(KNOWN_GAPS.paletteFocus, () => expect.poll(() => focusIsVisible(page), { timeout: 1_500 }).toBe(true));
 
     await page.keyboard.press("ControlOrMeta+k");
@@ -207,16 +208,17 @@ export const J14: Journey = {
 
     await page.keyboard.press("Escape");
     await expect(settings).toHaveCount(0);
-    // Focus goes back to where it was before Settings opened: the page itself, the same gap.
+    // Focus goes back to the page itself when Settings closes: the remaining gap.
     await knownGap(KNOWN_GAPS.paletteFocus, () => expect.poll(() => focusIsVisible(page), { timeout: 1_500 }).toBe(true));
     await expect(session.getByRole("heading", { name: "Write the changelog" })).toBeVisible();
   },
 };
 
 /**
- * J15. Daemon away: stop it, see the banner, send a message (failure toast), retry. End:
- * reconnected, the toast dismissed. Today a message sent while the daemon is away is dropped
- * without a word (no toast): a known gap.
+ * J15. Daemon away: stop it, see the banner, send is disabled, retry; then a send the core refuses
+ * shows a failure toast, which is dismissed, and the retry goes through. End: reconnected, the
+ * toast dismissed. While the daemon is away Send is disabled and the message stays in the box, so
+ * nothing is dropped.
  */
 export const J15: Journey = {
   id: "J15",
@@ -239,24 +241,31 @@ export const J15: Journey = {
 
     await messageBox(page).fill("Are you there?");
     const send = panel(page, "Session").getByRole("button", { name: "Send" });
-    await send.click();
-    // What the plan wants: the failure is said in a toast that can be dismissed.
-    await knownGap(KNOWN_GAPS.sendWhileAway, () =>
-      expect(page.getByRole("alert").or(page.getByRole("status")).filter({ hasText: /not connected|could not/i }).getByRole("button", { name: "Dismiss" })).toBeVisible({ timeout: 1_000 }),
-    );
-    // Today the message leaves the box and goes nowhere.
-    await expect(messageBox(page)).toHaveValue("");
+    // Away, Send is disabled and the message stays in the box: nothing is dropped (FIX-SEND).
     await expect(send).toBeDisabled();
+    await expect(messageBox(page)).toHaveValue("Are you there?");
     expect(daemon.called("session.send")).toEqual([]);
 
     daemon.resume();
     await banner.getByRole("button", { name: "Retry" }).click();
     await expect(banner).toHaveCount(0);
     await expect(header.getByText("imperium-core 0.0.0-fake")).toBeVisible();
-    // Reconnected: the message goes through.
+    // Reconnected, but the core refuses the send: the failure is a toast in the app (never a
+    // native dialog) that says what failed and stays until dismissed.
+    await expect(messageBox(page)).toHaveValue("Are you there?");
+    daemon.fail("session.send", "The session could not take the message.");
+    await send.click();
+    const toast = page.getByRole("alert").filter({ hasText: "Could not send the message" });
+    await expect(toast).toContainText("The session could not take the message.");
+    await toast.getByRole("button", { name: "Dismiss" }).click();
+    await expect(toast).toHaveCount(0);
+
+    // Retry: the core takes it now.
+    const tried = daemon.called("session.send").length;
+    daemon.live("s1");
     await messageBox(page).fill("Are you there?");
     await send.click();
-    await expect.poll(() => daemon.called("session.send").length).toBe(1);
+    await expect.poll(() => daemon.called("session.send").length).toBe(tried + 1);
     await expect(panel(page, "Session").getByRole("button", { name: "Stop" })).toBeVisible();
   },
 };

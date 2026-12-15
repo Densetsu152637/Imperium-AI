@@ -78,6 +78,48 @@ pub(super) fn with_pack_skills(
     Arc::new(ContextIndex::clone(&index).with_skills(loader))
 }
 
+/// Adds the agents of `index`'s packs (each pack's `agents/`, namespaced by its prefix: the
+/// pack's `doctrine:critic`, with the bare name `critic` while no other agent has it) to
+/// `extensions`. An agent file's `skills` are loaded through the pack's own skill loader as the
+/// `leaf` role would be served them, so what is for the root agent only is refused and the agent
+/// is told so.
+pub(super) fn with_pack_agents(
+    extensions: &mut imperium_extensions::Extensions,
+    index: &ContextIndex,
+) {
+    let folders: Vec<imperium_extensions::AgentFolder> = index
+        .packs()
+        .iter()
+        .map(|pack| {
+            imperium_extensions::AgentFolder::pack(
+                pack.root.join("agents"),
+                &pack.name,
+                pack.skills_prefix.as_deref(),
+            )
+        })
+        .collect();
+    if folders.is_empty() {
+        return;
+    }
+    let load = |name: &str| -> Result<String, String> {
+        let mut last = format!("no skill named {name:?}");
+        let given = format!("skill:{name}");
+        if let Ok(text) = index.load_as("leaf", &given) {
+            return Ok(text);
+        }
+        for pack in index.packs() {
+            for candidate in [name.to_string(), pack.skill_full_name(name)] {
+                match index.load_as("leaf", &format!("skill:{candidate}")) {
+                    Ok(text) => return Ok(text),
+                    Err(error) => last = error.to_string(),
+                }
+            }
+        }
+        Err(last)
+    };
+    extensions.add_pack_agents(&folders, &load);
+}
+
 impl DaemonState {
     /// What the user's own list, a trusted repository's file and the environment's lists say
     /// about plugins: `(user, repository, environment)`. `merged` is the session's

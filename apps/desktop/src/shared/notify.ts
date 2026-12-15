@@ -12,6 +12,7 @@ import { isPermissionGranted, requestPermission, sendNotification } from "@tauri
 
 import { deliveryFor, type Attention, type Notice } from "./attention";
 import type { AppSettings } from "../settings/settings";
+import { cell } from "./cell.ts";
 
 export type { Attention, Notice } from "./attention";
 
@@ -21,21 +22,22 @@ const TONES: Partial<Record<Attention, number[]>> = {
   failed: [523, 392],
 };
 
-let audio: AudioContext | null = null;
+const audio = cell<AudioContext | null>(null);
 
 function chime(frequencies: number[]): void {
   try {
-    audio ??= new AudioContext();
-    const start = audio.currentTime;
+    const context = audio.get() ?? new AudioContext();
+    audio.set(context);
+    const start = context.currentTime;
     frequencies.forEach((frequency, index) => {
-      const oscillator = audio!.createOscillator();
-      const gain = audio!.createGain();
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
       oscillator.frequency.value = frequency;
       const at = start + index * 0.14;
       gain.gain.setValueAtTime(0.0001, at);
       gain.gain.exponentialRampToValueAtTime(0.12, at + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.22);
-      oscillator.connect(gain).connect(audio!.destination);
+      oscillator.connect(gain).connect(context.destination);
       oscillator.start(at);
       oscillator.stop(at + 0.25);
     });
@@ -72,21 +74,21 @@ async function appFocused(): Promise<boolean> {
 
 // ---- System notifications ----
 
-let asked = false;
+const asked = cell(false);
 
 /** Whether system notifications may be shown; asks once per run where the OS wants consent (macOS, browsers). */
 async function permitted(): Promise<boolean> {
   try {
     if (isTauri()) {
       if (await isPermissionGranted()) return true;
-      if (asked) return false;
-      asked = true;
+      if (asked.get()) return false;
+      asked.set(true);
       return (await requestPermission()) === "granted";
     }
     if (typeof Notification === "undefined") return false;
     if (Notification.permission !== "default") return Notification.permission === "granted";
-    if (asked) return false;
-    asked = true;
+    if (asked.get()) return false;
+    asked.set(true);
     return (await Notification.requestPermission()) === "granted";
   } catch {
     return false;
@@ -94,15 +96,15 @@ async function permitted(): Promise<boolean> {
 }
 
 type Opener = (notice: Notice) => void;
-let opener: Opener | null = null;
+const opener = cell<Opener | null>(null);
 /** The latest notice shown while Imperium was in the background, until a window comes to the front. */
-let unseen: { notice: Notice; at: number } | null = null;
+const unseen = cell<{ notice: Notice; at: number } | null>(null);
 /** How long after a notification bringing Imperium forward still counts as answering it. */
 const ANSWER_WINDOW_MS = 10 * 60 * 1000;
 
 function opened(notice: Notice): void {
-  unseen = null;
-  opener?.(notice);
+  unseen.set(null);
+  opener.get()?.(notice);
 }
 
 async function showSystem(notice: Notice, background: boolean): Promise<void> {
@@ -111,7 +113,7 @@ async function showSystem(notice: Notice, background: boolean): Promise<void> {
     // The desktop plugin reports no clicks, so the next time the window comes forward (from the
     // notification, where the OS does that, or the taskbar) counts as opening the latest one.
     sendNotification({ title: notice.title, body: notice.body });
-    if (background) unseen = { notice, at: Date.now() };
+    if (background) unseen.set({ notice, at: Date.now() });
     return;
   }
   const shown = new Notification(notice.title, { body: notice.body, tag: `imperium-${notice.kind}-${notice.sessionId ?? ""}` });
@@ -127,15 +129,16 @@ async function showSystem(notice: Notice, background: boolean): Promise<void> {
  * app, brings Imperium forward within a few minutes of it. Returns a function that stops.
  */
 export function onNoticeOpened(open: Opener): () => void {
-  opener = open;
+  opener.set(open);
   let stop: (() => void) | null = null;
   let stopped = false;
   if (isTauri()) {
     getCurrentWindow()
       .onFocusChanged(({ payload: focused }) => {
-        if (!focused || !unseen) return;
-        if (Date.now() - unseen.at < ANSWER_WINDOW_MS) opened(unseen.notice);
-        unseen = null;
+        const waiting = unseen.get();
+        if (!focused || !waiting) return;
+        if (Date.now() - waiting.at < ANSWER_WINDOW_MS) opened(waiting.notice);
+        unseen.set(null);
       })
       .then((unlisten) => (stopped ? unlisten() : (stop = unlisten)))
       .catch(() => undefined);
@@ -143,7 +146,7 @@ export function onNoticeOpened(open: Opener): () => void {
   return () => {
     stopped = true;
     stop?.();
-    if (opener === open) opener = null;
+    if (opener.get() === open) opener.set(null);
   };
 }
 

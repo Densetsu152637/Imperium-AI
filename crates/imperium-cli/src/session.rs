@@ -5,7 +5,7 @@ use imperium_protocol::methods::{
     SessionList, SessionListParams, SessionSummary,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// Lists running sessions, or with `archived` only the archived ones.
 pub fn list(archived: bool) -> anyhow::Result<()> {
@@ -78,6 +78,7 @@ pub fn set_archived(session_id: String, archived: bool) -> anyhow::Result<()> {
                 permission_mode: None,
                 pinned: None,
                 title: None,
+                harness: None,
             })
             .await?;
         println!(

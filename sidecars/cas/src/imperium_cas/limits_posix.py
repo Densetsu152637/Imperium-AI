@@ -12,7 +12,7 @@ Applied by the worker, from the values the front put on its command line:
 
 `setrlimit` raises the audit event `resource.setrlimit`, so all of this must run before the
 audit hook is installed. Windows has none of these: there the limits are only requested on the
-command line, and the broker (not built yet) applies them through the worker's Job Object.
+command line, and the broker applies them through the worker's Job Object.
 """
 
 import math

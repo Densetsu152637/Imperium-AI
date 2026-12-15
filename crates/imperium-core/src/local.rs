@@ -177,12 +177,18 @@ impl LocalRuntime {
             // Read when the daemon starts, like the rest of runtime.ncm.
             ncm_cuda: imperium_local::ncm_runtime::approved_cuda(paths.data_dir()),
         };
+        // Model servers that use the GPU select the compute clock profile while they live
+        // (`[gpu]`, off by default; docs/plans/gpu-clock-profiles.md).
+        let gpu_profiles = imperium_local::gpu_profile::GpuProfiles::from_settings(&settings.gpu);
         let supervisor = Supervisor::start(
             found.models,
             llamacpp.clone(),
             runtimes,
             &hardware,
-            Arc::clone(&launcher) as Arc<dyn imperium_local::supervisor::Launcher>,
+            Arc::new(imperium_local::gpu_profile::GpuAccountingLauncher::new(
+                Arc::clone(&launcher) as Arc<dyn imperium_local::supervisor::Launcher>,
+                gpu_profiles,
+            )),
         );
         supervisor.set_cpu_pinned(cpu_pins(settings));
         // Memory estimates corrected by what benchmark runs measured on this hardware.
@@ -388,7 +394,7 @@ impl LocalRuntime {
                     self.supervisor.estimate(model)
                 };
                 // A pool cut to fit beside the loaded models is all one agent could use.
-                let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool);
+                let planned_pool = estimate.map_or(launch.pool_tokens, |(_, pool)| pool).max(1);
                 let planned_context = if planned_pool < launch.pool_tokens {
                     launch.context.min(planned_pool)
                 } else {

@@ -1,0 +1,19 @@
+name: Fixture graph
+on: push
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+  rust:
+    needs: detect
+  gate:
+    name: CI gate
+    needs: [detect, rust]
+  gate-any-os:
+    name: CI gate (experimental)
+    needs: [detect, rust, gate]
+  stable-markers:
+    needs: [gate-any-os]
+  late:
+    needs: [detect, rust]
+  gateway-x:
+    needs: [detect, rust]

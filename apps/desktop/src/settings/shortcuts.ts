@@ -4,6 +4,8 @@
 // Ctrl, or Cmd on macOS; the last part is the key. Settings keep only the bindings the user
 // changed, so a later version's changed default reaches everyone who has not rebound that action.
 
+import { cell } from "../shared/cell.ts";
+
 export type ShortcutId =
   | "palette.toggle"
   | "settings.toggle"
@@ -14,7 +16,8 @@ export type ShortcutId =
   | "panel.sessions.toggle"
   | "panel.review.toggle"
   | "panel.models.toggle"
-  | "panel.usage.toggle";
+  | "panel.usage.toggle"
+  | "panel.files.toggle";
 
 /** The panel each panel-toggle shortcut opens or closes, by the panel's id. */
 export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
@@ -23,6 +26,7 @@ export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
   review: "panel.review.toggle",
   models: "panel.models.toggle",
   usage: "panel.usage.toggle",
+  files: "panel.files.toggle",
 };
 
 export type ShortcutAction = {
@@ -44,6 +48,7 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "panel.review.toggle", label: "Review panel", description: "Show or hide the Review panel.", default: "Mod+Shift+D" },
   { id: "panel.models.toggle", label: "Models panel", description: "Show or hide the Models panel.", default: "Mod+Shift+M" },
   { id: "panel.usage.toggle", label: "Usage panel", description: "Show or hide the Usage panel.", default: "Mod+Shift+U" },
+  { id: "panel.files.toggle", label: "Toggle files", description: "Show or hide the Files panel.", default: "Mod+Shift+F" },
 ];
 
 /** What the user changed, by action; an action without an entry uses its default. */
@@ -78,12 +83,12 @@ const reservedUse = (chord: string, extra: readonly string[]): string =>
       ? "sending a message"
       : "text editing";
 
-let capturing = false;
+const capturing = cell(false);
 /** Set while Settings waits for a new binding, so no shortcut handler runs for that keypress. */
 export const setCapturing = (on: boolean): void => {
-  capturing = on;
+  capturing.set(on);
 };
-export const isCapturing = (): boolean => capturing;
+export const isCapturing = (): boolean => capturing.get();
 
 export type Chord = { mod: boolean; alt: boolean; shift: boolean; key: string };
 

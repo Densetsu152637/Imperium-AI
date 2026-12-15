@@ -26,9 +26,9 @@ Linux and macOS; the worker applies its own CPU and memory limits there (`limits
 and on macOS this front polls the memory footprint and CPU time (`limits_macos.py`), because
 macOS enforces neither `RLIMIT_AS` nor the hard `RLIMIT_CPU`. On Windows the front cannot start
 processes inside its sandbox, and the worker applies no limit itself, so production uses
-`BrokerSpawner` (not built yet), whose broker puts each worker in a Job Object with the limits.
-Until then `WindowsSpawner` puts each worker in a Job Object from the front
-(`limits_windows.py`): the tests on Windows use it, and so does a front started with
+`BrokerSpawner` (`broker.py`), whose broker puts each worker in a Job Object with the limits.
+`WindowsSpawner` puts each worker in a Job Object from the front (`limits_windows.py`) for the
+tests on Windows and for a front started outside the launcher with
 `IMPERIUM_CAS_WINDOWS_JOBS=1`. `PosixSpawner` refuses Windows unless a test asks for unlimited
 workers explicitly.
 """
@@ -42,6 +42,7 @@ import time
 from dataclasses import dataclass
 from typing import Protocol
 
+from .broker import BrokerClient
 from .framing import (
     CPU,
     EXIT_OK,
@@ -141,7 +142,7 @@ class PosixSpawner:
 
     def __init__(self, command=None, env=None, stderr=None, unlimited_on_windows=False):
         if sys.platform == "win32" and not unlimited_on_windows:
-            raise RuntimeError("Windows workers need the broker (not built yet) for their limits")
+            raise RuntimeError("Windows workers need the broker for their limits")
         self.command = list(command or [sys.executable, "-I", "-B", "-m", "imperium_cas.worker"])
         self.env = {} if env is None else dict(env)
         self.stderr = subprocess.DEVNULL if stderr is None else stderr
@@ -236,29 +237,44 @@ class WindowsSpawner:
 
 
 class BrokerSpawner:
-    """Windows: ask the broker for a worker in its own Job Object. It is not built yet."""
+    """Windows: ask the broker (`broker.py`) for each worker. The broker starts it in the
+    AppContainer, in its own job nested in the server's, with the limits it holds itself, so
+    `limits` is not sent (nothing in a request can name one) and the front's usage poll is not
+    needed. `arm` sets the baseline when the call is handed to the worker."""
+
+    def __init__(self, client=None):
+        self.client = client
+        self.lock = threading.Lock()
+
+    def connection(self):
+        with self.lock:
+            if self.client is None:
+                self.client = BrokerClient.from_environment()
+            return self.client
 
     def spawn(self, limits: Limits) -> WorkerProcess:
-        raise NotImplementedError("the Windows broker is not built yet")
+        return self.connection().spawn()
 
     def arm(self, proc: WorkerProcess) -> None:
-        raise NotImplementedError("the Windows broker is not built yet")
+        self.connection().request(f"arm {proc.id}")
 
     def exceeded(self, proc: WorkerProcess, status: int) -> str | None:
-        return None
+        why = proc.why()
+        return why if why in ("cpu", "memory") else None
 
     def release(self, proc: WorkerProcess) -> None:
-        """Nothing to release."""
+        self.connection().forget(proc.id)
 
     def poller(self):
+        """The broker polls CPU time and memory itself."""
         return None
 
 
 def default_spawner(environ=None) -> Spawner:
-    """Unix: `PosixSpawner`. Windows: the broker (not built yet), or with
-    `IMPERIUM_CAS_WINDOWS_JOBS=1` in `environ` (default: this process's), `WindowsSpawner`.
-    Production rejects front-side Job Objects, so they stay an explicit choice until the broker
-    lands."""
+    """Unix: `PosixSpawner`. Windows: the broker, or with `IMPERIUM_CAS_WINDOWS_JOBS=1` in
+    `environ` (default: this process's), `WindowsSpawner`. Production rejects front-side Job
+    Objects (the front cannot start processes in its AppContainer), so they stay an explicit
+    choice."""
     if sys.platform != "win32":
         return PosixSpawner()
     if (os.environ if environ is None else environ).get(WINDOWS_JOBS) == "1":

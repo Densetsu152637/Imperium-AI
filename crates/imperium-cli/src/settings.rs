@@ -8,18 +8,64 @@ use imperium_config::{Paths, SettingDef, SettingKind};
 use imperium_protocol::methods::{ConfigSet, ConfigSetParams};
 use serde_json::Value as Json;
 
-use crate::{REMOTE, block_on, connect};
+use crate::rpc::{REMOTE, block_on, connect};
 
 /// Sets `key` to `values` (several only for a list setting).
 pub fn set(key: &str, values: Vec<String>) -> anyhow::Result<()> {
+    if imperium_config::local_model_key(key).is_some() {
+        return apply_local_model(key, local_model_value(key, values)?);
+    }
     let def = imperium_config::setting(key).ok_or_else(|| unknown(key))?;
     apply(key, value(def, values)?)
 }
 
 /// Removes `key` from the user's config file, so its default applies.
 pub fn unset(key: &str) -> anyhow::Result<()> {
+    if imperium_config::local_model_key(key).is_some() {
+        return apply_local_model(key, Json::Null);
+    }
     imperium_config::setting(key).ok_or_else(|| unknown(key))?;
     apply(key, Json::Null)
+}
+
+/// A local model's own setting (`runtime.llamacpp.models."<id>".<setting>`): the daemon saves it
+/// in `models.toml` and applies it at once, so it goes through the daemon only.
+fn apply_local_model(key: &str, value: Json) -> anyhow::Result<()> {
+    let params = ConfigSetParams {
+        key: key.into(),
+        value,
+    };
+    let result = block_on(async {
+        let Ok((mut client, _)) = connect().await else {
+            return Ok(None);
+        };
+        Ok(Some(client.call::<ConfigSet>(params).await?))
+    })?;
+    let Some(result) = result else {
+        bail!(
+            "{key} is saved by the daemon in models.toml; start imperium-core (or use the              desktop's model settings) and try again"
+        );
+    };
+    println!("{key} = {}", result.entry.value);
+    Ok(())
+}
+
+/// The value of a local model's own setting: a list for several words, else `true`/`false`, a
+/// whole number, a number, or the text as it is (`auto`, a cache type, an alias).
+fn local_model_value(key: &str, values: Vec<String>) -> anyhow::Result<Json> {
+    if values.len() > 1 {
+        return Ok(Json::from(values));
+    }
+    let [text] = <[String; 1]>::try_from(values).map_err(|_| anyhow!("{key} takes a value"))?;
+    Ok(if let Ok(flag) = text.parse::<bool>() {
+        Json::from(flag)
+    } else if let Ok(whole) = text.parse::<i64>() {
+        Json::from(whole)
+    } else if let Ok(number) = text.parse::<f64>() {
+        Json::from(number)
+    } else {
+        Json::from(text)
+    })
 }
 
 fn unknown(key: &str) -> anyhow::Error {
@@ -128,6 +174,19 @@ mod tests {
             imperium_config::setting(key).unwrap(),
             values.iter().map(|value| value.to_string()).collect(),
         )
+    }
+
+    #[test]
+    fn a_local_models_own_setting_takes_its_value_by_what_it_reads_as() {
+        let key = r#"runtime.llamacpp.models."Qwen3.5-9B".context"#;
+        assert!(imperium_config::local_model_key(key).is_some());
+        let of = |values: &[&str]| {
+            local_model_value(key, values.iter().map(|v| (*v).to_string()).collect()).unwrap()
+        };
+        assert_eq!(of(&["8192"]), Json::from(8192));
+        assert_eq!(of(&["auto"]), Json::from("auto"));
+        assert_eq!(of(&["true"]), Json::from(true));
+        assert_eq!(of(&["--a", "--b"]), Json::from(vec!["--a", "--b"]));
     }
 
     #[test]
