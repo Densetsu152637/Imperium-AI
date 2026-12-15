@@ -475,6 +475,14 @@ impl DaemonState {
             terminals: crate::terminal::TerminalService::default(),
             files: Arc::default(),
         });
+        state.finish_startup();
+        state
+    }
+
+    /// The wiring a freshly built state needs before it is handed out: the load view, the
+    /// resource-limit announcements, the guarded environment folders and the local runtime's hooks.
+    fn finish_startup(self: &Arc<Self>) {
+        let state = self;
         state.apply_load_view();
         // A cap that stops a command is told to every client (`resource.limited`).
         crate::limits::connect(state.announcements.clone());
@@ -482,12 +490,11 @@ impl DaemonState {
         // a session in each has loaded.
         state.guard_environment_plugin_folders();
         if let Some(local) = state.local.get() {
-            local.set_runtime_hooks(crate::llama_runtime::Hooks::new(&state));
+            local.set_runtime_hooks(crate::llama_runtime::Hooks::new(state));
             if tokio::runtime::Handle::try_current().is_ok() {
                 state.announce_swaps(local);
                 state.announce_moves(local);
             }
         }
-        state
     }
 }

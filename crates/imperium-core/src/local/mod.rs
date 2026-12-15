@@ -1,7 +1,7 @@
 //! The daemon's local model runtime: scanned folders, the hardware probe, and the supervisor.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use imperium_config::{ModelPlacement, Paths, Settings};
@@ -133,43 +133,8 @@ impl LocalRuntime {
         for skipped in &found.skipped {
             tracing::warn!(path = %skipped.path.display(), reason = %skipped.reason, "skipped model file");
         }
+        let (launcher, vllm_available) = launcher_for(paths, settings, &server);
         let vllm = &settings.runtime.vllm;
-        // The managed environment (`imperium runtime vllm setup`) unless the user chose a command.
-        let mut launcher = ProcessLauncher::new(
-            server.clone(),
-            PathBuf::from(&vllm.command),
-            paths.data_dir().join("logs"),
-        )
-        .with_slot_dir(paths.data_dir().join("swap"))
-        // NCM models run only the ncm-server the user approved, never one found on PATH.
-        .with_ncm_data_dir(paths.data_dir().to_path_buf());
-        let mut vllm_available = VLLM_NATIVE;
-        // On Windows vLLM runs in WSL2 when the managed environment was set up there (or the
-        // command points into WSL); anything else leaves its models unavailable.
-        let resolved = imperium_local::vllm_env::resolve_for(
-            paths.data_dir(),
-            vllm,
-            cfg!(windows),
-            &imperium_local::wsl::default_distro_name,
-        );
-        match vllm_launch(resolved, settings.daemon.server) {
-            imperium_local::vllm_env::Launch::Command(program) => {
-                launcher = launcher.with_program(imperium_local::backend::VLLM, program);
-            }
-            imperium_local::vllm_env::Launch::Docker { docker, image } => {
-                launcher = launcher.with_docker_vllm(docker, image, paths.data_dir());
-            }
-            imperium_local::vllm_env::Launch::Wsl {
-                wsl,
-                distro,
-                program,
-            } => {
-                tracing::info!(%distro, %program, "vLLM runs inside WSL2");
-                launcher = launcher.with_wsl_vllm(wsl, distro, program);
-                vllm_available = true;
-            }
-        }
-        let launcher = Arc::new(launcher);
         let runtimes = Runtimes {
             vllm: vllm.clone(),
             vllm_available,
@@ -539,6 +504,52 @@ impl LocalRuntime {
             local_enabled: true,
         }
     }
+}
+
+/// The launcher for the model servers, and whether vLLM can run (inside WSL2 on Windows).
+fn launcher_for(
+    paths: &Paths,
+    settings: &Settings,
+    server: &Path,
+) -> (Arc<ProcessLauncher>, bool) {
+    let vllm = &settings.runtime.vllm;
+    // The managed environment (`imperium runtime vllm setup`) unless the user chose a command.
+    let mut launcher = ProcessLauncher::new(
+        server.to_path_buf(),
+        PathBuf::from(&vllm.command),
+        paths.data_dir().join("logs"),
+    )
+    .with_slot_dir(paths.data_dir().join("swap"))
+    // NCM models run only the ncm-server the user approved, never one found on PATH.
+    .with_ncm_data_dir(paths.data_dir().to_path_buf());
+    let mut vllm_available = VLLM_NATIVE;
+    // On Windows vLLM runs in WSL2 when the managed environment was set up there (or the
+    // command points into WSL); anything else leaves its models unavailable.
+    let resolved = imperium_local::vllm_env::resolve_for(
+        paths.data_dir(),
+        vllm,
+        cfg!(windows),
+        &imperium_local::wsl::default_distro_name,
+    );
+    match vllm_launch(resolved, settings.daemon.server) {
+        imperium_local::vllm_env::Launch::Command(program) => {
+            launcher = launcher.with_program(imperium_local::backend::VLLM, program);
+        }
+        imperium_local::vllm_env::Launch::Docker { docker, image } => {
+            launcher = launcher.with_docker_vllm(docker, image, paths.data_dir());
+        }
+        imperium_local::vllm_env::Launch::Wsl {
+            wsl,
+            distro,
+            program,
+        } => {
+            tracing::info!(%distro, %program, "vLLM runs inside WSL2");
+            launcher = launcher.with_wsl_vllm(wsl, distro, program);
+            vllm_available = true;
+        }
+    }
+    let launcher = Arc::new(launcher);
+    (launcher, vllm_available)
 }
 
 fn placement_name(placement: Option<&Placement>, hardware: &Hardware) -> &'static str {
