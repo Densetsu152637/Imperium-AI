@@ -466,7 +466,7 @@ Core method groups: `session.*`, `agent.*`, `task.*`, `model.*`, `runtime.*`, `t
 | `imperium-pets`       | Pixel Pets v3 packages and the behaviour arbiter (implemented); WASM behaviours run in the desktop's mod frames, not here ([16](16-pets.md)) |
 | `imperium-pty`        | A shell on a pseudo terminal on all three OSes (`portable-pty`), a 1 MiB output ring and, on Linux, the per-terminal supervisor the daemon re-runs as its hidden `pty-supervisor` subcommand, and the Windows known-folder lookups (`known_folder`, its only `unsafe`); no daemon wiring yet |
 | `imperium-core`       | The daemon (`imperium-core` binary, formerly `imperiumd`), also a library for tests |
-| `imperium-cli`        | `imperium` binary: CLI and TUI client, `imperium mcp-serve` ([20](20-claude-harness.md)), and the headless `imperium run` for evaluations ([03](03-agent-engine.md#running-evals-through-the-harness-implemented)) |
+| `imperium-cli`        | `imperium` binary: CLI and TUI client, `imperium mcp-serve` ([20](20-claude-harness.md)), and the headless `imperium run` for evaluations ([03](03-agent-engine.md#running-evals-through-the-harness-implemented)); source layout: `cli.rs` the top-level commands, `commands/<group>.rs` each group's subcommands and handler, `rpc.rs` the daemon connection |
 
 Ratio, the agent-harness language, lives in its own repository,
 [Ratio](https://github.com/Densetsu152637/Ratio); Imperium will depend on its engine and

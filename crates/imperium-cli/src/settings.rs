@@ -8,7 +8,7 @@ use imperium_config::{Paths, SettingDef, SettingKind};
 use imperium_protocol::methods::{ConfigSet, ConfigSetParams};
 use serde_json::Value as Json;
 
-use crate::{REMOTE, block_on, connect};
+use crate::rpc::{REMOTE, block_on, connect};
 
 /// Sets `key` to `values` (several only for a list setting).
 pub fn set(key: &str, values: Vec<String>) -> anyhow::Result<()> {
