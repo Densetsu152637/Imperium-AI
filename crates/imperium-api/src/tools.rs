@@ -24,8 +24,11 @@ pub type PromptFuture<'a> = Pin<Box<dyn Future<Output = Result<String, String>> 
 /// One argument a prompt template declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptArgument {
+    /// The argument's name.
     pub name: String,
+    /// What the argument is for.
     pub description: String,
+    /// Whether the prompt cannot be used without it.
     pub required: bool,
 }
 
@@ -39,7 +42,9 @@ pub struct PromptInfo {
     pub server: String,
     /// The prompt's own name on the server.
     pub name: String,
+    /// What the prompt does, as the server describes it.
     pub description: String,
+    /// The arguments the prompt takes.
     pub arguments: Vec<PromptArgument>,
 }
 
@@ -84,9 +89,13 @@ pub struct ContainedCall {
 /// One open tab of the session's browser, as reported with [`ToolEvent::BrowserView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserTabView {
+    /// The tab's identifier.
     pub id: String,
+    /// The page's address.
     pub url: String,
+    /// The page's title.
     pub title: String,
+    /// Whether this is the tab the session is acting on.
     pub active: bool,
 }
 
@@ -96,23 +105,33 @@ pub struct BrowserTabView {
 pub enum ToolEvent {
     /// A media file was saved in the project (`kind` is `image` or `speech`).
     MediaCreated {
+        /// The saved file's path in the project.
         path: String,
+        /// What was made: `image` or `speech`.
         kind: String,
+        /// The prompt it was made from.
         prompt: String,
     },
     /// The browser's page after an action, with a base64 JPEG screenshot, the tab it is and
     /// every open tab.
     BrowserView {
+        /// The page's address.
         url: String,
+        /// The page's title.
         title: String,
+        /// A base64 JPEG screenshot of the page.
         screenshot: String,
+        /// The identifier of the tab shown.
         tab: String,
+        /// Every open tab.
         tabs: Vec<BrowserTabView>,
     },
     /// The live preview changed: `url` is the loopback page now shown, or `None` once it is
     /// closed. `command` is the process serving it, when the session started one.
     PreviewChanged {
+        /// The loopback page now shown, or `None` once the preview is closed.
         url: Option<String>,
+        /// The process serving the page, when the session started one.
         command: Option<String>,
     },
 }
@@ -133,6 +152,7 @@ pub struct ToolContext<'a> {
 pub struct SamplingMessage {
     /// Written by the assistant rather than the user.
     pub assistant: bool,
+    /// The message text.
     pub text: String,
 }
 
@@ -141,7 +161,9 @@ pub struct SamplingMessage {
 pub struct SamplingRequest {
     /// The server's name in the configuration.
     pub server: String,
+    /// The system prompt the server supplied, if any.
     pub system_prompt: Option<String>,
+    /// The conversation to continue.
     pub messages: Vec<SamplingMessage>,
     /// Most tokens the reply may generate.
     pub max_tokens: u32,
@@ -150,6 +172,7 @@ pub struct SamplingRequest {
 /// The model's reply to a sampling request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SamplingReply {
+    /// The reply text.
     pub text: String,
     /// The model that wrote it.
     pub model: String,
@@ -164,6 +187,7 @@ pub type SamplingFuture<'a> =
 /// Runs a sampling request: asks the user to approve it, checks the budgets, and calls the
 /// session's model. An error is the reason it was refused.
 pub trait Sampler: Send + Sync {
+    /// Asks the user, checks the budgets and, if all allow it, returns the model's reply to `request`.
     fn sample<'a>(&'a self, request: SamplingRequest) -> SamplingFuture<'a>;
 }
 
