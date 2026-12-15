@@ -279,44 +279,67 @@ pub(crate) fn route_noted_floor(
     floor_tier: Tier,
     local: Option<&dyn LocalModels>,
 ) -> Routed {
-    let availability = |c: &CatalogModel| match (c.model.local, local) {
-        (false, _) => Availability::Loaded,
-        (true, Some(local)) => match request.session {
-            Some(session) => local.availability_for(&c.model.model, session),
-            None => local.availability(&c.model.model),
-        },
-        (true, None) => Availability::Unavailable,
-    };
-    let matches = |rule: &&RoutingRule| {
-        rule.when_tier.is_none_or(|tier| tier == request.tier)
-            && rule
-                .when_tag
-                .as_ref()
-                .is_none_or(|tag| request.tags.contains(tag))
-    };
-    // User rules first; the built-in task-class rules apply only when none of them matched,
-    // and the built-in CPU-lane rules only when neither did.
-    let user_rule = routing.rules.iter().find(matches);
-    let builtin_rule = if user_rule.is_none() && routing.builtin_rules {
-        RoutingSettings::builtin_rules()
-            .into_iter()
-            .find(|r| matches(&r))
-    } else {
-        None
-    };
-    let lane_rule = if user_rule.is_none()
-        && builtin_rule.is_none()
-        && routing.builtin_rules
-        && routing.builtin_cpu_lane
-    {
-        RoutingSettings::cpu_lane_rules()
-            .into_iter()
-            .find(|r| matches(&r))
-    } else {
-        None
-    };
-    let rule = user_rule.or(builtin_rule.as_ref()).or(lane_rule.as_ref());
-    // What the task needs of a model: from the call, its tags, and the matching rule.
+    Router::new(catalog, routing, fallback, request, floor_tier, local).route()
+}
+
+/// Whether a `[[routing.rules]]`-style rule applies to the request's tier and tags.
+fn rule_matches(rule: &RoutingRule, request: &TaskRequest<'_>) -> bool {
+    rule.when_tier.is_none_or(|tier| tier == request.tier)
+        && rule
+            .when_tag
+            .as_ref()
+            .is_none_or(|tag| request.tags.contains(tag))
+}
+
+/// The rules that may apply to one task: the user's first match, else the built-in task-class
+/// rules, else (when neither matched) the built-in CPU-lane rules.
+struct Rules<'a> {
+    user: Option<&'a RoutingRule>,
+    builtin: Option<RoutingRule>,
+    lane: Option<RoutingRule>,
+}
+
+impl<'a> Rules<'a> {
+    /// User rules first; the built-in task-class rules apply only when none of them matched,
+    /// and the built-in CPU-lane rules only when neither did.
+    fn select(routing: &'a RoutingSettings, request: &TaskRequest<'_>) -> Self {
+        let user = routing
+            .rules
+            .iter()
+            .find(|rule| rule_matches(rule, request));
+        let builtin = if user.is_none() && routing.builtin_rules {
+            RoutingSettings::builtin_rules()
+                .into_iter()
+                .find(|rule| rule_matches(rule, request))
+        } else {
+            None
+        };
+        let lane = if user.is_none()
+            && builtin.is_none()
+            && routing.builtin_rules
+            && routing.builtin_cpu_lane
+        {
+            RoutingSettings::cpu_lane_rules()
+                .into_iter()
+                .find(|rule| rule_matches(rule, request))
+        } else {
+            None
+        };
+        Self {
+            user,
+            builtin,
+            lane,
+        }
+    }
+
+    /// The rule that decides the task, if any.
+    fn decisive(&self) -> Option<&RoutingRule> {
+        self.user.or(self.builtin.as_ref()).or(self.lane.as_ref())
+    }
+}
+
+/// What the task needs of a model: from the call, its tags, and the matching rule.
+fn required_capabilities(request: &TaskRequest<'_>, rule: Option<&RoutingRule>) -> Vec<Capability> {
     let mut required: Vec<Capability> = Vec::new();
     if request.needs_tools {
         required.push(Capability::Tools);
@@ -330,118 +353,235 @@ pub(crate) fn route_noted_floor(
     if let Some(rule) = rule {
         required.extend(rule.require.iter().copied());
     }
-    let missing = |c: &CatalogModel| -> Option<String> {
-        required.iter().find_map(|capability| match capability {
-            Capability::Vision => (!c.tags.iter().any(|tag| tag == "vision"))
-                .then(|| "it reads no images (its row lacks the tag `vision`)".to_string()),
-            Capability::Tools => c
-                .tags
-                .iter()
-                .any(|tag| tag == "no-tools")
-                .then(|| "it cannot call tools (its row has the tag `no-tools`)".to_string()),
-            Capability::LongContext => {
-                let wanted = u64::from(routing.long_context_tokens);
-                let window = c.model.context_window.or_else(|| {
-                    local
-                        .filter(|_| c.model.local)
-                        .and_then(|local| local.planned_context(&c.model.model))
-                });
-                match window {
-                    Some(window) if window >= wanted => None,
-                    Some(window) => Some(format!(
-                        "its context window of {window} tokens is under {wanted}"
-                    )),
-                    None => Some(format!(
-                        "its context window is unknown, and {wanted} tokens are needed"
-                    )),
+    required
+}
+
+/// One routing decision in progress: the inputs, the rules that apply and the tiers and
+/// location they settle. Its methods are the questions routing asks of a catalog row (is it
+/// available, does it lack a capability, is it backed up, can it make the deadline) and the
+/// steps that choose a row, tried in order by [`Router::route`].
+struct Router<'a> {
+    catalog: &'a [CatalogModel],
+    routing: &'a RoutingSettings,
+    fallback: &'a ResolvedModel,
+    request: TaskRequest<'a>,
+    floor_tier: Tier,
+    local: Option<&'a dyn LocalModels>,
+    rules: Rules<'a>,
+    required: Vec<Capability>,
+    /// The lowest tier a row may have: a user rule's tier is a requirement.
+    tier: Tier,
+    /// The tier a built-in rule would like, which is only a preference.
+    preferred_tier: Tier,
+    /// An agent's or user rule's location is a requirement.
+    location: Option<Location>,
+    /// A built-in rule's location is a preference: if no model fits its location and tier, its
+    /// tier is tried in every allowed location, then the task's own tier.
+    preferred_location: Option<Location>,
+}
+
+impl<'a> Router<'a> {
+    fn new(
+        catalog: &'a [CatalogModel],
+        routing: &'a RoutingSettings,
+        fallback: &'a ResolvedModel,
+        request: TaskRequest<'a>,
+        floor_tier: Tier,
+        local: Option<&'a dyn LocalModels>,
+    ) -> Self {
+        let rules = Rules::select(routing, &request);
+        let required = required_capabilities(&request, rules.decisive());
+        let tier = rules
+            .user
+            .and_then(|rule| rule.tier)
+            .map_or(floor_tier, |floor| floor.max(floor_tier));
+        let preferred_tier = rules
+            .builtin
+            .as_ref()
+            .and_then(|rule| rule.tier)
+            .map_or(tier, |floor| floor.max(tier));
+        let location = request
+            .location
+            .or_else(|| rules.user.and_then(|rule| rule.location));
+        let preferred_location = rules.builtin.as_ref().and_then(|rule| rule.location);
+        Self {
+            catalog,
+            routing,
+            fallback,
+            request,
+            floor_tier,
+            local,
+            rules,
+            required,
+            tier,
+            preferred_tier,
+            location,
+            preferred_location,
+        }
+    }
+
+    /// The choice, trying each step in turn; the session's model when none picks a row.
+    fn route(&self) -> Routed {
+        if let Some(routed) = self.named() {
+            return routed;
+        }
+        let mut note = None;
+        if let Some(routed) = self.knowledge(&mut note) {
+            return routed;
+        }
+        if let Some(routed) = self.by_rule(&mut note) {
+            return routed;
+        }
+        if let Some(routed) = self.ranked(note.clone()) {
+            return routed;
+        }
+        if let Some(routed) = self.without_deadline() {
+            return routed;
+        }
+        if let Some(routed) = self.without_queue_limit() {
+            return routed;
+        }
+        self.finish(self.fallback.clone(), note, true)
+    }
+
+    // ---- what routing asks of one row ----
+
+    fn availability(&self, c: &CatalogModel) -> Availability {
+        match (c.model.local, self.local) {
+            (false, _) => Availability::Loaded,
+            (true, Some(local)) => match self.request.session {
+                Some(session) => local.availability_for(&c.model.model, session),
+                None => local.availability(&c.model.model),
+            },
+            (true, None) => Availability::Unavailable,
+        }
+    }
+
+    /// The first capability the task needs that the row lacks, as a sentence.
+    fn missing(&self, c: &CatalogModel) -> Option<String> {
+        self.required
+            .iter()
+            .find_map(|capability| match capability {
+                Capability::Vision => (!c.tags.iter().any(|tag| tag == "vision"))
+                    .then(|| "it reads no images (its row lacks the tag `vision`)".to_string()),
+                Capability::Tools => {
+                    c.tags.iter().any(|tag| tag == "no-tools").then(|| {
+                        "it cannot call tools (its row has the tag `no-tools`)".to_string()
+                    })
                 }
-            }
-        })
-    };
-    let queue_wait = |c: &CatalogModel| match (c.model.local, local) {
-        (true, Some(local)) => local.queue_wait_s(&c.model.model),
-        _ => 0,
-    };
-    let backed_up =
-        |c: &CatalogModel| routing.max_queue_wait_s > 0 && queue_wait(c) > routing.max_queue_wait_s;
-    // Seconds before a local row could start generating, and why a row cannot make the task's
-    // deadline (see `local_delay_s` and `deadline_miss_reason`). A model named in the call is
-    // never judged by the deadline.
-    let delay_s = |c: &CatalogModel| local_delay_s(c, request.session, local);
-    let misses_deadline = |c: &CatalogModel| -> Option<String> {
-        let limit = request.deadline_s?;
-        if request
-            .named
-            .is_some_and(|named| c.id == named || c.model.spec == named)
-        {
+                Capability::LongContext => self.long_context_gap(c),
+            })
+    }
+
+    /// Why the row's context window is too small (or unknown) for a long-context task.
+    fn long_context_gap(&self, c: &CatalogModel) -> Option<String> {
+        let wanted = u64::from(self.routing.long_context_tokens);
+        let window = c.model.context_window.or_else(|| {
+            self.local
+                .filter(|_| c.model.local)
+                .and_then(|local| local.planned_context(&c.model.model))
+        });
+        match window {
+            Some(window) if window >= wanted => None,
+            Some(window) => Some(format!(
+                "its context window of {window} tokens is under {wanted}"
+            )),
+            None => Some(format!(
+                "its context window is unknown, and {wanted} tokens are needed"
+            )),
+        }
+    }
+
+    fn queue_wait(&self, c: &CatalogModel) -> u32 {
+        match (c.model.local, self.local) {
+            (true, Some(local)) => local.queue_wait_s(&c.model.model),
+            _ => 0,
+        }
+    }
+
+    fn backed_up(&self, c: &CatalogModel) -> bool {
+        self.routing.max_queue_wait_s > 0 && self.queue_wait(c) > self.routing.max_queue_wait_s
+    }
+
+    /// Seconds before a local row could start generating (see `local_delay_s`).
+    fn delay_s(&self, c: &CatalogModel) -> u32 {
+        local_delay_s(c, self.request.session, self.local)
+    }
+
+    /// Why a row cannot make the task's deadline (see `deadline_miss_reason`). A model named in
+    /// the call is never judged by the deadline.
+    fn misses_deadline(&self, c: &CatalogModel) -> Option<String> {
+        let limit = self.request.deadline_s?;
+        if self.is_named(c) {
             return None;
         }
-        deadline_miss_reason(c, routing, limit, request.session, local)
-    };
-    // Why the router passes over a row that could otherwise take the task. Rows reached only
-    // by a rule or a name (the CPU lane) are slow on purpose and never skipped for their queue.
-    let skip = |c: &CatalogModel| -> Option<String> {
-        if let Some(reason) = missing(c) {
+        deadline_miss_reason(c, self.routing, limit, self.request.session, self.local)
+    }
+
+    /// Whether the call named this row, by table id or spec.
+    fn is_named(&self, c: &CatalogModel) -> bool {
+        self.request
+            .named
+            .is_some_and(|named| c.id == named || c.model.spec == named)
+    }
+
+    /// Why the router passes over a row that could otherwise take the task. Rows reached only
+    /// by a rule or a name (the CPU lane) are slow on purpose and never skipped for their queue.
+    fn skip(&self, c: &CatalogModel) -> Option<String> {
+        if let Some(reason) = self.missing(c) {
             return Some(reason);
         }
-        if let Some(reason) = (!c.named_only && backed_up(c)).then(|| {
+        if let Some(reason) = (!c.named_only && self.backed_up(c)).then(|| {
             format!(
                 "its expected queue wait of {} s is over the {} s limit (routing.max_queue_wait_s)",
-                queue_wait(c),
-                routing.max_queue_wait_s
+                self.queue_wait(c),
+                self.routing.max_queue_wait_s
             )
         }) {
             return Some(reason);
         }
-        misses_deadline(c)
-    };
-    let usable =
-        |c: &&CatalogModel| availability(c) != Availability::Unavailable && skip(c).is_none();
-    // A user rule's tier is a requirement; a built-in rule's is a preference.
-    let tier = user_rule
-        .and_then(|rule| rule.tier)
-        .map_or(floor_tier, |floor| floor.max(floor_tier));
-    let preferred_tier = builtin_rule
-        .as_ref()
-        .and_then(|rule| rule.tier)
-        .map_or(tier, |floor| floor.max(tier));
-    // An agent's or user rule's location is a requirement; a built-in rule's is a preference.
-    // If no model fits a built-in rule's location and tier, its tier is tried in every allowed
-    // location, then the task's own tier.
-    let location = request
-        .location
-        .or_else(|| user_rule.and_then(|rule| rule.location));
-    let preferred_location = builtin_rule.as_ref().and_then(|rule| rule.location);
-    let in_location = |c: &CatalogModel| location.is_none_or(|wanted| c.location == wanted);
-    // The models passed over that were in the running, for the user to read, and whether the
-    // deadline alone passed over a local row (not its capabilities or its queue).
-    let passed_over = || -> (Vec<String>, bool) {
+        self.misses_deadline(c)
+    }
+
+    fn usable(&self, c: &CatalogModel) -> bool {
+        self.availability(c) != Availability::Unavailable && self.skip(c).is_none()
+    }
+
+    fn in_location(&self, c: &CatalogModel) -> bool {
+        self.location.is_none_or(|wanted| c.location == wanted)
+    }
+
+    // ---- the answer and what it says about the way there ----
+
+    /// The models passed over that were in the running, for the user to read, and whether the
+    /// deadline alone passed over a local row (not its capabilities or its queue).
+    fn passed_over(&self) -> (Vec<String>, bool) {
+        let rule = self.rules.decisive();
         let mut by_deadline = false;
-        let listed = catalog
+        let listed = self
+            .catalog
             .iter()
-            .filter(|c| availability(c) != Availability::Unavailable)
+            .filter(|c| self.availability(c) != Availability::Unavailable)
             .filter_map(|c| {
-                let in_running = request
-                    .named
-                    .is_some_and(|named| c.id == named || c.model.spec == named)
+                let in_running = self.is_named(c)
                     || rule.is_some_and(|rule| rule.use_models.contains(&c.id))
-                    || (!c.named_only && c.tier >= tier && in_location(c));
+                    || (!c.named_only && c.tier >= self.tier && self.in_location(c));
                 // The CPU lane is slow on purpose, so only a deadline passes its rows over.
                 let lane = rule.is_some_and(|rule| rule.cpu_lane)
                     && c.cpu_lane
-                    && c.tier >= tier
-                    && in_location(c);
+                    && c.tier >= self.tier
+                    && self.in_location(c);
                 let reason = if in_running {
-                    skip(c)
+                    self.skip(c)
                 } else if lane {
-                    misses_deadline(c)
+                    self.misses_deadline(c)
                 } else {
                     None
                 };
                 if reason.is_some()
-                    && missing(c).is_none()
-                    && !(!c.named_only && backed_up(c))
-                    && misses_deadline(c).is_some()
+                    && self.missing(c).is_none()
+                    && !(!c.named_only && self.backed_up(c))
+                    && self.misses_deadline(c).is_some()
                 {
                     by_deadline = true;
                 }
@@ -449,136 +589,251 @@ pub(crate) fn route_noted_floor(
             })
             .collect();
         (listed, by_deadline)
-    };
-    let finish = |model: ResolvedModel, note: Option<String>, fell_back: bool| {
-        let (listed, by_deadline) = passed_over();
+    }
+
+    /// The answer with its notes: the step's own note, the models passed over, and, when the
+    /// deadline moved the task to a hosted model, a sentence saying so.
+    fn finish(&self, model: ResolvedModel, note: Option<String>, fell_back: bool) -> Routed {
+        let (listed, by_deadline) = self.passed_over();
         let mut notes: Vec<String> = note.into_iter().collect();
         if !listed.is_empty() {
             notes.push(format!("routing skipped {}", listed.join("; ")));
         }
         if by_deadline && !model.local {
-            // "Moved" is claimed only when, without the deadline, a local row would have won.
-            let open = TaskRequest {
-                deadline_s: None,
-                ..request
-            };
-            let moved = route_noted_floor(catalog, routing, fallback, open, floor_tier, local)
-                .model
-                .local;
-            let paid = model
-                .pricing
-                .is_some_and(|p| p.input_usd_per_mtok + p.output_usd_per_mtok > 0.0);
-            notes.push(if moved && paid {
-                format!(
-                    "the deadline moved this task to a paid hosted model: {}",
-                    model.model
-                )
-            } else {
-                format!(
-                    "the deadline passed over local models; this task runs on hosted model {}",
-                    model.model
-                )
-            });
+            notes.push(self.deadline_note(&model));
         }
         Routed {
             model,
             notes,
             fell_back,
         }
-    };
-    if let Some(named) = request.named
-        && let Some(chosen) = catalog
-            .iter()
-            .filter(usable)
-            .find(|c| c.id == named || c.model.spec == named)
-    {
-        return finish(chosen.model.clone(), None, false);
     }
-    let mut note = None;
-    // Knowledge agents prefer Emperor (or `routing.knowledge_model`): after the user's rules and
-    // before the built-in tag rows. A preference: it gives way to the task's tier, an explicit
-    // location, and a row that cannot take the task now.
-    if request.tags.iter().any(|tag| tag == "knowledge")
-        && user_rule.is_none()
-        && routing.builtin_rules
-    {
-        let wanted = routing.knowledge_model.trim();
+
+    /// The sentence for a task the deadline sent to a hosted model. "Moved" is claimed only
+    /// when, without the deadline, a local row would have won.
+    fn deadline_note(&self, model: &ResolvedModel) -> String {
+        let open = TaskRequest {
+            deadline_s: None,
+            ..self.request
+        };
+        let moved = route_noted_floor(
+            self.catalog,
+            self.routing,
+            self.fallback,
+            open,
+            self.floor_tier,
+            self.local,
+        )
+        .model
+        .local;
+        let paid = model
+            .pricing
+            .is_some_and(|p| p.input_usd_per_mtok + p.output_usd_per_mtok > 0.0);
+        if moved && paid {
+            format!(
+                "the deadline moved this task to a paid hosted model: {}",
+                model.model
+            )
+        } else {
+            format!(
+                "the deadline passed over local models; this task runs on hosted model {}",
+                model.model
+            )
+        }
+    }
+
+    // ---- the steps that choose a row ----
+
+    /// A model the agent named, if it is in the table and can take the task.
+    fn named(&self) -> Option<Routed> {
+        self.request.named?;
+        let chosen = self
+            .catalog
+            .iter()
+            .filter(|c| self.usable(c))
+            .find(|c| self.is_named(c))?;
+        Some(self.finish(chosen.model.clone(), None, false))
+    }
+
+    /// Knowledge agents prefer Emperor (or `routing.knowledge_model`): after the user's rules
+    /// and before the built-in tag rows. A preference: it gives way to the task's tier, an
+    /// explicit location, and a row that cannot take the task now.
+    fn knowledge(&self, note: &mut Option<String>) -> Option<Routed> {
+        if !(self.request.tags.iter().any(|tag| tag == "knowledge")
+            && self.rules.user.is_none()
+            && self.routing.builtin_rules)
+        {
+            return None;
+        }
+        let wanted = self.routing.knowledge_model.trim();
         let row = if wanted.is_empty() {
             // The first Emperor row that can take the task, not the first Emperor row.
-            catalog
+            self.catalog
                 .iter()
                 .filter(|c| is_emperor(c))
-                .find(|c| usable(c) && c.tier >= tier && in_location(c))
+                .find(|c| self.usable(c) && c.tier >= self.tier && self.in_location(c))
         } else {
-            catalog
+            self.catalog
                 .iter()
                 .find(|c| c.id == wanted || c.model.spec == wanted)
         };
         match row {
-            Some(chosen) if usable(&chosen) && chosen.tier >= tier && in_location(chosen) => {
-                return finish(
+            Some(chosen)
+                if self.usable(chosen) && chosen.tier >= self.tier && self.in_location(chosen) =>
+            {
+                return Some(self.finish(
                     chosen.model.clone(),
                     Some(format!(
                         "knowledge agents prefer {}: the task was sent to it",
                         chosen.id
                     )),
                     false,
-                );
+                ));
             }
             None if !wanted.is_empty() => {
-                note = Some(format!(
+                *note = Some(format!(
                     "routing.knowledge_model {wanted} is not available (turned off, missing from \
                      the model folders, or not in the model table), so the knowledge task was \
                      routed normally"
                 ));
             }
             Some(_) if !wanted.is_empty() => {
-                note = Some(format!(
+                *note = Some(format!(
                     "routing.knowledge_model {wanted} cannot take the knowledge task now (queue, \
                      tier or location), so it was routed normally"
                 ));
             }
             _ => {}
         }
+        None
     }
-    if let Some(rule) = rule {
+
+    /// The matching rule's choice: its `use` list in order (an explicit choice, so tier is not
+    /// checked; location is), else, for work that can wait, the CPU lane.
+    fn by_rule(&self, note: &mut Option<String>) -> Option<Routed> {
+        let rule = self.rules.decisive()?;
         let preferred = rule
             .use_models
             .iter()
-            .filter_map(|id| catalog.iter().find(|c| &c.id == id))
-            .filter(usable)
-            .find(|c| in_location(c));
+            .filter_map(|id| self.catalog.iter().find(|c| &c.id == id))
+            .filter(|c| self.usable(c))
+            .find(|c| self.in_location(c));
         if let Some(chosen) = preferred {
-            return finish(chosen.model.clone(), None, false);
+            return Some(self.finish(chosen.model.clone(), None, false));
         }
         if rule.cpu_lane {
-            // Work that can wait prefers the slow lane, but only a row that can take it now:
-            // a lane backed up past the limit is passed over like any other local model.
-            let lane = catalog
-                .iter()
-                .filter(usable)
-                .filter(|c| c.cpu_lane && c.tier >= tier && in_location(c) && !backed_up(c))
-                .min_by_key(|c| (std::cmp::Reverse(c.tier), availability(c)));
-            let tag = rule.when_tag.as_deref().unwrap_or("this");
-            if let Some(chosen) = lane {
-                return finish(
-                    chosen.model.clone(),
-                    Some(format!(
-                        "{tag} tasks prefer the CPU lane: sent to {}",
-                        chosen.id
-                    )),
-                    false,
-                );
-            }
-            if catalog.iter().any(|c| c.cpu_lane) {
-                note = Some(format!(
-                    "no CPU-lane row can take the {tag} task now, so it was routed by tier"
-                ));
-            }
+            return self.cpu_lane(rule, note);
         }
+        None
     }
-    let rank = |c: &CatalogModel| {
-        let preferred = match routing.prefer {
+
+    /// Work that can wait prefers the slow lane, but only a row that can take it now: a lane
+    /// backed up past the limit is passed over like any other local model.
+    fn cpu_lane(&self, rule: &RoutingRule, note: &mut Option<String>) -> Option<Routed> {
+        let lane = self
+            .catalog
+            .iter()
+            .filter(|c| self.usable(c))
+            .filter(|c| {
+                c.cpu_lane && c.tier >= self.tier && self.in_location(c) && !self.backed_up(c)
+            })
+            .min_by_key(|c| (std::cmp::Reverse(c.tier), self.availability(c)));
+        let tag = rule.when_tag.as_deref().unwrap_or("this");
+        if let Some(chosen) = lane {
+            return Some(self.finish(
+                chosen.model.clone(),
+                Some(format!(
+                    "{tag} tasks prefer the CPU lane: sent to {}",
+                    chosen.id
+                )),
+                false,
+            ));
+        }
+        if self.catalog.iter().any(|c| c.cpu_lane) {
+            *note = Some(format!(
+                "no CPU-lane row can take the {tag} task now, so it was routed by tier"
+            ));
+        }
+        None
+    }
+
+    /// The suitable rows ranked by `routing.prefer`, then by price (see [`Router::rank`]): in
+    /// the preferred location and tier, else the preferred tier anywhere allowed, else the
+    /// task's own tier.
+    fn ranked(&self, note: Option<String>) -> Option<Routed> {
+        let chosen = self
+            .best(self.preferred_location, self.preferred_tier)
+            .or_else(|| self.best(None, self.preferred_tier))
+            .or_else(|| self.best(None, self.tier))?;
+        Some(self.finish(chosen.model.clone(), note, false))
+    }
+
+    /// A task confined to one location (an explicit `location`, or a rule's) stays there: when
+    /// only the deadline left nothing in it, drop the deadline.
+    fn without_deadline(&self) -> Option<Routed> {
+        let limit = self.request.deadline_s?;
+        self.location?;
+        let open = TaskRequest {
+            deadline_s: None,
+            ..self.request
+        };
+        let mut routed = route_noted_floor(
+            self.catalog,
+            self.routing,
+            self.fallback,
+            open,
+            self.floor_tier,
+            self.local,
+        );
+        if routed.fell_back {
+            return None;
+        }
+        routed.notes.insert(
+            0,
+            format!(
+                "no model in the task's location could meet its {limit} s deadline, so the deadline was not applied"
+            ),
+        );
+        Some(routed)
+    }
+
+    /// A task confined to one location stays there: when only the queue limit left nothing in
+    /// it, take the least bad row in that location rather than the session's model, which may
+    /// be somewhere else.
+    fn without_queue_limit(&self) -> Option<Routed> {
+        if self.location.is_none() || self.routing.max_queue_wait_s == 0 {
+            return None;
+        }
+        let relaxed = RoutingSettings {
+            max_queue_wait_s: 0,
+            ..self.routing.clone()
+        };
+        let open = TaskRequest {
+            deadline_s: None,
+            ..self.request
+        };
+        let mut routed = route_noted(self.catalog, &relaxed, self.fallback, open, self.local);
+        if routed.fell_back {
+            return None;
+        }
+        let dropped = if self.request.deadline_s.is_some() {
+            "the queue limit and the deadline were"
+        } else {
+            "the queue limit was"
+        };
+        routed.notes.insert(
+            0,
+            format!("every model in the task's location was backed up, so {dropped} not applied"),
+        );
+        Some(routed)
+    }
+
+    // ---- ranking ----
+
+    /// The sort key of a row: not preferred by `routing.prefer`, its price (with the cost score
+    /// on, plus what waiting for it costs), and how soon it is available.
+    fn rank(&self, c: &CatalogModel) -> (bool, f64, Availability) {
+        let preferred = match self.routing.prefer {
             Preference::Cheapest => true,
             Preference::Local => c.location == Location::Local,
             Preference::Cloud => c.location == Location::Cloud,
@@ -588,99 +843,50 @@ pub(crate) fn route_noted_floor(
             .pricing
             .map_or(0.0, |p| p.input_usd_per_mtok + p.output_usd_per_mtok);
         // With the cost score on, what waiting for the row costs is added to its price.
-        let score = if routing.cost_score {
-            price * routing.score_mtok + routing.wait_usd_per_min * f64::from(delay_s(c)) / 60.0
+        let score = if self.routing.cost_score {
+            price * self.routing.score_mtok
+                + self.routing.wait_usd_per_min * f64::from(self.delay_s(c)) / 60.0
         } else {
             price
         };
-        (!preferred, score, availability(c))
-    };
-    let best = |wanted: Option<Location>, tier: Tier| {
-        catalog
+        (!preferred, score, self.availability(c))
+    }
+
+    /// Which of two rows ranks first. Within a cent is a tie, and a tie goes to the local row.
+    /// Only rows in different places can tie: within one place the scores decide exactly, which
+    /// keeps the order transitive.
+    fn by_rank(&self, a: &CatalogModel, b: &CatalogModel) -> std::cmp::Ordering {
+        let (a_rank, b_rank) = (self.rank(a), self.rank(b));
+        let (a_local, b_local) = (a.location == Location::Local, b.location == Location::Local);
+        let by_score = if self.routing.cost_score
+            && a_local != b_local
+            && (a_rank.1 - b_rank.1).abs() < 0.01
+        {
+            b_local.cmp(&a_local)
+        } else {
+            a_rank.1.total_cmp(&b_rank.1)
+        };
+        a_rank
+            .0
+            .cmp(&b_rank.0)
+            .then(by_score)
+            .then(a_rank.2.cmp(&b_rank.2))
+    }
+
+    /// The best usable row at or above `tier` (in `wanted` place, if given): rows reached only
+    /// by a rule or a name are left out.
+    fn best(&self, wanted: Option<Location>, tier: Tier) -> Option<&'a CatalogModel> {
+        self.catalog
             .iter()
-            .filter(usable)
+            .filter(|c| self.usable(c))
             .filter(|c| {
                 !c.named_only
                     && c.tier >= tier
-                    && in_location(c)
+                    && self.in_location(c)
                     && wanted.is_none_or(|w| c.location == w)
             })
-            .min_by(|a, b| {
-                let (a_rank, b_rank) = (rank(a), rank(b));
-                // Within a cent is a tie, and a tie goes to the local row. Only rows in different
-                // places can tie: within one place the scores decide exactly, which keeps the
-                // order transitive.
-                let (a_local, b_local) =
-                    (a.location == Location::Local, b.location == Location::Local);
-                let by_score = if routing.cost_score
-                    && a_local != b_local
-                    && (a_rank.1 - b_rank.1).abs() < 0.01
-                {
-                    b_local.cmp(&a_local)
-                } else {
-                    a_rank.1.total_cmp(&b_rank.1)
-                };
-                a_rank
-                    .0
-                    .cmp(&b_rank.0)
-                    .then(by_score)
-                    .then(a_rank.2.cmp(&b_rank.2))
-            })
-    };
-    let chosen = best(preferred_location, preferred_tier)
-        .or_else(|| best(None, preferred_tier))
-        .or_else(|| best(None, tier));
-    if let Some(chosen) = chosen {
-        return finish(chosen.model.clone(), note, false);
+            .min_by(|a, b| self.by_rank(a, b))
     }
-    // A task confined to one location (an explicit `location`, or a rule's) stays there: when
-    // only the deadline left nothing in it, drop the deadline; when only the queue limit did,
-    // take the least bad row in that location rather than the session's model, which may be
-    // somewhere else.
-    if location.is_some()
-        && let Some(limit) = request.deadline_s
-    {
-        let open = TaskRequest {
-            deadline_s: None,
-            ..request
-        };
-        let mut routed = route_noted_floor(catalog, routing, fallback, open, floor_tier, local);
-        if !routed.fell_back {
-            routed.notes.insert(
-                0,
-                format!(
-                    "no model in the task's location could meet its {limit} s deadline, so the deadline was not applied"
-                ),
-            );
-            return routed;
-        }
-    }
-    if location.is_some() && routing.max_queue_wait_s > 0 {
-        let relaxed = RoutingSettings {
-            max_queue_wait_s: 0,
-            ..routing.clone()
-        };
-        let open = TaskRequest {
-            deadline_s: None,
-            ..request
-        };
-        let mut routed = route_noted(catalog, &relaxed, fallback, open, local);
-        if !routed.fell_back {
-            let dropped = if request.deadline_s.is_some() {
-                "the queue limit and the deadline were"
-            } else {
-                "the queue limit was"
-            };
-            routed.notes.insert(
-                0,
-                format!(
-                    "every model in the task's location was backed up, so {dropped} not applied"
-                ),
-            );
-            return routed;
-        }
-    }
-    finish(fallback.clone(), note, true)
 }
 
 /// Seconds before a local row could start generating: loading it (nothing when it is loaded)
