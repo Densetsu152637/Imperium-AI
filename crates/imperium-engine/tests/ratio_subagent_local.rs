@@ -4,6 +4,7 @@
 //! the whole time.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -239,6 +240,63 @@ fn harness(program: Program, token_cap: Option<u64>) -> Harness {
     }
 }
 
+/// The session's configuration: the local model as its own, the local runtime beside it.
+fn session_config(
+    workspace: Workspace,
+    clients: ChatClients,
+    runtime: &Arc<Runtime>,
+    journal: &Path,
+) -> SessionConfig {
+    SessionConfig {
+        id: "s".into(),
+        workspace,
+        model: Some(ResolvedModel {
+            spec: "local:q".into(),
+            endpoint: Endpoint {
+                base_url: String::new(),
+                api_key: None,
+            },
+            model: "q".into(),
+            pricing: None,
+            local: true,
+            context_window: None,
+            kind: "llamacpp".into(),
+            reasoning: None,
+        }),
+        catalog: Vec::new(),
+        routing: imperium_config::RoutingSettings::default(),
+        clients,
+        local: Some(Arc::clone(runtime) as Arc<dyn LocalModels>),
+        tools: Vec::new(),
+        notices: Vec::new(),
+        extensions: imperium_extensions::Extensions::default(),
+        memory: None,
+        context: None,
+        enforce: imperium_config::Enforce::Warn,
+        pre_approved: Vec::new(),
+        launcher: None,
+        resume: false,
+        resume_policy: imperium_engine::default_resume_policy(),
+        instructions: None,
+        personality: None,
+        max_steps: 8,
+        auto_compact: false,
+        auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
+        loop_guard: Default::default(),
+        background: None,
+        checkpoints: None,
+        budget_gate: None,
+        keep_agent_state: true,
+        effort: Default::default(),
+        knowledge: Default::default(),
+        journal_path: journal.join("s.jsonl"),
+    }
+}
+
 /// Runs the Emperor on a local model with `slots` slots; returns the runtime, the client and
 /// what the subagents reported.
 async fn emperor(slots: u32) -> (Arc<Runtime>, Arc<Client>, Vec<(bool, String)>) {
@@ -266,54 +324,7 @@ async fn emperor(slots: u32) -> (Arc<Runtime>, Arc<Client>, Vec<(bool, String)>)
         .with_mode(PermissionMode::Default);
     let workspace = Workspace::new(&root).unwrap().with_permissions(permissions);
     let session = Session::spawn_with(
-        SessionConfig {
-            id: "s".into(),
-            workspace,
-            model: Some(ResolvedModel {
-                spec: "local:q".into(),
-                endpoint: Endpoint {
-                    base_url: String::new(),
-                    api_key: None,
-                },
-                model: "q".into(),
-                pricing: None,
-                local: true,
-                context_window: None,
-                kind: "llamacpp".into(),
-                reasoning: None,
-            }),
-            catalog: Vec::new(),
-            routing: imperium_config::RoutingSettings::default(),
-            clients,
-            local: Some(Arc::clone(&runtime) as Arc<dyn LocalModels>),
-            tools: Vec::new(),
-            notices: Vec::new(),
-            extensions: imperium_extensions::Extensions::default(),
-            memory: None,
-            context: None,
-            enforce: imperium_config::Enforce::Warn,
-            pre_approved: Vec::new(),
-            launcher: None,
-            resume: false,
-            resume_policy: imperium_engine::default_resume_policy(),
-            instructions: None,
-            personality: None,
-            max_steps: 8,
-            auto_compact: false,
-            auto_compact_at: None,
-            attended: true,
-            attachments: Default::default(),
-            auto_permissions: Default::default(),
-            harness: Default::default(),
-            loop_guard: Default::default(),
-            background: None,
-            checkpoints: None,
-            budget_gate: None,
-            keep_agent_state: true,
-            effort: Default::default(),
-            knowledge: Default::default(),
-            journal_path: journal.path().join("s.jsonl"),
-        },
+        session_config(workspace, clients, &runtime, journal.path()),
         SessionOptions {
             subagent_harnesses: Some(Arc::new(Registry) as Arc<dyn SubagentHarnesses>),
             ratio_harness: Some(Arc::new(harness(
