@@ -27,6 +27,7 @@ const BROWSER_PENDING: &str = "Linux and macOS start the browser in a unit; on W
 const ALLOWED: &[(&str, usize, &str)] = &[
     ("apps/desktop/src-tauri/src/browser.rs", 5, ONE_SHOT),
     ("apps/desktop/src-tauri/src/daemon.rs", 2, USER),
+    ("apps/desktop/src-tauri/src/reveal.rs", 7, ONE_SHOT),
     ("crates/imperium-cli/src/autostart.rs", 2, USER),
     ("crates/imperium-cli/src/pack.rs", 1, USER),
     ("crates/imperium-cli/src/remote.rs", 3, USER),
@@ -47,6 +48,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-ipc/src/inherited_fds.rs", 3, BUILDS),
     ("crates/imperium-ipc/src/landlock_exec.rs", 2, BUILDS),
     ("crates/imperium-local/src/gpu.rs", 2, ONE_SHOT),
+    ("crates/imperium-local/src/gpu_profile.rs", 2, ONE_SHOT),
     ("crates/imperium-local/src/hardware.rs", 2, ONE_SHOT),
     ("crates/imperium-local/src/ncm_runtime.rs", 1, MODELS),
     ("crates/imperium-local/src/process.rs", 7, MODELS),
