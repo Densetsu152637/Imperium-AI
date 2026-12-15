@@ -25,9 +25,5 @@ mod support;
 mod tool_round;
 
 use model_call::Called;
-pub(crate) use support::effective_window;
 use support::thinking_finished;
-pub(super) use support::{
-    Streamed, TurnCost, add_cost, add_usage, currency_of, generation_speed, maybe_signalled,
-    millis, signalled, slot_wait_in_use, token_usage, wait_reason,
-};
+pub(super) use support::{Streamed, TurnCost, add_cost, add_usage, maybe_signalled, signalled};

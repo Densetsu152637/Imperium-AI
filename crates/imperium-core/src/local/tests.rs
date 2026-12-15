@@ -204,3 +204,41 @@ async fn cpu_lane_listing_reports_the_lane_and_the_measured_speed() {
     assert_eq!(critic.tokens_per_s, Some(12.0));
     assert_eq!(row(&listing, "coder").tokens_per_s, None);
 }
+
+#[tokio::test]
+async fn a_hugging_face_folder_without_vllm_gets_the_exact_unavailable_message() {
+    let hardware = Hardware {
+        gpus: Vec::new(),
+        ram_total_bytes: 64 * GIB,
+        ram_available_bytes: 64 * GIB,
+        cpu_cores: 16,
+        unified_memory: false,
+        overridden: true,
+        vram_overridden: false,
+    };
+    let supervisor = Supervisor::start(
+        Vec::new(),
+        settings("").runtime.llamacpp.clone(),
+        Runtimes::default(),
+        &hardware,
+        Arc::new(FakeLauncher),
+    );
+    let runtime = LocalRuntime {
+        residency: ResidencyController::new(&supervisor, None),
+        supervisor,
+        scanned: Mutex::new((Vec::new(), Vec::new())),
+        hardware,
+        server: Arc::new(Mutex::new(("cpu".into(), PathBuf::from("llama-server")))),
+        launcher: None,
+        vllm_available: false,
+        ncm_data: None,
+    };
+    let mut folder = model("folder", 6);
+    folder.format = Format::Safetensors;
+    let expected = if cfg!(windows) {
+        "vLLM, which serves Hugging Face folders, runs inside WSL2 on Windows: run `imperium runtime vllm setup --wsl`, or use a GGUF build of this model"
+    } else {
+        "vLLM, which serves Hugging Face folders, runs on Linux or WSL2 only; use a GGUF build of this model here"
+    };
+    assert_eq!(runtime.model_problem(&folder).as_deref(), Some(expected));
+}

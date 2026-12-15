@@ -1346,7 +1346,11 @@ commands.memory_mb = 4096",
     #[test]
     fn an_environment_can_only_turn_ratio_off() {
         let on = project(&[("config.toml", "[ratio]\nenabled = true\ntrust = \"allow\"")]);
-        let out = applied(&on, "");
+        let out = applied(
+            &on,
+            "[ratio]
+enabled = false",
+        );
         assert!(!out.settings.ratio.enabled);
         assert!(
             out.refused

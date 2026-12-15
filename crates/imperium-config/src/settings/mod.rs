@@ -130,8 +130,8 @@ pub struct Settings {
     /// `[harness]`: aids for small models (see docs/03-agent-engine.md#harness-aids-for-small-models).
     #[serde(default)]
     pub harness: HarnessSettings,
-    /// `[ratio]`: harnesses written in Ratio. Off unless the user's
-    /// own config turns it on; an environment's config can only turn it off.
+    /// `[ratio]`: harnesses written in Ratio. On unless the user's
+    /// own config turns it off; an environment's config can only turn it off too.
     #[serde(default)]
     pub ratio: RatioSettings,
     /// `[escalation]`: the user's opt-in to a takeover of a subagent task that keeps being

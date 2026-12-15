@@ -518,7 +518,7 @@ one is added without editing its callers:
 
 `imperium-core` owns every decision about which local models and KV caches are in memory
 ([04](04-models-and-routing.md#residency-controller-implemented)). Its
-`ResidencyController` (`crates/imperium-core/src/residency.rs`) runs one plan loop per local
+`ResidencyController` (`crates/imperium-core/src/residency/mod.rs`) runs one plan loop per local
 runtime and is the policy calls consult; the `imperium-local` supervisor executes:
 
 ```text

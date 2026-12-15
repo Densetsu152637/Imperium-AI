@@ -121,7 +121,7 @@ impl Agent {
         let model = self.model.clone();
         let holder = self.holder();
         match self.client_for(&model, &holder, None, false).await {
-            Ok((client, _)) => ControlFlow::Continue((model, client)),
+            Ok(ticket) => ControlFlow::Continue((model, ticket.client)),
             Err(message) => ControlFlow::Break(self.fail_turn(message, Usage::default())),
         }
     }
