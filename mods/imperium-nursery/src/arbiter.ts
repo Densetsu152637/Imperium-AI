@@ -22,6 +22,7 @@ import type { PetsArbiter, PetsShown, PetsSource } from './types.ts'
 import type { Catalog } from './pet.ts'
 import { resolveAnimation } from './pet.ts'
 
+/** What the arbiter reads besides its own state: the pet's animations and the nursery settings. */
 export type Env = {
   catalog: Catalog
   sleepAfterMs: number
@@ -30,6 +31,7 @@ export type Env = {
   rng?: () => number
 }
 
+/** An event the arbiter takes: a lifecycle change, a source's loop, or a one-shot. */
 export type PetEvent =
   | { type: 'start' }
   | { type: 'show' }
@@ -47,13 +49,18 @@ export type PetEvent =
   | { type: 'unblock'; source: string; id: string }
   | { type: 'shot'; name: string; source: string | null }
 
+/** The window in which one-shots arriving together are merged, in ms (rule 3). */
 export const COALESCE_MS = 1500
+/** The direction the pet faces for the main conversation, in degrees. */
 export const MAIN_DIR = 180
 /** Directions handed to subagents in spawn order: the lower half, 90 to 270 degrees. */
 export const SUB_DIRS = [112.5, 247.5, 135, 225, 90, 270, 157.5, 202.5]
+/** The least idle time before a fidget, in ms. */
 export const FIDGET_MIN_MS = 20_000
+/** The random extra idle time before a fidget, in ms. */
 export const FIDGET_SPAN_MS = 40_000
 
+/** The state of a new pet at `now`: hidden, idle, with only the main source, and seeded with `seed` for its fidgets. */
 export function initial(now: number, seed = 1): PetsArbiter {
   return {
     sources: { main: { kind: 'main', base: null, over: null, since: now, waits: {} } },
@@ -455,6 +462,7 @@ export function dispatch(state: PetsArbiter, ev: PetEvent, now: number, env: Env
 
 // --- answers --------------------------------------------------------------------------------
 
+/** The answer `current` gives. */
 export type Current = {
   /** The logical animation (what the arbiter chose); resolve it against the pet to draw it. */
   name: string
