@@ -423,10 +423,10 @@ mod tests {
     /// `GetShortPathNameW`); `None` when the volume keeps no short names.
     #[cfg(windows)]
     fn short_form(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::process::CommandExt;
         let out = std::process::Command::new("cmd")
-            .args(["/C", "for", "%I", "in"])
-            .arg(format!("(\"{}\")", path.display()))
-            .args(["do", "@echo", "%~sI"])
+            .arg("/C")
+            .raw_arg(format!("for %I in (\"{}\") do @echo %~sI", path.display()))
             .output()
             .ok()?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -461,6 +461,19 @@ mod tests {
         assert!(refusal(&theirs.display().to_string(), &theirs_resolved, &list).is_some());
         let theirs_short = short_form(&theirs).unwrap();
         assert!(refusal(&theirs_short.display().to_string(), &theirs_resolved, &list).is_some());
+    }
+
+    #[test]
+    fn a_short_spelling_is_judged_by_the_long_path_it_resolves_to() {
+        let list = home_entries(Path::new("/home/me"));
+        assert!(
+            refusal("/home/ME~1/x", Path::new("/home/me/x"), &list).is_none(),
+            "the user's own folder, spelled short"
+        );
+        assert!(
+            refusal("/home/OTHER~1/x", Path::new("/home/other/x"), &list).is_some(),
+            "another user's folder, spelled short"
+        );
     }
 
     #[test]
