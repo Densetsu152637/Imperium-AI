@@ -96,9 +96,11 @@ pub enum SessionEvent {
         #[ts(optional)]
         user_only: Option<bool>,
     },
-    /// The daemon took a permission request back unanswered (a `run_script` program waited too
-    /// long for it): the call was denied, and a `session.respond` for the request is now
-    /// refused as expired.
+    /// A permission request is over without the agent moving on. Either the daemon took it back
+    /// unanswered (a `run_script` program waited too long: the call was denied, and a
+    /// `session.respond` for the request is now refused as expired), or a request raised outside
+    /// a tool call, such as a lesson proposal, was answered or abandoned at the session's end.
+    /// A client stops asking for `request_id` either way.
     PermissionWithdrawn {
         #[ts(type = "number")]
         request_id: u64,
