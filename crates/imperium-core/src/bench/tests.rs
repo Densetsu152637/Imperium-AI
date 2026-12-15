@@ -359,3 +359,48 @@ fn the_request_is_pinned_to_the_leases_slot_for_llama_cpp_only() {
     assert!(uncapped.get("id_slot").is_none());
     assert!(uncapped.get("chat_template_kwargs").is_none());
 }
+
+fn model_row(
+    id: &str,
+    problem: Option<&str>,
+    enabled: bool,
+) -> imperium_protocol::methods::LocalModelRow {
+    serde_json::from_value(json!({
+        "id": id, "runtime": "llamacpp", "path": format!("/models/{id}.gguf"),
+        "problem": problem, "architecture": null, "quantization": null, "parts": 1,
+        "size_bytes": 1, "context_length": null, "required_bytes": 1, "placement": "gpu",
+        "gpu_layers": null, "loaded": false, "slots": 1, "slots_in_use": 0, "queued": 0,
+        "enabled": enabled, "own_enabled": enabled,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_run_measures_the_model_named_or_every_one_that_can_run_here() {
+    use super::run::chosen_models;
+    let rows = [
+        model_row("a", None, true),
+        model_row("broken", Some("no GPU"), true),
+        model_row("off", None, false),
+        model_row("b", None, true),
+    ];
+    assert_eq!(chosen_models(&rows, None).unwrap(), ["a", "b"]);
+    assert_eq!(chosen_models(&rows, Some("  ")).unwrap(), ["a", "b"]);
+    assert_eq!(chosen_models(&rows, Some("llamacpp:b")).unwrap(), ["b"]);
+    let message = |wanted| chosen_models(&rows, Some(wanted)).unwrap_err().message;
+    assert_eq!(
+        message("nope"),
+        "no local model \"nope\" in the model folders; see models.local"
+    );
+    assert_eq!(message("broken"), "broken cannot run here: no GPU");
+    assert_eq!(
+        message("off"),
+        "off is turned off (\"Use this model\" in Settings → Models)"
+    );
+    assert_eq!(
+        chosen_models(&[model_row("off", None, false)], None)
+            .unwrap_err()
+            .message,
+        "There are no local models that can run here."
+    );
+}

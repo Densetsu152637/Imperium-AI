@@ -1,5 +1,7 @@
 //! The launcher an agent's subagent and session spawns go through.
 
+use imperium_protocol::methods::EnvironmentInfo;
+
 use super::*;
 
 /// Where a launcher's sessions work.
@@ -115,92 +117,35 @@ impl Launcher {
     pub(super) fn start<'a>(&'a self, request: LaunchRequest<'a>) -> LaunchFuture<'a> {
         Box::pin(async move {
             let daemon = self.daemon.upgrade().ok_or("the daemon is stopping")?;
-            let mut brief = request.brief.to_string();
-            let mut model = request.model;
-            let mut ticket = None;
-            let mut started_by = None;
-            let mut announce = None;
+            let mut start = Start {
+                brief: request.brief.to_string(),
+                model: request.model,
+                ticket: None,
+                started_by: None,
+                announce: None,
+            };
             if let Target::Environment { environment, agent } = &self.target {
-                let env = daemon
-                    .environments()
-                    .get(environment)
-                    .ok_or("the environment is gone")?;
-                let definition = env
-                    .agents
-                    .iter()
-                    .find(|candidate| candidate.id == *agent)
-                    .cloned()
-                    .ok_or("the agent is gone")?;
-                let initiative = crate::initiative::initiative_turn(&daemon, agent);
-                let reason = request
-                    .reason
-                    .map(str::trim)
-                    .filter(|reason| !reason.is_empty());
-                if initiative {
-                    ticket = Some(crate::initiative::permit_start(
-                        &daemon,
-                        &env,
-                        &definition,
-                        request.reason,
-                        request.source,
-                    )?);
-                    brief = crate::initiative::with_source(&brief, request.source);
-                    // The agent does not choose the model of work it starts on its own.
-                    model = None;
-                }
-                started_by = Some(StartedBy {
-                    environment_id: env.id.clone(),
-                    environment_name: env.name.clone(),
-                    agent_id: definition.id.clone(),
-                    agent_name: definition.name.clone(),
-                    kind: if initiative { "initiative" } else { "agent" }.into(),
-                    reason: reason.map_or_else(
-                        || "started while working for you".to_string(),
-                        str::to_string,
-                    ),
-                    source: request.source.map(str::to_string),
-                });
-                if initiative {
-                    announce = Some((env, definition));
-                }
+                start.for_environment_agent(&daemon, environment, agent, &request)?;
             }
             self.reserve()?;
             let mut release = Release {
                 active: Arc::clone(&self.active),
                 initiative: None,
             };
-            // What it starts is background work: it ranks below the user's sessions, and runs in
-            // the default permission mode (the safety floor applies; nobody is there to answer
-            // more, so what asks goes to the approval queue).
-            // An environment's own file may still make it stricter.
-            let environment_id = match &self.target {
-                Target::Folder(_) => None,
-                Target::Environment { environment, .. }
-                | Target::EnvironmentProject(environment) => Some(environment.as_str()),
-            };
-            let options = SessionOptions {
-                background: true,
-                permission_mode: Some(match environment_id {
-                    Some(id) => {
-                        daemon.unattended_mode(&daemon.environment_settings(Some(id)).settings)
-                    }
-                    None => imperium_api::PermissionMode::Default,
-                }),
-                started_by,
-                agent_id: self.agent_id.clone(),
-                ..SessionOptions::default()
-            };
+            let options = self.session_options(&daemon, start.started_by);
             let created = match &self.target {
-                Target::Folder(project) => daemon.create_session_with(project, model, options),
+                Target::Folder(project) => {
+                    daemon.create_session_with(project, start.model, options)
+                }
                 Target::Environment { environment, .. }
                 | Target::EnvironmentProject(environment) => {
-                    daemon.create_in_environment(environment, model, options)
+                    daemon.create_in_environment(environment, start.model, options)
                 }
             };
             let (session, events) = created.map_err(|error| error.to_string())?;
             let id = session.id().to_string();
-            release.initiative = ticket.map(|ticket| ticket.commit(&id));
-            if let Some((env, agent)) = &announce {
+            release.initiative = start.ticket.map(|ticket| ticket.commit(&id));
+            if let Some((env, agent)) = &start.announce {
                 crate::initiative::announce_started(
                     &daemon,
                     env,
@@ -213,7 +158,7 @@ impl Launcher {
                 daemon,
                 session,
                 events,
-                brief,
+                start.brief,
                 self.prefer_quiet,
                 self.max_defer,
                 Some(Arc::clone(&self.agent)),
@@ -221,6 +166,99 @@ impl Launcher {
             );
             Ok(id)
         })
+    }
+
+    /// What the session starts with. It is background work: it ranks below the user's
+    /// sessions, and runs in the default permission mode (the safety floor applies; nobody is
+    /// there to answer more, so what asks goes to the approval queue). An environment's own
+    /// file may still make it stricter.
+    fn session_options(
+        &self,
+        daemon: &Arc<DaemonState>,
+        started_by: Option<StartedBy>,
+    ) -> SessionOptions {
+        let environment_id = match &self.target {
+            Target::Folder(_) => None,
+            Target::Environment { environment, .. } | Target::EnvironmentProject(environment) => {
+                Some(environment.as_str())
+            }
+        };
+        SessionOptions {
+            background: true,
+            permission_mode: Some(match environment_id {
+                Some(id) => daemon.unattended_mode(&daemon.environment_settings(Some(id)).settings),
+                None => imperium_api::PermissionMode::Default,
+            }),
+            started_by,
+            agent_id: self.agent_id.clone(),
+            ..SessionOptions::default()
+        }
+    }
+}
+
+/// What a start works out before the session exists: its brief and model (an initiative turn
+/// rewrites both), the initiative ticket it holds, who started it and whom to tell.
+struct Start<'a> {
+    brief: String,
+    model: Option<&'a str>,
+    ticket: Option<crate::initiative::Ticket>,
+    started_by: Option<StartedBy>,
+    announce: Option<(EnvironmentInfo, EnvironmentAgent)>,
+}
+
+impl<'a> Start<'a> {
+    /// Fills in a persistent agent's start. During an initiative turn the agent's initiative
+    /// and limits must allow it, the brief names its source, and the agent does not choose the
+    /// model of work it starts on its own.
+    fn for_environment_agent(
+        &mut self,
+        daemon: &Arc<DaemonState>,
+        environment: &str,
+        agent: &str,
+        request: &LaunchRequest<'_>,
+    ) -> Result<(), String> {
+        let env = daemon
+            .environments()
+            .get(environment)
+            .ok_or("the environment is gone")?;
+        let definition = env
+            .agents
+            .iter()
+            .find(|candidate| candidate.id == *agent)
+            .cloned()
+            .ok_or("the agent is gone")?;
+        let initiative = crate::initiative::initiative_turn(daemon, agent);
+        let reason = request
+            .reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty());
+        if initiative {
+            self.ticket = Some(crate::initiative::permit_start(
+                daemon,
+                &env,
+                &definition,
+                request.reason,
+                request.source,
+            )?);
+            self.brief = crate::initiative::with_source(&self.brief, request.source);
+            self.model = None;
+        }
+        self.started_by = Some(StartedBy {
+            environment_id: env.id.clone(),
+            environment_name: env.name.clone(),
+            agent_id: definition.id.clone(),
+            agent_name: definition.name.clone(),
+            kind: if initiative { "initiative" } else { "agent" }.into(),
+            reason: reason.map_or_else(
+                || "started while working for you".to_string(),
+                str::to_string,
+            ),
+            source: request.source.map(str::to_string),
+        });
+        if initiative {
+            self.announce = Some((env, definition));
+        }
+        Ok(())
     }
 }
 

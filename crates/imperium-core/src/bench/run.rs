@@ -1,5 +1,7 @@
 //! Starting a run and driving it through its models.
 
+use imperium_protocol::methods::LocalModelRow;
+
 use super::*;
 
 /// `models.bench`: chooses the models, starts the run, and returns it.
@@ -13,14 +15,39 @@ pub(crate) fn start(
         ));
     }
     let listing = state.local_models();
-    let models: Vec<String> = match params.model.as_deref().map(str::trim) {
+    let models = chosen_models(&listing.models, params.model.as_deref())?;
+    let bench = state.bench();
+    let run = begin_run(bench, &models)?;
+    state.announce(MODEL_BENCH_PROGRESS, &run);
+    let task = tokio::spawn(run_all(
+        Arc::clone(&state),
+        run.run_id.clone(),
+        models,
+        params.cold.unwrap_or(true),
+    ));
+    bench.update_entry(&run.run_id, |entry| match entry.run.state.as_str() {
+        "running" => entry.abort = Some(task.abort_handle()),
+        // Cancelled before the handle was stored.
+        _ => task.abort(),
+    });
+    fail_if_panicked(Arc::clone(&state), run.run_id.clone(), task);
+    Ok(run)
+}
+
+/// The models a run measures: the one named, which must exist, run here and be turned on, or
+/// else every model that can run.
+pub(super) fn chosen_models(
+    rows: &[LocalModelRow],
+    wanted: Option<&str>,
+) -> Result<Vec<String>, ErrorObject> {
+    let models: Vec<String> = match wanted.map(str::trim) {
         Some(wanted) if !wanted.is_empty() => {
             let id = wanted
                 .strip_prefix("llamacpp:")
                 .or_else(|| wanted.strip_prefix("vllm:"))
                 .or_else(|| wanted.strip_prefix("ncm:"))
                 .unwrap_or(wanted);
-            let Some(row) = listing.models.iter().find(|row| row.id == id) else {
+            let Some(row) = rows.iter().find(|row| row.id == id) else {
                 return Err(invalid(format!(
                     "no local model {wanted:?} in the model folders; see models.local"
                 )));
@@ -36,8 +63,7 @@ pub(crate) fn start(
             }
             vec![row.id.clone()]
         }
-        _ => listing
-            .models
+        _ => rows
             .iter()
             .filter(|row| row.problem.is_none() && row.enabled)
             .map(|row| row.id.clone())
@@ -46,69 +72,60 @@ pub(crate) fn start(
     if models.is_empty() {
         return Err(invalid("There are no local models that can run here."));
     }
-    let bench = state.bench();
-    let run = {
-        let mut runs = bench.lock();
-        if runs.iter().any(|entry| entry.run.state == "running") {
-            return Err(invalid(
-                "A benchmark is already running; wait for it or cancel it.",
-            ));
-        }
-        // The list of runs is bounded: the oldest finished ones go.
-        while runs.len() >= KEEP_RUNS {
-            runs.remove(0);
-        }
-        let number = bench.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let run = BenchRun {
-            run_id: format!("bench-{number}"),
-            state: "running".into(),
-            models: models.clone(),
-            current: None,
-            step: Some("starting".into()),
-            models_done: 0,
-            results: Vec::new(),
-            message: None,
-        };
-        runs.push(Entry {
-            run: run.clone(),
-            abort: None,
-        });
-        run
+    Ok(models)
+}
+
+/// Records a new running run, refusing while another runs and dropping the oldest finished
+/// runs past [`KEEP_RUNS`].
+fn begin_run(bench: &Bench, models: &[String]) -> Result<BenchRun, ErrorObject> {
+    let mut runs = bench.lock();
+    if runs.iter().any(|entry| entry.run.state == "running") {
+        return Err(invalid(
+            "A benchmark is already running; wait for it or cancel it.",
+        ));
+    }
+    // The list of runs is bounded: the oldest finished ones go.
+    while runs.len() >= KEEP_RUNS {
+        runs.remove(0);
+    }
+    let number = bench.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    let run = BenchRun {
+        run_id: format!("bench-{number}"),
+        state: "running".into(),
+        models: models.to_vec(),
+        current: None,
+        step: Some("starting".into()),
+        models_done: 0,
+        results: Vec::new(),
+        message: None,
     };
-    state.announce(MODEL_BENCH_PROGRESS, &run);
-    let task = tokio::spawn(run_all(
-        Arc::clone(&state),
-        run.run_id.clone(),
-        models,
-        params.cold.unwrap_or(true),
-    ));
-    bench.update_entry(&run.run_id, |entry| match entry.run.state.as_str() {
-        "running" => entry.abort = Some(task.abort_handle()),
-        // Cancelled before the handle was stored.
-        _ => task.abort(),
+    runs.push(Entry {
+        run: run.clone(),
+        abort: None,
     });
-    // A run whose task panics must not stay `running` for ever.
-    let watched = Arc::clone(&state);
-    let watched_id = run.run_id.clone();
+    Ok(run)
+}
+
+/// A run whose task panics must not stay `running` for ever.
+fn fail_if_panicked(state: Arc<DaemonState>, run_id: String, task: JoinHandle<()>) {
     tokio::spawn(async move {
         if let Err(error) = task.await
             && error.is_panic()
         {
-            tracing::error!(run = %watched_id, "the benchmark task panicked");
-            let bench = watched.bench();
-            bench.update_entry(&watched_id, |entry| {
+            tracing::error!(run = %run_id, "the benchmark task panicked");
+            let bench = state.bench();
+            bench.update_entry(&run_id, |entry| {
                 if entry.run.state == "running" {
                     entry.abort = None;
                     entry.run.state = "failed".into();
                     entry.run.current = None;
                     entry.run.step = None;
                     entry.run.message = Some("The benchmark stopped unexpectedly.".into());
-                    watched.announce(MODEL_BENCH_PROGRESS, entry.run.clone());
+                    state.announce(MODEL_BENCH_PROGRESS, entry.run.clone());
                 }
             });
         }
     });
-    Ok(run)
 }
 
 impl Bench {
