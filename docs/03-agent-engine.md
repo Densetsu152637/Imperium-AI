@@ -1549,7 +1549,8 @@ journal as Markdown or JSON, running or archived (`session.export`,
 ## Ratio harness selection (implemented)
 
 RatioHost stage 4. What a session's root agent runs is chosen by the user only, needs
-`ratio.enabled` in the user's own configuration, and is pinned when chosen:
+`ratio.enabled` (on by default; `enabled = false` in the user's own configuration refuses every
+harness), and is pinned when chosen:
 
 - **Names.** `native`; a **harness profile** (a bare name matching one of your
   `<config>/agents/` files with a `harness` field, else a built-in profile named after a package
@@ -1793,7 +1794,7 @@ loop, whatever the root agent runs.
   such a file is refused. `harness` cannot be combined with `single_call` or `knowledge`.
 - **What may be named.** The daemon's registry decides before anything starts, and a refusal is
   the `spawn_agent` call's error ([06](06-extensibility.md#named-agents-implemented)):
-  `ratio.enabled` must be on; a model names only a package `harness.offered` lists (`std:*` by
+  `ratio.enabled` must be on (it is by default); a model names only a package `harness.offered` lists (`std:*` by
   default), never a file; the user's own agent file and a built-in profile name any package; a
   project's, a plugin's or a workflow pack's agent file names only an offered package, and its
   `harness_settings` are ignored with a notice. `plugin:` and `project:` packages are refused

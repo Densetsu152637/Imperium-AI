@@ -161,7 +161,7 @@ async fn a_session_pins_its_harness_until_the_user_selects_again() {
 #[tokio::test]
 async fn a_harness_session_needs_ratio_enabled() {
     let home = tempfile::tempdir().unwrap();
-    let state = daemon(home.path(), "");
+    let state = daemon(home.path(), "[ratio]\nenabled = false");
     let project = tempfile::tempdir().unwrap();
     let mut user = connect(&state);
     let refused = rpc(
@@ -365,7 +365,7 @@ async fn a_plain_agent_named_like_a_harness_profile_does_not_shadow_it() {
 async fn a_refused_harness_leaves_no_worktree_branch_or_session_behind() {
     let home = tempfile::tempdir().unwrap();
     // `ratio.enabled` is off, so `consul` is refused.
-    let state = daemon(home.path(), "");
+    let state = daemon(home.path(), "[ratio]\nenabled = false");
     let repo = tempfile::tempdir().unwrap();
     let git = |args: &[&str]| {
         let out = std::process::Command::new("git")
@@ -551,7 +551,7 @@ async fn a_resume_whose_profile_no_longer_selects_keeps_its_narrowing() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     touch_journal(home.path(), &id);
     // `ratio.enabled` is now off: `careful` no longer selects.
-    let restarted = daemon_at(home.path(), &url, "");
+    let restarted = daemon_at(home.path(), &url, "[ratio]\nenabled = false");
     assert_eq!(restarted.resume_sessions(), 1);
     let tools = offered_tools(&restarted, &id, &requests).await;
     assert_eq!(tools, ["read_file"], "the narrowing is kept");
@@ -589,7 +589,7 @@ async fn a_resume_that_cannot_know_its_profiles_narrowing_is_refused() {
     assert!(meta["root_profile"].is_object(), "{meta:#}");
     meta.as_object_mut().unwrap().remove("root_profile");
     std::fs::write(&meta_path, meta.to_string()).unwrap();
-    let restarted = daemon_at(home.path(), &url, "");
+    let restarted = daemon_at(home.path(), &url, "[ratio]\nenabled = false");
     assert_eq!(restarted.resume_sessions(), 0, "refused");
     assert!(restarted.session(&id).is_none());
 }
