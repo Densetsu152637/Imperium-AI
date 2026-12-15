@@ -30,6 +30,8 @@ pub(super) struct Printed {
 }
 
 impl Printed {
+    /// An empty buffer that keeps at most `cap` characters: two thirds from the start of the
+    /// output and the rest from its end.
     pub(super) fn new(cap: usize) -> Self {
         let head_cap = cap * 2 / 3;
         Self {
@@ -41,6 +43,7 @@ impl Printed {
         }
     }
 
+    /// Adds printed text, keeping only what the head and the tail can hold and noting a cut.
     pub(super) fn push(&mut self, text: &str) {
         let have = self.head.chars().count();
         let rest = if have < self.head_cap && self.tail.is_empty() {

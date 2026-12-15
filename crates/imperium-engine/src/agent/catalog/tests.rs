@@ -516,7 +516,7 @@ fn sources(dir: &std::path::Path, base: &std::path::Path, out: &mut Vec<(String,
 
 /// Every reader of a call's name or arguments goes through
 /// `effective_call`. The scan covers every source file of the engine except the ones that
-/// dispatch the unwrapped call (`catalog.rs` and the files under `catalog/`, `tools.rs`) or translate the outer call's names (`tool_edits.rs`) and test modules: a read of
+/// dispatch the unwrapped call (`catalog.rs`, the `catalog/` files that hold the call readers, `tools.rs`) or translate the outer call's names (`tool_edits.rs`) and test modules: a read of
 /// `<value>.function.name` or `.function.arguments` must be on a value bound from
 /// `effective_call(..)` (a `let <value> = effective_call(..)` just above) or on the same
 /// line as the call. The one stored-text reader that counts the call as it was sent is
@@ -527,7 +527,15 @@ fn no_other_raw_call_name_comparison_remains() {
     let mut files = Vec::new();
     sources(&base, &base, &mut files);
     assert!(files.len() > 20, "{} files", files.len());
-    let allowed = ["agent/catalog.rs", "agent/tools.rs", "tool_edits.rs"];
+    let allowed = [
+        "agent/catalog.rs",
+        "agent/catalog/call.rs",
+        "agent/catalog/loaded.rs",
+        "agent/catalog/session.rs",
+        "agent/catalog/tests.rs",
+        "agent/tools.rs",
+        "tool_edits.rs",
+    ];
     // Counts what the model was sent, so reads the stored call as it is.
     // The raw-parse sites of `call_repair.rs`: it reads what a model wrote, before any
     // `call_tool` wrapping and before the call is stored, so these lines are exact.
@@ -557,7 +565,7 @@ fn no_other_raw_call_name_comparison_remains() {
         "c.function.arguments = \"{}\".to_owned();",
     ];
     for (file, text) in files {
-        if allowed.contains(&file.as_str()) || file.starts_with("agent/catalog/") {
+        if allowed.contains(&file.as_str()) {
             continue;
         }
         let found = if file == "agent/call_repair.rs" {

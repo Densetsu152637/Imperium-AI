@@ -36,6 +36,7 @@ pub(in crate::agent) fn core_names() -> Vec<String> {
     CORE_TOOLS.iter().map(|name| (*name).to_string()).collect()
 }
 
+/// The `call_tool` tool as the model sees it.
 pub(in crate::agent) fn call_tool_spec() -> ToolSpec {
     tool_spec(contract::call_tool())
 }

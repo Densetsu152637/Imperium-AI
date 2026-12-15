@@ -13,6 +13,7 @@ struct Case {
     needs_tools: bool,
     deadline_s: Option<u32>,
     local: Option<ScoredLocal>,
+    session: Option<&'static str>,
 }
 
 impl Case {
@@ -29,6 +30,7 @@ impl Case {
             needs_tools: false,
             deadline_s: None,
             local: None,
+            session: None,
         }
     }
 
@@ -46,7 +48,7 @@ impl Case {
             tier: self.tier,
             location: self.location,
             tags: &self.tags,
-            session: None,
+            session: self.session,
             needs_tools: self.needs_tools,
             deadline_s: self.deadline_s,
         };
@@ -85,6 +87,13 @@ fn characterisation_cases() -> Vec<Case> {
     };
     let mut emperor_rows = catalog();
     tagged(&mut emperor_rows, "big", &["emperor"]);
+    let mut unpaid_rows = local_catalog();
+    unpaid_rows
+        .iter_mut()
+        .find(|c| c.id == "mid")
+        .unwrap()
+        .model
+        .pricing = None;
     let mut vision_rows = catalog();
     tagged(&mut vision_rows, "mid", &["vision"]);
     let mut no_tools_rows = catalog();
@@ -108,8 +117,8 @@ fn characterisation_cases() -> Vec<Case> {
         Case::new("lane-backed-up", lane_catalog()).tags(&["critique"]),
         Case::new("knowledge-emperor", emperor_rows.clone()).tags(&["knowledge"]),
         Case::new("knowledge-missing-model", catalog()).tags(&["knowledge"]),
-        Case::new("knowledge-model-too-low", emperor_rows).tags(&["knowledge"]),
-        Case::new("vision", vision_rows).tags(&["vision"]),
+        Case::new("knowledge-model-too-low", emperor_rows.clone()).tags(&["knowledge"]),
+        Case::new("vision", vision_rows.clone()).tags(&["vision"]),
         Case::new("no-tools", no_tools_rows),
         Case::new("long-context", windowed).tags(&["long-context"]),
         Case::new("queue-skip", local_catalog()),
@@ -117,6 +126,15 @@ fn characterisation_cases() -> Vec<Case> {
         Case::new("location-deadline-unmeetable", local_catalog()),
         Case::new("deadline-moves-to-hosted", local_catalog()),
         Case::new("cost-score-tie", local_catalog()),
+        Case::new("deadline-hosted-unpaid", unpaid_rows),
+        Case::new("knowledge-model-usable", catalog()).tags(&["knowledge"]),
+        Case::new("knowledge-user-rule", emperor_rows.clone()).tags(&["knowledge"]),
+        Case::new("knowledge-builtin-off", emperor_rows).tags(&["knowledge"]),
+        Case::new("cpu-lane-rule-without-tag", lane_catalog()),
+        Case::new("rule-requires-vision", vision_rows),
+        Case::new("named-with-deadline", local_catalog()),
+        Case::new("session-request", local_catalog()),
+        Case::new("cheapest-availability-tie", local_catalog()),
     ];
     let by = |cases: &mut [Case], name: &str| -> usize {
         cases.iter().position(|c| c.name == name).unwrap()
@@ -199,6 +217,46 @@ fn characterisation_cases() -> Vec<Case> {
         ("small", Availability::Fits, 30, 0, None),
         ("large", Availability::Fits, 60, 0, None),
     ]));
+    let i = by(&mut cases, "deadline-hosted-unpaid");
+    cases[i].routing.prefer = Preference::Local;
+    cases[i].deadline_s = Some(5);
+    cases[i].local = Some(slow());
+    let i = by(&mut cases, "knowledge-model-usable");
+    cases[i].routing.knowledge_model = "mid".into();
+    let i = by(&mut cases, "knowledge-user-rule");
+    cases[i].routing = user_rule(RoutingRule {
+        when_tag: Some("knowledge".into()),
+        ..RoutingRule::default()
+    });
+    let i = by(&mut cases, "knowledge-builtin-off");
+    cases[i].routing.builtin_rules = false;
+    let i = by(&mut cases, "cpu-lane-rule-without-tag");
+    cases[i].routing = user_rule(RoutingRule {
+        cpu_lane: true,
+        ..RoutingRule::default()
+    });
+    cases[i].local = Some(ScoredLocal(vec![
+        ("small", Availability::Fits, 0, 0, None),
+        ("large", Availability::Loaded, 0, 0, None),
+    ]));
+    let i = by(&mut cases, "rule-requires-vision");
+    cases[i].routing = user_rule(RoutingRule {
+        require: vec![Capability::Vision],
+        ..RoutingRule::default()
+    });
+    let i = by(&mut cases, "named-with-deadline");
+    cases[i].named = Some("large");
+    cases[i].deadline_s = Some(5);
+    cases[i].local = Some(slow());
+    let i = by(&mut cases, "session-request");
+    cases[i].session = Some("s");
+    cases[i].routing.prefer = Preference::Local;
+    cases[i].local = Some(lane_local());
+    let i = by(&mut cases, "cheapest-availability-tie");
+    cases[i].local = Some(ScoredLocal(vec![
+        ("small", Availability::Fits, 0, 0, None),
+        ("large", Availability::Loaded, 0, 0, None),
+    ]));
     cases
 }
 
@@ -237,4 +295,13 @@ const CHARACTERISATION_GOLDEN: &[&str] = &[
     "location-deadline-unmeetable: large fell_back=false notes=[no model in the task's location could meet its 5 s deadline, so the deadline was not applied]",
     "deadline-moves-to-hosted: mid fell_back=false notes=[routing skipped small (it would start after 0 s and run about 2000 s, past the task's 5 s deadline); large (it would start after 0 s and run about 2000 s, past the task's 5 s deadline) | the deadline moved this task to a paid hosted model: mid]",
     "cost-score-tie: small fell_back=false notes=[]",
+    "deadline-hosted-unpaid: mid fell_back=false notes=[routing skipped small (it would start after 0 s and run about 2000 s, past the task's 5 s deadline); large (it would start after 0 s and run about 2000 s, past the task's 5 s deadline) | the deadline passed over local models; this task runs on hosted model mid]",
+    "knowledge-model-usable: mid fell_back=false notes=[knowledge agents prefer mid: the task was sent to it]",
+    "knowledge-user-rule: local fell_back=false notes=[]",
+    "knowledge-builtin-off: local fell_back=false notes=[]",
+    "cpu-lane-rule-without-tag: large fell_back=false notes=[this tasks prefer the CPU lane: sent to large]",
+    "rule-requires-vision: mid fell_back=false notes=[routing skipped local (it reads no images (its row lacks the tag `vision`)); big (it reads no images (its row lacks the tag `vision`))]",
+    "named-with-deadline: large fell_back=false notes=[routing skipped small (it would start after 0 s and run about 2000 s, past the task's 5 s deadline)]",
+    "session-request: small fell_back=false notes=[routing skipped large (its expected queue wait of 300 s is over the 120 s limit (routing.max_queue_wait_s))]",
+    "cheapest-availability-tie: large fell_back=false notes=[]",
 ];
