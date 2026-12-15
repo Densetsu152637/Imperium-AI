@@ -6,6 +6,14 @@
     "node": ">=24"
   },
   "scripts": {
-    "build:mods": "pnpm -r --filter \"./mods/*\" --if-present run build && node scripts/stage-mods.mjs"
+    "build:mods": "pnpm -r --filter \"./mods/*\" --if-present run build && node scripts/stage-mods.mjs",
+    "lint": "eslint ."
+  },
+  "devDependencies": {
+    "eslint": "10.17.0",
+    "eslint-plugin-functional": "10.0.1",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.76.0"
   }
 }

@@ -129,6 +129,7 @@ async fn session_with(
         personality: None,
         tools,
         max_steps: 8,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

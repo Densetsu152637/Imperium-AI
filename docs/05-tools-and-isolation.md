@@ -1461,6 +1461,13 @@ checks are and are not):
   (`mod-approvals.json`), which a mod approval vouches for; and into the installed plugins
   (`<config>/plugins`), the marketplace clones (`<data>/marketplaces`) and the plugin records
   (`plugin-installs.json`, `plugin-migration.json`, `marketplaces.json`).
+- Writing under a project's `.imperium/harnesses/` (RatioHost stage 9): the Ratio packages there
+  run with the project's trust once its folder is in `ratio.trusted_projects`, so a write asks
+  every time in every mode (plan mode refuses it), like `.imperium/skills` and `.imperium/agents`
+  (`imperium_policy::permissions::project_extension_file`, matched by name wherever the project
+  is). The user's own `<config>/harnesses/` and a plugin's `harnesses/` (inside
+  `<config>/plugins` or a folder of `extensions.plugin_dirs`) were already guarded: a file tool's
+  write there is refused outright.
 - Commands that name the signed-in browser profile (`<data>/browser`, see
   [the debugger pipe and profile](#the-browsers-debugger-pipe-and-profile-implemented)), which the
   file tools refuse outright.
@@ -1612,6 +1619,32 @@ and `run_script` and an MCP tool in a narrowed frame are each refused with their
 nothing runs. Still without twins: the safety floor in plan, default and acceptEdits modes, the
 ask and auto modes, agent installs (only an unknown tool's refusal is covered) and bridged
 calls.
+
+**A subagent's harness** (RatioHost stage 6,
+[03](03-agent-engine.md#subagents-on-a-ratio-harness-implemented-in-part)) gets a session scope
+no wider than its parent's: the meet, in every dimension (tools, mode, rules, folders,
+location, `sees`, caps, depth, width, heap, attended), of its own authority and the parent's,
+where the parent's is Imperium's record of the frame whose `spawn_agent` call started it, or the
+delegating agent's own authority. Each turn's tokens, cost and model calls are carved from what
+that frame has left (its `spawn_agent` `budget`, else a 1 / min(width, 4) share), held on the
+frame's ledger while it runs and charged back what it spent, so a frame's children together
+never spend more than its cap. Carves are read and held under one host lock, so carves made at
+once never share a remainder. Residual risk: Ratio v0.7.0 offers a host no checked reservation
+of arbitrary amounts, and its own admissions do not take that lock, so a model call a parallel
+branch of the same frame admits between a carve's read and its hold can overcommit the frame
+by that one call. It needs a Ratio follow-up: a checked `try_hold` of arbitrary amounts under
+the ledger lock. A resumed run is within its resumer's authority too, and a narrower frame
+cannot message a wider running harness subagent. Its frame is one deeper than the parent's (a parent at the depth limit starts none) and
+never writes memory. Its calls then pass the four steps above on
+its own agent, so the session's rules, floor and approvals apply as for any call. Which package
+it may run is decided before it starts: only with `ratio.enabled`, only an offered package when
+a model or a project's, plugin's or pack's agent file names it, never a plugin's or project's
+package before their gates. Tests check Ratio's own `check_within` against the parent for
+every combination of parents and subagents, with a twin per dimension that fails when the
+subagent is widened in it, and run a scripted harness subagent end to end: its report reaches
+the parent, an agent file's narrower tools hold, a refused harness starts nothing, a cancelled
+one stops and reports so (also before its first turn), and one started from a harness frame
+narrowed in its budget and attendance has that frame's cap and is unattended.
 
 ### Git rules (implemented)
 
@@ -2547,6 +2580,24 @@ there has only a kill-on-close job; it follows in node 68/4b, once the `adopt` c
 terminal stage exists) and the CAS sidecar's caps (with node 62/5). Those caps are resolved and
 reported, not applied.
 
+- **Terminals (the crate side).** `imperium-pty` can adopt a terminal's shell into a `terminal`
+  unit right after it starts (`Spec::limits`, through `Limits::adopt`): the unit has **no caps**
+  (the user's own terminals are not capped), sits outside the total and every session, and is
+  what ends the terminal's tree (the Job Object on Windows; on Linux the supervisor ends a
+  stubborn tree with `cgroup.kill` of the unit where a cgroup is delegated, and keeps its walk of
+  `/proc` as the fallback). A terminal created on, or typed into by, a connection that did not
+  pass the desktop gate is switched to the `command` caps **where it is** (`Pty::set_caps`: the
+  job's or cgroup's limits are set in place, nothing is moved): it then counts in its session's
+  aggregate (`Limits::adopted_session_memory`, added by the daemon, since the OS does not hold it
+  in the session) and is listed by `Limits::adopted_capped` for the watchdog. The daemon wires
+  this: only the production desktop gate (`TerminalGate::is_desktop_gate`) leaves a terminal
+  uncapped; a terminal opened or typed into through any other gate is capped at that moment.
+  In `enforce` mode that fails closed (a terminal with no unit, or whose caps are refused, or a
+  daemon whose settings say `enforce` but whose cap state failed to start, is not opened and its input is refused); in `warn` or `off` mode it is flagged and logged once,
+  and raising the mode later applies to terminals reached afterwards, not to ones already
+  flagged. Still to come: the daemon stopping a session's largest unit when the aggregate
+  (including these terminals) is over, and the watchdog's victim order, which must list such a
+  terminal and never a gated one (stages 6 and 8).
 - **MCP servers, hooks, the browser and helpers.** A stdio MCP server starts in a unit of the
   `mcp` class with the `limits.mcp` caps, or the caps the user set for it by name
   (`limits.mcp.servers."<name>"`, wherever the server is defined; a plugin's servers carry the

@@ -260,6 +260,7 @@ async fn delegate(local: Arc<Supervisor>) -> Vec<String> {
         instructions: None,
         personality: None,
         max_steps: 10,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

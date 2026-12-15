@@ -153,6 +153,7 @@ fn start_with(config: &Path, project: &Path, model_url: String, lazy: bool) -> S
         instructions: None,
         personality: None,
         max_steps: 10,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

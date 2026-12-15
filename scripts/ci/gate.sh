@@ -9,6 +9,10 @@
 #   - any other job neither succeeded nor was skipped on the fast path.
 # So a heavy job may be skipped only because its code does not exist (the detect output named
 # beside it below) or because the fast path applies. Needs jq.
+#
+# OS_FAMILIES (space separated job names, set only on a pull request into experimental): jobs whose OS
+# legs gate-any-os.sh judges (at least one green leg) instead; they are not among the gate's needs, so
+# they are not checked here. Everything else, the OS-independent jobs, is checked as above.
 set -euo pipefail
 
 needs="${NEEDS:?NEEDS must hold toJSON(needs)}"
@@ -50,6 +54,7 @@ known='detect docs workflows source'
 for pair in $heavy; do
   job="${pair%%:*}"
   known+=" $job"
+  case " ${OS_FAMILIES:-} " in *" $job "*) continue ;; esac
   if [ "$code" = true ] && [ "$(output "${pair#*:}")" = true ]; then want=success; else want=skipped; fi
   got="$(result "$job")"
   if [ "$got" != "$want" ]; then fail "$job: $got, expected $want"; fi

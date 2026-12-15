@@ -12,6 +12,7 @@ import { getDoc, setDoc, takeLegacy } from "../shared/store";
 import { sanitizeOverrides, type ShortcutOverrides } from "./shortcuts";
 import { migrateTour, type TourState } from "../tour/tourSteps";
 import type { PttKey } from "../sessions/voice";
+import { cell } from "../shared/cell.ts";
 
 export type Density = "compact" | "comfortable" | "spacious";
 export type Accent =
@@ -232,25 +233,25 @@ export function resolvedTheme(theme: Theme): "light" | "dark" {
 }
 
 /** Stops following the operating system's theme (set while the setting is "system"). */
-let stopFollowingSystem: (() => void) | null = null;
+const stopFollowingSystem = cell<(() => void) | null>(null);
 
 /** Sets `data-theme` on the root, which packages/ui styles/tokens.css keys the light tokens on. */
 function applyTheme(theme: Theme): void {
   const root = document.documentElement;
   root.dataset.theme = resolvedTheme(theme);
-  stopFollowingSystem?.();
-  stopFollowingSystem = null;
+  stopFollowingSystem.get()?.();
+  stopFollowingSystem.set(null);
   if (theme !== "system" || !window.matchMedia) return;
   const query = window.matchMedia(LIGHT_QUERY);
   const follow = () => {
     root.dataset.theme = resolvedTheme("system");
   };
   query.addEventListener("change", follow);
-  stopFollowingSystem = () => query.removeEventListener("change", follow);
+  stopFollowingSystem.set(() => query.removeEventListener("change", follow));
 }
 
 /** Stops following the operating system's transparency and contrast preferences. */
-let stopFollowingTransparency: (() => void) | null = null;
+const stopFollowingTransparency = cell<(() => void) | null>(null);
 
 /** Sets `data-transparency` on the root, which packages/ui styles/tokens.css keys the opaque glass tokens on. */
 function applyTransparency(transparency: Transparency): void {
@@ -260,14 +261,14 @@ function applyTransparency(transparency: Transparency): void {
     root.dataset.transparency = resolvedTransparency(transparency, matches);
   };
   apply();
-  stopFollowingTransparency?.();
-  stopFollowingTransparency = null;
+  stopFollowingTransparency.get()?.();
+  stopFollowingTransparency.set(null);
   if (!window.matchMedia) return;
   const queries = REDUCED_QUERIES.map((query) => window.matchMedia(query));
   for (const query of queries) query.addEventListener("change", apply);
-  stopFollowingTransparency = () => {
+  stopFollowingTransparency.set(() => {
     for (const query of queries) query.removeEventListener("change", apply);
-  };
+  });
 }
 
 /** Writes the settings to the CSS custom properties and classes every component styles from. */
