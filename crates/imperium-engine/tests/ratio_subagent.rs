@@ -358,6 +358,7 @@ async fn start_with(spawn: Value, setup: Setup) -> Run {
             attachments: Default::default(),
             auto_permissions: Default::default(),
             harness: Default::default(),
+            loop_guard: Default::default(),
             background: None,
             checkpoints: None,
             budget_gate: None,
