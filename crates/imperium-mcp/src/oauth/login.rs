@@ -1,6 +1,6 @@
 //! Signing in: the loopback listener and the authorization code exchange.
 
-use super::discovery::{Registered, discover, probe, register};
+use super::discovery::{Endpoints, Registered, discover, probe, register};
 use super::store::{ClientRecord, CredentialStore, Meta, Stored, expiry, key, load_client, save};
 use super::token::{code_challenge, random_token, same_secret, token_request};
 use super::url::{canonical, clean, http_client, is_local, secure_url};
@@ -46,24 +46,19 @@ impl fmt::Debug for PendingLogin {
     }
 }
 
-/// Sets up a sign-in to the server at `url`: discovers its authorization server, registers
-/// Imperium there, starts listening on `127.0.0.1`, and builds the URL the user opens in their
-/// browser. Nothing is stored until [`PendingLogin::finish`] succeeds.
-pub async fn begin(
+/// The loopback listener the sign-in redirects to and the client registration it uses. A
+/// registration kept from an earlier sign-in is reused (the flag is `true`); otherwise Imperium
+/// registers again on a fresh random port.
+async fn listener_and_client(
+    http: &reqwest::Client,
+    store: &dyn CredentialStore,
     server: &str,
-    url: &str,
-    store: Arc<dyn CredentialStore>,
-) -> Result<PendingLogin, OAuthError> {
-    let resource_url = secure_url(url, "the server URL", false)?;
-    let public = !is_local(&resource_url);
-    let http = http_client()?;
-    let challenge = probe(&http, &resource_url).await?;
-    let endpoints = discover(&http, &resource_url, &challenge, public).await?;
-    // A registration kept from an earlier sign-in is reused, on the port it was made for, when
-    // that port is free; otherwise Imperium registers again on a fresh random port.
+    endpoints: &Endpoints,
+) -> Result<(TcpListener, u16, Registered, bool), OAuthError> {
+    // The kept registration is reused on the port it was made for, when that port is free.
     let mut reused = None;
     if let Some(record) =
-        load_client(store.as_ref(), server).filter(|record| record.issuer == endpoints.issuer)
+        load_client(store, server).filter(|record| record.issuer == endpoints.issuer)
         && let Ok(listener) = TcpListener::bind(("127.0.0.1", record.port)).await
     {
         reused = Some((listener, record));
@@ -94,7 +89,7 @@ pub async fn begin(
                 .map_err(|error| OAuthError(format!("could not read the listening port: {error}")))?
                 .port();
             let redirect = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
-            let registered = register(&http, &registration, &redirect).await?;
+            let registered = register(http, &registration, &redirect).await?;
             let record = ClientRecord {
                 issuer: endpoints.issuer.clone(),
                 client_id: registered.client_id.clone(),
@@ -107,29 +102,77 @@ pub async fn begin(
             (listener, port, registered)
         }
     };
-    let redirect = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
-    let verifier = random_token()?;
-    let state = random_token()?;
-    let resource = canonical(&resource_url);
+    Ok((listener, port, registered, reused_client))
+}
+
+/// What the authorization URL carries besides the endpoint and scope.
+struct AuthorizationQuery<'a> {
+    client_id: &'a str,
+    redirect: &'a str,
+    state: &'a str,
+    challenge: &'a str,
+    resource: &'a str,
+}
+
+/// The authorization URL the user opens: the code flow with `state`, the `S256` challenge and
+/// the `resource` indicator.
+fn authorization_request(
+    endpoints: &Endpoints,
+    public: bool,
+    query: &AuthorizationQuery<'_>,
+) -> Result<Url, OAuthError> {
     let mut authorization = secure_url(
         &endpoints.authorization_endpoint,
         "authorization_endpoint",
         public,
     )?;
     {
-        let mut query = authorization.query_pairs_mut();
-        query
+        let mut pairs = authorization.query_pairs_mut();
+        pairs
             .append_pair("response_type", "code")
-            .append_pair("client_id", &registered.client_id)
-            .append_pair("redirect_uri", &redirect)
-            .append_pair("state", &state)
-            .append_pair("code_challenge", &code_challenge(&verifier))
+            .append_pair("client_id", query.client_id)
+            .append_pair("redirect_uri", query.redirect)
+            .append_pair("state", query.state)
+            .append_pair("code_challenge", query.challenge)
             .append_pair("code_challenge_method", "S256")
-            .append_pair("resource", &resource);
+            .append_pair("resource", query.resource);
         if let Some(scope) = &endpoints.scope {
-            query.append_pair("scope", scope);
+            pairs.append_pair("scope", scope);
         }
     }
+    Ok(authorization)
+}
+
+/// Sets up a sign-in to the server at `url`: discovers its authorization server, registers
+/// Imperium there, starts listening on `127.0.0.1`, and builds the URL the user opens in their
+/// browser. Nothing is stored until [`PendingLogin::finish`] succeeds.
+pub async fn begin(
+    server: &str,
+    url: &str,
+    store: Arc<dyn CredentialStore>,
+) -> Result<PendingLogin, OAuthError> {
+    let resource_url = secure_url(url, "the server URL", false)?;
+    let public = !is_local(&resource_url);
+    let http = http_client()?;
+    let challenge = probe(&http, &resource_url).await?;
+    let endpoints = discover(&http, &resource_url, &challenge, public).await?;
+    let (listener, port, registered, reused_client) =
+        listener_and_client(&http, store.as_ref(), server, &endpoints).await?;
+    let redirect = format!("http://127.0.0.1:{port}{CALLBACK_PATH}");
+    let verifier = random_token()?;
+    let state = random_token()?;
+    let resource = canonical(&resource_url);
+    let authorization = authorization_request(
+        &endpoints,
+        public,
+        &AuthorizationQuery {
+            client_id: &registered.client_id,
+            redirect: &redirect,
+            state: &state,
+            challenge: &code_challenge(&verifier),
+            resource: &resource,
+        },
+    )?;
     Ok(PendingLogin {
         server: server.to_string(),
         store,
