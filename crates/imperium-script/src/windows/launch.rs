@@ -46,68 +46,72 @@ use std::{
 };
 
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use windows_sys::{
-    Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation},
-    Win32::{
-        Foundation::{
-            DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE,
-            GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-        },
-        Security::{
-            AdjustTokenPrivileges, Authorization::ConvertStringSidToSidW, CreateRestrictedToken,
-            CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, GetLengthSid, LUID_AND_ATTRIBUTES, PSID,
-            SE_PRIVILEGE_REMOVED, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-            SetTokenInformation, TOKEN_ALL_ACCESS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES,
-            TokenIntegrityLevel, TokenPrivileges, WinBuiltinAdministratorsSid,
-        },
-        Storage::FileSystem::{CreateFileW, OPEN_EXISTING},
-        System::{
-            Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory},
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-                JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOB_OBJECT_LIMIT_PROCESS_MEMORY, JOB_OBJECT_UILIMIT_DESKTOP,
-                JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
-                JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES,
-                JOB_OBJECT_UILIMIT_READCLIPBOARD, JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS,
-                JOB_OBJECT_UILIMIT_WRITECLIPBOARD, JOBOBJECT_BASIC_UI_RESTRICTIONS,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicUIRestrictions,
-                JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-            },
-            Threading::{
-                CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-                DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-                GetCurrentProcess, GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-                OpenProcessToken, PEB, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
-                PROCESS_BASIC_INFORMATION, PROCESS_INFORMATION, RTL_USER_PROCESS_PARAMETERS,
-                ResumeThread, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-                WaitForSingleObject,
-            },
-        },
-    },
-};
+use windows_sys::Wdk::System::Threading::NtQueryInformationProcess;
+use windows_sys::Wdk::System::Threading::ProcessBasicInformation;
+use windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS;
+use windows_sys::Win32::Foundation::DuplicateHandle;
+use windows_sys::Win32::Foundation::GENERIC_READ;
+use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Security::SECURITY_CAPABILITIES;
+use windows_sys::Win32::Storage::FileSystem::CreateFileW;
+use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_DESKTOP;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_DISPLAYSETTINGS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_EXITWINDOWS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_GLOBALATOMS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_HANDLES;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_READCLIPBOARD;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS;
+use windows_sys::Win32::System::JobObjects::JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_UI_RESTRICTIONS;
+use windows_sys::Win32::System::JobObjects::JOBOBJECT_EXTENDED_LIMIT_INFORMATION;
+use windows_sys::Win32::System::JobObjects::JobObjectBasicUIRestrictions;
+use windows_sys::Win32::System::JobObjects::JobObjectExtendedLimitInformation;
+use windows_sys::Win32::System::JobObjects::SetInformationJobObject;
+use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
+use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
+use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+use windows_sys::Win32::System::Threading::DeleteProcThreadAttributeList;
+use windows_sys::Win32::System::Threading::EXTENDED_STARTUPINFO_PRESENT;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+use windows_sys::Win32::System::Threading::INFINITE;
+use windows_sys::Win32::System::Threading::InitializeProcThreadAttributeList;
+use windows_sys::Win32::System::Threading::PEB;
+use windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES;
+use windows_sys::Win32::System::Threading::PROCESS_BASIC_INFORMATION;
+use windows_sys::Win32::System::Threading::PROCESS_INFORMATION;
+use windows_sys::Win32::System::Threading::RTL_USER_PROCESS_PARAMETERS;
+use windows_sys::Win32::System::Threading::ResumeThread;
+use windows_sys::Win32::System::Threading::STARTUPINFOEXW;
+use windows_sys::Win32::System::Threading::TerminateProcess;
+use windows_sys::Win32::System::Threading::UpdateProcThreadAttribute;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
-use super::{
-    Descriptor, Handle, appcontainer, appcontainer::Sid, current_user_sid, labels,
-    token_information, wide,
-};
-
-/// Low integrity: `SECURITY_MANDATORY_LOW_RID`.
-const LOW_INTEGRITY_SID: &str = "S-1-16-4096";
+use super::Descriptor;
+use super::Handle;
+use super::appcontainer;
+use super::appcontainer::Sid;
+use super::current_user_sid;
+use super::labels;
+use super::wide;
 
 /// The worker's working folder: labelled Low (and what it holds inherits that), so the Low worker
 /// may use it.
 const LOW_FOLDER_LABEL: &str = "S:(ML;OICI;NW;;;LW)";
-
-/// `SE_GROUP_INTEGRITY`: the token group that carries the integrity level.
-const SE_GROUP_INTEGRITY: u32 = 0x20;
-
-/// `SECURITY_MAX_SID_SIZE`.
-const MAX_SID_BYTES: usize = 68;
-
-/// The locally unique id of `SeChangeNotifyPrivilege` (`SE_CHANGE_NOTIFY_PRIVILEGE`), the one
-/// privilege the worker keeps.
-const CHANGE_NOTIFY_LUID: u32 = 23;
 
 /// A program launched confined, with the daemon's ends of its pipes.
 #[derive(Debug)]
@@ -283,144 +287,6 @@ pub fn spawn(
         stderr,
         folder,
     })
-}
-
-/// The restricted, privilege-free, Low-integrity token (step 1).
-fn low_token() -> io::Result<Handle> {
-    let mut own: HANDLE = ptr::null_mut();
-    // SAFETY: the pseudo-handle of this process; `own` is a valid out-pointer.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw mut own) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let own = Handle(own);
-
-    let mut admins = [0_u8; MAX_SID_BYTES];
-    let mut admins_len = MAX_SID_BYTES as u32;
-    // SAFETY: `admins` is a buffer of `admins_len` bytes, the largest a SID can be.
-    if unsafe {
-        CreateWellKnownSid(
-            WinBuiltinAdministratorsSid,
-            ptr::null_mut(),
-            admins.as_mut_ptr().cast(),
-            &raw mut admins_len,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let disable = [SID_AND_ATTRIBUTES {
-        Sid: admins.as_mut_ptr().cast(),
-        Attributes: 0,
-    }];
-    let mut restricted: HANDLE = ptr::null_mut();
-    // SAFETY: `own` is open; `disable` holds one valid SID that outlives the call; no
-    // privileges or restricting SIDs are passed; `restricted` is a valid out-pointer.
-    if unsafe {
-        CreateRestrictedToken(
-            own.0,
-            DISABLE_MAX_PRIVILEGE,
-            1,
-            disable.as_ptr(),
-            0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            &raw mut restricted,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let restricted = Handle(restricted);
-    remove_all_privileges(&restricted)?;
-    set_low_integrity(&restricted)?;
-    Ok(restricted)
-}
-
-/// Removes every privilege `DISABLE_MAX_PRIVILEGE` left but `SeChangeNotifyPrivilege` (step 1).
-fn remove_all_privileges(token: &Handle) -> io::Result<()> {
-    let buffer = token_information(token.0, TokenPrivileges)?;
-    // SAFETY: the buffer holds a TOKEN_PRIVILEGES: a count, then that many entries.
-    let entries: Vec<LUID_AND_ATTRIBUTES> = unsafe {
-        let privileges = buffer.as_ptr().cast::<TOKEN_PRIVILEGES>();
-        let count = (*privileges).PrivilegeCount as usize;
-        std::slice::from_raw_parts((&raw const (*privileges).Privileges).cast(), count).to_vec()
-    };
-    let entries: Vec<LUID_AND_ATTRIBUTES> = entries
-        .into_iter()
-        .filter(|entry| !(entry.Luid.LowPart == CHANGE_NOTIFY_LUID && entry.Luid.HighPart == 0))
-        .collect();
-    if entries.is_empty() {
-        return Ok(());
-    }
-    // A TOKEN_PRIVILEGES with `entries.len()` entries, built in an aligned buffer.
-    let bytes = size_of::<TOKEN_PRIVILEGES>() + entries.len() * size_of::<LUID_AND_ATTRIBUTES>();
-    let mut new_state = vec![0_u64; bytes.div_ceil(8)];
-    // SAFETY: `new_state` is large enough for the count and every entry, and aligned.
-    unsafe {
-        let privileges = new_state.as_mut_ptr().cast::<TOKEN_PRIVILEGES>();
-        (*privileges).PrivilegeCount = entries.len() as u32;
-        let first = (&raw mut (*privileges).Privileges).cast::<LUID_AND_ATTRIBUTES>();
-        for (index, entry) in entries.iter().enumerate() {
-            first.add(index).write(LUID_AND_ATTRIBUTES {
-                Luid: entry.Luid,
-                Attributes: SE_PRIVILEGE_REMOVED,
-            });
-        }
-    }
-    // SAFETY: `token` is open with TOKEN_ALL_ACCESS; `new_state` is a valid TOKEN_PRIVILEGES;
-    // no previous state is asked for.
-    let adjusted = unsafe {
-        AdjustTokenPrivileges(
-            token.0,
-            0,
-            new_state.as_ptr().cast(),
-            0,
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    };
-    // AdjustTokenPrivileges succeeds even when it changed only some; the last error says so.
-    // SAFETY: reads this thread's last error.
-    let last = unsafe { GetLastError() };
-    if adjusted == 0 || last != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(last as i32));
-    }
-    Ok(())
-}
-
-fn set_low_integrity(token: &Handle) -> io::Result<()> {
-    let text = wide(LOW_INTEGRITY_SID);
-    let mut sid: PSID = ptr::null_mut();
-    // SAFETY: `text` is NUL-terminated; `sid` is a valid out-pointer.
-    if unsafe { ConvertStringSidToSidW(text.as_ptr(), &raw mut sid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let label = TOKEN_MANDATORY_LABEL {
-        Label: SID_AND_ATTRIBUTES {
-            Sid: sid,
-            Attributes: SE_GROUP_INTEGRITY,
-        },
-    };
-    // SAFETY: `sid` is a valid SID from the conversion.
-    let size = size_of::<TOKEN_MANDATORY_LABEL>() as u32 + unsafe { GetLengthSid(sid) };
-    // SAFETY: `token` is open with TOKEN_ALL_ACCESS; `label` and the SID it points to live
-    // through the call.
-    let set = unsafe {
-        SetTokenInformation(
-            token.0,
-            TokenIntegrityLevel,
-            (&raw const label).cast(),
-            size,
-        )
-    };
-    let error = io::Error::last_os_error();
-    // SAFETY: the SID came from LocalAlloc in the conversion and is freed once.
-    unsafe { LocalFree(sid) };
-    if set == 0 {
-        return Err(error);
-    }
-    Ok(())
 }
 
 /// The job object of step 2.
@@ -802,109 +668,7 @@ fn quote(arg: &OsStr) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::quote;
-    use std::{
-        cell::{Cell, RefCell},
-        ffi::{OsStr, OsString},
-        os::windows::{io::AsRawHandle as _, process::CommandExt as _},
-        path::PathBuf,
-        ptr,
-    };
+mod tests;
+mod token;
 
-    use windows_sys::Win32::{
-        Foundation::{
-            CloseHandle, CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
-        },
-        System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess},
-    };
-
-    thread_local! {
-        /// Whether `before_create` starts its unrelated child (only for the test below, on its
-        /// own thread; other launches are not touched).
-        static PROBING: Cell<bool> = const { Cell::new(false) };
-        /// The daemon's handles it checked, and those the unrelated child also held.
-        static CHECKED: Cell<usize> = const { Cell::new(0) };
-        static LEAKED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn cmd() -> PathBuf {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| OsString::from(r"C:\Windows"));
-        PathBuf::from(root).join("System32").join("cmd.exe")
-    }
-
-    /// Called just before the worker's `CreateProcessAsUserW` with the daemon's handles to the
-    /// worker's three pipe ends: the moment another thread's spawn would race it (review M1).
-    /// Starts an unrelated child the way the rest of the daemon does (Rust's `Command`, which
-    /// inherits every inheritable handle), suspended, and records which of `handles` it holds: a
-    /// handle it inherited has the same value and names the same object. Under the earlier launch,
-    /// whose child ends were inheritable from their creation until the launch returned, it held
-    /// all three.
-    pub(super) fn before_create(handles: &[HANDLE]) {
-        if !PROBING.get() {
-            return;
-        }
-        let mut child = std::process::Command::new(cmd())
-            .args(["/c", "exit"])
-            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
-            .spawn()
-            .expect("the unrelated child starts");
-        let process = child.as_raw_handle();
-        for handle in handles {
-            let mut copy: HANDLE = ptr::null_mut();
-            // SAFETY: `process` is the child's handle (full access), `copy` a valid out-pointer;
-            // a value the child does not hold fails harmlessly.
-            let held = unsafe {
-                DuplicateHandle(
-                    process,
-                    *handle,
-                    GetCurrentProcess(),
-                    &raw mut copy,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            } != 0;
-            if held {
-                // SAFETY: two open handles.
-                let same = unsafe { CompareObjectHandles(copy, *handle) } != 0;
-                // SAFETY: `copy` was just made here and is closed once.
-                unsafe { CloseHandle(copy) };
-                if same {
-                    LEAKED.with_borrow_mut(|leaked| leaked.push(*handle as usize));
-                }
-            }
-            CHECKED.set(CHECKED.get() + 1);
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[tokio::test]
-    async fn a_child_started_while_the_worker_starts_inherits_none_of_its_pipes() {
-        PROBING.set(true);
-        let launched = super::spawn(&cmd(), &["/c".into(), "exit".into()], 64, None);
-        PROBING.set(false);
-        let confined = launched.expect("the stand-in worker starts");
-        drop(confined);
-        assert_eq!(
-            CHECKED.get(),
-            3,
-            "the probe did not run before the worker's start"
-        );
-        let leaked = LEAKED.take();
-        assert!(
-            leaked.is_empty(),
-            "a child started meanwhile inherited the worker's pipe ends {leaked:?}"
-        );
-    }
-
-    #[test]
-    fn arguments_are_quoted_for_the_c_runtime() {
-        assert_eq!(quote(OsStr::new("plain")), "plain");
-        assert_eq!(quote(OsStr::new("two words")), "\"two words\"");
-        assert_eq!(quote(OsStr::new(r"C:\a b\")), r#""C:\a b\\""#);
-        assert_eq!(quote(OsStr::new(r#"say "hi""#)), r#""say \"hi\"""#);
-        assert_eq!(quote(OsStr::new("")), "\"\"");
-    }
-}
+use token::low_token;
