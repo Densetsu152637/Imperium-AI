@@ -51,7 +51,7 @@ const SKIPPED: [(&str, &str, &str); 14] = [
     ("emperor", "a status-only update holds nothing", TOOL_CALLS),
     ("emperor", "a reply after a tool call is not guarded", TOOL_CALLS),
     ("emperor", "a reply under a plan is not guarded", TOOL_CALLS),
-    ("emperor", "settle leaves the shown text in the history exactly once", NO_CONTEXT),
+    ("emperor", "guard.ratio::settle leaves the shown text in the history exactly once", NO_CONTEXT),
     ("emperor", "a closed-book turn whose probe finds no lookup needed keeps its reply", NO_TURN),
     ("emperor", "a closed-book turn that needs a lookup gives the cascade's answer, not the drafted reply", NO_TURN),
     ("emperor", "a closed-book turn that needs a lookup and has no confident tier says unknown", NO_TURN),
