@@ -34,33 +34,108 @@ impl Supervisor {
         // Held until the victims have left the loaded set: a claim either counts, or arrives
         // after the model is gone (its holder then reloads it on its next call).
         let users = lock(&self.presence.users);
+        if let Some(plan) = self.settled_plan(&state, model, priority, ticket) {
+            return Ok(plan);
+        }
+        let call = PlanCall {
+            model,
+            holder,
+            priority,
+            ticket,
+            no_room: &no_room,
+        };
+        let chosen = match self.choose(&call, &backend, &mut state, &users)? {
+            Verdict::Done(plan) => return Ok(plan),
+            Verdict::Load(chosen) => chosen,
+        };
+        let Chosen {
+            evict,
+            placement,
+            why,
+            cache_room,
+            on_cpu,
+        } = chosen;
+        // Out of the loaded set at once, so nobody takes a slot on them while they are saved.
+        let victims: Vec<_> = evict
+            .iter()
+            .filter_map(|id| state.loaded.remove_entry(id))
+            .collect();
+        drop(users);
+        for (id, _) in &victims {
+            self.shrink(id);
+        }
+        if !victims.is_empty() {
+            state.swaps.push_back(tokio::time::Instant::now());
+        }
+        Ok(Plan::Load(Box::new(Load {
+            backend,
+            placement,
+            cache_room,
+            victims,
+            call: ticket.seq,
+            priority,
+            served_pool: self.placed_pool(model, &launch, drafting.draft(), &placement),
+            launch,
+            cpu_pinned: on_cpu,
+            drafting,
+            why,
+        })))
+    }
+
+    /// The plan when the call has nothing to decide: the model is loaded already (it waits for
+    /// a restart when stale), the call is not first in line, or the model's server keeps
+    /// crashing and stays down a while.
+    fn settled_plan(
+        &self,
+        state: &State,
+        model: &LocalModel,
+        priority: Priority,
+        ticket: &Ticket<'_>,
+    ) -> Option<Plan> {
         if let Some(entry) = state.loaded.get(&model.id) {
             // Stale: it restarts once free, and this call waits for the new shape.
-            return Ok(if entry.stale {
+            return Some(if entry.stale {
                 Plan::Wait { yielded: false }
             } else {
                 Plan::Retry
             });
         }
         if state.behind_another_model(ticket.seq, &model.id, priority) {
-            return Ok(Plan::Retry);
+            return Some(Plan::Retry);
         }
         // A server that keeps crashing stays down a while before it is loaded again.
-        if let Some(crash) = state.crashes.get(&model.id) {
-            let decider = Arc::clone(&*lock(&self.policy));
-            if crash.at.elapsed() < decider.crash_backoff(&model.id, crash.streak) {
-                return Ok(Plan::Backoff);
-            }
-        }
+        let crash = state.crashes.get(&model.id)?;
+        let decider = Arc::clone(&*lock(&self.policy));
+        (crash.at.elapsed() < decider.crash_backoff(&model.id, crash.streak))
+            .then_some(Plan::Backoff)
+    }
+
+    /// Asks the residency policy where `call`'s model goes and what it evicts, or why it does
+    /// not load now: waits for room, yields to the user, asks a side holder for its memory, or
+    /// does not fit at all.
+    fn choose(
+        &self,
+        call: &PlanCall<'_>,
+        backend: &Arc<dyn RuntimeBackend>,
+        state: &mut State,
+        users: &HashMap<String, User>,
+    ) -> Result<Verdict, String> {
+        let PlanCall {
+            model,
+            holder,
+            priority,
+            ticket,
+            no_room,
+        } = *call;
         // A background call lets the user's calls load their models first, and does not
         // swap out a model the user used lately.
         let protect = (priority == Priority::Background).then(|| lock(&self.background).hold);
         if protect.is_some() && state.interactive_load_pending() {
-            return Ok(Plan::Wait { yielded: true });
+            return Ok(Verdict::Done(Plan::Wait { yielded: true }));
         }
         let requester = Some(holder_session(holder));
-        let (residents, protected) = self.residents(&state, &users, protect, requester);
-        let policy = self.policy(&mut state);
+        let (residents, protected) = self.residents(state, users, protect, requester);
+        let policy = self.policy(state);
         // A CPU-lane model (the critic) runs on the CPU beside the agents generating on the
         // GPU; when the agent it reviews waits on it, nothing generates and no other session
         // is working, it gets the GPU too: the models in the way give way like any (their
@@ -68,10 +143,10 @@ impl Supervisor {
         let lane = self.cpu_lane(&model.id).is_some();
         let on_cpu = lane
             && (residents.iter().any(|r| r.generating)
-                || !critic_may_have_gpu(&users, holder_session(holder)));
+                || !critic_may_have_gpu(users, holder_session(holder)));
         let budget = self.budget();
         let decider = Arc::clone(&*lock(&self.policy));
-        let place = self.placer_on(model, Arc::clone(&backend), on_cpu);
+        let place = self.placer_on(model, Arc::clone(backend), on_cpu);
         let ask = |residents: &[Resident]| {
             decider.decide(&LoadAsk {
                 model: &model.id,
@@ -101,7 +176,7 @@ impl Supervisor {
             };
             if let Some(yielder) = self.side_yielder_for(&*decider, &again) {
                 yielder.yield_now();
-                return Ok(Plan::Wait { yielded: false });
+                return Ok(Verdict::Done(Plan::Wait { yielded: false }));
             }
         }
         let (evict, placement, why) = match decision {
@@ -117,10 +192,10 @@ impl Supervisor {
                 // The wait is giving way to the user only if the model the user used lately is
                 // what holds this load up; any other wait keeps the `max_wait_s` cap.
                 let yielded = protected && {
-                    let (unprotected, _) = self.residents(&state, &users, None, requester);
+                    let (unprotected, _) = self.residents(state, users, None, requester);
                     !matches!(ask(&unprotected), Decision::Wait)
                 };
-                return Ok(Plan::Wait { yielded });
+                return Ok(Verdict::Done(Plan::Wait { yielded }));
             }
             Decision::Load {
                 evict,
@@ -135,31 +210,13 @@ impl Supervisor {
             why
         };
         let cache_room = arbiter::cache_room(budget, &residents, &evict, &placement);
-        // Out of the loaded set at once, so nobody takes a slot on them while they are saved.
-        let victims: Vec<_> = evict
-            .iter()
-            .filter_map(|id| state.loaded.remove_entry(id))
-            .collect();
-        drop(users);
-        for (id, _) in &victims {
-            self.shrink(id);
-        }
-        if !victims.is_empty() {
-            state.swaps.push_back(tokio::time::Instant::now());
-        }
-        Ok(Plan::Load(Box::new(Load {
-            backend,
+        Ok(Verdict::Load(Chosen {
+            evict,
             placement,
-            cache_room,
-            victims,
-            call: ticket.seq,
-            priority,
-            served_pool: self.placed_pool(model, &launch, drafting.draft(), &placement),
-            launch,
-            cpu_pinned: on_cpu,
-            drafting,
             why,
-        })))
+            cache_room,
+            on_cpu,
+        }))
     }
 
     /// Swaps out the plan's victims, loads `model`, and gives `holder` its first slot.
@@ -550,6 +607,35 @@ impl Supervisor {
         lock(&self.draft_failed).insert(model.id.clone(), (draft.model.id.clone(), reason.clone()));
         Some(reason)
     }
+}
+
+/// The call a plan is made for.
+#[derive(Clone, Copy)]
+struct PlanCall<'a> {
+    model: &'a LocalModel,
+    holder: &'a str,
+    priority: Priority,
+    ticket: &'a Ticket<'a>,
+    /// The error for a model that does not fit.
+    no_room: &'a dyn Fn() -> String,
+}
+
+/// How the policy answered a call that needs a model not loaded.
+enum Verdict {
+    /// The call does not load now.
+    Done(Plan),
+    Load(Chosen),
+}
+
+/// A load the policy allowed: what it swaps out and where the model goes.
+struct Chosen {
+    evict: Vec<String>,
+    placement: Placement,
+    why: Reason,
+    /// What the prompt cache is sized from.
+    cache_room: Budget,
+    /// The model runs on the CPU lane.
+    on_cpu: bool,
 }
 
 /// What a load starts its server from.
