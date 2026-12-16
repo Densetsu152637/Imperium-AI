@@ -78,6 +78,9 @@ test("a form a canvas would draw differently is refused, so the stylesheet keeps
     "linear-gradient(90deg, rgba(255, 0, 0, 0.9) 0%, rgba(0, 0, 255, 0.2) 100%)",
   ];
   for (const text of refused) assert.equal(parseBackdrop(text).ok, false, text);
+  // A clear stop between two colours can take the colour of only one of them.
+  assert.equal(parseBackdrop("linear-gradient(90deg, rgb(255, 0, 0) 0%, rgba(0, 0, 0, 0) 50%, rgb(0, 0, 255) 100%)").ok, false);
+  assert.ok(parseBackdrop("linear-gradient(90deg, rgb(255, 0, 0) 0%, rgba(0, 0, 0, 0) 50%, rgba(255, 0, 0, 0.4) 100%)").ok);
   // The same colour at two alphas, or two colours at one alpha, mix alike either way.
   assert.ok(parseBackdrop("linear-gradient(90deg, rgba(255, 0, 0, 0.9) 0%, rgba(255, 0, 0, 0.2) 100%)").ok);
   assert.ok(parseBackdrop("linear-gradient(90deg, rgba(255, 0, 0, 0.5) 0%, rgba(0, 0, 255, 0.5) 100%)").ok);
@@ -134,11 +137,19 @@ test("the layers are painted bottom first, each over the whole box", () => {
   ]);
 });
 
-test("a picture has a pixel for each device pixel of the window, up to a cap it is scaled down to", () => {
-  assert.deepEqual(imageSize(1440, 900, 1), { width: 1440, height: 900 });
-  assert.deepEqual(imageSize(1440, 900, 2), { width: 2880, height: 1800 });
-  assert.deepEqual(imageSize(1024.5, 700.25, 1.5), { width: 1537, height: 1050 });
-  assert.deepEqual(imageSize(0, 900, 2), { width: 0, height: 1800 });
+test("a picture has the window's shape and few pixels: never more than one per CSS pixel, nor than the cap", () => {
+  const roomy = 100_000_000;
+  assert.deepEqual(imageSize(1440, 900, 1, roomy), { width: 1440, height: 900 });
+  // A denser screen gets no more pixels, and a zoomed-out one fewer.
+  assert.deepEqual(imageSize(1440, 900, 2, roomy), { width: 1440, height: 900 });
+  assert.deepEqual(imageSize(1440, 900, 0.5, roomy), { width: 720, height: 450 });
+  assert.deepEqual(imageSize(0, 900, 2, roomy), { width: 0, height: 900 });
   // Past the cap the shape is kept and the pixels are fewer.
   assert.deepEqual(imageSize(4000, 2000, 2, 2_000_000), { width: 2000, height: 1000 });
+  // The cap in use: every ordinary window is past it.
+  for (const [width, height] of [[1440, 900], [2560, 1440], [560, 800]] as const) {
+    const size = imageSize(width, height, 1);
+    assert.ok(size.width * size.height <= 640 * 360 * 1.01 && size.width * size.height > 640 * 360 * 0.98, `${width} by ${height}`);
+    assert.ok(Math.abs(size.width / size.height - width / height) < 0.01, `${width} by ${height}`);
+  }
 });

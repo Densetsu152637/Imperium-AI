@@ -10,14 +10,24 @@
 //   dropped at once, so the gradients show the new look while the next picture is drawn;
 // - when only the window's size changes the picture stays, stretched, until the size settles.
 // The picture is a `data:` URL: the app's content security policy allows no `blob:` image.
+//
+// The backdrop is smooth, so the picture is small (`MAX_PIXELS`) and stretched over the window:
+// WebKit draws, encodes and decodes it on the main thread, which at the window's own size
+// stalled it for 110 ms (1440 by 900) to 265 ms (2560 by 1440), and at this size takes about
+// 26 ms. Stretched it is as near the gradients as a full-size picture is (e2e/backdrop.spec.ts
+// measures it), and a new picture goes in over the old one, so no frame is without a backdrop.
 
 import { parseBackdrop } from "./gradients.ts";
 import { paintBackdrop } from "./paint.ts";
 
 /** How long the stack and the window's size must be still before a picture is drawn. */
 const SETTLE_MS = 150;
-/** The most pixels a picture has (a 4K screen's worth); a larger window gets this many, stretched. */
-const MAX_PIXELS = 3840 * 2160;
+/** The most pixels a picture has; a larger window, which is nearly every window, gets this many, stretched. */
+const MAX_PIXELS = 640 * 360;
+/** How many frames a new picture is painted over the old backdrop before it is painted alone. */
+const SWAP_FRAMES = 2;
+/** The name of the `performance.measure` entry each picture leaves: how long it took to draw, encode and decode. */
+export const PICTURE_MEASURE = "backdrop-picture";
 
 /** What a picture is drawn from: the computed gradient stack and the picture's size in device pixels. */
 type Wanted = Readonly<{ source: string; width: number; height: number }>;
@@ -26,17 +36,20 @@ type Drawn = Readonly<{ ok: true; url: string }> | Readonly<{ ok: false; reason:
 
 const same = (a: Wanted | null, b: Wanted | null): boolean => a?.source === b?.source && a?.width === b?.width && a?.height === b?.height;
 
-/** A picture's size for a box of CSS pixels at a device pixel ratio: one image pixel per device pixel, up to `maxPixels`. */
+/**
+ * A picture's size for a box of CSS pixels at a device pixel ratio: one image pixel per device
+ * pixel where a CSS pixel is one or fewer, else one per CSS pixel, and never more than `maxPixels`.
+ */
 export function imageSize(cssWidth: number, cssHeight: number, ratio: number, maxPixels = MAX_PIXELS): { width: number; height: number } {
-  const width = cssWidth * ratio;
-  const height = cssHeight * ratio;
+  const width = cssWidth * Math.min(ratio, 1);
+  const height = cssHeight * Math.min(ratio, 1);
   const fit = width * height > maxPixels ? Math.sqrt(maxPixels / (width * height)) : 1;
   return { width: Math.round(width * fit), height: Math.round(height * fit) };
 }
 
 const reasonOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** The canvas as a PNG `data:` URL, encoded off the drawing path and decoded before it is used. */
+/** The canvas as a PNG `data:` URL, decoded before it is used. */
 async function encode(canvas: HTMLCanvasElement): Promise<string> {
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
   if (!blob) throw new Error("the canvas gave no image");
@@ -62,11 +75,18 @@ function draw(document: Document, wanted: Wanted): Promise<Drawn> {
   canvas.height = wanted.height;
   const ctx = canvas.getContext("2d");
   if (!ctx) return Promise.resolve({ ok: false, reason: "no 2D canvas" });
-  paintBackdrop(ctx, parsed.layers, wanted.width, wanted.height);
-  return encode(canvas).then(
-    (url) => ({ ok: true, url }),
-    (error: unknown) => ({ ok: false, reason: reasonOf(error) }),
-  );
+  // An async step, so a throw from the canvas while painting is a reason like any other.
+  const painted = async () => paintBackdrop(ctx, parsed.layers, wanted.width, wanted.height);
+  return painted()
+    .then(() => encode(canvas))
+    .finally(() => {
+      // Emptied, so its pixels are not kept until collection.
+      canvas.width = 0;
+    })
+    .then(
+      (url) => ({ ok: true, url }),
+      (error: unknown) => ({ ok: false, reason: reasonOf(error) }),
+    );
 }
 
 /**
@@ -87,10 +107,12 @@ export function watchBackdrop(app: HTMLElement, settleMs = SETTLE_MS): () => voi
   document.body.append(probe);
 
   let shown: Wanted | null = null; // what the picture on `app` was drawn from
+  let picture: string | null = null; // the picture `app` paints alone, once its swap has settled
   let pending: Wanted | null = null; // what the next picture is being drawn from
-  let refused: string | null = null; // a stack that could not be drawn: not tried again
+  let refused: Wanted | null = null; // what could not be drawn: not tried again until the look or the size changes
   let timer = 0;
   let frame = 0;
+  let swap = 0;
   let run = 0;
 
   const wanted = (): Wanted => {
@@ -98,32 +120,53 @@ export function watchBackdrop(app: HTMLElement, settleMs = SETTLE_MS): () => voi
     return { source: view.getComputedStyle(probe).backgroundImage, ...imageSize(box.width, box.height, view.devicePixelRatio) };
   };
   const drop = () => {
+    view.cancelAnimationFrame(swap);
     app.style.removeProperty("background-image");
     app.removeAttribute("data-backdrop");
     shown = null;
+    picture = null;
   };
   const cancel = () => {
     view.clearTimeout(timer);
     pending = null;
     run++;
   };
+  // The new picture goes over what is painted now (the old picture, else the gradients) for a
+  // few frames, so no frame is without a backdrop while the engine loads it; then it is alone.
+  const show = (url: string) => {
+    app.style.setProperty("background-image", `url("${url}"), ${picture ? `url("${picture}")` : "var(--backdrop)"}`);
+    let frames = SWAP_FRAMES;
+    const settle = () => {
+      if (--frames > 0) {
+        swap = view.requestAnimationFrame(settle);
+        return;
+      }
+      swap = 0;
+      picture = url;
+      app.style.setProperty("background-image", `url("${url}")`);
+      app.setAttribute("data-backdrop", "image");
+    };
+    swap = view.requestAnimationFrame(settle);
+  };
   const render = async (from: Wanted, mine: number) => {
+    const started = view.performance.now();
     const drawn = await draw(document, from);
     if (mine !== run) return; // the look or the size moved on while this was drawn
     pending = null;
     if (!drawn.ok) {
-      refused = from.source;
+      refused = from;
       return;
     }
-    app.style.setProperty("background-image", `url("${drawn.url}")`);
-    app.setAttribute("data-backdrop", "image");
+    view.performance.measure(PICTURE_MEASURE, { start: started, detail: { width: from.width, height: from.height, bytes: drawn.url.length } });
+    view.cancelAnimationFrame(swap);
+    show(drawn.url);
     shown = from;
   };
   const check = () => {
     frame = 0;
     const want = wanted();
     if (shown && want.source !== shown.source) drop();
-    if (same(want, shown) || want.source === "none" || want.source === refused || want.width < 1 || want.height < 1) return cancel();
+    if (same(want, shown) || want.source === "none" || same(want, refused) || want.width < 1 || want.height < 1) return cancel();
     if (same(want, pending)) return;
     cancel();
     pending = want;

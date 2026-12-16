@@ -1,10 +1,11 @@
 // The backdrop as one picture (src/app/backdrop): the window paints a picture of its gradient
 // stack, the picture looks as the stylesheet's gradients do in every palette of both themes at
-// one and two device pixels per CSS pixel, it follows the palette and the window's size, and a
-// flat backdrop has no picture.
+// one, one and a half and two device pixels per CSS pixel, it follows the palette and the
+// window's size, and a flat backdrop has no picture.
 
 import type { Page } from "@playwright/test";
 
+import { imageSize } from "../src/app/backdrop/prerender.ts";
 import { DARK_PALETTES, LIGHT_PALETTES } from "../src/settings/palettes.ts";
 import { expect, test } from "./fixtures.ts";
 import { openApp } from "./journeys/journey.ts";
@@ -13,14 +14,15 @@ const LAYOUT = { environment: "env-demo", session: "s1" };
 test.use({ viewport: { width: 1440, height: 900 }, colorScheme: "dark", store: { layout: LAYOUT } });
 
 /**
- * How far the picture may be from the gradients. Both are drawn by the same engine, layer over
- * layer in eight bits, so what is left is rounding: no channel of any pixel differs by more than
- * `MAX_STEP` of 255, and at most `MAX_SHARE` of the pixels differ by more than one. Measured on
- * Windows at both pixel ratios (docs/07-desktop-ui.md, Theming): Chromium 4 and 0.7 %, WebKit 3
- * and 1.2 %; two in three pixels are identical.
+ * How far the picture may be from the gradients, in steps of 255 of one colour channel: the
+ * largest step of any pixel, and the mean step over all of them. Both are drawn by the same
+ * engine, layer over layer in eight bits, which leaves rounding, and the picture is small and
+ * stretched over the window, which the smooth backdrop hides. Over
+ * native glass the picture is see-through: it is kept with its alpha multiplied in and divided
+ * out again in the PNG, which costs a step more. The measurements are in docs/07-desktop-ui.md
+ * (Theming).
  */
-const MAX_STEP = 6;
-const MAX_SHARE = 0.02;
+const LIMITS = { opaque: { step: 8, mean: 1.25 }, native: { step: 8, mean: 1.75 } };
 
 const LOOKS = [
   ...Object.keys(DARK_PALETTES).map((palette) => ({ theme: "dark", palette })),
@@ -62,7 +64,7 @@ async function bothWays(page: Page): Promise<{ picture: Buffer; gradients: Buffe
   return { picture, gradients };
 }
 
-/** The largest difference of any channel of any pixel, and the share of pixels that differ by more than one; decoded by the page. */
+/** The largest difference of any channel of any pixel, and the mean of every pixel's largest; decoded by the page. */
 const difference = (page: Page, a: Buffer, b: Buffer) =>
   page.evaluate(
     async ([first, second]) => {
@@ -75,18 +77,18 @@ const difference = (page: Page, a: Buffer, b: Buffer) =>
       };
       const [one, two] = [await pixels(first), await pixels(second)];
       let max = 0;
-      let beyondOne = 0;
+      let sum = 0;
       for (let index = 0; index < one.data.length; index += 4) {
         const worst = Math.max(...[0, 1, 2, 3].map((channel) => Math.abs(one.data[index + channel]! - two.data[index + channel]!)));
-        if (worst > 1) beyondOne++;
+        sum += worst;
         max = Math.max(max, worst);
       }
-      return { width: one.width, height: one.height, same: one.width === two.width && one.height === two.height, max, share: beyondOne / (one.width * one.height) };
+      return { width: one.width, height: one.height, same: one.width === two.width && one.height === two.height, max, mean: sum / (one.width * one.height) };
     },
     [a.toString("base64"), b.toString("base64")] as const,
   );
 
-for (const deviceScaleFactor of [1, 2]) {
+for (const deviceScaleFactor of [1, 1.5, 2]) {
   test.describe(`at ${deviceScaleFactor} device pixels per pixel`, () => {
     test.use({ deviceScaleFactor });
 
@@ -98,50 +100,56 @@ for (const deviceScaleFactor of [1, 2]) {
         await wear(page, theme, palette);
         await pictured(page);
         const { picture, gradients } = await bothWays(page);
-        const { width, height, same, max, share } = await difference(page, picture, gradients);
-        measured.push(`${theme} ${palette}: at most ${max} of 255, ${(share * 100).toFixed(2)} % of pixels beyond 1`);
+        const { width, height, same, max, mean } = await difference(page, picture, gradients);
+        measured.push(`${theme} ${palette}: at most ${max} of 255, mean ${mean.toFixed(3)}`);
+        if (process.env.BACKDROP_PRINT) console.log("PARITY", testInfo.project.name, deviceScaleFactor, measured.at(-1));
         expect(same && width === 1440 * deviceScaleFactor && height === 900 * deviceScaleFactor, `${theme} ${palette}: the two screenshots are the window`).toBe(true);
-        expect(max, `${theme} ${palette}: the picture against the gradients`).toBeLessThanOrEqual(MAX_STEP);
-        expect(share, `${theme} ${palette}: pixels more than one step from the gradients`).toBeLessThanOrEqual(MAX_SHARE);
+        expect(max, `${theme} ${palette}: the largest step from the gradients`).toBeLessThanOrEqual(LIMITS.opaque.step);
+        expect(mean, `${theme} ${palette}: the mean step from the gradients`).toBeLessThanOrEqual(LIMITS.opaque.mean);
       }
       testInfo.annotations.push({ type: "backdrop parity", description: measured.join("; ") });
     });
 
-    test("the picture matches the gradients over native glass, where the ground is thinned", async ({ page }, testInfo) => {
-      await openApp(page);
-      await page.addStyleTag({ content: BARE });
-      await pictured(page);
-      // What Settings writes once the shell says the window is native glass (settings.ts, paintGlass).
-      await page.evaluate(() => {
-        document.documentElement.dataset.native = "on";
-        document.documentElement.style.setProperty("--window-t", "0.5");
+    for (const through of ["0.5", "1"]) {
+      test(`the picture matches the gradients over native glass with the ground thinned by ${through}`, async ({ page }, testInfo) => {
+        await openApp(page);
+        await page.addStyleTag({ content: BARE });
+        await pictured(page);
+        // What Settings writes once the shell says the window is native glass (settings.ts, paintGlass).
+        await page.evaluate((through) => {
+          document.documentElement.dataset.native = "on";
+          document.documentElement.style.setProperty("--window-t", through);
+        }, through);
+        await noticed(page);
+        await pictured(page);
+        const { picture, gradients } = await bothWays(page);
+        const { max, mean } = await difference(page, picture, gradients);
+        const measured = `native glass ${through}: at most ${max} of 255, mean ${mean.toFixed(3)}`;
+        testInfo.annotations.push({ type: "backdrop parity", description: measured });
+        if (process.env.BACKDROP_PRINT) console.log("PARITY", testInfo.project.name, deviceScaleFactor, measured);
+        expect(max).toBeLessThanOrEqual(LIMITS.native.step);
+        expect(mean).toBeLessThanOrEqual(LIMITS.native.mean);
       });
-      await noticed(page);
-      await pictured(page);
-      const { picture, gradients } = await bothWays(page);
-      const { max, share } = await difference(page, picture, gradients);
-      testInfo.annotations.push({ type: "backdrop parity", description: `native glass: at most ${max} of 255, ${(share * 100).toFixed(2)} % of pixels beyond 1` });
-      // A see-through picture is kept with its alpha multiplied in, then divided out again in the
-      // PNG, which costs a step more of rounding: at most 4 (Chromium) and 5 (WebKit) measured,
-      // with 5 % and 31 % of pixels beyond 1. So only the largest step is held here.
-      expect(max).toBeLessThanOrEqual(MAX_STEP);
-    });
+    }
   });
 }
 
-test("the picture is one image with a pixel for each of the window's, and a resize draws it again", async ({ page }) => {
+test("the picture is one small image of the window's shape, and a resize draws it again", async ({ page }) => {
   await openApp(page);
   await pictured(page);
+  // While a new picture settles in it is painted over the old one: two images, so not yet the one.
   const size = () =>
     app(page).evaluate(async (element) => {
+      const urls = [...element.style.backgroundImage.matchAll(/url\("([^"]*)"\)/g)].map((match) => match[1] ?? "");
       const image = new Image();
-      image.src = /^url\("(.*)"\)$/.exec(element.style.backgroundImage)?.[1] ?? "";
-      await image.decode();
-      return { width: image.naturalWidth / devicePixelRatio, height: image.naturalHeight / devicePixelRatio, layers: getComputedStyle(element).backgroundImage.split("gradient(").length - 1 };
+      image.src = urls[0] ?? "";
+      await image.decode().catch(() => undefined);
+      return { images: urls.length, width: image.naturalWidth, height: image.naturalHeight, layers: getComputedStyle(element).backgroundImage.split("gradient(").length - 1 };
     });
-  expect(await size()).toEqual({ width: 1440, height: 900, layers: 0 });
+  expect(await size()).toEqual({ images: 1, ...imageSize(1440, 900, 1), layers: 0 });
   await page.setViewportSize({ width: 1024, height: 700 });
-  await expect.poll(size).toEqual({ width: 1024, height: 700, layers: 0 });
+  expect(imageSize(1024, 700, 1)).not.toEqual(imageSize(1440, 900, 1));
+  await expect.poll(size).toEqual({ images: 1, ...imageSize(1024, 700, 1), layers: 0 });
 });
 
 test("a flat backdrop has no picture, and glass draws one again", async ({ page }) => {
@@ -151,6 +159,18 @@ test("a flat backdrop has no picture, and glass draws one again", async ({ page 
   await expect(app(page)).not.toHaveAttribute("data-backdrop");
   expect(await app(page).evaluate((element) => [element.style.backgroundImage, getComputedStyle(element).backgroundImage])).toEqual(["", "none"]);
   await page.evaluate(() => (document.documentElement.dataset.transparency = "glass"));
+  await noticed(page);
+  await pictured(page);
+});
+
+test("forced colours drop the picture: the system's colours are not painted over", async ({ page, browserName }) => {
+  test.skip(browserName !== "chromium", "only Chromium emulates forced colours");
+  await openApp(page);
+  await pictured(page);
+  await page.emulateMedia({ forcedColors: "active" });
+  await expect(app(page)).not.toHaveAttribute("data-backdrop");
+  expect(await app(page).evaluate((element) => [element.style.backgroundImage, getComputedStyle(element).backgroundImage])).toEqual(["", "none"]);
+  await page.emulateMedia({ forcedColors: "none" });
   await noticed(page);
   await pictured(page);
 });

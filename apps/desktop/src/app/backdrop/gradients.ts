@@ -68,12 +68,18 @@ function tintClearStops(stops: readonly Stop[]): readonly Stop[] {
   });
 }
 
-/** Two visible neighbours that differ in both colour and alpha would mix differently on a canvas. */
+const sameHue = (a: Rgba, b: Rgba): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+
+/**
+ * Whether a canvas would mix the stops as CSS does. Not when two visible neighbours differ in
+ * both colour and alpha, and not when a clear stop sits between two colours: it can take only one.
+ */
 const mixesAsCss = (stops: readonly Stop[]): boolean =>
   stops.every((stop, index) => {
+    const before = stops[index - 1];
     const next = stops[index + 1];
-    if (!next || stop.colour[3] === 0 || next.colour[3] === 0 || stop.colour[3] === next.colour[3]) return true;
-    return stop.colour[0] === next.colour[0] && stop.colour[1] === next.colour[1] && stop.colour[2] === next.colour[2];
+    if (stop.colour[3] === 0) return !before || !next || before.colour[3] === 0 || next.colour[3] === 0 || sameHue(before.colour, next.colour);
+    return !next || next.colour[3] === 0 || stop.colour[3] === next.colour[3] || sameHue(stop.colour, next.colour);
   });
 
 function readStops(texts: readonly string[]): Read<readonly Stop[]> {
@@ -85,7 +91,7 @@ function readStops(texts: readonly string[]): Read<readonly Stop[]> {
   }
   if (stops.length < 2) return refused("fewer than two colour stops");
   if (stops.some((stop, index) => stop.at < 0 || stop.at > 1 || stop.at < (stops[index - 1]?.at ?? 0))) return refused("colour stops outside 0% to 100% or out of order");
-  if (!mixesAsCss(stops)) return refused("neighbouring stops differ in colour and alpha");
+  if (!mixesAsCss(stops)) return refused("neighbouring stops that a canvas would mix differently");
   return { ok: true, value: tintClearStops(stops) };
 }
 

@@ -127,6 +127,9 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
 `apps/desktop/e2e/transparency.ts`), so a selector added there is checked without another edit.
 
 - **Text never sits directly on the backdrop.** `[P D3]`
+- **The backdrop is one picture, not a gradient stack.** The desktop draws `--backdrop` once and
+  paints the result, because WebKit redraws every gradient layer whenever a pane over it
+  repaints; the stylesheet's gradients are the fallback. `[07 Theming]` `[C apps/desktop/src/app/backdrop]`
 - **Glass reads as glass.** The backdrop's lights are seen through tiers 0 to 2: a pane tint
   that composites to its opaque partner everywhere is not glass. The tints are thin (by default
   dark: 52, 49 and 60 %; light: 56, 54 and 63 %; at the glass slider's end 40, 36 and 50 %, and

@@ -34,9 +34,10 @@ After a journey's last step, in reduced-transparency mode:
 (Chromium only), with computed-style checks that each state differs from its neighbour.
 
 `backdrop.spec.ts` holds the picture the window paints of its backdrop (`src/app/backdrop`) to the
-stylesheet's gradients: pixel by pixel in every palette of both themes at one and two device
+stylesheet's gradients: pixel by pixel in every palette of both themes at 1, 1.5 and 2 device
 pixels per pixel, and over native glass; it also checks that a resize draws the picture again and
-that a flat backdrop has none.
+that a flat backdrop (reduced transparency, forced colours) has none. `BACKDROP_PRINT=1` prints
+each measurement.
 
 ## What is known to fail
 

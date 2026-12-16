@@ -1010,33 +1010,41 @@ surface it does not name stays on its opaque token.
 
 **The backdrop is painted as one picture.** WebKit, the engine on macOS and Linux, draws every
 layer of a gradient stack again on the processor whenever a translucent pane over it repaints.
-With the nine layers of a palette that took 54 to 61 ms a frame while a Markdown preview scrolled
-and loaded its images, against 15 ms with a flat backdrop. So the desktop
-(`apps/desktop/src/app/backdrop`) draws the same stack once on a canvas and gives `.app` the
-result as a single inline `background-image`; a frame then takes 15 ms. Chromium takes 17 ms
-either way.
+With the nine layers of a palette that took 59 to 65 ms a frame at two device pixels per pixel
+while a Markdown preview scrolled and loaded its images, against 17 ms with a flat backdrop. So
+the desktop (`apps/desktop/src/app/backdrop`) draws the same stack once on a canvas and gives
+`.app` the result as a single inline `background-image`; a frame then takes 19 ms (14 ms at one
+device pixel per pixel, as flat does). Chromium takes 17 ms either way.
 
 - **What is drawn.** The computed `background-image: var(--backdrop)`, so the theme, the palette
-  and the thinned ground of native glass are all in it. The picture has one pixel per device
-  pixel of the window, up to a 4K screen's worth, and is a PNG `data:` URL (the content
-  security policy allows no `blob:` image).
+  and the thinned ground of native glass are all in it. The picture is a PNG `data:` URL (the
+  content security policy allows no `blob:` image) of about 125 KB.
+- **Small and stretched.** The picture has the window's shape and at most 640 × 360 pixels, and
+  `background-size: 100% 100%` stretches it. WebKit draws, encodes and decodes it on the main
+  thread: a picture of the window's own size stalled it for 110 ms (1440 × 900) to 265 ms
+  (2560 × 1440), and the small one takes about 26 ms. Each picture leaves a `performance.measure`
+  entry named `backdrop-picture` with its size.
 - **When.** 150 ms after the stack and the window's size last changed. A change of the stack
   (theme, palette, window transparency) drops the picture at once, so the stylesheet's gradients
   show the new look until the next picture is ready; a resize keeps the picture, stretched, until
-  the size settles. `.app` has `data-backdrop="image"` while a picture is what it paints.
+  the size settles. A new picture is painted over what was there (the old picture, else the
+  gradients) for two frames before it is painted alone, so no frame is without a backdrop.
+  `.app` has `data-backdrop="image"` while a picture alone is what it paints.
 - **The gradients stay the rule.** They paint until the first picture is ready, with a flat
   backdrop (reduced transparency, forced colours: there is no picture), in the preview in
-  Settings → Appearance, and for any stack the reader refuses. It reads what the palettes use:
-  an ellipse sized in percentages or `closest-side` and placed in percentages, a line at an angle
-  in degrees, and stops in percentages whose neighbours mix alike with or without the alpha
-  multiplied in. `test/backdropPicture.test.ts` holds every palette's stack to that.
+  Settings → Appearance, and for any stack the reader refuses or the canvas fails to draw (tried
+  again when the look or the size changes). The reader takes what the palettes use: an ellipse
+  sized in percentages or `closest-side` and placed in percentages, a line at an angle in
+  degrees, and stops in percentages whose neighbours a canvas mixes as CSS does.
+  `test/backdropPicture.test.ts` holds every palette's stack to that.
 - **Parity.** `e2e/backdrop.spec.ts` compares the window painted both ways in every palette of
-  both themes, at one and two device pixels per pixel, and over native glass: no channel of any
-  pixel may differ by more than 6 of 255, and at most 2 % of pixels by more than 1. Measured on
-  Windows: at most 4 (Chromium) and 3 (WebKit), with 0.7 % and 1.2 % of pixels beyond 1 and two
-  in three identical. Neither way is dithered, so the banding is the same. Over native glass the
-  picture is see-through, and keeping it with its alpha multiplied in costs a step more of
-  rounding: at most 4 (Chromium) and 5 (WebKit), where only the largest step is held.
+  both themes at 1, 1.5 and 2 device pixels per pixel, and over native glass with the ground
+  thinned by half and wholly. Per pixel it takes the largest step of any colour channel, of 255.
+  Opaque: no pixel may be more than 8 steps off, nor the mean more than 1.25; measured on Windows
+  at most 5 and 0.94 (Chromium), 4 and 0.51 (WebKit). Native glass, where the see-through picture
+  loses a step to its alpha: 8 and 1.75 allowed; 6 and 1.21, 5 and 1.05 measured. A picture of
+  the window's own size measured 4 and 0.34, 3 and 0.40: the stretch costs about one step.
+  Neither way is dithered, and the stretch only softens the bands.
 
 | Tier | Token | Used by | May sit over | Blur |
 | --- | --- | --- | --- | --- |
