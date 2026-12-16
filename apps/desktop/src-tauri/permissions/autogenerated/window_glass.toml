@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-window-glass"
+description = "Enables the window_glass command without any pre-configured scope."
+commands.allow = ["window_glass"]
+
+[[permission]]
+identifier = "deny-window-glass"
+description = "Denies the window_glass command without any pre-configured scope."
+commands.deny = ["window_glass"]

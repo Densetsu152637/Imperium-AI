@@ -1,0 +1,105 @@
+/* Dark, the other palettes: data-dark on the root ("navy", above, is the default; settings.ts sets
+   it from Settings → Appearance → Dark palette) replaces the surfaces, the backdrop and its
+   glows, the glass tints, the link and the wordmark, and nothing else. :where keeps these at
+   :root's own specificity, so the light theme and reduced transparency (below) win over them. */
+:root:where([data-dark="aubergine"]) {
+  --bg: #0a0514;
+  --surface: #120a26;
+  --surface-raised: #1c103a;
+  --surface-sunken: #0c0619;
+  --surface-overlay: #221444;
+  --code-bg: #07030f;
+
+  --elev-1: 0 1px 2px rgb(5 2 12 / 0.3);
+  --elev-2: 0 8px 24px rgb(5 2 12 / 0.45), 0 1px 3px rgb(5 2 12 / 0.3);
+  --elev-3: 0 24px 64px rgb(5 2 12 / 0.6), 0 2px 8px rgb(5 2 12 / 0.3);
+  --scrim: rgb(5 2 12 / 0.6);
+
+  --backdrop-lo: #05020c;
+  --backdrop-hi: #3a1878;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(58 24 120 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(52 22 108 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(58 22 112 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(52 22 108 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(58 24 120 / 0.6) 0%, transparent 70%),
+    radial-gradient(closest-side at 30% 62%, transparent 58%, rgb(58 24 120 / 0.3) 68%, transparent 80%),
+    radial-gradient(closest-side at 78% 44%, transparent 62%, rgb(52 22 108 / 0.26) 71%, transparent 82%),
+    linear-gradient(118deg, transparent 38%, rgb(52 22 108 / 0.3) 47%, transparent 56%),
+    linear-gradient(160deg, rgb(9 4 23 / var(--backing-alpha)) 0%, rgb(5 2 12 / var(--backing-alpha)) 100%);
+  --glass-0: rgb(12 6 25 / var(--glass-0-alpha));
+  --glass-1: rgb(18 10 40 / var(--glass-1-alpha));
+  --glass-2: rgb(48 24 97 / var(--glass-2-alpha));
+  --glass-3: rgb(17 9 37 / var(--glass-3-alpha));
+
+  --link: #b3a4ff;
+  --wordmark: linear-gradient(180deg, #ffffff 0%, #cdbde9 100%);
+}
+
+:root:where([data-dark="teal"]) {
+  --bg: #030c0d;
+  --surface: #061618;
+  --surface-raised: #0a2225;
+  --surface-sunken: #040e10;
+  --surface-overlay: #0c292d;
+  --code-bg: #02090a;
+
+  --elev-1: 0 1px 2px rgb(1 6 7 / 0.3);
+  --elev-2: 0 8px 24px rgb(1 6 7 / 0.45), 0 1px 3px rgb(1 6 7 / 0.3);
+  --elev-3: 0 24px 64px rgb(1 6 7 / 0.6), 0 2px 8px rgb(1 6 7 / 0.3);
+  --scrim: rgb(1 6 7 / 0.6);
+
+  --backdrop-lo: #010607;
+  --backdrop-hi: #06383c;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(6 56 60 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(5 48 56 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(6 56 50 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(5 48 56 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(6 56 60 / 0.6) 0%, transparent 70%),
+    radial-gradient(closest-side at 30% 62%, transparent 58%, rgb(6 56 60 / 0.3) 68%, transparent 80%),
+    radial-gradient(closest-side at 78% 44%, transparent 62%, rgb(5 48 56 / 0.26) 71%, transparent 82%),
+    linear-gradient(118deg, transparent 38%, rgb(5 48 56 / 0.3) 47%, transparent 56%),
+    linear-gradient(160deg, rgb(3 13 15 / var(--backing-alpha)) 0%, rgb(1 6 7 / var(--backing-alpha)) 100%);
+  --glass-0: rgb(4 14 16 / var(--glass-0-alpha));
+  --glass-1: rgb(6 22 25 / var(--glass-1-alpha));
+  --glass-2: rgb(10 46 50 / var(--glass-2-alpha));
+  --glass-3: rgb(6 21 23 / var(--glass-3-alpha));
+
+  --link: #7fc4f5;
+  --wordmark: linear-gradient(180deg, #ffffff 0%, #b4dcd8 100%);
+}
+
+:root:where([data-dark="ember"]) {
+  --bg: #0e0806;
+  --surface: #1a0f0b;
+  --surface-raised: #281812;
+  --surface-sunken: #110a07;
+  --surface-overlay: #2f1d16;
+  --code-bg: #0a0604;
+
+  --elev-1: 0 1px 2px rgb(8 4 3 / 0.3);
+  --elev-2: 0 8px 24px rgb(8 4 3 / 0.45), 0 1px 3px rgb(8 4 3 / 0.3);
+  --elev-3: 0 24px 64px rgb(8 4 3 / 0.6), 0 2px 8px rgb(8 4 3 / 0.3);
+  --scrim: rgb(8 4 3 / 0.6);
+
+  --backdrop-lo: #080403;
+  --backdrop-hi: #5c1e0c;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(92 30 12 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(84 28 12 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(88 30 6 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(84 28 12 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(92 30 12 / 0.6) 0%, transparent 70%),
+    radial-gradient(closest-side at 30% 62%, transparent 58%, rgb(92 30 12 / 0.3) 68%, transparent 80%),
+    radial-gradient(closest-side at 78% 44%, transparent 62%, rgb(84 28 12 / 0.26) 71%, transparent 82%),
+    linear-gradient(118deg, transparent 38%, rgb(84 28 12 / 0.3) 47%, transparent 56%),
+    linear-gradient(160deg, rgb(16 9 6 / var(--backing-alpha)) 0%, rgb(8 4 3 / var(--backing-alpha)) 100%);
+  --glass-0: rgb(17 10 7 / var(--glass-0-alpha));
+  --glass-1: rgb(26 15 11 / var(--glass-1-alpha));
+  --glass-2: rgb(66 27 15 / var(--glass-2-alpha));
+  --glass-3: rgb(24 14 10 / var(--glass-3-alpha));
+
+  --link: #9cc0ff;
+  --wordmark: linear-gradient(180deg, #ffffff 0%, #e9cdb9 100%);
+}
