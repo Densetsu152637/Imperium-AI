@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod access;
 mod models;
 mod workspace;
 
@@ -851,6 +852,9 @@ async fn run_tool(
         "stop_session" => stop_session(hub, args).await,
         other => {
             if let Some(result) = models::run(hub, other, args).await {
+                return result;
+            }
+            if let Some(result) = access::run(hub, other, args).await {
                 return result;
             }
             match workspace::run(hub, other, args).await {
@@ -2023,6 +2027,7 @@ fn tools() -> Vec<Value> {
     ]
     .into_iter()
     .chain(models::tools())
+    .chain(access::tools())
     .chain(workspace::tools())
     .collect()
 }

@@ -16,6 +16,8 @@ export default tseslint.config(
       "**/*.d.ts",
       "apps/desktop/src-tauri/**",
       "crates/**",
+      // Generated mod bundles, also git-ignored
+      "mods/*/index.js",
     ],
   },
   {
@@ -53,12 +55,5 @@ export default tseslint.config(
     // state machine and its per-frame DOM work for no gain.
     files: ["mods/imperium-nursery/src/**"],
     rules: { "no-param-reassign": ["error", { props: false }] },
-  },
-  {
-    // TODO(paradigm): App.tsx still holds one module-level `let` (the environments migration
-    // promise). Open pull requests are editing the file, so it is turned into explicit state after
-    // they merge; delete this block then.
-    files: ["apps/desktop/src/App.tsx"],
-    rules: { "functional/no-let": "off" },
   },
 );

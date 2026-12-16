@@ -20,6 +20,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 
+mod aliases;
+
 /// The tool whose rule patterns are command prefixes.
 pub const COMMAND_TOOL: &str = "run_command";
 
@@ -534,6 +536,15 @@ pub fn limits_key(key: &str) -> bool {
     key == "limits" || key.starts_with("limits.")
 }
 
+/// Whether a settings key is `escalation` or inside it: the binding of the takeover of a subagent
+/// task that keeps being rejected. Binding or changing it is the user's own call, so the
+/// command-line floor asks about every change an agent makes to one, in every permission mode.
+/// Case-insensitive.
+pub fn escalation_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "escalation" || key.starts_with("escalation.")
+}
+
 /// Whether a settings key is `hardware.ram_mb` (or the table holding it): the memory every `auto`
 /// cap is a share of, so a larger value raises them all. Case-insensitive.
 pub fn ram_override_key(key: &str) -> bool {
@@ -967,7 +978,7 @@ fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
     }
     match target {
         Target::Path { absolute, relative } => {
-            path_matches(&rule.pattern, absolute, relative.as_deref())
+            aliases::rule_path_matches(rule, absolute, relative.as_deref())
         }
         Target::Command(line) => prefix_matches(&rule.pattern, &command_words(line)),
         Target::Other => false,
@@ -1170,7 +1181,8 @@ fn is_absolute_pattern(pattern: &str) -> bool {
 /// at any depth (`.env`, `*.pem`); an absolute pattern (or one starting with `~`) matches the
 /// absolute path; any other pattern matches the path relative to the working directory. `*` and
 /// `?` stay within one path segment, `**` crosses segments, and `dir/**` also matches `dir`.
-/// Matching ignores case on Windows.
+/// Matching ignores case on Windows. The pattern is compared as written; a rule's pattern goes
+/// through [`aliases::rule_path_matches`], which also compares its resolved spelling.
 fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
     let pattern = expand_home(pattern).replace('\\', "/");
     let pattern = pattern.trim().trim_start_matches("./");

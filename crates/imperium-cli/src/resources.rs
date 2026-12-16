@@ -9,7 +9,7 @@ use imperium_protocol::methods::{
     SystemResourcesParams, SystemResourcesSubscribe, SystemResourcesSubscribeParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 pub fn show(watch: bool) -> anyhow::Result<()> {
     block_on(async {

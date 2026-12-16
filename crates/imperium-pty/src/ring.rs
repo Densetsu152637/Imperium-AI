@@ -22,10 +22,12 @@ pub struct Replay {
     pub from: u64,
     /// Bytes between the requested `seq` and `from` that were dropped from the ring.
     pub dropped: u64,
+    /// The bytes kept from `from` on.
     pub data: Vec<u8>,
 }
 
 impl Ring {
+    /// An empty ring that keeps the last `capacity` bytes.
     pub fn new(capacity: usize) -> Self {
         Self {
             bytes: VecDeque::new(),
@@ -34,6 +36,7 @@ impl Ring {
         }
     }
 
+    /// Appends `chunk`, dropping the oldest bytes beyond the capacity.
     pub fn push(&mut self, chunk: &[u8]) {
         self.bytes.extend(chunk);
         let excess = self.bytes.len().saturating_sub(self.capacity);

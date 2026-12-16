@@ -30,6 +30,7 @@ impl Agent {
             #[serde(default)]
             deadline_s: Option<u64>,
             #[serde(default)]
+            critiques: Option<String>,
             harness: Option<String>,
             #[serde(default)]
             budget: Option<SpawnBudget>,
@@ -66,6 +67,30 @@ impl Agent {
             }
             Some(role) => role.to_string(),
             None => "leaf".to_string(),
+        };
+        // A critic of another task (escalation counts its verdict against that task): the task
+        // must exist and the role must be `critic`; refused before anything starts.
+        let critiques = match args
+            .critiques
+            .as_deref()
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+        {
+            None => None,
+            Some(target) => {
+                if !role.eq_ignore_ascii_case("critic") {
+                    return Err(
+                        "critiques names the task a critic reviews, so it needs role \"critic\""
+                            .into(),
+                    );
+                }
+                if target == ROOT_AGENT || self.shared.agents.summary(target).is_none() {
+                    return Err(format!(
+                        "critiques names {target:?}, which is not a subagent task of this session"
+                    ));
+                }
+                Some(target.to_string())
+            }
         };
         // A named agent (an agent file): found before anything starts, so a wrong name costs
         // nothing. Its file may narrow the tools and pick the model; it never widens either.
@@ -508,6 +533,11 @@ impl Agent {
             agent.ratio = Some(sub);
             agent.run_frame = frame;
         }
+        if let Some(target) = &critiques {
+            // The engine's own record of which task a critic reviews; its verdict is read from
+            // its structured result when it finishes.
+            self.shared.escalation.register_critic(&task_id, target);
+        }
         self.launch_subagent(agent.pausable(), args.brief, &task_id, retry);
         let mut started = format!("started {task_id}; call await_tasks to collect its report");
         if let Some(named) = &named {
@@ -759,23 +789,17 @@ impl Agent {
     /// model; for a local one the window its launch settings plan (no slot is taken and nothing
     /// is loaded); a hosted model without a table value is asked; else a conservative default.
     pub(super) async fn window(&self) -> u64 {
-        let table = self.model.context_window;
-        let reported = if self.model.local {
-            self.local_models()
-                .and_then(|local| local.planned_context(&self.model.model))
-        } else if table.is_none() {
-            // A hosted endpoint holds no lease, so asking it takes nothing from a call.
-            match self
-                .client_for(&self.model, &self.holder(), None, false)
-                .await
-            {
-                Ok((client, _)) => self.shared.tokens.server_window(client.as_ref()).await,
+        let runtime = &self.shared.runtime;
+        // A hosted endpoint holds no lease, so asking it takes nothing from a call.
+        let hosted = if !self.model.local && self.model.context_window.is_none() {
+            match runtime.endpoint_client(&self.model) {
+                Ok(client) => self.shared.tokens.server_window(client.as_ref()).await,
                 Err(_) => None,
             }
         } else {
             None
         };
-        effective_window(table, self.model.local, reported)
+        runtime.window(&self.model, hosted)
     }
 
     /// Keeps an input that would fill the window out of the conversation: past the threshold
@@ -1722,6 +1746,23 @@ pub(super) async fn run_subagent(
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
     }
+    // A takeover (escalation) queued for this task continues it as the next turn, under the
+    // profile the user bound: same conversation, model, mode and budget, tools never widened.
+    while !outcome.paused
+        && let Some((takeover, profile)) = shared.escalation.take_pending(&id)
+    {
+        agent.apply_takeover(&profile);
+        let next = agent
+            .run_turn(super::rejections::takeover_text(&takeover, &profile), None)
+            .await;
+        outcome = TurnOutcome {
+            text: next.text,
+            ok: next.ok,
+            paused: next.paused,
+            usage: add_usage(&outcome.usage, &next.usage),
+            cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
+        };
+    }
     // A harness subagent cancelled with messages still queued reports the cancellation, not
     // the reply of the last turn it took.
     let cancelled = agent
@@ -1813,6 +1854,8 @@ pub(super) async fn run_subagent(
             at_ms: Some(imperium_api::time::unix_ms()),
         },
     );
+    // A critic the engine started for another task: its verdict counts against that task.
+    agent.note_critic_result(result.as_ref());
     // Lessons the result reports are proposed for memory in a task of their own (the report
     // does not wait for the user), saved only if the user approves.
     if let Some(result) = &result {
@@ -1933,6 +1976,19 @@ pub(crate) fn resume_subagent(
     frame: Option<crate::ratio::RunFrame>,
     caller: Option<&::ratio::frame::Scope>,
 ) -> Result<(JoinHandle<TaskReport>, String), String> {
+    resume_subagent_as(shared, agent_id, text, frame, caller, None)
+}
+
+/// [`resume_subagent`], as an escalation takeover when `takeover` names the profile that takes
+/// the task over: its tools are narrowed to the profile's list (never widened) first.
+pub(crate) fn resume_subagent_as(
+    shared: &Arc<Shared>,
+    agent_id: &str,
+    text: String,
+    frame: Option<crate::ratio::RunFrame>,
+    caller: Option<&::ratio::frame::Scope>,
+    takeover: Option<&imperium_extensions::AgentDef>,
+) -> Result<(JoinHandle<TaskReport>, String), String> {
     if text.trim().is_empty() {
         return Err("the follow-up must not be empty".into());
     }
@@ -2011,6 +2067,9 @@ pub(crate) fn resume_subagent(
     }
     if tree.is_some() {
         agent = agent.writing();
+    }
+    if let Some(profile) = takeover {
+        agent.apply_takeover(profile);
     }
     agent.ratio = ratio.map(|mut sub| {
         if let Some(caller) = caller {
