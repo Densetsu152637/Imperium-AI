@@ -185,7 +185,7 @@ jobs:
     permissions:
       contents: write
     # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only. Set the repository variable MACOS_EXPERIMENTAL_BUILDS=true to turn them back on.
-    if: ${{ vars.MACOS_EXPERIMENTAL_BUILDS == 'true' }}
+    if: ${{ vars.MACOS_EXPERIMENTAL_BUILDS == 'true' && needs.ci-macos.outputs.passed == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
