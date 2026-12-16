@@ -4413,7 +4413,7 @@ Options:
           Answer subagents from this recordings file instead of running them (no model calls for subagents). A task file with a `subagent_replay` object is used when this is not given
 
       --harness <PROFILE|PACKAGE|FILE>
-          Run this Ratio harness as the root agent's loop instead of the native one: a harness profile (`consul`, or one of your agents/ files with `harness: ratio:...`), a package (`user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled = true` in your own configuration. A file under `<config>/harnesses/` has your trust, any other file a project's. With `--print-prompt`, prints the prompt as the harness's entry sees it, its pinned hashes and texts, without calling a model. `--profile` is the same flag
+          Run this Ratio harness as the root agent's loop instead of the native one: a harness profile (`consul`, or one of your agents/ files with `harness: ratio:...`), a package (`user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled` (on by default) in your own configuration. A file under `<config>/harnesses/` has your trust, any other file a project's. With `--print-prompt`, prints the prompt as the harness's entry sees it, its pinned hashes and texts, without calling a model. `--profile` is the same flag
 
       --model-alias <NAME=TARGET>
           A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the root model) or `<name>=<base url>#<model id>` (another model at the same endpoint); repeatable. Never a model of your catalogue or another endpoint
