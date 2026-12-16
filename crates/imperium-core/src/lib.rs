@@ -23,6 +23,7 @@ mod config_changes;
 mod connectors;
 mod downloads;
 mod endpoint;
+mod environment_access;
 mod environments;
 mod eval;
 mod events;

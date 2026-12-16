@@ -47,13 +47,7 @@ impl Agent {
         prompt_tokens: Option<u32>,
         uncapped: bool,
     ) -> Result<CallTicket, String> {
-        // A session a person ran now, or that waited out its deferral, ranks as the user's.
-        let priority =
-            if self.shared.background.is_some() && !self.shared.controls.run_now().released() {
-                Priority::Background
-            } else {
-                Priority::Interactive
-            };
+        let priority = self.call_priority();
         self.shared
             .runtime
             .open(
@@ -69,6 +63,16 @@ impl Agent {
             )
             .await
             .map_err(String::from)
+    }
+
+    /// Where this agent's calls rank in a local model's queue. A session a person ran now, or
+    /// that waited out its deferral, ranks as the user's.
+    pub(in crate::agent) fn call_priority(&self) -> Priority {
+        if self.shared.background.is_some() && !self.shared.controls.run_now().released() {
+            Priority::Background
+        } else {
+            Priority::Interactive
+        }
     }
 
     /// Why the next call to this agent's model must not happen.
