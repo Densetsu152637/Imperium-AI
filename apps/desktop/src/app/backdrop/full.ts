@@ -10,34 +10,53 @@ export type FullPainter = Readonly<{ draw: (layers: readonly Layer[], size: Size
 
 type Answer = { id: number; drawn: Drawn };
 
-/** Whether this window can draw off its thread at all; the worker itself answers for its own side. */
-export const canPaintOffThread = (view: Window & typeof globalThis): boolean => typeof view.Worker === "function" && typeof view.OffscreenCanvas === "function";
+/** The part of a worker the painter uses. */
+export type PaintWorker = Pick<Worker, "postMessage" | "terminate" | "addEventListener">;
 
-/** A painter for `view`, or null where the engine cannot draw off the window's thread. */
-export function fullPainter(view: Window & typeof globalThis): FullPainter | null {
+/** Whether this window can draw off its thread at all; the worker itself answers for its own side. */
+export const canPaintOffThread = (view: Pick<Window & typeof globalThis, "Worker" | "OffscreenCanvas">): boolean =>
+  typeof view.Worker === "function" && typeof view.OffscreenCanvas === "function";
+
+// Written as the bundler looks for it: only then is worker.ts built as a chunk of its own.
+const startWorker = (): PaintWorker => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
+
+/**
+ * A painter for `view`, or null where the engine cannot draw off the window's thread. Only the
+ * latest request is drawn: a full picture takes up to seconds, so a newer request ends the
+ * worker that is drawing an older one, whose answer is then "superseded", and starts another.
+ */
+export function fullPainter(view: Pick<Window & typeof globalThis, "Worker" | "OffscreenCanvas">, start: () => PaintWorker = startWorker): FullPainter | null {
   if (!canPaintOffThread(view)) return null;
   const waiting = new Map<number, (drawn: Drawn) => void>();
-  let worker: Worker | null = null;
+  let worker: PaintWorker | null = null;
   let last = 0;
   const settle = (id: number, drawn: Drawn) => {
     waiting.get(id)?.(drawn);
     waiting.delete(id);
   };
-  const failAll = (reason: string) => {
+  /** Ends the worker and answers every open request with the reason; the next request starts a fresh worker. */
+  const end = (reason: string) => {
+    worker?.terminate();
+    worker = null;
     for (const id of [...waiting.keys()]) settle(id, { ok: false, reason });
   };
-  const started = (): Worker => {
+  const started = (): PaintWorker => {
     if (worker) return worker;
-    // Written as the bundler looks for it: only then is worker.ts built as a chunk of its own.
-    const next = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-    next.addEventListener("message", (event: MessageEvent<Answer>) => settle(event.data.id, event.data.drawn));
-    next.addEventListener("error", (event) => failAll(event.message || "the worker failed"));
+    const next = start();
+    // An answer or an error from a worker that has been replaced is not this one's.
+    next.addEventListener("message", (event: MessageEvent<Answer>) => {
+      if (worker === next) settle(event.data.id, event.data.drawn);
+    });
+    next.addEventListener("error", (event) => {
+      if (worker === next) end(event.message || "the worker failed");
+    });
     worker = next;
     return next;
   };
   return {
     draw: (layers, size) =>
       new Promise<Drawn>((resolve) => {
+        if (waiting.size > 0) end("superseded");
         const id = ++last;
         waiting.set(id, resolve);
         // A worker that cannot be started is a reason, like one that cannot draw.

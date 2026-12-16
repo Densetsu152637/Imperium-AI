@@ -48,11 +48,24 @@ const drawsFull = (page: Page) => page.evaluate(() => typeof OffscreenCanvas ===
 /** Takes the worker's canvas away before the app starts, so the window keeps the small picture, as an engine without one does. */
 const keepSmall = (page: Page) => page.addInitScript(() => Reflect.deleteProperty(window, "OffscreenCanvas"));
 
+/** Records on the test which picture its window painted, so a run shows the path each engine took. */
+const tagPath = (testInfo: TestInfo, kind: Kind) => testInfo.annotations.push({ type: "backdrop path", description: `${testInfo.project.name}: ${kind} picture` });
+
 /** Opens the app to paint the given kind of picture; skips the test where the engine has no full one. */
-async function openFor(page: Page, kind: Kind): Promise<void> {
+async function openFor(page: Page, kind: Kind, testInfo: TestInfo): Promise<void> {
   if (kind === "small") await keepSmall(page);
   await openApp(page);
   test.skip(kind === "full" && !(await drawsFull(page)), "this engine has no canvas in a worker: the window keeps the small picture");
+  tagPath(testInfo, kind);
+}
+
+/** Opens the app as it ships and waits for the best picture the engine paints; returns which. */
+async function openAsShipped(page: Page, testInfo: TestInfo): Promise<Kind> {
+  await openApp(page);
+  const kind: Kind = (await drawsFull(page)) ? "full" : "small";
+  tagPath(testInfo, kind);
+  await pictured(page, kind);
+  return kind;
 }
 
 /** Waits for the picture of the look the root wears now, painted alone. */
@@ -119,7 +132,7 @@ for (const kind of ["full", "small"] as const) {
       test.use({ deviceScaleFactor });
 
       test("matches the gradients in every palette of both themes", async ({ page }, testInfo) => {
-        await openFor(page, kind);
+        await openFor(page, kind, testInfo);
         await page.addStyleTag({ content: BARE });
         for (const { theme, palette } of LOOKS) {
           await wear(page, theme, palette);
@@ -130,7 +143,7 @@ for (const kind of ["full", "small"] as const) {
 
       for (const through of ["0.5", "1"]) {
         test(`matches the gradients over native glass with the ground thinned by ${through}`, async ({ page }, testInfo) => {
-          await openFor(page, kind);
+          await openFor(page, kind, testInfo);
           await page.addStyleTag({ content: BARE });
           await pictured(page, kind);
           // What Settings writes once the shell says the window is native glass (settings.ts, paintGlass).
@@ -144,8 +157,8 @@ for (const kind of ["full", "small"] as const) {
         });
       }
 
-      test("is one image of its size, and a resize draws it again", async ({ page }) => {
-        await openFor(page, kind);
+      test("is one image of its size, and a resize draws it again", async ({ page }, testInfo) => {
+        await openFor(page, kind, testInfo);
         await pictured(page, kind);
         // While a new picture settles in it is painted over the old one: two images, so not yet the one.
         const painted = () =>
@@ -171,25 +184,23 @@ for (const kind of ["full", "small"] as const) {
   }
 }
 
-test("a flat backdrop has no picture, and glass draws one again", async ({ page }) => {
-  await openApp(page);
-  await expect(app(page)).toHaveAttribute("data-backdrop", /small|full/);
+test("a flat backdrop has no picture, and glass draws one again", async ({ page }, testInfo) => {
+  const kind = await openAsShipped(page, testInfo);
   await page.evaluate(() => (document.documentElement.dataset.transparency = "reduced"));
   await expect(app(page)).not.toHaveAttribute("data-backdrop");
   expect(await app(page).evaluate((element) => [element.style.backgroundImage, getComputedStyle(element).backgroundImage])).toEqual(["", "none"]);
   await page.evaluate(() => (document.documentElement.dataset.transparency = "glass"));
   await noticed(page);
-  await expect(app(page)).toHaveAttribute("data-backdrop", /small|full/);
+  await pictured(page, kind);
 });
 
-test("forced colours drop the picture: the system's colours are not painted over", async ({ page, browserName }) => {
+test("forced colours drop the picture: the system's colours are not painted over", async ({ page, browserName }, testInfo) => {
   test.skip(browserName !== "chromium", "only Chromium emulates forced colours");
-  await openApp(page);
-  await pictured(page, "full");
+  const kind = await openAsShipped(page, testInfo);
   await page.emulateMedia({ forcedColors: "active" });
   await expect(app(page)).not.toHaveAttribute("data-backdrop");
   expect(await app(page).evaluate((element) => [element.style.backgroundImage, getComputedStyle(element).backgroundImage])).toEqual(["", "none"]);
   await page.emulateMedia({ forcedColors: "none" });
   await noticed(page);
-  await pictured(page, "full");
+  await pictured(page, kind);
 });

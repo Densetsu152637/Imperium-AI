@@ -1027,8 +1027,11 @@ result as a single inline `background-image`. Chromium takes 17 ms either way.
 - **Where there is no full picture.** An engine without `OffscreenCanvas` in a worker keeps the
   small picture; Playwright's WebKit on Windows is one, so there the full picture is not tested
   and WebKit's figures are the small picture's. A size the canvas refuses also keeps it.
-- **Cost of the full picture** (Chromium, Windows; drawn, encoded and decoded off the window's
-  thread, so the time is a wait with the small picture up, not a stall):
+- **Cost of the full picture** (Chromium, Windows). It is drawn, encoded and decoded off the
+  window's thread, so the time to the swap is a wait with the small picture up. The swap itself
+  is on the window's thread: the frame that first paints a large picture is long, as the last
+  column shows. Only the latest request is drawn: a newer one ends the worker drawing an older
+  one, so repeated resizes do not queue pictures.
 
   | Window, device pixels | Time to swap | `data:` URL | Longest frame at the swap |
   | --- | --- | --- | --- |

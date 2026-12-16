@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { isOpaque, parseBackdrop, splitTopLevel, type Layer } from "../src/app/backdrop/gradients.ts";
+import { fullPainter, type PaintWorker } from "../src/app/backdrop/full.ts";
 import { linearLine, paintBackdrop, radialEllipse, type BackdropContext } from "../src/app/backdrop/paint.ts";
 import { fullSize, imageSize } from "../src/app/backdrop/picture.ts";
 import { readTokens } from "./tokensSource.ts";
@@ -162,4 +163,84 @@ test("the small picture has the window's shape and few pixels: never more than o
     assert.ok(size.width * size.height <= 640 * 360 * 1.01 && size.width * size.height > 640 * 360 * 0.98, `${width} by ${height}`);
     assert.ok(Math.abs(size.width / size.height - width / height) < 0.01, `${width} by ${height}`);
   }
+});
+
+/** A worker that records what it is sent and lets the test answer, fail or see it ended. */
+function fakeWorkers() {
+  const made: { posted: { id: number }[]; ended: boolean; emit: (type: string, event: object) => void }[] = [];
+  const start = (): PaintWorker => {
+    const listeners = new Map<string, (event: never) => void>();
+    const worker = { posted: [] as { id: number }[], ended: false, emit: (type: string, event: object) => listeners.get(type)?.(event as never) };
+    made.push(worker);
+    return {
+      postMessage: (message: { id: number }) => void worker.posted.push(message),
+      terminate: () => {
+        worker.ended = true;
+      },
+      addEventListener: (type: string, listener: (event: never) => void) => void listeners.set(type, listener),
+    } as PaintWorker;
+  };
+  return { made, start };
+}
+
+const CAN_PAINT = { Worker: function () {}, OffscreenCanvas: function () {} } as unknown as Parameters<typeof fullPainter>[0];
+const SIZE = { width: 4, height: 2 };
+
+test("an engine without workers or a canvas for them has no full painter", () => {
+  const { start } = fakeWorkers();
+  assert.equal(fullPainter({ Worker: undefined, OffscreenCanvas: undefined } as unknown as Parameters<typeof fullPainter>[0], start), null);
+  assert.equal(fullPainter({ ...CAN_PAINT, OffscreenCanvas: undefined } as unknown as Parameters<typeof fullPainter>[0], start), null);
+});
+
+test("only the latest full picture is drawn: a newer request ends the worker drawing an older one, and a stale answer is dropped", async () => {
+  const { made, start } = fakeWorkers();
+  const painter = fullPainter(CAN_PAINT, start);
+  assert.ok(painter);
+  const first = painter.draw([], SIZE);
+  await Promise.resolve();
+  assert.deepEqual(made.map((worker) => worker.posted.length), [1]);
+  const second = painter.draw([], SIZE);
+  assert.deepEqual(await first, { ok: false, reason: "superseded" });
+  await Promise.resolve();
+  assert.deepEqual(made.map((worker) => [worker.ended, worker.posted.length]), [[true, 1], [false, 1]]);
+  // The ended worker's answer, and an answer to a request that is no longer open, change nothing.
+  made[0]!.emit("message", { data: { id: made[1]!.posted[0]!.id, drawn: { ok: true, url: "data:old" } } });
+  made[1]!.emit("message", { data: { id: made[0]!.posted[0]!.id, drawn: { ok: true, url: "data:stale" } } });
+  made[1]!.emit("message", { data: { id: made[1]!.posted[0]!.id, drawn: { ok: true, url: "data:new" } } });
+  assert.deepEqual(await second, { ok: true, url: "data:new" });
+  // With nothing open the same worker draws the next picture.
+  const third = painter.draw([], SIZE);
+  await Promise.resolve();
+  assert.equal(made.length, 2);
+  made[1]!.emit("message", { data: { id: made[1]!.posted[1]!.id, drawn: { ok: true, url: "data:third" } } });
+  assert.deepEqual(await third, { ok: true, url: "data:third" });
+});
+
+test("a worker that fails answers its request with the reason, and the next request gets a new worker", async () => {
+  const { made, start } = fakeWorkers();
+  const painter = fullPainter(CAN_PAINT, start);
+  assert.ok(painter);
+  const failed = painter.draw([], SIZE);
+  await Promise.resolve();
+  made[0]!.emit("error", { message: "out of memory" });
+  assert.deepEqual(await failed, { ok: false, reason: "out of memory" });
+  assert.equal(made[0]!.ended, true);
+  const next = painter.draw([], SIZE);
+  await Promise.resolve();
+  assert.equal(made.length, 2);
+  made[1]!.emit("message", { data: { id: made[1]!.posted[0]!.id, drawn: { ok: true, url: "data:again" } } });
+  assert.deepEqual(await next, { ok: true, url: "data:again" });
+});
+
+test("a worker that cannot be started is a reason, and stopping ends the worker", async () => {
+  const refusing = fullPainter(CAN_PAINT, () => {
+    throw new Error("blocked by policy");
+  });
+  assert.deepEqual(await refusing?.draw([], SIZE), { ok: false, reason: "blocked by policy" });
+  const { made, start } = fakeWorkers();
+  const painter = fullPainter(CAN_PAINT, start);
+  void painter?.draw([], SIZE);
+  await Promise.resolve();
+  painter?.stop();
+  assert.equal(made[0]!.ended, true);
 });
