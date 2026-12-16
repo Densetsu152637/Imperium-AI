@@ -1223,7 +1223,17 @@ action: `allow` (run without asking), `ask` (ask even where the tool would not),
   stay within a path segment, `**` crosses segments, and `dir/**` also matches `dir`. A pattern
   without `/` matches the file name at any depth (`.env`, `*.pem`); an absolute pattern (or one
   starting with `~`) matches the absolute path; any other matches the path relative to the
-  working directory. Matching ignores case on Windows.
+  working directory. Matching ignores case on Windows, and a `\\?\` prefix on a pattern is
+  ignored. The path a call names is resolved (links, junctions and Windows short names
+  followed) before matching. For a deny or ask rule, the folder an absolute pattern starts with
+  (the part before its first glob character) is resolved too, so another spelling of the same
+  folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches: the rule matches when
+  its written or its resolved spelling matches, and as written if its folder cannot be
+  resolved. A link inside the glob part of a pattern (`C:/a/*/link/**`) is not resolved. An
+  allow rule is never resolved and matches only as written, so it must name the folder's
+  resolved path: an allow written through a link or short name matches nothing and the call
+  asks, and replacing an allowed folder with a link later does not carry the allow to the
+  link's target.
 - **Other tools** (MCP tools, web and browser tools, memory, and the app config tools
   `set_model_card`, `install_extension`, `uninstall_extension`): only rules without a pattern
   match. `set_model_card` runs without asking by default. `install_extension` and
@@ -2090,7 +2100,10 @@ bridge and the Claude harness (a caller that cannot give the window gets 32,000 
 its optional `offset` skips entries. Edits stay UTF-8. `edit_file` takes an optional `replace_all`
 (boolean, default false; `"true"` and `"false"` in quotes are read as the flag): false keeps the
 exact, unique `old_string` rule (none or several matches is an error that names `replace_all`);
-true replaces every occurrence, says how many, and still refuses no match. `tool.before` and
+true replaces every occurrence, says how many, and still refuses no match. In a file that uses
+CRLF, an `old_string` that finds nothing exactly is retried with its line ends as CRLF (a model
+usually sends LF), the same unique rule applies, and the replacement is written with CRLF so the
+file never ends up with mixed line ends; an LF file is edited as given. `tool.before` and
 `tool.after` hooks get a `read_file` or `list_dir` call's arguments under the schema's names
 (`path`, `offset`, `limit`) whatever spelling the model used. Each reading is checked like any
 other path, and the first that lands inside a folder or grant is used. The OS tier makes every

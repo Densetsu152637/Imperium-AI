@@ -92,6 +92,18 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
          hooks.rs) for a hook the user configured or approved; no tool call reaches it",
     ),
     (
+        "files/tests.rs",
+        ".output()",
+        1,
+        "test-only: the unit tests make a directory junction with `cmd /C mklink /J` on Windows (the module was split out of files.rs, so the scan counts it as production); no tool call reaches it",
+    ),
+    (
+        "files/tests.rs",
+        "Command::new(",
+        1,
+        "test-only: the unit tests make a directory junction with `cmd /C mklink /J` on Windows (the module was split out of files.rs, so the scan counts it as production); no tool call reaches it",
+    ),
+    (
         "runtime.rs",
         "Command::new(",
         1,

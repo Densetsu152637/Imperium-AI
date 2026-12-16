@@ -1,3 +1,7 @@
 [env]
 # ts-rs writes the protocol's TypeScript bindings here when `cargo test` runs.
 TS_RS_EXPORT_DIR = { value = "packages/protocol/src/generated", relative = true }
+
+# rust-lld links faster and with less memory than MSVC link.exe (benchmark 2026-12-15).
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"
