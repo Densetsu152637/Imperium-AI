@@ -16,7 +16,7 @@ use imperium_protocol::discovery::{DaemonEndpoint, read_endpoint};
 use imperium_protocol::jsonrpc::codes;
 use imperium_protocol::methods::{LeaseKind, Peer};
 
-use crate::{Client, ClientError};
+use crate::{Client, ClientError, SpkiPin};
 
 /// How long a freshly started daemon may take to listen.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -178,11 +178,19 @@ enum Attempt {
 }
 
 async fn attempt(endpoint_file: &Path, peer: &Peer, lease: Option<&LeaseRequest>) -> Attempt {
-    let endpoint = match read_endpoint(endpoint_file) {
-        Ok(endpoint) => endpoint,
-        Err(error) => return Attempt::NotUp(error.into()),
-    };
-    let mut client = match Client::connect(&endpoint, peer.clone()).await {
+    match read_endpoint(endpoint_file) {
+        Ok(endpoint) => attempt_at(endpoint, None, peer, lease).await,
+        Err(error) => Attempt::NotUp(error.into()),
+    }
+}
+
+async fn attempt_at(
+    endpoint: DaemonEndpoint,
+    pin: Option<SpkiPin>,
+    peer: &Peer,
+    lease: Option<&LeaseRequest>,
+) -> Attempt {
+    let mut client = match Client::connect_pinned(&endpoint, pin, peer.clone()).await {
         Ok(client) => client,
         Err(error @ (ClientError::Connect(_) | ClientError::Protocol(_))) => {
             return Attempt::NotUp(error);
@@ -208,6 +216,22 @@ async fn attempt(endpoint_file: &Path, peer: &Peer, lease: Option<&LeaseRequest>
 
 fn is_stopping(error: &ClientError) -> bool {
     matches!(error, ClientError::Rpc(error) if error.code == codes::DAEMON_STOPPING)
+}
+
+/// Connects to the daemon `endpoint` names, once, and takes `lease` on it: for an endpoint the
+/// caller completed itself, such as a `wss://` remote whose token it read from the secret store
+/// (the endpoint file never holds one) and whose server `pin` it recorded. Nothing is started and nothing is retried: a failure,
+/// including a TLS server that fails verification, is returned as it is.
+pub async fn attach_to(
+    endpoint: DaemonEndpoint,
+    pin: Option<SpkiPin>,
+    peer: Peer,
+    lease: Option<LeaseRequest>,
+) -> Result<(Client, DaemonEndpoint), ClientError> {
+    match attempt_at(endpoint, pin, &peer, lease.as_ref()).await {
+        Attempt::Attached(client, endpoint) => Ok((*client, endpoint)),
+        Attempt::NotUp(error) | Attempt::Failed(error) => Err(error),
+    }
 }
 
 /// Connects to the daemon the endpoint file names and takes `lease` on it, returning the

@@ -257,6 +257,11 @@ volume: whoever can write `plugin-installs.json` or `skill-installs.json` there 
     and pin to `<data>/tls/listener.json`, which `imperium server info` prints; each start
     removes it first, so a listener that is off shows none. The port is hidden from sandboxed
     commands whatever the address.
+  - Client: `imperium remote add <name> wss://host:port --pin sha256/...` records the listener and
+    the token, and `imperium --remote <name>` connects with a pinned verifier in `imperium-client`
+    ([05](05-tools-and-isolation.md#tls-remotes)). A recorded remote (`RemoteRecord`) is the endpoint
+    file's fields plus an optional `pin`, and a TLS remote's record has no `token`; the daemon's own
+    endpoint file and the wire are unchanged.
   - Admission (`remote_tls::admission`, a pure state machine): at most 16 new handshakes a
     second per address and 64 overall, the excess waiting in a queue of 64 (2 s each, the oldest
     dropped when full); at most 32 unauthenticated connections, each closed if TLS and the

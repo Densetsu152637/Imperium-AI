@@ -2209,7 +2209,7 @@ command the daemon.
 | Endpoint file (access token, port, socket path) | `<data>/daemon.json` | Linux: `/dev/null` bound over it; macOS: `file-read*` denied |
 | Local socket (`daemon.socket`) | `<data>/ipc/`, or the `daemon.socket_dir` folder (`daemon.sock`, `endpoint.json`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
 | Paired phones | `<data>/devices.json` (SHA-256 of each token) | hidden like the endpoint file |
-| Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: the remote's token and its forwarded loopback port) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
+| Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: for an SSH forward, the remote's token and its forwarded loopback port; a TLS remote's record holds its address and pin only, its token being a secret in the secret store) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
 | Encrypted secret store and its key | `<data>/secrets.enc`, `secrets.key`, `secrets.lock`, and the file named by `IMPERIUM_SECRETS_PASSPHRASE_FILE` | hidden like the endpoint file (a keychain-backed store has no files) |
 | The signed-in browser profile (cookies, sign-ins) | `<data>/browser` | hidden like the socket folder (tmpfs, or denied); made at daemon start so it exists to be hidden |
 | The user's runtime folder: the session bus and keyring (the Secret Service holds the keychain's secrets), the systemd user manager's private socket (`systemd-run --user` would start a process outside the sandbox), ssh and gpg agent sockets, a rootless container runtime's socket | `$XDG_RUNTIME_DIR`, or `/run/user/<uid>` when it is unset | Linux: the whole folder is replaced by an empty tmpfs. Hiding it whole, not socket by socket, is deliberate: any one socket left in it can hand a command more than the sandbox gives it, and a list of known ones goes stale. The cost is that a Wayland socket there is hidden too, so Wayland programs do not start in the OS tier. X11 is not hidden by this: see the abstract-socket limit below |
@@ -2819,6 +2819,40 @@ recorded endpoint then has no URL, only that socket
 ([02](02-architecture.md#protocol)). For a server in a container, `--server-dir <host folder>` (with `--socket`) reads the folder's `endpoint.json` with `cat` and forwards its `daemon.sock`, without `imperium` on the host or anything started there. Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
 recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
+
+<a id="tls-remotes"></a>**TLS remotes (implemented, server package stage 6):** a server's remote TLS
+listener ([02](02-architecture.md#remote-tls-listener)) is reached directly, without SSH:
+
+- `imperium remote add <name> wss://<host>:<port> [--pin sha256/<base64>]` records the listener
+  in `<data>/remotes/<name>.json` (address and pin only, with `/rpc` added to a bare address) and
+  reads the server's remote token from standard input, or prompts for it without echo at a
+  terminal. The token is never an argument, so it is not in the process list. It is stored as the
+  secret `remote.<name>.token` in this machine's secret store (not at all where secrets are a
+  read-only folder of Docker secrets: the command is refused first, naming the secret). A name is
+  lower case letters, digits, `-` and `_`; an address is `wss://` only (no plain-text remote),
+  with no user name, query or fragment; an existing remote is not replaced (`remove` it first).
+  `imperium remote list` shows each remote's name, kind, address and what is trusted, never a
+  token; `imperium remote remove <name>` forgets a TLS remote and its token.
+- `imperium --remote <name> ...` reads the record, then the token from the secret store, and
+  connects to the listener with TLS 1.3 and `Authorization: Bearer <token>` on the upgrade. The
+  pin is what `imperium server info` prints on the server (the SHA-256 of the certificate's
+  SubjectPublicKeyInfo). **With a pin, the server is trusted only if its key matches** (chain,
+  host name and dates are not consulted, and the handshake must be signed by that key); a
+  self-signed listener, which is what the daemon makes by default, needs one. **Without a pin**
+  the platform's certificate verifier decides, host name included, for an operator certificate
+  from a public CA. There is no trust on first use: a pin is never learned or updated from what
+  the server shows. A key that changed (the generated key file was deleted) fails as a mismatch
+  until the remote is added again with the new pin.
+- Failure never weakens the connection. A server that fails the pin or the platform check is an
+  error before any request is sent (the token is only sent after the handshake is verified),
+  and is not retried differently; there is no plain-text, unpinned or unauthenticated fallback.
+  The client also refuses to send a token in the clear to a `ws://` address that is not on this
+  machine, and a `wss://` remote with no stored token is an error rather than an unauthenticated
+  request. Errors and the record name the secret, never its value. A connection attempt gives up
+  after 20 s.
+- The listener serves what the local socket does not: the calls only the local socket may make
+  stay refused over TLS ([02](02-architecture.md#remote-tls-listener)). The desktop app's
+  forwarder for a TLS server is separate work (server package stage 10).
 
 - Hosts are configured from `~/.ssh/config` entries or added manually; keys stay in the user's
   SSH agent. Imperium never stores SSH passwords.

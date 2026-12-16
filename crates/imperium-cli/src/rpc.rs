@@ -62,7 +62,7 @@ fn daemon_launch(paths: &Paths) -> Option<Launch> {
 
 /// What this process is doing, for the daemon's list of who holds it open: the subcommand
 /// (never its arguments, which may hold a prompt).
-fn lease_label() -> String {
+pub(crate) fn lease_label() -> String {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--remote" {
@@ -98,6 +98,11 @@ pub(crate) async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(
     // descendant of the daemon: it takes no lease, which would keep the daemon up for as long
     // as the agent waits on it, and starts no daemon.
     let spawned_by_daemon = std::env::var_os(SPAWNED_MARK).is_some();
+    if let Some(name) = remote
+        && let Some(connected) = remote::connect_tls(&paths, name, kind, spawned_by_daemon).await?
+    {
+        return Ok(connected);
+    }
     let launch = if remote.is_none() && start && !spawned_by_daemon {
         daemon_launch(&paths)
     } else {
