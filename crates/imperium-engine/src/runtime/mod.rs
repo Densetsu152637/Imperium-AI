@@ -89,7 +89,7 @@ impl CallTicket {
 
 /// Makes the session's model calls: local ones through the supervised runtime, the rest to their
 /// endpoints.
-pub(crate) struct ModelRuntime {
+pub struct ModelRuntime {
     clients: ChatClients,
     http: reqwest::Client,
     local: Option<Arc<dyn LocalModels>>,
@@ -98,7 +98,7 @@ pub(crate) struct ModelRuntime {
 impl ModelRuntime {
     /// A runtime that builds clients with `clients` over `http`, and runs local models on
     /// `local` (none: a local model's call fails).
-    pub(crate) fn new(
+    pub fn new(
         clients: ChatClients,
         http: reqwest::Client,
         local: Option<Arc<dyn LocalModels>>,
@@ -174,10 +174,6 @@ impl ModelRuntime {
 
     /// What the model's client does with a request seam, known from its kind alone: no lease is
     /// taken and nothing is loaded.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "RatioHost reads it from RH-LOCAL/2")
-    )]
     pub(crate) fn seam_support(&self, model: &ResolvedModel) -> SeamSupport {
         endpoint::client(
             &self.clients,
@@ -206,10 +202,6 @@ impl ModelRuntime {
 
     /// The tokens an endpoint model's own tokenizer counts in `text`; `None` for a local model
     /// (counting would take a slot, so callers estimate) and for an endpoint with no tokenizer.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "RatioHost counts with it from RH-LOCAL/2")
-    )]
     pub(crate) async fn count_tokens(&self, model: &ResolvedModel, text: &str) -> Option<u64> {
         if model.local {
             return None;

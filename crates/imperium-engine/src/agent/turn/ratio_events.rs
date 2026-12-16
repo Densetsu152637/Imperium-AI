@@ -33,26 +33,12 @@ impl Agent {
 pub(super) struct RatioEvents {
     shared: Arc<Shared>,
     agent: String,
-    /// The prices of the turn's model, which every call of the harness reaches.
-    pricing: Option<imperium_api::Pricing>,
-    /// The id of the turn's model: only a call to it is priced with `pricing`.
-    model: String,
 }
 
 impl RatioEvents {
-    /// The events of `agent`'s harness calls, priced as `model` is by `pricing`.
-    pub(super) fn new(
-        shared: Arc<Shared>,
-        agent: String,
-        pricing: Option<imperium_api::Pricing>,
-        model: String,
-    ) -> Self {
-        Self {
-            shared,
-            agent,
-            pricing,
-            model,
-        }
+    /// The events of `agent`'s harness calls.
+    pub(super) fn new(shared: Arc<Shared>, agent: String) -> Self {
+        Self { shared, agent }
     }
 }
 
@@ -93,35 +79,6 @@ impl crate::ratio::Observer for RatioEvents {
                 },
                 finish: done.finish.to_owned(),
                 duration_ms: done.duration_ms,
-            },
-        );
-    }
-
-    fn model_call_completed(
-        &self,
-        spec: &str,
-        model_id: &str,
-        usage: &::ratio::host::Usage,
-        duration_ms: u64,
-    ) {
-        let usage = Usage {
-            prompt_tokens: usage.input_tokens,
-            completion_tokens: usage.output_tokens,
-            cached_tokens: 0,
-            charged: None,
-            cost_unknown: false,
-        };
-        self.shared.emitter.emit(
-            &self.agent,
-            SessionEvent::ModelCallCompleted {
-                model: spec.to_owned(),
-                usage: token_usage(&usage),
-                duration_ms,
-                queue_wait_ms: None,
-                time_to_first_token_ms: None,
-                tokens_per_sec: None,
-                cost_usd: usage.cost(self.pricing.as_ref().filter(|_| model_id == self.model)),
-                cost_currency: None,
             },
         );
     }

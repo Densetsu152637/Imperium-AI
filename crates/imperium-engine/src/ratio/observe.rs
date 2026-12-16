@@ -30,19 +30,6 @@ pub trait Observer: Send + Sync {
     /// The conversation holds a labelled message for the first time; `message` is its index
     /// and `labels` the label bits it carries (never its text).
     fn conversation_labelled(&self, conv: i64, message: usize, labels: u32);
-    /// A model call of the harness turn ended (every frame's, the main conversation's
-    /// included, also a cancelled or failed one): the session's `model_call_completed`, so a
-    /// harness turn reports each call as the native loop does, besides the turn's total.
-    /// `model_id` is the id the call went to: an alias may name another model than the
-    /// session's.
-    fn model_call_completed(
-        &self,
-        _spec: &str,
-        _model_id: &str,
-        _usage: &Usage,
-        _duration_ms: u64,
-    ) {
-    }
 }
 
 /// What the engine holds back until a model call on the main conversation: the native loop

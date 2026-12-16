@@ -548,7 +548,7 @@ fn no_other_raw_call_name_comparison_remains() {
         "parts.push((Category::Assistant, &call.function.name));",
         "parts.push((Category::Assistant, &call.function.arguments));",
     ];
-    // `ratio/mod.rs` hands a model's reply to a Ratio program (RH-3). Ratio sees the call as
+    // `ratio/chat.rs` and `ratio/host_impl.rs` (once `ratio/mod.rs`) hand a model's reply to a Ratio program (RH-3). Ratio sees the call as
     // the model sent it, `call_tool` wrapper included, and the dispatch that runs it reads
     // it through `effective_call` (in `agent/tools.rs`). So these lines store, label,
     // validate (ids, JSON arguments) or word an error about the reply as sent; none of them
@@ -570,7 +570,10 @@ fn no_other_raw_call_name_comparison_remains() {
         }
         let found = if file == "agent/call_repair.rs" {
             raw_call_reads(&text, &[&raw_parse[..], &as_sent[..]].concat())
-        } else if file == "ratio/mod.rs" {
+        } else if matches!(
+            file.as_str(),
+            "ratio/mod.rs" | "ratio/chat.rs" | "ratio/host_impl.rs"
+        ) {
             raw_call_reads(&text, &[&ratio_reply[..], &as_sent[..]].concat())
         } else {
             raw_call_reads(&text, &as_sent)
