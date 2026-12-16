@@ -1,7 +1,7 @@
 // The desktop's toasts: the shared ToastHost in the window's bottom-right corner, with the model
 // downloads card under them, lifted over the composer's send button when it would cover it. It
 // shows the daemon's GitHub automation failures (failureNotices.ts) and every failed action the app
-// reports (App.tsx `report`), in place of the browser's alert. Text only, never markup.
+// reports (app/useFailures.ts `report`), in place of the browser's alert. Text only, never markup.
 
 import { useEffect, useState, type ReactNode } from "react";
 

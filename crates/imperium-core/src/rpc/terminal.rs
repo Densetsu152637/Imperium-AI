@@ -79,6 +79,12 @@ impl TerminalCaller<'_> {
 pub trait TerminalGate: Send + Sync + std::fmt::Debug {
     /// `Ok` to let the connection use terminals; otherwise why not.
     fn admit(&self, caller: &TerminalCaller<'_>) -> Result<(), String>;
+
+    /// Whether this is the production desktop gate. A terminal a connection reaches through any
+    /// other gate (a stub in a test build, a future client) runs under the `command` caps (L13).
+    fn is_desktop_gate(&self) -> bool {
+        false
+    }
 }
 
 /// The production gate: the installed desktop app, run by a person.
@@ -86,6 +92,10 @@ pub trait TerminalGate: Send + Sync + std::fmt::Debug {
 pub(crate) struct DesktopGate;
 
 impl TerminalGate for DesktopGate {
+    fn is_desktop_gate(&self) -> bool {
+        true
+    }
+
     fn admit(&self, caller: &TerminalCaller<'_>) -> Result<(), String> {
         // Both checks are made from the daemon's state, so a server (`daemon.server`) refuses
         // every terminal before any peer is looked at.
@@ -190,7 +200,9 @@ fn terminal_error(error: TerminalError) -> ErrorObject {
     let code = match &error {
         TerminalError::NoSession(_) | TerminalError::Archived(_) => codes::SESSION_NOT_FOUND,
         TerminalError::Stopping => codes::DAEMON_STOPPING,
-        TerminalError::Spawn(_) | TerminalError::Join(_) => codes::INTERNAL_ERROR,
+        TerminalError::Spawn(_) | TerminalError::Join(_) | TerminalError::Uncapped(_) => {
+            codes::INTERNAL_ERROR
+        }
         TerminalError::Disabled
         | TerminalError::Remote
         | TerminalError::SessionLimit
@@ -586,6 +598,19 @@ impl Connection {
         link.verdict.clone().unwrap_or(Ok(())).map_err(refusal)
     }
 
+    /// How this connection reached terminals (L13): through the real desktop gate, or not.
+    fn terminal_origin(&self) -> crate::terminal::Origin {
+        #[cfg(feature = "testing")]
+        if self.desktop_app_for_tests {
+            return crate::terminal::Origin::Gated;
+        }
+        if self.terminal.gate.is_desktop_gate() {
+            crate::terminal::Origin::Gated
+        } else {
+            crate::terminal::Origin::Outside
+        }
+    }
+
     /// The `terminal` methods, each behind the gate; `None` for a method of another group.
     pub(super) fn dispatch_terminal(
         &mut self,
@@ -604,9 +629,15 @@ impl Connection {
                 |params: TerminalOpenParams| {
                     let state = self.state();
                     let shared = Arc::clone(&self.terminal.shared);
+                    let origin = self.terminal_origin();
                     async move {
                         let info = state
-                            .open_terminal(&params.session_id, params.cols, params.rows)
+                            .open_terminal_from(
+                                &params.session_id,
+                                params.cols,
+                                params.rows,
+                                origin,
+                            )
                             .await
                             .map_err(terminal_error)?;
                         shared
@@ -689,6 +720,12 @@ impl Connection {
                             .ok_or_else(|| {
                                 terminal_error(TerminalError::NotFound(params.terminal_id.clone()))
                             })?;
+                    // Input from outside the gate puts the terminal under caps first (L13).
+                    if self.terminal_origin() == crate::terminal::Origin::Outside {
+                        terminal
+                            .reach_outside_gate(self.state.settings().limits.mode)
+                            .map_err(|error| terminal_error(TerminalError::Uncapped(error)))?;
+                    }
                     terminal.pty().write(&bytes).map_err(|error| {
                         ErrorObject::new(codes::INVALID_PARAMS, error.to_string())
                     })?;
@@ -748,6 +785,14 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::*;
+
+    /// L13: only the production desktop gate is "the gate"; any other (a stub, a future client)
+    /// leaves its terminals under the `command` caps.
+    #[test]
+    fn only_the_desktop_gate_leaves_terminals_uncapped() {
+        assert!(DesktopGate.is_desktop_gate());
+        assert!(!AdmitAll.is_desktop_gate());
+    }
 
     /// An app check that says yes or no without looking at the peer.
     struct App(Result<(), &'static str>);

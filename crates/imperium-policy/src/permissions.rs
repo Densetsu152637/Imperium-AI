@@ -20,6 +20,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use imperium_api::{PathGrant, PermissionMode, PermissionRule, RuleAction, SubagentPush};
 
+mod aliases;
+
 /// The tool whose rule patterns are command prefixes.
 pub const COMMAND_TOOL: &str = "run_command";
 
@@ -534,6 +536,15 @@ pub fn limits_key(key: &str) -> bool {
     key == "limits" || key.starts_with("limits.")
 }
 
+/// Whether a settings key is `escalation` or inside it: the binding of the takeover of a subagent
+/// task that keeps being rejected. Binding or changing it is the user's own call, so the
+/// command-line floor asks about every change an agent makes to one, in every permission mode.
+/// Case-insensitive.
+pub fn escalation_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "escalation" || key.starts_with("escalation.")
+}
+
 /// Whether a settings key is `hardware.ram_mb` (or the table holding it): the memory every `auto`
 /// cap is a share of, so a larger value raises them all. Case-insensitive.
 pub fn ram_override_key(key: &str) -> bool {
@@ -743,8 +754,10 @@ fn command_names_guarded_dir(line: &str) -> bool {
 }
 
 /// Whether `absolute` is a file a project uses to add extensions or change what the daemon
-/// starts for it: `.imperium/` or `.claude/` `skills`, `commands` or `agents`, `.mcp.json`, and
-/// `.imperium/config.toml` or `config.local.toml` (they can add plugin folders and MCP servers).
+/// starts for it: `.imperium/` or `.claude/` `skills`, `commands` or `agents`, `.mcp.json`,
+/// `.imperium/harnesses` (Ratio packages that run with the project's trust once its folder is in
+/// `ratio.trusted_projects`), and `.imperium/config.toml` or `config.local.toml` (they can add
+/// plugin folders and MCP servers).
 /// Matched by name wherever the project is, after the folding the workspace's configuration-file
 /// check does (case both ways, no `:stream`, no trailing dots or spaces), so no spelling of
 /// one slips by; over-matching is harmless, a write there only asks.
@@ -792,7 +805,7 @@ pub fn project_extension_file(absolute: &str) -> bool {
                 .iter()
                 .any(|want| is(name, want)))
             || (is(folder, ".imperium")
-                && ["config.toml", "config.local.toml"]
+                && ["config.toml", "config.local.toml", "harnesses"]
                     .iter()
                     .any(|want| is(name, want)))
     })
@@ -965,7 +978,7 @@ fn rule_matches(rule: &PermissionRule, tool: &str, target: &Target) -> bool {
     }
     match target {
         Target::Path { absolute, relative } => {
-            path_matches(&rule.pattern, absolute, relative.as_deref())
+            aliases::rule_path_matches(rule, absolute, relative.as_deref())
         }
         Target::Command(line) => prefix_matches(&rule.pattern, &command_words(line)),
         Target::Other => false,
@@ -1168,7 +1181,8 @@ fn is_absolute_pattern(pattern: &str) -> bool {
 /// at any depth (`.env`, `*.pem`); an absolute pattern (or one starting with `~`) matches the
 /// absolute path; any other pattern matches the path relative to the working directory. `*` and
 /// `?` stay within one path segment, `**` crosses segments, and `dir/**` also matches `dir`.
-/// Matching ignores case on Windows.
+/// Matching ignores case on Windows. The pattern is compared as written; a rule's pattern goes
+/// through [`aliases::rule_path_matches`], which also compares its resolved spelling.
 fn path_matches(pattern: &str, absolute: &str, relative: Option<&str>) -> bool {
     let pattern = expand_home(pattern).replace('\\', "/");
     let pattern = pattern.trim().trim_start_matches("./");
@@ -1792,6 +1806,41 @@ mod tests {
             &outside("/srv/repo/.gitignore")
         ));
         assert!(!safety_floor(CallKind::Edit, &outside("/srv/repo.git/x")));
+    }
+
+    #[test]
+    fn a_projects_harness_folder_is_floored_and_asks_every_time_in_every_mode() {
+        let at = |absolute: &str| Target::Path {
+            absolute: absolute.into(),
+            relative: None,
+        };
+        for floored in [
+            "/work/app/.imperium/harnesses/review/main.ratio",
+            "/work/app/.imperium/harnesses",
+            "/work/app/.IMPERIUM/Harnesses/x/main.ratio",
+            "/work/app/.imperium/./harnesses/x/main.ratio",
+            "/work/app/.imperium/sub/../harnesses/x/main.ratio",
+            "C:/work/app/.imperium/harnesses/x/main.ratio:stream",
+        ] {
+            assert!(project_extension_file(floored), "{floored}");
+            assert!(safety_floor(CallKind::Edit, &at(floored)), "{floored}");
+            // The floor asks every time, whatever an allow rule says; plan mode refuses.
+            for mode in PermissionMode::ALL {
+                let decision = decide_call(mode, CallKind::Edit, Some(RuleAction::Allow), true);
+                if mode == PermissionMode::Plan {
+                    assert_eq!(decision, Decision::Refuse(Refusal::Plan), "{floored}");
+                } else {
+                    assert_eq!(decision, ASK_EVERY_TIME, "{floored} {mode}");
+                }
+            }
+        }
+        for open in [
+            "/work/app/harnesses/x/main.ratio",
+            "/work/app/.imperium/harnesses-notes.md",
+            "/work/app/src/.imperium-harnesses/x.ratio",
+        ] {
+            assert!(!project_extension_file(open), "{open}");
+        }
     }
 
     #[test]

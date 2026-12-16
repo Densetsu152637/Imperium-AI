@@ -287,12 +287,13 @@ impl Agent {
         let prompt_tokens = u32::try_from(estimate).ok();
         let started = Instant::now();
         let call = async {
-            let (client, lease) = self
+            let ticket = self
                 .client_for(model, &holder, prompt_tokens, false)
                 .await
                 .map_err(CallError::Unreachable)?;
             let mut ignore = |_: &str| {};
-            let result = client
+            let result = ticket
+                .client
                 .stream(
                     ChatRequest {
                         model: &model.model,
@@ -300,9 +301,8 @@ impl Agent {
                         tools: &[],
                         slot: None,
                         max_tokens: Some(
-                            lease
-                                .as_ref()
-                                .and_then(|lease| lease.max_tokens)
+                            ticket
+                                .max_tokens()
                                 .map_or(budget, |reserved| reserved.min(budget)),
                         ),
                         // A description needs no deliberation: no reasoning control is sent.
@@ -312,7 +312,7 @@ impl Agent {
                 )
                 .await
                 .map_err(CallError::Model);
-            drop(lease);
+            drop(ticket);
             result
         };
         let mut stop = self.shared.controls.stop_signal();

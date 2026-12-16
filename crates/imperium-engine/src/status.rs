@@ -203,20 +203,6 @@ impl Controls {
         Self::changed(&mut tracker)
     }
 
-    /// One of `agent_id`'s waits for an answer ended, without the agent moving on (a request
-    /// raised in a task of its own, such as a lesson proposal); returns a `status_changed`
-    /// event when the status changed.
-    pub(crate) fn resolve_asking(&self, agent_id: &str) -> Option<SessionEvent> {
-        let mut tracker = lock(&self.tracker);
-        if let Some(count) = tracker.asking.get_mut(agent_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                tracker.asking.remove(agent_id);
-            }
-        }
-        Self::changed(&mut tracker)
-    }
-
     /// Marks whether a message waits for the session to be given a model.
     pub(crate) fn set_needs_model(&self, needs: bool) -> Option<SessionEvent> {
         let mut tracker = lock(&self.tracker);
@@ -444,5 +430,27 @@ mod tests {
             message: "x".into(),
         }));
         assert_eq!(controls.status().0, SessionStatus::NeedsAttention);
+    }
+
+    #[test]
+    fn a_withdrawn_request_ends_its_wait_with_no_turn_completing() {
+        let controls = Controls::new(policy("stop"));
+        let event = |event| AgentEvent {
+            agent_id: "root".into(),
+            event,
+        };
+        controls.observe(&event(SessionEvent::PermissionRequested {
+            request_id: 1,
+            tool: "memory_lesson".into(),
+            summary: String::new(),
+            suggested_rule: None,
+            user_only: Some(true),
+        }));
+        assert!(controls.is_asking());
+        controls.observe(&event(SessionEvent::PermissionWithdrawn {
+            request_id: 1,
+            reason: "answered".into(),
+        }));
+        assert!(!controls.is_asking());
     }
 }

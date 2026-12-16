@@ -7,7 +7,7 @@
 // of equal specificity.
 
 import { FolderPlus, Plus, X } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import type { PathGrant, PathMode, PathPreset, PermissionRule, PermissionSet, RuleAction } from "@imperium/protocol";
 
@@ -71,8 +71,25 @@ export function PermissionsEditor({
     if (!trimmed || value.grants.some((grant) => samePath(grant.path, trimmed))) return;
     setGrants([...value.grants, { path: trimmed, mode }]);
   };
+  // A rule has no id of its own (it is saved as is), so each rule object carries a render key
+  // here; an edit hands its key to the edited copy, and a removal leaves the others' keys alone.
+  const ruleKeys = useRef(new WeakMap<PermissionRule, number>());
+  const nextKey = useRef(0);
+  const keyOf = (rule: PermissionRule): number => {
+    const known = ruleKeys.current.get(rule);
+    if (known !== undefined) return known;
+    ruleKeys.current.set(rule, nextKey.current);
+    return nextKey.current++;
+  };
   const updateRule = (index: number, change: Partial<PermissionRule>) =>
-    setRules(value.rules.map((rule, i) => (i === index ? { ...rule, ...change } : rule)));
+    setRules(
+      value.rules.map((rule, i) => {
+        if (i !== index) return rule;
+        const edited = { ...rule, ...change };
+        ruleKeys.current.set(edited, keyOf(rule));
+        return edited;
+      }),
+    );
 
   return (
     <div className="permissions-editor">
@@ -206,7 +223,7 @@ export function PermissionsEditor({
         </datalist>
         <ul className="environment-folders permission-list" aria-label="Rules">
           {value.rules.map((rule, index) => (
-            <li key={index} className="permission-rule">
+            <li key={keyOf(rule)} className="permission-rule">
               <Select
                 aria-label="Action"
                 value={rule.action}

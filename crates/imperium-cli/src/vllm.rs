@@ -12,7 +12,7 @@ use imperium_local::vllm_env::{
 };
 use imperium_local::wsl;
 
-use crate::block_on;
+use crate::rpc::block_on;
 
 fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
@@ -283,7 +283,7 @@ pub fn remove(yes: bool) -> anyhow::Result<()> {
             _ => format!("under {}", vllm_env::root(paths.data_dir()).display()),
         }
     );
-    if block_on(async { Ok(crate::local_daemon_running().await) }).unwrap_or(false) {
+    if block_on(async { Ok(crate::rpc::local_daemon_running().await) }).unwrap_or(false) {
         println!(
             "warning: the Imperium daemon is running and may have vLLM models loaded; they fail \
              once their files or image are gone. Unload them (or stop the daemon) first, and \
