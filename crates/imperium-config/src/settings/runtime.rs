@@ -139,6 +139,10 @@ pub struct LlamaCppSettings {
     /// show it; a check downloads nothing.
     #[serde(default = "default_true")]
     pub check_updates: bool,
+    /// Use this user's own llama.cpp builds (in the data folder) before the machine-wide
+    /// install; off, a machine-wide build installed by an administrator serves every account.
+    #[serde(default)]
+    pub prefer_user_build: bool,
     pub idle_unload_s: u64,
     /// Most tokens one agent may use on a local model: `auto` or a number.
     pub context: ContextLimit,
