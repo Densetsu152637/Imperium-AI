@@ -310,6 +310,10 @@ pub struct PluginPreview {
     pub agents: Vec<String>,
     // Commands with `!` shell lines or `allowed-tools`, which Imperium does not run itself.
     pub commands_with_shell: Vec<String>,
+    // The Ratio packages in the plugin's `harnesses/`: they run with the plugin's trust, so a
+    // plugin with any needs approval like one with a hook.
+    #[serde(default)]
+    pub harnesses: Vec<String>,
     // SHA-256 over the plugin folder's files: pass it to `plugins.install`.
     pub sha256: String,
     // The digest of what the plugin would run, which an approval is bound to.
@@ -462,6 +466,9 @@ pub struct InstalledPlugin {
     pub reason: Option<String>,
     pub hooks: u32,
     pub servers: Vec<String>,
+    // The Ratio packages in its `harnesses/`, which count as code like a hook.
+    #[serde(default)]
+    pub harnesses: Vec<String>,
     // The `${VAR}` names its servers need a saved secret for (only for a plugin installed from
     // a marketplace or by an agent), and which of them have none yet.
     pub required_secrets: Vec<String>,

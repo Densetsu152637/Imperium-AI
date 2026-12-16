@@ -9,7 +9,7 @@ use imperium_protocol::methods::{
     ModelDownloadCancel, ModelDownloadCancelParams, ModelDownloadParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 const MIB: f64 = 1024.0 * 1024.0;
 const GIB: f64 = 1024.0 * MIB;

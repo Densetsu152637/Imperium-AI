@@ -56,6 +56,7 @@ check_runs() {
   [ "${#pages[@]}" -gt 0 ] || pages+=('{"total_count":0,"check_runs":[]}')
 }
 case "$path" in
+  *"check_name=CI%20gate%20%28experimental%29"*) pages+=('{"total_count":0,"check_runs":[]}') ;;
   *"/compare/"*) pages+=("{\"merge_base_commit\":{\"sha\":\"$mb\"}}") ;;
   *"/commits/$mb/check-runs"*) check_runs "${STUB_OWN:-none}" ;;
   *"/commits/$pr/check-runs"*) check_runs "${STUB_PR:-completed:success}" ;;
@@ -270,6 +271,8 @@ STUB_OWN=completed:failure changes "docs only on a base whose own gate failed" t
 STUB_OWN="completed:success completed:failure" changes "docs only on a base with a passed and a failed gate" true pull_request docs/a.md
 STUB_OWN=completed:timed_out changes "docs only on a base whose own gate timed out" true pull_request docs/a.md
 changes "docs only on a base whose pull request passed its gate" false pull_request docs/a.md
+STUB_OWN="completed:success completed:skipped" changes "docs only on a base with a passed gate and the skipped twin of a pull request into experimental" false pull_request docs/a.md
+STUB_OWN=completed:skipped changes "docs only on a base whose only own gate was skipped, its pull request's passed" false pull_request docs/a.md
 STUB_OWN=completed:cancelled changes "docs only on a base whose own gate was cancelled, its pull request's passed" false pull_request docs/a.md
 STUB_OWN=in_progress:null changes "docs only on a base whose own gate runs, its pull request's passed" false pull_request docs/a.md
 STUB_OWN="completed:failure in_progress:null" changes "docs only on a base with a failed and a running gate, its pull request's passed" false pull_request docs/a.md

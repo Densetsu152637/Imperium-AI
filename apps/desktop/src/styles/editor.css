@@ -1,0 +1,297 @@
+/* ---- The Markdown preview beside the source (editor/preview/, plan 66 stage E5). ---- */
+
+.md-toolbar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+.md-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.md-toggle svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.md-toggle[aria-pressed="true"] {
+  background: var(--surface-active);
+  color: var(--text);
+}
+
+/* Source and preview side by side; stacked in a narrow panel. */
+.md-split {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-2);
+  min-height: 0;
+}
+
+.md-split-both {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+@container (max-width: 35rem) {
+  .md-split-both {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(calc(160 * var(--px)), 1fr) minmax(calc(160 * var(--px)), 1fr);
+  }
+}
+
+.md-source {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.md-preview {
+  position: relative;
+  min-width: 0;
+  min-height: calc(160 * var(--px));
+  padding: var(--sp-3) var(--sp-4);
+  overflow: auto;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-prose);
+  line-height: var(--lh-prose);
+  font-family: var(--font-prose, var(--font-ui));
+  overflow-wrap: anywhere;
+}
+
+.md-preview > .notice {
+  margin-bottom: var(--sp-2);
+}
+
+/* The rendered file: the transcript's prose rules (session.css), for the preview's own elements. */
+.md-body > :first-child {
+  margin-top: 0;
+}
+
+.md-body p,
+.md-body ul,
+.md-body ol,
+.md-body blockquote,
+.md-body table,
+.md-body pre {
+  margin: 0 0 0.8em;
+}
+
+.md-body ul,
+.md-body ol {
+  padding-left: 1.5em;
+}
+
+.md-body li + li {
+  margin-top: 0.25em;
+}
+
+.md-body .contains-task-list {
+  padding-left: 0.5em;
+  list-style: none;
+}
+
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  margin: 1.4em 0 0.5em;
+  line-height: var(--lh-tight);
+  font-weight: var(--fw-semibold);
+  scroll-margin-top: var(--sp-2);
+}
+
+.md-body h1 {
+  font-size: 1.4em;
+}
+
+.md-body h2 {
+  font-size: 1.15em;
+}
+
+.md-body h3,
+.md-body h4,
+.md-body h5,
+.md-body h6 {
+  font-size: 1em;
+}
+
+.md-body blockquote {
+  padding-left: var(--sp-3);
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+.md-body hr {
+  margin: 1.4em 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.md-body :not(pre) > code {
+  padding: 0.1em 0.35em;
+  background: var(--surface-active);
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-code);
+}
+
+.md-body pre {
+  padding: var(--sp-3) var(--sp-4);
+  overflow-x: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-code);
+  line-height: 1.5;
+  white-space: pre;
+}
+
+/* A table scrolls inside itself, so a wide one never widens the pane. */
+.md-body table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+}
+
+.md-body td,
+.md-body th {
+  padding: var(--sp-1) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.md-body th {
+  border-bottom-color: var(--border-strong);
+  color: var(--text-muted);
+  font-weight: var(--fw-medium);
+}
+
+.md-body .md-align-center {
+  text-align: center;
+}
+
+.md-body .md-align-right {
+  text-align: right;
+}
+
+.md-body .md-raw {
+  color: var(--text-muted);
+  font-family: var(--font-code);
+  font-size: var(--fs-code);
+  white-space: pre-wrap;
+}
+
+.md-body .footnotes {
+  margin-top: 1.4em;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border);
+  font-size: var(--fs-sm);
+}
+
+/* Links are buttons that read as links: there is no anchor to navigate. */
+.md-body button.md-link,
+.md-preview button.md-link {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-xs);
+  color: var(--link);
+  font: inherit;
+  text-align: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.md-body button.md-link:hover:not(:disabled) {
+  background: transparent;
+  text-decoration-thickness: 2px;
+}
+
+.md-body sup button.md-link {
+  font-size: inherit;
+}
+
+.md-link-blocked {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: help;
+}
+
+.md-image {
+  max-width: 100%;
+  border-radius: var(--radius-xs);
+}
+
+.md-image-placeholder {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  max-width: 100%;
+  padding: var(--sp-1) var(--sp-2);
+  background: var(--surface);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-ui);
+}
+
+.md-image-placeholder svg {
+  flex: none;
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.md-image-waiting {
+  min-height: var(--control-h);
+}
+
+/* The link confirmation: the address in full, never cut. */
+.md-link-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--sp-1) var(--sp-3);
+  margin: var(--sp-3) 0 0;
+}
+
+.md-link-facts dt {
+  color: var(--text-muted);
+}
+
+.md-link-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.md-link-address {
+  user-select: all;
+}
+
+/* Focusable surfaces that are not controls take the app's focus ring, as buttons do (base.css). */
+.md-preview:focus-visible,
+.md-body pre.md-code:focus-visible,
+.md-link-blocked:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: calc(-2 * var(--px));
+}
+
+.md-link-blocked:focus-visible {
+  outline-offset: calc(2 * var(--px));
+}

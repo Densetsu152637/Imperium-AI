@@ -6,7 +6,7 @@ use imperium_protocol::methods::{
     ApiGet, ApiGetParams, ApiSet, ApiSetParams, ApiStatus, ApiToken, ApiTokenParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 pub fn status() -> anyhow::Result<()> {
     block_on(async {

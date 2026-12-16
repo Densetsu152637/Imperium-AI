@@ -1,0 +1,73 @@
+// What the window does besides acting on a session: answer an approval, reload the models and the
+// mods, and change which environment is shown.
+
+import type { EnvironmentInfo, LocalModelListResult, ModListResult, ModelListResult } from "@imperium/protocol";
+
+import { userCaller } from "../daemon/userCall";
+import type { EnvironmentActions } from "../panels/NavigationPanels";
+import type { AppState } from "./useAppState";
+
+/** The part of the window's state these actions read and write. */
+export type WorkspaceCtx = Pick<AppState, "client" | "data" | "envs" | "overlays" | "failures">;
+
+/** The actions, bound to this render's state. */
+export type WorkspaceActions = ReturnType<typeof workspaceActions>;
+
+/** Approving is the user's own call: the daemon answers it only on the app's own connection. */
+const respondToApproval = ({ client, data, failures }: WorkspaceCtx) => (id: number, approve: boolean) => {
+  if (!client) return;
+  userCaller
+    .call("approvals.respond", { id, approve })
+    .then(() => data.setApprovals((all) => all.filter((a) => a.id !== id)), failures.fail("Could not answer the approval"));
+};
+
+const refreshLocalModels = ({ client, data, failures }: WorkspaceCtx) => () => {
+  client?.call<LocalModelListResult>("models.local").then(data.setLocalModels, failures.fail("Could not load the local models"));
+};
+
+/** Reloads the model table only. */
+const refreshModelTable = ({ client, data, failures }: WorkspaceCtx) => () => {
+  client?.call<ModelListResult>("models.list").then(data.setModelTable, failures.fail("Could not load the models"));
+};
+
+const refreshModels = (ctx: WorkspaceCtx) => () => {
+  refreshModelTable(ctx)();
+  refreshLocalModels(ctx)();
+};
+
+const reloadMods = ({ client, data, failures }: WorkspaceCtx) => () =>
+  client?.call<ModListResult>("mods.list").then(data.setMods, failures.fail("Could not reload the mods"));
+
+/** Puts a changed environment in the list (the daemon's notice may arrive later). */
+const replaceEnvironment = ({ envs }: WorkspaceCtx) => (env: EnvironmentInfo) =>
+  envs.setEnvironments((all) => (all.some((e) => e.id === env.id) ? all.map((e) => (e.id === env.id ? env : e)) : [...all, env]));
+
+/** What an environment's row offers: edit, pin, delete. */
+const environmentActions = (ctx: WorkspaceCtx): EnvironmentActions => ({
+  onEdit: (id) => ctx.overlays.setEnvWindow({ id }),
+  onSetPinned: (env, pinned) => {
+    ctx.client
+      ?.call<EnvironmentInfo>("environments.update", { id: env.id, pinned })
+      .then(replaceEnvironment(ctx), ctx.failures.fail("Could not pin the environment"));
+  },
+  onDelete: (id) => ctx.overlays.setEnvWindow({ id, confirmDelete: true }),
+});
+
+/** Selects an environment and shows only its sessions. */
+const showEnvironment = ({ envs }: WorkspaceCtx) => (id: string) => {
+  envs.setEnvId(id);
+  envs.setEnvView(true);
+};
+
+/** Binds the window's own actions to this render's state. */
+export function workspaceActions(ctx: WorkspaceCtx) {
+  return {
+    respondToApproval: respondToApproval(ctx),
+    refreshModelTable: refreshModelTable(ctx),
+    refreshModels: refreshModels(ctx),
+    reloadMods: reloadMods(ctx),
+    replaceEnvironment: replaceEnvironment(ctx),
+    envActions: environmentActions(ctx),
+    showEnvironment: showEnvironment(ctx),
+  };
+}

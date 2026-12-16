@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Input lab</title>
+<style>
+  body { margin: 0; font: 14px sans-serif; }
+  main > * { position: absolute; box-sizing: border-box; }
+  button, [role=button] { border: 1px solid #555; background: #eee; }
+  #inc { left: 20px; top: 20px; width: 120px; height: 40px; }
+  #dbl { left: 160px; top: 20px; width: 120px; height: 40px; background: #cde; }
+  #ctx { left: 300px; top: 20px; width: 120px; height: 40px; background: #edc; }
+  #menu { left: 440px; top: 20px; width: 120px; height: 40px; }
+  #sub { display: none; left: 440px; top: 60px; width: 120px; height: 40px; }
+  #menu:hover + #sub, #sub:hover { display: block; }
+  #name { left: 20px; top: 110px; width: 200px; height: 28px; }
+  #notes { left: 20px; top: 150px; width: 200px; height: 60px; }
+  #agree { left: 20px; top: 230px; }
+  #colour { left: 60px; top: 225px; width: 120px; height: 28px; }
+  #level { left: 220px; top: 230px; width: 150px; }
+  #track { left: 20px; top: 300px; width: 400px; height: 10px; background: #bbb; }
+  #knob { left: 20px; top: 290px; width: 24px; height: 30px; background: #36c; }
+  #late { left: 20px; top: 340px; }
+  #state { left: 20px; top: 380px; width: 700px; margin: 0; }
+  #bottom { left: 20px; top: 1800px; width: 160px; height: 40px; }
+  #tall { left: 0; top: 0; width: 1px; height: 2200px; }
+</style>
+</head>
+<body>
+<main>
+  <div id="tall"></div>
+  <button id="inc">Increment</button>
+  <div id="dbl" role="button" tabindex="0" aria-label="Double target">Double</div>
+  <div id="ctx" role="button" tabindex="0" aria-label="Context target">Context</div>
+  <button id="menu">Menu</button>
+  <button id="sub">Sub item</button>
+  <input id="name" aria-label="Your name">
+  <textarea id="notes" aria-label="Notes"></textarea>
+  <input id="agree" type="checkbox" aria-label="Agree">
+  <select id="colour" aria-label="Colour">
+    <option value="r">Red</option><option value="g">Green</option><option value="b">Blue</option>
+  </select>
+  <input id="level" type="range" min="0" max="10" value="0" aria-label="Level">
+  <div id="track"></div>
+  <div id="knob" role="slider" tabindex="0" aria-label="Knob" aria-valuenow="0"></div>
+  <div id="late"></div>
+  <div id="state"></div>
+  <button id="bottom">Bottom button</button>
+</main>
+<script>
+  const st = {clicks: 0, dbl: 0, ctx: 0, hover: 0, sub: 0, drag: '-', bottom: 0, keys: [],
+              untrusted: 0, focus: '-'};
+  const el = (id) => document.getElementById(id);
+  function render() {
+    const lines = [
+      'clicks=' + st.clicks, 'dblclick=' + st.dbl, 'contextmenu=' + st.ctx,
+      'hover=' + st.hover, 'sub=' + st.sub, 'drag=' + st.drag, 'bottom=' + st.bottom,
+      'name=' + el('name').value, 'notes=' + JSON.stringify(el('notes').value),
+      'agree=' + el('agree').checked, 'colour=' + el('colour').value, 'level=' + el('level').value,
+      'focus=' + st.focus, 'keys=' + st.keys.slice(-6).join(','), 'untrusted=' + st.untrusted,
+    ];
+    el('state').replaceChildren(...lines.map((line) => {
+      const div = document.createElement('div');
+      div.textContent = line;
+      return div;
+    }));
+  }
+  for (const type of ['click', 'dblclick', 'contextmenu', 'mousedown', 'mouseup', 'keydown', 'keyup']) {
+    document.addEventListener(type, (e) => { if (!e.isTrusted) st.untrusted++; }, true);
+  }
+  el('inc').addEventListener('click', () => { st.clicks++; render(); });
+  el('dbl').addEventListener('dblclick', () => { st.dbl++; render(); });
+  el('ctx').addEventListener('contextmenu', (e) => { e.preventDefault(); st.ctx++; render(); });
+  el('menu').addEventListener('mouseenter', () => { st.hover++; render(); });
+  el('sub').addEventListener('click', () => { st.sub++; render(); });
+  el('bottom').addEventListener('click', () => { st.bottom++; render(); });
+  document.addEventListener('keydown', (e) => {
+    st.keys.push((e.ctrlKey ? 'ctrl+' : '') + (e.altKey ? 'alt+' : '') +
+                 (e.shiftKey ? 'shift+' : '') + (e.metaKey ? 'meta+' : '') + e.key);
+    render();
+  });
+  document.addEventListener('focusin', (e) => {
+    st.focus = e.target.getAttribute('aria-label') || e.target.id || e.target.localName;
+    render();
+  });
+  for (const id of ['name', 'notes', 'agree', 'colour', 'level']) {
+    el(id).addEventListener('input', render);
+    el(id).addEventListener('change', render);
+  }
+  let dragging = false;
+  el('knob').addEventListener('mousedown', (e) => { dragging = true; e.preventDefault(); });
+  document.addEventListener('mousemove', (e) => {
+    if (dragging) el('knob').style.left = Math.max(20, Math.min(396, e.clientX - 12)) + 'px';
+  });
+  document.addEventListener('mouseup', () => {
+    if (dragging) { dragging = false; st.drag = parseInt(el('knob').style.left || '20'); render(); }
+  });
+  setTimeout(() => {
+    el('late').innerHTML = '<button>Late arrival</button>';
+  }, 700);
+  render();
+</script>
+</body>
+</html>

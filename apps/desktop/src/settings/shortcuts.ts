@@ -4,6 +4,8 @@
 // Ctrl, or Cmd on macOS; the last part is the key. Settings keep only the bindings the user
 // changed, so a later version's changed default reaches everyone who has not rebound that action.
 
+import { cell } from "../shared/cell.ts";
+
 export type ShortcutId =
   | "palette.toggle"
   | "settings.toggle"
@@ -81,12 +83,12 @@ const reservedUse = (chord: string, extra: readonly string[]): string =>
       ? "sending a message"
       : "text editing";
 
-let capturing = false;
+const capturing = cell(false);
 /** Set while Settings waits for a new binding, so no shortcut handler runs for that keypress. */
 export const setCapturing = (on: boolean): void => {
-  capturing = on;
+  capturing.set(on);
 };
-export const isCapturing = (): boolean => capturing;
+export const isCapturing = (): boolean => capturing.get();
 
 export type Chord = { mod: boolean; alt: boolean; shift: boolean; key: string };
 
