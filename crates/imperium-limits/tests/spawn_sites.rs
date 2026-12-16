@@ -18,6 +18,8 @@ const BUILDS: &str = "builds the command or names the type; a cap unit starts it
 const ONE_SHOT: &str = "one-shot daemon probe or opener with no tree to cap";
 const USER: &str = "the user's own CLI, client or desktop process, not an agent-driven path";
 const PROBE: &str = "test-helper binary, run only by tests";
+const TEST_FIXTURE: &str =
+    "file compiled only under #[cfg(test)]; builds throwaway git repos for tests";
 const OWN_UNIT: &str = "starts its process in a unit of its own (job, cgroup or poll)";
 const MODELS: &str = "local runtimes: 68/5";
 const TERMINAL: &str = "terminal panes: 68/7";
@@ -38,6 +40,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-core/src/files/open.rs", 1, ONE_SHOT),
     ("crates/imperium-core/src/llama_runtime.rs", 1, MODELS),
     ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
+    (
+        "crates/imperium-core/src/pr_monitor/tests.rs",
+        1,
+        TEST_FIXTURE,
+    ),
     ("crates/imperium-core/src/review.rs", 3, BUILDS),
     ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
     ("crates/imperium-core/src/state/workspaces.rs", 4, ONE_SHOT),
@@ -47,6 +54,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-github/src/secret.rs", 1, BUILDS),
     ("crates/imperium-ipc/src/inherited_fds.rs", 3, BUILDS),
     ("crates/imperium-ipc/src/landlock_exec.rs", 2, BUILDS),
+    (
+        "crates/imperium-ipc/src/windows/confine/spawn.rs",
+        3,
+        OWN_UNIT,
+    ),
     ("crates/imperium-local/src/gpu.rs", 2, ONE_SHOT),
     ("crates/imperium-local/src/gpu_profile.rs", 2, ONE_SHOT),
     ("crates/imperium-local/src/hardware.rs", 2, ONE_SHOT),
@@ -58,8 +70,9 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
     ("crates/imperium-mcp/src/servers/spawn.rs", 2, BUILDS),
-    ("crates/imperium-pty/src/lib.rs", 3, TERMINAL),
+    ("crates/imperium-pty/src/launch.rs", 2, TERMINAL),
     ("crates/imperium-pty/src/supervisor.rs", 3, TERMINAL),
+    ("crates/imperium-pty/src/terminate.rs", 1, TERMINAL),
     ("crates/imperium-sandbox/src/backend.rs", 1, BUILDS),
     ("crates/imperium-sandbox/src/exec.rs", 2, BUILDS),
     ("crates/imperium-sandbox/src/linux.rs", 2, BUILDS),
@@ -80,6 +93,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-tools/src/confine/macos.rs", 1, BUILDS),
     ("crates/imperium-tools/src/confine/mod.rs", 2, BUILDS),
     ("crates/imperium-tools/src/exec.rs", 5, BUILDS),
+    ("crates/imperium-tools/src/files/tests.rs", 1, PROBE),
     ("crates/imperium-tools/src/internal.rs", 6, BUILDS),
     ("crates/imperium-tools/src/processes.rs", 1, BUILDS),
     ("crates/imperium-tools/src/runtime.rs", 2, BUILDS),

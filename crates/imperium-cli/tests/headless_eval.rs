@@ -2157,6 +2157,7 @@ async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
 
 /// The user's configuration that lets a run take a Ratio harness.
 const RATIO_ON: &str = "[ratio]\nenabled = true";
+const RATIO_OFF: &str = "[ratio]\nenabled = false";
 
 fn harnesses_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harnesses")
@@ -2323,7 +2324,7 @@ async fn a_harness_needs_ratio_enabled_in_the_users_own_configuration() {
             "{message}"
         );
     };
-    let off = Daemon::start("").await;
+    let off = Daemon::start(RATIO_OFF).await;
     let workspace = tempfile::tempdir().unwrap();
     let list = run_args(
         "Review this.",
@@ -2914,7 +2915,7 @@ async fn print_prompt_with_a_harness_shows_its_entry_and_pins() {
         "{:#}",
         emperor.json
     );
-    let off = Daemon::start("").await;
+    let off = Daemon::start(RATIO_OFF).await;
     let mut list = strings(&["--print-prompt", "--harness", "consul"]);
     list.extend(strings(&["--context-tokens", "32768"]));
     let error = try_run(&off, &list).await.expect_err("refused");

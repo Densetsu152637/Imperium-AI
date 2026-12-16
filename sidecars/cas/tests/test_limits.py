@@ -530,13 +530,14 @@ def test_a_spare_started_while_the_pool_closes_is_killed():
     assert all(proc.poll() is not None for proc in spawner.spawned)
 
 
-def test_default_spawner_on_windows_is_the_broker_stub():
+def test_default_spawner_on_windows_is_the_broker_and_needs_the_launcher():
     if sys.platform != "win32":
         assert isinstance(default_spawner(), PosixSpawner)
         return
     assert isinstance(default_spawner({}), BrokerSpawner)
     reply = Pool(default_spawner({})).call({"tool": "build", "expression": "1"})
-    assert reply["category"] == "crashed" and "not built yet" in reply["message"]
+    # Outside the launcher there is no broker pipe, so no worker starts (and none unlimited).
+    assert reply["category"] == "crashed" and "no broker" in reply["message"]
 
 
 def test_isolated_workers_give_the_same_reply():

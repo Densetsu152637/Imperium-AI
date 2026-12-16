@@ -211,15 +211,7 @@ pub(crate) fn context_tokens(frozen: &Frozen, conversation: &[ChatMessage]) -> u
 
 /// The context window to plan with for `model`, without loading it.
 fn window_of(shared: &Shared, model: &ResolvedModel) -> u64 {
-    let reported = if model.local {
-        shared
-            .local
-            .as_deref()
-            .and_then(|local| local.planned_context(&model.model))
-    } else {
-        None
-    };
-    crate::agent::effective_window(model.context_window, model.local, reported)
+    shared.runtime.window(model, None)
 }
 
 /// What a card says one question costs: the uncached share of the prefix plus a typical

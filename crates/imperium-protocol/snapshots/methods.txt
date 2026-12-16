@@ -32,6 +32,8 @@ method environments.create
 method environments.delete
 method environments.list
 method environments.remove_folder
+method environments.request_folder
+method environments.request_memory
 method environments.test_runtime
 method environments.update
 method events.subscribe
