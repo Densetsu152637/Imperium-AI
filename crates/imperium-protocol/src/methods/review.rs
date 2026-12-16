@@ -208,6 +208,11 @@ pub struct SessionReviewPullRequestResult {
 #[ts(export)]
 pub struct SessionSubscribeParams {
     pub session_id: String,
+    /// Return the history from this index on (the number of events the client already holds);
+    /// default: all of it. Past the end returns nothing. Added in protocol 0.112.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub after: Option<u64>,
 }
 
 /// Every event the session has emitted so far; later ones arrive as notifications.
