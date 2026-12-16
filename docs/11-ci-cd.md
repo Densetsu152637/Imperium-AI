@@ -85,6 +85,8 @@ families are `rust`, `script-worker`, `limits`, `python-cas` and `presence-e2e`;
 (`docs`, `web`, `python`, `deny`, `workflows`, `harnesses`, `server`, ...) is OS-independent and must
 pass on every event.
 
+**macOS legs run only for main, the main merge queue and tags; experimental needs Linux or Windows.**
+
 `needs:` waits for every leg of a matrix job, so a stuck macOS runner would hold a gate that needs
 `rust`. Two gate jobs therefore exist, exclusive by their `if:`, and **they have different names**:
 
@@ -336,6 +338,8 @@ separate calls of `build.yml` and publishes each OS as soon as its own bundles a
 has passed it, without waiting for the other OSes: Linux usually lands in 10–18 minutes, Windows
 in 20–26, macOS (Apple silicon only, below) after its single-architecture build.
 
+**macOS experimental builds are paused and macOS ships from main.**
+
 **CI per OS.** One `CI result (<os>)` job per OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
 read-only, `actions: read`) waits, while the bundles build, for the `CI` workflow run of the same
 push and applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
@@ -355,6 +359,8 @@ push and applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**
   it calls (`presence-e2e.yml`), needing only `detect` or nothing, which
   `test-experimental-publish.sh` checks; a job list that is empty or lacks `detect` allows no
   early pass, and the OS waits for the whole run.
+
+**macOS legs run only for main, the main merge queue and tags; experimental needs Linux or Windows.**
 
 An OS that did not pass is not published for that version (the run summary says why), and its
 installs stay on their last good build. The stability markers (`experimental-stable-<os>`, the
@@ -415,6 +421,8 @@ Experimental macOS builds are Apple silicon (`aarch64-apple-darwin`) only, which
 slowest build; `release.yml` keeps the universal build for main releases. The experimental feed
 therefore has a `darwin-aarch64` entry and no `darwin-x86_64` one: Intel Macs on the experimental
 channel stay on their last experimental build (switching them to main gets universal builds).
+
+**macOS experimental builds are paused and macOS ships from main.**
 
 Pushes that change only Markdown under `docs/` (CI's documentation fast path) start no
 experimental build. `scripts/ci/test-experimental-publish.sh` tests the matrix, the CI verdict,
