@@ -387,6 +387,7 @@ mod tests {
             auto_install: false,
             update_external: "off".into(),
             check_updates: false,
+            prefer_user_build: false,
             idle_unload_s: 900,
             context: context.map_or(imperium_config::ContextLimit::Auto, Into::into),
             parallel: 2,
