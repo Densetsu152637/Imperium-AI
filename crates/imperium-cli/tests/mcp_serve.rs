@@ -232,6 +232,18 @@ impl Harness {
     }
 }
 
+/// A project folder spelled as the daemon's folder guard resolves it: canonical, without the
+/// verbatim `\\?\` prefix. A Windows runner's temp dir sits under the home folder with an 8.3
+/// short name (`C:\Users\RUNNER~1`), which the guard judges by spelling and refuses as another
+/// user's home; its long form is a folder inside the user's own home, which is allowed.
+fn folder(dir: &tempfile::TempDir) -> String {
+    let resolved = dir.path().canonicalize().unwrap().display().to_string();
+    match resolved.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => rest.to_string(),
+        _ => resolved,
+    }
+}
+
 const CONFIG: &str = "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"{URL}\"\n\
     [permissions]\nmode = \"ask\"\n[workflow]\nenabled = false\n[memory]\nenabled = false\n";
 
@@ -319,7 +331,7 @@ async fn a_task_is_handed_over_and_a_tool_smoke_tested() {
         .ok(
             "start_session",
             json!({
-                "project_dir": project.path().to_string_lossy(),
+                "project_dir": folder(&project),
                 "prompt": "please read the notes",
                 "wait_timeout_s": 30,
             }),
@@ -401,7 +413,7 @@ async fn a_permission_request_waits_for_an_explicit_answer() {
         .ok(
             "start_session",
             json!({
-                "project_dir": project.path().to_string_lossy(),
+                "project_dir": folder(&project),
                 "prompt": "please write the report",
             }),
         )
@@ -582,10 +594,7 @@ async fn an_unfinished_turn_times_out_without_failing() {
     let (mut harness, _data) = harness().await;
     // A session that was never sent anything has no turn to wait for: the wait times out.
     let idle = harness
-        .ok(
-            "start_session",
-            json!({"project_dir": project.path().to_string_lossy()}),
-        )
+        .ok("start_session", json!({"project_dir": folder(&project)}))
         .await;
     let waited = harness
         .ok(
@@ -610,7 +619,7 @@ async fn a_timed_out_wait_continues_from_its_cursor_to_the_end_of_the_turn() {
         .ok(
             "start_session",
             json!({
-                "project_dir": project.path().to_string_lossy(),
+                "project_dir": folder(&project),
                 "prompt": "please answer slowly",
                 "wait_timeout_s": 1,
             }),
@@ -644,7 +653,7 @@ async fn two_queued_messages_are_waited_for_one_after_the_other() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(), "prompt": "please answer slowly"}),
+            json!({"project_dir": folder(&project), "prompt": "please answer slowly"}),
         )
         .await;
     let session_id = started["session_id"].as_str().unwrap().to_string();
@@ -681,7 +690,7 @@ async fn a_steering_message_waits_for_the_running_turn() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(), "prompt": "please answer slowly"}),
+            json!({"project_dir": folder(&project), "prompt": "please answer slowly"}),
         )
         .await;
     let session_id = started["session_id"].as_str().unwrap().to_string();
@@ -729,7 +738,7 @@ async fn a_session_starts_in_a_chosen_harness_and_an_unknown_one_is_refused() {
     let endpoint = start_daemon(daemon_with(&config, data.path())).await;
     let mut harness = initialized(Harness::start(&endpoint).await).await;
     let project = tempfile::tempdir().unwrap();
-    let dir = project.path().to_string_lossy().into_owned();
+    let dir = folder(&project);
 
     let (failed, error) = harness
         .tool(
@@ -851,7 +860,7 @@ async fn the_harness_never_answers_an_mcp_servers_sampling_request() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(), "prompt": "use the w server"}),
+            json!({"project_dir": folder(&project), "prompt": "use the w server"}),
         )
         .await;
     let session_id = started["session_id"].as_str().unwrap().to_string();
@@ -961,7 +970,7 @@ async fn bridged(allow_write: bool, approval_timeout: Duration) -> Bridged {
     )
     .unwrap();
     let options = BridgeOptions {
-        project_dir: Some(project.path().display().to_string()),
+        project_dir: Some(folder(&project)),
         allow_write,
         approval_timeout,
         ..BridgeOptions::default()
@@ -1310,7 +1319,7 @@ async fn the_harness_never_answers_a_request_to_install_an_extension() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(), "prompt": "install the skill"}),
+            json!({"project_dir": folder(&project), "prompt": "install the skill"}),
         )
         .await;
     let session_id = started["session_id"].as_str().unwrap().to_string();
@@ -1634,7 +1643,7 @@ async fn a_wait_carries_on_after_the_daemon_connection_drops() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "please answer slowly"}),
         )
         .await;
@@ -1671,7 +1680,7 @@ async fn a_call_after_the_connection_dropped_works_again_on_a_new_one() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "hello", "wait_timeout_s": 30}),
         )
         .await;
@@ -1722,7 +1731,7 @@ async fn reply_text_streams_as_progress_for_a_call_that_asked_for_it() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "please answer slowly"}),
         )
         .await;
@@ -1763,7 +1772,7 @@ async fn nothing_streams_for_a_call_without_a_progress_token() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "please answer slowly"}),
         )
         .await;
@@ -1941,7 +1950,7 @@ async fn a_cancelled_call_sends_no_progress_and_no_result() {
     let started = harness
         .ok(
             "start_session",
-            json!({"project_dir": project.path().to_string_lossy(),
+            json!({"project_dir": folder(&project),
                    "prompt": "please answer slowly"}),
         )
         .await;
@@ -2327,7 +2336,7 @@ async fn session_files_are_shown_only_to_the_connection_that_started_the_session
         .ok(
             "create_environment",
             json!({"name": "Files test",
-                   "folders": [project.path().to_string_lossy()],
+                   "folders": [folder(&project)],
                    "model": "fake:other"}),
         )
         .await;
@@ -2890,4 +2899,294 @@ async fn a_disconnect_leaves_a_session_that_needs_attention_alone() {
             .contains(&row["environment_id"].as_str().unwrap().to_string()),
         "its temporary environment stays with it"
     );
+}
+
+// Preconfigured environments and requests to widen them ---------------------------------------
+
+/// The user's own environment with `folders`, made as the app would.
+async fn user_environment(user: &mut Client, name: &str, folders: &[&std::path::Path]) -> String {
+    use imperium_protocol::methods::{EnvironmentCreate, EnvironmentCreateParams};
+    let created = user
+        .call::<EnvironmentCreate>(EnvironmentCreateParams {
+            name: name.into(),
+            folders: folders
+                .iter()
+                .map(|folder| folder.to_string_lossy().into_owned())
+                .collect(),
+            ..EnvironmentCreateParams::default()
+        })
+        .await
+        .unwrap();
+    created.id
+}
+
+/// Plays the user in the app: approves or declines the first request that waits.
+async fn answer_approval(user: &mut Client, approve: bool) {
+    use imperium_protocol::methods::{
+        ApprovalList, ApprovalListParams, ApprovalRespond, ApprovalRespondParams,
+    };
+    for _ in 0..200 {
+        let waiting = user
+            .call::<ApprovalList>(ApprovalListParams {})
+            .await
+            .unwrap();
+        if let Some(request) = waiting.approvals.first() {
+            let answered = user
+                .call::<ApprovalRespond>(ApprovalRespondParams {
+                    id: request.id,
+                    approve,
+                    text: None,
+                })
+                .await
+                .unwrap();
+            assert!(answered.found);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("no approval was requested");
+}
+
+#[tokio::test]
+async fn a_session_starts_in_a_preconfigured_environment_with_all_its_folders() {
+    use imperium_protocol::methods::{EnvironmentList, EnvironmentListParams};
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let config = format!("{}[ratio]\nenabled = true\n", CONFIG.replace("{URL}", &url));
+    let endpoint = start_daemon(daemon_with(&config, data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut user = user_client(&endpoint).await;
+    let (one, two, three) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let id = user_environment(
+        &mut user,
+        "Imperium",
+        &[one.path(), two.path(), three.path()],
+    )
+    .await;
+    let before = user
+        .call::<EnvironmentList>(EnvironmentListParams {})
+        .await
+        .unwrap()
+        .environments
+        .len();
+
+    // By name, by id and in a harness: the same environment, never a temporary one.
+    for (arguments, harness_name) in [
+        (json!({"environment": "imperium"}), None),
+        (json!({"environment": id}), None),
+        (
+            json!({"environment": "Imperium", "harness": "consul"}),
+            Some("consul"),
+        ),
+    ] {
+        let started = harness.ok("start_session", arguments).await;
+        assert_eq!(started["environment_id"], id.as_str(), "{started}");
+        assert_eq!(started["folders"].as_array().unwrap().len(), 3, "{started}");
+        assert_eq!(started["harness"].as_str(), harness_name, "{started}");
+    }
+    let after = user
+        .call::<EnvironmentList>(EnvironmentListParams {})
+        .await
+        .unwrap()
+        .environments
+        .len();
+    assert_eq!(before, after, "no environment was made for the sessions");
+}
+
+#[tokio::test]
+async fn a_folder_is_requested_refused_or_approved_by_the_user_not_the_harness() {
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut user = user_client(&endpoint).await;
+    let (first, extra) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    user_environment(&mut user, "Work", &[first.path()]).await;
+    let folder = extra.path().to_string_lossy().into_owned();
+
+    // Asked and not answered: pending, and the environment is as it was.
+    let pending = harness
+        .ok(
+            "add_environment_folder",
+            json!({"environment": "Work", "folder": folder}),
+        )
+        .await;
+    assert_eq!(pending["status"], "pending", "{pending}");
+    assert!(pending["approval_id"].is_u64());
+    let listed = harness.ok("list_environments", json!({})).await;
+    let work = |listed: &Value| {
+        listed["environments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|env| env["name"] == "Work")
+            .unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(work(&listed), 1);
+
+    // The user approves in the app; the folder arrives.
+    answer_approval(&mut user, true).await;
+    let mut folders = 1;
+    for _ in 0..200 {
+        folders = work(&harness.ok("list_environments", json!({})).await);
+        if folders == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(folders, 2);
+
+    // Waiting for the answer returns it; a decline changes nothing.
+    let other = tempfile::tempdir().unwrap();
+    let answering = tokio::spawn({
+        let endpoint = endpoint.clone();
+        async move { answer_approval(&mut user_client(&endpoint).await, false).await }
+    });
+    let declined = harness
+        .ok(
+            "add_environment_folder",
+            json!({"environment": "Work", "folder": other.path().to_string_lossy(), "wait_timeout_s": 30}),
+        )
+        .await;
+    answering.await.unwrap();
+    assert_eq!(declined["status"], "denied", "{declined}");
+
+    // Never handed out, whatever anyone answers: the daemon's own data folder.
+    let (failed, refused) = harness
+        .tool(
+            "add_environment_folder",
+            json!({"environment": "Work", "folder": data.path().to_string_lossy()}),
+        )
+        .await;
+    assert!(failed, "{refused}");
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("permission denied"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn a_memory_entry_is_requested_and_written_when_the_user_approves() {
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let config = CONFIG
+        .replace("{URL}", &url)
+        .replace("[memory]\nenabled = false\n", "");
+    let endpoint = start_daemon(daemon_with(&config, data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut user = user_client(&endpoint).await;
+    let folder = tempfile::tempdir().unwrap();
+    let id = user_environment(&mut user, "Work", &[folder.path()]).await;
+    let entry = json!({"environment": "Work", "name": "build-notes", "description": "how to build",
+                       "type": "project", "body": "Run cargo test -q first."});
+
+    let answering = tokio::spawn({
+        let endpoint = endpoint.clone();
+        async move { answer_approval(&mut user_client(&endpoint).await, true).await }
+    });
+    let mut waiting = entry.clone();
+    waiting["wait_timeout_s"] = json!(30);
+    let applied = harness.ok("add_environment_memory", waiting).await;
+    answering.await.unwrap();
+    assert_eq!(applied["status"], "applied", "{applied}");
+    let file = data
+        .path()
+        .join("data")
+        .join("workspaces")
+        .join(&id)
+        .join("Memory.md");
+    let written = std::fs::read_to_string(&file)
+        .or_else(|_| {
+            // The workspaces root is wherever the daemon keeps it: find the file under the data.
+            let found = walk(data.path(), "Memory.md");
+            std::fs::read_to_string(found.expect("a Memory.md under the data folder"))
+        })
+        .unwrap();
+    assert!(written.contains("build-notes") && written.contains("Run cargo test -q first."));
+
+    let mut bad = entry;
+    bad["name"] = json!("Not Kebab");
+    let (failed, error) = harness.tool("add_environment_memory", bad).await;
+    assert!(failed, "{error}");
+}
+
+/// The first file called `name` under `dir`.
+fn walk(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, name)
+        } else {
+            (path.file_name()? == name).then_some(path)
+        }
+    })
+}
+
+#[tokio::test]
+async fn the_harness_has_no_tool_that_answers_a_folder_approval() {
+    use imperium_protocol::methods::{ApprovalList, ApprovalListParams};
+    let url = scripted_model(Vec::new()).await;
+    let data = tempfile::tempdir().unwrap();
+    let endpoint = start_daemon(daemon_with(&CONFIG.replace("{URL}", &url), data.path())).await;
+    let mut harness = initialized(Harness::start(&endpoint).await).await;
+    let mut user = user_client(&endpoint).await;
+    let (first, extra) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    user_environment(&mut user, "Work", &[first.path()]).await;
+    let pending = harness
+        .ok(
+            "add_environment_folder",
+            json!({"environment": "Work", "folder": extra.path().to_string_lossy()}),
+        )
+        .await;
+    let approval = pending["approval_id"].clone();
+
+    // No tool is named for approvals, and the ones that answer something take session ids.
+    let names = tool_names(&mut harness).await;
+    assert!(
+        names.iter().all(|name| !name.contains("approv")),
+        "{names:?}"
+    );
+    for (tool, arguments) in [
+        (
+            "respond_permission",
+            json!({"session_id": approval.to_string(), "request_id": approval, "decision": "allow"}),
+        ),
+        (
+            "answer_questions",
+            json!({"session_id": approval.to_string(), "answers": ["yes"]}),
+        ),
+    ] {
+        let (failed, _) = harness.tool(tool, arguments).await;
+        assert!(failed, "{tool}");
+    }
+    let waiting = user
+        .call::<ApprovalList>(ApprovalListParams {})
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting.approvals.len(),
+        1,
+        "the request still waits for the user"
+    );
+    let listed = harness.ok("list_environments", json!({})).await;
+    let folders = listed["environments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|env| env["name"] == "Work")
+        .unwrap()["folders"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(folders, 1);
 }

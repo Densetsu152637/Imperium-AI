@@ -72,6 +72,8 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | `stop_session` | Stops a session's work (`session.control` `stop`); it can be messaged again. |
 | `end_session` | Finishes a task: archives a session this connection started (`session.control` `archive`). When it was the last live session in a [temporary environment](14-projects-and-automation.md#temporary-environments-implemented) the daemon deletes the environment's record (never its folders); the result says `environment_removed`. |
 | `create_environment` | Creates a temporary environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
+| `add_environment_folder` | Asks to add an existing folder to an environment (`environment`, `folder`, optional `wait_timeout_s`). A request, not a change: the daemon refuses system folders, the home folder, credential stores and its own data, applies it when an `environment_add_folder` allow rule covers the folder, and otherwise asks the user in the app. Replies `applied`, `unchanged`, `pending` (with `approval_id`; applied later when the user approves) or `denied`. The harness cannot approve it. See [`environments.request_folder`](14-projects-and-automation.md#environments-implemented). |
+| `add_environment_memory` | Asks to write an entry into an environment's `Memory.md` (`environment`, `name`, `description`, `type`, `body`, optional `wait_timeout_s`), under `memory.write.environment` (`ask` shows the user the whole entry). Same replies. |
 | `list_session_files` | Lists a folder of a session this connection started (`session_id`, `root?`, `path?`). |
 | `read_session_file` | Reads a text file of a session this connection started (`session_id`, `path`, `root?`, `max_bytes?`), framed as untrusted. |
 | `hardware_info` | GPUs, RAM, the memory local models may use, free space for downloads, the llama.cpp runtime. |
@@ -221,6 +223,18 @@ as they are, and the daemon's start sweep does not remove an environment that st
 session. Only the record goes: folders and files stay. An environment the user made, found by name, id or folder, is used
 as it is and never deleted. Environments keep no model of their own: a `model` given here is remembered by this
 connection and used by `start_session` in that environment when no model is given.
+
+`start_session` with `environment` (a name, case-insensitively, or an id) starts in that
+environment as the user configured it: all its folders, its isolation, permissions and runtime;
+`harness` and `worktree` apply there too, and no environment is made for the session.
+
+`add_environment_folder` and `add_environment_memory` let the harness ask for more. They only
+request (`environments.request_folder`, `environments.request_memory`): the daemon refuses
+folders it never hands out and entries `memory_remember` would refuse, applies what the user's
+own rules allow (an `environment_add_folder` allow rule, `memory.write.environment = auto`),
+and otherwise queues an approval that only the user answers in the app. A `pending` reply
+carries the `approval_id`; the change is applied when the user approves, and `list_environments`
+shows it. `wait_timeout_s` makes the call wait for the answer. Changes are logged by the daemon.
 
 `list_session_files` and `read_session_file` read through the daemon's read-only `files.list`
 and `files.read`, which confine every path to the session's own folders (canonicalised, no
