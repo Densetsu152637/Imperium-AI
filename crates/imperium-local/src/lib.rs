@@ -28,6 +28,7 @@ pub mod runtime;
 pub mod runtime_check;
 pub mod runtime_locations;
 pub mod runtime_release;
+pub mod runtime_shared;
 pub mod runtime_update;
 pub mod scan;
 pub mod searxng_env;
