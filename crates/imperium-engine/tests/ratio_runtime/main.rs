@@ -224,6 +224,8 @@ fn host(
     (RatioHost::new(config), usage, events)
 }
 
+mod local;
+
 fn completed(events: &Events) -> Vec<SessionEvent> {
     events
         .lock()
@@ -365,7 +367,7 @@ fn a_model_of_its_own_is_called_at_its_own_endpoint() {
 }
 
 #[test]
-fn a_local_model_is_refused_with_nothing_sent_or_spent() {
+fn a_local_model_without_a_runtime_is_refused_with_nothing_sent_or_spent() {
     let rt = runtime();
     let client = Gateway::new(0);
     let (host, usage, events) = host(
@@ -382,7 +384,7 @@ fn a_local_model_is_refused_with_nothing_sent_or_spent() {
     };
     assert_eq!(
         message,
-        "the model `local` runs on this machine's local runtime; local models arrive in RH-LOCAL/3"
+        "the model `local` cannot be called: no llama.cpp runtime is configured"
     );
     assert_eq!(client.calls.load(Ordering::SeqCst), 0);
     assert!(usage.charges().is_empty());

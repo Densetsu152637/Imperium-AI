@@ -1623,6 +1623,23 @@ harness), and is pinned when chosen:
 - **Offered packages.** A model may name only packages `harness.offered` matches, never a file or
   a profile (`crate::harnesses::resolve_offered`); the model-facing tools that use it arrive with
   dispatch. `start_session`'s `harness` of the MCP bridge follows the same limit.
+- **Local models.** Every model call of a Ratio program goes through the engine's model
+  runtime (`runtime/`), which takes a lease on the local runtime per call, as the native loop
+  does, and never holds one while the program waits. A turn calls a local model under a fixed
+  set of holders: the agent's own (for the main conversation) and a pool `<agent>/p0 .. p(k-1)`
+  reused across calls and turns, one call at a time each, the next free one taken. `k` is
+  `max(1, slots / 2)` of the model (`LocalModels::slots`, 1 while unknown), and the session's
+  concurrent calls on one model never exceed it, so a fan-out leaves slots to other sessions.
+  A holder is attached at its first call and stays so for the turn, so the model is not swapped
+  out between the program's calls; with no call open for about 30 s the turn's holders are
+  marked waiting, and marked working again before the next call. A call is sent with the
+  program's `max_tokens`; when that is more than the lease reserved, the lease is opened again
+  uncapped before anything is sent (once per call). Without a cap of its own it is sent with the
+  reservation, and a reply the reservation cuts is `max_tokens` with a notice. A call that fails
+  with a full context before any delta is sent once more on an uncapped lease; after deltas the
+  program gets the failure and nothing is resent, so a program never sees a delta twice. Token
+  counts of a local model are the native loop's estimate, as no tokenizer is asked without a
+  slot. The slot is pinned on chat and raw requests (`id_slot`).
 - **Redaction with `k_redact`.** A labelled value the host shows outside the daemon is
   `[secret: <digest>]`, the digest HMAC-SHA-256 of the value's text under the session's
   `k_redact` (a purpose key of the session key, never sent to a client): an approval's summary

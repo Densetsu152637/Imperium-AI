@@ -9,20 +9,20 @@ impl Agent {
     /// message and the tool specs; estimates carry a 1.25 margin, each message 8 tokens of chat
     /// template and the whole prompt 64.
     pub(in crate::agent) fn prompt_estimate(&self, tools: &[(Category, String)]) -> u32 {
-        let message = |message: &ChatMessage| {
-            let text = serde_json::to_string(message).unwrap_or_default();
-            8.0 + estimate_tokens(&text) as f64 * 1.25
-        };
         let total = match self.last_call {
             Some((exact, covered)) if covered <= self.messages.len() => {
-                exact as f64 + self.messages[covered..].iter().map(message).sum::<f64>()
+                exact as f64
+                    + self.messages[covered..]
+                        .iter()
+                        .map(crate::runtime::message_tokens)
+                        .sum::<f64>()
             }
-            _ => {
-                let tools: u64 = tools.iter().map(|(_, text)| estimate_tokens(text)).sum();
-                64.0 + self.messages.iter().map(message).sum::<f64>() + tools as f64 * 1.25
-            }
+            _ => crate::runtime::prompt_tokens(
+                &self.messages,
+                tools.iter().map(|(_, text)| text.as_str()),
+            ),
         };
-        total.ceil().min(f64::from(u32::MAX)) as u32
+        crate::runtime::whole(total)
     }
 
     /// The client for one model call, with the slot held on a local model until the call ends.
