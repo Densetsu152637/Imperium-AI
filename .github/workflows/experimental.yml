@@ -85,8 +85,8 @@ jobs:
     permissions:
       actions: read
       contents: read
-    # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only.
-    if: false
+    # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only. Set the repository variable MACOS_EXPERIMENTAL_BUILDS=true to turn them back on.
+    if: ${{ vars.MACOS_EXPERIMENTAL_BUILDS == 'true' }}
     outputs:
       passed: ${{ steps.ci.outputs.passed }}
     steps:
@@ -131,8 +131,8 @@ jobs:
       os: macos
       macos_target: arm64
     secrets: inherit
-    # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only.
-    if: false
+    # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only. Set the repository variable MACOS_EXPERIMENTAL_BUILDS=true to turn them back on.
+    if: ${{ vars.MACOS_EXPERIMENTAL_BUILDS == 'true' }}
 
   publish-linux:
     needs: [prepare, ci-linux, build-linux]
@@ -184,8 +184,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write
-    # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only.
-    if: false
+    # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only. Set the repository variable MACOS_EXPERIMENTAL_BUILDS=true to turn them back on.
+    if: ${{ vars.MACOS_EXPERIMENTAL_BUILDS == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
