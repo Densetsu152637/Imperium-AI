@@ -12,13 +12,16 @@ use super::helpers::*;
 
 #[tokio::test]
 async fn a_session_parked_on_an_approval_holds_no_claim() {
-    // Two 6 GiB models on a 10 GiB GPU: one at a time.
+    // Two 6 GiB models on a 10 GiB GPU: one at a time. The window holds the agent's first
+    // prompt (about 5.3k tokens), which a turn refuses when it cannot fit.
+    let mut small = settings();
+    small.context = 16384.into();
     let (supervisor, log) = start_with(
         vec![
             model("emperor", Format::Gguf),
             model("worker", Format::Gguf),
         ],
-        settings(),
+        small,
         10,
         Runtimes::default(),
     );
