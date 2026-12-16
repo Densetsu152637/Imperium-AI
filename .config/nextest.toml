@@ -1,0 +1,24 @@
+# cargo-nextest settings (scripts/check-rust.sh, CI's `rust` job). Each test runs in its own
+# process, so tests that share one machine-wide resource are limited here; `cargo test` ran them
+# inside one process (or with --test-threads) instead.
+
+[test-groups]
+# Every test of the web crate that needs Chrome starts its own browser.
+browser = { max-threads = 2 }
+# Landlock rulesets and Docker containers: the specialised CI jobs run these with
+# --test-threads=1 (limits, sandbox, confine), because parallel runs interfere.
+confinement = { max-threads = 1 }
+# Code mode's worker processes: the dedicated job runs them with --test-threads=2.
+script = { max-threads = 2 }
+
+[[profile.default.overrides]]
+filter = 'package(imperium-web)'
+test-group = 'browser'
+
+[[profile.default.overrides]]
+filter = 'package(imperium-limits) | package(imperium-sandbox) | (package(imperium-tools) & binary(confine))'
+test-group = 'confinement'
+
+[[profile.default.overrides]]
+filter = 'package(imperium-script) | package(imperium-script-worker)'
+test-group = 'script'

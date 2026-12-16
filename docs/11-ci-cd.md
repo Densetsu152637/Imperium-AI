@@ -8,7 +8,7 @@ updates.
 
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
-| `ci.yml`            | Pull requests, pushes to `main` and `experimental`, merge queue | Required checks; single gate job `CI gate` |
+| `ci.yml`            | Pull requests, pushes to `main`, `experimental` and `train/**`, merge queue | Required checks; single gate job `CI gate` |
 | `build.yml`         | Called by release workflows and `bundle-check.yml` only | Builds desktop bundles and CLI archives (all OSes, or the ones its `os` input names) |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
 | `experimental.yml`  | Pushes to `experimental` that change more than Markdown under `docs/`, manual run on it | Experimental-channel GitHub pre-release, each OS published on its own |
@@ -130,6 +130,7 @@ another platform. The updater does not read the markers yet (a later node).
 | ----------- | -------------------- | ------------------------------------------------------------- |
 | `docs`      | Always               | markdownlint, relative-link check                             |
 | `workflows` | Always               | actionlint                                                    |
+| `lint`      | Pull requests, Rust affected | fmt and clippy on the affected packages, before the matrices |
 | `rust`      | `Cargo.toml` exists  | fmt, clippy (`-D warnings`), tests on Linux, Windows, macOS   |
 | `deny`      | `Cargo.toml` exists  | `cargo deny check` (advisories, licences, sources; `deny.toml`) and the Monty pin check (`scripts/ci/check-monty-pin.sh`) |
 | `script-worker` | `Cargo.toml` exists | The script worker and its driver: clippy and tests on Linux x86-64, Linux aarch64, macOS and Windows (on Windows through the daemon's confined launch: the probe runs in the worker's AppContainer and checks that it cannot read a user-only file, a labelled file, the CI runner's own test Credential Manager entry or a loopback port, cannot start a second process or break away from its job, and holds no handle it was not given; the labels cover new and renamed files, and a file moved in keeps its old descriptor, so a user-only file moved in stays closed and one moved from a folder open to containers is logged as the residual), then a release build that logs cold start, binary size and resident memory (`MEASURE` lines in the step summary) |
@@ -182,6 +183,126 @@ in a delegated cgroup that `sudo` creates). The `limits-dbus` job runs the daemo
 setup against a real systemd user manager (`scripts/ci/limits-dbus.sh`): from a root-owned cgroup, from a
 `systemd-run --scope` and with `busctl` failing or slow. The check scripts run their tests in a
 cap unit (`scripts/limited.sh`; see [resource caps](05-tools-and-isolation.md#resource-caps-implemented-in-part)).
+
+### Faster pull request checks and the merge train
+
+Four things keep CI time down without lowering what a merge needs to pass.
+
+- **Affected packages only.** On a pull request, `scripts/ci/affected.py` (run by `detect`, from
+  `cargo metadata --no-deps` and `git diff`) lists the Rust packages the change touches plus
+  everything that depends on them, normal, dev or build edges, transitively. `rust` runs clippy and
+  the tests for those packages only (`IMPERIUM_RUST_PACKAGES` in `scripts/check-rust.sh`), and the
+  specialised jobs (`script-worker`, `limits`, `confine (ubuntu-24.04)`, `sandbox-noble`,
+  `limits-dbus`) run only when one of their crates is in the set. A skipped job reports as skipped,
+  which `CI gate` accepts exactly when `detect` says nothing affected it (`gate.sh`). Everything
+  runs when the change touches `Cargo.lock`, a root `Cargo.toml`, the toolchain files, `.github/`,
+  `scripts/`, `.config/`, the protocol crate, or any path outside a package that is not known to
+  be Rust-free (`docs/**/*.md`, the desktop's TypeScript, `packages/`). Tests that read files
+  across a package boundary are covered by a table in the script (`EXTRA_READERS`: for example the
+  top-level `docs/*.md` also affect `imperium-core`, and the desktop's TypeScript affects
+  `imperium-desktop`), and the packages whose tests scan the whole workspace (`imperium-tools`,
+  `imperium-github-fake`, `imperium-cloud-fake`) run whenever anything is affected.
+  `scripts/ci/test-affected.sh` fails when a new `include_str!`, `include_bytes!` or
+  `CARGO_MANIFEST_DIR` `..` read is not covered. On a pull request `detect` runs the script from
+  the base commit, not the change's own copy, so a change cannot alter its own classification; a
+  base without the script runs everything. Pushes to `main`, `experimental` and `train/**`, merge
+  groups and any error in the script run everything.
+- **Lint first.** On a pull request the `lint` job (formatting and clippy on the affected packages,
+  one Linux runner) runs before the `rust`, `script-worker` and `limits` matrices, which `need` it.
+  `CI gate` accepts `lint` as success or skipped (it is skipped on pushes).
+- **Caches.** Hosted runners compile through sccache (`.github/actions/sccache`, the GitHub cache
+  backend, with `SCCACHE_IGNORE_SERVER_IO_ERROR=1` so a cache outage falls back to plain
+  compilation) on top of `Swatinem/rust-cache`; the self-hosted runner skips sccache. The workspace
+  tests run under `cargo nextest` (pinned in `ci.yml`; limits for the tests that share a browser,
+  Landlock or Docker are in `.config/nextest.toml`) plus a separate `cargo test --doc` for the
+  packages that have a library, because nextest does not run doctests; without nextest
+  `check-rust.sh` falls back to `cargo test`. The `terminal` test binary has its own harness and
+  follows nextest's custom-harness contract (`--list --ignored` lists nothing). The jobs with `--test-threads` settings keep `cargo test`.
+- **Merge train.** `experimental` has no branch protection and GitHub's merge queue is not
+  available on this account, so ready pull requests land through a train: the `merge-train` script
+  of the Imperium Doctrine plugin merges their heads with `--no-ff` into a `train/<timestamp>`
+  branch, pushes it, waits for CI, then squash-merges the pull requests in order (bisecting a red
+  train) and deletes the branch. See that plugin's documentation for its use. This repository
+  provides the other half: `ci.yml` runs on every push to `train/**` with the **full** matrix (no
+  narrowing, all three operating systems and every specialised job), on GitHub-hosted runners only.
+  A train push never reaches the `imperium-local` runner: a push by the owner proves who pushed,
+  not whose code the branch holds, and a train can contain the heads of fork or Dependabot pull
+  requests. Only the owner's own same-repository pull requests use the local runners.
+
+**Which runner runs what.** For a pull request from this repository by its owner, `ci.yml` routes
+each job to a self-hosted runner where it can run; every other event (forks and bots, pushes to
+`main`, `experimental` and `train/**`, merge groups) runs the whole workflow hosted. Each `runs-on`
+is `(owner's own pull request) && local runner || hosted label`.
+
+**Kill switch and guard.** Every self-hosted `runs-on` also requires the repository variable
+`IMPERIUM_LOCAL_RUNNERS` not to be `off`. To send every job back to the hosted runners at once,
+with no commit: `gh variable set IMPERIUM_LOCAL_RUNNERS --body off` (and `gh variable delete
+IMPERIUM_LOCAL_RUNNERS`, or set it to any other value, to turn the local runners back on). The
+`workflows` job runs `scripts/ci/check-runner-routing.py`, an allowlist over every
+`.github/workflows/*.y*ml` (parsed as YAML, so quoting and comments cannot hide anything). Each
+job's `runs-on` must be exactly one of: a hosted label (`ubuntu-*`, `windows-*`, `macos-*`);
+`${{ matrix.X }}` where every value of X, `include` entries too, is a hosted label; or
+`${{ (owner-pull-request condition && kill switch) && L || F }}`, where L is one `fromJSON` list or
+quoted label made only of `imperium-local` / `imperium-local-linux` (or `matrix.X` whose values are
+local or hosted labels, which is how matrix jobs give their Windows leg `runner: "imperium-local"`)
+and F is a quoted hosted label or a hosted `matrix.X`, with no other `||`, `&&` or function.
+
+**The guard depends on a repository setting.** On `pull_request` events GitHub runs the workflow
+file from the pull request's own merge commit, so a fork's pull request carries its own `ci.yml`
+and its own copy of `check-runner-routing.py`: the guard cannot stop a fork that writes
+`runs-on: imperium-local` itself. The control that does is the repository setting "Require approval
+for all external contributors" (the API's `fork-pr-contributor-approval` =
+`all_external_contributors`), which holds every fork run until the owner approves it. Keep it on,
+re-check it from time to time, and never approve a fork run whose diff touches `.github/` or
+`scripts/`: an approved run of such a change would execute on the owner's machine.
+
+**Accepted risk: the Windows runners run as the owner.** The owner decided on 2026-12-14 to keep
+the Windows runners running under the owner's own account. A step on them can therefore reach the
+owner's logged-in `gh` token (scopes `repo` and `workflow`, among others), including through
+third-party code that `pnpm install`, build scripts and `uv` run. That is why only the owner's own
+same-repository pull requests route to them and everything else runs hosted, and why the fork
+approval setting above must stay at "Require approval for all external contributors".
+Anything else fails: lists, default labels such as `windows` or `Linux`, `format()`, `toJSON`, and
+`vars` or `needs` outputs. It also fails when `self-hosted` or a local label appears anywhere else
+in a workflow (env, outputs, inputs, `with:` of a reusable workflow, an unused matrix axis). A
+job-level `uses:` must name a workflow of this repository (`./...`), whose own file is checked too,
+and a duplicate mapping key anywhere fails the parse. The
+runners carry only the custom labels (they are registered without the default ones), so no label a
+job could name by accident reaches them. `scripts/ci/test-check-runner-routing.sh` runs each bypass
+found so far (weakened guards, a label in the fallback or an inner `||`, a quoted `#`, default and
+computed labels, matrices, env, a `.yaml` file) and requires the guard to catch it.
+
+| Job | Local runner for an owner pull request | Stays hosted because |
+| --- | --- | --- |
+| `docs`, `web`, `python`, `source` | `imperium-local` (Windows; the jobs set `shell: bash`) | |
+| `detect` | none | its scripts need `jq`, which the Windows runner does not have |
+| `lint` | none | installs Linux packages with apt (`install-linux-deps.sh`) |
+| `rust` | Windows leg: `imperium-local` | the Linux leg needs Landlock, Docker, bubblewrap, Chrome and the apt packages; the macOS leg |
+| `script-worker` | Windows leg: `imperium-local` | the Linux, arm and macOS legs (see below) |
+| `limits` | Windows leg: `imperium-local` | the Linux leg needs a delegated cgroup subtree (sudo, systemd) and Docker; the macOS leg |
+| `python-cas` | Windows leg: `imperium-local` | the Linux and macOS legs (see below) |
+| `workflows`, `deny`, `harnesses` | none | Docker-based actions (actionlint, cargo-deny), Linux containers only |
+| `confine (ubuntu-24.04)`, `sandbox-noble`, `limits-dbus` | none | a specific Ubuntu image, AppArmor, systemd and D-Bus |
+| `presence-e2e`, `CI gate` | none | the OS presence check on all three systems; the required gate stays hosted |
+| `lookup-packs`, `skill-corpus`, `github-live`, `searxng-live`, `advisories`, `build`, `presence-live` | none | Linux jobs stay hosted (see below) |
+
+`imperium-local` (the Windows runners) has Git Bash first on its PATH with `python3`, `gh`, `pnpm`,
+`node`, `uv`, `cargo` and `docker`, but no `jq`; jobs that need `jq` stay hosted until it is
+installed.
+
+`imperium-local-linux` is available, unused until Landlock enforcement is confirmed. It is an
+ephemeral Docker container (Ubuntu 22.04, a non-root user `runner` without sudo, no host mounts, no
+Docker socket) with gcc, build-essential, curl, git, python3 (no PyYAML), tar, unzip, xz, jq,
+pkg-config, bubblewrap, libssl-dev and libdbus-1-dev, and no node, uv, cargo, sudo, Docker, `pwsh`
+or Chrome. The Linux legs whose tests skip, or report "not enforced" as success, without Landlock
+(`script-worker`, `python-cas`) would silently lose coverage there, and the rest use `sudo apt`
+(`install-linux-deps.sh`, Playwright's `--with-deps`) or need those tools, so every Linux job runs
+hosted today.
+
+The Windows runners have no PowerShell 7 (`pwsh`): `taiki-e/install-action`, whose Windows path
+needs it, runs only on hosted runners, and the local runner downloads the official `cargo-nextest`
+release archive, checks its pinned SHA-256 and moves the binary into `~/.cargo-tools` (outside the cached `CARGO_HOME/bin`, which `rust-cache` empties of
+anything it did not restore).
 
 ### Presence end-to-end (`presence-e2e.yml`)
 

@@ -115,17 +115,34 @@ fn main() {
         the_environment_drops_start_up_and_loader_variables_and_keeps_the_mark,
         the_shell_path_keeps_only_absolute_entries,
     ];
+    // The libtest contract a custom harness follows for cargo-nextest: `--list` prints one
+    // `name: test` line per test, and with `--ignored` only the ignored ones, of which there are
+    // none (printing every test there would make nextest treat all of them as ignored and skip
+    // them). Running with `--ignored` likewise runs nothing; `--exact` matches whole names.
+    let ignored_only = args.iter().any(|arg| arg == "--ignored");
+    let exact = args.iter().any(|arg| arg == "--exact");
     if args.iter().any(|arg| arg == "--list") {
-        for (name, _) in all {
-            println!("{name}: test");
+        if !ignored_only {
+            for (name, _) in all {
+                println!("{name}: test");
+            }
         }
+        return;
+    }
+    if ignored_only {
         return;
     }
     let filter = args.iter().find(|arg| !arg.starts_with('-'));
     let mut failed = Vec::new();
     let mut ran = 0;
     for (name, test) in all {
-        if filter.is_some_and(|filter| !name.contains(filter.as_str())) {
+        if filter.is_some_and(|filter| {
+            if exact {
+                *name != filter.as_str()
+            } else {
+                !name.contains(filter.as_str())
+            }
+        }) {
             continue;
         }
         ran += 1;

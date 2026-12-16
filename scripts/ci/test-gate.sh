@@ -14,10 +14,12 @@ needs() {
   shift 4
   json="$(jq -n --arg code "$code" --arg d "$docs_only" --arg b "$base_green" '{
     detect: {result: "success", outputs: {rust: "true", web: "true", python: "true",
-      python_cas: "true", harnesses: "true", presence: "true", server: "true", remote_proto: "true", code: $code, docs_only: $d,
+      python_cas: "true", harnesses: "true", presence: "true", server: "true", remote_proto: "true", rust_affected: "true",
+      rust_script_worker: "true", rust_limits: "true", rust_confine: "true", rust_sandbox: "true",
+      rust_dbus: "true", code: $code, docs_only: $d,
       base_green: $b}},
     docs: {result: "success", outputs: {}}, workflows: {result: "success", outputs: {}},
-    source: {result: "success", outputs: {}}}')"
+    source: {result: "success", outputs: {}}, lint: {result: "success", outputs: {}}}')"
   for job in $heavy; do
     json="$(jq --arg j "$job" --arg r "$heavy_result" '.[$j] = {result: $r, outputs: {}}' <<< "$json")"
   done
@@ -53,6 +55,14 @@ expect "code, no presence change skips presence-e2e" pass true false false succe
 expect "code, presence-e2e ran without a presence change" fail true false false success output:presence=false
 expect "code, no CAS sidecar skips python-cas" pass true false false success \
   python-cas=skipped output:python_cas=false
+expect "lint skipped (a push)" pass true false false success lint=skipped
+expect "lint failed" fail true false false success lint=failure
+expect "lint cancelled" fail true false false success lint=cancelled
+expect "nothing affected skips rust" pass true false false success rust=skipped output:rust_affected=false
+expect "rust skipped though affected" fail true false false success rust=skipped
+expect "script-worker unaffected skips it" pass true false false success \
+  script-worker=skipped output:rust_script_worker=false
+expect "script-worker ran though unaffected" fail true false false success output:rust_script_worker=false
 expect "code, no server change skips the server job" pass true false false success \
   server=skipped output:server=false
 expect "code, the server job ran without a server change" fail true false false success output:server=false

@@ -47,10 +47,14 @@ esac
 # change touches the plugin approval paths; server: deploy/server exists and the change touches what
 # the image is built from; remote_proto: the relay protocol's fuzz target exists and the change
 # touches the crate).
-heavy='rust:rust deny:rust script-worker:rust limits:rust limits-dbus:rust confine-24:rust sandbox-noble:rust web:web python:python
+heavy='rust:rust_affected deny:rust script-worker:rust_script_worker limits:rust_limits limits-dbus:rust_dbus confine-24:rust_confine sandbox-noble:rust_sandbox web:web python:python
 python-cas:python_cas harnesses:harnesses presence-e2e:presence server:server
 remote-proto-fuzz:remote_proto'
 known='detect docs workflows source'
+# The fast-fail lint job runs on pull requests only: success or skipped, never failed or cancelled.
+lint="$(result lint)"
+if [ "$lint" != success ] && [ "$lint" != skipped ]; then fail "lint: $lint"; fi
+known+=' lint'
 for pair in $heavy; do
   job="${pair%%:*}"
   known+=" $job"
