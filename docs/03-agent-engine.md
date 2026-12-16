@@ -257,7 +257,9 @@ hundred more on a turn that carries a state block.
   and `dereference_history_chars` of history (at most 20000), and it is not pinned to the root's
   llama.cpp slot, so it does not overwrite the root's cached prompt (the cost of the extra
   prompt processing on a local model has not been measured). It stops when the session is
-  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. A
+  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. On a
+  local model the time limit starts once the call holds a slot, so waiting for a slot or for the
+  model to load never counts against it. A
   failed call, an unreadable or overlong reply or a timeout leaves the message as it was; a
   call that fails or times out reports no usage, so it is not counted, and one that answers is
   (`model_call_completed`, budgets). It is skipped when there is nothing to resolve against.

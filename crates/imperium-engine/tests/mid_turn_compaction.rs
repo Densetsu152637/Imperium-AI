@@ -244,22 +244,51 @@ async fn a_turn_that_crosses_the_threshold_compacts_mid_turn_and_completes() {
     assert!(after.len() < turns[turns.len() - 2]["messages"].as_array().unwrap().len());
 }
 
+/// The window at which the nine-read turn of the two tests below (peaking near 17,450 tokens)
+/// takes about 89% of it: past the 0.85 trigger, under the 90% at which the engine would trim.
+const NEAR_FULL_WINDOW: u64 = 19_500;
+
 #[tokio::test]
 async fn nothing_compacts_with_the_threshold_off() {
     let fake = Arc::new(Fake::default());
     let url = serve(Arc::clone(&fake), true).await;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "word ".repeat(1_500)).unwrap();
-    let session = start(&url, dir.path(), None);
+    let session = start_in(&url, dir.path(), None, None, NEAR_FULL_WINDOW);
 
     let events = turn(&session, "read a.txt until you are done").await;
 
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::TurnCompleted { .. })),
+        "the turn fits and completes: {events:?}"
+    );
     assert!(
         !events
             .iter()
             .any(|event| matches!(event, SessionEvent::ContextCompacted { .. }))
     );
     assert_eq!(fake.summaries(), 0);
+}
+
+#[tokio::test]
+async fn the_same_turn_compacts_when_a_threshold_is_set() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake), true).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "word ".repeat(1_500)).unwrap();
+    let session = start_in(&url, dir.path(), Some(0.85), None, NEAR_FULL_WINDOW);
+
+    let events = turn(&session, "read a.txt until you are done").await;
+
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SessionEvent::ContextCompacted { .. })),
+        "the turn is past the trigger: {events:?}"
+    );
+    assert!(fake.summaries() > 0);
 }
 
 #[tokio::test]

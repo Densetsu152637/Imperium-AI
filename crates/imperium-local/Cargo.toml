@@ -8,6 +8,8 @@ repository.workspace = true
 description = "Local models for Imperium: GGUF discovery, hardware probe, memory planning, and llama.cpp supervision"
 
 [dependencies]
+# Launching the checked program of the elevated runtime install by a plain path (`runtime_shared.rs`).
+dunce = "1.0.5"
 flate2 = "1.1.11"
 futures-util = "0.3.34"
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
@@ -22,7 +24,13 @@ thiserror = "2.0.21"
 toml = "1.2.1"
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "process", "macros", "net", "fs", "io-util"] }
 tracing = "0.1.44"
+# The fixed certificate authorities of the elevated runtime install (`runtime_shared.rs`).
+webpki-root-certs = "1.0.11"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(windows)'.dependencies]
+# The UAC prompt of the machine-wide runtime install (`runtime_shared.rs`).
+imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
 
 [lints]
 workspace = true

@@ -160,6 +160,7 @@ pub(crate) fn settings() -> LlamaCppSettings {
         auto_install: false,
         update_external: "off".into(),
         check_updates: false,
+        prefer_user_build: false,
         idle_unload_s: 900,
         context: 4096.into(),
         parallel: 2,
@@ -254,11 +255,16 @@ pub(crate) fn local_model(model: &str) -> ResolvedModel {
 pub(crate) async fn next_event(
     events: &mut tokio::sync::broadcast::Receiver<imperium_protocol::session::AgentEvent>,
 ) -> SessionEvent {
-    tokio::time::timeout(Duration::from_secs(10), events.recv())
+    let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
         .await
         .expect("an event within 10 s")
         .unwrap()
-        .event
+        .event;
+    // A failed turn will send nothing more: say why now instead of timing out.
+    if let SessionEvent::TurnFailed { message } = &event {
+        panic!("the turn failed: {message}");
+    }
+    event
 }
 
 /// A model trained for 256k tokens with an `auto` context, 1 GiB of weights, on a GPU of
