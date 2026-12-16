@@ -1,4 +1,4 @@
-//! `start_session` through the MCP server picks the Ratio profile a session runs: Aedile when none
+//! `start_session` through the MCP server picks the Ratio profile a session runs: Emperor when none
 //! is named, the native loop for `native`, and the native loop with a note when Ratio is off.
 //! Every caller here stands in for the user's own process on the local socket (the gate itself
 //! is tested in `mcp_transport.rs`, a binary that never sets that switch).
@@ -23,18 +23,18 @@ async fn mcp(
 }
 
 #[tokio::test]
-async fn a_session_started_without_a_profile_runs_aedile() {
+async fn a_session_started_without_a_profile_runs_emperor() {
     let (mut mcp, endpoint, _data) = mcp(true).await;
     let project = tempfile::tempdir().unwrap();
     let started = mcp
         .ok("start_session", json!({"project_dir": project.path()}))
         .await;
-    assert_eq!(started["profile"], "aedile", "{started}");
+    assert_eq!(started["profile"], "emperor", "{started}");
     assert!(started.get("note").is_none(), "{started}");
     let id = started["session_id"].as_str().unwrap();
     assert_eq!(
         running_profile(&endpoint, id).await.as_deref(),
-        Some("aedile")
+        Some("emperor")
     );
 }
 
@@ -87,7 +87,7 @@ async fn with_ratio_off_the_default_falls_back_to_native_but_a_named_profile_fai
     let error = mcp
         .refused(
             "start_session",
-            json!({"project_dir": project.path(), "harness": "aedile"}),
+            json!({"project_dir": project.path(), "harness": "emperor"}),
         )
         .await;
     assert!(error.contains("ratio.enabled"), "{error}");
@@ -113,8 +113,23 @@ async fn harness_is_a_deprecated_alias_of_profile() {
     let error = mcp
         .refused(
             "start_session",
-            json!({"project_dir": project.path(), "profile": "aedile", "harness": "emperor"}),
+            json!({"project_dir": project.path(), "profile": "emperor", "harness": "native"}),
         )
         .await;
     assert!(error.contains("not both"), "{error}");
+}
+
+#[tokio::test]
+async fn a_profile_without_a_turn_entry_cannot_be_a_root() {
+    let (mut mcp, _endpoint, _data) = mcp(true).await;
+    let project = tempfile::tempdir().unwrap();
+    for name in ["aedile", "apparitor", "quaestor"] {
+        let error = mcp
+            .refused(
+                "start_session",
+                json!({"project_dir": project.path(), "profile": name}),
+            )
+            .await;
+        assert!(error.contains("no turn entry"), "{name}: {error}");
+    }
 }

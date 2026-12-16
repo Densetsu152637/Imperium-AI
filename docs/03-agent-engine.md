@@ -1587,8 +1587,10 @@ harness), and is pinned when chosen:
   `imperium mcp-serve` is such a process: it connects (and reconnects) only over the local socket
   when the endpoint names one, never falling back to loopback TCP
   ([20](20-claude-harness.md#how-it-works)), so its `start_session` `profile` (deprecated alias
-  `harness`) is not refused for that. Left out, it is the Ratio profile `aedile`; when that
-  cannot run (`ratio.enabled` off, no `aedile` profile, a connection that is not on the local
+  `harness`) is not refused for that. Left out, it is the Ratio profile `emperor` (which spawns Aedile
+  subagents itself; `aedile`, `apparitor` and `quaestor` have no `@turn` entry, cannot be a root and
+  are refused when named); when that
+  cannot run (`ratio.enabled` off, no `emperor` profile, a connection that is not on the local
   socket) the session starts in the native loop and the result's `note` says why, while a
   profile named explicitly still fails loudly. A `harness.select` of the user's other than
   `native` is left to apply. It takes only `native`, a Ratio profile or a package

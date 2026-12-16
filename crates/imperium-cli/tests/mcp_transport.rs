@@ -22,7 +22,7 @@ async fn the_mcp_server_connects_over_the_local_socket_only() {
     let error = mcp
         .refused(
             "start_session",
-            json!({"project_dir": project.path(), "profile": "aedile"}),
+            json!({"project_dir": project.path(), "profile": "emperor"}),
         )
         .await;
     assert!(error.contains("-32005"), "{error}");
@@ -73,7 +73,7 @@ async fn a_client_on_loopback_tcp_may_not_choose_a_profile() {
     let error = mcp
         .refused(
             "start_session",
-            json!({"project_dir": project.path(), "profile": "aedile"}),
+            json!({"project_dir": project.path(), "profile": "emperor"}),
         )
         .await;
     assert!(error.contains("-32005"), "{error}");

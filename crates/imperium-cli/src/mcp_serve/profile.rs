@@ -3,15 +3,16 @@
 //! script for the session's root agent (aedile, emperor, consul, ...); `native` is the native
 //! loop with no Ratio script. The daemon still calls the field `harness` (`session.create`).
 //!
-//! An MCP client is most often an agent handing work to subagents, which is what the Aedile
-//! profile is for, so a session started without a profile runs [`DEFAULT`]. Any other profile
-//! (emperor, which spawns Aedile subagents itself, consul, apparitor, quaestor) or offered
-//! package is checked by [`known_profile`] first.
+//! An MCP client is most often an agent handing work to subagents, so a session started without
+//! a profile runs [`DEFAULT`], emperor, which orchestrates and spawns Aedile subagents itself.
+//! Aedile, apparitor and quaestor have no `@turn` entry, so none can be a session's root agent
+//! ([`NO_TURN`]). Any other profile (consul, ...) or offered package is checked by
+//! [`known_profile`] first.
 //!
 //! The daemon keeps the choice of a Ratio profile to the user's own process on its local
 //! socket, and runs one only with `ratio.enabled`. A profile the caller named is refused loudly
 //! when either says no. The default is not the caller's request, so when it cannot run (Ratio
-//! off, `aedile` missing, the connection not on the local socket) the session starts in the
+//! off, `emperor` missing, the connection not on the local socket) the session starts in the
 //! native loop and the result's `note` says why. A `harness.select` of the user's own other than
 //! `native` is the user's default for new sessions and is left to the daemon; a `harness.select`
 //! of `native` reads the same as none, so the caller opts out with `profile: "native"`.
@@ -22,7 +23,10 @@ use serde_json::{Map, Value, json};
 use super::{Hub, text_arg};
 
 /// The Ratio profile a session started without one runs.
-pub(super) const DEFAULT: &str = "aedile";
+pub(super) const DEFAULT: &str = "emperor";
+
+/// Ratio profiles with no `@turn` entry: they run only as subagents, never as a session's root.
+const NO_TURN: [&str; 3] = ["aedile", "apparitor", "quaestor"];
 
 /// A session made by [`create`]: the daemon's reply, the profile it runs (`native` for the
 /// native loop) and, when the default profile could not run, why.
@@ -79,7 +83,7 @@ async fn create_default(hub: &Hub, params: Map<String, Value>) -> Result<Created
             })
         }
         DefaultRun::Native(why) => native(hub, params, why).await,
-        DefaultRun::Aedile => {
+        DefaultRun::Emperor => {
             match hub
                 .call("session.create", with_profile(params.clone(), DEFAULT))
                 .await
@@ -103,7 +107,7 @@ async fn create_default(hub: &Hub, params: Map<String, Value>) -> Result<Created
 /// shares invalid params (-32602) with a bad folder or environment, and the gate shares
 /// forbidden (-32005) with every user-only call. So the code and the daemon's exact words are
 /// matched together: the gate's "select a session's harness" (`rpc/sessions.rs`
-/// `create_session`) and `select_harness`'s "the harness aedile was refused" (`state/harness.rs`,
+/// `create_session`) and `select_harness`'s "the harness emperor was refused" (`state/harness.rs`,
 /// `ratio.enabled` off). Anything else, including a profile that fails to compile, is returned.
 fn refuses_default(error: &str) -> bool {
     let code = |code: i32| format!("imperium-core returned error {code}: ");
@@ -117,7 +121,7 @@ fn refuses_default(error: &str) -> bool {
 /// What a session started without a profile runs, as far as `harnesses.list` tells.
 enum DefaultRun {
     /// [`DEFAULT`].
-    Aedile,
+    Emperor,
     /// The native loop, for the reason given.
     Native(String),
     /// What the user's `harness.select` (named) says: the daemon applies it.
@@ -146,7 +150,7 @@ async fn default_choice(hub: &Hub) -> DefaultRun {
         .as_array()
         .is_some_and(|all| all.iter().any(|p| p["name"].as_str() == Some(DEFAULT)));
     if has_default {
-        DefaultRun::Aedile
+        DefaultRun::Emperor
     } else {
         DefaultRun::Native(format!("the daemon has no `{DEFAULT}` Ratio profile"))
     }
@@ -183,6 +187,12 @@ async fn known_profile(hub: &Hub, name: &str) -> Result<String, String> {
     const REFUSED: &str = "profile refused (-32602)";
     if name == "native" {
         return Ok(name.to_owned());
+    }
+    if NO_TURN.contains(&name) {
+        return Err(format!(
+            "{REFUSED}: `{name}` has no turn entry, so it cannot be a session's root; it runs \
+             as a subagent of a root such as `{DEFAULT}`"
+        ));
     }
     if name.ends_with(".ratio") || name.contains(['/', '\\']) {
         return Err(format!(
@@ -243,14 +253,16 @@ mod tests {
 
     #[test]
     fn only_the_daemons_own_refusals_of_the_default_fall_back() {
-        let gate = "imperium-core returned error -32005: only a process of your own on the local                     socket may select a session's harness, and this connection is not on it";
-        let ratio_off = "imperium-core returned error -32602: the harness aedile was refused:                          `ratio.enabled` is off";
+        let gate = "imperium-core returned error -32005: only a process of your own on the local \
+             socket may select a session's harness, and this connection is not on it";
+        let ratio_off = "imperium-core returned error -32602: the harness emperor was refused: \
+             `ratio.enabled` is off";
         assert!(refuses_default(gate));
         assert!(refuses_default(ratio_off));
         for other in [
             "imperium-core returned error -32602: no such folder: /x/harness",
             "imperium-core returned error -32005: a paired device cannot select a session's harness",
-            "imperium-core returned error -32004: the harness aedile was refused",
+            "imperium-core returned error -32004: the harness emperor was refused",
             "could not connect to imperium-core: harness",
         ] {
             let expected = other.contains("-32005") && other.contains("select a session's harness");

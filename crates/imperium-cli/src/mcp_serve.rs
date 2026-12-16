@@ -12,7 +12,8 @@
 //! endpoint names one (`Route::Socket` in imperium-client), never falling back to loopback TCP:
 //! selecting a session's Ratio profile and answering permission requests are taken only from a
 //! process of the user's own on that socket. A session started without a Ratio profile runs
-//! Aedile (`profile`).
+//! emperor (`profile`), which hands work to Aedile subagents; profiles without a turn entry
+//! (aedile, apparitor, quaestor) cannot be a root.
 //!
 //! The transport is newline-delimited JSON-RPC 2.0 (the MCP stdio transport), handled by hand:
 //! the harness needs only `initialize`, `ping`, `tools/list` and `tools/call`.
@@ -1887,7 +1888,7 @@ fn tools() -> Vec<Value> {
                 "subfolder": {"type": "string", "description": "Narrow the session to this folder inside the environment."},
                 "read_only": {"type": "boolean", "description": "Mount the folders read-only."},
                 "worktree": {"type": "boolean", "description": "Work on new git worktrees of the environment's repositories."},
-                "profile": {"type": "string", "description": "The Ratio profile (a Ratio execution script) the session's root agent runs. Left out: aedile, the profile for a subagent doing one task (unless the user's harness.select names another default); when aedile cannot run (ratio.enabled off, or the daemon refuses it) the session starts in the native loop and the result's note says why. native: the native loop, no Ratio profile; pass it to opt a session out of the aedile default (a harness.select = \"native\" in config cannot be told from no setting, so it does not). Others: emperor (a coordinator that spawns Aedile subagents itself), consul, apparitor, quaestor, or one of your agents/ files that names a Ratio script; or a Ratio package that harness.offered lists (std:* by default). A file or an unoffered package is refused, and a profile named here that the daemon refuses (ratio.enabled off) is an error."},
+                "profile": {"type": "string", "description": "The Ratio profile (a Ratio execution script) the session's root agent runs. Left out: emperor, a coordinator that spawns Aedile subagents to do the work (unless the user's harness.select names another default); when emperor cannot run (ratio.enabled off, or the daemon refuses it) the session starts in the native loop and the result's note says why. native: the native loop, no Ratio profile; pass it to opt a session out of the emperor default (a harness.select = \"native\" in config cannot be told from no setting, so it does not). Others: consul, or one of your agents/ files that names a Ratio script; or a Ratio package that harness.offered lists (std:* by default). aedile, apparitor and quaestor have no turn entry and cannot be a root, so they are refused, as are a file or an unoffered package, and a profile named here that the daemon refuses (ratio.enabled off) is an error."},
                 "harness": {"type": "string", "description": "Deprecated alias of profile."},
                 "wait_timeout_s": wait,
             }),
