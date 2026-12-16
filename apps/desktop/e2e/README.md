@@ -33,6 +33,11 @@ After a journey's last step, in reduced-transparency mode:
 `forced-colours.spec.ts` is J18: J3, J5, J10 and J13 again under emulated forced colours
 (Chromium only), with computed-style checks that each state differs from its neighbour.
 
+`backdrop.spec.ts` holds the picture the window paints of its backdrop (`src/app/backdrop`) to the
+stylesheet's gradients: pixel by pixel in every palette of both themes at one and two device
+pixels per pixel, and over native glass; it also checks that a resize draws the picture again and
+that a flat backdrop has none.
+
 ## What is known to fail
 
 Three lists record what `experimental` does not do yet, each entry assigned to the stage of the UI

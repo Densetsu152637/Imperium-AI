@@ -1008,6 +1008,36 @@ a gradient, every stop between `--backdrop-lo` and `--backdrop-hi`), and its chr
 it. `packages/ui/src/styles/glass.css` is the whole list of what is glass, in four tiers; a
 surface it does not name stays on its opaque token.
 
+**The backdrop is painted as one picture.** WebKit, the engine on macOS and Linux, draws every
+layer of a gradient stack again on the processor whenever a translucent pane over it repaints.
+With the nine layers of a palette that took 54 to 61 ms a frame while a Markdown preview scrolled
+and loaded its images, against 15 ms with a flat backdrop. So the desktop
+(`apps/desktop/src/app/backdrop`) draws the same stack once on a canvas and gives `.app` the
+result as a single inline `background-image`; a frame then takes 15 ms. Chromium takes 17 ms
+either way.
+
+- **What is drawn.** The computed `background-image: var(--backdrop)`, so the theme, the palette
+  and the thinned ground of native glass are all in it. The picture has one pixel per device
+  pixel of the window, up to a 4K screen's worth, and is a PNG `data:` URL (the content
+  security policy allows no `blob:` image).
+- **When.** 150 ms after the stack and the window's size last changed. A change of the stack
+  (theme, palette, window transparency) drops the picture at once, so the stylesheet's gradients
+  show the new look until the next picture is ready; a resize keeps the picture, stretched, until
+  the size settles. `.app` has `data-backdrop="image"` while a picture is what it paints.
+- **The gradients stay the rule.** They paint until the first picture is ready, with a flat
+  backdrop (reduced transparency, forced colours: there is no picture), in the preview in
+  Settings → Appearance, and for any stack the reader refuses. It reads what the palettes use:
+  an ellipse sized in percentages or `closest-side` and placed in percentages, a line at an angle
+  in degrees, and stops in percentages whose neighbours mix alike with or without the alpha
+  multiplied in. `test/backdropPicture.test.ts` holds every palette's stack to that.
+- **Parity.** `e2e/backdrop.spec.ts` compares the window painted both ways in every palette of
+  both themes, at one and two device pixels per pixel, and over native glass: no channel of any
+  pixel may differ by more than 6 of 255, and at most 2 % of pixels by more than 1. Measured on
+  Windows: at most 4 (Chromium) and 3 (WebKit), with 0.7 % and 1.2 % of pixels beyond 1 and two
+  in three identical. Neither way is dithered, so the banding is the same. Over native glass the
+  picture is see-through, and keeping it with its alpha multiplied in costs a step more of
+  rounding: at most 4 (Chromium) and 5 (WebKit), where only the largest step is held.
+
 | Tier | Token | Used by | May sit over | Blur |
 | --- | --- | --- | --- | --- |
 | 0 | `--glass-0` | the reading surface: the session column | the backdrop only | none |
