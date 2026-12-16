@@ -6,9 +6,6 @@ use std::ops::ControlFlow;
 use super::ratio_events::RatioEvents;
 use super::*;
 
-/// A model and a client for it, ready for a harness's calls.
-type Ready = (ResolvedModel, Arc<dyn ChatClient>);
-
 impl Agent {
     /// One turn of the session's Ratio harness: the message goes to its `@turn` entry, which
     /// makes the turn's model calls through a [`crate::ratio::RatioHost`] built from this agent's
@@ -50,13 +47,13 @@ impl Agent {
                 Arc::clone(&sub.parent),
             )
         });
-        let (model, client) = match self
+        if let ControlFlow::Break(outcome) = self
             .ratio_preflight(harness, sub, &cancel, attached, recalled)
             .await
         {
-            ControlFlow::Break(outcome) => return outcome,
-            ControlFlow::Continue(ready) => ready,
-        };
+            return outcome;
+        }
+        let model = self.model.clone();
         let index = self
             .messages
             .iter()
@@ -65,7 +62,7 @@ impl Agent {
         // The program's tool calls come back here and run through this agent's own path,
         // between the harness's steps.
         let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let side = self.ratio_side(harness, sub, &text, (&model, client), &cancel, index, calls);
+        let side = self.ratio_side(harness, sub, &text, &model, &cancel, index, calls);
         let (turn, usage) = self
             .drive_ratio(harness, side, &text, index, &mut jobs)
             .await;
@@ -74,8 +71,8 @@ impl Agent {
     }
 
     /// The checks before a harness turn runs, each ending it as a failed turn: a cancellation
-    /// that came first, a used-up budget, a local model. Notes what the harness is not given
-    /// yet, and takes the client for the turn's model.
+    /// that came first, a used-up budget. Notes what the harness is not given
+    /// yet.
     async fn ratio_preflight(
         &mut self,
         harness: &crate::ratio::Harness,
@@ -83,7 +80,7 @@ impl Agent {
         cancel: &::ratio::CancelToken,
         attached: bool,
         recalled: bool,
-    ) -> ControlFlow<TurnOutcome, Ready> {
+    ) -> ControlFlow<TurnOutcome> {
         if sub.is_some() && cancel.is_cancelled() {
             self.cancelled = true;
             return ControlFlow::Break(self.fail_turn(
@@ -108,22 +105,7 @@ impl Agent {
         if let Some(message) = self.budget_stop().await {
             return ControlFlow::Break(self.fail_turn(message, Usage::default()));
         }
-        if self.model.local {
-            return ControlFlow::Break(self.fail_turn(
-                format!(
-                    "the Ratio harness {} needs a model at an endpoint of its own in this stage; \
-                     {} runs on this machine's local runtime",
-                    harness.program.name, self.model.spec
-                ),
-                Usage::default(),
-            ));
-        }
-        let model = self.model.clone();
-        let holder = self.holder();
-        match self.client_for(&model, &holder, None, false).await {
-            Ok((client, _)) => ControlFlow::Continue((model, client)),
-            Err(message) => ControlFlow::Break(self.fail_turn(message, Usage::default())),
-        }
+        ControlFlow::Continue(())
     }
 
     /// The system prompt and the conversation so far as the harness reads them. What earlier
@@ -166,17 +148,14 @@ impl Agent {
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
         text: &str,
-        (model, client): (&ResolvedModel, Arc<dyn ChatClient>),
+        model: &ResolvedModel,
         cancel: &::ratio::CancelToken,
         index: usize,
         calls: tokio::sync::mpsc::UnboundedSender<crate::ratio::DispatchJob>,
     ) -> crate::ratio::AgentSide {
-        let bridge = Arc::new(RatioEvents::new(
-            Arc::clone(&self.shared),
-            self.id.clone(),
-            model.pricing,
-            model.model.clone(),
-        ));
+        let bridge = Arc::new(RatioEvents::new(Arc::clone(&self.shared), self.id.clone()));
+        let shared = Arc::clone(&self.shared);
+        let agent_id = self.id.clone();
         let (system, history) = self.ratio_history();
         let tools = self.tool_universe().0;
         let info = crate::ratio::SessionFacts {
@@ -225,8 +204,12 @@ impl Agent {
             observer: Some(bridge as Arc<dyn crate::ratio::Observer>),
             runtime: tokio::runtime::Handle::current(),
             spec: model.spec.clone(),
-            model_id: model.model.clone(),
-            client,
+            model: model.clone(),
+            model_runtime: Arc::clone(&self.shared.runtime),
+            holder: self.holder(),
+            priority: self.call_priority(),
+            emit: Arc::new(move |event| shared.emitter.emit(&agent_id, event)),
+            alias_models: self.alias_models(harness, model),
             local: model.local,
             mode: self.shared.workspace.permissions().mode(),
             attended: self.shared.attended,
@@ -236,6 +219,21 @@ impl Agent {
                 self.workspace.clone(),
             ))),
         }
+    }
+
+    /// The models of the session's table that the harness's aliases name by id; see
+    /// [`alias_models`].
+    fn alias_models(
+        &self,
+        harness: &crate::ratio::Harness,
+        run: &ResolvedModel,
+    ) -> std::collections::BTreeMap<String, ResolvedModel> {
+        alias_models(
+            &self.shared.catalog,
+            &harness.aliases,
+            harness.headless,
+            run,
+        )
     }
 
     /// Runs the harness's turn, serving the tool calls its program sends back meanwhile.
@@ -331,5 +329,100 @@ impl Agent {
             message: (self.messages.len() - 1) as u64,
             labels: self.labelled,
         });
+    }
+}
+
+/// The models of `catalog` that the harness's aliases name by id (a row's id or spec), resolved
+/// to their own endpoints. A headless run's aliases stay at the run's own endpoint, and so does
+/// an id that is no row of the table, or the run's own model.
+fn alias_models(
+    catalog: &[crate::CatalogModel],
+    aliases: &std::collections::BTreeMap<String, Option<String>>,
+    headless: bool,
+    run: &ResolvedModel,
+) -> std::collections::BTreeMap<String, ResolvedModel> {
+    if headless {
+        return Default::default();
+    }
+    aliases
+        .values()
+        .flatten()
+        .filter_map(|id| {
+            let row = catalog
+                .iter()
+                .find(|row| row.id == *id || row.model.spec == *id)?;
+            (row.model.spec != run.spec).then(|| (id.clone(), row.model.clone()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::CatalogModel;
+    use imperium_config::{Location, Tier};
+    use imperium_models::Endpoint;
+
+    fn model(spec: &str) -> ResolvedModel {
+        ResolvedModel {
+            spec: spec.into(),
+            endpoint: Endpoint {
+                base_url: format!("http://{spec}.invalid/v1"),
+                api_key: None,
+            },
+            model: spec.rsplit(':').next().unwrap().into(),
+            pricing: None,
+            local: false,
+            context_window: None,
+            kind: "openai".into(),
+            reasoning: None,
+        }
+    }
+
+    fn row(id: &str, spec: &str) -> CatalogModel {
+        CatalogModel {
+            id: id.into(),
+            model: model(spec),
+            tier: Tier::Standard,
+            location: Location::Cloud,
+            tags: Vec::new(),
+            named_only: false,
+            cpu_lane: false,
+        }
+    }
+
+    fn aliases() -> BTreeMap<String, Option<String>> {
+        BTreeMap::from([
+            ("princeps".into(), None),
+            ("big".into(), Some("big".into())),
+            ("by_spec".into(), Some("b:other".into())),
+            ("run".into(), Some("run".into())),
+            ("unknown".into(), Some("nowhere".into())),
+        ])
+    }
+
+    #[test]
+    fn an_alias_resolves_to_its_own_row_by_id_or_spec() {
+        let catalog = [row("big", "a:big"), row("other", "b:other")];
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"));
+        assert_eq!(resolved["big"].spec, "a:big");
+        assert_eq!(
+            resolved["b:other"].endpoint.base_url,
+            "http://b:other.invalid/v1"
+        );
+        assert!(
+            !resolved.contains_key("nowhere"),
+            "an unknown id stays pinned"
+        );
+    }
+
+    #[test]
+    fn the_runs_own_model_and_a_headless_run_stay_pinned() {
+        let catalog = [row("run", "r:run"), row("big", "a:big")];
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"));
+        assert!(!resolved.contains_key("run"));
+        assert!(alias_models(&catalog, &aliases(), true, &model("r:run")).is_empty());
     }
 }
