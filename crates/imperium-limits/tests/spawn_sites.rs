@@ -20,6 +20,8 @@ const USER: &str = "the user's own CLI, client or desktop process, not an agent-
 const PROBE: &str = "test-helper binary, run only by tests";
 const TEST_FIXTURE: &str =
     "file compiled only under #[cfg(test)]; builds throwaway git repos for tests";
+const TEST_PROCESS: &str =
+    "file compiled only under #[cfg(test)]; starts a stand-in process for tests";
 const OWN_UNIT: &str = "starts its process in a unit of its own (job, cgroup or poll)";
 const MODELS: &str = "local runtimes: 68/5";
 const ELEVATED: &str = "runs the daemon's own executable under pkexec to install a runtime machine-wide: a one-shot the user approves at the polkit prompt, with no tree to cap";
@@ -51,6 +53,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "crates/imperium-core/src/pr_monitor/tests.rs",
         1,
         TEST_FIXTURE,
+    ),
+    (
+        "crates/imperium-core/src/rpc/caller_key_tests.rs",
+        2,
+        TEST_PROCESS,
     ),
     ("crates/imperium-core/src/review.rs", 3, BUILDS),
     ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
