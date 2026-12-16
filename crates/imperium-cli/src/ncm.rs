@@ -211,6 +211,7 @@ mod tests {
             worktree_dir: worktree_dir.map(str::to_string),
             plugins: Default::default(),
             builtin: false,
+            temporary: false,
         }
     }
 

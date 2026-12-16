@@ -51,6 +51,7 @@ use crate::suggestions::{SuggestTool, Suggestions};
 mod agent_config;
 mod archive;
 mod branch;
+mod caller_keys;
 mod create;
 mod environments;
 mod eval;
@@ -66,6 +67,7 @@ mod meta;
 mod model_awareness;
 mod models;
 mod protect;
+mod release;
 mod services;
 mod session_search;
 mod sessions;
@@ -238,6 +240,14 @@ pub struct DaemonState {
     /// What each session's root agent runs, as clients see it (`SessionSummary.harness`);
     /// absent: the native loop.
     harness_infos: Mutex<HashMap<String, imperium_protocol::methods::HarnessInfo>>,
+    /// The digests of the sessions' caller keys ([`caller_keys`]).
+    caller_keys: caller_keys::CallerKeys,
+    /// The sessions released when idle once their connection is gone ([`release`]).
+    releases: release::Releases,
+    /// Held by the sweep of a temporary environment across its check and delete, and by a
+    /// session start in a temporary environment from the environment's lookup to the session's
+    /// registration, so the two cannot interleave.
+    temporary_lock: Mutex<()>,
     /// What the evaluation sessions recorded, by session id.
     evals: Mutex<HashMap<String, Arc<crate::eval::EvalRun>>>,
     /// Evaluation sessions may be made over loopback TCP, not only on the local socket.
@@ -420,6 +430,9 @@ impl DaemonState {
             sessions: Mutex::new(HashMap::new()),
             placements: Mutex::new(HashMap::new()),
             harness_infos: Mutex::new(HashMap::new()),
+            caller_keys: caller_keys::CallerKeys::default(),
+            releases: release::Releases::default(),
+            temporary_lock: Mutex::new(()),
             evals: Mutex::new(HashMap::new()),
             eval_tcp: std::sync::atomic::AtomicBool::new(false),
             environments,

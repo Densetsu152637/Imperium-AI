@@ -286,8 +286,15 @@ impl DaemonState {
         let (summary, idle) = self.archive_locked(id, now, retired_agent)?;
         // After the working-folders lock is let go: removing a worktree runs git, which must not
         // hold up every other change to the working folders.
+        if idle.is_some() {
+            self.forget_release(id);
+        }
         if let Some(idle) = idle {
             self.clean_worktrees_after_archive(id, idle);
+            // Its last session archived, a temporary environment has served its task.
+            if let Some(environment) = &summary.environment_id {
+                self.sweep_temporary_environment(environment);
+            }
         }
         Ok(summary)
     }
@@ -338,6 +345,7 @@ impl DaemonState {
                 "pinned": summary.pinned,
             })
         });
+        // The rest of the record, the caller key's digest included, is kept for an unarchive.
         meta["archived"] = Value::Bool(true);
         meta["archived_at"] = summary.archived_at.into();
         meta["title"] = summary.title.clone().into();
@@ -572,6 +580,7 @@ impl DaemonState {
         let Some(archived) = self.archived_map().remove(id) else {
             return Err(ArchiveError::NotFound(id.to_string()));
         };
+        self.forget_release(id);
         let path = self.meta_path(id);
         let restore = |state: &Self| {
             state
@@ -589,9 +598,12 @@ impl DaemonState {
                 "status",
                 "status_detail",
                 "pull_request_url",
+                // Someone resuming the session takes it over from the harness that made it.
+                super::release::META_FIELD,
             ] {
                 fields.remove(key);
             }
+            // The caller key's digest is kept: the resume below carries it over.
         }
         if let Err(error) = write_meta(&path, &meta.to_string()) {
             restore(self);

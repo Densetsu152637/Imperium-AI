@@ -173,6 +173,11 @@ impl DaemonState {
                 },
             };
             let (session, events) = created?;
+            // The right of its creator to answer its requests (the caller key's digest), which
+            // the rewritten record would otherwise lose.
+            self.restore_caller_key(session.id(), meta);
+            // Its release when idle, for a creator that is gone.
+            self.restore_release(session.id(), meta);
             // The pull request it was bound to, with its switches and last status. An older
             // record has none.
             if let Some(record) = meta.get("pull_request") {
@@ -309,7 +314,7 @@ impl DaemonState {
         id: &str,
         remove_worktrees: bool,
     ) -> Result<SessionDeleteResult, String> {
-        let _workspaces = self
+        let workspaces = self
             .workspaces_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -351,6 +356,9 @@ impl DaemonState {
         // A pull request it had turned auto-merge on for is not watched any more: off.
         self.pr_monitor().forget(self, id);
         self.forget_eval(id);
+        // So does its creator's right to answer its requests.
+        self.forget_caller_key(id);
+        self.forget_release(id);
         // Files copied into its attachments folder go with it.
         let _ = std::fs::remove_dir_all(crate::attachments::store_dir(self.paths.data_dir(), id));
         let sessions = self.paths.data_dir().join("sessions");
@@ -433,6 +441,12 @@ impl DaemonState {
                 remove_worktrees,
             },
         );
+        // A temporary environment goes with its last session. After the working-folders lock is
+        // let go: a session start takes the temporary-environment lock before that one.
+        drop(workspaces);
+        if let Some(environment) = &placement.environment_id {
+            self.sweep_temporary_environment(environment);
+        }
         Ok(result)
     }
 
@@ -955,6 +969,9 @@ impl DaemonState {
                 fields.remove("deferred_brief");
                 // The pull request belongs to the session it was bound to.
                 fields.remove("pull_request");
+                // So does the right to answer its requests: the creator's caller key.
+                fields.remove(super::caller_keys::META_FIELD);
+                fields.remove(super::release::META_FIELD);
             }
             write_meta(&self.meta_path(&new_id), &meta.to_string())
                 .map_err(|error| error.to_string())?;
