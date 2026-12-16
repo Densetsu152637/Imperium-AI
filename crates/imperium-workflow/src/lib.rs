@@ -12,6 +12,7 @@ pub mod personality;
 mod text;
 pub mod update;
 
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -289,26 +290,8 @@ impl ContextIndex {
         // `MIN_TRIGGER_WORDS` of the row's words). A row sharing only one word is suggested:
         // requiring every such match made a local agent load about twenty files before its
         // first edit.
-        let push = |manifest: &mut LoadManifest, reference: String, reason: String, required| {
-            if manifest
-                .items
-                .iter()
-                .any(|item| item.reference == reference)
-            {
-                return;
-            }
-            let tokens = self
-                .estimate(&reference)
-                .map_or(0, |text| text::tokens(&text));
-            manifest.items.push(Item {
-                reference,
-                reason,
-                required,
-                tokens,
-            });
-        };
         for path in &self.instructions {
-            push(
+            self.push_item(
                 &mut manifest,
                 format!("{PROJECT}:{path}"),
                 "project instructions".into(),
@@ -316,67 +299,111 @@ impl ContextIndex {
             );
         }
         for pack in &self.packs {
-            push(
-                &mut manifest,
-                format!("{}:{}", pack.name, pack.entry),
-                "entry index".into(),
-                true,
-            );
-            // A pack that also ships a CLAUDE.md (usually importing the entry) serves it too.
-            if pack.entry != "CLAUDE.md" && pack.root.join("CLAUDE.md").is_file() {
-                push(
-                    &mut manifest,
-                    format!("{}:CLAUDE.md", pack.name),
-                    "entry file".into(),
-                    true,
-                );
-            }
-            // A role the pack has no files for, other than the root, is a dispatched agent with
-            // a profile (such as `critic`): it gets the leaf's files.
-            let files = match pack.roles.get(role) {
-                Some(files) => Some(files),
-                None if role != ROOT => pack.roles.get("leaf"),
-                None => None,
-            };
-            for path in files.into_iter().flatten() {
-                push(
-                    &mut manifest,
-                    format!("{}:{path}", pack.name),
-                    format!("role: {role}"),
-                    true,
-                );
-            }
-            for candidate in &pack.candidates {
-                let path = candidate.reference.split('#').next().unwrap_or_default();
-                // Role files load only for their own role.
-                if pack.roles.values().flatten().any(|file| file == path) {
-                    continue;
-                }
-                // What only the root's index offers, or what is marked for the root, is not
-                // offered to another role.
-                if role != ROOT && candidate.root_only {
-                    continue;
-                }
-                let shared = text::overlap(&wanted, &candidate.terms);
-                if shared > 0 {
-                    let reference = if candidate.reference.starts_with("skill:") {
-                        candidate.reference.clone()
-                    } else {
-                        format!("{}:{}", pack.name, candidate.reference)
-                    };
-                    push(
-                        &mut manifest,
-                        reference,
-                        format!("matches: {}", candidate.label),
-                        // A trigger the task names (two of its words, or all of a short
-                        // label's) is required; one shared word only suggests the file.
-                        shared >= MIN_TRIGGER_WORDS || shared >= candidate.terms.len(),
-                    );
-                }
-            }
+            self.push_pack_files(&mut manifest, pack, role);
+            self.push_candidates(&mut manifest, pack, role, &wanted);
         }
         manifest.documentation = docs::pointers(&self.docs, request, &wanted, MAX_POINTERS);
         manifest
+    }
+
+    /// Adds `reference` to `manifest` unless it is already there, with its token estimate.
+    fn push_item(
+        &self,
+        manifest: &mut LoadManifest,
+        reference: String,
+        reason: String,
+        required: bool,
+    ) {
+        if manifest
+            .items
+            .iter()
+            .any(|item| item.reference == reference)
+        {
+            return;
+        }
+        let tokens = self
+            .estimate(&reference)
+            .map_or(0, |text| text::tokens(&text));
+        manifest.items.push(Item {
+            reference,
+            reason,
+            required,
+            tokens,
+        });
+    }
+
+    /// Adds what `pack` always serves a `role`: its entry index, the CLAUDE.md beside it, and
+    /// the files of the role.
+    fn push_pack_files(&self, manifest: &mut LoadManifest, pack: &Pack, role: &str) {
+        self.push_item(
+            manifest,
+            format!("{}:{}", pack.name, pack.entry),
+            "entry index".into(),
+            true,
+        );
+        // A pack that also ships a CLAUDE.md (usually importing the entry) serves it too.
+        if pack.entry != "CLAUDE.md" && pack.root.join("CLAUDE.md").is_file() {
+            self.push_item(
+                manifest,
+                format!("{}:CLAUDE.md", pack.name),
+                "entry file".into(),
+                true,
+            );
+        }
+        // A role the pack has no files for, other than the root, is a dispatched agent with
+        // a profile (such as `critic`): it gets the leaf's files.
+        let files = match pack.roles.get(role) {
+            Some(files) => Some(files),
+            None if role != ROOT => pack.roles.get("leaf"),
+            None => None,
+        };
+        for path in files.into_iter().flatten() {
+            self.push_item(
+                manifest,
+                format!("{}:{path}", pack.name),
+                format!("role: {role}"),
+                true,
+            );
+        }
+    }
+
+    /// Adds the index rows of `pack` the request shares words with, required when it names the
+    /// row outright.
+    fn push_candidates(
+        &self,
+        manifest: &mut LoadManifest,
+        pack: &Pack,
+        role: &str,
+        wanted: &BTreeSet<String>,
+    ) {
+        for candidate in &pack.candidates {
+            let path = candidate.reference.split('#').next().unwrap_or_default();
+            // Role files load only for their own role.
+            if pack.roles.values().flatten().any(|file| file == path) {
+                continue;
+            }
+            // What only the root's index offers, or what is marked for the root, is not
+            // offered to another role.
+            if role != ROOT && candidate.root_only {
+                continue;
+            }
+            let shared = text::overlap(wanted, &candidate.terms);
+            if shared > 0 {
+                let reference = if candidate.reference.starts_with("skill:") {
+                    candidate.reference.clone()
+                } else {
+                    format!("{}:{}", pack.name, candidate.reference)
+                };
+                self.push_item(
+                    manifest,
+                    reference,
+                    format!("matches: {}", candidate.label),
+                    // A trigger the task names (two of its words, or all of a short
+                    // label's) is required; one shared word only suggests the file.
+                    shared >= MIN_TRIGGER_WORDS || shared >= candidate.terms.len(),
+                );
+            }
+        }
     }
 
     /// The folder instruction files are read in when the agent explores: the project's.

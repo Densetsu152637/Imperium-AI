@@ -1,5 +1,5 @@
 // The app's own commands for the palette: actions, sessions, environments, models, panels, and
-// settings sections. App.tsx registers them with its current state and the handlers it already
+// settings sections. The root (app/wiring/) registers them with its current state and the handlers it already
 // uses for the same things, so the palette adds no second way of doing anything.
 
 import {

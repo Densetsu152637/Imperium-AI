@@ -538,7 +538,7 @@ and the last third kept past it), a traceback of at most 2,000 characters when t
 failed, and a summary line ("(12 tool calls: read_file ×10, grep ×2; 1 failed: grep, #7)") go back
 to the model. `eval` and `exec` are refused before the program starts.
 
-**Every call is a real call.** The driver (`agent/script.rs`) builds each call of the program
+**Every call is a real call.** The driver (`agent/script/run.rs`) builds each call of the program
 into an ordinary tool call with the id `<program call id>:<n>` and runs it through the same path
 as a direct call, so the fork, launcher, named-agent, profile and universe refusals, `tool.before`
 and `tool.after` hooks (a hook on `run_script` gates the program as a whole; the calls it makes
@@ -679,6 +679,60 @@ tool list (the intersection with the delegator's tools, never more) and on the f
 every call still meets the permission rules, the safety floor and the agent's profile. The root's
 prompt lists only names and one-line descriptions. Format, precedence, trust and the model rule:
 [06](06-extensibility.md#named-agents-implemented).
+
+### Escalation takeover (implemented: the mechanism)
+
+**Escalation is a takeover, not a model upgrade** (it is not `routing.escalation_attempts`, which
+retries a failed subagent on a stronger model). When one subagent task keeps being rejected, a
+harness profile the user bound resumes *that task* from where it stands: the same conversation,
+the same model, and tools, permission mode, budget and location that are the task's own, narrowed
+by the profile and never widened. It happens at most once per task. The user's opt-in is the
+binding; the engine supplies the mechanism (Princeps plan D6, stage 5; the workflow built on it
+is the Consul escalation workflow, whose content is the harnesses', not the engine's).
+
+- **Nothing is bound by default.** With no `[escalation]` profile the ledger records nothing, no
+  event exists and the engine behaves as it did.
+- **The binding** is `escalation.profile` (a name from the user's own agent files or the built-in
+  profiles, never a project's or a plugin's), `escalation.kinds` (default `critic_rejected`) and
+  `escalation.threshold` (default 2), read only from the user's own `config.toml`: the app
+  settings file, an environment variable, a project's files and an environment's config are
+  ignored with a notice. Changing a key asks a person in every permission mode (the safety floor
+  asks about an agent's `imperium config set|unset escalation.*` every time and never sticky),
+  and `config.set` refuses an agent's command, a mod's page and a paired phone. The daemon reads
+  it when it starts, like the rest of the configuration.
+- **Rejections** are counted per subagent task within one root turn, one `agent_rejected` event
+  each (`task_id`, `kind`, `count`, `threshold`, protocol 0.108), and only for the kinds the
+  user listed. `approval_declined`: a person declined an approval the task asked for (an approval that timed
+  out, such as a program's time for approvals running out, is not a decline).
+  `tool_failed`: a tool of the task ran and returned an error status; a call that never ran (a
+  rule, the profile, a hook or bad arguments refused it) and a command's exit code (a failing
+  test run, `grep` finding nothing) are not rejections. `critic_rejected`: a critic the engine
+  started for that task refused its result: `spawn_agent` with `role: "critic"` and
+  `critiques: <task id>` ties the critic to the task, and the verdict is read from the critic's
+  structured result (a goal with `pass: false`), never from prose, a tool result, a file or
+  another agent's report. A task's count restarts at each root turn; a task spawned again with
+  the same brief is a new task here (the ledger is keyed on the task id).
+- **The hook.** At the threshold the engine calls an `EscalationHook` once with the task's state
+  (the kinds counted, its tools, its permission mode, whether its model is local). It returns
+  nothing (the task continues) or a `Takeover { profile, brief }`; that names nothing a takeover
+  could widen, and a profile that is not one of the user's own or a built-in one is refused with
+  a notice. The default hook, used when the user bound a profile, always takes over as that
+  profile, with a brief of structured fields only (task, profile and counted kinds) and the
+  profile's own instructions as a labelled block.
+- **The takeover.** A running task stops at its next step and the takeover continues it as the
+  next turn; a task that had finished is resumed (detached: its events and report reach the
+  clients, and `await_tasks` does not wait for it). Its tools are narrowed to the profile's list
+  (the intersection, never more), kept with the task so a later resume has the same. Rejections
+  of a task that was taken over never count again.
+- **Not in this stage** (the Consul escalation plan's nodes): the takeover runs the task natively
+  with the profile's tool list and instructions, not under the profile's Ratio harness (worker
+  harnesses as subagents are RH-6); the independent critic of the takeover's result, the caps
+  (per turn, per session, a token cap), the hand-back and question cards, a stable task lineage
+  across a respawn with the same brief, journal replay of counts, the headless `escalation`
+  JSON and the client views. Also deferred: the binding to a user-pinned policy pack (N3); the
+  profile is bound by name only. The once-per-task flag is in memory only, so a daemon restart or
+  a resumed session can take the same task over again (N2 owns persistence). `spawn_agent` offers
+  its `critiques` argument only while escalation is bound.
 
 ### Knowledge agents (implemented)
 
@@ -1495,7 +1549,8 @@ journal as Markdown or JSON, running or archived (`session.export`,
 ## Ratio harness selection (implemented)
 
 RatioHost stage 4. What a session's root agent runs is chosen by the user only, needs
-`ratio.enabled` in the user's own configuration, and is pinned when chosen:
+`ratio.enabled` (on by default; `enabled = false` in the user's own configuration refuses every
+harness), and is pinned when chosen:
 
 - **Names.** `native`; a **harness profile** (a bare name matching one of your
   `<config>/agents/` files with a `harness` field, else a built-in profile named after a package
@@ -1739,7 +1794,7 @@ loop, whatever the root agent runs.
   such a file is refused. `harness` cannot be combined with `single_call` or `knowledge`.
 - **What may be named.** The daemon's registry decides before anything starts, and a refusal is
   the `spawn_agent` call's error ([06](06-extensibility.md#named-agents-implemented)):
-  `ratio.enabled` must be on; a model names only a package `harness.offered` lists (`std:*` by
+  `ratio.enabled` must be on (it is by default); a model names only a package `harness.offered` lists (`std:*` by
   default), never a file; the user's own agent file and a built-in profile name any package; a
   project's, a plugin's or a workflow pack's agent file names only an offered package, and its
   `harness_settings` are ignored with a notice. `plugin:` and `project:` packages are refused
@@ -1850,7 +1905,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
-| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
+| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused when your own config sets `ratio.enabled = false` (on by default; an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |

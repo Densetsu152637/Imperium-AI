@@ -13,7 +13,11 @@ use imperium_protocol::discovery::{DaemonEndpoint, RemoteRecord};
 use imperium_protocol::methods::{LeaseKind, Peer};
 
 use super::{endpoint_file, write_private_with};
-use crate::{BUILD_VERSION, Client, LeaseRequest, lease_label, open_secrets};
+use crate::cli::BUILD_VERSION;
+use crate::commands::secret::open_secrets;
+use crate::rpc::lease_label;
+use imperium_cli::client::Client;
+use imperium_cli::client::launch::LeaseRequest;
 
 /// The longest remote name `add` takes.
 const MAX_NAME_LEN: usize = 48;
@@ -275,7 +279,7 @@ pub fn add(name: &str, url: &str, pin: Option<&str>) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
     let secret = token_secret(name)?;
     // Before the token is read: on a server whose secrets are Docker secrets nothing is stored.
-    crate::refuse_on_read_only_store(&secret)?;
+    crate::commands::secret::refuse_on_read_only_store(&secret)?;
     let token = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Remote token for {name}: "))
             .context("could not read the token")?
@@ -286,7 +290,7 @@ pub fn add(name: &str, url: &str, pin: Option<&str>) -> anyhow::Result<()> {
             .context("could not read the token from standard input")?;
         token.trim_end_matches(['\r', '\n']).to_string()
     };
-    let secrets = crate::open_secrets()?;
+    let secrets = open_secrets()?;
     let record = add_with(&paths, &secrets, name, url, pin, &token)?;
     println!("added the remote {name}: {}", record.endpoint.url);
     match &record.pin {
@@ -296,7 +300,7 @@ pub fn add(name: &str, url: &str, pin: Option<&str>) -> anyhow::Result<()> {
         ),
     }
     println!("use `imperium --remote {name} ...`");
-    crate::warn_if_weaker(&secrets);
+    crate::commands::secret::warn_if_weaker(&secrets);
     Ok(())
 }
 
@@ -316,7 +320,7 @@ pub fn list() -> anyhow::Result<()> {
 /// `imperium remote remove`.
 pub fn remove(name: &str) -> anyhow::Result<()> {
     let paths = Paths::from_env()?;
-    remove_with(&paths, &crate::open_secrets()?, name)?;
+    remove_with(&paths, &open_secrets()?, name)?;
     println!("removed the remote {name}");
     Ok(())
 }

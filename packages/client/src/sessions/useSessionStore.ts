@@ -1,5 +1,5 @@
 // The sessions the window knows, which one is open, and what the main panel shows in its place
-// (a subagent's log, a comparison). The daemon connection fills the sessions in (App.tsx).
+// (a subagent's log, a comparison). The daemon connection fills the sessions in (the desktop's app/connection/).
 
 import { useMemo, useRef, useState } from "react";
 
