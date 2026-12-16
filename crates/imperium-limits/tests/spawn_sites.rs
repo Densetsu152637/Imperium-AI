@@ -34,6 +34,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-cli/src/pack.rs", 1, USER),
     ("crates/imperium-cli/src/remote.rs", 3, USER),
     ("crates/imperium-client/src/launch.rs", 3, USER),
+    (
+        "crates/imperium-core/src/autofix/git_fixture.rs",
+        3,
+        TEST_FIXTURE,
+    ),
     ("crates/imperium-core/src/checkpoints.rs", 1, BUILDS),
     ("crates/imperium-core/src/cloud/mod.rs", 4, ONE_SHOT),
     ("crates/imperium-core/src/extension_install.rs", 1, BUILDS),
