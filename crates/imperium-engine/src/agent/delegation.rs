@@ -789,23 +789,17 @@ impl Agent {
     /// model; for a local one the window its launch settings plan (no slot is taken and nothing
     /// is loaded); a hosted model without a table value is asked; else a conservative default.
     pub(super) async fn window(&self) -> u64 {
-        let table = self.model.context_window;
-        let reported = if self.model.local {
-            self.local_models()
-                .and_then(|local| local.planned_context(&self.model.model))
-        } else if table.is_none() {
-            // A hosted endpoint holds no lease, so asking it takes nothing from a call.
-            match self
-                .client_for(&self.model, &self.holder(), None, false)
-                .await
-            {
-                Ok((client, _)) => self.shared.tokens.server_window(client.as_ref()).await,
+        let runtime = &self.shared.runtime;
+        // A hosted endpoint holds no lease, so asking it takes nothing from a call.
+        let hosted = if !self.model.local && self.model.context_window.is_none() {
+            match runtime.endpoint_client(&self.model) {
+                Ok(client) => self.shared.tokens.server_window(client.as_ref()).await,
                 Err(_) => None,
             }
         } else {
             None
         };
-        effective_window(table, self.model.local, reported)
+        runtime.window(&self.model, hosted)
     }
 
     /// Keeps an input that would fill the window out of the conversation: past the threshold

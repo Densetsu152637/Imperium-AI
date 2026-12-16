@@ -22,6 +22,20 @@ impl Connection {
                     }
                 })
             }
+            // A request to widen an environment is decided by the user's rules and, failing
+            // those, their answer; the caller (the MCP server) cannot answer it itself.
+            EnvironmentRequestFolder::NAME => {
+                call_later::<EnvironmentRequestFolder, _>(c.params.take(), c.later, |params| {
+                    let state = Arc::clone(&self.state);
+                    async move { crate::environment_access::request_folder(&state, params).await }
+                })
+            }
+            EnvironmentRequestMemory::NAME => {
+                call_later::<EnvironmentRequestMemory, _>(c.params.take(), c.later, |params| {
+                    let state = Arc::clone(&self.state);
+                    async move { crate::environment_access::request_memory(&state, params).await }
+                })
+            }
             method if method.starts_with("environments.") => {
                 self.environment_call(method, c.params.take())
             }

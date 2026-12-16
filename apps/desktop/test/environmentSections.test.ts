@@ -202,7 +202,7 @@ test("the worktree folder override is labelled as one, inherits Settings → Wor
 });
 
 test("the three worktree controls have distinct labels that say what each does", () => {
-  const registry = readFileSync(new URL("../../../crates/imperium-config/src/registry.rs", import.meta.url), "utf8");
+  const registry = readFileSync(new URL("../../../crates/imperium-config/src/registry/table.rs", import.meta.url), "utf8");
   const mode = /choice\("worktrees\.mode", "([^"]+)"/.exec(registry)?.[1];
   assert.ok(mode && /new sessions/.test(mode), mode);
   assert.equal(WORKTREE_LABELS.newSession, "Start in a new worktree");
