@@ -8,6 +8,7 @@ import { applySettings, loadSettings, type AppSettings } from "../settings/setti
 import { splashDone } from "../shared/boot";
 import { subscribeDoc } from "../shared/store";
 import { useLaunchFocus } from "../shared/useWindows";
+import { watchBackdrop } from "./backdrop/prerender";
 
 /** What a detached window copies from the main window's layout. */
 export type SelectionFollower = {
@@ -31,6 +32,8 @@ export function useWindowLifecycle(
   useEffect(() => splashDone(), []);
   // Keys such as Ctrl+, and Ctrl+K only reach the window once the document has focus.
   useLaunchFocus(appRoot);
+  // The backdrop's gradients are drawn once into a picture, which is cheap to repaint (backdrop/prerender.ts).
+  useEffect(() => (appRoot.current ? watchBackdrop(appRoot.current) : undefined), [appRoot]);
 
   // Settings changed in another window apply here too.
   useEffect(() => subscribeDoc("settings", () => setSettings(loadSettings())), [setSettings]);

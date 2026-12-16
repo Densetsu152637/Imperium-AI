@@ -13,15 +13,20 @@ and behaves is [07, Desktop interface](07-desktop-ui.md), the phone is
 
 ## Status and sources
 
-The chosen direction is **in-app glass**: the app paints its own navy backdrop, panes are
-translucent tints over it, and only floating surfaces blur what is behind them. It was decided in
-the UI touch-up plan (Imperium-Research, `docs/imperium-ai/plans/ui-touchup.md`, revision 3, signed
-off by the owner on 2026-12-13) and drawn in its mock-ups (`ui-touchup/` beside the plan). The
-plan lands in stages UIX/0 to UIX/8.
+The chosen direction is **glass in two layers**. In the app, it paints its own backdrop in the
+theme's palette, panes are translucent tints over it, and only floating surfaces blur what is
+behind them: this was decided in the UI touch-up plan (Imperium-Research,
+`docs/imperium-ai/plans/ui-touchup.md`, revision 3, signed off by the owner on 2026-12-13) and
+drawn in its mock-ups (`ui-touchup/` beside the plan). Under it, where the operating system has
+one, the window itself is a native translucent material (Acrylic or Mica on Windows 11;
+vibrancy on macOS), so the blurred desktop shows through the backdrop's ground: the owner approved
+this native layer on 2026-12-15, after seeing in-app glass alone. Everywhere else, and whenever
+transparency is reduced, the window is solid. The plan lands in stages UIX/0 to UIX/8.
 
 This document is written for the tree after UIX/1 (the navy tokens and `glass.css`) and PH/2 (the
 phone shell, `apps/phone`) have merged. **The token source of truth is
-`packages/ui/src/styles/tokens.css`, and the list of glass surfaces is
+`packages/ui/src/styles/tokens.css` (the ordered list of its parts in `styles/tokens/`: `base`,
+`palettes-dark`, `palettes-light`, `transparency`, `accents-dark` and `accents-light`), and the list of glass surfaces is
 `packages/ui/src/styles/glass.css`.** Values are quoted here so a rule can be read on its own;
 when a file and this document disagree, the file wins and this document is corrected in the same
 pull request.
@@ -122,11 +127,53 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
 `apps/desktop/e2e/transparency.ts`), so a selector added there is checked without another edit.
 
 - **Text never sits directly on the backdrop.** `[P D3]`
+- **The backdrop is one picture, not a gradient stack.** The desktop draws `--backdrop` once and
+  paints the result, because WebKit redraws every gradient layer whenever a pane over it
+  repaints; the stylesheet's gradients are the fallback. `[07 Theming]` `[C apps/desktop/src/app/backdrop]`
+- **Glass reads as glass.** The backdrop's lights are seen through tiers 0 to 2: a pane tint
+  that composites to its opaque partner everywhere is not glass. The tints are thin (by default
+  dark: 52, 49 and 60 %; light: 56, 54 and 63 %; at the glass slider's end 40, 36 and 50 %, and
+  45, 43 and 54 %) over a ground with strong lights and soft shapes (two rings and a beam, in the
+  lights' own colours), and the backdrop puts a light and bare ground behind every pane, the
+  session column included. This holds in every
+  palette of both themes. The floor on how thin is the contrast table, never taste. Glass and
+  reduced transparency must be told apart at a glance in a screenshot: measured, each pane's grey
+  level (5th to 95th percentile) spreads by at least 8 levels in glass and by none in reduced.
+  `[new]` (proposed after owner feedback, 2026-12-15; awaits owner sign-off)
+- **A raised surface is lighter than its pane at every point of the backdrop.** Tier 2 over
+  tier 1 is asserted at both ends of the backdrop in `tokenContrast.test.ts`. `[P D3]`
 - **Nothing scrolls under tiers 0 to 2.** A raised surface scrolls with its pane. The composer is
   docked: the transcript's scroll area ends at the composer's top edge with a 24 px fade mask,
   and its bottom padding is at least the mask height. `[P D3, Q13]` `[M chat-composer.html]`
 - **Only tier 3 blurs**, and only tier 3 may have arbitrary content behind it, so it is
-  near-opaque (95 % dark, 94 % light). `[P D3]`
+  near-opaque (92 % by default, never under 90 %). `[P D3]`
+- **The desktop is arbitrary content too.** Under native glass the backdrop's ground lets some
+  of the desktop through, so every tier is proved readable over a pure white and a pure black
+  desktop, in every palette, at the corners and midpoints of both sliders, **up to the window
+  slider's safe limit** (15 % of the ground given up; `WINDOW_SAFE_LIMIT`). The default is inside
+  it. `[new]` (owner decision, 2026-12-15) `[C apps/desktop/src/settings/glass.ts]`
+- **The one exception to the contrast floors: window transparency past the safe limit.** The
+  owner allows the window slider to go on to 100 %, where none of the ground is left, as the
+  user's own choice (decided 2026-12-15, "allow below AA at the top"). It applies to this slider
+  only, and only on these terms:
+  - the safe limit is marked on the slider, and while the value is past it Settings shows, in
+    words with an icon, that some text may be hard to read over bright or busy desktops;
+  - body text is still held: past the limit tiers 0 to 2 keep a floor of opacity that rises to
+    70 %, so `--text` stays at 4.5:1 and secondary text at 3:1 on every pane, card and floating
+    surface over a white or a black desktop (`tokenContrast.test.ts` asserts both);
+  - nothing else is promised there: secondary text may be under 4.5:1, and accent-coloured text,
+    status colours, state layers and control edges are not checked;
+  - reduced transparency still makes the window solid, whatever the slider says;
+  - no other control may trade contrast for looks on the strength of this. `[new]` (owner
+    decision, 2026-12-15) `[C apps/desktop/test/tokenContrast.test.ts]`
+- **Two sliders, independent up to the safe limit.** *Window transparency* is how much of the backdrop's ground is
+  given up to the desktop; at 0 the native effect is off and the window is solid. *Glass
+  transparency* is how thin the panes are over the backdrop; at 0 they are opaque, and its end
+  is the most that stays readable. Up to the safe limit neither touches the other; past it the
+  panes' floor may hold them thicker than the glass slider asks. Reduced transparency makes both
+  solid. They reach the stylesheet as two
+  fractions, `--window-t` and `--glass-t`, which `tokens.css` turns into `--backing-alpha` and
+  the tiers' alphas: a component never reads a slider. `[new]` (owner decision, 2026-12-15)
 - **Scrolling code blocks, diffs and tables** use opaque `--code-bg` or tier 0, never their own
   blur or their own translucent tint. `[P D3]`
 - **Feature CSS never writes `backdrop-filter` or a `--glass-*` token.** A feature gets its tier
@@ -135,8 +182,9 @@ token. The transparency check reads its selectors from that file (`APP_GLASS` in
   list in `glass.css`, with its tier named in the pull request; it is never given glass from its
   own stylesheet. `[P D2, goal 3]` `[C packages/ui/src/styles/glass.css]`
 - **Opaque tokens stay opaque.** `--bg`, `--surface`, `--surface-raised`, `--surface-sunken` and
-  `--surface-overlay` are opaque colours and stay the contract for mods, the loading screen, the
-  native window and `color-mix`. Never make one translucent. `[P D2]`
+  `--surface-overlay` are opaque colours and stay the contract for mods, the loading screen, a
+  solid window and `color-mix`. Never make one translucent. Native glass does not change them:
+  it thins the backdrop's ground (`--backing-alpha`), which is not one of them. `[P D2]`
 - **Shadows** only on tiers 2 and 3, from `--elev-1` to `--elev-3` in the surface's own
   stylesheet (`glass.css` sets none). A pane has an edge (`--glass-edge`), not a drop shadow.
   `[P D5]`
@@ -160,18 +208,19 @@ with text that the transcript scrolls under.
   `--opacity-faint`, `--opacity-disabled` and `--opacity-rest` for the three allowed opacities.
   `[07 Theming]` `[P D4, X12]`
 - **Contrast floors.** Text and secondary text 4.5:1; focus rings, control edges and meaningful
-  icons 3:1. They hold in dark, light and reduced transparency, for every accent, on every opaque
+  icons 3:1 (one owner-approved exception: window transparency past its safe limit, under
+  [surfaces and elevation](#surfaces-and-elevation)). They hold in dark, light and reduced transparency, in every palette, for every accent, on every opaque
   surface and on the worst-case composite of every glass tier, including a row that is selected,
   hovered or pressed. `tokenContrast.test.ts` computes them; a new token or a new surface pairing
   is added to that test in the same pull request. The margins are thin by design, so do not spend
-  them: with the white accent the lowest text ratio is 4.97 (subtle text on a selected, pressed
-  row), and accent-coloured text on a selected layer is as low as 4.58 (orange, dark) and 4.60
-  (lime, light). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
+  them: over every palette, both sliders and both desktops, with the white accent the lowest
+  text ratio is 4.64 (subtle text on a selected, pressed row, Mint), and accent-coloured text on
+  a selected layer is as low as 4.51 (blue, Navy with solid panes) and 4.54 (teal, Peach). The test also holds `--danger`, `--ok` and `--warn` to 4.5:1 as text on their own
   `-soft` fills, and the weakest text colour at `--opacity-rest` to 3:1, which is what a resting
   mark needs; `--opacity-disabled` and `--opacity-faint` are for things that need not be read.
   `[P goal 2]`
   `[C apps/desktop/test/tokenContrast.test.ts]`
-- **The accent is white by default** (navy in light), with twelve other accents selectable, so
+- **The accent is white by default** (in light, the palette's deepest ink), with twelve other accents selectable, so
   the accent cannot carry meaning by hue. `[P D4]`
   - A link is `--link`, never the accent.
   - A selected row is the accent wash (`--accent-soft`) **and** a 2 px accent bar **and** medium
@@ -327,15 +376,31 @@ Also:
 | Token | Value | Use |
 | --- | --- | --- |
 | `--dur-fast` | 120 ms | hover, press, colour, tooltips, scrims |
-| `--dur-base` | 200 ms | menus, popovers, sheets, folding |
-| `--dur-slow` | 300 ms | dialogs |
-| `--ease-standard` | | state and position changes |
-| `--ease-enter` | emphasized decelerate | dialogs and sheets entering |
-| `--ease-exit` | | anything leaving |
+| `--dur-base` | 200 ms | menus, popovers, sheets entering, an unfolded panel's body, a row or message arriving, a change of view (the cross-fade), a dialog or sheet leaving |
+| `--dur-slow` | 300 ms | dialogs entering |
+| `--ease-standard` | | state and position changes; the cross-fade of a change of view, a dialog or sheet leaving included |
+| `--ease-enter` | emphasized decelerate | dialogs, sheets, toasts, rows and messages entering |
+| `--ease-exit` | | an element's own exit transition (none today: what leaves, leaves through the cross-fade or at once) |
 
 - Things enter and leave with a transition. Exit uses `@starting-style` and
   `transition-behavior: allow-discrete` as progressive enhancement: where unsupported the element
   simply disappears, and a component is never kept mounted just to animate out. `[P X8]`
+- **A change of view cross-fades.** Choosing another session, a dialog's page, a tab, and
+  closing a dialog or sheet (Esc, its close button or its scrim) go through `viewTransition`
+  (`@imperium/ui`), which uses the View Transitions API: the old picture fades into the new one
+  over `--dur-base`. A feature that swaps a whole view calls it; it never writes its own
+  cross-fade, never names a `view-transition-name` (a named part paints above a dialog that is
+  fading out) and never calls it from a timer or a stream, only from the user's own action.
+  Under reduced motion it starts no transition. `[new]` (proposed after owner feedback,
+  2026-12-15; awaits owner sign-off) `[C packages/ui/src/motion.ts]`
+- **Only a swap that keeps its layout cross-fades.** Where content moves (folding a panel, a
+  reorder, a resize) the two pictures would show it twice, so it is never routed through
+  `viewTransition`: the content moves at once and what appeared animates by itself (an unfolded
+  panel's body fades in). `[new]` (review finding, 2026-12-15; awaits owner sign-off)
+- **Entering uses `--ease-enter`, a state change `--ease-standard`.** A transcript entry, a
+  queued message and a toast rise in. A row fades in only when it joins a list that is already
+  showing (`useJoined`): the rows a list starts with, and those of a list that mounts again,
+  appear at once. `[new]` (awaits owner sign-off)
 - Animate `opacity` and `transform` only. Never animate a blur radius, the size of a blurred
   surface, or a layout property on a list that can be long. `[new]` (from the blur budget)
 - Motion explains a change (where a sheet came from); it never delays input. No animation longer
@@ -349,7 +414,8 @@ Also:
   colours always reduce): every element computes `backdrop-filter: none`; the tints `--glass-0`
   to `--glass-3` become opaque surfaces (`--surface`, `--surface-raised`, `--surface-overlay`),
   `--backdrop` is flat `--bg`, `--glass-edge` becomes `--border-strong`, the blur is `0px` and
-  the shine draws nothing. Layout does not move: gutters and radii stay. Components never branch
+  the shine draws nothing. Both transparency sliders are then 0 whatever was chosen, the
+  window's native effect is turned off and the window is solid. Layout does not move: gutters and radii stay. Components never branch
   on the mode; they use the tokens. `[P goal 3, Reduced transparency]`
   `[C packages/ui/src/styles/tokens.css]`
 
@@ -457,19 +523,33 @@ tagged; the 2.2 floor itself is `[new]` (the plan says WCAG AA, and its checks r
 ## Theming
 
 - **Themes are token sets** keyed on root attributes: `data-theme` (`dark`, `light`; *System*
-  follows the OS), `data-accent` (thirteen accents), `data-transparency`,
+  follows the OS), `data-dark` and `data-light` (each theme's palette; both are always set),
+  `data-accent` (thirteen accents), `data-transparency`,
   plus UI scale, density and the prose and code scales. A component never reads the theme in
   script to choose a colour and never branches on a mode. `[07 Theming]` `[P D2]`
 - **Every UI change is checked in dark, light and reduced transparency**, at 1440 × 900,
   1024 × 700 and 560 × 800. `[P Usability journeys]` `[C apps/desktop/e2e/matrix.ts]`
 - **Light is a first-class theme**, not an inversion: it has its own values for every token and
   its own contrast table. A colour that only works in dark is a defect. `[P Design tokens]`
+- **A palette is one token set.** It replaces the surfaces, the backdrop and its glows, the glass
+  tints, the link and (in light) the inks, and nothing else; it is never a second stylesheet or a
+  branch in a component. A new palette is added to its theme's part of the token stylesheet
+  (`tokens/palettes-dark.css` under `:where([data-dark="…"])`, or `tokens/palettes-light.css`
+  under `:where([data-light="…"])`, with the ink its white accent inverts to in
+  `tokens/accents-light.css`), to `settings/palettes.ts`, `boot.css`, `boot.js` and `main.rs`;
+  the contrast test then runs on it without another edit, and `boot.test.ts` fails until the
+  copies agree. `[new]` (owner request, 2026-12-15) `[C apps/desktop/src/settings/palettes.ts]`
 - **A new token** is added in the token file with a dark value, a light value and, if it is
   translucent, a reduced-transparency value; with a comment naming its role; and with its
   contrast pairings in `tokenContrast.test.ts`. `[P D2, UIX/1]`
-- **No white flash.** The theme is applied before first paint; the loading screen, `boot.ts`,
-  `main.rs` and `tauri.conf.json` repeat `--bg` and are held together by `boot.test.ts`. A change
-  to `--bg` changes all of them. `[07 Loading screen and no white flash]`
+- **No white flash, and no bare glass.** The theme, its palette and both sliders are applied
+  before first paint; the loading screen (`boot.css`, `boot.js`), `palettes.ts`, `main.rs` and
+  `tauri.conf.json` repeat each palette's `--bg` and are held together by `boot.test.ts`. A
+  change to a `--bg` changes all of them. The window always opens solid, in that `--bg`, and
+  becomes native glass only when the page has painted and asks for it, so the desktop is never
+  seen through an unpainted window. `tauri.conf.json` gives the window no colour of its own: a
+  build-time colour is repainted under a transparent window on every redraw and would tint the
+  glass. `[07 Loading screen and no white flash]`
 - **Mod frames** are built with opaque token values and the resolved `color-scheme`. `[P D2]`
   `[07 Theming]`
 
@@ -590,7 +670,7 @@ From the diff:
     (600 px, the column minimums).
 14. New interface strings: sentence case, British spelling, the agreed names, verb buttons, no
     internal identifiers.
-15. `tokens.css` changes to `--bg` also change `boot.css`, `boot.ts`, `main.rs` and
+15. `tokens.css` changes to `--bg` also change `boot.css`, `settings/palettes.ts`, `main.rs` and
     `tauri.conf.json`; the mod token names are untouched.
 16. The owning document (07, 15 or 06) is updated in the same pull request.
 
@@ -629,7 +709,7 @@ stage; new work follows the rule above, not today's behaviour.
 | Area | Today | Rule here | Closes in |
 | --- | --- | --- | --- |
 | Shapes | the button variants, chips, icon buttons, the segmented control and the meter are pills; surfaces a later stage restyles keep their old shapes | pills; the radius table | UIX/3 to UIX/6 (each surface) |
-| Exit transitions | things leave without a transition: the shared components unmount when they close, and the Motion rule above does not keep them mounted to animate out ([07](07-desktop-ui.md#theming), Motion); until the owner decides, a component leaves at once | enter and exit | owner question (a presence mechanism, or dropping exit transitions) |
+| Exit transitions | a dialog or sheet closed with Esc, its close button or its scrim fades out through a view transition; a menu, tooltip, toast, or a dialog closed by its own footer button still leaves at once ([07](07-desktop-ui.md#theming), Motion) | enter and exit | owner question (route every close through `viewTransition`, or leave the small ones abrupt) |
 | Hover-revealed controls | a panel's ⋯ menu and a `.row-more` button rest at `--opacity-rest`; row ⋯ buttons in the rails and panels still use their own hover-only rules | rests at `--opacity-rest` | UIX/3 to UIX/5 (adopt `.row-more`) |
 | Touch | the shared rules and the panel menu are keyed on `(pointer: coarse)`; `sidebar.css`, `models.css` and `panels.css` still key always-visible tools on `(hover: none)` | `(pointer: coarse)` | UIX/3, UIX/5 |
 | Native dialogs and titles | no `window.alert` / `window.confirm` (`test/nativeUi.test.ts`); `title` attributes remain in the views listed in `apps/desktop/test/nativeTitles.known.json`, which may only shrink | none | UIX/3 to UIX/8, per that file |
@@ -640,7 +720,7 @@ stage; new work follows the rule above, not today's behaviour.
 | Composer | a footer row of up to nine controls; a second composer for new sessions; a drawer (`.session-drawer`) between transcript and composer | one docked composer bar with chips; popovers | UIX/4 |
 | Pane gutters | `--pane-gap` exists; the shell does not lay panes out with it yet | 8 px gutters | UIX/3 |
 | Selected rows | the dialog navigation (Settings, the model and environment windows) draws wash, bar and weight with the selected layers; the rails' selected rows are the wash alone and keep it when hovered (`sidebar.css`) | wash, bar and weight; the selected layers replace the wash | UIX/3 (rails) |
-| Tokens defined but unused | `--code-bg`, `--glass-shine`, `--radius-xl` and `--ease-enter` are defined and read by no stylesheet; code blocks still paint `--surface-sunken` | each used as the rules above say | UIX/2 to UIX/4 |
+| Tokens defined but unused | `--glass-shine` and `--radius-xl` are defined and read by no stylesheet; `--code-bg` is read only by the approval card's command well, and code blocks still paint `--surface-sunken` | each used as the rules above say | UIX/2 to UIX/4 |
 | Blur cost coverage | measured on one discrete GPU in headless Edge ([07](07-desktop-ui.md#theming), Blur cost); not on an integrated GPU, and not on WebKitGTK, where it is also unverified that `backdrop-filter` renders | the budget holds on every supported web view | UIX/8, or the first Linux check |
 | Phone app | `apps/phone/src/app.css` uses `system-ui` and raw `rem`, and imports neither the token file nor `@imperium/ui` | shared tokens and components | UIX/7 |
 | Phone page palette | the served `phone.html` has its own amber palette | the shared values | UIX/7 |
