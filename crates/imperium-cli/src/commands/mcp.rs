@@ -7,10 +7,9 @@ use std::time::Duration;
 
 use anyhow::bail;
 use imperium_cli::mcp_bridge::BridgeOptions;
-use imperium_protocol::methods::LeaseKind;
 
 use crate::mcp_login;
-use crate::rpc::{REMOTE, block_on, connect_as};
+use crate::rpc::{REMOTE, block_on, connect_mcp};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum McpCommand {
@@ -80,7 +79,7 @@ pub(crate) fn serve(
 /// protocol messages go to standard output; errors go to standard error.
 fn mcp_serve(options: imperium_cli::mcp_serve::HarnessOptions) -> anyhow::Result<()> {
     block_on(async {
-        let (client, _) = connect_as(LeaseKind::Tool, true).await?;
+        let (client, _) = connect_mcp(true).await?;
         imperium_cli::mcp_serve::serve_harness(
             client,
             Some(reconnector()),
@@ -96,7 +95,7 @@ fn mcp_serve(options: imperium_cli::mcp_serve::HarnessOptions) -> anyhow::Result
 /// Serves Imperium's own tools on standard input and output (`mcp-serve --tools`).
 fn mcp_serve_tools(options: BridgeOptions) -> anyhow::Result<()> {
     block_on(async {
-        let (client, _) = connect_as(LeaseKind::Tool, true).await?;
+        let (client, _) = connect_mcp(true).await?;
         imperium_cli::mcp_serve::serve_tools_reconnecting(
             client,
             reconnector(),
@@ -114,7 +113,7 @@ fn mcp_serve_tools(options: BridgeOptions) -> anyhow::Result<()> {
 fn reconnector() -> imperium_cli::mcp_serve::Reconnect {
     std::sync::Arc::new(|| {
         Box::pin(async {
-            connect_as(LeaseKind::Tool, false)
+            connect_mcp(false)
                 .await
                 .map(|(client, _)| client)
                 .map_err(|error| error.to_string())
