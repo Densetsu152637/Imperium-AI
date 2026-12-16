@@ -5,9 +5,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { parseBackdrop, splitTopLevel, type Layer } from "../src/app/backdrop/gradients.ts";
+import { isOpaque, parseBackdrop, splitTopLevel, type Layer } from "../src/app/backdrop/gradients.ts";
 import { linearLine, paintBackdrop, radialEllipse, type BackdropContext } from "../src/app/backdrop/paint.ts";
-import { imageSize } from "../src/app/backdrop/prerender.ts";
+import { fullSize, imageSize } from "../src/app/backdrop/picture.ts";
 import { readTokens } from "./tokensSource.ts";
 
 /** What a browser computes for a stack as the tokens write it: legacy colour syntax, `transparent` as clear black, the ground's alpha in place. */
@@ -58,6 +58,8 @@ test("every backdrop of the tokens is a stack the picture can be drawn from, wit
       const layers = layersOf(computed(declared, alpha));
       assert.equal(layers.length, splitTopLevel(declared).length);
       assert.equal(layers.at(-1)?.stops[0]?.colour[3], alpha);
+      // Only an opaque ground hides what is under the backdrop: a new picture is layered over the old one only then.
+      assert.equal(isOpaque(layers), alpha === 1);
     }
   }
 });
@@ -137,7 +139,15 @@ test("the layers are painted bottom first, each over the whole box", () => {
   ]);
 });
 
-test("a picture has the window's shape and few pixels: never more than one per CSS pixel, nor than the cap", () => {
+test("the full picture has a pixel for each device pixel of the window, whatever its size and the screen's density", () => {
+  assert.deepEqual(fullSize(1440, 900, 1), { width: 1440, height: 900 });
+  assert.deepEqual(fullSize(1440, 900, 2), { width: 2880, height: 1800 });
+  assert.deepEqual(fullSize(1024.5, 700.25, 1.5), { width: 1537, height: 1050 });
+  assert.deepEqual(fullSize(3840, 2160, 2), { width: 7680, height: 4320 });
+  assert.deepEqual(fullSize(1717, 933, 1.25), { width: 2146, height: 1166 });
+});
+
+test("the small picture has the window's shape and few pixels: never more than one per CSS pixel, nor than the cap", () => {
   const roomy = 100_000_000;
   assert.deepEqual(imageSize(1440, 900, 1, roomy), { width: 1440, height: 900 });
   // A denser screen gets no more pixels, and a zoomed-out one fewer.

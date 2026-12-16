@@ -121,3 +121,6 @@ export function parseBackdrop(computed: string): ParsedBackdrop {
   }
   return { ok: true, layers };
 }
+
+/** Whether the stack hides what is under it: one layer with no see-through stop fills the box. Native glass thins the ground, and then none does. */
+export const isOpaque = (layers: readonly Layer[]): boolean => layers.some((layer) => layer.stops.every((stop) => stop.colour[3] === 1));

@@ -33,11 +33,13 @@ After a journey's last step, in reduced-transparency mode:
 `forced-colours.spec.ts` is J18: J3, J5, J10 and J13 again under emulated forced colours
 (Chromium only), with computed-style checks that each state differs from its neighbour.
 
-`backdrop.spec.ts` holds the picture the window paints of its backdrop (`src/app/backdrop`) to the
-stylesheet's gradients: pixel by pixel in every palette of both themes at 1, 1.5 and 2 device
-pixels per pixel, and over native glass; it also checks that a resize draws the picture again and
-that a flat backdrop (reduced transparency, forced colours) has none. `BACKDROP_PRINT=1` prints
-each measurement.
+`backdrop.spec.ts` holds the pictures the window paints of its backdrop (`src/app/backdrop`) to
+the stylesheet's gradients: pixel by pixel in every palette of both themes at 1, 1.5 and 2 device
+pixels per pixel, and over native glass. It does so twice: for the full-size picture a worker
+draws (skipped where the engine has no canvas in a worker, as Playwright's WebKit on Windows has
+not), and for the small stretched one, with the worker's canvas taken away. It also checks each
+picture's size, that a resize draws it again, and that a flat backdrop (reduced transparency,
+forced colours) has none. `BACKDROP_PRINT=1` prints each measurement.
 
 ## What is known to fail
 
