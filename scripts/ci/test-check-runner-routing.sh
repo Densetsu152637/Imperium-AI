@@ -157,3 +157,10 @@ if python3 "$check" "$gen/.github/workflows/w.yml" > /dev/null 2>&1; then
   exit 1
 fi
 echo "ok: a generated matrix without its script is caught"
+
+# An axis chosen between two literal lists of labels, `fromJSON((condition) && '[..]' || '[..]')`:
+# fine while every label in both lists is hosted.
+choice_ok="\${{ fromJSON((github.ref == 'refs/heads/main') && '[\"ubuntu-latest\",\"macos-latest\"]' || '[\"ubuntu-latest\"]') }}"
+choice_bad="\${{ fromJSON((github.ref == 'refs/heads/main') && '[\"ubuntu-latest\",\"self-hosted\"]' || '[\"ubuntu-latest\"]') }}"
+expect_ok "a hosted literal choice of matrix lists" '${{ matrix.os }}' "    strategy:" "      matrix:" "        os: $choice_ok"
+expect_fail "a self-hosted label in a literal choice" '${{ matrix.os }}' "    strategy:" "      matrix:" "        os: $choice_bad"

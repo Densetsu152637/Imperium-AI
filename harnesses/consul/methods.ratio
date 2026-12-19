@@ -11,6 +11,7 @@ import "./review.ratio" {
   ConsulCritique, Improvement, ImprovementOut, tag, kind_name, source_urls, cited_urls, location_of,
   ranked, deferred
 }
+import "./shots.ratio" { clean_shots, nothing_wrong }
 
 /// What every method is given.
 pub type Brief = {
@@ -20,6 +21,9 @@ pub type Brief = {
   sources: Untrusted<Str>,
   /// Whether the persona slot is in the method's system prompt (eval H2 runs both).
   persona: Bool,
+  /// The verified clean shots (`clean_pool`), or none for a method that shows none or when the
+  /// pool could not be built.
+  shots: ExamplePool<Str>?,
 }
 
 /// The Machiavelli persona slot. Kept here, apart from every role text, so a method's frozen
@@ -134,6 +138,103 @@ const REPRODUCE_SYSTEM = """
   Claim 2). Never compute or correct a number. If there is none, return an empty list.
   """
 
+/// How many clean shots a method is shown: the ones of its artifact's kind nearest the artifact.
+const SHOTS_SHOWN = 2
+
+/// The clean shots a method is shown, as example sections: the shots tagged with the brief's kind,
+/// the first `SHOTS_SHOWN` in pool order (`by: tagged`, which embeds nothing, so no embedding
+/// failure at query time can lose a method). Each kind has no more shots than `SHOTS_SHOWN`, so
+/// every method sees all of its kind's shots whatever the artifact says. Nothing when the brief has
+/// no pool or when the selection fails: the method then runs without shots.
+fn shown(b: Brief) -> TrustedPrompt {
+  shown_k(b, SHOTS_SHOWN)
+}
+
+fn shown_k(b: Brief, k: Int) -> TrustedPrompt {
+  if let pool = b.shots {
+    match result(|| model.examples(pool, query: b.artifact, k: k, by: tagged, tags: [kind_name(b.kind)])) {
+      Ok { value } => value,
+      Err { error } => {
+        log.warn("consul method runs without clean shots", data: text.show(error))
+        eval.metric("consul_shots_missing", 1.0)
+        prompt { }
+      },
+    }
+  } else {
+    prompt { }
+  }
+}
+
+/// The checks a clean shot must pass to enter the pool, all deterministic: a plan's structure is
+/// sound (`plan_structure` finds nothing) and the release its acceptance says drops a column is the
+/// release a step drops it in; a diff names its file and every line after it is a numbered line;
+/// every arithmetic claim in a shot recomputes. An example no check ran on proves nothing (Ratio
+/// spec chapter 05). They catch structure and arithmetic only; that a shot has no defect a reader
+/// would find is the author's review of `shots.ratio`.
+fn shot_checks() -> [Check<Example<Str>>] {
+  [
+    { name: "a plan's structure is sound", run: |e: Example<Str>| not list.any(e.tags, |t| t == "plan") or (list.is_empty(plan_structure(e.input)) and drop_release_agrees(e.input)) },
+    { name: "a diff names its file and numbers its lines", run: |e: Example<Str>| not list.any(e.tags, |t| t == "diff") or diff_is_whole(e.input) },
+    { name: "every arithmetic claim holds", run: |e: Example<Str>| list.all(claims_in(e.input), claim_holds) },
+  ]
+}
+
+/// Whether the release a plan's acceptance says a column is gone after ("after the second release")
+/// is the one a step drops it in ("in release B"). A plan that says neither passes.
+fn drop_release_agrees(plan: Str) -> Bool {
+  if let said = re.captures(r"after the (second|third) release", plan) {
+    if let dropped = re.captures(r"(?i)drop[^\n]* in release ([A-Z])", plan) {
+      let want = if said.groups[1] == "second" { "B" } else { "C" }
+      return dropped.groups[1] == want
+    }
+  }
+  true
+}
+
+/// Whether a diff names its file and every line after that is a numbered line (`L12 +...`).
+fn diff_is_whole(patch: Str) -> Bool {
+  let lines = [l for l in text.lines(patch) if not text.is_empty(text.trim(l))]
+  let at = list.find_index(lines, |l| text.starts_with(l, "File:"))
+  if let i = at {
+    let body = list.drop(lines, i + 1)
+    return not list.is_empty(body) and list.all(body, |l| re.is_match(r"^L\d+\s", l))
+  }
+  false
+}
+
+/// Whether an arithmetic claim as written recomputes, to the tolerance `reproduce` uses.
+fn claim_holds(p: Parts) -> Bool {
+  if let op = op_of(p.op) {
+    if let l = number_of(p.left) {
+      if let r = number_of(p.right) {
+        if let c = number_of(p.claimed) {
+          if let v = local_value(l, op, r) {
+            let tolerance = 0.005 * (if v < 0.0 { -v } else { v }) + 0.000001
+            return v - c <= tolerance and c - v <= tolerance
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+/// The pool of clean shots: each shot's artifact with the reply "no findings", tagged with its
+/// kind, every one checked by `shot_checks` (`model.verify_example`) before the pool embeds them.
+/// Built once for a review and passed to the methods in their brief: a pool holds proofs, which
+/// cannot be cached or stored. None, with a warning, when it cannot be built (no embedding model,
+/// or a shot failing its checks): the methods then run without shots, as they did before.
+pub fn clean_pool() -> ExamplePool<Str>? {
+  match result(|| model.example_pool([model.verify_example({ input: s.artifact, output: nothing_wrong(), tags: [s.kind] }, shot_checks()) for s in clean_shots()])) {
+    Ok { value } => value,
+    Err { error } => {
+      log.warn("consul runs without clean shots", data: text.show(error))
+      eval.metric("consul_shots_missing", 1.0)
+      none
+    },
+  }
+}
+
 /// Runs one model-pass method: the method's system prompt, its question and the brief.
 fn ask(m: Method, system: Str, b: Brief) -> Reviewed {
   let out = model.generate_as::<MethodFindings>(prompt {
@@ -141,6 +242,7 @@ fn ask(m: Method, system: Str, b: Brief) -> Reviewed {
     system FINDING_RULES
     if b.persona { system PERSONA }
     instruct "Review this {kind_name(b.kind)} with your one question."
+    include shown(b)
     data b.goals as "goals"
     data b.artifact as "artifact"
     data b.sources as "sources you may cite"
@@ -793,4 +895,59 @@ test "claims_in drops, and never guesses at, the claims the doc comment of repro
   // The same bullets under a heading that ends in `:` are kept, blank lines or not.
   assert_eq(list.len(claims_in("Totals:\n\n- 900 - 500 = 400")), 1)
   assert_eq(list.len(claims_in("Totals:\n\n\n* 900 - 500 = 400")), 1)
+}
+
+test "every clean shot passes the pool's checks and the pool builds" {
+  assert_eq(list.len(clean_shots()), 6)
+  for s in clean_shots() {
+    let e = model.verify_example({ input: s.artifact, output: nothing_wrong(), tags: [s.kind] }, shot_checks())
+    assert_eq(e.output, nothing_wrong())
+  }
+  assert(clean_pool() != none, "the pool of clean shots builds on a host with an embedding model")
+}
+
+test "a plan shot with a broken structure is refused" {
+  let r = result(|| model.verify_example({ input: "Goal: ship it.\nSteps:\n1. Build it.", output: nothing_wrong(), tags: ["plan"] }, shot_checks()))
+  assert(r is Err, "a plan with no acceptance criteria is not a clean plan")
+}
+
+test "a shot whose arithmetic is wrong is refused, and one whose arithmetic holds is not" {
+  let wrong = result(|| model.verify_example({ input: "Start-up fell 900 ms - 500 ms = 300 ms.", output: nothing_wrong(), tags: ["report"] }, shot_checks()))
+  assert(wrong is Err, "900 - 500 is not 300")
+  let right = result(|| model.verify_example({ input: "Start-up fell 900 ms - 500 ms = 400 ms.", output: nothing_wrong(), tags: ["report"] }, shot_checks()))
+  assert(right is Ok, "900 - 500 is 400")
+}
+
+test "a plan whose acceptance and drop step name different releases is refused" {
+  let plan = """
+    Goal: rename a column.
+    Acceptance:
+    - The old column is gone after the second release
+    Steps:
+    1. Add the new column.
+    2. Drop the old one in release C.
+    """
+  let r = result(|| model.verify_example({ input: plan, output: nothing_wrong(), tags: ["plan"] }, shot_checks()))
+  assert(r is Err, "the acceptance and the drop step disagree")
+}
+
+test "a diff with an unnumbered line is refused" {
+  let r = result(|| model.verify_example({ input: "Change: x\nFile: a.py\n\nL1 +x = 1\nstray", output: nothing_wrong(), tags: ["diff"] }, shot_checks()))
+  assert(r is Err, "a stray line is not part of a numbered diff")
+}
+
+test "the arithmetic check has a claim to check in a real shot" {
+  let report = list.find(clean_shots(), |s| s.kind == "report" and text.contains(s.artifact, "240 s"))
+  assert(report != none, "the report shot with arithmetic exists")
+  if let r = report {
+    assert_eq(list.len(claims_in(r.artifact)), 1)
+  }
+}
+
+test "a selection that fails leaves the method running without shots" {
+  let b: Brief = { artifact: "x", kind: ArtifactKind.plan, goals: "", sources: "", persona: false, shots: clean_pool() }
+  // k outside 0..16 is Invalid: the shots are dropped and nothing raises.
+  let after_failure = shown_k(b, 99)
+  let normal = shown_k(b, SHOTS_SHOWN)
+  assert(after_failure != normal, "the failed selection shows nothing, the normal one shows the shots")
 }

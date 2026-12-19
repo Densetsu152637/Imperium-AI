@@ -35,6 +35,7 @@
 const _: () = assert!(::ratio::HOST_API_VERSION == 5);
 
 mod approvals;
+mod call;
 mod chat;
 mod conv;
 mod frames;

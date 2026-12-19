@@ -89,6 +89,14 @@ impl Host for RatioHost {
             }
             Countable::Rendered(r) => (models::rendered_text(&r), !r.labels().is_empty(), false),
         };
+        // A local model has no tokenizer to ask without taking a slot: its count is the native
+        // loop's estimate, margin and overheads included.
+        if self.model(&model.0).is_ok_and(|m| m.model.local) {
+            return ready(Ok(TokenCount {
+                tokens: crate::runtime::text_tokens(&text),
+                method: CountMethod::Estimated,
+            }));
+        }
         let Some(entry) = self.frame_model(&frame).cloned() else {
             return ready(Ok(estimated(&text)));
         };

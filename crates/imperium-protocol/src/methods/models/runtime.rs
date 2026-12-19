@@ -145,11 +145,13 @@ pub struct RuntimeUpdateCheck {
     pub current: Option<String>,
     /// `latest` is a newer build than `current`.
     pub available: bool,
-    /// Where updating would put it: `managed` (beside Imperium's other builds; the one in use
-    /// stays for rollback), `beside` (a new folder next to the llama.cpp folder
+    /// Where updating would put it: `machine` (the machine-wide folder `target_dir` names, for
+    /// every user, after an administrator prompt; declined, it goes to the user's own folder),
+    /// `managed` (beside Imperium's other builds in the user's folder; the one in use stays for
+    /// rollback), `beside` (a new folder next to the llama.cpp folder
     /// `runtime.llamacpp.custom_path` names, which is never modified), or `unsupported` (this
     /// install is updated another way; `message` says how).
-    #[ts(type = "\"managed\" | \"beside\" | \"unsupported\"")]
+    #[ts(type = "\"machine\" | \"managed\" | \"beside\" | \"unsupported\"")]
     pub target: String,
     /// The folder the new build would be installed in.
     pub target_dir: Option<String>,
@@ -300,6 +302,12 @@ pub struct RuntimeInstallParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pack: Option<String>,
+    /// The user asked to roll the machine-wide llama.cpp back for every user of the computer
+    /// (`imperium runtime install --rollback`). Without it, a release older than the
+    /// machine-wide build in use is installed for this user only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub rollback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

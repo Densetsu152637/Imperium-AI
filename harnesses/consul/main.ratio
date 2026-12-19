@@ -84,7 +84,7 @@ pub harness consul(
   for why in skipped(kind, methods, f, can) {
     log.info("consul skipped {why}")
   }
-  let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: sources, persona: persona }
+  let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: sources, persona: persona, shots: m.clean_pool() }
 
   // Each method in its own frame, in parallel within the width. A method that failed for a transient
   // reason (`transient`) is tried once more in a fresh frame, a little warmer (`RETRY_TEMPERATURE`);
@@ -282,7 +282,7 @@ pub harness improve(
     log.warn("consul improve skipped: the review has not converged")
     return review
   }
-  let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: "", persona: persona }
+  let b: m.Brief = { artifact: artifact, kind: kind, goals: goals, sources: "", persona: persona, shots: none }
   let (ideas, beyond) = m.improvement(b, scope)
   eval.metric("consul_improvements", math.to_float(list.len(ideas)))
   { ..review, improvements: ideas, out_of_scope: beyond }

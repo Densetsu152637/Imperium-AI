@@ -27,6 +27,7 @@ test-check-runner-routing.sh.
   check-runner-routing.py [workflow-file ...]    (default: .github/workflows/*.y*ml)
 """
 import glob
+import json
 import os
 import re
 import sys
@@ -91,6 +92,25 @@ def generated_runners(job):
     return rows or None
 
 
+CHOICE = re.compile(r"\$\{\{ fromJSON\(\((.*)\) && '(\[[^'\]]*\])' \|\| '(\[[^'\]]*\])'\) \}\}")
+
+
+def literal_choice(value):
+    """The labels of an axis written `${{ fromJSON((CONDITION) && '[..]' || '[..]') }}`: both
+    branches are literal JSON lists of strings, so the condition only picks between listed labels
+    (the union of both lists is what the checker then requires to be hosted). None otherwise."""
+    m = CHOICE.fullmatch(value)
+    if not m or "${{" in m.group(1) or "}}" in m.group(1):
+        return None
+    try:
+        lists = [json.loads(m.group(2)), json.loads(m.group(3))]
+    except ValueError:
+        return None
+    if not all(isinstance(v, list) for v in lists):
+        return None
+    return lists[0] + lists[1]
+
+
 def matrix_values(job, axis):
     """Every value of `axis` in the job's matrix, or None when it is not a plain list of strings."""
     matrix = (job.get("strategy") or {}).get("matrix")
@@ -100,10 +120,19 @@ def matrix_values(job, axis):
         return None
     values = []
     axis_values = matrix.get(axis, [])
+    if isinstance(axis_values, str):
+        axis_values = literal_choice(axis_values)
+        if axis_values is not None and not all(isinstance(x, str) for x in axis_values):
+            return None
     if axis in matrix and not isinstance(axis_values, list):
         return None
     values.extend(axis_values)
-    for entry in matrix.get("include", []) or []:
+    include = matrix.get("include", []) or []
+    if isinstance(include, str):
+        include = literal_choice(include)
+    if not isinstance(include, list):
+        return None
+    for entry in include:
         if not isinstance(entry, dict):
             return None
         if axis in entry:
