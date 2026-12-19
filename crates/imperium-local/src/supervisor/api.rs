@@ -75,6 +75,18 @@ impl LocalModels for Supervisor {
         (context > 0).then_some(u64::from(context))
     }
 
+    fn slots(&self, id: &str) -> Option<u32> {
+        if !self.has_model(id) {
+            return None;
+        }
+        // A loaded server's slots, else what the model would be started with.
+        let loaded = lock(&self.state)
+            .loaded
+            .get(id)
+            .map(|loaded| loaded.pool.slots);
+        Some(loaded.unwrap_or_else(|| self.launch(id).slots).max(1))
+    }
+
     fn wait_reason(&self, holder: &str) -> Option<LocalWait> {
         lock(&self.waits).get(holder).copied()
     }
