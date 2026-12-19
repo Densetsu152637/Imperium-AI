@@ -63,44 +63,109 @@ class UniqueKeyLoader(yaml.SafeLoader):
 
 GENERATED_MATRIX = re.compile(r"\$\{\{ fromJSON\(needs\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.matrix\) \}\}")
 MATRIX_SCRIPT = "scripts/ci/build-matrix.sh"
-MATRIX_ROW = re.compile(r'^\s*"([A-Za-z0-9-]+) (\S+) ')
+MATRIX_ROWS = "scripts/ci/build-matrix.rows"
+MATRIX_OUTPUT = re.compile(r"\$\{\{ steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.matrix \}\}")
+MATRIX_RUN = re.compile(r'bash scripts/ci/build-matrix\.sh(?: "\$[A-Z_]+"| [A-Za-z0-9,]+)*\s*')
+STEP_ENV_FORBIDDEN = re.compile(r"GITHUB_|RUNNER_|BASH|PATH|LD_|DYLD_|ENV$|SHELL", re.I)
 
 # Set by check(): the workflow's path and its parsed jobs, to resolve a generated matrix.
 CONTEXT = {"path": None, "jobs": {}}
 
 
+def maker_is_pinned(maker):
+    """Whether the maker job's `outputs.matrix` is exactly one step's output and that step only
+    runs scripts/ci/build-matrix.sh (no `uses`, no custom shell, no environment that could change
+    how it runs) while no other step of the job writes to GITHUB_OUTPUT."""
+    outputs = maker.get("outputs")
+    expr = outputs.get("matrix") if isinstance(outputs, dict) else None
+    m = MATRIX_OUTPUT.fullmatch(expr) if isinstance(expr, str) else None
+    steps = maker.get("steps")
+    if not m or not isinstance(steps, list) or set(outputs) != {"matrix"}:
+        return False
+    pinned = [s for s in steps if isinstance(s, dict) and s.get("id") == m.group(1)]
+    if len(pinned) != 1:
+        return False
+    step = pinned[0]
+    if set(step) - {"id", "name", "env", "run"} or not isinstance(step.get("run"), str):
+        return False
+    if not MATRIX_RUN.fullmatch(step["run"]):
+        return False
+    if any(STEP_ENV_FORBIDDEN.search(str(k)) for k in (step.get("env") or {})):
+        return False
+    for key in ("env", "defaults"):
+        if key in maker:
+            return False
+    return not any(s is not step and "GITHUB_OUTPUT" in str(s) for s in steps)
+
+
+def hosted_rows(path):
+    """The runner of every row of the rows file, or None when any row is not exactly five fields
+    with a hosted runner label. The script must read only that file and write the runner as is."""
+    try:
+        rows = open(path, encoding="utf-8").read().splitlines()
+    except OSError:
+        return None
+    runners = []
+    for line in rows:
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) != 5 or not HOSTED.fullmatch(fields[1]):
+            return None
+        runners.append(fields[1])
+    return runners or None
+
+
+def script_passes_runner_through(text):
+    """The script reads the rows file, takes `runner` only from `read -r id runner ...`, and emits it
+    unchanged as the runner key (`\"runner\":\"$runner\"`)."""
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    if code.count("build-matrix.rows") != 1 or len(re.findall(r"\bread -r id runner rust_targets tauri_target bundles\b", code)) != 1:
+        return False
+    if re.search(r"\brunner\s*(\+?=|\[)|\bdeclare\b.*runner|\beval\b|\bsource\b|^\s*\.\s", code, re.M):
+        return False
+    # `rows` is filled only from the rows file's lines.
+    if re.findall(r'\brows\s*\+?=\s*\S*', code) != ["rows=()", 'rows+=("$line")']:
+        return False
+    keys = re.findall(r'runner\\":\\"([^\\"]*)', code)
+    return keys == ["$runner"]
+
+
 def generated_runners(job):
-    """The runner labels of a matrix that a sibling job generates with scripts/ci/build-matrix.sh,
-    or None unless the matrix is exactly that, the script is this repository's and every row's
-    runner is a hosted label and no local label appears anywhere in the script."""
+    """The runner labels of a matrix that a sibling job generates with scripts/ci/build-matrix.sh, or
+    None unless the matrix is exactly that, the maker job is pinned to that script (maker_is_pinned),
+    the script passes the rows file's runners through unchanged and every one is a hosted label."""
     matrix = (job.get("strategy") or {}).get("matrix")
     m = GENERATED_MATRIX.fullmatch(matrix) if isinstance(matrix, str) else None
     if not m or m.group(1) not in (job.get("needs") if isinstance(job.get("needs"), list) else [job.get("needs")]):
         return None
     maker = CONTEXT["jobs"].get(m.group(1))
-    if not isinstance(maker, dict) or MATRIX_SCRIPT not in str(maker.get("steps")):
+    if not isinstance(maker, dict) or not maker_is_pinned(maker):
         return None
+    # .github/workflows/<file> -> the repository root
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(CONTEXT["path"]))))
     try:
-        # .github/workflows/<file> -> the repository root
-        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(CONTEXT["path"]))))
         text = open(os.path.join(root, MATRIX_SCRIPT), encoding="utf-8").read()
     except OSError:
         return None
-    if SELF_HOSTED.search(text) or "self-hosted" in text.lower() or "imperium-local" in text:
+    if not script_passes_runner_through(text):
         return None
-    rows = [r.group(2) for r in map(MATRIX_ROW.match, text.splitlines()) if r]
-    return rows or None
+    return hosted_rows(os.path.join(root, MATRIX_ROWS))
 
 
-CHOICE = re.compile(r"\$\{\{ fromJSON\(\((.*)\) && '(\[[^'\]]*\])' \|\| '(\[[^'\]]*\])'\) \}\}")
+# The one condition ci.yml and presence-e2e.yml use to add macOS legs on main only. Only this exact
+# text is accepted: it cannot close its own parenthesis or build a label.
+CHOICE_CONDITION = ("github.base_ref == 'main' || github.ref == 'refs/heads/main' || "
+                    "startsWith(github.ref, 'refs/tags/') || startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')")
+CHOICE = re.compile(r"\$\{\{ fromJSON\(\((.*?)\) && '(\[[^'\]]*\])' \|\| '(\[[^'\]]*\])'\) \}\}")
 
 
 def literal_choice(value):
-    """The labels of an axis written `${{ fromJSON((CONDITION) && '[..]' || '[..]') }}`: both
-    branches are literal JSON lists of strings, so the condition only picks between listed labels
-    (the union of both lists is what the checker then requires to be hosted). None otherwise."""
+    """The labels of an axis written `${{ fromJSON((CHOICE_CONDITION) && '[..]' || '[..]') }}`: both
+    branches are literal JSON lists, so the condition only picks between listed labels (the checker
+    requires the union of both lists to be hosted). None otherwise."""
     m = CHOICE.fullmatch(value)
-    if not m or "${{" in m.group(1) or "}}" in m.group(1):
+    if not m or m.group(1) != CHOICE_CONDITION:
         return None
     try:
         lists = [json.loads(m.group(2)), json.loads(m.group(3))]

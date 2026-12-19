@@ -10,6 +10,7 @@ on:
       - .github/workflows/bundle-check.yml
       - scripts/ci/build-desktop.sh
       - scripts/ci/build-matrix.sh
+      - scripts/ci/build-matrix.rows
       - scripts/ci/package-cli.sh
       - scripts/ci/install-linux-deps.sh
       - scripts/ci/check-linux-packages.sh

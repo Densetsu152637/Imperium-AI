@@ -18,8 +18,9 @@ concurrency:
 # hosted matrix, or `(OWNER_PR && KILL_SWITCH) && LOCAL || HOSTED`: OWNER_PR is a pull request from
 # this repository by its owner (never a fork, a bot, a push, a train or a merge group, which always
 # run on GitHub-hosted runners), KILL_SWITCH the repository variable IMPERIUM_LOCAL_RUNNERS not being
-# `off`, LOCAL the local runner's label (`imperium-local` on Windows; matrix jobs name it in their
-# `runner` matrix key, and only the Windows leg has one), HOSTED the usual hosted label.
+# `off`, LOCAL the local runner's label (`imperium-local` on Windows, named in the job's own `runs-on`;
+# matrix jobs have no local leg: their matrices are hosted-only, with macOS legs on main and tags only),
+# HOSTED the usual hosted label.
 # docs/11-ci-cd.md has the job table. `imperium-local-linux` is unused until Landlock enforcement
 # is confirmed there.
 
