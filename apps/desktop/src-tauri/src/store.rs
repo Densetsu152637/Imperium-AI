@@ -67,6 +67,39 @@ fn theme_in(dir: &std::path::Path) -> Option<&'static str> {
     }
 }
 
+/// The palette saved for a theme (`"darkPalette"` or `"lightPalette"` in the settings), if there
+/// is one. Read with the theme, before the window is shown; `main.rs` maps the names it knows to
+/// colours and takes any other as the default.
+pub fn saved_palette(key: &str) -> Option<String> {
+    palette_in(&folder().ok()?, key)
+}
+
+/// The string under `key` in `settings.json` under `dir`.
+fn palette_in(dir: &std::path::Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(settings.get(key)?.as_str()?.to_owned())
+}
+
+/// A slider saved in the settings (`"windowTransparency"` or `"glassTransparency"`) as a fraction
+/// from 0 to 1, if there is one; the app's own *Reduced* transparency makes both 0.
+pub fn saved_fraction(key: &str) -> Option<f64> {
+    fraction_in(&folder().ok()?, key)
+}
+
+/// The number under `key` in `settings.json` under `dir`, held to 0 to 1; 0 when the document's
+/// transparency is `"reduced"`.
+fn fraction_in(dir: &std::path::Path, key: &str) -> Option<f64> {
+    let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let value = settings
+        .get(key)?
+        .as_f64()
+        .filter(|value| value.is_finite())?;
+    let reduced = settings.get("transparency").and_then(|mode| mode.as_str()) == Some("reduced");
+    Some(if reduced { 0.0 } else { value.clamp(0.0, 1.0) })
+}
+
 /// The largest transcript the shell will save.
 const EXPORT_MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -195,6 +228,54 @@ mod tests {
         ] {
             std::fs::write(dir.join("settings.json"), text).unwrap();
             assert_eq!(theme_in(&dir), want, "{text}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_saved_palette_is_the_string_under_its_key() {
+        let dir =
+            std::env::temp_dir().join(format!("imperium-palette-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(palette_in(&dir, "darkPalette"), None, "no file");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"dark","darkPalette":"ember","lightPalette":3}"#,
+        )
+        .unwrap();
+        assert_eq!(palette_in(&dir, "darkPalette").as_deref(), Some("ember"));
+        assert_eq!(palette_in(&dir, "lightPalette"), None, "not a string");
+        std::fs::write(dir.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(palette_in(&dir, "darkPalette"), None, "an older document");
+        std::fs::write(dir.join("settings.json"), "not json").unwrap();
+        assert_eq!(palette_in(&dir, "darkPalette"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_slider_is_a_fraction_and_reduced_transparency_makes_it_zero() {
+        let dir = std::env::temp_dir().join(format!("imperium-slider-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(fraction_in(&dir, "glassTransparency"), None, "no file");
+        for (text, want) in [
+            (r#"{"glassTransparency":0.8}"#, Some(0.8)),
+            (r#"{"glassTransparency":0}"#, Some(0.0)),
+            (r#"{"glassTransparency":7}"#, Some(1.0)),
+            (r#"{"glassTransparency":-2}"#, Some(0.0)),
+            (
+                r#"{"glassTransparency":0.8,"transparency":"reduced"}"#,
+                Some(0.0),
+            ),
+            (
+                r#"{"glassTransparency":0.8,"transparency":"glass"}"#,
+                Some(0.8),
+            ),
+            (r#"{"glassTransparency":"0.8"}"#, None),
+            (r#"{"theme":"dark"}"#, None),
+            ("not json", None),
+        ] {
+            std::fs::write(dir.join("settings.json"), text).unwrap();
+            assert_eq!(fraction_in(&dir, "glassTransparency"), want, "{text}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

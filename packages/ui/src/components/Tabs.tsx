@@ -7,6 +7,7 @@ import type { LucideIcon } from "lucide-react";
 import { useRef, type HTMLAttributes, type KeyboardEvent, type ReactNode } from "react";
 
 import { tabKey } from "../keyNav.ts";
+import { viewTransition } from "../motion.ts";
 
 export type TabItem = {
   id: string;
@@ -54,7 +55,7 @@ export function Tabs({
     const next = tabKey(event.key, from, items.length, (index) => !items[index].disabled, vertical);
     if (next === null || next < 0) return;
     event.preventDefault();
-    onChange(items[next].id);
+    viewTransition(() => onChange(items[next].id));
     list.current?.querySelector<HTMLElement>(`[id="${tabDomId(idBase, items[next].id)}"]`)?.focus();
   };
 
@@ -82,7 +83,7 @@ export function Tabs({
             tabIndex={active || (selected < 0 && index === items.findIndex((i) => !i.disabled)) ? 0 : -1}
             disabled={item.disabled}
             className={`tabs-tab${active ? " active" : ""}`}
-            onClick={() => onChange(item.id)}
+            onClick={() => viewTransition(() => onChange(item.id))}
           >
             {Icon && <Icon aria-hidden="true" />}
             <span>{item.label}</span>

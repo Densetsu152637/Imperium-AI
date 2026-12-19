@@ -5,6 +5,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 
 import type { SessionCreateParams, SessionCreateResult, SessionSendParams, SessionSubscribeResult, SessionSummary, WorktreeInfo } from "@imperium/protocol";
 import { DEFAULT_RESUME_POLICY, newSession } from "@imperium/client";
+import { viewTransition } from "@imperium/ui";
 
 import { callAsUser, userCaller, widensRules, withAttachedDaemon } from "../../daemon/userCall";
 import { environmentById } from "../../environments/byId";
@@ -104,19 +105,24 @@ export const exportSessionTranscript = (ctx: SessionCtx) => (sessionId: string, 
   exportSession(client, sessionId, format, confirmWarning).catch(ctx.fail("Could not export the transcript"));
 };
 
-/** Opens a session; new sessions then start in its environment. */
-export const selectSession = (ctx: SessionCtx) => (sessionId: string) => {
-  ctx.setSearchFocus(null);
-  ctx.setCompareView(null);
-  ctx.setSelected(sessionId);
-  // New sessions start in the environment the user is working in.
-  const picked = ctx.sessions[sessionId];
-  const env = picked ? environmentOf(picked, ctx.environments) : null;
-  if (env) ctx.setEnvId(env.id);
+/**
+ * Opens a session; new sessions then start in its environment. `then` runs with the same update
+ * (a search hit to scroll to). The session column cross-fades (docs/22, Motion).
+ */
+export const selectSession = (ctx: SessionCtx) => (sessionId: string, then?: () => void) => {
+  viewTransition(() => {
+    ctx.setSearchFocus(null);
+    ctx.setCompareView(null);
+    ctx.setSelected(sessionId);
+    // New sessions start in the environment the user is working in.
+    const picked = ctx.sessions[sessionId];
+    const env = picked ? environmentOf(picked, ctx.environments) : null;
+    if (env) ctx.setEnvId(env.id);
+    then?.();
+  });
 };
 
 /** Opens a session at a search hit, which its transcript scrolls to. */
 export const openSearchHit = (ctx: SessionCtx) => (sessionId: string, index: number) => {
-  selectSession(ctx)(sessionId);
-  ctx.setSearchFocus({ sessionId, index, nonce: Date.now() });
+  selectSession(ctx)(sessionId, () => ctx.setSearchFocus({ sessionId, index, nonce: Date.now() }));
 };
