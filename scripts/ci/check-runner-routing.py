@@ -56,6 +56,16 @@ MATRIX_REF = re.compile(r"matrix\.([A-Za-z_][A-Za-z0-9_-]*)")
 SELF_HOSTED = re.compile(r"self-hosted|^\s*imperium-local(?:-linux)?\s*$|[\"']\s*imperium-local(?:-linux)?\s*[\"']", re.I)
 
 
+def load_json(text):
+    """json.loads that refuses a duplicate object key (the last one would silently win)."""
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(items)
+    return json.loads(text, object_pairs_hook=pairs)
+
+
 class UniqueKeyLoader(yaml.SafeLoader):
     """SafeLoader that rejects a duplicate mapping key anywhere (PyYAML would keep the last)."""
 
@@ -84,7 +94,7 @@ def literal_choice(value):
     if not m or m.group(1) != CHOICE_CONDITION:
         return None
     try:
-        lists = [json.loads(m.group(2)), json.loads(m.group(3))]
+        lists = [load_json(m.group(2)), load_json(m.group(3))]
     except ValueError:
         return None
     if not all(isinstance(v, list) for v in lists):
@@ -135,7 +145,7 @@ def hosted_map(text):
     """Whether `text` is a JSON object whose every value is a hosted label (its keys are free: an
     id the matrix does not know gives null, and a job with no runner fails, it does not run)."""
     try:
-        mapping = json.loads(text)
+        mapping = load_json(text)
     except ValueError:
         return False
     return isinstance(mapping, dict) and bool(mapping) and all(v in HOSTED_LABELS for v in mapping.values())

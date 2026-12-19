@@ -154,6 +154,7 @@ expect_ok "a literal label map indexed by a matrix key" "$(mapexpr "$map" matrix
 expect_fail "a map value outside the label list (windows-mybox)" "$(mapexpr '{"a":"ubuntu-22.04","b":"windows-mybox"}' matrix.id)" "${gen_matrix[@]}"
 expect_fail "a map value that is a local label" "$(mapexpr '{"a":"imperium-local"}' matrix.id)" "${gen_matrix[@]}"
 expect_fail "a map value that is not a string" "$(mapexpr '{"a":["ubuntu-latest"]}' matrix.id)" "${gen_matrix[@]}"
+expect_fail "a map with a duplicate key" "$(mapexpr '{"a":"imperium-local","a":"ubuntu-latest"}' matrix.id)" "${gen_matrix[@]}"
 expect_fail "an empty map" "$(mapexpr '{}' matrix.id)" "${gen_matrix[@]}"
 expect_fail "a map that is not a literal" '${{ fromJSON(needs.matrix.outputs.map)[matrix.id] }}' "${gen_matrix[@]}"
 expect_fail "a map built with format()" "\${{ fromJSON(format('{0}', 'x'))[matrix.id] }}" "${gen_matrix[@]}"
