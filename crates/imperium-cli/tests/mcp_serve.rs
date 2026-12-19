@@ -201,7 +201,15 @@ impl Harness {
     }
 
     /// A tool call: whether it failed, and its JSON result.
-    async fn tool(&mut self, name: &str, arguments: Value) -> (bool, Value) {
+    /// These tests script the native loop, so a `start_session` that names no profile gets
+    /// `native` (the MCP default is the emperor Ratio profile, whose turns the scripts do not match).
+    async fn tool(&mut self, name: &str, mut arguments: Value) -> (bool, Value) {
+        if name == "start_session"
+            && arguments.get("profile").is_none()
+            && arguments.get("harness").is_none()
+        {
+            arguments["profile"] = json!("native");
+        }
         let reply = self
             .request("tools/call", json!({"name": name, "arguments": arguments}))
             .await;
@@ -767,7 +775,10 @@ async fn a_session_starts_in_a_chosen_harness_and_an_unknown_one_is_refused() {
             json!({"project_dir": dir, "harness": "consul"}),
         )
         .await;
-    assert_eq!(started["harness"], "consul");
+    assert_eq!(
+        started["profile"], "consul",
+        "the deprecated harness alias still works"
+    );
     let id = started["session_id"].as_str().unwrap();
     let listed = user
         .call::<SessionList>(SessionListParams {})
@@ -2581,17 +2592,17 @@ async fn a_session_starts_in_a_preconfigured_environment_with_all_its_folders() 
 
     // By name, by id and in a harness: the same environment, never a temporary one.
     for (arguments, harness_name) in [
-        (json!({"environment": "imperium"}), None),
-        (json!({"environment": id}), None),
+        (json!({"environment": "imperium"}), "native"),
+        (json!({"environment": id}), "native"),
         (
             json!({"environment": "Imperium", "harness": "consul"}),
-            Some("consul"),
+            "consul",
         ),
     ] {
         let started = harness.ok("start_session", arguments).await;
         assert_eq!(started["environment_id"], id.as_str(), "{started}");
         assert_eq!(started["folders"].as_array().unwrap().len(), 3, "{started}");
-        assert_eq!(started["harness"].as_str(), harness_name, "{started}");
+        assert_eq!(started["profile"], harness_name, "{started}");
     }
     let after = user
         .call::<EnvironmentList>(EnvironmentListParams {})

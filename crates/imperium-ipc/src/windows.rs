@@ -222,6 +222,12 @@ pub async fn connect(address: &str, expected_pid: Option<u32>) -> io::Result<Str
     }
 }
 
+/// Whether `error` from [`connect`] means every instance of the pipe was still busy after its
+/// short wait (a daemon that is starting, or many clients at once), so trying again can work.
+pub fn is_busy(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+}
+
 /// The process id of the client of an accepted connection, as the operating system reports it
 /// (`GetNamedPipeClientProcessId`); `None` for the client's own end or when it cannot say.
 pub fn peer_pid(stream: &Stream) -> Option<u32> {
