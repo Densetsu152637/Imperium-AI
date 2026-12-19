@@ -195,6 +195,7 @@ impl Agent {
             ),
             ok: true,
             paused: false,
+            unfinished: false,
             cost_usd: self.turn_cost.total(self.cost(&usage)),
             usage,
         }

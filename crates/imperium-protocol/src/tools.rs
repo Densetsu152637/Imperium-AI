@@ -129,7 +129,7 @@ pub fn spawn_agent() -> ToolDefinition {
 pub fn await_tasks() -> ToolDefinition {
     ToolDefinition {
         name: "await_tasks",
-        description: "Wait for subagents to finish and return their reports. Omit task_ids to wait for all running tasks. Uses no tokens while waiting.",
+        description: "Wait for subagents to finish and return their reports. Omit task_ids to wait for all running tasks. Uses no tokens while waiting. A report marked unfinished means the subagent stopped early with its conversation kept: continue it with resume_agent, do not spawn the same task again.",
         parameters: json!({"type": "object", "properties": {
             "task_ids": {"type": "array", "items": {"type": "string"}}
         }}),
@@ -181,7 +181,7 @@ pub fn list_agents() -> ToolDefinition {
 pub fn resume_agent() -> ToolDefinition {
     ToolDefinition {
         name: "resume_agent",
-        description: "Give a finished or paused subagent a follow-up. It continues with its full earlier conversation (what it read, found, and did), so prefer it to spawn_agent for follow-ups on the same area; for a subagent paused by the user's steering, the text can re-brief it. Collect its report with await_tasks. With cancel: true (and no text), end a paused subagent instead of resuming it.",
+        description: "Give a finished, unfinished or paused subagent a follow-up. A subagent whose report says it is unfinished (stopped before it was done) is continued with this, never replaced by a new spawn_agent of the same task: a new agent starts from nothing. It continues with its full earlier conversation (what it read, found, and did), so prefer it to spawn_agent for follow-ups on the same area; for a subagent paused by the user's steering, the text can re-brief it. Collect its report with await_tasks. With cancel: true (and no text), end a paused subagent instead of resuming it.",
         parameters: json!({"type": "object", "properties": {
             "agent_id": {"type": "string", "description": "The subagent's task id, such as t1"},
             "text": {"type": "string", "description": "The follow-up; required unless cancelling"},

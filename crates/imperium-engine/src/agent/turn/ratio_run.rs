@@ -170,7 +170,13 @@ impl Agent {
                 .collect(),
             model: model.spec.clone(),
             turn_index: i64::try_from(index).unwrap_or(0),
-            max_steps: self.shared.max_steps,
+            // 0 is no cap (`agents.max_steps`), but a harness reads this as a count: Ratio's
+            // `model.loop` refuses 0 and `steps >= max_steps` would stop at once. No cap is the
+            // largest count, which a turn never reaches.
+            max_steps: match self.shared.max_steps {
+                0 => u32::MAX,
+                capped => capped,
+            },
         };
         let task = sub
             .filter(|_| harness.program.has_task())
@@ -295,6 +301,7 @@ impl Agent {
                 // A subagent's report succeeded only when its harness said so (`Report.ok`, or
                 // a `done` reply); the root's turn completed whatever its status.
                 let ok = sub.is_none() || reply.status == "done";
+                let unfinished = sub.is_some() && reply.status == "step_limit";
                 // A labelled reply stays whole in the conversation (a later turn on a local
                 // model reads it) but leaves the daemon only as its `k_redact` digest: its
                 // deltas were never streamed, and the turn's text is the placeholder.
@@ -303,7 +310,10 @@ impl Agent {
                 } else {
                     crate::ratio::redacted(&harness.keys.redact(), &reply.text)
                 };
-                self.outcome(text, ok, usage)
+                TurnOutcome {
+                    unfinished,
+                    ..self.outcome(text, ok, usage)
+                }
             }
             Err((kind, message)) => {
                 if labelled {

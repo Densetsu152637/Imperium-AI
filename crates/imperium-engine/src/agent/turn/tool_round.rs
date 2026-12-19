@@ -146,7 +146,7 @@ impl Agent {
             }
             Some(crate::loop_guard::Detection::Stop(what)) => {
                 let message = crate::loop_guard::stop_message(&what);
-                ControlFlow::Break(self.fail_turn(message, run.total))
+                ControlFlow::Break(self.fail_unfinished(message, run.total))
             }
             None => ControlFlow::Continue(()),
         }

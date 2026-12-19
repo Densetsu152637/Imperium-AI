@@ -1431,6 +1431,41 @@ fn steer_refusal(labelled: u32, model: Option<&ResolvedModel>, id: &str) -> Opti
     })
 }
 
+/// How many times an unfinished subagent is continued before its parent is told.
+const MAX_CONTINUATIONS: u32 = 3;
+/// The follow-up an unfinished subagent is continued with.
+const CONTINUE_TEXT: &str = "You stopped before the task was done. Your conversation is kept: carry on from where you left off and finish it. If you were repeating the same step, take a different approach.";
+/// The most characters of a transcript digest.
+const TRANSCRIPT_CHARS: usize = 3_000;
+
+/// What an agent did, for a fresh agent that takes its task over after a hard failure: each
+/// tool call (name and the start of its arguments) and its latest words, newest last, clipped
+/// to the end that matters.
+fn transcript_digest(messages: &[ChatMessage]) -> String {
+    let mut lines = Vec::new();
+    for message in messages {
+        if let ChatMessage::Assistant {
+            content,
+            tool_calls,
+        } = message
+        {
+            for call in tool_calls {
+                lines.push(format!(
+                    "- called {} {}",
+                    call.function.name,
+                    truncate(&call.function.arguments, 120)
+                ));
+            }
+            if let Some(text) = content.as_deref().filter(|text| !text.trim().is_empty()) {
+                lines.push(format!("- said: {}", truncate(text.trim(), 300)));
+            }
+        }
+    }
+    let text = lines.join("\n");
+    let skip = text.chars().count().saturating_sub(TRANSCRIPT_CHARS);
+    text.chars().skip(skip).collect()
+}
+
 /// What a subagent needs to be retried on a stronger route when it fails.
 pub(super) struct Retry {
     pub(super) tier: Tier,
@@ -1533,10 +1568,42 @@ pub(super) async fn run_escalating(
         .unwrap_or_else(|| agent.model.clone());
     let mut failed_spec = agent.model.spec.clone();
     let mut failed_local = agent.model.local;
+    // Only a native subagent is continued here: a harness one needs its frame.
+    let native = agent.ratio.is_none();
     let mut report = run_subagent(agent, brief.clone(), Some(spawned), false).await;
+    // A subagent that stopped before it was done (a step cap the user set, the loop guard) is
+    // continued in its own conversation, never replaced by a fresh agent that starts over. The
+    // loop guard still ends a turn that goes round in circles, and the rounds are bounded so a
+    // stop that keeps coming back reaches its parent, who can steer it with `resume_agent`.
+    if native {
+        let mut round = 0;
+        while report.unfinished && round < MAX_CONTINUATIONS {
+            round += 1;
+            shared.emitter.emit(
+                &id,
+                SessionEvent::Notice {
+                    message: format!(
+                        "{id} stopped before it finished; continuing it in the same conversation ({round} of {MAX_CONTINUATIONS})"
+                    ),
+                },
+            );
+            let Ok((handle, _)) = resume_subagent(&shared, &id, CONTINUE_TEXT.to_string(), None, None)
+            else {
+                break;
+            };
+            match handle.await {
+                Ok(next) => report = next,
+                Err(_) => break,
+            }
+        }
+    }
     let Some(retry) = retry else {
         return report;
     };
+    // An unfinished subagent is the parent's to continue, never replaced by a fresh one.
+    if report.unfinished {
+        return report;
+    }
     let max = shared.routing.escalation_attempts;
     let mut attempt = 0;
     while needs_escalation(&report) && attempt < max {
@@ -1636,8 +1703,16 @@ pub(super) async fn run_escalating(
             next = next.single_call();
         }
         let text = format!(
-            "{brief}\n\nAn earlier attempt at this task, by {failed_spec}, did not succeed or was not confident. Its report:\n{}",
-            truncate(&report.report, REPORT_CHARS)
+            "{brief}\n\nAn earlier attempt at this task, by {failed_spec}, did not succeed or was not confident. Its report:\n{}{}",
+            truncate(&report.report, REPORT_CHARS),
+            if report.transcript.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\nWhat it had done before it stopped (do not repeat what it found):\n{}",
+                    report.transcript
+                )
+            }
         );
         failed_spec = spec;
         failed_local = next.model.local;
@@ -1685,6 +1760,8 @@ pub(super) async fn run_subagent(
             ok: answer.ok,
             paused: false,
             report: truncate(&answer.report, REPORT_CHARS),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
     }
@@ -1742,6 +1819,7 @@ pub(super) async fn run_subagent(
             text: next.text,
             ok: next.ok,
             paused: next.paused,
+            unfinished: next.unfinished,
             usage: add_usage(&outcome.usage, &next.usage),
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
@@ -1759,6 +1837,7 @@ pub(super) async fn run_subagent(
             text: next.text,
             ok: next.ok,
             paused: next.paused,
+            unfinished: next.unfinished,
             usage: add_usage(&outcome.usage, &next.usage),
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
@@ -1807,6 +1886,8 @@ pub(super) async fn run_subagent(
             ok: false,
             paused: true,
             report: truncate(&outcome.text, REPORT_CHARS),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
     }
@@ -1873,6 +1954,8 @@ pub(super) async fn run_subagent(
         ok: outcome.ok,
         paused: false,
         report: super::result::with_result(truncate(&outcome.text, REPORT_CHARS), result.as_ref()),
+        unfinished: outcome.unfinished && !outcome.ok,
+        transcript: transcript_digest(agent.messages()),
         budget_stopped: agent.budget_stopped,
     }
 }
@@ -2138,6 +2221,33 @@ mod label_tests {
         }
     }
 
+    /// A fresh agent that takes a hard-failed task over is told what the first one did.
+    #[test]
+    fn the_transcript_digest_lists_calls_and_latest_words() {
+        let messages = vec![
+            ChatMessage::Assistant {
+                content: Some("looking at the parser".into()),
+                tool_calls: vec![imperium_api::chat::ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: imperium_api::chat::FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    },
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c1".into(),
+                content: "fn main() {}".into(),
+            },
+        ];
+        let digest = transcript_digest(&messages);
+        assert!(digest.contains("called read_file"), "{digest}");
+        assert!(digest.contains("a.rs"), "{digest}");
+        assert!(digest.contains("said: looking at the parser"), "{digest}");
+        assert!(transcript_digest(&[]).is_empty());
+    }
+
     /// A message from a labelled conversation reaches a local subagent only: never a hosted
     /// one, nor one whose model is unknown; an unlabelled one goes anywhere.
     #[test]
@@ -2161,6 +2271,7 @@ mod label_tests {
             text: "done".into(),
             ok: true,
             paused: false,
+            unfinished: false,
             usage: Usage::default(),
             cost_usd: Some(0.5),
         };
