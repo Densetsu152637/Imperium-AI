@@ -68,25 +68,23 @@ const NATIVE_OPTION: ProfileOption = {
 };
 
 /**
- * What the picker offers from `harnesses.list`: `native`, then every package with an `@turn`
- * entry that is active and compiles, by name. `harness.offered` is what a model may name and is no
- * filter here; packages without `@turn` (Aedile, Apparitor, Quaestor) cannot be a root and are
- * left out.
+ * The profiles that can run a session, from `harnesses.list`: `native`, then every package with an
+ * `@turn` entry that is active and compiles, by name. `harness.offered` is what a model may name
+ * and is no filter here; packages without `@turn` (Aedile, Apparitor, Quaestor) cannot be a root
+ * and are left out. Whatever `ratio.enabled` says: the Settings window offers the same list for
+ * the default.
  */
+export const profileOptions = (list: HarnessesListResult): ReadonlyArray<ProfileOption> => [
+  NATIVE_OPTION,
+  ...list.packages
+    .filter(pickable)
+    .map((pkg) => packageOption(pkg, list.profiles))
+    .toSorted((a, b) => a.label.localeCompare(b.label)),
+];
+
+/** What the new-session picker offers: the profiles that can run a session while Ratio is on, else nothing. */
 export const profileChoices = (list: HarnessesListResult): ProfileChoices =>
-  list.enabled
-    ? {
-        kind: "ready",
-        select: list.select,
-        options: [
-          NATIVE_OPTION,
-          ...list.packages
-            .filter(pickable)
-            .map((pkg) => packageOption(pkg, list.profiles))
-            .toSorted((a, b) => a.label.localeCompare(b.label)),
-        ],
-      }
-    : { kind: "off" };
+  list.enabled ? { kind: "ready", select: list.select, options: profileOptions(list) } : { kind: "off" };
 
 /** The option `harness.select` names, if the picker offers it. */
 export const defaultOption = (choices: ProfileChoices): ProfileOption | null =>
