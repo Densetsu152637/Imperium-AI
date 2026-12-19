@@ -53,7 +53,7 @@ export function DefaultProfileRow({
   ];
   const badge =
     entry.source === "user" ? (
-      <button className="ghost reset-link" onClick={() => onSet(entry.key, null)} title="Remove from your config file">
+      <button className="ghost reset-link" onClick={() => onSet(entry.key, null)} aria-label="Reset the default profile to native">
         reset
       </button>
     ) : null;
