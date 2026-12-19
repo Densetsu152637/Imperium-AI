@@ -99,7 +99,8 @@ export const J10: Journey = {
     });
     await page.reload({ waitUntil: "commit" });
     await expect(page.getByRole("status", { name: "Loading Imperium" })).toBeVisible();
-    expect(await light()).toBe(true);
+    // Polled: the body's background comes from the app's stylesheet, which may land after the loading screen shows.
+    await expect.poll(light).toBe(true);
     release();
     await expect(page.getByRole("status", { name: "Loading Imperium" })).toHaveCount(0);
 

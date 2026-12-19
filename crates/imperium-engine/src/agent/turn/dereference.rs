@@ -17,6 +17,9 @@ fn rewrite_prompt_tokens(request: &[ChatMessage]) -> Option<u32> {
     u32::try_from(estimate).ok()
 }
 
+/// The error a local rewrite reports when its call ran past the limit.
+const REWRITE_TIMED_OUT: &str = "the rewrite timed out";
+
 impl Agent {
     /// The de-reference step: one small call that rewrites `text` into a standalone prompt and
     /// names the entities it mentions. Skipped when the conversation and the state hold nothing
@@ -43,20 +46,26 @@ impl Agent {
         let prompt_tokens = rewrite_prompt_tokens(&request);
         let holder = self.holder();
         let started = Instant::now();
-        let call = self.rewrite_call(&model, &holder, prompt_tokens, &request, budget);
+        let call = self.rewrite_call(&model, &holder, prompt_tokens, &request, budget, limit);
         let mut stop = self.shared.controls.stop_signal();
+        // A hosted call is bounded as a whole; a local one inside `call`, once it holds a slot.
+        let whole = if model.local {
+            std::time::Duration::from_secs(24 * 3600)
+        } else {
+            limit
+        };
         let outcome = tokio::select! {
-            result = tokio::time::timeout(limit, call) => Some(result),
+            result = tokio::time::timeout(whole, call) => Some(result),
             Ok(_) = stop.wait_for(|stopped| *stopped) => None,
         };
         let completion = match outcome {
             None => return harness::Dereferenced::default(),
             Some(Ok(Ok(completion))) => completion,
-            Some(Ok(Err(error))) => {
+            Some(Ok(Err(error))) if error != REWRITE_TIMED_OUT => {
                 tracing::debug!(%error, "the de-reference step failed; using the original message");
                 return harness::Dereferenced::default();
             }
-            Some(Err(_)) => {
+            Some(Ok(Err(_)) | Err(_)) => {
                 self.emit(SessionEvent::Notice {
                     message: format!(
                         "the message was not rewritten: the rewrite took longer than {} s",
@@ -91,29 +100,36 @@ impl Agent {
         prompt_tokens: Option<u32>,
         request: &[ChatMessage],
         budget: u32,
+        limit: std::time::Duration,
     ) -> Result<Completion, String> {
         let ticket = self.client_for(model, holder, prompt_tokens, false).await?;
         let mut ignore = |_: &str| {};
-        let result = ticket
-            .client
-            .stream(
-                ChatRequest {
-                    model: &model.model,
-                    messages: request,
-                    tools: &[],
-                    slot: None,
-                    max_tokens: Some(
-                        ticket
-                            .max_tokens()
-                            .map_or(budget, |reserved| reserved.min(budget)),
-                    ),
-                    // A rewrite needs no deliberation: no reasoning control is sent.
-                    effort: None,
-                },
-                &mut ignore,
-            )
-            .await
-            .map_err(|error| error.to_string());
+        let streamed = ticket.client.stream(
+            ChatRequest {
+                model: &model.model,
+                messages: request,
+                tools: &[],
+                slot: None,
+                max_tokens: Some(
+                    ticket
+                        .max_tokens()
+                        .map_or(budget, |reserved| reserved.min(budget)),
+                ),
+                // A rewrite needs no deliberation: no reasoning control is sent.
+                effort: None,
+            },
+            &mut ignore,
+        );
+        // A local model's clock starts when its slot is held: waiting for a slot or for the
+        // model to load is no sign of a slow rewrite, and the turn needs both anyway.
+        let result = if model.local {
+            match tokio::time::timeout(limit, streamed).await {
+                Ok(done) => done.map_err(|error| error.to_string()),
+                Err(_) => Err(REWRITE_TIMED_OUT.to_string()),
+            }
+        } else {
+            streamed.await.map_err(|error| error.to_string())
+        };
         drop(ticket);
         result
     }

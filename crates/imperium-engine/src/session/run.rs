@@ -463,6 +463,7 @@ pub(super) fn harness_name(shared: &Shared) -> String {
 /// handle was dropped) or `stopped`. They run detached, so ending never waits for them.
 pub(super) fn session_ended(shared: &Shared, session_id: &str, reason: &str) {
     crate::knowledge::session_closed(shared);
+    shared.runtime.drop_saved_pools();
     shared.observe_in(
         &shared.workspace,
         HookEvent::SessionEnd,
