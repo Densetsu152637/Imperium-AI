@@ -260,3 +260,46 @@ fn launch_arguments_carry_the_plan() {
          --max-model-len 8192 --max-num-seqs 2 --gpu-memory-utilization 0.46"
     );
 }
+
+/// A Ratio-style turn that only ever calls under its pool holders (`<agent>/p0`, `/p1`) keeps
+/// its model claimed between calls, the whole turn through: another session's load waits for
+/// it, and gets the room once the last pool holder is asleep.
+#[tokio::test]
+async fn a_turn_that_used_only_pool_holders_keeps_the_model_claimed() {
+    let launcher = Arc::new(FakeLauncher::default());
+    let supervisor = supervisor(Arc::clone(&launcher));
+    // Each pool holder is attached at its first call, and holds no slot between calls.
+    let p0 = supervisor.attach("a", "session-a/root/p0");
+    drop(supervisor.acquire("a", "session-a/root/p0").await.unwrap());
+    let p1 = supervisor.attach("a", "session-a/root/p1");
+    drop(supervisor.acquire("a", "session-a/root/p1").await.unwrap());
+    assert_eq!(supervisor.loaded()[0].slots_in_use, 0);
+    assert!(supervisor.loaded()[0].claimed, "the turn claims the model");
+    let b = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move { supervisor.acquire("b", "session-b/root").await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!b.is_finished(), "b waits for the turn");
+    assert_eq!(supervisor.loaded()[0].model_id, "a");
+    // One holder asleep is not enough while the other still works.
+    let asleep0 = supervisor.waiting("a", "session-a/root/p0");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!b.is_finished(), "a holder still works");
+    // Every holder asleep (the turn is idle): the model may be swapped for the other session.
+    let asleep1 = supervisor.waiting("a", "session-a/root/p1");
+    let b = b.await.unwrap().unwrap();
+    assert_eq!(b.base_url, "http://fake/b/v1");
+    drop((p0, p1, asleep0, asleep1));
+}
+
+#[tokio::test]
+async fn a_model_reports_its_slots_before_and_after_loading() {
+    let launcher = Arc::new(FakeLauncher::default());
+    let supervisor = supervisor(launcher);
+    // Planned from the launch settings while it is not loaded; unknown models say nothing.
+    assert_eq!(supervisor.slots("a"), Some(2));
+    assert_eq!(supervisor.slots("nope"), None);
+    drop(supervisor.acquire("a", "s/root").await.unwrap());
+    assert_eq!(supervisor.slots("a"), Some(2));
+}

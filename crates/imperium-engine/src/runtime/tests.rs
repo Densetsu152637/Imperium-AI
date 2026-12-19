@@ -54,6 +54,7 @@ struct Fake {
     /// Every slot is busy until this is set.
     crowded: AtomicBool,
     throughput: Mutex<Vec<(String, u64)>>,
+    dropped: Mutex<Vec<String>>,
 }
 
 /// Counts a lease as held until it is dropped.
@@ -125,6 +126,14 @@ impl LocalModels for Fake {
 
     fn planned_context(&self, _model: &str) -> Option<u64> {
         Some(16_384)
+    }
+
+    fn slots(&self, _model: &str) -> Option<u32> {
+        Some(4)
+    }
+
+    fn drop_saved(&self, holder: &str) {
+        self.dropped.lock().unwrap().push(holder.to_owned());
     }
 
     fn record_throughput(&self, model: &str, completion_tokens: u64, _generating: Duration) {
@@ -459,4 +468,37 @@ fn the_window_falls_back_to_the_reported_one_then_to_the_default() {
     assert_eq!(effective_window(None, false, Some(16_384)), 16_384);
     assert_eq!(effective_window(None, false, None), DEFAULT_WINDOW_TOKENS);
     assert_eq!(effective_window(Some(8_000), true, None), 8_000);
+}
+
+#[tokio::test]
+async fn the_pools_saved_slots_are_dropped_once_when_the_session_ends() {
+    let fake = Arc::new(Fake::default());
+    let runtime = runtime(&fake);
+    let own = model(true, "llamacpp");
+    let mut other = model(true, "llamacpp");
+    other.model = "other".into();
+    // 4 slots: a pool of 2 for each model.
+    let turn = runtime
+        .turn(&own, "s/root", true)
+        .expect("a local model has holders");
+    let _alias = runtime
+        .turn(&other, "s/root", false)
+        .expect("so does an alias");
+    drop(turn);
+    runtime.drop_saved_pools();
+    let mut dropped = fake.dropped.lock().unwrap().clone();
+    dropped.sort();
+    // The agent's own holder is the agent's; every pool holder and the alias's own are dropped.
+    assert_eq!(
+        dropped,
+        [
+            "s/root/other",
+            "s/root/other/p0",
+            "s/root/other/p1",
+            "s/root/p0",
+            "s/root/p1"
+        ]
+    );
+    runtime.drop_saved_pools();
+    assert_eq!(fake.dropped.lock().unwrap().len(), 5, "dropped once");
 }
