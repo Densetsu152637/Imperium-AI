@@ -27,6 +27,7 @@ test-check-runner-routing.sh.
   check-runner-routing.py [workflow-file ...]    (default: .github/workflows/*.y*ml)
 """
 import glob
+import os
 import re
 import sys
 
@@ -59,9 +60,42 @@ class UniqueKeyLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep)
 
 
+GENERATED_MATRIX = re.compile(r"\$\{\{ fromJSON\(needs\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.matrix\) \}\}")
+MATRIX_SCRIPT = "scripts/ci/build-matrix.sh"
+MATRIX_ROW = re.compile(r'^\s*"([A-Za-z0-9-]+) (\S+) ')
+
+# Set by check(): the workflow's path and its parsed jobs, to resolve a generated matrix.
+CONTEXT = {"path": None, "jobs": {}}
+
+
+def generated_runners(job):
+    """The runner labels of a matrix that a sibling job generates with scripts/ci/build-matrix.sh,
+    or None unless the matrix is exactly that, the script is this repository's and every row's
+    runner is a hosted label and no local label appears anywhere in the script."""
+    matrix = (job.get("strategy") or {}).get("matrix")
+    m = GENERATED_MATRIX.fullmatch(matrix) if isinstance(matrix, str) else None
+    if not m or m.group(1) not in (job.get("needs") if isinstance(job.get("needs"), list) else [job.get("needs")]):
+        return None
+    maker = CONTEXT["jobs"].get(m.group(1))
+    if not isinstance(maker, dict) or MATRIX_SCRIPT not in str(maker.get("steps")):
+        return None
+    try:
+        # .github/workflows/<file> -> the repository root
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(CONTEXT["path"]))))
+        text = open(os.path.join(root, MATRIX_SCRIPT), encoding="utf-8").read()
+    except OSError:
+        return None
+    if SELF_HOSTED.search(text) or "self-hosted" in text.lower() or "imperium-local" in text:
+        return None
+    rows = [r.group(2) for r in map(MATRIX_ROW.match, text.splitlines()) if r]
+    return rows or None
+
+
 def matrix_values(job, axis):
     """Every value of `axis` in the job's matrix, or None when it is not a plain list of strings."""
     matrix = (job.get("strategy") or {}).get("matrix")
+    if axis == "runner" and isinstance(matrix, str):
+        return generated_runners(job)
     if not isinstance(matrix, dict):
         return None
     values = []
@@ -136,6 +170,7 @@ def check(path):
     except Exception as e:  # unparsable: GitHub would reject it too, but do not guess
         return [f"{path}: cannot parse: {e}"]
     jobs = (doc or {}).get("jobs") or {}
+    CONTEXT.update(path=path, jobs=jobs)
     allowed = set()
     for name, job in jobs.items():
         if isinstance(job, dict) and "uses" in job:
