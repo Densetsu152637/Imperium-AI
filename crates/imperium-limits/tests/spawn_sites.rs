@@ -89,7 +89,6 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         TEST_PROCESS,
     ),
     ("crates/imperium-local/src/searxng_env.rs", 6, MODELS),
-    ("crates/imperium-local/src/speech.rs", 2, MODELS),
     ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
     ("crates/imperium-mcp/src/servers/spawn.rs", 2, BUILDS),
