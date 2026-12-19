@@ -141,6 +141,12 @@
   color: var(--text-muted);
 }
 
+/* The Ratio profile: a new session's picker, and the open session's profile beside its model. */
+.session-footer .profile-select-button .select-value,
+.session-footer .profile-select-button .select-value.placeholder {
+  color: var(--text-muted);
+}
+
 .session-footer .model-select-button .select-value {
   color: var(--text);
   font-weight: var(--fw-medium);
