@@ -78,6 +78,13 @@ test("a window attached to another daemon: the app's refusal also leads to a nat
   assert.equal(outcome.ok && outcome.value.refused, words);
 });
 
+test("the refusal shown is the daemon's own words, without the app connection's error prefix", async () => {
+  const own = connection(() => new Error("imperium-core returned error -32005: nobody may select a session's harness on a daemon in server mode"));
+  const webview = connection();
+  const outcome = await createWithProfile({ webview: webview.caller, own: own.caller }, { environment_id: "env", harness: "emperor" }, false);
+  assert.equal(outcome.ok && outcome.value.refused, "nobody may select a session's harness on a daemon in server mode");
+});
+
 test("any other refusal creates nothing, and no other profile is tried", async () => {
   const own = connection(() => new Error("imperium-core returned error -32602: user:broken does not compile"));
   const webview = connection();

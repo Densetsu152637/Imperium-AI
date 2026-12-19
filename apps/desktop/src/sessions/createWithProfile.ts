@@ -49,6 +49,9 @@ export const notLocalRefusal = (error: unknown): boolean => {
   return code === FORBIDDEN || /returned error -32005\b/.test(text) || /attached to another imperium-core/.test(text);
 };
 
+/** The refusal's own words, without the app's `imperium-core returned error <code>: ` prefix. */
+const refusalWords = (error: unknown): string => rejectionText(error).replace(/^imperium-core returned error -?\d+: /, "");
+
 /** Settles `promise` as a Result, so the steps below compose without try/catch. */
 const settle = <T,>(promise: Promise<T>): Promise<Result<T, unknown>> =>
   promise.then(
@@ -71,5 +74,5 @@ export async function createWithProfile(callers: Callers, params: SessionCreateP
   };
   const first = await create(params, null);
   if (first.ok || !userChoice(params.harness) || !notLocalRefusal(first.error)) return first;
-  return create({ ...params, harness: NATIVE }, rejectionText(first.error));
+  return create({ ...params, harness: NATIVE }, refusalWords(first.error));
 }
