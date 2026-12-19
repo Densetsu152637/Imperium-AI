@@ -1,0 +1,332 @@
+//! The woken turn of the session that owns the pull request: capped from before the message is
+//! sent until the turn and its subagents are over.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use imperium_engine::Session;
+use imperium_protocol::methods::SESSION_UPDATED;
+use imperium_protocol::session::{AgentEvent, AgentStatus, ROOT_AGENT, SessionEvent};
+use tokio::sync::broadcast;
+
+use super::owner::ready_after_cap;
+#[cfg(feature = "testing")]
+use super::testing;
+use crate::DaemonState;
+use crate::budgets::SOURCE_AUTOFIX;
+
+const WAKE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+/// How the owner's turn ended.
+pub(super) enum Owned {
+    /// The woken turn ended, with the model's final text.
+    Done(String),
+    /// Something else had the session (a turn of the user's started first): nothing was sent, or
+    /// the wake message was taken back out of the queue, and the work goes back.
+    Raced,
+    Failed(String),
+    /// It stopped before the turn started (a budget stop, a session that closed): nothing
+    /// ran, so the merge the daemon started can be put back.
+    NotStarted(String),
+}
+
+/// Waits for the turn the wake message starts. Permission requests become approvals (once the
+/// wake's own turn runs), and a question the model asks the user is left for the user to
+/// answer. Turn events before the turn of `id` started (a turn of the user's own) are not the
+/// wake's: if one starts first, the wake message is taken back out of the queue and `Ok(true)`
+/// says so; `Ok(false)` is the wake's own turn ending.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn follow(
+    state: Option<&Arc<DaemonState>>,
+    session: &Arc<Session>,
+    events: &mut broadcast::Receiver<AgentEvent>,
+    prompt: &str,
+    id: &str,
+    started: &mut bool,
+    reply: &mut String,
+    on_start: &(dyn Fn() + Sync),
+) -> Result<bool, String> {
+    loop {
+        let event = match events.recv().await {
+            Ok(event) => event,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return Err("the session ended".into()),
+        };
+        let root = event.agent_id == ROOT_AGENT;
+        match event.event {
+            SessionEvent::PermissionRequested {
+                request_id,
+                tool,
+                summary,
+                ..
+            } if *started => {
+                if let Some(state) = state {
+                    state.bridge_permission(session, request_id, &tool, summary);
+                }
+            }
+            SessionEvent::TurnStarted { text, .. } if root && !*started => {
+                if text == prompt || session.turn_message().as_deref() == Some(id) {
+                    *started = true;
+                    on_start();
+                } else if session.remove_queued(None, id).is_ok() {
+                    return Ok(true);
+                }
+            }
+            SessionEvent::TextDelta { text } if root && *started => reply.push_str(&text),
+            SessionEvent::TurnCompleted { .. } if root && *started => return Ok(false),
+            SessionEvent::TurnFailed { message } if root && *started => return Err(message),
+            _ => {}
+        }
+    }
+}
+
+/// Waits until no subagent of the session is working. A paused one is cancelled: it would run
+/// on the session's permissions again when resumed. They share the session's permissions, so
+/// the cap stays on until they are done. `None` waits without limit. A session is woken only
+/// when none of its subagents is working or paused ([`ready`]), so the paused ones cancelled
+/// here are the wake's own.
+pub(super) async fn settle_agents(session: &Session, within: Option<Duration>) -> bool {
+    let deadline = within.map(|within| Instant::now() + within);
+    loop {
+        let mut working = false;
+        for agent in session.agents() {
+            if agent.agent_id == ROOT_AGENT {
+                continue;
+            }
+            match agent.status {
+                AgentStatus::Running => working = true,
+                AgentStatus::Paused => {
+                    let _ = session.cancel_agent(&agent.agent_id);
+                }
+                _ => {}
+            }
+        }
+        if !working {
+            return true;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Denies what the session still waits for, and the approval cards that stand for it (found by
+/// the session id stored with each card, never by their text).
+pub(super) fn deny_waiting(state: &DaemonState, session: &Session) {
+    session.deny_pending_requests();
+    state.approvals().deny_session(session.id(), "tool");
+}
+
+/// How long a wake turn of `session` may take.
+pub(super) fn wake_timeout(_session: &str) -> Duration {
+    #[cfg(feature = "testing")]
+    if let Some(timeout) = testing::timeout_for(_session) {
+        return timeout;
+    }
+    WAKE_TIMEOUT
+}
+
+/// Tells clients the session's mode may have changed (the cap shows as `ask`).
+pub(super) fn announce_session(state: &DaemonState, session: &Session) {
+    state.announce(SESSION_UPDATED, state.summary(session));
+}
+
+/// What a wake holds on the owning session while its turn runs: the cap, and the tag that
+/// counts the session's model calls toward the auto-fix budget. Both go when this is dropped.
+pub(super) struct Hold {
+    _cap: crate::permissions::TurnCap,
+    state: Arc<DaemonState>,
+    session_id: String,
+}
+
+impl Hold {
+    /// Takes the cap and tags the session's model calls as auto-fix's.
+    pub(super) fn new(
+        state: &Arc<DaemonState>,
+        session: &Session,
+        cap: crate::permissions::TurnCap,
+    ) -> Self {
+        state.budgets().tag_session(session.id(), SOURCE_AUTOFIX);
+        Hold {
+            _cap: cap,
+            state: Arc::clone(state),
+            session_id: session.id().to_string(),
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // The session's model calls are recorded from its events by another task, a moment
+        // after they happen: the tag stays a little longer so the turn's last calls count.
+        let (state, id) = (Arc::downgrade(&self.state), self.session_id.clone());
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    tokio::time::sleep(UNTAG_AFTER).await;
+                    if let Some(state) = state.upgrade() {
+                        state.budgets().untag_session(&id);
+                    }
+                });
+            }
+            Err(_) => self.state.budgets().untag_session(&id),
+        }
+    }
+}
+
+/// Stops counting `session_id`'s model calls toward the auto-fix budget after
+/// [`UNTAG_AFTER`], once the calls of the turn that just ended are recorded.
+pub(crate) fn untag_later(state: &Arc<DaemonState>, session_id: &str) {
+    let (state, id) = (Arc::downgrade(state), session_id.to_string());
+    tokio::spawn(async move {
+        tokio::time::sleep(UNTAG_AFTER).await;
+        if let Some(state) = state.upgrade() {
+            state.budgets().untag_session(&id);
+        }
+    });
+}
+
+/// How long a woken turn's calls keep counting toward the auto-fix budget after it ends.
+pub(super) const UNTAG_AFTER: Duration = Duration::from_secs(5);
+
+/// Runs the wake as a turn of the owning session, capped from before the message is sent until
+/// the turn and its subagents are over. The cap is applied first, then the session is checked
+/// again (a turn of the user's may have started since the first check), then the message is
+/// sent under an id that tells its turn from any other. If the turn does not end in time the
+/// session is stopped and the cap stays on until the turn really ends, so resuming it later
+/// does not run it uncapped.
+pub(super) async fn owner_turn(
+    state: &Arc<DaemonState>,
+    session: &Arc<Session>,
+    prompt: &str,
+    on_start: &(dyn Fn() + Sync),
+) -> Owned {
+    let Some(cap) = crate::permissions::TurnCap::apply(session) else {
+        return Owned::Raced;
+    };
+    let hold = Hold::new(state, session, cap);
+    announce_session(state, session);
+    let mut events = session.subscribe();
+    #[cfg(feature = "testing")]
+    testing::paused(session.id()).await;
+    if !ready_after_cap(session) {
+        drop(hold);
+        announce_session(state, session);
+        return Owned::Raced;
+    }
+    if let Err(stop) = crate::budgets::check(state, session.id(), false) {
+        drop(hold);
+        announce_session(state, session);
+        return Owned::NotStarted(stop.message);
+    }
+    let id = session.reserve_message_id();
+    if session.send_as(id.clone(), prompt.to_string()).is_err() {
+        drop(hold);
+        announce_session(state, session);
+        return Owned::NotStarted("the session closed before it started".to_string());
+    }
+    let (mut started, mut reply) = (false, String::new());
+    let timeout = wake_timeout(session.id());
+    let outcome = tokio::time::timeout(
+        timeout,
+        follow(
+            Some(state),
+            session,
+            &mut events,
+            prompt,
+            &id,
+            &mut started,
+            &mut reply,
+            on_start,
+        ),
+    )
+    .await;
+    match outcome {
+        Ok(Ok(true)) => {
+            drop(hold);
+            announce_session(state, session);
+            Owned::Raced
+        }
+        Ok(result) => {
+            // The root's turn ended; its subagents may still work under the same permissions.
+            let settled = settle_agents(session, Some(timeout)).await;
+            if !settled {
+                stop_and_keep(state, session, hold, events, (&id, prompt), started);
+                return Owned::Failed(
+                    "subagents were still working when the wake ended; the session was stopped and stays capped until they end"
+                        .to_string(),
+                );
+            }
+            drop(hold);
+            announce_session(state, session);
+            match result {
+                Ok(_) => Owned::Done(reply.trim().to_string()),
+                Err(message) => Owned::Failed(message),
+            }
+        }
+        Err(_) => {
+            // Stopping pauses the turn; it would go on uncapped if the cap were lifted now.
+            stop_and_keep(state, session, hold, events, (&id, prompt), started);
+            Owned::Failed(format!(
+                "timed out after {} s; the session was stopped and stays capped until its turn ends",
+                timeout.as_secs()
+            ))
+        }
+    }
+}
+
+/// Stops the session and denies what it waits for, then keeps `hold` (the cap) until the woken
+/// turn has really ended, so resuming it later does not run it uncapped.
+fn stop_and_keep(
+    state: &Arc<DaemonState>,
+    session: &Arc<Session>,
+    hold: Hold,
+    events: broadcast::Receiver<AgentEvent>,
+    turn: (&str, &str),
+    started: bool,
+) {
+    session.stop();
+    deny_waiting(state, session);
+    keep_until_done(
+        Arc::clone(state),
+        Arc::clone(session),
+        hold,
+        events,
+        (turn.0.to_string(), turn.1.to_string()),
+        started,
+    );
+}
+
+/// Keeps `hold` until the woken turn has really ended (it may be paused, and runs capped when
+/// resumed) and the subagents are done, then lets go of it.
+pub(super) fn keep_until_done(
+    state: Arc<DaemonState>,
+    session: Arc<Session>,
+    hold: Hold,
+    mut events: broadcast::Receiver<AgentEvent>,
+    (id, prompt): (String, String),
+    mut started: bool,
+) {
+    tokio::spawn(async move {
+        // A message that never started is taken out of the queue; if it has just started, its
+        // turn is followed to its end like one that had.
+        if started || session.remove_queued(None, &id).is_err() {
+            let mut reply = String::new();
+            let _ = follow(
+                None,
+                &session,
+                &mut events,
+                &prompt,
+                &id,
+                &mut started,
+                &mut reply,
+                &|| {},
+            )
+            .await;
+        }
+        settle_agents(&session, None).await;
+        drop(hold);
+        announce_session(&state, &session);
+    });
+}

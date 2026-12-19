@@ -3,7 +3,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
 import { App } from "./App";
-import { armSplash, bootTheme, THEME_KEY } from "./shared/boot";
+import { armSplash, bootPalettes, bootTheme, THEME_KEY } from "./shared/boot";
 import { applySettings, loadSettings, resolvedTheme } from "./settings/settings";
 import { loadStore } from "./shared/store";
 import "./styles/index.css";
@@ -12,17 +12,20 @@ import "./styles/index.css";
 // timer inside armSplash removes it anyway if they never do.
 armSplash();
 
-// Paint the last theme until the saved settings are read, so neither theme flashes the other.
+// Paint the last theme and palettes until the saved settings are read, so neither theme flashes the other.
 // index.html already set it from the same key; this covers a stale or unavailable key.
-function rememberedTheme(): string | null {
+const recall = (key: string): string | null => {
   try {
-    return localStorage.getItem(THEME_KEY);
+    return localStorage.getItem(key);
   } catch {
-    // Unavailable storage: follow the operating system.
+    // Unavailable storage: follow the operating system, with the default palettes.
     return null;
   }
-}
-document.documentElement.dataset.theme = bootTheme(rememberedTheme(), resolvedTheme("system") === "light");
+};
+const palettes = bootPalettes(recall);
+document.documentElement.dataset.theme = bootTheme(recall(THEME_KEY), resolvedTheme("system") === "light");
+document.documentElement.dataset.dark = palettes.darkPalette;
+document.documentElement.dataset.light = palettes.lightPalette;
 
 // Settings and layout come from local files; load them before the first paint so the window
 // opens as it was left.

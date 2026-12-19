@@ -13,7 +13,7 @@ export const COPY = {
   deny: "Deny",
   /** The "always" ways to allow, behind one step. */
   always: "Always…",
-  /** The themes' labels; their names (Imperium Navy, Imperium Ice) are the descriptions. */
+  /** The themes' labels; each theme's palettes have their own names (settings/palettes.ts in the desktop app). */
   themeDark: "Dark",
   themeLight: "Light",
   /** The panel whose id is `projects`. */

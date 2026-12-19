@@ -8,13 +8,12 @@ use std::time::Instant;
 
 use imperium_api::{ChatMessage, ToolCall, ToolSpec, Usage};
 use imperium_api::{
-    Effort, Load, LocalRequest, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest,
-    ToolContext, ToolEvent, ToolGroup, ToolProvider, parse_arguments as parse,
-    truncate_chars as truncate,
+    Effort, Load, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest, ToolContext,
+    ToolEvent, ToolGroup, ToolProvider, parse_arguments as parse, truncate_chars as truncate,
 };
 use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_config::{Location, Tier};
-use imperium_models::{ChatClient, ChatRequest, Endpoint, StreamDelta};
+use imperium_models::{ChatClient, ChatRequest, StreamDelta};
 use imperium_policy::permissions::{CallKind, Decision, Judgement, Refusal, Target, suggest};
 use imperium_policy::{SHELL_TOOLS, ToolSource};
 use imperium_protocol::patterns;
@@ -61,6 +60,7 @@ mod specs;
 mod tools;
 mod turn;
 
+use crate::runtime::{DEFAULT_WINDOW_TOKENS, currency_of, millis, token_usage};
 pub(crate) use auto::AutoGuard;
 use auto::{AutoGate, builtin_input, provider_input};
 use catalog::*;
@@ -80,7 +80,6 @@ pub(crate) use specs::{
 };
 pub(crate) use tools::shown;
 use tools::*;
-pub(crate) use turn::effective_window;
 use turn::*;
 
 use crate::agents::{AgentKind, Frozen, FrozenTool, NamedAgent, task_number};
@@ -96,7 +95,7 @@ use crate::queue::{Inbox, QueueError, steering_text};
 use crate::session::{SessionMemory, Shared, lock};
 use crate::spill;
 use crate::{ResolvedModel, TaskRequest, escalate, route, route_noted};
-use imperium_api::{LocalLease, LocalModels, LocalPresence};
+use imperium_api::{LocalModels, LocalPresence};
 
 /// Longest tool output or report shown in events (the model receives the full text).
 const EVENT_OUTPUT_CHARS: usize = 2_000;
@@ -114,8 +113,6 @@ const MAX_CHUNKS: usize = 64;
 const MAX_CHUNK_AGENTS: usize = 256;
 /// Share of a chunk model's window, in percent, that one chunk may take.
 const CHUNK_WINDOW_PERCENT: u64 = 60;
-/// The window assumed when none is known, in tokens.
-const DEFAULT_WINDOW_TOKENS: u64 = 32_768;
 /// How long `ask_user` waits for an answer before taking the recommendations.
 const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// Most options a `request_clarification` shows.
@@ -127,8 +124,6 @@ const MAX_AMBIGUITY_HINTS: usize = 2;
 const MAX_REWRITE_TOKENS: u32 = 2_000;
 const MAX_REWRITE_SECONDS: u64 = 120;
 const MAX_REWRITE_HISTORY_CHARS: usize = 20_000;
-/// How often a call waiting for a local model looks at why it waits.
-const WAIT_REASON_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 /// What a turn produced, for a parent awaiting a subagent.
 pub(crate) struct TurnOutcome {
     pub text: String,
@@ -875,7 +870,7 @@ impl Agent {
     }
     /// The local runtime, when this agent's model runs on it.
     fn local_models(&self) -> Option<&dyn LocalModels> {
-        self.shared.local.as_deref().filter(|_| self.model.local)
+        self.shared.runtime.local_for(&self.model)
     }
     /// Runs a tool call an outside caller sent through the MCP bridge (`imperium mcp-serve
     /// --tools`), between turns. It is dispatched exactly like a call the model makes: every
@@ -930,35 +925,6 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn a_streamed_window_is_shown_and_recorded() {
-        let (shown, recorded) =
-            generation_speed(40, Duration::from_secs(5), Some(Duration::from_secs(2)));
-        assert_eq!(shown, Some(20.0));
-        assert_eq!(recorded, Some(Duration::from_secs(2)));
-    }
-
-    #[test]
-    fn a_short_reply_is_shown_over_the_whole_call_but_not_recorded() {
-        let (shown, recorded) =
-            generation_speed(2, Duration::from_secs(10), Some(Duration::from_millis(50)));
-        assert_eq!(shown, Some(0.2));
-        assert_eq!(recorded, None);
-        let (shown, recorded) = generation_speed(30, Duration::from_secs(3), None);
-        assert_eq!(shown, Some(10.0));
-        assert_eq!(recorded, None);
-    }
-
-    #[test]
-    fn the_window_falls_back_to_the_reported_one_then_to_the_default() {
-        assert_eq!(effective_window(Some(8_000), false, Some(4_096)), 8_000);
-        assert_eq!(effective_window(Some(8_000), true, Some(4_096)), 4_096);
-        assert_eq!(effective_window(None, false, Some(16_384)), 16_384);
-        assert_eq!(effective_window(None, false, None), DEFAULT_WINDOW_TOKENS);
-        assert_eq!(effective_window(Some(8_000), true, None), 8_000);
-    }
 
     #[test]
     fn clipped_reports_say_so() {

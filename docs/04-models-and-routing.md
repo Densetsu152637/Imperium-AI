@@ -385,10 +385,129 @@ before it downloads:
 - **Fallback.** After unpacking, the build is checked as in [runtime readiness](#runtime-readiness).
   A build that does not start is removed and the next one tried; one that starts but does not
   see the GPU is kept only if no later build does better. A failed download stops the install.
-- **Where.** `<data>/runtimes/llama.cpp/<ref>/imperium-runtime-llama.cpp-<build>/bin/`, with an
-  `imperium-runtime.json` recording the assets and digests. `<data>/runtimes/llama.cpp/active.json`
-  names the release new loads use and the one kept before it; the first installed build of the
-  list above, in that release, is used.
+- **Where.** Machine-wide when it can be, so every user of the machine and other tools share
+  one copy, else in the user's data folder; see [machine-wide install](#machine-wide-llamacpp-install).
+  Either way the layout is `runtimes/llama.cpp/<ref>/imperium-runtime-llama.cpp-<build>/bin/`,
+  with an `imperium-runtime.json` recording the assets and digests, and
+  `runtimes/llama.cpp/active.json` names the release new loads use and the one kept before it;
+  the first installed build of the list above, in that release, is used.
+
+### Machine-wide llama.cpp install
+
+Imperium installs llama.cpp once per machine, in a folder only administrators write and
+everyone reads, instead of one private copy per user:
+
+| OS | Machine-wide folder (`<machine>`) | Builds |
+| -- | -- | -- |
+| Windows | `Program Files\Imperium` (the `FOLDERID_ProgramFiles` known folder, never the `ProgramFiles` variable) | `<machine>\runtimes\llama.cpp\<ref>\imperium-runtime-llama.cpp-<build>\bin\llama-server.exe` |
+| Linux | `/opt/imperium` | `/opt/imperium/runtimes/llama.cpp/<ref>/imperium-runtime-llama.cpp-<build>/bin/llama-server` |
+| macOS | `/Library/Application Support/Imperium` | same layout; no elevated install yet (see below) |
+
+- **Approval.** Before anything is downloaded, `imperium runtime install`, `imperium runtime
+  update` and the app's *Download and install* step say where the build goes: machine-wide in
+  `<machine>/runtimes/llama.cpp/<ref>` for every user, with an administrator prompt to follow
+  that names the release and that folder (`runtime.check_update`'s `target` is `machine`), or
+  for this user only and why.
+- **Rollback only when asked.** A release older than the machine-wide build in use (the pinned
+  release an older Imperium installs, say) goes machine-wide only when the user asked to roll
+  that build back for every user: `imperium runtime install --rollback` (`runtime.install` with
+  `rollback: true`), whose approval says *rolls the machine-wide llama.cpp back from (newer) to
+  (release) ... for every user* and whose administrator prompt shows `--rollback`. Without it
+  the build is installed for this user only, no administrator is asked, and the message says
+  *the machine-wide build (newer) is newer*; the approval says so before anything is downloaded.
+  The same rule holds when the daemon may write the machine-wide folder itself, and the elevated
+  run refuses an older release without `--rollback` (exit 3). `runtime.update` and the app only
+  ever install a newer release.
+- **Install and update.** `runtime.install` and `runtime.update` (Imperium's own build) download,
+  verify and smoke-test the build as the user, exactly as above, in
+  `<data>/runtimes/machine-staging`, keeping the verified release archives. The build then goes
+  machine-wide: directly when the daemon may write the machine-wide folder (it runs as an
+  administrator or root), otherwise through **one** elevated run of its own executable,
+  `imperium-core runtime-promote --release <ref> --pack <build> --to <machine> --archives
+  <folder> [--rollback]` (the UAC prompt on Windows, whose details show that command line;
+  `pkexec` on Linux). No shell runs: on Windows the program is started with `ShellExecuteExW`
+  (`runas`) and each argument quoted for `CommandLineToArgvW`, from the executable's path with
+  every link resolved, the exact path the check below passed for.
+- **Only an administrators-only program is elevated.** Before the prompt, the daemon checks that
+  its executable, the folder it is in and every folder above it can be changed only by the
+  system, Administrators or TrustedInstaller (Windows: owner and allow entries; Unix: owned by
+  root and writable by no one else), so no other account can replace it or plant a DLL beside it.
+  Imperium installed for one user fails this (the Windows installer's default per-user mode puts
+  it in `%LOCALAPPDATA%\Programs`, which the user owns): it never elevates, keeps the build for
+  this user and says *machine-wide runtimes need Imperium installed for all users
+  (per-machine)*. Installing Imperium per-machine (under Program Files) is what enables the
+  machine-wide runtime; the installer's mode is not changed by this.
+- **What the elevated run trusts: nothing from the user's side.** Its command line names only
+  the release (`b<digits>`), the build (`<os>-<arch>-<backend>`), the machine-wide folder, which
+  must be exactly the one it works out itself (never the `ProgramFiles` variable), and the folder
+  the archives were downloaded to, plus `--rollback` when the user asked to roll the machine-wide
+  build back to this older release: without it such a release is refused (exit 3), so an older
+  build with a known flaw is never put in place for every account without the user asking and
+  the prompt saying so (the daemon adds the flag, and logs a warning, only for a rollback the
+  user asked for, never because the release happens to be older). It
+  reads the release's asset list and SHA-256 digests from GitHub's API itself, over TLS with a
+  client that takes nothing from the user's settings, which a program of the same account could
+  change: no proxy (neither the `*_PROXY` variables nor the system setting), only the certificate
+  authorities built into Imperium (never the user's or the system's certificate stores), `https`
+  only, redirects only to `api.github.com` (at most three), and time limits. So behind a proxy
+  that blocks direct connections, or offline, the elevated run cannot read the release (exit 6)
+  and nothing goes machine-wide: the install says *the elevated install could not read
+  llama.cpp's release from GitHub (it contacts api.github.com directly and ignores proxies...)*
+  and keeps the build for this user only. It picks the build's
+  assets from that list, copies each archive (opened without following a link at its name, and checked to be that file once open) into an
+  administrators-only staging folder beside the releases while hashing it, refuses any whose
+  digest differs from the release's, and unpacks the build there from those copies itself, with
+  the same guarded unpacking as any install. Links in the folders above an archive only change
+  which bytes are read, and those must match the release. The finished build is renamed into
+  place: a build of the same release already there is kept when identical; otherwise it is
+  renamed aside first, the new one renamed in, and the old one removed only then (renamed back if
+  that fails), so a build whose files are in use stays whole and in use. Then `active.json` is
+  switched (a temporary file renamed, so a reader sees the old or the new build) and the build
+  used before is kept for rollback, at most two. It reports only an exit code (3: request
+  refused, 4: an archive does not match the release, 5: could not write, 6: the release could not
+  be read from GitHub, 7: the machine-wide folder is not administrators-only) and writes nothing
+  into the user's folders. Back as the user, the daemon checks that the build in place holds
+  exactly the files of the build it verified and smoke-tested, and that `active.json` names it.
+- **Permissions.** The elevated run gives `<machine>/runtimes` a protected list on Windows
+  (system and Administrators full control, Users read and run, inherited by everything below)
+  and checks it and every folder above it are administrators-only before writing; on Unix
+  folders are `0755`, files `0755` or `0644` and `active.json` `0644`, owned by root. Readers use
+  the machine-wide builds only while `runtimes/llama.cpp` and every folder above it pass the same
+  check: a machine-wide folder another account could have written is never run from.
+- **Without elevation the build stays the user's.** When the prompt is declined, the user has no
+  administrator rights, no prompt can be shown (no desktop, no polkit agent), Imperium is
+  installed per-user, or the OS has no elevated install (macOS for now), the verified build moves
+  to `<data>/runtimes/llama.cpp/` and is switched to there, and the install's message says
+  *installed for this user only, not machine-wide: (reason)*. `imperium runtime install` prints
+  it, and the app's runtime card shows it once the install is done. With `IMPERIUM_HOME` set (a
+  self-contained home, every test) there is no machine-wide folder: nothing is read from or
+  written to it.
+- **Which build is used.** In each folder the build is chosen as below ([which
+  `llama-server`](#runtimes)); between the two, a machine-wide build installed in an
+  administrators-only folder wins over every build of the user's own, whatever its release, so
+  one shared install serves every account. The user's builds are used when there is none, or
+  first when the user turns on `runtime.llamacpp.prefer_user_build`. So after updating Imperium,
+  the first run reads a machine-wide build as soon as one is installed and verified, and stops
+  using the user's earlier copy. That copy is **not** deleted by Imperium: remove
+  `<data>/runtimes/llama.cpp/` yourself once the machine-wide build works (on Windows
+  `%LOCALAPPDATA%\Imperium\data\runtimes\llama.cpp`, on Linux
+  `~/.local/share/imperium/runtimes/llama.cpp`, on macOS
+  `~/Library/Application Support/Imperium/runtimes/llama.cpp`). An update the user installs for
+  themselves after declining elevation is used only with `prefer_user_build` on (the install's
+  message says so). `imperium runtime use --build` switches only the user's own builds and is
+  refused while a machine-wide build is in use, unless `prefer_user_build` is on.
+- **Other tools.** Any tool that accepts a path to `llama-server` or `llama-cli` can use the
+  machine-wide build: read the release from `<machine>/runtimes/llama.cpp/active.json` (or the
+  server path `imperium runtime status` prints) and point the tool at
+  `<machine>/runtimes/llama.cpp/<release>/imperium-runtime-llama.cpp-<build>/bin/`. The path
+  names the release, so after an update re-point the tool; the build before stays installed
+  until the next update. LM Studio does not use external llama.cpp installs (it bundles its own
+  runtimes), so it is not wired to this folder.
+- **vLLM is not installed machine-wide.** On Linux the managed vLLM environment stays a per-user
+  `uv` environment in `<data>/runtimes` (a Python environment is not relocatable, and installing
+  it elevated would run package build steps as an administrator). vLLM has no native Windows
+  build: on Windows it keeps running inside WSL2 ([vLLM in WSL2](#vllm-in-wsl2-windows-implemented))
+  or a container, as before.
 
 **Which `llama-server` is used**, in order: `runtime.llamacpp.custom_path`; an installed build
 (of the release `active.json` names, else of the pinned release, else of the newest earlier
@@ -452,7 +571,8 @@ llama.cpp has no updater of its own, so Imperium updates it, only when the user 
   `runtime.update`) shows the source, the build for this machine (CUDA 13, CUDA 12, Vulkan,
   then CPU: the same order as an install, but never trading a GPU build for the CPU's), its
   size and where it goes, and asks (`--yes` approves it). It installs the latest release side
-  by side under `<data>/runtimes/llama.cpp/<bNNNNN>/` through the same download, SHA-256
+  by side under `runtimes/llama.cpp/<bNNNNN>/` (machine-wide after one administrator prompt, else
+  in the user's data folder; see [machine-wide install](#machine-wide-llamacpp-install)) through the same download, SHA-256
   verification and guarded unpacking as an install (a mismatch or a missing digest refuses it
   and changes nothing), runs `llama-server --version`, `--help` (every flag Imperium passes)
   and `--list-devices`, and only then switches `active.json` to it. A build that does not start,
@@ -925,7 +1045,7 @@ again).
 
 **Implemented:** `imperium-core` owns every decision about which local models
 and KV caches are in memory; the `imperium-local` supervisor carries them out and decides
-nothing on its own. The controller (`crates/imperium-core/src/residency.rs`) is a plan → actions
+nothing on its own. The controller (`crates/imperium-core/src/residency/mod.rs`) is a plan → actions
 loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`, `save_slot`,
 `restore_slot`, `resize_pool` and `set_budget`, each with a reason.
 
@@ -938,6 +1058,20 @@ loop over one vocabulary (`imperium-local::residency`): actions `load`, `unload`
   the elastic pools item under the one KV pool. The supervisor executes each action (`Supervisor::execute`) and refuses one that would
   move a model or slot in use, or an idle unload of a model used again since it was planned. The
   supervisor no longer runs an idle-unload timer or a settings-restart task of its own.
+- **Hardware-Lock knows what stays resident.** While a model is loaded the daemon keeps one
+  *external holder* record for its server in the Hardware-Lock folder
+  (`~/.claude/hardware-lock/v2/external/imperium-<pid>.json`, or under
+  `IMPERIUM_HARDWARE_LOCK_ROOT` when Hardware-Lock has its `lockRoot` option set), labelled
+  `imperium runtime: <model> resident`, with the model's VRAM and, when it is offloaded to the CPU,
+  its RAM, in MiB (`crates/imperium-core/src/runtime_lock.rs`). The record is keyed to the server's
+  process id: Hardware-Lock counts it as a lease while that process runs and deletes it once the
+  process is gone, so a crash never strands VRAM, and the daemon removes it on unload. It is rewritten
+  when the model's memory changes and is best effort: with no Hardware-Lock folder nothing is
+  written, and a failure never fails a load. **An agent task on an already-resident model asks the
+  lock for `gpu` compute only** (for example `amounts: { gpu: 50 }`), not `vram`: the memory is
+  already granted to the runtime, and asking for it again counts it twice and queues the task behind
+  its own idle model. Ask for `vram` only for memory the task adds itself, such as a model the
+  runtime does not hold.
 - **Calls ask it.** A call whose model is not loaded asks the installed `ResidencyPolicy` what to
   swap out. The controller installs `CorePolicy`: the arbiter's rules above (never a model in
   use, the GPU rule and the critic exception, `min_residency_s`, the swaps per minute,

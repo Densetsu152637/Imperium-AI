@@ -556,6 +556,7 @@ impl Chat {
                             client
                                 .call::<SessionSubscribe>(SessionSubscribeParams {
                                     session_id: forked.clone(),
+                                    after: None,
                                 })
                                 .await?;
                             self.prompt();
@@ -583,6 +584,7 @@ impl Chat {
                         client
                             .call::<SessionSubscribe>(SessionSubscribeParams {
                                 session_id: result.session_id.clone(),
+                                after: None,
                             })
                             .await?;
                         self.prompt();
@@ -668,6 +670,7 @@ impl Chat {
                         client
                             .call::<SessionSubscribe>(SessionSubscribeParams {
                                 session_id: result.kept.clone(),
+                                after: None,
                             })
                             .await?;
                         self.prompt();

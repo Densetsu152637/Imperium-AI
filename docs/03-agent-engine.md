@@ -257,7 +257,9 @@ hundred more on a turn that carries a state block.
   and `dereference_history_chars` of history (at most 20000), and it is not pinned to the root's
   llama.cpp slot, so it does not overwrite the root's cached prompt (the cost of the extra
   prompt processing on a local model has not been measured). It stops when the session is
-  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. A
+  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. On a
+  local model the time limit starts once the call holds a slot, so waiting for a slot or for the
+  model to load never counts against it. A
   failed call, an unreadable or overlong reply or a timeout leaves the message as it was; a
   call that fails or times out reports no usage, so it is not counted, and one that answers is
   (`model_call_completed`, budgets). It is skipped when there is nothing to resolve against.
@@ -538,7 +540,7 @@ and the last third kept past it), a traceback of at most 2,000 characters when t
 failed, and a summary line ("(12 tool calls: read_file ×10, grep ×2; 1 failed: grep, #7)") go back
 to the model. `eval` and `exec` are refused before the program starts.
 
-**Every call is a real call.** The driver (`agent/script.rs`) builds each call of the program
+**Every call is a real call.** The driver (`agent/script/run.rs`) builds each call of the program
 into an ordinary tool call with the id `<program call id>:<n>` and runs it through the same path
 as a direct call, so the fork, launcher, named-agent, profile and universe refusals, `tool.before`
 and `tool.after` hooks (a hook on `run_script` gates the program as a whole; the calls it makes
@@ -1549,7 +1551,8 @@ journal as Markdown or JSON, running or archived (`session.export`,
 ## Ratio harness selection (implemented)
 
 RatioHost stage 4. What a session's root agent runs is chosen by the user only, needs
-`ratio.enabled` in the user's own configuration, and is pinned when chosen:
+`ratio.enabled` (on by default; `enabled = false` in the user's own configuration refuses every
+harness), and is pinned when chosen:
 
 - **Names.** `native`; a **harness profile** (a bare name matching one of your
   `<config>/agents/` files with a `harness` field, else a built-in profile named after a package
@@ -1622,6 +1625,24 @@ RatioHost stage 4. What a session's root agent runs is chosen by the user only, 
 - **Offered packages.** A model may name only packages `harness.offered` matches, never a file or
   a profile (`crate::harnesses::resolve_offered`); the model-facing tools that use it arrive with
   dispatch. `start_session`'s `harness` of the MCP bridge follows the same limit.
+- **Local models.** Every model call of a Ratio program goes through the engine's model
+  runtime (`runtime/`), which takes a lease on the local runtime per call, as the native loop
+  does, and never holds one while the program waits. A turn calls a local model under a fixed
+  set of holders: the agent's own (for the main conversation) and a pool `<agent>/p0 .. p(k-1)`
+  reused across calls and turns, one call at a time each, the next free one taken. `k` is
+  `max(1, slots / 2)` of the model (`LocalModels::slots`, 1 while unknown), and the session's
+  concurrent calls on one model never exceed it, so a fan-out leaves slots to other sessions.
+  A holder is attached at its first call and stays so for the turn, so the model is not swapped
+  out between the program's calls; with no call open for about 30 s the turn's holders are
+  marked waiting, and marked working again before the next call. A call is sent with the
+  program's `max_tokens`; when that is more than the lease reserved, the lease is opened again
+  uncapped before anything is sent (once per call). Without a cap of its own it is sent with the
+  reservation, and a reply the reservation cuts is `max_tokens` with a notice. A call that fails
+  with a full context before any delta is sent once more on an uncapped lease; after deltas the
+  program gets the failure and nothing is resent, so a program never sees a delta twice. Token
+  counts of a local model are the native loop's estimate, as no tokenizer is asked without a
+  slot. The slot is pinned on chat and raw requests (`id_slot`). The saved slots of the pool
+  holders are dropped when the session ends (a subagent can be resumed until then).
 - **Redaction with `k_redact`.** A labelled value the host shows outside the daemon is
   `[secret: <digest>]`, the digest HMAC-SHA-256 of the value's text under the session's
   `k_redact` (a purpose key of the session key, never sent to a client): an approval's summary
@@ -1793,7 +1814,7 @@ loop, whatever the root agent runs.
   such a file is refused. `harness` cannot be combined with `single_call` or `knowledge`.
 - **What may be named.** The daemon's registry decides before anything starts, and a refusal is
   the `spawn_agent` call's error ([06](06-extensibility.md#named-agents-implemented)):
-  `ratio.enabled` must be on; a model names only a package `harness.offered` lists (`std:*` by
+  `ratio.enabled` must be on (it is by default); a model names only a package `harness.offered` lists (`std:*` by
   default), never a file; the user's own agent file and a built-in profile name any package; a
   project's, a plugin's or a workflow pack's agent file names only an offered package, and its
   `harness_settings` are ignored with a notice. `plugin:` and `project:` packages are refused
@@ -1845,8 +1866,10 @@ loop, whatever the root agent runs.
   the meet of the caps, not carved. A native parent has no frame ledger: its subagent's caps
   are its own budget and the meet with the run's caps, which the session's budget gate
   enforces on every call.
-- **Running it.** The subagent's model is routed as any subagent's; a harness needs a model at
-  an endpoint of its own (a local-runtime model fails the task, as for the root). It is not
+- **Running it.** The subagent's model is routed as any subagent's, a local model included: its
+  calls go through the model runtime under the subagent's own holders, inside the session's cap on
+  that model, which it shares with the root and its siblings (an Emperor's Aedile workers on one
+  local model take turns within it). It is not
   retried on a stronger model: its harness decides how to retry. Its store and keys are fresh
   and kept in memory, so its state is not resumed after a restart, and a harness subagent is
   then not resumable (it is never resumed on the native loop instead). `AgentSummary.harness`
@@ -1904,7 +1927,7 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
 | `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
-| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
+| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused when your own config sets `ratio.enabled = false` (on by default; an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
