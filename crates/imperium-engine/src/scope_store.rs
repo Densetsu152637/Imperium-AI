@@ -36,9 +36,6 @@ use crate::spill::{
 /// The format of every file in the store.
 pub(crate) const FORMAT_VERSION: u32 = 1;
 
-/// Most bytes one scope's file may take. A scope past it is not ejected (and a notice says so).
-pub(crate) const MAX_SCOPE_BYTES: u64 = 64 * 1024 * 1024;
-
 /// The name of the index inside the folder.
 const INDEX_NAME: &str = "index.json";
 /// The suffix of a file being written; one left behind by a crash is ignored.
@@ -379,8 +376,8 @@ impl ScopeStore {
             dir: root.join(agent.dir_name()),
             root,
             agent,
-            cap: crate::spill::MAX_SESSION_BYTES,
-            per_scope: MAX_SCOPE_BYTES,
+            cap: crate::scope_eject::ScopeLimits::default().store_bytes,
+            per_scope: crate::scope_eject::ScopeLimits::default().scope_bytes,
         }
     }
 

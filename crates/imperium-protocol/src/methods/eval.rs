@@ -89,6 +89,11 @@ pub struct PromptPreview {
     /// How tools are offered (the mode, the core and the deferred names).
     #[serde(default)]
     pub tool_loading: Option<EvalToolLoading>,
+    /// With `options.harness` (`--print-prompt --harness`, 0.103): the harness's entry, its
+    /// pinned identity and texts; `system_prompt` is then the main conversation's prompt as the
+    /// entry sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<super::HarnessPromptPreview>,
 }
 
 /// Everything an evaluation session is set up with.
@@ -126,8 +131,8 @@ pub struct EvalOptions {
     pub sandbox: EvalSandboxMode,
     /// The Ratio harness the root agent's turns run instead of the native loop
     /// (`imperium run --harness`): a package (`consul`, `user:consul`,
-    /// `std:default`) or the path of a `.ratio` file. Unset, the native loop runs. Refused unless
-    /// the user's own configuration sets `ratio.enabled = true`. Added in protocol 0.79; an
+    /// `std:default`) or the path of a `.ratio` file. Unset, the native loop runs. Refused when
+    /// the user's own configuration sets `ratio.enabled = false`. Added in protocol 0.79; an
     /// older daemon ignores it.
     #[serde(default)]
     pub harness: Option<String>,

@@ -1,0 +1,427 @@
+//! A `model.chat`: the conversation's request, its stream collected into a reply.
+
+use super::requests::options_of;
+use super::*;
+
+/// A conversation's message as the chat request sends it: an assistant message with its calls,
+/// a tool result paired with its call by id.
+pub(super) fn chat_message(m: &ConvMessage) -> ChatMessage {
+    match m.role {
+        "assistant" => ChatMessage::Assistant {
+            content: (!m.text.is_empty() || m.calls.is_empty()).then(|| m.text.clone()),
+            tool_calls: m
+                .calls
+                .iter()
+                .map(|c| imperium_api::ToolCall {
+                    id: c.id.clone(),
+                    kind: "function".to_owned(),
+                    function: imperium_api::FunctionCall {
+                        name: c.name.clone(),
+                        arguments: c.arguments.clone(),
+                    },
+                })
+                .collect(),
+        },
+        "tool" => ChatMessage::Tool {
+            tool_call_id: m.answers.clone().unwrap_or_default(),
+            content: m.text.clone(),
+        },
+        "system" => ChatMessage::System {
+            content: m.text.clone(),
+        },
+        _ => ChatMessage::user(m.text.clone()),
+    }
+}
+
+/// What a collected reply holds.
+pub(super) struct Collected {
+    pub(super) text: String,
+    pub(super) end: ::ratio::host::StreamEnd,
+    pub(super) tokens: Option<Vec<TokenLogprob>>,
+    pub(super) enforced: Option<Enforced>,
+    pub(super) tool_calls: Vec<imperium_api::ToolCall>,
+}
+
+/// The checks Ratio makes of a reply's tool calls (`HOST_API_VERSION` 5), made before the reply
+/// joins its conversation: at most [`MAX_TOOL_CALLS`](::ratio::host::MAX_TOOL_CALLS), ids
+/// non-empty and distinct, arguments JSON text.
+pub(super) fn check_tool_calls(calls: &[imperium_api::ToolCall]) -> Result<(), HostError> {
+    let failed = |message: String| HostError::ModelFailed {
+        message: Labelled::plain(message),
+    };
+    if calls.len() > ::ratio::host::MAX_TOOL_CALLS {
+        return Err(failed(format!(
+            "the model made {} tool calls in one reply, more than {}",
+            calls.len(),
+            ::ratio::host::MAX_TOOL_CALLS
+        )));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for c in calls {
+        if c.id.is_empty() || !seen.insert(c.id.as_str()) {
+            return Err(failed(format!(
+                "the model's call to `{}` has an empty or repeated id",
+                c.function.name
+            )));
+        }
+        if serde_json::from_str::<serde_json::Value>(&c.function.arguments).is_err() {
+            return Err(failed(format!(
+                "the model's call `{}` to `{}` has arguments that are not JSON",
+                c.id, c.function.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl Collected {
+    pub(super) fn into_response(self, labels: Labels, schema_asked: bool) -> ModelResponse {
+        ModelResponse {
+            // A secret request reaches a local model only, and its reply is secret.
+            text: Labelled::new(self.text, labels),
+            usage: self.end.usage,
+            tokens: self.tokens.map(|t| {
+                t.into_iter()
+                    .map(|t| ::ratio::host::TokenLogprob {
+                        token: t.token,
+                        logprob: t.logprob,
+                        top: t.top,
+                    })
+                    .collect()
+            }),
+            finish: self.end.finish,
+            // Each call is labelled as the reply is: the model wrote it.
+            tool_calls: self
+                .tool_calls
+                .iter()
+                .map(|c| {
+                    ::ratio::host::ToolCall::new(
+                        &c.id,
+                        &c.function.name,
+                        Labelled::new(c.function.arguments.clone(), labels),
+                    )
+                })
+                .collect(),
+            // Claimed only for a request with a schema, and only as the client reported it.
+            constrained: self.enforced.filter(|_| schema_asked).map(|e| match e {
+                Enforced::Native => ::ratio::host::Mechanism::Native,
+                Enforced::Grammar => ::ratio::host::Mechanism::Grammar,
+            }),
+        }
+    }
+}
+
+/// Reads a stream to its end, handing each delta to `sink`.
+pub(super) async fn collect(
+    stream: &mut models::HostStream,
+    sink: Option<&Arc<dyn TextSink>>,
+) -> Result<Collected, HostError> {
+    let mut text = String::new();
+    loop {
+        match std::future::poll_fn(|cx| stream.poll_next(cx)).await {
+            StreamItem::Delta(d) => {
+                if let Some(sink) = sink
+                    && d.labels.is_empty()
+                {
+                    sink.delta(&d.value);
+                }
+                text.push_str(&d.value);
+            }
+            StreamItem::End(end) => {
+                let extras = stream.extras.lock().unwrap_or_else(PoisonError::into_inner);
+                return Ok(Collected {
+                    text,
+                    end,
+                    tokens: extras.tokens.clone(),
+                    enforced: extras.enforced,
+                    // A call with no arguments is sent as `{}`, as the native loop reads it.
+                    tool_calls: extras
+                        .tool_calls
+                        .iter()
+                        .cloned()
+                        .map(|mut c| {
+                            if c.function.arguments.trim().is_empty() {
+                                c.function.arguments = "{}".to_owned();
+                            }
+                            c
+                        })
+                        .collect(),
+                });
+            }
+            StreamItem::Failed(e, _) => return Err(e),
+        }
+    }
+}
+
+/// A chat call that passed its checks and is ready to run.
+pub(super) struct ChatCall {
+    pub(super) host: Arc<RatioHost>,
+    pub(super) stream: models::HostStream,
+    pub(super) owner: String,
+    pub(super) conv: i64,
+    pub(super) labels: Labels,
+    pub(super) main: bool,
+    pub(super) remote: bool,
+}
+
+impl ChatCall {
+    /// Reads the reply to its end; the caller appends it once it is delivered.
+    pub(super) async fn run(mut self) -> Result<Collected, HostError> {
+        let sink = self.main.then(|| self.host.text.clone()).flatten();
+        let got = collect(&mut self.stream, sink.as_ref()).await?;
+        if got.end.finish == ::ratio::host::Finish::Cancelled {
+            // A cancelled call adds nothing to the conversation.
+            return Err(HostError::Cancelled(if self.remote {
+                ::ratio::host::CancelOutcome::Abandoned
+            } else {
+                ::ratio::host::CancelOutcome::Aborted
+            }));
+        }
+        Ok(got)
+    }
+}
+
+/// The labels a `model.chat` carries (its conversation's and its options'), refused when they
+/// would reach a hosted model.
+fn chat_labels(
+    view: &ConvView,
+    req: &RatioChatRequest,
+    entry: &ModelEntry,
+    name: &str,
+) -> Result<Labels, HostError> {
+    let labels = view.labels
+        | req
+            .options
+            .iter()
+            .fold(Labels::NONE, |acc, (_, v)| acc | v.scan());
+    if (req.secret || !labels.is_empty()) && entry.location != Location::Local {
+        return Err(HostError::secrecy(format!(
+            "Imperium refuses a labelled conversation to the hosted model `{name}`"
+        )));
+    }
+    Ok(labels)
+}
+
+/// The messages a `model.chat` sends for the conversation's `view` (its system message first),
+/// and Imperium's estimate of the request's input with the offered `tools`.
+fn request_messages(view: &ConvView, tools: &[imperium_api::ToolSpec]) -> (Vec<ChatMessage>, u64) {
+    let mut messages = Vec::with_capacity(view.messages.len() + 1);
+    if !view.system.is_empty() {
+        messages.push(ChatMessage::System {
+            content: view.system.clone(),
+        });
+    }
+    messages.extend(view.messages.iter().map(chat_message));
+    let input_estimate = messages
+        .iter()
+        .map(|m| estimate_tokens(&m.to_wire().to_string()))
+        .sum::<u64>()
+        + tools
+            .iter()
+            .map(|t| estimate_tokens(&t.to_wire().to_string()))
+            .sum::<u64>();
+    (messages, input_estimate)
+}
+
+impl RatioHost {
+    /// `context.current()`: the frame's conversation by its `context` setting (a block's is
+    /// its nearest non-block ancestor's).
+    pub(super) fn current_conversation(&self, frame: &FrameCtx) -> Result<ConvId, HostError> {
+        // A frame that never opened through `open_frame` (the session's own) by Imperium's
+        // record of it, never by the context passed in.
+        let context = self
+            .frames
+            .scope_of(&frame.path)
+            .map_or(::ratio::frame::Context::None, |s| s.context);
+        self.convs.current(&frame.path, context)
+    }
+
+    /// The checks of a `model.chat` and the start of its request.
+    pub(super) fn begin_chat(
+        self: &Arc<Self>,
+        frame: &FrameCtx,
+        cx: EffectCtx,
+        conv: ConvId,
+        req: &RatioChatRequest,
+    ) -> Result<ChatCall, HostError> {
+        if req.instructions.is_some() {
+            // Imperium never renders a prompt itself; Ratio's render function is not in the
+            // pin yet. Nothing is sent and the conversation is unchanged.
+            return Err(HostError::unsupported(format!(
+                "`{}` with instructions needs Ratio's prompt render function, which is not in \
+                 this release's pin; no model was called and the conversation is unchanged",
+                req.builtin
+            )));
+        }
+        let id = conv.0 as i64;
+        let main = id == MAIN_CONVERSATION;
+        if main && !*lock(&self.turn_appended) {
+            return Err(HostError::Invalid {
+                message: "the main conversation has no message of this turn yet: call \
+                          `context.append_turn` first"
+                    .to_owned(),
+            });
+        }
+        let owner = if main {
+            String::new()
+        } else {
+            self.convs.owner(&frame.path)
+        };
+        let name = self.chat_model_name(frame, req)?;
+        let entry = self.model(&name)?.clone();
+        entry.refuse_unavailable()?;
+        let view = self.convs.view(&owner, id)?;
+        self.refuse_pending(id)?;
+        let tools = self.offered_specs(frame, req.tools.as_ref());
+        let labels = chat_labels(&view, req, &entry, &name)?;
+        let opts = options_of(&req.options);
+        let (seam, sampling_dropped) = self.seam_for(frame, &entry, opts.as_ref(), None)?;
+        self.admit(frame, &entry)?;
+        for what in sampling_dropped {
+            self.notice_unapplied(what, &entry);
+        }
+        // The safe point only once every check passed: a refused call takes nothing in. What
+        // it takes in is unlabelled, so the labels checked above still hold.
+        let view = if main {
+            self.take_safe_point();
+            self.convs.view(&owner, id)?
+        } else {
+            view
+        };
+        let (messages, input_estimate) = request_messages(&view, &tools);
+        let remote = entry.location != Location::Local;
+        let prompt_tokens = entry.model.local.then(|| {
+            crate::runtime::whole(crate::runtime::prompt_tokens(
+                &messages,
+                tools
+                    .iter()
+                    .map(|t| t.to_wire().to_string())
+                    .collect::<Vec<_>>()
+                    .iter()
+                    .map(String::as_str),
+            ))
+        });
+        let route = crate::runtime::Route {
+            main,
+            conv: (!main).then_some(id),
+        };
+        let stream = self.start_stream(
+            frame,
+            cx,
+            StreamRequest {
+                entry,
+                messages,
+                tools,
+                max_tokens: req.max_tokens,
+                input_estimate,
+                labels,
+                usage: self.usage.clone(),
+                seam,
+                raw: None,
+                extras: Arc::default(),
+                observe: None,
+                prompt_tokens,
+                route,
+            },
+            main,
+        );
+        Ok(ChatCall {
+            host: Arc::clone(self),
+            stream,
+            owner,
+            conv: id,
+            labels,
+            main,
+            remote,
+        })
+    }
+
+    /// The name of the model a `model.chat` calls: the request's, else the frame's.
+    fn chat_model_name(
+        &self,
+        frame: &FrameCtx,
+        req: &RatioChatRequest,
+    ) -> Result<String, HostError> {
+        req.model
+            .as_ref()
+            .map(|m| m.0.to_string())
+            .or_else(|| self.frame_model(frame).map(|m| m.name.clone()))
+            .ok_or_else(|| HostError::NotFound {
+                message: "no model in this session".to_owned(),
+            })
+    }
+
+    /// Refuses a model call on a conversation that holds tool calls nobody answered yet.
+    fn refuse_pending(&self, id: i64) -> Result<(), HostError> {
+        let pending = self.convs.pending_calls(id)?;
+        if let Some(call) = pending.first() {
+            return Err(HostError::Invalid {
+                message: format!(
+                    "conversation {id} has unanswered tool calls (`{}` to `{}` first): dispatch \
+                     or refuse each before the next model call",
+                    call.id, call.name
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// The specs a `model.chat` offers: the agent's tools that the frame's set (from Imperium's
+    /// record of the frame) allows, and the request's set too when it names one (`None`: the
+    /// frame's offered set). Never a tool outside the frame's scope.
+    pub(super) fn offered_specs(
+        &self,
+        frame: &FrameCtx,
+        asked: Option<&::ratio::frame::ToolSet>,
+    ) -> Vec<imperium_api::ToolSpec> {
+        let Some(scope) = self.frames.scope_of(&frame.path) else {
+            return Vec::new();
+        };
+        if self.dispatcher.is_none() {
+            // Nothing could run a call the model made.
+            return Vec::new();
+        }
+        self.tool_specs
+            .iter()
+            .filter(|t| scope.tools.allows(&t.name))
+            .filter(|t| asked.is_none_or(|set| set.allows(&t.name)))
+            .cloned()
+            .collect()
+    }
+
+    /// The safe point before a model call on the main conversation: what waited is taken in,
+    /// steering then background notices, framed as the native loop frames them. Returns the
+    /// steering texts and the number of notices taken.
+    pub(super) fn take_safe_point(&self) -> (Vec<String>, usize) {
+        let Some(points) = &self.safe_points else {
+            return (Vec::new(), 0);
+        };
+        let steering = points.steering();
+        for text in &steering {
+            let text = imperium_api::framing::defuse_harness_tags(text);
+            self.append_main(
+                "user",
+                format!(
+                    "<steering>
+{text}
+</steering>"
+                ),
+                Labels::NONE,
+            );
+        }
+        let notices = points.notices();
+        for text in &notices {
+            let text = imperium_api::framing::defuse_harness_tags(text);
+            self.append_main(
+                "user",
+                format!(
+                    "<background-notice>
+{text}
+</background-notice>"
+                ),
+                Labels::NONE,
+            );
+        }
+        (steering, notices.len())
+    }
+}

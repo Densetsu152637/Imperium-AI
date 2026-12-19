@@ -1,0 +1,113 @@
+/* Narrow window (below 600 px, layout/fold.ts): the title bar keeps only what is needed to work. */
+.app[data-narrow] .titlebar {
+  gap: var(--sp-2);
+  padding-inline: var(--sp-2);
+}
+
+.app[data-narrow] .titlebar .connection,
+.app[data-narrow] .titlebar .badge {
+  display: none;
+}
+
+/* Approvals sit in the sidebar, out of sight below 600 px: the sidebar button carries a dot. */
+.sidebar-toggle[data-attention] {
+  position: relative;
+}
+
+.sidebar-toggle[data-attention]::after {
+  content: "";
+  position: absolute;
+  top: calc(4 * var(--px));
+  right: calc(4 * var(--px));
+  width: calc(7 * var(--px));
+  height: calc(7 * var(--px));
+  border-radius: var(--radius-full);
+  background: var(--warn);
+}
+
+/* Sheets (layout/Sheet.tsx): a folded column's own cell, moved to the window's edge over a scrim; the
+   sidebar from the left, a side panel from the right. The cell stays where Columns keeps it, so its
+   panels are mounted once. */
+.sheet-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: var(--z-sticky);
+  background: var(--scrim);
+  animation: fade-in var(--dur-fast) var(--ease-standard);
+}
+
+.split-cell.away.sheet-cell {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: var(--z-sheet);
+  display: flex;
+  flex-direction: column;
+  width: min(var(--sheet-w), 100%);
+  background: var(--surface);
+  box-shadow: var(--elev-3);
+}
+
+/* The sheet takes focus from script when it has nothing focusable; its controls draw their own rings. */
+.split-cell.sheet-cell:focus {
+  outline: none;
+}
+
+.sheet-cell.sheet-left {
+  left: 0;
+  border-right: 1px solid var(--border-strong);
+  animation: sheet-in-left var(--dur-base) var(--ease-enter);
+}
+
+.sheet-cell.sheet-right {
+  right: 0;
+  border-left: 1px solid var(--border-strong);
+  animation: sheet-in-right var(--dur-base) var(--ease-enter);
+}
+
+.split-cell.away.sheet-cell.sheet-full {
+  width: 100%;
+  border-left: none;
+}
+
+/* The sidebar leaves a strip of scrim to tap beside it. */
+.app[data-narrow] .split-cell.away.sheet-cell.sheet-left {
+  width: min(var(--sheet-w), calc(100% - 48 * var(--px)));
+}
+
+.sheet-cell > .layout-column {
+  min-height: 0;
+}
+
+.sheet-cell .rail {
+  border: none;
+}
+
+.sheet-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--panel-header-h);
+  padding: 0 var(--sp-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.sheet-heading {
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+}
+
+@keyframes sheet-in-left {
+  from {
+    transform: translateX(calc(-24 * var(--px)));
+    opacity: 0;
+  }
+}
+
+@keyframes sheet-in-right {
+  from {
+    transform: translateX(calc(24 * var(--px)));
+    opacity: 0;
+  }
+}

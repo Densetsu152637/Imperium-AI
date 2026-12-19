@@ -40,18 +40,45 @@ windows-sys = { version = "0.101.0", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    # Reveal in folder (`windows/reveal.rs`): `SHOpenFolderAndSelectItems` and its item lists.
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[features]
+# The test probe `ipc-probe` (`tests/support/ipc_probe.rs`): the worker, the front and the crash the
+# confinement and broker tests start. Enabled only by this crate's own dev-dependency below; no
+# production build turns it on (`scripts/check-rust.sh` checks).
+test-support = []
+
+# Test-only binary, built only with `test-support`, so no release build has it.
+[[bin]]
+name = "ipc-probe"
+path = "tests/support/ipc_probe.rs"
+required-features = ["test-support"]
+
 [dev-dependencies]
+imperium-ipc = { path = ".", features = ["test-support"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["net", "io-util", "time", "rt", "macros"] }
 
-# The Windows named-pipe ACL, the process handle, the DLL search and Windows Hello need Win32 and
+# The Windows named-pipe ACL, the process handle, the DLL search, Windows Hello, Reveal in folder and the elevated
+# run (`windows/elevate.rs`, a UAC prompt for the machine-wide runtime install) need Win32 and
 # WinRT calls, and the macOS sandbox and presence checks need C and Objective-C calls, all unsafe.
 # Only those modules opt in (`#[allow(unsafe_code)]`); the rest of the workspace still forbids it.
 [lints.rust]

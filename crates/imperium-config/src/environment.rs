@@ -244,7 +244,8 @@ pub struct EnvironmentConfig {
     routing_prefer: Option<String>,
     routing_rules: Vec<RoutingRule>,
     budgets: Vec<Budget>,
-    ratio_enabled: Option<bool>,
+    /// The `[ratio]` table as written; narrowed key by key against the user's own (D15).
+    ratio: Option<Table>,
     /// The `[limits]` table as written; checked leaf by leaf against the user's caps.
     limits: Option<Table>,
     refused: Vec<String>,
@@ -575,19 +576,111 @@ impl EnvironmentConfig {
         out.settings.routing.rules = rules;
     }
 
-    /// `ratio.enabled` may only be turned off: a repository
-    /// cannot choose to run harnesses the user has not enabled.
+    /// The `[ratio]` keys narrow the user's own and never widen them (RatioHost D15):
+    /// `enabled` may only be turned off, `trust` made stricter, each `limits` leaf lowered, and
+    /// `secret_paths` and `secret_commands` only added to; every other key is ignored with one
+    /// notice naming it.
     fn apply_ratio(&self, base: &Settings, out: &mut EnvironmentSettings) {
-        match self.ratio_enabled {
-            Some(false) if base.ratio.enabled => {
-                out.settings.ratio.enabled = false;
-                out.applied.push("ratio.enabled = false".into());
+        let Some(table) = &self.ratio else {
+            return;
+        };
+        let ratio = &mut out.settings.ratio;
+        for (key, value) in table {
+            match key.as_str() {
+                "enabled" => match value.as_bool() {
+                    Some(false) if base.ratio.enabled => {
+                        ratio.enabled = false;
+                        out.applied.push("ratio.enabled = false".into());
+                    }
+                    Some(true) if !base.ratio.enabled => out.refused.push(
+                        "ratio.enabled = true was ignored: only your own config turns Ratio \
+                         harnesses on"
+                            .into(),
+                    ),
+                    Some(_) => {}
+                    None => out
+                        .refused
+                        .push("ratio.enabled: expected true or false".into()),
+                },
+                "trust" => match value.as_str().and_then(crate::RatioTrust::parse) {
+                    Some(trust) if trust > base.ratio.trust => {
+                        ratio.trust = trust;
+                        out.applied
+                            .push(format!("ratio.trust = \"{}\"", trust.as_str()));
+                    }
+                    Some(trust) if trust < base.ratio.trust => out.refused.push(format!(
+                        "ratio.trust = \"{}\" was ignored: an environment can only make it \
+                         stricter than your own \"{}\"",
+                        trust.as_str(),
+                        base.ratio.trust.as_str()
+                    )),
+                    Some(_) => {}
+                    None => out
+                        .refused
+                        .push("ratio.trust: expected \"allow\", \"ask\" or \"deny\"".into()),
+                },
+                "limits" => {
+                    let Some(limits) = value.as_table() else {
+                        out.refused.push("ratio.limits: expected a table".into());
+                        continue;
+                    };
+                    let mut entries = ratio.limits.entries_mut();
+                    for (leaf, requested) in limits {
+                        let Some((_, current)) =
+                            entries.iter_mut().find(|(k, _)| *k == leaf.as_str())
+                        else {
+                            out.refused
+                                .push(format!("ratio.limits.{leaf}: not a Ratio limit"));
+                            continue;
+                        };
+                        match requested.as_integer().and_then(|v| u64::try_from(v).ok()) {
+                            Some(lower) if lower < **current => {
+                                **current = lower;
+                                out.applied.push(format!("ratio.limits.{leaf} = {lower}"));
+                            }
+                            Some(higher) if higher > **current => out.refused.push(format!(
+                                "ratio.limits.{leaf} = {higher} was ignored: an environment can \
+                                 only lower it (yours is {})",
+                                **current
+                            )),
+                            Some(_) => {}
+                            None => out
+                                .refused
+                                .push(format!("ratio.limits.{leaf}: expected a whole number")),
+                        }
+                    }
+                }
+                "secret_paths" | "secret_commands" => {
+                    let Some(entries) = value.as_array().and_then(|list| {
+                        list.iter()
+                            .map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    }) else {
+                        out.refused
+                            .push(format!("ratio.{key}: expected a list of text"));
+                        continue;
+                    };
+                    let list = if key == "secret_paths" {
+                        &mut ratio.secret_paths
+                    } else {
+                        &mut ratio.secret_commands
+                    };
+                    for entry in entries {
+                        if !list.contains(&entry) {
+                            out.applied.push(format!("ratio.{key} += {entry:?}"));
+                            list.push(entry);
+                        }
+                    }
+                }
+                "trusted_projects" | "authored" => out.refused.push(format!(
+                    "ratio.{key}: ignored; only your own config sets it"
+                )),
+                _ => out.refused.push(format!(
+                    "ratio.{key}: ignored; an environment can only turn ratio.enabled off, make \
+                     ratio.trust stricter, lower ratio.limits and add to ratio.secret_paths and \
+                     ratio.secret_commands"
+                )),
             }
-            Some(true) if !base.ratio.enabled => out.refused.push(
-                "ratio.enabled = true was ignored: only your own config turns Ratio harnesses on"
-                    .into(),
-            ),
-            _ => {}
         }
     }
 
@@ -648,17 +741,16 @@ impl EnvironmentConfig {
         if let Some(limits) = self.section(&mut table, "limits") {
             self.limits = Some(limits);
         }
-        if let Some(mut ratio) = self.section(&mut table, "ratio") {
-            if let Some(value) = ratio.remove("enabled") {
-                match value.as_bool() {
-                    Some(enabled) => self.ratio_enabled = Some(enabled),
-                    None => self.refuse("ratio.enabled: expected true or false"),
-                }
-            }
+        if let Some(ratio) = self.section(&mut table, "ratio") {
+            self.ratio = Some(ratio);
+        }
+        // `harness.select`, `harness.offered` and `harness.settings` would choose or configure
+        // the harness that runs the repository: one notice per key (D15).
+        if let Some(harness) = self.section(&mut table, "harness") {
             self.leftovers(
-                "ratio",
-                ratio,
-                "is your own config's to set; an environment can only turn ratio.enabled off",
+                "harness",
+                harness,
+                "ignored; harness settings come only from your own config",
             );
         }
         for key in table.keys() {
@@ -671,13 +763,14 @@ impl EnvironmentConfig {
                     "plugin marketplaces come only from your own config: a repository would \
                      choose what you browse and install from"
                 }
+                "escalation" => {
+                    "a repository cannot bind or change escalation (a takeover of a task that keeps \
+                     being rejected): only your own config.toml binds it"
+                }
                 "schedules" | "projects" => {
                     "schedules and project agents are attached to an environment from your own \
                      config"
                 }
-                // `harness.select`, `harness.offered` and `harness.settings` would choose or
-                // configure the harness that runs the repository.
-                "harness" => "harness settings come only from your own config",
                 _ => "is not an environment setting",
             };
             self.refuse(format!("{key}: {why}"));
@@ -1253,7 +1346,11 @@ commands.memory_mb = 4096",
     #[test]
     fn an_environment_can_only_turn_ratio_off() {
         let on = project(&[("config.toml", "[ratio]\nenabled = true\ntrust = \"allow\"")]);
-        let out = applied(&on, "");
+        let out = applied(
+            &on,
+            "[ratio]
+enabled = false",
+        );
         assert!(!out.settings.ratio.enabled);
         assert!(
             out.refused
@@ -1262,7 +1359,13 @@ commands.memory_mb = 4096",
             "{:?}",
             out.refused
         );
-        assert!(out.refused.iter().any(|r| r.starts_with("ratio.trust:")));
+        assert!(
+            out.refused
+                .iter()
+                .any(|r| r.starts_with("ratio.trust = \"allow\" was ignored")),
+            "{:?}",
+            out.refused
+        );
         let off = project(&[("config.toml", "[ratio]\nenabled = false")]);
         let out = applied(&off, "[ratio]\nenabled = true");
         assert!(!out.settings.ratio.enabled);
@@ -1277,9 +1380,85 @@ commands.memory_mb = 4096",
         assert!(
             out.refused
                 .iter()
-                .any(|r| r.starts_with("harness: harness settings come only from your own")),
+                .any(|r| r.starts_with("harness.settings: ignored; harness settings come only")),
             "{:?}",
             out.refused
+        );
+    }
+
+    /// D15: an environment can make `ratio.trust` stricter but not looser, lower a limit but
+    /// not raise one, add to the secret lists but not remove an entry, and its `harness.select`,
+    /// `harness.offered`, `ratio.trusted_projects` and `ratio.authored` are ignored with a notice
+    /// naming each.
+    #[test]
+    fn an_environment_only_narrows_the_ratio_and_harness_keys() {
+        let user = "[ratio]
+enabled = true
+trust = \"ask\"
+secret_paths = [\"~/.ssh/*\"]
+                    secret_commands = [\"pass \"]
+[ratio.limits]
+steps = 1000
+depth = 4
+                    [harness]
+select = \"native\"
+offered = [\"std:*\"]";
+        let stricter = project(&[(
+            "config.toml",
+            "[ratio]
+trust = \"deny\"
+secret_paths = [\"secrets/*\"]
+             secret_commands = []
+trusted_projects = [\"/x\"]
+             authored = { enabled = true }
+log_level = \"debug\"
+             [ratio.limits]
+steps = 10
+depth = 9
+             [harness]
+select = \"user:consul\"
+offered = [\"user:*\"]",
+        )]);
+        let out = applied(&stricter, user);
+        let ratio = &out.settings.ratio;
+        assert!(ratio.enabled);
+        assert_eq!(ratio.trust, crate::RatioTrust::Deny);
+        assert_eq!(ratio.limits.steps, 10, "lowered");
+        assert_eq!(ratio.limits.depth, 4, "not raised");
+        assert_eq!(ratio.secret_paths, vec!["~/.ssh/*", "secrets/*"]);
+        assert_eq!(
+            ratio.secret_commands,
+            vec!["pass "],
+            "an empty list removes nothing"
+        );
+        assert!(ratio.trusted_projects.is_empty());
+        assert_eq!(out.settings.harness.select.as_deref(), Some("native"));
+        assert_eq!(out.settings.harness.offered, vec!["std:*"]);
+        for key in [
+            "ratio.limits.depth = 9 was ignored",
+            "ratio.trusted_projects: ignored",
+            "ratio.authored: ignored",
+            "ratio.log_level: ignored",
+            "harness.select: ignored",
+            "harness.offered: ignored",
+        ] {
+            assert!(
+                out.refused.iter().filter(|r| r.starts_with(key)).count() == 1,
+                "{key}: {:?}",
+                out.refused
+            );
+        }
+        let looser = project(&[(
+            "config.toml",
+            "[ratio]
+trust = \"allow\"",
+        )]);
+        let out = applied(&looser, user);
+        assert_eq!(out.settings.ratio.trust, crate::RatioTrust::Ask);
+        assert!(
+            out.refused
+                .iter()
+                .any(|r| r.starts_with("ratio.trust = \"allow\" was ignored"))
         );
     }
 

@@ -5,7 +5,7 @@ import type { EnvironmentCreateParams } from "@imperium/protocol";
 
 import { fakeConnectors, fakePlugins } from "../fake-data.ts";
 import { expect } from "../fixtures.ts";
-import { KNOWN_GAPS, choose, knownGap, openApp, panel, type Journey } from "./journey.ts";
+import { choose, openApp, panel, type Journey } from "./journey.ts";
 
 /** J2. Create an environment, give it a folder and an icon. End: it is selected and its sessions list is empty with an action. */
 export const J2: Journey = {
@@ -73,9 +73,9 @@ export const J10: Journey = {
     await choose(page, settings, "Density", "Compact");
     await settings.getByRole("switch", { name: "Reduce motion" }).click();
     await expect(settings.getByRole("switch", { name: "Reduce motion" })).toBeChecked();
-    await knownGap(KNOWN_GAPS.transparencySetting, () =>
-      expect(settings.getByRole("combobox", { name: "Transparency" })).toBeVisible({ timeout: 1_000 }),
-    );
+    // Transparency applies at once: the root says reduced, which the glass tokens key on.
+    await choose(page, settings, "Transparency", "Reduced");
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.transparency)).toBe("reduced");
     // The theme applies at once: the page paints a light background (under forced colours the
     // system's colours replace the theme's, so there is nothing of the theme to see).
     const light = () =>
@@ -99,7 +99,8 @@ export const J10: Journey = {
     });
     await page.reload({ waitUntil: "commit" });
     await expect(page.getByRole("status", { name: "Loading Imperium" })).toBeVisible();
-    expect(await light()).toBe(true);
+    // Polled: the body's background comes from the app's stylesheet, which may land after the loading screen shows.
+    await expect.poll(light).toBe(true);
     release();
     await expect(page.getByRole("status", { name: "Loading Imperium" })).toHaveCount(0);
 
@@ -108,6 +109,7 @@ export const J10: Journey = {
     await settings.getByRole("navigation", { name: "Settings sections" }).getByRole("button", { name: "Appearance" }).click();
     await expect(settings.getByRole("combobox", { name: "Theme" })).toHaveText("Light");
     await expect(settings.getByRole("combobox", { name: "Density" })).toHaveText("Compact");
+    await expect(settings.getByRole("combobox", { name: "Transparency" })).toHaveText("Reduced");
     await expect(settings.getByRole("radio", { name: "Violet" })).toBeChecked();
     await expect(settings.getByRole("switch", { name: "Reduce motion" })).toBeChecked();
     expect(await light()).toBe(true);

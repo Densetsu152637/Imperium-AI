@@ -249,11 +249,13 @@ pub struct RunArgs {
     /// subagents). A task file with a `subagent_replay` object is used when this is not given.
     #[arg(long, value_name = "FILE")]
     pub subagent_replay: Option<PathBuf>,
-    /// Run this Ratio harness as the root agent's loop instead of the native one: a package
-    /// (`consul`, `user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled = true`
-    /// in your own configuration. A file under `<config>/harnesses/` has your trust, any other
-    /// file a project's.
-    #[arg(long, value_name = "PACKAGE|FILE", conflicts_with = "print_prompt")]
+    /// Run this Ratio harness as the root agent's loop instead of the native one: a harness
+    /// profile (`consul`, or one of your agents/ files with `harness: ratio:...`), a package
+    /// (`user:consul`, `std:default`) or a `.ratio` file. Needs `ratio.enabled` (on by default) in your
+    /// own configuration. A file under `<config>/harnesses/` has your trust, any other file a
+    /// project's. With `--print-prompt`, prints the prompt as the harness's entry sees it, its
+    /// pinned hashes and texts, without calling a model. `--profile` is the same flag.
+    #[arg(long, alias = "profile", value_name = "PROFILE|PACKAGE|FILE")]
     pub harness: Option<String>,
     /// A model name the harness uses, resolved to this run's own endpoint: `<name>=root` (the
     /// root model) or `<name>=<base url>#<model id>` (another model at the same endpoint);
@@ -345,7 +347,23 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
         options: setup.options.clone(),
     };
     if printing {
+        let wants_harness = setup.options.harness.is_some();
+        let protocol = client.daemon().protocol;
+        // An older daemon drops `harness` from a preview unread and prints the native prompt.
+        if wants_harness && !imperium_protocol::methods::selects_harnesses(protocol) {
+            bail!(
+                "the daemon speaks protocol {}.{}, older than {}.{}, and would print the native \
+                 prompt for --print-prompt --harness: restart or upgrade the daemon",
+                protocol.major,
+                protocol.minor,
+                imperium_protocol::methods::HARNESS_SELECTION_PROTOCOL.major,
+                imperium_protocol::methods::HARNESS_SELECTION_PROTOCOL.minor
+            );
+        }
         let preview = client.call::<SessionPromptPreview>(params).await?;
+        if wants_harness && preview.harness.is_none() {
+            bail!("the daemon did not apply the harness to the prompt it printed");
+        }
         return Ok(Outcome {
             json: json!({
                 "schema_version": SCHEMA_VERSION,
@@ -359,6 +377,7 @@ pub async fn run(client: &mut Client, args: RunArgs) -> anyhow::Result<Outcome> 
                 "tools": preview.tools,
                 "deferred_tools": preview.deferred_tools,
                 "tool_loading": preview.tool_loading,
+                "harness": preview.harness,
             }),
             code: 0,
         });

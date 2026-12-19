@@ -1,0 +1,108 @@
+/* Glass (docs/07-desktop-ui.md, Theming): the app paints its own backdrop once, and its chrome is
+   a tint over it, in four tiers. This file is the whole list of what is glass: a surface not named
+   here stays on its opaque token. It is imported after the surfaces' own stylesheets, so at equal
+   specificity these backgrounds win.
+
+   Where a tier may sit decides how it is drawn (the worst case of each is computed in the desktop's
+   test/tokenContrast.test.ts):
+   - tiers 0 and 1 sit over the backdrop only, so they are plain tints with no blur;
+   - tier 2 sits on a pane and scrolls with it, so nothing but that pane is behind it: no blur;
+   - tier 3 floats over anything, so it is near-opaque and the one blurred tier.
+   Text never sits on the backdrop itself.
+
+   Reduced transparency (the root's data-transparency="reduced", and always under forced colours)
+   needs no rule per surface: tokens.css gives every --glass-* token its opaque partner, and the
+   last rules here turn backdrop-filter off, so it computes to none. */
+
+/* The backdrop: a colour under a gradient, so a flat backdrop (--backdrop: none) is still --bg.
+   The preview in Settings → Appearance is the same backdrop in small. */
+.app,
+.glass-preview {
+  background-color: var(--bg);
+  background-image: var(--backdrop);
+}
+
+/* Native glass (data-native="on": the window itself is Acrylic, Mica or vibrancy): nothing opaque
+   is painted under the backdrop, whose ground is thinned by --backing-alpha (tokens.css), so the
+   blurred desktop shows through it, then through the lights and the panes. The ground is never
+   thinner than keeps text readable over a white or a black desktop. Reduced transparency never
+   has data-native="on". */
+:root[data-native="on"],
+:root[data-native="on"] body,
+:root[data-native="on"] .app {
+  background-color: transparent;
+}
+
+/* Tier 0, the reading surface: the session column. */
+.panel[data-panel="session"],
+.glass-preview-reading {
+  background: var(--glass-0);
+}
+
+/* Tier 1, panes: the title bar, the rails, the connection banner, a detached panel's window. */
+.titlebar,
+.rail,
+.connection-banner,
+.app-panel .panel-window,
+.glass-preview-pane {
+  background-color: var(--glass-1);
+}
+
+/* A pane's own parts are not a second sheet on it. */
+.app-panel .panel-window > .panel-header,
+.sheet-cell .rail {
+  background-color: transparent;
+}
+
+/* Tier 2, raised: cards, the queue, the cards an agent raises, and the docked composer. */
+.card,
+.plan,
+.pr-card,
+.queue li,
+.permission,
+.questions,
+.approval-card,
+.session-drawer,
+.composer,
+.glass-preview-card {
+  background-color: var(--glass-2);
+}
+
+/* Tier 3, floating: menus, select lists, tooltips, dialogs, sheets, toasts, pickers and tips. */
+.row-menu,
+.select-list,
+.tooltip,
+.settings-window,
+.mention-picker,
+.comment-button,
+.comment-popup,
+.jump-latest,
+.layout-drag-ghost,
+.split-cell.away.sheet-cell,
+.info-tip,
+.toast-list > .toast,
+.toast-host > .download-tray,
+.first-use-tip,
+.tour-card {
+  background-color: var(--glass-3);
+  border-color: var(--glass-edge);
+  -webkit-backdrop-filter: blur(var(--glass-blur-3));
+  backdrop-filter: blur(var(--glass-blur-3));
+}
+
+/* Reduced transparency and forced colours: no backdrop-filter anywhere, whoever set it. */
+:root[data-transparency="reduced"] *,
+:root[data-transparency="reduced"] *::before,
+:root[data-transparency="reduced"] *::after {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+@media (forced-colors: active) {
+  *,
+  *::before,
+  *::after {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+}

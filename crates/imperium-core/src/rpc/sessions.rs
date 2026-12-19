@@ -74,6 +74,7 @@ impl Connection {
                         "set_permission_mode" => {
                             self.user_only_widening(false, "change a session's permission mode")
                         }
+                        "set_harness" => self.user_only("change a session's harness"),
                         // Resuming starts the session's turns again, as a message would.
                         "resume" | "resume_now" | "unarchive" => {
                             self.steering_gate(&params.session_id, "resume this session")
@@ -125,7 +126,9 @@ impl Connection {
                 call::<SessionSubscribe>(c.params.take(), |params: SessionSubscribeParams| {
                     // An archived session's history comes from its journal; nothing follows.
                     if let Some(history) = self.state.archived_history(&params.session_id) {
-                        return Ok(SessionSubscribeResult { history });
+                        return Ok(SessionSubscribeResult {
+                            history: history_after(history, params.after),
+                        });
                     }
                     let (history, events) =
                         self.session(&params.session_id)?.subscribe_with_history();
@@ -133,7 +136,9 @@ impl Connection {
                         session_id: params.session_id,
                         events,
                     });
-                    Ok(SessionSubscribeResult { history })
+                    Ok(SessionSubscribeResult {
+                        history: history_after(history, params.after),
+                    })
                 })
             }
             SessionSend::NAME => {
@@ -686,6 +691,16 @@ impl Connection {
         // whose own permissions allow more (path grants, allow rules) is the user's own call: an
         // agent's command starting one would run under rules wider than its own. The request
         // itself names no mode or profile (unknown fields are ignored).
+        // A harness other than the native loop is the user's own choice (RatioHost D8): an
+        // agent's command, a mod's page, a paired phone or the MCP bridge cannot pick the loop
+        // a session runs.
+        if params
+            .harness
+            .as_deref()
+            .is_some_and(|spec| spec.trim() != "native")
+        {
+            self.user_only("select a session's harness")?;
+        }
         let target = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.environments().get(env),
             (None, Some(dir)) => self
@@ -730,6 +745,7 @@ impl Connection {
             worktree_branch: params.worktree_branch.clone(),
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),
+            harness: params.harness.clone(),
             ..SessionOptions::default()
         };
         let created = match (&params.environment_id, &params.project_dir) {
@@ -902,6 +918,20 @@ impl Connection {
                     Some(session.set_model(model).await.map_err(switch_error)?)
                 }
                 "compact" => Some(session.compact().await.map_err(switch_error)?),
+                "set_harness" => {
+                    let spec = params.harness.as_deref().ok_or_else(|| {
+                        ErrorObject::new(codes::INVALID_PARAMS, "set_harness needs harness")
+                    })?;
+                    let (harness, previous, _notices) = state
+                        .set_harness(&session, spec)
+                        .await
+                        .map_err(|(code, message)| ErrorObject::new(code, message))?;
+                    return Ok(SessionControlResult {
+                        harness: Some(harness),
+                        previous_harness: Some(previous),
+                        ..SessionControlResult::default()
+                    });
+                }
                 "set_effort" => {
                     let effort = params
                         .effort
@@ -1168,4 +1198,29 @@ pub(crate) fn widening_permissions(
             .rules
             .iter()
             .any(|rule| rule.action == imperium_protocol::permissions::RuleAction::Allow)
+}
+
+/// The events of `history` from index `after` on; all of them when `after` is `None`, none when
+/// it is past the end.
+fn history_after<T>(mut history: Vec<T>, after: Option<u64>) -> Vec<T> {
+    if let Some(after) = after {
+        let skip = usize::try_from(after).map_or(history.len(), |n| n.min(history.len()));
+        history.drain(..skip);
+    }
+    history
+}
+
+#[cfg(test)]
+mod history_after_tests {
+    use super::history_after;
+
+    #[test]
+    fn history_is_cut_at_the_cursor() {
+        let all = vec![1, 2, 3, 4];
+        assert_eq!(history_after(all.clone(), None), all);
+        assert_eq!(history_after(all.clone(), Some(0)), all);
+        assert_eq!(history_after(all.clone(), Some(3)), vec![4]);
+        assert_eq!(history_after(all.clone(), Some(4)), Vec::<i32>::new());
+        assert_eq!(history_after(all, Some(u64::MAX)), Vec::<i32>::new());
+    }
 }

@@ -46,6 +46,15 @@ where
     }
 }
 
+/// Sends `session.subscribe` and returns its reply.
+async fn subscribe<S>(socket: &mut WebSocketStream<S>, id: u64, params: Value) -> Value
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send(socket, id, "session.subscribe", params).await;
+    next(socket, Some(id), None).await
+}
+
 #[tokio::test]
 async fn a_paired_phone_approves_a_queued_action() {
     let home = tempfile::tempdir().unwrap();
@@ -319,6 +328,12 @@ enabled = false"
         .filter(|name| name.starts_with("files."))
         .collect();
     assert!(calls.len() >= 2, "{calls:?}");
+    for name in ["files.stat", "files.baseline"] {
+        assert!(
+            calls.contains(&name),
+            "{name} is not in the protocol: {calls:?}"
+        );
+    }
     calls.push("files.write");
     for (id, method) in (2..).zip(calls) {
         send(
@@ -587,6 +602,196 @@ async fn a_session_followed_twice_sends_each_event_once() {
         }
     }
     assert_eq!(seen, 1, "each event is sent once per connection");
+}
+
+/// A reconnecting phone passes the count of events it holds as `after` and receives only the
+/// newer ones; no cursor returns everything, a cursor past the end returns nothing.
+#[tokio::test]
+async fn subscribe_after_returns_only_newer_history() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings(
+            "127.0.0.1:0",
+            "[models]
+default = \"fake:m\"
+[endpoints.fake]
+             base_url = \"http://127.0.0.1:9/v1\"
+[workflow]
+enabled = false",
+        ),
+        None,
+    );
+    let (session, _) = daemon
+        .create_session(&project.path().display().to_string(), None)
+        .unwrap();
+    let id = session.id().to_string();
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let token = pair(&daemon, address).await;
+    let (mut phone, _) = connect_recorded(address, &token).await;
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    let delta =
+        |text: &str| imperium_protocol::session::SessionEvent::TextDelta { text: text.into() };
+    for text in ["e0", "e1", "e2"] {
+        session.notify(delta(text));
+    }
+    let mut request = 1;
+    let mut rid = || {
+        request += 1;
+        request
+    };
+    let full = subscribe(&mut phone, rid(), json!({"session_id": id})).await;
+    let full = texts(&full["result"]["history"]);
+    assert_eq!(full, ["e0", "e1", "e2"], "the notified events, in order");
+    let from_zero = subscribe(&mut phone, rid(), json!({"session_id": id, "after": 0})).await;
+    assert_eq!(
+        texts(&from_zero["result"]["history"]),
+        full,
+        "after 0 is everything"
+    );
+    let raw_all = subscribe(&mut phone, rid(), json!({"session_id": id})).await["result"]["history"]
+        .as_array()
+        .expect("history")
+        .len() as u64;
+    // The cursor counts every event, not only the text deltas: cut at the first of ours.
+    let first = raw_all - 3;
+    let after = subscribe(
+        &mut phone,
+        rid(),
+        json!({"session_id": id, "after": first + 2}),
+    )
+    .await;
+    assert_eq!(
+        texts(&after["result"]["history"]),
+        ["e2"],
+        "after 2 of ours holds only the newest"
+    );
+    let past = subscribe(&mut phone, rid(), json!({"session_id": id, "after": 1000})).await;
+    assert!(past["result"]["history"].as_array().unwrap().is_empty());
+    // Reconnect holding everything so far, then a live event: it arrives once, and a second
+    // reconnect from the same cursor sees exactly it (no gap, no duplicate at the boundary).
+    let held = raw_all;
+    let caught_up = subscribe(&mut phone, rid(), json!({"session_id": id, "after": held})).await;
+    assert!(
+        caught_up["result"]["history"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    session.notify(delta("e3"));
+    let live = next(&mut phone, None, Some("session.event")).await;
+    assert_eq!(live["params"]["event"]["text"], "e3", "{live}");
+    let resumed = subscribe(&mut phone, rid(), json!({"session_id": id, "after": held})).await;
+    assert_eq!(
+        texts(&resumed["result"]["history"]),
+        ["e3"],
+        "the live event, once"
+    );
+    let next_cursor = held + 1;
+    let tail = subscribe(
+        &mut phone,
+        rid(),
+        json!({"session_id": id, "after": next_cursor}),
+    )
+    .await;
+    assert!(
+        tail["result"]["history"].as_array().unwrap().is_empty(),
+        "no duplicate after it"
+    );
+}
+
+/// The text of each `text_delta` in a subscribe reply's history, in order.
+fn texts(history: &Value) -> Vec<String> {
+    history
+        .as_array()
+        .expect("history")
+        .iter()
+        .filter(|item| item["event"]["type"] == "text_delta")
+        .map(|item| item["event"]["text"].as_str().expect("text").to_string())
+        .collect()
+}
+
+/// An archived session's history is cut at the cursor the same way, from its journal.
+#[tokio::test]
+async fn subscribe_after_cuts_an_archived_sessions_history() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let daemon = imperium_core::DaemonState::new(
+        imperium_config::Paths::under(home.path()),
+        settings(
+            "127.0.0.1:0",
+            "[models]
+default = \"fake:m\"
+[endpoints.fake]
+             base_url = \"http://127.0.0.1:9/v1\"
+[workflow]
+enabled = false",
+        ),
+        None,
+    );
+    let (session, _) = daemon
+        .create_session(&project.path().display().to_string(), None)
+        .unwrap();
+    let id = session.id().to_string();
+    for text in ["a0", "a1", "a2"] {
+        session.notify(imperium_protocol::session::SessionEvent::TextDelta { text: text.into() });
+    }
+    drop(session);
+    daemon.archive(&id).unwrap();
+    let address = daemon.start_phone().await.unwrap().unwrap();
+    let token = pair(&daemon, address).await;
+    let (mut phone, _) = connect_recorded(address, &token).await;
+    send(
+        &mut phone,
+        1,
+        "system.handshake",
+        json!({"client": {"name": "phone", "version": "0"}, "protocol": PROTOCOL_VERSION}),
+    )
+    .await;
+    assert!(next(&mut phone, Some(1), None).await["result"].is_object());
+    send(
+        &mut phone,
+        2,
+        "session.subscribe",
+        json!({"session_id": id}),
+    )
+    .await;
+    let full = next(&mut phone, Some(2), None).await;
+    assert_eq!(
+        texts(&full["result"]["history"]),
+        ["a0", "a1", "a2"],
+        "{full}"
+    );
+    let held = full["result"]["history"].as_array().unwrap().len() as u64;
+    send(
+        &mut phone,
+        3,
+        "session.subscribe",
+        json!({"session_id": id, "after": held - 2}),
+    )
+    .await;
+    let cut = next(&mut phone, Some(3), None).await;
+    assert_eq!(texts(&cut["result"]["history"]), ["a1", "a2"], "{cut}");
+    send(
+        &mut phone,
+        4,
+        "session.subscribe",
+        json!({"session_id": id, "after": held}),
+    )
+    .await;
+    let none = next(&mut phone, Some(4), None).await;
+    assert!(
+        none["result"]["history"].as_array().unwrap().is_empty(),
+        "{none}"
+    );
 }
 
 /// Sends `POST /pair` with the given `Host` over a raw connection; the status line's code.

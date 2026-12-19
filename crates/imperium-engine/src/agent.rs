@@ -8,13 +8,12 @@ use std::time::Instant;
 
 use imperium_api::{ChatMessage, ToolCall, ToolSpec, Usage};
 use imperium_api::{
-    Effort, Load, LocalRequest, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest,
-    ToolContext, ToolEvent, ToolGroup, ToolProvider, parse_arguments as parse,
-    truncate_chars as truncate,
+    Effort, Load, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest, ToolContext,
+    ToolEvent, ToolGroup, ToolProvider, parse_arguments as parse, truncate_chars as truncate,
 };
 use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_config::{Location, Tier};
-use imperium_models::{ChatClient, ChatRequest, Endpoint, StreamDelta};
+use imperium_models::{ChatClient, ChatRequest, StreamDelta};
 use imperium_policy::permissions::{CallKind, Decision, Judgement, Refusal, Target, suggest};
 use imperium_policy::{SHELL_TOOLS, ToolSource};
 use imperium_protocol::patterns;
@@ -52,6 +51,7 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod rejections;
 mod result;
 mod sampling;
 mod scoping;
@@ -60,6 +60,7 @@ mod specs;
 mod tools;
 mod turn;
 
+use crate::runtime::{DEFAULT_WINDOW_TOKENS, currency_of, millis, token_usage};
 pub(crate) use auto::AutoGuard;
 use auto::{AutoGate, builtin_input, provider_input};
 use catalog::*;
@@ -67,7 +68,7 @@ pub(crate) use catalog::{CALL_TOOL, TOOL_SEARCH, effective_call, first_sentence}
 #[cfg(test)]
 pub(crate) use catalog::{test_call, test_proxied};
 use delegation::*;
-pub(crate) use delegation::{cancel_subagent, resume_subagent};
+pub(crate) use delegation::{cancel_subagent, resume_subagent, resume_subagent_as};
 pub(crate) use fork::run_fork;
 use memory::*;
 use prompts::*;
@@ -79,7 +80,6 @@ pub(crate) use specs::{
 };
 pub(crate) use tools::shown;
 use tools::*;
-pub(crate) use turn::effective_window;
 use turn::*;
 
 use crate::agents::{AgentKind, Frozen, FrozenTool, NamedAgent, task_number};
@@ -95,7 +95,7 @@ use crate::queue::{Inbox, QueueError, steering_text};
 use crate::session::{SessionMemory, Shared, lock};
 use crate::spill;
 use crate::{ResolvedModel, TaskRequest, escalate, route, route_noted};
-use imperium_api::{LocalLease, LocalModels, LocalPresence};
+use imperium_api::{LocalModels, LocalPresence};
 
 /// Longest tool output or report shown in events (the model receives the full text).
 const EVENT_OUTPUT_CHARS: usize = 2_000;
@@ -113,8 +113,6 @@ const MAX_CHUNKS: usize = 64;
 const MAX_CHUNK_AGENTS: usize = 256;
 /// Share of a chunk model's window, in percent, that one chunk may take.
 const CHUNK_WINDOW_PERCENT: u64 = 60;
-/// The window assumed when none is known, in tokens.
-const DEFAULT_WINDOW_TOKENS: u64 = 32_768;
 /// How long `ask_user` waits for an answer before taking the recommendations.
 const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// Most options a `request_clarification` shows.
@@ -126,8 +124,6 @@ const MAX_AMBIGUITY_HINTS: usize = 2;
 const MAX_REWRITE_TOKENS: u32 = 2_000;
 const MAX_REWRITE_SECONDS: u64 = 120;
 const MAX_REWRITE_HISTORY_CHARS: usize = 20_000;
-/// How often a call waiting for a local model looks at why it waits.
-const WAIT_REASON_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 /// What a turn produced, for a parent awaiting a subagent.
 pub(crate) struct TurnOutcome {
     pub text: String,
@@ -233,6 +229,11 @@ pub(crate) struct Agent {
     /// Whether the latest tool call succeeded (only successful file calls load instruction
     /// files).
     last_tool_ok: std::sync::atomic::AtomicBool,
+    /// The gate of the harness call this agent is running for its Ratio harness, if any: the
+    /// call starts through it, and a pending approval registers its withdrawal with it.
+    dispatch_gate: Mutex<Option<Arc<crate::ratio::CallGate>>>,
+    /// What refused the call running now before it ran, for a harness call's outcome.
+    refused_by: Mutex<Option<crate::ratio::CallOutcome>>,
     /// A model call of this agent was stopped by a used-up Imperium Cloud balance or cap (`402`).
     budget_stopped: bool,
     /// What the turn running now has cost.
@@ -255,7 +256,7 @@ pub(crate) struct Agent {
     state: SessionState,
     /// The latest plan the agent set with `update_plan`, carried across a compaction (see
     /// [`crate::plan`]); read back from the conversation when it is restored.
-    plan: Mutex<Option<Plan>>,
+    plan: Arc<Mutex<Option<Plan>>>,
     /// The ids of the plan's steps and the scopes of the work that loaded the conversation's
     /// material (`harness.task_scope`; bookkeeping only, off by default).
     plan_ids: crate::plan::PlanIds,
@@ -324,6 +325,36 @@ pub(crate) struct Agent {
     /// set, no hosted model is given the conversation. Kept across restarts by the journal's
     /// `conversation_labelled` events on the main conversation.
     labelled: u32,
+    /// For a subagent that runs a Ratio harness instead of the native loop: the harness, and
+    /// the authority it may not exceed.
+    ratio: Option<SubagentRatio>,
+    /// The scope of the harness frame whose call this agent is running now (its Ratio
+    /// harness's `spawn_agent`), so a subagent it starts is never wider than that frame.
+    dispatch_scope: Option<Arc<::ratio::frame::Scope>>,
+    /// That frame's budget ledger, which a harness subagent it starts is carved from.
+    dispatch_ledger: Option<crate::ratio::FrameLedger>,
+    /// Its harness turn was cancelled: it takes no further turn.
+    cancelled: bool,
+    /// For a harness subagent: the cancellation of its whole run (every turn it takes before it
+    /// reports), registered while the run lasts so a cancel before or between turns stops it.
+    ratio_cancel: Option<::ratio::CancelToken>,
+    /// For a harness subagent: the frame its run is charged to (that of the call that started or
+    /// resumed it; none for a native or the user's).
+    run_frame: Option<crate::ratio::RunFrame>,
+}
+
+/// A subagent's Ratio harness (RatioHost stage 6): the package it runs instead of the native
+/// loop, and the authority of whoever started it, which its session scope is narrowed to.
+#[derive(Debug, Clone)]
+pub(crate) struct SubagentRatio {
+    pub(crate) harness: Arc<crate::ratio::Harness>,
+    pub(crate) parent: Arc<::ratio::frame::Scope>,
+    /// The agent file it runs as (`TaskInput.profile`).
+    pub(crate) profile: Option<String>,
+    /// The task's title (`TaskInput.title`).
+    pub(crate) title: String,
+    /// Its budget (`spawn_agent`'s `budget`, and what it has spent of it).
+    pub(crate) carve: Arc<crate::ratio::Carve>,
 }
 
 /// The labels the journal says the main conversations of `agents` hold: every
@@ -554,6 +585,8 @@ impl Agent {
             compact_skip_noticed: false,
             instructions: None,
             last_tool_ok: std::sync::atomic::AtomicBool::new(false),
+            dispatch_gate: Mutex::new(None),
+            refused_by: Mutex::new(None),
             budget_stopped: false,
             turn_cost: turn::TurnCost::default(),
             bridged: std::sync::atomic::AtomicBool::new(false),
@@ -562,7 +595,7 @@ impl Agent {
             ran_rewritten: Mutex::new(None),
             prefetched: Mutex::new(HashMap::new()),
             state: SessionState::default(),
-            plan: Mutex::new(None),
+            plan: Arc::new(Mutex::new(None)),
             plan_ids: crate::plan::PlanIds::default(),
             scopes,
             finished_tasks: Vec::new(),
@@ -587,6 +620,12 @@ impl Agent {
             program: Mutex::new(None),
             program_touched: Mutex::new(Vec::new()),
             labelled: 0,
+            ratio: None,
+            dispatch_scope: None,
+            dispatch_ledger: None,
+            cancelled: false,
+            ratio_cancel: None,
+            run_frame: None,
         }
     }
 
@@ -831,7 +870,7 @@ impl Agent {
     }
     /// The local runtime, when this agent's model runs on it.
     fn local_models(&self) -> Option<&dyn LocalModels> {
-        self.shared.local.as_deref().filter(|_| self.model.local)
+        self.shared.runtime.local_for(&self.model)
     }
     /// Runs a tool call an outside caller sent through the MCP bridge (`imperium mcp-serve
     /// --tools`), between turns. It is dispatched exactly like a call the model makes: every
@@ -886,35 +925,6 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn a_streamed_window_is_shown_and_recorded() {
-        let (shown, recorded) =
-            generation_speed(40, Duration::from_secs(5), Some(Duration::from_secs(2)));
-        assert_eq!(shown, Some(20.0));
-        assert_eq!(recorded, Some(Duration::from_secs(2)));
-    }
-
-    #[test]
-    fn a_short_reply_is_shown_over_the_whole_call_but_not_recorded() {
-        let (shown, recorded) =
-            generation_speed(2, Duration::from_secs(10), Some(Duration::from_millis(50)));
-        assert_eq!(shown, Some(0.2));
-        assert_eq!(recorded, None);
-        let (shown, recorded) = generation_speed(30, Duration::from_secs(3), None);
-        assert_eq!(shown, Some(10.0));
-        assert_eq!(recorded, None);
-    }
-
-    #[test]
-    fn the_window_falls_back_to_the_reported_one_then_to_the_default() {
-        assert_eq!(effective_window(Some(8_000), false, Some(4_096)), 8_000);
-        assert_eq!(effective_window(Some(8_000), true, Some(4_096)), 4_096);
-        assert_eq!(effective_window(None, false, Some(16_384)), 16_384);
-        assert_eq!(effective_window(None, false, None), DEFAULT_WINDOW_TOKENS);
-        assert_eq!(effective_window(Some(8_000), true, None), 8_000);
-    }
 
     #[test]
     fn clipped_reports_say_so() {

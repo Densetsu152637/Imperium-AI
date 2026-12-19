@@ -13,6 +13,7 @@ on:
       - ".github/workflows/skill-corpus.yml"
       - "crates/imperium-extensions/src/skills.rs"
       - "crates/imperium-extensions/src/agents.rs"
+      - "crates/imperium-extensions/src/agents/**"
       - "crates/imperium-extensions/tests/skill_conformance.rs"
 
 permissions:

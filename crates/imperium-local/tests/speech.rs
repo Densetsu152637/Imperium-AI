@@ -314,6 +314,7 @@ fn settings() -> LlamaCppSettings {
         auto_install: false,
         update_external: "off".into(),
         check_updates: false,
+        prefer_user_build: false,
         idle_unload_s: 900,
         context: 4096.into(),
         parallel: 2,
@@ -329,6 +330,7 @@ fn settings() -> LlamaCppSettings {
         min_residency_s: 30,
         max_swaps_per_min: 6,
         swap_gain: 2.0,
+        gpu_rebalance: true,
         max_wait_s: 2,
         extra_args: Vec::new(),
     }

@@ -1,0 +1,206 @@
+//! No step cap by default, and the loop guard (`agents.max_steps`, `agents.loop_*`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::post;
+use imperium_engine::{LoopGuardConfig, ResolvedModel, Session, SessionConfig};
+use imperium_models::Endpoint;
+use imperium_protocol::session::SessionEvent;
+use imperium_tools::Workspace;
+
+fn sse(chunk: serde_json::Value) -> String {
+    format!(
+        "data: {chunk}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#
+    )
+}
+
+fn call_body(index: usize, arguments: &str) -> String {
+    sse(serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+        "index":0,"id":format!("call-{index}"),
+        "function":{"name":"read_file","arguments":arguments}}]}}]}))
+}
+
+fn text_body(text: &str) -> String {
+    sse(serde_json::json!({"choices":[{"delta":{"content":text}}]}))
+}
+
+/// An endpoint whose n-th reply (from 0) is `script(n)`, run before the reply is sent.
+async fn endpoint(script: impl Fn(usize) -> String + Send + Sync + 'static) -> Endpoint {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let script = Arc::new(script);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let index = calls.fetch_add(1, Ordering::SeqCst);
+            let body = script(index);
+            async move { ([("content-type", "text/event-stream")], body) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Endpoint {
+        base_url,
+        api_key: None,
+    }
+}
+
+/// Runs one turn and returns its notices and how it ended (`Ok(steps)` or `Err(message)`).
+async fn run(
+    endpoint: Endpoint,
+    dir: &std::path::Path,
+    max_steps: u32,
+    loop_guard: LoopGuardConfig,
+) -> (Vec<String>, Result<u32, String>) {
+    let config = SessionConfig {
+        id: "test".into(),
+        workspace: Workspace::new(dir).unwrap(),
+        model: Some(ResolvedModel {
+            spec: "fake:model".into(),
+            endpoint,
+            model: "model".into(),
+            local: false,
+            context_window: None,
+            kind: "openai".into(),
+            reasoning: None,
+            pricing: None,
+        }),
+        catalog: Vec::new(),
+        routing: imperium_config::RoutingSettings::default(),
+        clients: Default::default(),
+        local: None,
+        tools: Vec::new(),
+        notices: Vec::new(),
+        extensions: Default::default(),
+        memory: None,
+        context: None,
+        enforce: imperium_config::Enforce::Warn,
+        pre_approved: Vec::new(),
+        launcher: None,
+        resume: false,
+        resume_policy: imperium_engine::default_resume_policy(),
+        instructions: None,
+        personality: None,
+        max_steps,
+        loop_guard,
+        background: None,
+        checkpoints: None,
+        budget_gate: None,
+        auto_compact: false,
+        auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
+        keep_agent_state: true,
+        effort: Default::default(),
+        knowledge: Default::default(),
+        journal_path: dir.join(".journal/test.jsonl"),
+    };
+    let session = Session::spawn(config).unwrap();
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let mut notices = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(60), events.recv())
+            .await
+            .expect("the turn ends")
+            .unwrap()
+            .event;
+        match event {
+            SessionEvent::Notice { message } => notices.push(message),
+            SessionEvent::TurnCompleted { steps, .. } => return (notices, Ok(steps)),
+            SessionEvent::TurnFailed { message } => return (notices, Err(message)),
+            SessionEvent::PermissionRequested { tool, .. } => panic!("asked to run {tool}"),
+            _ => {}
+        }
+    }
+}
+
+fn workspace() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "hello").unwrap();
+    (dir, file)
+}
+
+#[tokio::test]
+async fn zero_is_no_cap_and_distinct_calls_are_not_a_loop() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| {
+        if n < 70 {
+            call_body(n, &format!(r#"{{"path":"missing-{n}.txt"}}"#))
+        } else {
+            text_body("done")
+        }
+    })
+    .await;
+    let (_, end) = run(endpoint, dir.path(), 0, LoopGuardConfig::default()).await;
+    assert_eq!(end, Ok(71));
+}
+
+#[tokio::test]
+async fn a_positive_cap_still_stops_the_turn() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| call_body(n, &format!(r#"{{"path":"missing-{n}.txt"}}"#))).await;
+    let (_, end) = run(endpoint, dir.path(), 4, LoopGuardConfig::default()).await;
+    let message = end.unwrap_err();
+    assert!(message.contains("stopped after 4 model calls"), "{message}");
+}
+
+#[tokio::test]
+async fn a_repeated_call_is_nudged_then_stops_the_turn() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| call_body(n, r#"{"path":"a.txt"}"#)).await;
+    let (notices, end) = run(endpoint, dir.path(), 0, LoopGuardConfig::default()).await;
+    let message = end.unwrap_err();
+    assert!(message.starts_with("stopped: loop detected ("), "{message}");
+    assert!(message.contains("read_file"), "{message}");
+    let nudges: Vec<_> = notices
+        .iter()
+        .filter(|notice| notice.starts_with("loop guard:"))
+        .collect();
+    assert_eq!(nudges.len(), 1, "{notices:?}");
+}
+
+#[tokio::test]
+async fn the_same_call_with_new_results_is_progress() {
+    let (dir, file) = workspace();
+    let endpoint = endpoint(move |n| {
+        // The file changes between the calls, as a log being polled does.
+        std::fs::write(&file, format!("state {n}")).unwrap();
+        if n < 12 {
+            call_body(n, r#"{"path":"a.txt"}"#)
+        } else {
+            text_body("done")
+        }
+    })
+    .await;
+    let (notices, end) = run(endpoint, dir.path(), 0, LoopGuardConfig::default()).await;
+    assert_eq!(end, Ok(13), "{notices:?}");
+    assert!(
+        notices
+            .iter()
+            .all(|notice| !notice.starts_with("loop guard"))
+    );
+}
+
+#[tokio::test]
+async fn detection_can_be_switched_off() {
+    let (dir, _) = workspace();
+    let endpoint = endpoint(|n| {
+        if n < 20 {
+            call_body(n, r#"{"path":"a.txt"}"#)
+        } else {
+            text_body("done")
+        }
+    })
+    .await;
+    let (notices, end) = run(endpoint, dir.path(), 0, LoopGuardConfig::off()).await;
+    assert_eq!(end, Ok(21), "{notices:?}");
+}
