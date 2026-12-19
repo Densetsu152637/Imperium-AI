@@ -4,8 +4,10 @@
 #![warn(unreachable_pub)]
 
 pub mod launch;
+mod route;
 mod tls;
 
+pub use route::Route;
 pub use tls::{PinError, SpkiPin, TlsFailure};
 
 use std::collections::{HashMap, VecDeque};
@@ -45,6 +47,10 @@ pub enum ClientError {
     /// the platform does not trust). Never retried and never answered with a weaker connection.
     #[error(transparent)]
     Tls(#[from] TlsFailure),
+    /// The daemon answers at its loopback URL, but its local socket refused a client that may
+    /// use only the socket ([`Route::Socket`]): no new daemon would fix that.
+    #[error("{0}")]
+    LocalSocket(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     /// The daemon could not be started, or did not start listening in time.

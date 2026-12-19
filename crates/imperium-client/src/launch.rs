@@ -16,7 +16,7 @@ use imperium_protocol::discovery::{DaemonEndpoint, read_endpoint};
 use imperium_protocol::jsonrpc::codes;
 use imperium_protocol::methods::{LeaseKind, Peer};
 
-use crate::{Client, ClientError, SpkiPin};
+use crate::{Client, ClientError, Route, SpkiPin};
 
 /// How long a freshly started daemon may take to listen.
 pub const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -177,20 +177,36 @@ enum Attempt {
     Failed(ClientError),
 }
 
-async fn attempt(endpoint_file: &Path, peer: &Peer, lease: Option<&LeaseRequest>) -> Attempt {
+async fn attempt(
+    endpoint_file: &Path,
+    peer: &Peer,
+    lease: Option<&LeaseRequest>,
+    route: Route,
+) -> Attempt {
     match read_endpoint(endpoint_file) {
-        Ok(endpoint) => attempt_at(endpoint, None, peer, lease).await,
+        Ok(endpoint) => attempt_at(endpoint, Reach::Route(route), peer, lease).await,
         Err(error) => Attempt::NotUp(error.into()),
     }
 }
 
+/// How [`attempt_at`] connects: along a [`Route`] for a local daemon, or to a `wss://` server
+/// verified against a recorded pin (none: the platform's roots) for a remote one.
+enum Reach {
+    Route(Route),
+    Pinned(Option<SpkiPin>),
+}
+
 async fn attempt_at(
     endpoint: DaemonEndpoint,
-    pin: Option<SpkiPin>,
+    reach: Reach,
     peer: &Peer,
     lease: Option<&LeaseRequest>,
 ) -> Attempt {
-    let mut client = match Client::connect_pinned(&endpoint, pin, peer.clone()).await {
+    let connected = match reach {
+        Reach::Route(route) => Client::connect_via(&endpoint, peer.clone(), route).await,
+        Reach::Pinned(pin) => Client::connect_pinned(&endpoint, pin, peer.clone()).await,
+    };
+    let mut client = match connected {
         Ok(client) => client,
         Err(error @ (ClientError::Connect(_) | ClientError::Protocol(_))) => {
             return Attempt::NotUp(error);
@@ -228,7 +244,7 @@ pub async fn attach_to(
     peer: Peer,
     lease: Option<LeaseRequest>,
 ) -> Result<(Client, DaemonEndpoint), ClientError> {
-    match attempt_at(endpoint, pin, &peer, lease.as_ref()).await {
+    match attempt_at(endpoint, Reach::Pinned(pin), &peer, lease.as_ref()).await {
         Attempt::Attached(client, endpoint) => Ok((*client, endpoint)),
         Attempt::NotUp(error) | Attempt::Failed(error) => Err(error),
     }
@@ -244,7 +260,18 @@ pub async fn attach(
     lease: Option<LeaseRequest>,
     launch: Option<&Launch>,
 ) -> Result<(Client, DaemonEndpoint), ClientError> {
-    let mut last = match attempt(endpoint_file, &peer, lease.as_ref()).await {
+    attach_via(endpoint_file, peer, lease, launch, Route::SocketFirst).await
+}
+
+/// [`attach`], connecting along `route` (see [`Route`]).
+pub async fn attach_via(
+    endpoint_file: &Path,
+    peer: Peer,
+    lease: Option<LeaseRequest>,
+    launch: Option<&Launch>,
+    route: Route,
+) -> Result<(Client, DaemonEndpoint), ClientError> {
+    let mut last = match attempt(endpoint_file, &peer, lease.as_ref(), route).await {
         Attempt::Attached(client, endpoint) => return Ok((*client, endpoint)),
         Attempt::Failed(error) => return Err(error),
         Attempt::NotUp(error) => error,
@@ -265,7 +292,7 @@ pub async fn attach(
             started = Some(Instant::now());
         }
         tokio::time::sleep(POLL).await;
-        match attempt(endpoint_file, &peer, lease.as_ref()).await {
+        match attempt(endpoint_file, &peer, lease.as_ref(), route).await {
             Attempt::Attached(client, endpoint) => return Ok((*client, endpoint)),
             Attempt::Failed(error) => return Err(error),
             Attempt::NotUp(error) => last = error,
