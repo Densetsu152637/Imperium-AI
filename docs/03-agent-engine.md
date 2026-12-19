@@ -257,7 +257,9 @@ hundred more on a turn that carries a state block.
   and `dereference_history_chars` of history (at most 20000), and it is not pinned to the root's
   llama.cpp slot, so it does not overwrite the root's cached prompt (the cost of the extra
   prompt processing on a local model has not been measured). It stops when the session is
-  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. A
+  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. On a
+  local model the time limit starts once the call holds a slot, so waiting for a slot or for the
+  model to load never counts against it. A
   failed call, an unreadable or overlong reply or a timeout leaves the message as it was; a
   call that fails or times out reports no usage, so it is not counted, and one that answers is
   (`model_call_completed`, budgets). It is skipped when there is nothing to resolve against.
@@ -1623,6 +1625,24 @@ harness), and is pinned when chosen:
 - **Offered packages.** A model may name only packages `harness.offered` matches, never a file or
   a profile (`crate::harnesses::resolve_offered`); the model-facing tools that use it arrive with
   dispatch. `start_session`'s `harness` of the MCP bridge follows the same limit.
+- **Local models.** Every model call of a Ratio program goes through the engine's model
+  runtime (`runtime/`), which takes a lease on the local runtime per call, as the native loop
+  does, and never holds one while the program waits. A turn calls a local model under a fixed
+  set of holders: the agent's own (for the main conversation) and a pool `<agent>/p0 .. p(k-1)`
+  reused across calls and turns, one call at a time each, the next free one taken. `k` is
+  `max(1, slots / 2)` of the model (`LocalModels::slots`, 1 while unknown), and the session's
+  concurrent calls on one model never exceed it, so a fan-out leaves slots to other sessions.
+  A holder is attached at its first call and stays so for the turn, so the model is not swapped
+  out between the program's calls; with no call open for about 30 s the turn's holders are
+  marked waiting, and marked working again before the next call. A call is sent with the
+  program's `max_tokens`; when that is more than the lease reserved, the lease is opened again
+  uncapped before anything is sent (once per call). Without a cap of its own it is sent with the
+  reservation, and a reply the reservation cuts is `max_tokens` with a notice. A call that fails
+  with a full context before any delta is sent once more on an uncapped lease; after deltas the
+  program gets the failure and nothing is resent, so a program never sees a delta twice. Token
+  counts of a local model are the native loop's estimate, as no tokenizer is asked without a
+  slot. The slot is pinned on chat and raw requests (`id_slot`). The saved slots of the pool
+  holders are dropped when the session ends (a subagent can be resumed until then).
 - **Redaction with `k_redact`.** A labelled value the host shows outside the daemon is
   `[secret: <digest>]`, the digest HMAC-SHA-256 of the value's text under the session's
   `k_redact` (a purpose key of the session key, never sent to a client): an approval's summary
@@ -1846,8 +1866,10 @@ loop, whatever the root agent runs.
   the meet of the caps, not carved. A native parent has no frame ledger: its subagent's caps
   are its own budget and the meet with the run's caps, which the session's budget gate
   enforces on every call.
-- **Running it.** The subagent's model is routed as any subagent's; a harness needs a model at
-  an endpoint of its own (a local-runtime model fails the task, as for the root). It is not
+- **Running it.** The subagent's model is routed as any subagent's, a local model included: its
+  calls go through the model runtime under the subagent's own holders, inside the session's cap on
+  that model, which it shares with the root and its siblings (an Emperor's Aedile workers on one
+  local model take turns within it). It is not
   retried on a stronger model: its harness decides how to retry. Its store and keys are fresh
   and kept in memory, so its state is not resumed after a restart, and a harness subagent is
   then not resumable (it is never resumed on the native loop instead). `AgentSummary.harness`

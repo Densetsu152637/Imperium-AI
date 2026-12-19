@@ -76,12 +76,19 @@ fn user_consul(config: &Path, mark: &str) {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harnesses/consul");
     let folder = config.join("harnesses/consul");
     std::fs::create_dir_all(&folder).unwrap();
-    for name in ["main.ratio", "methods.ratio", "review.ratio"] {
-        let mut text = std::fs::read_to_string(shipped.join(name)).unwrap();
+    // Every `.ratio` file of the shipped package, so a file added to Consul is copied too.
+    let mut names: Vec<String> = std::fs::read_dir(&shipped)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".ratio"))
+        .collect();
+    names.sort();
+    for name in names {
+        let mut text = std::fs::read_to_string(shipped.join(&name)).unwrap();
         if name == "main.ratio" {
             text.push_str(&format!("\nconst RH4_MARK = \"{mark}\"\n"));
         }
-        std::fs::write(folder.join(name), text).unwrap();
+        std::fs::write(folder.join(&name), text).unwrap();
     }
 }
 

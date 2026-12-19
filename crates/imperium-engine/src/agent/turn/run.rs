@@ -233,7 +233,8 @@ impl Agent {
             return None;
         }
         let index = self.shared.context.as_ref()?;
-        let manifest = index.resolve(&self.role, text);
+        let mut manifest = index.resolve(&self.role, text);
+        self.fit_manifest(&mut manifest);
         if manifest.is_empty() {
             return None;
         }
@@ -319,6 +320,9 @@ impl Agent {
         // Finished work leaves first: it is lossless, and cheaper than a compaction.
         self.eject_closed_scopes().await;
         self.compact_near_limit(&run.tool_texts).await;
+        if let Some(done) = self.fail_if_oversized(&run.tool_texts, run.total) {
+            return ControlFlow::Break(done);
+        }
         ControlFlow::Continue(())
     }
 

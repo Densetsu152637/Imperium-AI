@@ -47,6 +47,8 @@ struct Setup {
     context: Option<Arc<imperium_workflow::ContextIndex>>,
     required_context: bool,
     resume: bool,
+    /// The model's context window, when the test needs a small one.
+    window: Option<u64>,
 }
 
 /// A session whose model makes `calls` in turn, then says it is done.
@@ -104,7 +106,7 @@ async fn session_with(
             model: "model".into(),
             pricing: None,
             local: false,
-            context_window: None,
+            context_window: setup.window,
             kind: "openai".into(),
             reasoning: None,
         }),
@@ -410,6 +412,47 @@ async fn a_preview_command_is_refused_until_the_required_context_is_loaded() {
         "{turn:?}"
     );
     assert!(!listening(port).await);
+}
+
+#[tokio::test]
+async fn a_small_window_is_not_made_to_load_required_context_that_cannot_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    // About 3,500 tokens of project instructions against an 8,000-token window: a quarter of
+    // the window is 2,000 tokens, so the instructions are offered, not required.
+    std::fs::write(
+        dir.path().join("AGENTS.md"),
+        "Project rules.
+"
+        .repeat(1_000),
+    )
+    .unwrap();
+    let (port, command) = stand_in(dir.path());
+    let workspace = Workspace::new(dir.path()).unwrap();
+    let session = session_with(
+        dir.path(),
+        preview_tools(&workspace),
+        vec![("preview_open", json!({"command": command, "port": port}))],
+        Setup {
+            workspace: Some(workspace),
+            context: Some(Arc::new(imperium_workflow::ContextIndex::new(
+                Vec::new(),
+                dir.path(),
+            ))),
+            required_context: true,
+            window: Some(8_000),
+            ..Setup::default()
+        },
+    )
+    .await;
+    let turn = run(&session, PermissionDecision::Allow).await;
+    // The preview ran (one result, a success) and was not held back for context.
+    assert_eq!(turn.results.len(), 1, "{turn:?}");
+    let (ok, output) = &turn.results[0];
+    assert!(*ok, "{turn:?}");
+    assert!(
+        !output.contains("load the required context first"),
+        "{turn:?}"
+    );
 }
 
 #[tokio::test]
