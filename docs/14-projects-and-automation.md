@@ -57,8 +57,11 @@ The daemon deletes a temporary environment when no session in it is left that is
 nor deleted: when its last session is archived (`session.control` `archive`, the harness's
 `end_session`, the idle auto-archive) or deleted, and, for a daemon that ended first, once at
 start after sessions resume (`DaemonState::sweep_temporary_environments`). A saved session that
-was not resumed still counts as live. A session that fails to start in an environment made for
-it takes the environment with it.
+was not resumed still counts as live, and so does a session record that cannot be read. When a
+record cannot be read or saving `environments.json` fails (on Windows a scanner can hold the file
+for a moment), the environment is kept and the daemon looks again a few times over about three
+seconds, with the same checks; one still kept then goes at the next start. A session that fails
+to start in an environment made for it takes the environment with it.
 
 Deleting one removes only the record (`environments.json`): the folders, their files, and any git
 worktree are never touched, as with `environments.delete`. The built-in Home environment, an

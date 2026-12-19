@@ -684,3 +684,28 @@ async fn a_session_record_that_cannot_be_read_keeps_the_temporary_environment() 
         "an environment is never deleted under a session that may exist"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_unreadable_for_a_moment_only_delays_the_temporary_environments_removal() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let mut connection = connect(&state);
+    let (session, env) = start_in_dir(&mut connection, &folder);
+    let sessions = Paths::under(home.path()).data_dir().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let broken = sessions.join("broken.meta.json");
+    std::fs::write(&broken, "{ not json").unwrap();
+    archive(&mut connection, &session);
+    assert!(
+        environment(&mut connection, &env).is_some(),
+        "kept while a record that may name it cannot be read"
+    );
+    // The record reads again (a write in flight finished, say): the sweep runs again shortly.
+    std::fs::write(&broken, r#"{"environment_id": "someone-else"}"#).unwrap();
+    until("the environment record to go", || {
+        environment(&mut connection, &env).is_none()
+    })
+    .await;
+    untouched(&folder);
+}
