@@ -176,14 +176,18 @@ pub fn expected_sha256(asset: &Asset) -> Result<String, InstallError> {
         .ok_or_else(|| InstallError::NoDigest(asset.name.clone()))
 }
 
-/// Reads the release `tag` from `api` (normally [`GITHUB_API`]).
-pub async fn fetch_release(
+/// GETs the release at `path` under `api` (`label` names it in an error).
+async fn read_release(
     http: &reqwest::Client,
     api: &str,
-    tag: &str,
+    path: &str,
+    label: &str,
 ) -> Result<Release, InstallError> {
-    let url = format!("{api}/repos/{LLAMA_CPP_REPOSITORY}/releases/tags/{tag}");
-    let fail = |error: String| InstallError::Release(tag.to_string(), error);
+    let url = format!(
+        "{}/repos/{LLAMA_CPP_REPOSITORY}/releases/{path}",
+        api.trim_end_matches('/')
+    );
+    let fail = |error: String| InstallError::Release(label.to_string(), error);
     let response = http
         .get(&url)
         .header("Accept", "application/vnd.github+json")
@@ -199,7 +203,105 @@ pub async fn fetch_release(
     let mut release: Release =
         serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))?;
     release.api = api.to_string();
+    if !valid_tag(&release.tag_name) {
+        return Err(fail(format!(
+            "the release is named {:?}, not a build such as b12180 or a version such as v1.2.0",
+            release.tag_name
+        )));
+    }
     Ok(release)
+}
+
+/// The release that carries the binaries of `release`: itself for a build tag (`b12900`); for
+/// a semver release (`v1.2.0`), which publishes none, the build its assets or its
+/// [`MARKER_ASSET`] name, read as its own release.
+async fn with_binaries(
+    http: &reqwest::Client,
+    api: &str,
+    release: Release,
+) -> Result<Release, InstallError> {
+    if valid_ref(&release.tag_name) {
+        return Ok(release);
+    }
+    let tag = release.tag_name.clone();
+    let fail = |why: String| InstallError::Release(tag.clone(), why);
+    let build = match assets_build(&release.assets) {
+        Some(build) => build,
+        None => {
+            let marker = release
+                .assets
+                .iter()
+                .find(|asset| asset.name == MARKER_ASSET)
+                .ok_or_else(|| fail(format!("it names no llama.cpp build ({MARKER_ASSET})")))?;
+            marker_build(&read_marker(http, api, marker).await?)
+                .ok_or_else(|| fail(format!("its {MARKER_ASSET} names no build such as b12900")))?
+        }
+    };
+    let name = format!("b{build}");
+    let built = read_release(http, api, &format!("tags/{name}"), &name).await?;
+    if built.tag_name != name {
+        return Err(fail(format!(
+            "its build is {name}, but {} was read",
+            built.tag_name
+        )));
+    }
+    Ok(built)
+}
+
+/// The small text asset `marker` (at an official address, and as its digest says).
+async fn read_marker(
+    http: &reqwest::Client,
+    api: &str,
+    marker: &Asset,
+) -> Result<String, InstallError> {
+    const LIMIT: u64 = 64;
+    check_origin(api, marker)?;
+    let expected = expected_sha256(marker)?;
+    let fail = |error: String| InstallError::Download(marker.name.clone(), error);
+    if marker.size > LIMIT {
+        return Err(fail(format!(
+            "{} bytes is too large for a build tag",
+            marker.size
+        )));
+    }
+    let bytes = http
+        .get(&marker.url)
+        .header("Accept", "application/octet-stream")
+        .header("User-Agent", USER_AGENT)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| fail(error.to_string()))?
+        .bytes()
+        .await
+        .map_err(|error| fail(error.to_string()))?;
+    let actual = hex(&Sha256::digest(&bytes));
+    if bytes.len() as u64 > LIMIT || actual != expected {
+        return Err(InstallError::Checksum {
+            file: marker.name.clone(),
+            expected,
+            actual,
+        });
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads the release `tag` (`b12900` or `v1.2.0`) from `api` (normally [`GITHUB_API`]); a
+/// semver release is read as the build it names ([`with_binaries`]), so the result's tag is
+/// always a build tag.
+pub async fn fetch_release(
+    http: &reqwest::Client,
+    api: &str,
+    tag: &str,
+) -> Result<Release, InstallError> {
+    if !valid_tag(tag) {
+        return Err(InstallError::Release(
+            tag.to_string(),
+            "name a release such as b12900 or v1.2.0".into(),
+        ));
+    }
+    let release = read_release(http, api, &format!("tags/{tag}"), tag).await?;
+    with_binaries(http, api, release).await
 }
 
 /// A release asset's name as one plain file name: letters, digits and `.`, `-`, `_`, `+`, no
@@ -223,36 +325,11 @@ pub fn official_asset_prefix(api: &str) -> String {
     )
 }
 
-/// Reads llama.cpp's latest release from `api` (normally [`GITHUB_API`]). Refuses a release
-/// whose tag is not a plain `b<digits>` build.
+/// Reads llama.cpp's latest release from `api` (normally [`GITHUB_API`]), as the build it
+/// publishes ([`fetch_release`]); refuses one named neither `b<digits>` nor `v<x>.<y>.<z>`.
 pub async fn fetch_latest(http: &reqwest::Client, api: &str) -> Result<Release, InstallError> {
-    let url = format!(
-        "{}/repos/{LLAMA_CPP_REPOSITORY}/releases/latest",
-        api.trim_end_matches('/')
-    );
-    let fail = |error: String| InstallError::Release("latest".to_string(), error);
-    let response = http
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", USER_AGENT)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| fail(error.to_string()))?;
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| fail(error.to_string()))?;
-    let mut release: Release =
-        serde_json::from_slice(&bytes).map_err(|error| fail(error.to_string()))?;
-    release.api = api.to_string();
-    if !valid_ref(&release.tag_name) {
-        return Err(fail(format!(
-            "the release is named {:?}, not a build such as b12180",
-            release.tag_name
-        )));
-    }
-    Ok(release)
+    let release = read_release(http, api, "latest", "latest").await?;
+    with_binaries(http, api, release).await
 }
 
 /// Whether `asset` may be downloaded: a plain file name at an official address, which is
@@ -295,6 +372,29 @@ pub async fn fetch_approved(
     } else {
         fetch_latest(http, api).await?
     };
+    if release.tag_name != approved {
+        return Err(InstallError::Changed {
+            approved: approved.to_string(),
+            found: release.tag_name,
+        });
+    }
+    Ok(release)
+}
+
+/// The release the user chose by tag (`imperium runtime update --tag`), `approved` being the
+/// build tag the CLI showed (a semver tag resolves to it): read again, exactly that build.
+pub async fn fetch_exact(
+    http: &reqwest::Client,
+    api: &str,
+    approved: &str,
+) -> Result<Release, InstallError> {
+    if !valid_ref(approved) {
+        return Err(InstallError::Release(
+            approved.to_string(),
+            "name the build you approved, such as b12900".into(),
+        ));
+    }
+    let release = fetch_release(http, api, approved).await?;
     if release.tag_name != approved {
         return Err(InstallError::Changed {
             approved: approved.to_string(),

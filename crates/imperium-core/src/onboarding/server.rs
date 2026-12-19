@@ -221,6 +221,7 @@ pub(crate) async fn install_runtime(
     approved: String,
     pack: Option<String>,
     rollback: bool,
+    exact: bool,
 ) -> Result<RuntimeInstallJob, ErrorObject> {
     require_local_on(&state, "installing the llama.cpp runtime")?;
     if !valid_ref(&approved) {
@@ -268,6 +269,7 @@ pub(crate) async fn install_runtime(
         pack,
         hardware,
         rollback,
+        exact,
     ));
     Ok(job)
 }
@@ -281,6 +283,7 @@ async fn run_install(
     pack: String,
     hardware: Hardware,
     rollback: bool,
+    exact: bool,
 ) {
     let last = std::sync::Mutex::new(
         Instant::now()
@@ -303,7 +306,12 @@ async fn run_install(
         .connect_timeout(Duration::from_secs(30))
         .build()
         .unwrap_or_default();
-    let result = match fetch_approved(&http, GITHUB_API, &approved).await {
+    let fetched = if exact {
+        fetch_exact(&http, GITHUB_API, &approved).await
+    } else {
+        fetch_approved(&http, GITHUB_API, &approved).await
+    };
+    let result = match fetched {
         Ok(release) => {
             // Machine-wide after one administrator prompt, else for this user only; a
             // release older than the machine-wide build only when the user asked to roll
