@@ -28,8 +28,8 @@ check "matrix: windows only" "windows-x64 windows-arm64" "$(ids windows arm64)"
 check "matrix: macOS Apple silicon" "macos-arm64" "$(ids macos arm64)"
 check "matrix: two OSes" "linux-x64 linux-arm64 macos-universal" "$(ids linux,macos)"
 arm="$(GITHUB_OUTPUT=/dev/stdout bash scripts/ci/build-matrix.sh macos arm64 | sed 's/^matrix=//')"
-check "matrix: macOS arm64 builds one target" "aarch64-apple-darwin aarch64-apple-darwin macos-latest app,dmg" \
-  "$(jq -r '.include[0] | "\(.rust_targets) \(.tauri_target) \(.runner) \(.bundles)"' <<< "$arm")"
+check "matrix: macOS arm64 builds one target" "aarch64-apple-darwin aarch64-apple-darwin app,dmg" \
+  "$(jq -r '.include[0] | "\(.rust_targets) \(.tauri_target) \(.bundles)"' <<< "$arm")"
 universal="$(GITHUB_OUTPUT=/dev/stdout bash scripts/ci/build-matrix.sh macos | sed 's/^matrix=//')"
 check "matrix: macOS universal unchanged" "aarch64-apple-darwin,x86_64-apple-darwin universal-apple-darwin" \
   "$(jq -r '.include[0] | "\(.rust_targets) \(.tauri_target)"' <<< "$universal")"

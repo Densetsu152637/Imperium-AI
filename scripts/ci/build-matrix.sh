@@ -9,17 +9,19 @@ set -euo pipefail
 os="${1:-all}" macos="${2:-universal}"
 out="${GITHUB_OUTPUT:-/dev/stdout}"
 
-# The rows (id, runner, rust targets, tauri target, bundles) are in build-matrix.rows, which
-# check-runner-routing.py parses in full: every runner there must be a hosted label.
+# id runner rust-targets tauri-target bundles. The runner is NOT emitted: the generated matrix names
+# only an id, and build.yml maps ids to hosted labels (scripts/ci/check-runner-routing.py checks the map).
+rows=(
+  "linux-x64 ubuntu-22.04 x86_64-unknown-linux-gnu x86_64-unknown-linux-gnu appimage,deb,rpm"
+  "linux-arm64 ubuntu-22.04-arm aarch64-unknown-linux-gnu aarch64-unknown-linux-gnu appimage,deb,rpm"
+  "windows-x64 windows-latest x86_64-pc-windows-msvc x86_64-pc-windows-msvc msi,nsis"
+  "windows-arm64 windows-11-arm aarch64-pc-windows-msvc aarch64-pc-windows-msvc nsis"
+)
 case "$macos" in
-  universal | arm64) ;;
+  universal) rows+=("macos-universal macos-latest aarch64-apple-darwin,x86_64-apple-darwin universal-apple-darwin app,dmg") ;;
+  arm64) rows+=("macos-arm64 macos-latest aarch64-apple-darwin aarch64-apple-darwin app,dmg") ;;
   *) echo "::error::unknown macOS target '$macos' (universal or arm64)" >&2; exit 1 ;;
 esac
-rows=()
-while IFS= read -r line; do
-  case "$line" in "" | "#"*) continue ;; esac
-  rows+=("$line")
-done < "$(dirname "$0")/build-matrix.rows"
 
 wanted=",${os// /},"
 for family in ${wanted//,/ }; do
@@ -33,10 +35,8 @@ include=""
 for row in "${rows[@]}"; do
   read -r id runner rust_targets tauri_target bundles <<< "$row"
   family="${id%%-*}"
-  # Of the macOS rows only the one for the chosen target.
-  if [ "$family" = macos ] && [ "$id" != "macos-$macos" ]; then continue; fi
   if [ "$wanted" != ",all," ] && [[ "$wanted" != *",$family,"* ]]; then continue; fi
-  include+="${include:+,}{\"id\":\"$id\",\"runner\":\"$runner\",\"rust_targets\":\"$rust_targets\",\"tauri_target\":\"$tauri_target\",\"bundles\":\"$bundles\"}"
+  include+="${include:+,}{\"id\":\"$id\",\"rust_targets\":\"$rust_targets\",\"tauri_target\":\"$tauri_target\",\"bundles\":\"$bundles\"}"
 done
 
 if [ -z "$include" ]; then

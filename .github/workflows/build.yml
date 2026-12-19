@@ -55,7 +55,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix.outputs.matrix) }}
-    runs-on: ${{ matrix.runner }}
+    # The generated matrix names only an id; this literal map picks the hosted runner, and an id
+    # it does not know gives no runner (the job fails). scripts/ci/check-runner-routing.py checks it.
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-22.04","linux-arm64":"ubuntu-22.04-arm","windows-x64":"windows-latest","windows-arm64":"windows-11-arm","macos-universal":"macos-latest","macos-arm64":"macos-latest"}')[matrix.id] }}
     timeout-minutes: 90
     env:
       # `imperium --version` and `imperium-core --version` print these (build-support/build_version.rs).

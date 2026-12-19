@@ -4,10 +4,12 @@ self-hosted runner except an owner pull request that the kill switch has not tur
 
 Every job's `runs-on` must be exactly one of:
 
-  (a) a hosted label: `ubuntu-latest`, `windows-latest`, `macos-14`, `ubuntu-24.04-arm`, ...
-      (`^(ubuntu|windows|macos)-[A-Za-z0-9.-]+$`);
+  (a) a label of the explicit HOSTED_LABELS set (`ubuntu-latest`, `windows-latest`, `macos-14`,
+      `ubuntu-24.04-arm`, ...);
   (b) `${{ matrix.X }}`, where every value of X in the job's matrix (the axis list and every
       `include` entry) is an (a) label;
+  (d) `${{ fromJSON('{"id":"label",...}')[matrix.X] }}`: a literal JSON object whose every value is
+      an (a) label. Generated data (a matrix from a script) can then only name an id, never a runner.
   (c) `${{ (GUARD && KILL_SWITCH) && L || F }}`, with GUARD the owner-pull-request condition,
       KILL_SWITCH `vars.IMPERIUM_LOCAL_RUNNERS != 'off'`, L a single `fromJSON('["imperium-local"]')`,
       one quoted local label, or `matrix.X` whose values are local or hosted labels, and F a quoted
@@ -28,7 +30,6 @@ test-check-runner-routing.sh.
 """
 import glob
 import json
-import os
 import re
 import sys
 
@@ -39,11 +40,18 @@ OWNER_PR = ("github.event_name == 'pull_request' && github.event.pull_request.he
 KILL_SWITCH = "vars.IMPERIUM_LOCAL_RUNNERS != 'off'"
 PREFIX = "${{ (" + OWNER_PR + " && " + KILL_SWITCH + ") && "
 SUFFIX = " }}"
-HOSTED = re.compile(r"(ubuntu|windows|macos)-[A-Za-z0-9.-]+")
+# The GitHub-hosted labels this repository may use: an explicit set, not a pattern.
+HOSTED_LABELS = frozenset({
+    "ubuntu-22.04", "ubuntu-24.04", "ubuntu-latest", "ubuntu-22.04-arm", "ubuntu-24.04-arm",
+    "windows-latest", "windows-2022", "windows-2025", "windows-11-arm",
+    "macos-latest", "macos-13", "macos-14", "macos-15",
+})
+# A runner chosen by a literal id-to-label map: `fromJSON('{"id":"label",...}')[matrix.X]`.
+LABEL_MAP = re.compile(r"\$\{\{ fromJSON\('(\{[^']*\})'\)\[matrix\.([A-Za-z_][A-Za-z0-9_-]*)\] \}\}")
 LOCAL_LABELS = ("imperium-local", "imperium-local-linux")
 LOCAL_JSON = re.compile(r"fromJSON\('\[\s*\"(?:imperium-local|imperium-local-linux)\"(?:\s*,\s*\"(?:imperium-local|imperium-local-linux)\")*\s*\]'\)")
 LOCAL_QUOTED = re.compile(r"'(?:imperium-local|imperium-local-linux)'")
-HOSTED_QUOTED = re.compile(r"'((?:ubuntu|windows|macos)-[A-Za-z0-9.-]+)'")
+HOSTED_QUOTED = re.compile(r"'([A-Za-z0-9.-]+)'")
 MATRIX_REF = re.compile(r"matrix\.([A-Za-z_][A-Za-z0-9_-]*)")
 SELF_HOSTED = re.compile(r"self-hosted|^\s*imperium-local(?:-linux)?\s*$|[\"']\s*imperium-local(?:-linux)?\s*[\"']", re.I)
 
@@ -59,98 +67,6 @@ class UniqueKeyLoader(yaml.SafeLoader):
                 raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
             seen.add(key)
         return super().construct_mapping(node, deep)
-
-
-GENERATED_MATRIX = re.compile(r"\$\{\{ fromJSON\(needs\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.matrix\) \}\}")
-MATRIX_SCRIPT = "scripts/ci/build-matrix.sh"
-MATRIX_ROWS = "scripts/ci/build-matrix.rows"
-MATRIX_OUTPUT = re.compile(r"\$\{\{ steps\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.matrix \}\}")
-MATRIX_RUN = re.compile(r'bash scripts/ci/build-matrix\.sh(?: "\$[A-Z_]+"| [A-Za-z0-9,]+)*\s*')
-STEP_ENV_FORBIDDEN = re.compile(r"GITHUB_|RUNNER_|BASH|PATH|LD_|DYLD_|ENV$|SHELL", re.I)
-
-# Set by check(): the workflow's path and its parsed jobs, to resolve a generated matrix.
-CONTEXT = {"path": None, "jobs": {}}
-
-
-def maker_is_pinned(maker):
-    """Whether the maker job's `outputs.matrix` is exactly one step's output and that step only
-    runs scripts/ci/build-matrix.sh (no `uses`, no custom shell, no environment that could change
-    how it runs) while no other step of the job writes to GITHUB_OUTPUT."""
-    outputs = maker.get("outputs")
-    expr = outputs.get("matrix") if isinstance(outputs, dict) else None
-    m = MATRIX_OUTPUT.fullmatch(expr) if isinstance(expr, str) else None
-    steps = maker.get("steps")
-    if not m or not isinstance(steps, list) or set(outputs) != {"matrix"}:
-        return False
-    pinned = [s for s in steps if isinstance(s, dict) and s.get("id") == m.group(1)]
-    if len(pinned) != 1:
-        return False
-    step = pinned[0]
-    if set(step) - {"id", "name", "env", "run"} or not isinstance(step.get("run"), str):
-        return False
-    if not MATRIX_RUN.fullmatch(step["run"]):
-        return False
-    if any(STEP_ENV_FORBIDDEN.search(str(k)) for k in (step.get("env") or {})):
-        return False
-    for key in ("env", "defaults"):
-        if key in maker:
-            return False
-    return not any(s is not step and "GITHUB_OUTPUT" in str(s) for s in steps)
-
-
-def hosted_rows(path):
-    """The runner of every row of the rows file, or None when any row is not exactly five fields
-    with a hosted runner label. The script must read only that file and write the runner as is."""
-    try:
-        rows = open(path, encoding="utf-8").read().splitlines()
-    except OSError:
-        return None
-    runners = []
-    for line in rows:
-        if not line.strip() or line.startswith("#"):
-            continue
-        fields = line.split()
-        if len(fields) != 5 or not HOSTED.fullmatch(fields[1]):
-            return None
-        runners.append(fields[1])
-    return runners or None
-
-
-def script_passes_runner_through(text):
-    """The script reads the rows file, takes `runner` only from `read -r id runner ...`, and emits it
-    unchanged as the runner key (`\"runner\":\"$runner\"`)."""
-    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-    if code.count("build-matrix.rows") != 1 or len(re.findall(r"\bread -r id runner rust_targets tauri_target bundles\b", code)) != 1:
-        return False
-    if re.search(r"\brunner\s*(\+?=|\[)|\bdeclare\b.*runner|\beval\b|\bsource\b|^\s*\.\s", code, re.M):
-        return False
-    # `rows` is filled only from the rows file's lines.
-    if re.findall(r'\brows\s*\+?=\s*\S*', code) != ["rows=()", 'rows+=("$line")']:
-        return False
-    keys = re.findall(r'runner\\":\\"([^\\"]*)', code)
-    return keys == ["$runner"]
-
-
-def generated_runners(job):
-    """The runner labels of a matrix that a sibling job generates with scripts/ci/build-matrix.sh, or
-    None unless the matrix is exactly that, the maker job is pinned to that script (maker_is_pinned),
-    the script passes the rows file's runners through unchanged and every one is a hosted label."""
-    matrix = (job.get("strategy") or {}).get("matrix")
-    m = GENERATED_MATRIX.fullmatch(matrix) if isinstance(matrix, str) else None
-    if not m or m.group(1) not in (job.get("needs") if isinstance(job.get("needs"), list) else [job.get("needs")]):
-        return None
-    maker = CONTEXT["jobs"].get(m.group(1))
-    if not isinstance(maker, dict) or not maker_is_pinned(maker):
-        return None
-    # .github/workflows/<file> -> the repository root
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(CONTEXT["path"]))))
-    try:
-        text = open(os.path.join(root, MATRIX_SCRIPT), encoding="utf-8").read()
-    except OSError:
-        return None
-    if not script_passes_runner_through(text):
-        return None
-    return hosted_rows(os.path.join(root, MATRIX_ROWS))
 
 
 # The one condition ci.yml and presence-e2e.yml use to add macOS legs on main only. Only this exact
@@ -179,8 +95,6 @@ def literal_choice(value):
 def matrix_values(job, axis):
     """Every value of `axis` in the job's matrix, or None when it is not a plain list of strings."""
     matrix = (job.get("strategy") or {}).get("matrix")
-    if axis == "runner" and isinstance(matrix, str):
-        return generated_runners(job)
     if not isinstance(matrix, dict):
         return None
     values = []
@@ -209,20 +123,33 @@ def matrix_values(job, axis):
 
 def hosted_matrix(job, axis):
     values = matrix_values(job, axis)
-    return values is not None and all(HOSTED.fullmatch(v) for v in values)
+    return values is not None and all(v in HOSTED_LABELS for v in values)
 
 
 def local_or_hosted_matrix(job, axis):
     values = matrix_values(job, axis)
-    return values is not None and all(HOSTED.fullmatch(v) or v in LOCAL_LABELS for v in values)
+    return values is not None and all(v in HOSTED_LABELS or v in LOCAL_LABELS for v in values)
+
+
+def hosted_map(text):
+    """Whether `text` is a JSON object whose every value is a hosted label (its keys are free: an
+    id the matrix does not know gives null, and a job with no runner fails, it does not run)."""
+    try:
+        mapping = json.loads(text)
+    except ValueError:
+        return False
+    return isinstance(mapping, dict) and bool(mapping) and all(v in HOSTED_LABELS for v in mapping.values())
 
 
 def classify(job, value):
     """The set of matrix axes holding local labels if `value` is allowed, else None."""
     if not isinstance(value, str):
         return None
-    if HOSTED.fullmatch(value):
+    if value in HOSTED_LABELS:
         return set()
+    m = LABEL_MAP.fullmatch(value)
+    if m:
+        return set() if hosted_map(m.group(1)) else None
     m = re.fullmatch(r"\$\{\{ matrix\.([A-Za-z_][A-Za-z0-9_-]*) \}\}", value)
     if m:
         return set() if hosted_matrix(job, m.group(1)) else None
@@ -238,7 +165,8 @@ def classify(job, value):
         if not (m and local_or_hosted_matrix(job, m.group(1))):
             return None
         axes.add(m.group(1))
-    if not HOSTED_QUOTED.fullmatch(fallback):
+    q = HOSTED_QUOTED.fullmatch(fallback)
+    if not (q and q.group(1) in HOSTED_LABELS):
         m = MATRIX_REF.fullmatch(fallback)
         if not (m and hosted_matrix(job, m.group(1))):
             return None
@@ -264,7 +192,6 @@ def check(path):
     except Exception as e:  # unparsable: GitHub would reject it too, but do not guess
         return [f"{path}: cannot parse: {e}"]
     jobs = (doc or {}).get("jobs") or {}
-    CONTEXT.update(path=path, jobs=jobs)
     allowed = set()
     for name, job in jobs.items():
         if isinstance(job, dict) and "uses" in job:
