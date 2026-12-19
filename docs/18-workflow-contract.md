@@ -293,11 +293,34 @@ workflow, so it does not depend on the agent's own model.
 - **Gate (configurable):** with `workflow.enforce = "required-before-action"`, write and
   execute tools are held until the agent has loaded every required item; the agent is told
   which items are missing. `"warn"` only records the gap; `"off"` disables the check.
+- **Fit to the model's window:** the required items are cut to a share of the session model's
+  context window (25%; the table's window, or the one a local model's launch settings plan).
+  Items are kept in listed order: project instructions, the pack's entry files, the role's files,
+  then matches for the task. The first item past the budget and every one after it become
+  suggestions: still listed with their sizes in the manifest, which says they were left out
+  to fit, and the session reports a notice. The gate therefore never waits on context that cannot
+  fit; a small model loads what fits and the rest on demand.
+- **Stale entries:** a reference that does not load (a pack index or role file naming a file the
+  pack no longer has) is left out of the manifest and named under "Skipped" in it, with a notice,
+  so no required item points at a missing file. The bundled pack is a pinned snapshot
+  (`policy/imperium-doctrine/PINNED`), re-synced by hand with a Doctrine commit; its index can
+  trail the current Doctrine, which is why a stale entry is skipped, not an error. A pack listed
+  in `workflow.packs` (a clone of Doctrine) replaces it and is current as of that clone.
 - **Compaction:** instruction files are workflow context and are never summarised. The
   [exploration files](#instruction-files-met-while-exploring) are carried over verbatim into
   the compacted conversation (the summary's message holds them after the summary), once per
   path; the compactor also keeps them out of the text it asks a model to summarise, and they
   do not count as user turns when a manual compaction keeps the last turns.
+- **When a summary cannot be had:** a failed compaction does not leave the conversation to
+  overflow. Old tool results of any tool, oldest first, are replaced by stubs naming the call
+  (the calls, the system prompt, the first brief, pinned workflow context and the recent turns
+  stay) until the conversation is estimated at 80% of the compaction trigger, with a notice. The
+  reported prompt size is lowered by what was freed rather than discarded, so the next estimate
+  is not inflated.
+- **Oversize refusal:** past 90% of a model's known window the same trimming runs down to 80%
+  before each request. A request still estimated over the window is never sent: the turn fails
+  with the reason (start a new session or use a larger window) and the model receives no
+  request.
 
 ### Instruction files met while exploring
 

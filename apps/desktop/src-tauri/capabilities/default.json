@@ -38,6 +38,7 @@
     "allow-terminal-list",
     "allow-mod-load-trusted",
     "allow-reveal-file",
+    "allow-window-glass",
     "core:default",
     "dialog:allow-open",
     "notification:default",

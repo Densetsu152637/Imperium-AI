@@ -34,5 +34,8 @@ export { ToolGroup } from "./components/ToolGroup.tsx";
 export { ToolState } from "./components/ToolState.tsx";
 export { WaitLine, type WaitHandlers, type WaitLineProps } from "./components/WaitLine.tsx";
 
+// Motion started from script: a change of view cross-fades (docs/22, Motion).
+export { canTransition, motionReduced, viewTransition } from "./motion.ts";
+
 // The interface's names for things, one each (docs/22, Copy and tone).
 export { COPY } from "./copy.ts";

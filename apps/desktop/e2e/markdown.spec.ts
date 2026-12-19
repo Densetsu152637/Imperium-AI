@@ -269,14 +269,18 @@ test("Markdown preview: of 60 images at most 50 load, lazily, and the source scr
   // Scrolling the preview scrolls the source with it.
   const scroller = files.locator(".files-viewer .cm-scroller");
   expect(await scroller.evaluate((element) => element.scrollTop)).toBe(0);
-  // A screen at a time, so every image passes through the view.
+  // A screen at a time, so every image passes through the view. Each step waits until the page
+  // has drawn it, not for a fixed pause: an image is noticed (IntersectionObserver) once per drawn
+  // frame, and a frame can outlast any pause (WebKit paints the backdrop on the processor: three
+  // steps of 20 ms fitted inside one frame, and an image crossed the view unseen).
   for (let step = 0; step < 400; step++) {
-    const atEnd = await shown.evaluate((element) => {
+    const atEnd = await shown.evaluate(async (element) => {
       element.scrollBy(0, element.clientHeight);
+      // The second frame starts after the first has been drawn and its intersections taken.
+      await new Promise<void>((drawn) => requestAnimationFrame(() => requestAnimationFrame(() => drawn())));
       return element.scrollTop + element.clientHeight >= element.scrollHeight - 1;
     });
     if (atEnd) break;
-    await page.waitForTimeout(20);
   }
   await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
 

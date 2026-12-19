@@ -233,7 +233,7 @@
   background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  animation: rise-in var(--dur-base) var(--ease-standard);
+  animation: rise-in var(--dur-base) var(--ease-enter);
 }
 
 .session-drawer-close {

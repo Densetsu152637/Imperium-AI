@@ -1,0 +1,484 @@
+use std::fmt;
+use std::time::Instant;
+
+use futures_util::StreamExt;
+use imperium_api::{
+    BillingCurrency, Charged, ChatMessage, Effort, FunctionCall, ToolCall, ToolSpec, Usage,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::seam::{
+    Applied, Enforced, RequestSeam, SeamCompletion, SeamSupport, TokenLogprob, takes_temperature,
+};
+use crate::sse::DataLines;
+
+/// An OpenAI-compatible endpoint, such as `https://openrouter.ai/api/v1` or
+/// `http://127.0.0.1:8080/v1`.
+#[derive(Clone)]
+pub struct Endpoint {
+    pub base_url: String,
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChatRequest<'a> {
+    pub model: &'a str,
+    pub messages: &'a [ChatMessage],
+    pub tools: &'a [ToolSpec],
+    /// For a llama.cpp server: the slot to run the request on (`id_slot`), with the slot's
+    /// cached prompt kept and reused (`cache_prompt`). `None` leaves both to the server, and
+    /// other endpoints never receive these fields.
+    pub slot: Option<u32>,
+    /// Most tokens the reply may generate (`max_tokens`); `None` sends none.
+    pub max_tokens: Option<u32>,
+    /// How hard a model that can reason thinks, sent in the endpoint's own form (see
+    /// [`ReasoningStyle`]); `None` for models that cannot reason, which are sent nothing.
+    pub effort: Option<Effort>,
+}
+
+/// How an endpoint takes a reasoning effort, decided by who serves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningStyle {
+    /// `reasoning_effort`: `low`, `medium` or `high` (`max` is sent as `high`, the highest
+    /// level every server accepts). OpenAI's Chat Completions, llama.cpp (whose chat template
+    /// receives the value; there is no per-request thinking budget, only the server's
+    /// `--reasoning-budget`), vLLM, Ollama, and most other OpenAI-compatible services.
+    ReasoningEffort,
+    /// OpenRouter's `reasoning: {"effort": ...}`, which takes `max` as it is.
+    OpenRouter,
+    /// Anthropic's OpenAI-compatible endpoint, which ignores `reasoning_effort`: extended
+    /// thinking with a token budget, `thinking: {"type": "enabled", "budget_tokens": N}`, at
+    /// least 1024 and below `max_tokens`. Claude 5 models think adaptively whatever the budget.
+    AnthropicThinking,
+    /// No effort control is known (DeepSeek's and Mistral's APIs), so nothing is sent.
+    Unsupported,
+}
+
+/// Thinking budget sent to Anthropic for each effort, in tokens.
+const ANTHROPIC_BUDGETS: [(Effort, u32); 4] = [
+    (Effort::Low, 1024),
+    (Effort::Medium, 4096),
+    (Effort::High, 12_288),
+    (Effort::Max, 24_000),
+];
+/// Smallest thinking budget Anthropic accepts.
+const ANTHROPIC_MIN_BUDGET: u32 = 1024;
+/// Room for the answer after the thinking budget when the request sets no `max_tokens` (the
+/// budget must stay below it); with the largest budget it totals 32,000, the smallest output
+/// limit among the Claude models that take a budget.
+const ANTHROPIC_REPLY_ROOM: u32 = 8000;
+
+impl ReasoningStyle {
+    /// The style for an endpoint, from its base URL's host.
+    pub fn for_base_url(base_url: &str) -> Self {
+        let after_scheme = base_url
+            .split_once("://")
+            .map_or(base_url, |(_, rest)| rest);
+        let host = after_scheme
+            .split(['/', ':'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let on = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+        if on("anthropic.com") {
+            ReasoningStyle::AnthropicThinking
+        } else if on("openrouter.ai") {
+            ReasoningStyle::OpenRouter
+        } else if on("deepseek.com") || on("mistral.ai") {
+            ReasoningStyle::Unsupported
+        } else {
+            ReasoningStyle::ReasoningEffort
+        }
+    }
+
+    /// Adds `effort` to a Chat Completions request body in this style.
+    pub fn apply(self, body: &mut serde_json::Value, effort: Effort) {
+        match self {
+            ReasoningStyle::ReasoningEffort => {
+                let level = match effort {
+                    Effort::Max => Effort::High,
+                    level => level,
+                };
+                body["reasoning_effort"] = json!(level.as_str());
+            }
+            ReasoningStyle::OpenRouter => {
+                body["reasoning"] = json!({ "effort": effort.as_str() });
+            }
+            ReasoningStyle::AnthropicThinking => {
+                let budget = ANTHROPIC_BUDGETS
+                    .iter()
+                    .find(|(level, _)| *level == effort)
+                    .map_or(ANTHROPIC_MIN_BUDGET, |(_, budget)| *budget);
+                let cap = body.get("max_tokens").and_then(serde_json::Value::as_u64);
+                let budget = match cap {
+                    Some(cap) => {
+                        budget.min(u32::try_from(cap).unwrap_or(u32::MAX).saturating_sub(1))
+                    }
+                    None => {
+                        body["max_tokens"] = json!(budget + ANTHROPIC_REPLY_ROOM);
+                        budget
+                    }
+                };
+                // A cap too small for the least budget leaves thinking off.
+                if budget >= ANTHROPIC_MIN_BUDGET {
+                    body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+                }
+            }
+            ReasoningStyle::Unsupported => {}
+        }
+    }
+}
+
+/// A fragment of a streamed completion as it arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamDelta<'a> {
+    /// A fragment of the reply.
+    Text(&'a str),
+    /// A fragment of a thinking model's reasoning (`reasoning_content` or `reasoning`). It is
+    /// for display only: it is not part of [`Completion::text`] and never goes back to a model.
+    Thinking(&'a str),
+}
+
+/// Streams a chat completion, calling `on_text` with each text fragment as it arrives, and
+/// returns the assembled text, tool calls, and usage.
+pub async fn stream_chat(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: ChatRequest<'_>,
+    on_text: impl FnMut(&str),
+) -> Result<Completion, ModelError> {
+    stream_chat_with(http, endpoint, request, None, on_text).await
+}
+
+/// [`stream_chat`] with the fields of the JSON object `extra_body` added to the request body
+/// (replacing a field of the same name), for options a server takes that the request does not
+/// model, such as `chat_template_kwargs`.
+pub async fn stream_chat_with(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: ChatRequest<'_>,
+    extra_body: Option<&serde_json::Value>,
+    mut on_text: impl FnMut(&str),
+) -> Result<Completion, ModelError> {
+    stream_chat_deltas(http, endpoint, request, extra_body, |delta| {
+        if let StreamDelta::Text(text) = delta {
+            on_text(text);
+        }
+    })
+    .await
+}
+
+/// [`stream_chat_with`] that also hands over the model's reasoning, as it arrives.
+pub async fn stream_chat_deltas(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: ChatRequest<'_>,
+    extra_body: Option<&serde_json::Value>,
+    on_delta: impl FnMut(StreamDelta<'_>),
+) -> Result<Completion, ModelError> {
+    stream_chat_seam(http, endpoint, request, extra_body, None, on_delta)
+        .await
+        .map(|sent| sent.completion)
+}
+
+/// A raw completion's request: the text the model continues, as it reads it.
+#[derive(Debug, Clone, Copy)]
+pub struct RawRequest<'a> {
+    pub model: &'a str,
+    pub prompt: &'a str,
+    pub max_tokens: Option<u32>,
+    /// For a llama.cpp server: the slot to run the request on (`id_slot`), as for a chat
+    /// request; see [`ChatRequest::slot`].
+    pub slot: Option<u32>,
+}
+
+/// How a request's seam is sent to one endpoint: the form it takes a schema in, and whether it
+/// takes log probabilities.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SeamWire<'a> {
+    pub seam: Option<&'a RequestSeam>,
+    pub support: SeamSupport,
+}
+
+/// [`stream_chat_deltas`] with the request's seam (`wire`): the schema, tool choice, log
+/// probabilities and temperature it sets are written as the endpoint takes them, and what the
+/// endpoint gave back (the log probabilities, the way the schema was enforced) is returned
+/// with the completion.
+pub async fn stream_chat_seam(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: ChatRequest<'_>,
+    extra_body: Option<&serde_json::Value>,
+    wire: Option<SeamWire<'_>>,
+    mut on_delta: impl FnMut(StreamDelta<'_>),
+) -> Result<SeamCompletion, ModelError> {
+    let url = format!(
+        "{}/chat/completions",
+        endpoint.base_url.trim_end_matches('/')
+    );
+    let has_tools = !request.tools.is_empty();
+    let model = request.model;
+    let mut body = request_body(request, ReasoningStyle::for_base_url(&endpoint.base_url));
+    let applied = match wire {
+        Some(SeamWire {
+            seam: Some(seam),
+            support,
+        }) => seam.apply(&mut body, support, model, has_tools),
+        _ => Applied::default(),
+    };
+    // Claimed only when the schema was written.
+    let enforced = applied.schema;
+    let asked_logprobs = applied.logprobs;
+    if let Some(extra) = extra_body {
+        merge_extra(&mut body, extra);
+    }
+    if enforced.is_some() {
+        require_parameters(&mut body, &endpoint.base_url);
+    }
+    let mut builder = http.post(url).json(&body);
+    if let Some(key) = &endpoint.api_key {
+        builder = builder.bearer_auth(key);
+    }
+    let response = builder.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after_s = retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        return Err(ModelError::Status {
+            status: status.as_u16(),
+            body: imperium_api::mask_keys(&body).chars().take(2000).collect(),
+            retry_after_s,
+        });
+    }
+
+    let mut assembler = Assembler::default();
+    let mut lines = DataLines::default();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        for payload in lines.push(&chunk?) {
+            if payload == "[DONE]" {
+                return Ok(assembler.finish_seam(enforced, asked_logprobs));
+            }
+            let chunk: StreamChunk = serde_json::from_str(&payload)
+                .map_err(|error| ModelError::Decode(format!("{error} in {payload}")))?;
+            let fragments = assembler.apply(chunk);
+            if let Some(thinking) = &fragments.thinking {
+                on_delta(StreamDelta::Thinking(thinking));
+            }
+            if let Some(text) = &fragments.text {
+                on_delta(StreamDelta::Text(text));
+            }
+        }
+    }
+    Ok(assembler.finish_seam(enforced, asked_logprobs))
+}
+
+/// A raw completion (no chat template) on the endpoint's `/completions` route: `prompt` as the
+/// model reads it, the reply streamed to `on_text`. The seam's temperature, other sampling
+/// fields and log probabilities apply; its schema, tool choice and thinking cap have no meaning here and are
+/// not sent.
+pub async fn stream_completion(
+    http: &reqwest::Client,
+    endpoint: &Endpoint,
+    request: RawRequest<'_>,
+    seam: &RequestSeam,
+    support: SeamSupport,
+    mut on_text: impl FnMut(&str),
+) -> Result<SeamCompletion, ModelError> {
+    let RawRequest {
+        model,
+        prompt,
+        max_tokens,
+        slot,
+    } = request;
+    let url = format!("{}/completions", endpoint.base_url.trim_end_matches('/'));
+    let mut body = json!({
+        "model": model,
+        "prompt": imperium_api::mask_keys(prompt),
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if let Some(max_tokens) = max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(slot) = slot {
+        // The same pin as a chat request's: the slot's cached prompt is reused.
+        body["id_slot"] = json!(slot);
+        body["cache_prompt"] = json!(true);
+    }
+    if support.temperature
+        && takes_temperature(model)
+        && let Some(temperature) = seam.temperature
+    {
+        body["temperature"] = json!(temperature);
+    }
+    seam.apply_sampling(&mut body, support, model);
+    let asked_logprobs = support.logprobs && seam.logprobs.is_some();
+    if asked_logprobs {
+        // The completions route takes the alternatives' count as `logprobs` itself.
+        body["logprobs"] = json!(seam.logprobs.unwrap_or(0).max(1));
+    }
+    let mut builder = http.post(url).json(&body);
+    if let Some(key) = &endpoint.api_key {
+        builder = builder.bearer_auth(key);
+    }
+    let response = builder.send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after_s = retry_after(response.headers());
+        let body = response.text().await.unwrap_or_default();
+        return Err(ModelError::Status {
+            status: status.as_u16(),
+            body: imperium_api::mask_keys(&body).chars().take(2000).collect(),
+            retry_after_s,
+        });
+    }
+    let mut assembler = Assembler::default();
+    let mut lines = DataLines::default();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        for payload in lines.push(&chunk?) {
+            if payload == "[DONE]" {
+                return Ok(assembler.finish_seam(None, asked_logprobs));
+            }
+            let chunk: CompletionChunk = serde_json::from_str(&payload)
+                .map_err(|error| ModelError::Decode(format!("{error} in {payload}")))?;
+            if let Some(text) = assembler.apply_completion(chunk) {
+                on_text(&text);
+            }
+        }
+    }
+    Ok(assembler.finish_seam(None, asked_logprobs))
+}
+
+/// On OpenRouter, a request whose schema is enforced is routed only to a provider that takes
+/// every parameter sent: one that would drop the schema is never chosen. Set after the
+/// configured extra body, which cannot undo it.
+fn require_parameters(body: &mut serde_json::Value, base_url: &str) {
+    if on_host(base_url, "openrouter.ai") {
+        if !body["provider"].is_object() {
+            body["provider"] = json!({});
+        }
+        body["provider"]["require_parameters"] = json!(true);
+    }
+}
+
+/// Whether `base_url` is served by `domain` or a subdomain of it.
+pub(crate) fn on_host(base_url: &str, domain: &str) -> bool {
+    let host = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest)
+        .split(['/', ':'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+/// Adds the fields of the object `extra` to `body`, replacing a field of the same name, except
+/// that `chat_template_kwargs` objects are merged: the engine's own keys (`enable_thinking`)
+/// stay unless `extra` names them, so an explicit `--chat-template-kwargs` with other keys does
+/// not drop the engine's switch.
+pub(crate) fn merge_extra(body: &mut serde_json::Value, extra: &serde_json::Value) {
+    let (Some(fields), Some(extra)) = (body.as_object_mut(), extra.as_object()) else {
+        return;
+    };
+    for (key, value) in extra {
+        if key == "chat_template_kwargs"
+            && let (Some(Some(mine)), Some(theirs)) = (
+                fields.get_mut(key).map(serde_json::Value::as_object_mut),
+                value.as_object(),
+            )
+        {
+            for (name, setting) in theirs {
+                mine.insert(name.clone(), setting.clone());
+            }
+            continue;
+        }
+        fields.insert(key.clone(), value.clone());
+    }
+}
+
+/// The JSON body of a streamed chat completion request.
+/// The messages in their wire shape, with every Imperium key in any text masked: a key in a user
+/// prompt, a hook's context, an instruction file or a tool's result never reaches a model, of
+/// any provider. Masked once here, at the request, whatever put it there.
+fn masked_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    fn mask(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => {
+                if let std::borrow::Cow::Owned(masked) = imperium_api::mask_keys(text) {
+                    *text = masked;
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(mask),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(mask),
+            _ => {}
+        }
+    }
+    messages
+        .iter()
+        .map(|message| {
+            let mut wire = message.to_wire();
+            mask(&mut wire);
+            wire
+        })
+        .collect()
+}
+
+pub(crate) fn request_body(request: ChatRequest<'_>, style: ReasoningStyle) -> serde_json::Value {
+    let mut body = json!({
+        "model": request.model,
+        "messages": masked_messages(request.messages),
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if !request.tools.is_empty() {
+        body["tools"] = request.tools.iter().map(ToolSpec::to_wire).collect();
+    }
+    if let Some(slot) = request.slot {
+        // llama.cpp's chat endpoint passes these on to its completion task. A pinned slot that
+        // holds another prompt still has it saved to the host cache and the agent's own prompt
+        // restored, but only under the server's default `--slot-prompt-similarity` (never 0);
+        // see `LlamaCpp::launch_args`.
+        body["id_slot"] = json!(slot);
+        body["cache_prompt"] = json!(true);
+    }
+    if let Some(max_tokens) = request.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(effort) = request.effort {
+        style.apply(&mut body, effort);
+        // llama.cpp has no per-request thinking budget, but its chat template switches
+        // thinking with `enable_thinking`. Only `low` on a slot (a local llama.cpp model)
+        // sends it, as false; every other effort sends nothing, so those request bodies are
+        // as they were and the template's own default applies (also when adaptive effort
+        // returns from `low`). An explicit `extra_body` is merged over it (`merge_extra`).
+        if request.slot.is_some() && effort == Effort::Low {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+        }
+    }
+    body
+}
+
+mod error;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+#[cfg(test)]
+use error::parse_wait;
+pub(crate) use error::retry_after;
+pub use error::{CloudFailure, CloudFailureKind, Completion, ModelError};
+use wire::*;
+pub(crate) use wire::{Assembler, StreamChunk};

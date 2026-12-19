@@ -149,6 +149,28 @@
   width: calc(200 * var(--px));
 }
 
+/* A slider whose range goes past a readable limit: a tick on the track at the limit. The thumb's
+   centre travels the track less its own width, so the tick is placed the same way. */
+.settings-row .slider {
+  position: relative;
+}
+
+.settings-row .slider .slider-safe-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--icon) / 2 + var(--slider-safe) * (200 * var(--px) - var(--icon)));
+  width: 2px;
+  border-radius: var(--radius-full);
+  background: var(--border-control);
+  pointer-events: none;
+}
+
+.settings-row .slider-warning {
+  margin-top: var(--sp-2);
+  max-width: var(--settings-control-w);
+}
+
 .settings-row .slider output {
   min-width: calc(56 * var(--px));
   font-size: var(--fs-sm);
@@ -156,7 +178,52 @@
   color: var(--text-muted);
 }
 
-/* Accent colours as a row of swatches; the chosen one is ringed. */
+/* The small picture of the window under the transparency sliders: a rail, the reading column and
+   a card over the backdrop. Its surfaces get their tiers in glass.css; this is only its layout. */
+.glass-preview {
+  display: grid;
+  grid-template-columns: 30% minmax(0, 1fr);
+  width: var(--settings-control-w);
+  height: calc(120 * var(--px));
+  margin-top: var(--sp-2);
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+
+.glass-preview-pane,
+.glass-preview-reading {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+}
+
+.glass-preview-pane {
+  border-right: 1px solid var(--border);
+}
+
+.glass-preview-card {
+  align-self: flex-end;
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: var(--fs-sm);
+  color: var(--text);
+}
+
+.glass-preview-line {
+  height: calc(6 * var(--px));
+  border-radius: var(--radius-full);
+  background: var(--text-subtle);
+  opacity: var(--opacity-faint);
+}
+
+.glass-preview-line.short {
+  width: 60%;
+}
+
+/* Accent colours and palettes as a row of swatches; the chosen one is ringed. */
 .swatches {
   display: flex;
   flex-wrap: wrap;
@@ -171,11 +238,12 @@
   padding: 0;
   border-radius: var(--radius-full);
   border: 2px solid color-mix(in srgb, var(--swatch) 70%, var(--text));
-  background: var(--swatch);
+  /* A palette's swatch paints its glow over its ground (--swatch-fill); an accent's is the flat colour. */
+  background: var(--swatch-fill, var(--swatch));
 }
 
 .swatches .swatch:hover:not(:disabled) {
-  background: var(--swatch);
+  background: var(--swatch-fill, var(--swatch));
   border-color: var(--text);
 }
 

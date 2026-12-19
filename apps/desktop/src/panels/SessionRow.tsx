@@ -1,0 +1,171 @@
+// One row of the Sessions panel: the session's title (renamed in place), its status, its age, and
+// its ⋯ menu. What the row says and offers is worked out by the pure helpers below; the panel
+// (NavigationPanels.tsx) owns which row is selected or being renamed.
+
+import { Archive, ArchiveRestore, Download, FolderOpen, Pencil, Pin, PinOff, Trash } from "lucide-react";
+import type { CSSProperties, KeyboardEvent } from "react";
+
+import type { EnvironmentInfo } from "@imperium/protocol";
+
+import { formatCost, sessionTitle, totals, type SessionState } from "@imperium/client";
+import { Menu, type MenuItem } from "../components/Menu";
+import { projectName } from "../environments/projectIcons";
+import { modelAliases, modelName } from "../models/modelNames";
+import { agentOfSession, agentTitle, startedByNote } from "../sessions/agents";
+import { branchNote } from "../sessions/branches";
+import { deleteItem } from "../sessions/deleteSession";
+import { formatAgo } from "../shared/ago";
+import { statusText } from "./StatusBadge";
+
+/** What a row can do to its session; the optional ones have no menu item when absent. */
+export type SessionRowActions = {
+  onSelect: (sessionId: string) => void;
+  onSetPinned: (sessionId: string, pinned: boolean) => void;
+  onSetArchived: (sessionId: string, archived: boolean) => void;
+  onDelete?: (sessionId: string) => void;
+  onRename: (sessionId: string, title: string) => void;
+  onExport?: (sessionId: string, format: "markdown" | "json") => void;
+  onShowEnvironment: (environmentId: string) => void;
+};
+
+/** What the row calls its session, and where that session works. */
+type Named = { title: string; place: string; persistent: boolean };
+
+/** The session's title and place: an environment's own agent is named after the environment. */
+const nameOf = (session: SessionState, env: EnvironmentInfo | null): Named => {
+  const place = env?.name ?? projectName(session.summary.project_dir);
+  const persistent = !!session.summary.persistent;
+  return { place, persistent, title: persistent ? agentTitle(place, agentOfSession(env, session.summary.session_id)) : sessionTitle(session) };
+};
+
+/** Everything but the title and time, for the row's hover text. `titleOf` names the session a branch came from. */
+const hoverText = (session: SessionState, { title, place, persistent }: Named, titleOf: (sessionId: string) => string | null): string =>
+  [
+    title,
+    statusText(session),
+    place,
+    `${session.summary.model ? modelName(modelAliases(), session.summary.model) : "No model"} · ${formatCost(totals(session.calls).costUsd)}`,
+    persistent ? "Persistent: always available, keeps its conversation across restarts" : null,
+    session.summary.started_by ? startedByNote(session.summary.started_by) : null,
+    branchNote(session.summary, titleOf),
+    ...(session.summary.worktrees ?? []).map((tree) => `Worktree ${tree.path} (${tree.branch})`),
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+/** The pin and archive items: an archived session can only come back; an environment's agent cannot be archived. */
+const filingItems = (session: SessionState, persistent: boolean, actions: SessionRowActions): MenuItem[] => {
+  const id = session.summary.session_id;
+  if (session.summary.archived) return [{ label: "Unarchive", icon: ArchiveRestore, onSelect: () => actions.onSetArchived(id, false) }];
+  return [
+    session.summary.pinned
+      ? { label: "Unpin", icon: PinOff, onSelect: () => actions.onSetPinned(id, false) }
+      : { label: "Pin", icon: Pin, onSelect: () => actions.onSetPinned(id, true) },
+    // An environment's agent runs while the daemon does.
+    { label: "Archive", icon: Archive, onSelect: () => actions.onSetArchived(id, true), disabled: persistent },
+  ];
+};
+
+/** The row's ⋯ menu. `inScope`: the panel already shows only this session's environment. */
+const menuItems = (
+  session: SessionState,
+  { place, persistent }: Named,
+  env: EnvironmentInfo | null,
+  inScope: boolean,
+  actions: SessionRowActions,
+  onRename: () => void,
+): MenuItem[] => {
+  const id = session.summary.session_id;
+  const { onExport, onDelete } = actions;
+  return [
+    { label: "Rename", icon: Pencil, onSelect: onRename, disabled: persistent },
+    ...filingItems(session, persistent, actions),
+    ...(onExport
+      ? [
+          { label: "Export as Markdown", icon: Download, onSelect: () => onExport(id, "markdown") },
+          { label: "Export as JSON", icon: Download, onSelect: () => onExport(id, "json") },
+        ]
+      : []),
+    { label: `Show ${place}`, icon: FolderOpen, onSelect: () => env && actions.onShowEnvironment(env.id), disabled: !env || inScope },
+    ...(onDelete ? [{ ...deleteItem(session.summary), icon: Trash, separatorBefore: true, onSelect: () => onDelete(id) }] : []),
+  ];
+};
+
+/** Escape marks the field so leaving it keeps the old title; Enter and Escape both leave it. */
+const onRenameKey = (event: KeyboardEvent<HTMLInputElement>): void => {
+  if (event.key === "Escape") {
+    event.stopPropagation();
+    event.currentTarget.dataset.cancel = "true";
+  }
+  if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur();
+};
+
+export function SessionRow({
+  session,
+  depth,
+  env,
+  inScope,
+  selected,
+  joined,
+  renaming,
+  onRenaming,
+  titleOf,
+  actions,
+}: {
+  session: SessionState;
+  /** How deep a branch sits under the session it came from; 0 for a root. */
+  depth: number;
+  env: EnvironmentInfo | null;
+  inScope: boolean;
+  selected: boolean;
+  /** The row arrived while the list was showing, so it fades in (shared/joined.ts). */
+  joined: boolean;
+  renaming: boolean;
+  onRenaming: (renaming: boolean) => void;
+  titleOf: (sessionId: string) => string | null;
+  actions: SessionRowActions;
+}) {
+  const id = session.summary.session_id;
+  const named = nameOf(session, env);
+  const { title, persistent } = named;
+  // `updatedAt` is a time once the session has had an event here, else only an ordering key.
+  const at = session.summary.archived ? session.summary.archived_at : Math.max(session.updatedAt, session.summary.created_at ?? 0);
+  // Enter and leaving the field keep the new title; Escape keeps the old one.
+  const finishRename = (input: HTMLInputElement) => {
+    onRenaming(false);
+    const value = input.value.trim();
+    if (input.dataset.cancel !== "true" && value !== title) actions.onRename(id, value);
+  };
+  const classes = [depth > 0 && "branch-row", joined && "joined"].filter(Boolean).join(" ");
+  return (
+    <li className={classes || undefined} style={depth > 0 ? ({ "--branch-depth": depth } as CSSProperties) : undefined}>
+      <div className="row nav-row session-row">
+        {renaming ? (
+          <input
+            className="session-rename"
+            aria-label="Session title"
+            defaultValue={title}
+            autoFocus
+            onFocus={(event) => event.currentTarget.select()}
+            onKeyDown={onRenameKey}
+            onBlur={(event) => finishRename(event.currentTarget)}
+          />
+        ) : (
+          <button
+            className={`row-main nav-row-main session-row-main${selected ? " selected" : ""}`}
+            aria-current={selected ? "true" : undefined}
+            title={hoverText(session, named, titleOf)}
+            onClick={() => actions.onSelect(id)}
+            onDoubleClick={() => !persistent && onRenaming(true)}
+          >
+            <span className={`status-dot ${session.status}`} role="img" aria-label={statusText(session)} />
+            <span className="name">{title}</span>
+            {!!session.summary.pinned && <Pin className="pin-mark" aria-label="Pinned" />}
+            <span className="session-ago">{formatAgo(at)}</span>
+          </button>
+        )}
+        <Menu label={`More for ${title}`} items={menuItems(session, named, env, inScope, actions, () => onRenaming(true))} />
+      </div>
+    </li>
+  );
+}
