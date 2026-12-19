@@ -1951,16 +1951,21 @@ own), each with its profile's description; `harness.offered` is not a filter, an
 Apparitor and Quaestor (no `@turn`) never appear. Nothing is hard-coded: the list is the daemon's.
 It starts on `harness.select` (marked *Your default*; one that cannot run a session falls back to
 *Native* with a note saying so), and a pick is for that session only: the setting is not changed.
-The session is created with `session.create` `harness` set to the shown profile. A profile other
+Once the user picks, the session is created with `session.create` `harness` set to that profile.
+An untouched picker sends no `harness`: the daemon applies `harness.select` itself, so where it
+cannot run (an environment's file turned Ratio off, a profile that no longer resolves) the session
+still starts, on the native loop with the daemon's notice, instead of being refused. A profile other
 than native is the user's own choice, so the desktop sends that create on the app's own connection
 (`runtime_user_call`) and the webview subscribes afterwards. When the choice is refused because the
 connection is not the user's own on the local socket (the daemon's `-32005`, or the window is
 attached to another daemon), the session is created on *Native*, named explicitly, and a toast
 titled *<Profile> was not used* gives the daemon's words; it never runs another profile. Any other
 refusal shows the daemon's error above the message box and creates nothing. With `ratio.enabled`
-off the select stays in place, disabled, with *Ratio profiles are off…ratio.enabled…* beside it,
-and no `harness` is sent; a daemon without `harnesses.list` (before protocol 0.103) shows no
-select. An open session's footer shows *<Profile> profile* beside the model, read from
+off (the user's own setting, which `harnesses.list` reports) the select stays in place, disabled,
+showing *Native*, with *Off in your settings: Settings → Agents → Ratio profiles.* and an *Open
+Settings* button (Settings on the Agents pane) beside it, and no `harness` is sent; a daemon without `harnesses.list` (before protocol 0.103) shows no
+select. The shown profile is in the text colour, as the model is: it decides how the session runs.
+An open session's footer shows *<Profile> profile* beside the model, read from
 `SessionSummary.harness` (so it survives reopening and restarts); the native loop shows nothing.
 Settings → Agents edits the two settings: *Ratio profiles* (`ratio.enabled`) and *Default profile*
 (`harness.select`, a select of the same list; *Native* removes the key). Both apply to new sessions

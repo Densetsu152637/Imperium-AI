@@ -33,12 +33,18 @@ type Props = {
   /** The profile shown (`shownProfile`), or null while none can be picked. */
   value: string | null;
   onChange: (value: string) => void;
+  /** Opens Settings on the Agents pane, where the Ratio profiles switch is. */
+  onOpenSettings?: () => void;
 };
 
-/** Ratio's own switch, named where the picker is off. */
-const OFF_REASON = "Ratio profiles are off. Turn them on with ratio.enabled in your configuration file.";
+/**
+ * Why the picker is off, naming the switch. `harnesses.list` reports the user's own
+ * `ratio.enabled`, so this is the user's setting (an environment can only turn it off, which the
+ * daemon reports at create time).
+ */
+const OFF_REASON = "Off in your settings: Settings → Agents → Ratio profiles.";
 
-export function ProfileSelect({ choices, value, onChange }: Props) {
+export function ProfileSelect({ choices, value, onChange, onOpenSettings }: Props) {
   const noteId = useId();
   if (choices.kind === "unavailable") return null;
   if (choices.kind === "off" || choices.kind === "loading") {
@@ -56,8 +62,16 @@ export function ProfileSelect({ choices, value, onChange }: Props) {
           aria-describedby={off ? noteId : undefined}
         />
         {off && (
-          <small className="muted" id={noteId} role="note">
+          <small className="muted profile-select-note" id={noteId} role="note">
             {OFF_REASON}
+            {onOpenSettings && (
+              <>
+                {" "}
+                <button type="button" className="ghost small" onClick={onOpenSettings}>
+                  Open Settings
+                </button>
+              </>
+            )}
           </small>
         )}
       </span>

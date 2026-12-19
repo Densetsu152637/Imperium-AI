@@ -103,6 +103,15 @@ export const shownProfile = (choices: ProfileChoices, picked: string | null): st
   return offered ? picked : (defaultOption(choices)?.value ?? NATIVE);
 };
 
+/**
+ * The `harness` a new session is created with: the shown profile once the user picked one for
+ * this session, else none. An untouched picker sends nothing, so the daemon applies
+ * `harness.select` itself and, when that cannot run (an environment turned Ratio off, a profile
+ * that no longer resolves), starts the native loop with its own notice instead of refusing.
+ */
+export const harnessToSend = (choices: ProfileChoices, picked: string | null): string | null =>
+  picked === null ? null : shownProfile(choices, picked);
+
 /** Whether the user's `harness.select` names something the picker does not offer (a package without `@turn`, a path). */
 export const defaultUnavailable = (choices: ProfileChoices): boolean =>
   choices.kind === "ready" && choices.select.trim() !== NATIVE && defaultOption(choices) === null;

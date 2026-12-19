@@ -7,7 +7,7 @@ import { test } from "node:test";
 
 import type { HarnessPackage, HarnessesListResult } from "@imperium/protocol";
 
-import { activeProfile, defaultUnavailable, profileChoices, profileLabel, shownProfile, type ProfileChoices } from "../src/sessions/profiles.ts";
+import { activeProfile, defaultUnavailable, harnessToSend, profileChoices, profileLabel, shownProfile, type ProfileChoices } from "../src/sessions/profiles.ts";
 
 const pkg = (name: string, extra: Partial<HarnessPackage> = {}): HarnessPackage => ({
   name,
@@ -130,4 +130,18 @@ test("the open session names the profile the daemon pinned, and nothing for the 
   assert.equal(activeProfile({ name: "native" }), null);
   assert.equal(activeProfile(undefined), null);
   assert.equal(profileLabel("std:default"), "Default");
+});
+
+test("an untouched picker sends no harness, so the daemon applies the default and degrades on its own", () => {
+  const choices = profileChoices(shipped({ select: "emperor" }));
+  // Shown on Emperor, but not sent: an environment that turned Ratio off still gets a session.
+  assert.equal(shownProfile(choices, null), "emperor");
+  assert.equal(harnessToSend(choices, null), null);
+  // A pick is sent, the default included when the user picked it.
+  assert.equal(harnessToSend(choices, "consul"), "consul");
+  assert.equal(harnessToSend(choices, "emperor"), "emperor");
+  assert.equal(harnessToSend(choices, "native"), "native");
+  // Never a value the picker does not offer, and nothing while Ratio is off.
+  assert.equal(harnessToSend(choices, "aedile"), "emperor");
+  assert.equal(harnessToSend({ kind: "off" }, "consul"), null);
 });

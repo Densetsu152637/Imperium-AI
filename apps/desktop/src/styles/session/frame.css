@@ -141,8 +141,12 @@
   color: var(--text-muted);
 }
 
-/* The Ratio profile: a new session's picker, and the open session's profile beside its model. */
-.session-footer .profile-select-button .select-value,
+/* The Ratio profile a new session runs: a consequential choice, so in the text colour beside the
+   model; while it cannot be picked (loading, Ratio off) its placeholder is muted. */
+.session-footer .profile-select-button .select-value {
+  color: var(--text);
+}
+
 .session-footer .profile-select-button .select-value.placeholder {
   color: var(--text-muted);
 }
