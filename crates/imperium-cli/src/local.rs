@@ -449,10 +449,24 @@ pub fn refuse_while_local_off(
     Ok(())
 }
 
-/// Reads the release `imperium runtime install` offers: the latest, else the pinned one.
+/// The release to offer: the one the user chose by `tag` (a build or a version tag; a version
+/// is read as the build it publishes), else the latest, else the pinned one.
 async fn offered_release(
     http: &reqwest::Client,
+    tag: Option<&str>,
 ) -> anyhow::Result<imperium_local::runtime::Release> {
+    if let Some(tag) = tag {
+        let release = fetch_release(http, GITHUB_API, tag)
+            .await
+            .with_context(|| format!("could not read llama.cpp release {tag} from GitHub"))?;
+        if release.tag_name != tag {
+            println!(
+                "llama.cpp {tag} publishes its builds as {}",
+                release.tag_name
+            );
+        }
+        return Ok(release);
+    }
     match fetch_latest(http, GITHUB_API).await {
         Ok(release) => Ok(release),
         Err(error) => {
@@ -538,7 +552,12 @@ fn where_it_goes(
 /// `imperium runtime install`: shows what would be downloaded and asks here, then the daemon
 /// downloads, verifies, installs and switches to it (`runtime.install`, answered only to a
 /// process of the user's own on its local socket), so nothing is written by this command itself.
-pub fn install_runtime(pack: Option<String>, yes: bool, rollback: bool) -> anyhow::Result<()> {
+pub fn install_runtime(
+    pack: Option<String>,
+    yes: bool,
+    rollback: bool,
+    tag: Option<String>,
+) -> anyhow::Result<()> {
     refuse_for_agents("installing the llama.cpp runtime")?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
@@ -556,7 +575,7 @@ pub fn install_runtime(pack: Option<String>, yes: bool, rollback: bool) -> anyho
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()?;
-        let release = offered_release(&http).await?;
+        let release = offered_release(&http, tag.as_deref()).await?;
         if !approve_release(
             &release,
             &packs,
@@ -571,9 +590,16 @@ pub fn install_runtime(pack: Option<String>, yes: bool, rollback: bool) -> anyho
         let (mut client, _) = connect().await?;
         // Exactly the release that was shown is installed. When the latest has no build that
         // runs here, the pinned release is a different download: it is shown and asked again.
-        let mut job =
-            install_in_daemon(&mut client, &release.tag_name, pack.clone(), rollback).await?;
-        if job.state == "failed" && release.tag_name != llama_cpp_ref() {
+        let mut job = install_in_daemon(
+            &mut client,
+            &release.tag_name,
+            pack.clone(),
+            rollback,
+            tag.is_some(),
+        )
+        .await?;
+        // A release chosen by tag is not replaced by another one.
+        if job.state == "failed" && tag.is_none() && release.tag_name != llama_cpp_ref() {
             println!(
                 "llama.cpp {} could not be installed here: {}",
                 release.tag_name,
@@ -593,7 +619,7 @@ pub fn install_runtime(pack: Option<String>, yes: bool, rollback: bool) -> anyho
                 println!("Nothing more was downloaded.");
                 return Ok(());
             }
-            job = install_in_daemon(&mut client, &pinned.tag_name, pack, rollback).await?;
+            job = install_in_daemon(&mut client, &pinned.tag_name, pack, rollback, false).await?;
         }
         if job.state == "failed" {
             anyhow::bail!(
@@ -621,12 +647,14 @@ async fn install_in_daemon(
     release: &str,
     pack: Option<String>,
     rollback: bool,
+    exact: bool,
 ) -> anyhow::Result<RuntimeInstallJob> {
     let job = client
         .call::<RuntimeInstall>(RuntimeInstallParams {
             release: release.to_string(),
             pack,
             rollback,
+            exact,
         })
         .await?;
     follow(client, job).await
@@ -634,11 +662,14 @@ async fn install_in_daemon(
 
 /// `imperium runtime update`: the daemon looks for the latest release, this shows what it
 /// would download and where it would go, asks, and follows the update to its end.
-pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
+pub fn update_runtime(yes: bool, tag: Option<String>) -> anyhow::Result<()> {
     refuse_for_agents("updating the llama.cpp runtime")?;
     let paths = Paths::from_env()?;
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
     refuse_while_local_off(&settings, "updating the llama.cpp runtime")?;
+    if let Some(tag) = tag {
+        return block_on(update_to_tag(&paths, &settings, &tag, yes));
+    }
     block_on(async {
         let (mut client, _) = connect().await?;
         let check = client
@@ -692,10 +723,53 @@ pub fn update_runtime(yes: bool) -> anyhow::Result<()> {
         let job = client
             .call::<RuntimeUpdate>(RuntimeUpdateParams {
                 release: latest.to_string(),
+                exact: false,
             })
             .await?;
         follow_job(&mut client, job).await
     })
+}
+
+/// `imperium runtime update --tag <release>`: updates to the release the user named (a build
+/// such as `b12900` or a version such as `v1.2.0`, which may be older than the build in use),
+/// after showing what it downloads and asking, exactly as an install does.
+async fn update_to_tag(
+    paths: &Paths,
+    settings: &imperium_config::Settings,
+    tag: &str,
+    yes: bool,
+) -> anyhow::Result<()> {
+    let packs = update_packs(
+        &settings.runtime.llamacpp.backend,
+        &probe(&settings.hardware),
+    );
+    let http = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let release = offered_release(&http, Some(tag)).await?;
+    let roots = imperium_local::runtime::Roots::of(paths);
+    let destination = imperium_local::runtime_shared::machine_wide_offer(&roots);
+    let machine_wide_newer =
+        |release: &str| imperium_local::runtime_shared::machine_wide_newer(&roots, release);
+    if !approve_release(
+        &release,
+        &packs,
+        &destination,
+        &machine_wide_newer,
+        yes,
+        false,
+    )? {
+        println!("Nothing was downloaded.");
+        return Ok(());
+    }
+    let (mut client, _) = connect().await?;
+    let job = client
+        .call::<RuntimeUpdate>(RuntimeUpdateParams {
+            release: release.tag_name,
+            exact: true,
+        })
+        .await?;
+    follow_job(&mut client, job).await
 }
 
 /// Prints an installation's progress (whole tens of percents) until it ends; an error when it
