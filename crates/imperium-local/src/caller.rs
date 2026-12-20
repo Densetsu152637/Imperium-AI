@@ -104,8 +104,14 @@ mod tests {
     fn the_daemon_is_known_by_name_or_program_whatever_the_case_or_extension() {
         assert!(is_daemon(OsStr::new("imperium-core"), None));
         assert!(is_daemon(OsStr::new("Imperium-Core.EXE"), None));
-        assert!(is_daemon(OsStr::new("x"), Some(Path::new("/opt/imperium-core"))));
-        assert!(!is_daemon(OsStr::new("imperium"), Some(Path::new("/opt/imperium"))));
+        assert!(is_daemon(
+            OsStr::new("x"),
+            Some(Path::new("/opt/imperium-core"))
+        ));
+        assert!(!is_daemon(
+            OsStr::new("imperium"),
+            Some(Path::new("/opt/imperium"))
+        ));
         assert!(!is_daemon(OsStr::new("imperium-core-helper"), None));
     }
 }

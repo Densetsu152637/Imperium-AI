@@ -241,11 +241,18 @@ mod tests {
     #[test]
     fn an_unknown_caller_is_refused_with_its_own_message() {
         assert!(refuse_offline_for_agents("k", Verdict::User).is_ok());
-        let agent = refuse_offline_for_agents("k", Verdict::Agent).unwrap_err().to_string();
-        let unknown = refuse_offline_for_agents("k", Verdict::Unknown).unwrap_err().to_string();
+        let agent = refuse_offline_for_agents("k", Verdict::Agent)
+            .unwrap_err()
+            .to_string();
+        let unknown = refuse_offline_for_agents("k", Verdict::Unknown)
+            .unwrap_err()
+            .to_string();
         assert!(agent.contains("runs for an agent"), "{agent}");
         assert!(unknown.contains("cannot tell"), "{unknown}");
-        assert!(!agent.contains("  ") && !unknown.contains("  "), "{agent} / {unknown}");
+        assert!(
+            !agent.contains("  ") && !unknown.contains("  "),
+            "{agent} / {unknown}"
+        );
     }
 
     #[test]
