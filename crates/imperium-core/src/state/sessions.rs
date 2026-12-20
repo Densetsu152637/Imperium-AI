@@ -173,6 +173,9 @@ impl DaemonState {
                 },
             };
             let (session, events) = created?;
+            // The right of its creator to answer its requests (the caller key's digest), which
+            // the rewritten record would otherwise lose.
+            self.restore_caller_key(session.id(), meta);
             // The pull request it was bound to, with its switches and last status. An older
             // record has none.
             if let Some(record) = meta.get("pull_request") {
@@ -351,6 +354,8 @@ impl DaemonState {
         // A pull request it had turned auto-merge on for is not watched any more: off.
         self.pr_monitor().forget(self, id);
         self.forget_eval(id);
+        // So does its creator's right to answer its requests.
+        self.forget_caller_key(id);
         // Files copied into its attachments folder go with it.
         let _ = std::fs::remove_dir_all(crate::attachments::store_dir(self.paths.data_dir(), id));
         let sessions = self.paths.data_dir().join("sessions");
@@ -955,6 +960,8 @@ impl DaemonState {
                 fields.remove("deferred_brief");
                 // The pull request belongs to the session it was bound to.
                 fields.remove("pull_request");
+                // So does the right to answer its requests: the creator's caller key.
+                fields.remove(super::caller_keys::META_FIELD);
             }
             write_meta(&self.meta_path(&new_id), &meta.to_string())
                 .map_err(|error| error.to_string())?;

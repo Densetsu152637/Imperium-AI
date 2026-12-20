@@ -551,11 +551,19 @@ impl Connection {
                 call::<SessionRespond>(c.params.take(), |params: SessionRespondParams| {
                     // Allowing a permission request is the user's own call, so an agent's command
                     // cannot approve its own; denying narrows, so anyone may (the MCP bridge
-                    // denies what nobody answered in time).
-                    if params.decision != imperium_protocol::session::PermissionDecision::Deny {
+                    // denies what nobody answered in time). The one exception is the session's
+                    // creator, presenting the caller key it was given at `session.create`
+                    // (`caller_key_gate`): it answers its own session's requests, as a
+                    // subagent's caller does.
+                    let allows =
+                        params.decision != imperium_protocol::session::PermissionDecision::Deny;
+                    if allows && params.caller_key.is_none() {
                         self.user_only_widening(false, "allow a permission request")?;
                     }
                     let session = self.session(&params.session_id)?;
+                    if allows && let Some(key) = &params.caller_key {
+                        self.caller_key_gate(&session, &params.session_id, params.request_id, key)?;
+                    }
                     // A request a program waited too long for was taken back (it was denied
                     // and a `permission_withdrawn` event said so): the answer comes too late.
                     if session.request_expired(params.request_id) {
@@ -677,6 +685,7 @@ impl Connection {
                 folders: summary.folders,
                 worktrees: summary.worktrees,
                 warnings: Vec::new(),
+                caller_key: None,
             },
             events,
         ))
@@ -797,6 +806,22 @@ impl Connection {
                     .to_string(),
             );
         }
+        // The creator asked for the right to answer this session's permission requests itself.
+        let caller_key = if params.caller_key == Some(true) {
+            match self.caller_key_grantable() {
+                Ok(()) => Some(self.state.mint_caller_key(session.id())),
+                Err(refused) => {
+                    warnings.push(format!(
+                        "no caller key was given, so only the user can allow this session's \
+                         permission requests ({})",
+                        refused.message
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok((
             SessionCreateResult {
                 session_id: session.id().to_string(),
@@ -806,6 +831,7 @@ impl Connection {
                 folders: summary.folders,
                 worktrees: summary.worktrees,
                 warnings,
+                caller_key,
             },
             events,
         ))
