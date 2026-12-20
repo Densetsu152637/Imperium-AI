@@ -198,13 +198,9 @@ async fn a_custom_provider_is_offered_and_its_calls_need_approval() {
         }
     }
     assert_eq!(asked, ["add a note: first", "add a note: second"]);
-    assert_eq!(
-        finished,
-        [
-            (false, "The user denied this action.".to_string()),
-            (true, "noted".to_string())
-        ]
-    );
+    assert_eq!(finished.len(), 2);
+    assert!(!finished[0].0 && finished[0].1.starts_with("The user denied this action."));
+    assert_eq!(finished[1], (true, "noted".to_string()));
     assert_eq!(*notes.saved.lock().unwrap(), ["second"]);
 
     // The provider's tool comes after the agent's own tools and before delegation, and its

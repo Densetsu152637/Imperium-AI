@@ -342,8 +342,7 @@ error naming `ref` and `x` and `y`. The tools:
   `browser_scroll_to { ref }`.
 - `browser_type { text, ref?, submit? }` types a key at a time into the focused element (or
   focuses `ref` first); a line break (`
-`, `
-` or `
+`, `` or `
 `) presses Enter and a tab presses
   Tab, any other control character is refused, and a character the US keyboard has no key for is
   inserted as text; at most 4,096 characters. Its approval counts the characters and names every

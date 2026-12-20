@@ -238,15 +238,7 @@ impl Agent {
         if manifest.is_empty() {
             return None;
         }
-        // Only what this agent has not loaded yet gates its next action: a reference it read in
-        // an earlier turn is still in its conversation (a compaction keeps loaded context).
-        let loaded = lock(&self.loaded);
-        *lock(&self.unloaded) = manifest
-            .required()
-            .filter(|reference| !loaded.contains(*reference))
-            .map(str::to_string)
-            .collect();
-        drop(loaded);
+        self.arm_gate(manifest.required());
         self.emit(manifest_event(&manifest));
         Some((Category::Manifest, manifest.render()))
     }

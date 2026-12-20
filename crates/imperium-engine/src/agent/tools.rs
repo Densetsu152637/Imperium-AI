@@ -381,6 +381,14 @@ impl Agent {
         }
     }
 
+    /// Arms the context gate for a manifest's `required` references: only those this agent has
+    /// not loaded yet hold its next write or command. A reference it read in an earlier turn is
+    /// still in its conversation (a compaction keeps loaded context), so it is not asked for
+    /// again. The one place that sets the gate; every path that resolves a manifest calls it.
+    pub(super) fn arm_gate<'a>(&self, required: impl Iterator<Item = &'a str>) {
+        *lock(&self.unloaded) = still_unloaded(required, &lock(&self.loaded));
+    }
+
     /// Under `required-before-action`, the message refusing a write or command while required
     /// context is unloaded.
     pub(super) fn missing_context(&self) -> Option<String> {
@@ -2093,6 +2101,64 @@ fn stop_payload(
             .or_insert_with(|| id.to_string().into());
     }
     payload
+}
+
+/// The references of `required` that are not in `loaded`, in order and once each.
+pub(super) fn still_unloaded<'a>(
+    required: impl Iterator<Item = &'a str>,
+    loaded: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for reference in required {
+        if !loaded.contains(reference) && !out.iter().any(|seen| seen == reference) {
+            out.push(reference.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use std::collections::HashSet;
+
+    use super::still_unloaded;
+
+    fn loaded(references: &[&str]) -> HashSet<String> {
+        references.iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn a_fresh_session_gates_on_every_required_reference() {
+        let out = still_unloaded(["a", "b"].into_iter(), &loaded(&[]));
+        assert_eq!(out, ["a", "b"]);
+    }
+
+    #[test]
+    fn what_was_loaded_no_longer_gates() {
+        assert!(still_unloaded(["a", "b"].into_iter(), &loaded(&["a", "b"])).is_empty());
+    }
+
+    #[test]
+    fn a_partly_loaded_manifest_gates_on_the_rest() {
+        assert_eq!(
+            still_unloaded(["a", "b", "c"].into_iter(), &loaded(&["b"])),
+            ["a", "c"]
+        );
+    }
+
+    #[test]
+    fn a_new_required_reference_on_a_later_turn_still_gates() {
+        // Turn one loaded `a`; turn two's manifest adds `d`.
+        assert_eq!(
+            still_unloaded(["a", "d"].into_iter(), &loaded(&["a"])),
+            ["d"]
+        );
+    }
+
+    #[test]
+    fn a_reference_listed_twice_is_asked_for_once() {
+        assert_eq!(still_unloaded(["a", "a"].into_iter(), &loaded(&[])), ["a"]);
+    }
 }
 
 #[cfg(test)]

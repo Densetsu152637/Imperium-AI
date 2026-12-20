@@ -78,6 +78,18 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_old_string_says_to_read_the_file_again() {
+        let error = edit(
+            "a
+", "zzz", "y", false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("old_string not found in f"), "{error}");
+        assert!(error.contains("read it again"), "{error}");
+    }
+
+    #[test]
     fn an_lf_old_string_matches_a_crlf_file_and_the_replacement_keeps_crlf() {
         let text = "a\r\nb\r\nc\r\n";
         let (out, count) = edit(text, "a\nb", "x\ny\nz", false).unwrap();
