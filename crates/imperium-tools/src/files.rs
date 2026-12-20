@@ -235,7 +235,7 @@ async fn lock_target(workspace: &Workspace, path: &str) -> Result<(PathBuf, File
 /// a link swapped in for the file or for a folder on the way after the checks ran makes the
 /// write fail rather than land outside.
 async fn open_checked(
-    workspace: &Workspace,
+    _workspace: &Workspace,
     path: &str,
     full: &Path,
     create: bool,
