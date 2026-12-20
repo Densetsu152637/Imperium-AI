@@ -1027,7 +1027,10 @@ async fn a_full_model_id_in_a_file_still_routes_by_name_when_it_exists() {
         ],
     )
     .await;
-    assert_eq!(outcome.started_on[0], "claude-sonnet-x:model", "{outcome:?}");
+    assert_eq!(
+        outcome.started_on[0], "claude-sonnet-x:model",
+        "{outcome:?}"
+    );
 }
 
 #[tokio::test]

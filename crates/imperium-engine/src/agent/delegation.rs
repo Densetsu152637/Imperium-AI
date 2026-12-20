@@ -246,7 +246,8 @@ impl Agent {
                 Some(tier) => Some(tier),
                 None => {
                     file_notes.push(format!(
-                        "the agent {} has the tier {text:?}, which is not economy, specialist or                          frontier, so its model (if any) was used",
+                        "the agent {} has the tier {text:?}, which is not economy, specialist or \
+                         frontier, so its model (if any) was used",
                         named_def.as_ref().map_or("", |def| def.name.as_str())
                     ));
                     None
@@ -370,7 +371,8 @@ impl Agent {
                     routed = tiered;
                 } else {
                     file_notes.push(format!(
-                        "the agent {} asks for the {} tier, and no model of it is available that meets what                          this task requires, so the task was routed normally",
+                        "the agent {} asks for the {} tier, and no model of it is available that meets what \
+                         this task requires, so the task was routed normally",
                         def.name,
                         alias.as_str()
                     ));

@@ -631,23 +631,17 @@ mod tests {
 
     #[test]
     fn a_tier_is_read_beside_the_model() {
-        let agent =
-            parse_ok("---
-name: a
-description: d
-tier: economy
-model: haiku
----
-x");
+        let agent = parse_ok("---\nname: a\ndescription: d\ntier: economy\nmodel: haiku\n---\nx");
         assert_eq!(agent.tier.as_deref(), Some("economy"));
         assert_eq!(agent.model.as_deref(), Some("haiku"));
-        let none = parse_ok("---
-name: a
-description: d
-tier:  
----
-x");
-        assert_eq!(none.tier, None);
+    }
+
+    #[test]
+    fn an_empty_tier_is_no_tier() {
+        let blank = parse_ok("---\nname: a\ndescription: d\ntier:\n---\nx");
+        assert_eq!(blank.tier, None);
+        let quoted = parse_ok("---\nname: a\ndescription: d\ntier: \"  \"\n---\nx");
+        assert_eq!(quoted.tier, None);
     }
 
     #[test]
