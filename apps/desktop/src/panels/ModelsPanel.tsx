@@ -77,8 +77,7 @@ export function ModelsPanel({
         title="No model table yet"
         body={
           <>
-            Add a model in Settings → Models → Configure models
-            {onAddCloudModel ? ", or pick a model from Imperium Cloud" : ""}.
+            Add one in Settings → Models{onAddCloudModel ? " or from Imperium Cloud" : ""}.
           </>
         }
         action={
