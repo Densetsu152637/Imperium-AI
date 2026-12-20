@@ -1552,18 +1552,22 @@ fn parse_file_tier(text: &str) -> Option<Tier> {
 }
 
 /// The tier of Imperium's own that a Claude model alias stands for: `haiku`, `sonnet` and `opus`
-/// or a `claude-` id of one (any case). `None` for any other name.
+/// or a `claude-` id with one of them in its name, current or legacy (any case). `None` for any
+/// other name.
 fn claude_alias_tier(name: &str) -> Option<Tier> {
     let lower = name.trim().to_ascii_lowercase();
-    let family = lower.strip_prefix("claude-").unwrap_or(&lower);
-    let bare = lower == family;
-    let tier = |word: &str, tier: Tier| {
-        let rest = family.strip_prefix(word)?;
-        (rest.is_empty() || (!bare && rest.starts_with(['-', '@', '[']))).then_some(tier)
+    let family = |word: &str| match word {
+        "haiku" => Some(Tier::Basic),
+        "sonnet" => Some(Tier::Standard),
+        "opus" => Some(Tier::Frontier),
+        _ => None,
     };
-    tier("haiku", Tier::Basic)
-        .or_else(|| tier("sonnet", Tier::Standard))
-        .or_else(|| tier("opus", Tier::Frontier))
+    match lower.strip_prefix("claude-") {
+        None => family(&lower),
+        // `claude-sonnet-4-5`, and the older `claude-3-5-sonnet-20241022`: the first segment
+        // that names a family decides.
+        Some(rest) => rest.split(['-', '@', '[']).find_map(family),
+    }
 }
 
 /// What a delegating call asks routing for.
@@ -2469,6 +2473,20 @@ mod alias_tests {
         assert_eq!(claude_alias_tier("claude-haiku-4-5"), Some(Tier::Basic));
         assert_eq!(claude_alias_tier("Claude-Sonnet-4-5"), Some(Tier::Standard));
         assert_eq!(claude_alias_tier("claude-opus"), Some(Tier::Frontier));
+        assert_eq!(
+            claude_alias_tier("claude-3-haiku-20240307"),
+            Some(Tier::Basic)
+        );
+        assert_eq!(
+            claude_alias_tier("Claude-3-5-Sonnet-20241022"),
+            Some(Tier::Standard)
+        );
+        assert_eq!(
+            claude_alias_tier("claude-3-opus-latest"),
+            Some(Tier::Frontier)
+        );
+        assert_eq!(claude_alias_tier("claude-3-sonnetish"), None);
+        assert_eq!(claude_alias_tier("claude-instant-1"), None);
         assert_eq!(claude_alias_tier("sonnet-4-5"), None);
         assert_eq!(claude_alias_tier("sonnetish"), None);
         assert_eq!(claude_alias_tier("inherit"), None);

@@ -1035,12 +1035,24 @@ async fn a_full_model_id_in_a_file_still_routes_by_name_when_it_exists() {
 
 #[tokio::test]
 async fn a_files_tier_routes_to_that_tier_and_wins_over_its_model() {
+    // Catalog order decides ties, and the default route (the standard tier) takes `mid`, so each
+    // pick below differs from what no tier at all would give.
     let rows = [
         ("small", imperium_config::Tier::Basic, ""),
         ("mid", imperium_config::Tier::Standard, ""),
+        ("top", imperium_config::Tier::Frontier, ""),
     ];
+    let plain = agent_file("plain", "Plain.", "", "Plain.");
+    let outcome = delegate_pair(
+        spawn("plain"),
+        spawn("plain"),
+        &[("plain.md", &plain)],
+        &rows,
+    )
+    .await;
+    assert_eq!(outcome.started_on[0], "mid:model", "{outcome:?}");
     // `tier` alone.
-    let alone = agent_file("alone", "Alone.", "tier: specialist\n", "Alone.");
+    let alone = agent_file("alone", "Alone.", "tier: economy\n", "Alone.");
     let outcome = delegate_pair(
         spawn("alone"),
         spawn("alone"),
@@ -1048,11 +1060,11 @@ async fn a_files_tier_routes_to_that_tier_and_wins_over_its_model() {
         &rows,
     )
     .await;
-    assert_eq!(outcome.started_on[0], "mid:model", "{outcome:?}");
+    assert_eq!(outcome.started_on[0], "small:model", "{outcome:?}");
     // `tier` and `model`: the tier wins (the model would have named the basic row).
-    let both = agent_file("both", "Both.", "tier: Specialist\nmodel: small\n", "Both.");
+    let both = agent_file("both", "Both.", "tier: Frontier\nmodel: small\n", "Both.");
     let outcome = delegate_pair(spawn("both"), spawn("both"), &[("both.md", &both)], &rows).await;
-    assert_eq!(outcome.started_on[0], "mid:model", "{outcome:?}");
+    assert_eq!(outcome.started_on[0], "top:model", "{outcome:?}");
     // Economy with a model of another tier: still the tier's.
     let cheap = agent_file("cheap", "Cheap.", "tier: economy\nmodel: opus\n", "Cheap.");
     let outcome = delegate_pair(
@@ -1062,6 +1074,23 @@ async fn a_files_tier_routes_to_that_tier_and_wins_over_its_model() {
         &[("small", imperium_config::Tier::Basic, "")],
     )
     .await;
+    assert_eq!(outcome.started_on[0], "small:model", "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_legacy_claude_id_in_a_file_routes_to_a_tier() {
+    let file = agent_file("old", "Old.", "model: claude-3-haiku-20240307\n", "Old.");
+    let outcome = delegate_pair(
+        spawn("old"),
+        spawn("old"),
+        &[("old.md", &file)],
+        &[
+            ("small", imperium_config::Tier::Basic, ""),
+            ("mid", imperium_config::Tier::Standard, ""),
+        ],
+    )
+    .await;
+    // The default route would take `mid`; the haiku tier takes the first row of at least basic.
     assert_eq!(outcome.started_on[0], "small:model", "{outcome:?}");
 }
 

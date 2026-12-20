@@ -582,8 +582,8 @@ You review code. Report only problems you can point to ...
   is available, or the value is not one of the three, the task is routed normally and a notice
   says why; the spawn never fails. A `model` on the call overrides both.
 - **Claude aliases.** For agent files written for Claude Code, with no `tier`, a `model` of
-  `haiku`, `sonnet` or `opus` (or a `claude-haiku`, `claude-sonnet` or `claude-opus` id, any
-  case) stands for the economy, specialist or frontier tier. A model table row with exactly
+  `haiku`, `sonnet` or `opus` (or a `claude-` id with one of them in its name, such as
+  `claude-sonnet-4-5` or the older `claude-3-5-sonnet-20241022`; any case) stands for the economy, specialist or frontier tier. A model table row with exactly
   that id still routes by name.
 - **`model`.** A preference, never an override. `inherit` is the delegating agent's model; a model
   id or spec goes through the same routing as `spawn_agent`'s `model`. The file's choice applies
