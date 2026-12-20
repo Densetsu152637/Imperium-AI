@@ -4,7 +4,7 @@
 
 import { expectAccessible } from "./a11y.ts";
 import { FORBIDDEN, RpcFailure, fakeSession } from "./fake-daemon.ts";
-import { fakeLocalModels, localModel } from "./fake-data.ts";
+import { MODEL_TABLE, fakeLocalModels, localModel } from "./fake-data.ts";
 import { SETTINGS, expect, test } from "./fixtures.ts";
 import { messageBox, openApp, panel } from "./journeys/journey.ts";
 import { reduceTransparency } from "./transparency.ts";
@@ -272,5 +272,41 @@ test.describe("panel empty states at 1440x900", () => {
       });
       expect(inside, `${name}: "${hint}" is clipped`).toBe(true);
     }
+  });
+});
+
+test.describe("light Sky on checked controls", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, store: { layout: DEFAULT_LAYOUT, settings: { ...SETTINGS, theme: "light", accent: "sky" } } });
+
+  test("a checked switch and a ticked checkbox draw white on the deep sky, and pass axe", async ({ page, daemon }) => {
+    daemon.models = MODEL_TABLE;
+    const local = fakeLocalModels(daemon);
+    local.on = true;
+    local.runtimeInstalled = true;
+    local.models = [localModel("tiny-on", false)];
+    await openApp(page);
+    // A ticked checkbox: the models to compare, in the session's drawer.
+    const session = panel(page, "Session");
+    await session.getByRole("button", { name: "Compare models" }).click();
+    const box = session.getByRole("region", { name: "Compare models" }).getByRole("checkbox").first();
+    await box.check();
+    await expect(box).toBeChecked();
+    await expect
+      .poll(() => box.evaluate((input) => [getComputedStyle(input).backgroundColor, getComputedStyle(input, "::after").backgroundColor]))
+      .toEqual(["rgb(2, 119, 181)", "rgb(255, 255, 255)"]);
+    await reduceTransparency(page);
+    await expectAccessible(page, "shell-sky-checkbox");
+    await session.getByRole("region", { name: "Compare models" }).getByRole("button", { name: "Close" }).click();
+
+    // A checked switch: a model's own Enabled switch in Local models.
+    await page.getByRole("banner").getByRole("button", { name: "Local models" }).click();
+    const toggle = page.getByRole("dialog", { name: "Models" }).getByRole("switch", { name: "Enabled: tiny-on" });
+    await expect(toggle).toBeChecked();
+    await expect
+      .poll(() =>
+        toggle.evaluate((element) => [getComputedStyle(element).backgroundColor, getComputedStyle(element.querySelector(".switch-knob") ?? element).backgroundColor]),
+      )
+      .toEqual(["rgb(2, 119, 181)", "rgb(255, 255, 255)"]);
+    await expectAccessible(page, "shell-sky-switch");
   });
 });

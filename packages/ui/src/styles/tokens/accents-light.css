@@ -166,6 +166,7 @@
   --accent: #38bdf8;
   --accent-hover: #0ea5e9;
   --accent-strong: #0277b5;
+  --accent-strong-ink: #ffffff;
   --accent-soft: rgb(56 189 248 / 0.16);
   --selected-hover: rgb(56 189 248 / 0.22);
   --selected-press: rgb(56 189 248 / 0.28);

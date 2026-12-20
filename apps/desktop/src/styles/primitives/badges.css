@@ -89,7 +89,7 @@
 
 .badge.status.merged {
   background: var(--ok);
-  color: var(--accent-ink);
+  color: var(--on-ok);
 }
 
 .status-dot.task-running {

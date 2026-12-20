@@ -1,7 +1,7 @@
 /* Push-to-talk status */
 .composer .mic.recording {
   background: var(--danger);
-  color: var(--accent-ink);
+  color: var(--on-danger);
   border-color: transparent;
 }
 
