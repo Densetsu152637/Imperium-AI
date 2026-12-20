@@ -1,6 +1,8 @@
 // A tooltip for one element (usually an icon button). It appears after the pointer rests on the element
 // for 400 ms, and at once when the element takes keyboard focus; it goes on leaving, on a press and on
-// Escape (which does not stop the key, so an open dialog still sees it). It is `role="tooltip"`, linked
+// Escape (which does not stop the key, so an open dialog still sees it). A scroll anywhere (a
+// preview keeping its source in step, a lazy image settling) moves it with its element, and hides it
+// only once the element has left the window, so a scroll the user did not make cannot take it away. It is `role="tooltip"`, linked
 // with aria-describedby while it shows, and positioned by shared/floating.ts. Hovering the tooltip
 // itself keeps it open. The element is the only child: the wrapper adds no box to the layout.
 
@@ -55,21 +57,31 @@ export function Tooltip({
 
   useEffect(() => clear, []);
 
-  // Measure the tooltip once it is in the document, then place it; until then it is invisible.
-  useLayoutEffect(() => {
-    if (!open) return;
+  /** Places the tooltip by its element; false when the element is out of the window (nothing to point at). */
+  const place = useCallback((): boolean => {
     const target = anchor.current?.firstElementChild;
     const box = bubble.current;
-    if (!target || !box) return;
-    const placed = placeTooltip(target.getBoundingClientRect(), box.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight });
-    setPosition({ left: placed.left, top: placed.top });
-  }, [open, text]);
+    if (!target || !box) return true;
+    const rect = target.getBoundingClientRect();
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= viewport.height || rect.left >= viewport.width) return false;
+    const placed = placeTooltip(rect, box.getBoundingClientRect(), viewport);
+    setPosition((current) => (current && current.left === placed.left && current.top === placed.top ? current : { left: placed.left, top: placed.top }));
+    return true;
+  }, []);
+
+  // Measure the tooltip once it is in the document, then place it; until then it is invisible.
+  useLayoutEffect(() => {
+    if (open) place();
+  }, [open, text, place]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (event: KeyboardEvent) => event.key === "Escape" && hide();
     document.addEventListener("keydown", onKey, true);
-    window.addEventListener("scroll", hide, true);
+    // A scroll moves the tooltip with its element; it goes once the element has scrolled out of the window.
+    const onScroll = () => !place() && hide();
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", hide);
     // A tap elsewhere hides a tooltip a tap showed.
     const onOutside = (event: PointerEvent) => !anchor.current?.contains(event.target as Node) && hide();
@@ -77,10 +89,10 @@ export function Tooltip({
     return () => {
       document.removeEventListener("pointerdown", onOutside, true);
       document.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("scroll", hide, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", hide);
     };
-  }, [open, hide, tapToShow]);
+  }, [open, hide, place, tapToShow]);
 
   const described = open && describe ? [children.props["aria-describedby"], id].filter(Boolean).join(" ") : children.props["aria-describedby"];
 
