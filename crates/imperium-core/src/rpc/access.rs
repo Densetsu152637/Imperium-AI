@@ -43,6 +43,21 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "escalation",
 ];
 
+/// The permission changes that are off until the user turns them on (the read-only command set,
+/// redirect targets, `accept_edits` commands): `user_only` settings, so `config.set` of one from
+/// anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
+/// refused with `USER_ONLY_SETTING` (`-32013`), before the older widening gate looks at it.
+pub(super) const OPT_IN_SETTINGS: &[&str] = &[
+    "permissions.read_only_commands",
+    "permissions.check_redirect_targets",
+    "permissions.accept_edits_commands",
+];
+
+/// Whether `key` is one of [`OPT_IN_SETTINGS`].
+pub(super) fn opt_in_setting(key: &str) -> bool {
+    OPT_IN_SETTINGS.contains(&key)
+}
+
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
 /// registry, so a prefix test covers every spelling the daemon would write.
 fn in_groups(groups: &[&str], key: &str) -> bool {

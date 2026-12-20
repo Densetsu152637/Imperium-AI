@@ -410,6 +410,15 @@ impl DaemonState {
             &environments.list(),
             &paths.data_dir().join("environments.json"),
         );
+        // So are the rules the stricter precedence now overrules.
+        let precedence = crate::permissions::precedence_notice(
+            &settings.permissions.rules,
+            &environments.list(),
+        );
+        let over_broad_notice = match (over_broad_notice, precedence) {
+            (Some(first), Some(second)) => Some(format!("{first}\n\n{second}")),
+            (first, second) => first.or(second),
+        };
         let budgets = crate::budgets::BudgetBook::load(
             paths.data_dir().join("usage.json"),
             settings.budgets.clone(),
