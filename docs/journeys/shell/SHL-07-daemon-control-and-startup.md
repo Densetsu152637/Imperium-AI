@@ -9,7 +9,7 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Open | Settings -> "Daemon" | Row "Start imperium-core with Imperium" (`autoStartDaemon`), then the "imperium-core" row with status text (Running, "Stopped" when you stopped it, "Not running") and buttons Start/Stop/Restart (busy states "Starting...", "Stopping...", "Restarting..."), "Keep running after Imperium closes", "Log", then the daemon rows below |
-| 2 | Stop | Stop | Status "Stopped"; the main window shows the banner "imperium-core is not connected." with Retry |
+| 2 | Stop | Stop | Status "Stopped"; the main window shows the banner "Imperium Core is not connected." with Retry |
 | 3 | Start | Start | Connected again; sessions resume (SES-06) |
 | 4 | Restart | Restart | Brief reconnect; open sessions keep state |
 | 5 | Keep running | Switch "Keep running after Imperium closes" | Off: the daemon exits when Imperium and other users (such as `imperium` commands) close and nothing is left to do; On: it stays |
@@ -52,3 +52,4 @@ What changed
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/settings-1 (copy): the quoted setting descriptions follow the plain-language rewrite in the registry (no raw keys, environment variables or method names; F-02).
 - 2026-12-20 UX-REWORK/settings-1 fix-r1: Settings' "Restart to apply" notice asks "Save changes before restarting?" while Permissions, Budgets or API hold a draft (POL-01 branch).
+- 2026-12-20 UX-REWORK/shell-1: banner text now names "Imperium Core" (F-23).

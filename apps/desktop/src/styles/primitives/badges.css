@@ -89,11 +89,11 @@
 
 .badge.status.merged {
   background: var(--ok);
-  color: var(--accent-ink);
+  color: var(--on-ok);
 }
 
 .status-dot.task-running {
-  background: var(--accent);
+  background: var(--accent-strong);
   opacity: 1;
   animation: status-dot-pulse var(--dur-pulse) var(--ease-standard) infinite;
 }
@@ -136,7 +136,7 @@
 }
 
 .status-dot.working {
-  background: var(--accent);
+  background: var(--accent-strong);
   opacity: 1;
   animation: status-dot-pulse var(--dur-pulse) var(--ease-standard) infinite;
 }
@@ -155,7 +155,7 @@
 .status-dot.needs_model,
 .status-dot.paused {
   background: transparent;
-  border: 1px solid var(--accent);
+  border: 1px solid var(--accent-strong);
   opacity: 1;
 }
 

@@ -18,7 +18,13 @@ if [ -z "${IMPERIUM_LIMITED:-}" ]; then
   fi
 fi
 
+# `lint` as the first argument runs only the formatting and clippy checks (CI's fast-fail `lint` job
+# of a pull request); the full run below repeats them before the tests.
 cargo fmt --all --check
+if [ "${1:-}" = lint ]; then
+  cargo clippy --workspace --all-targets --locked -- -D warnings
+  exit 0
+fi
 
 # The test-only `test-host` feature of imperium-github (any API host) must not reach a shipped build.
 for package in imperium-core imperium-cli imperium-desktop; do

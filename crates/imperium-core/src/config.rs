@@ -71,6 +71,13 @@ pub(crate) fn set(
         tracing::info!(key = %params.key, "a client changed a local model's setting in the app file");
         return Ok(local_model_result(&params.key, &id, &setting, saved));
     }
+    let qualified;
+    let value = if let (true, Some(named)) = (params.key == "models.default", value.as_str()) {
+        qualified = qualify_default(state, named)?;
+        &qualified
+    } else {
+        value
+    };
     crate::onboarding::refuse_disabled_default(state, &params.key, value)?;
     let updated =
         imperium_config::set_user_setting(state.paths(), &params.key, value, std::env::vars())
@@ -93,6 +100,13 @@ pub(crate) fn set(
         overridden: updated.overridden(),
         entry: entry(&updated),
     })
+}
+
+/// `models.default` as it is stored: a model table id or a bare local model id becomes its
+/// `<endpoint>:<model>` spec; a spec naming an unknown endpoint or local model is refused, with
+/// the form that works (the same check as `models.use`).
+fn qualify_default(state: &DaemonState, named: &str) -> Result<serde_json::Value, ErrorObject> {
+    crate::onboarding::spec_of(state, named).map(serde_json::Value::String)
 }
 
 /// What `config.set` reports for a local model's own setting: saved in the app file, in effect

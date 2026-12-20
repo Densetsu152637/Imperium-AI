@@ -29,6 +29,9 @@ export type TitlebarProps = {
   startTour: () => void;
 };
 
+/** Why the panel editor cannot open in a narrow window, and what to do. */
+const NARROW_LAYOUT_REASON = "Editing the layout needs a window at least 600 px wide. Widen the window, then try again.";
+
 /** The daemon's name and version, or how the connection stands. */
 const connectionText = (status: Status): string =>
   status.kind === "connected" ? `${status.client.daemon?.daemon.name} ${status.client.daemon?.daemon.version}` : status.kind === "connecting" ? "Connecting…" : "Disconnected";
@@ -39,6 +42,11 @@ function TitlebarTools({ state, startTour }: Pick<TitlebarProps, "state" | "star
   const { settings } = state.settingsModel;
   const { setSettingsRequest, setShowSettings, showSettings, showModelBrowser, setShowModelBrowser, localPageOpen, setModelDialog, openLocalModels } = state.overlays;
   const { showConnectors, setShowConnectors, showPlugins, setShowPlugins, editingLayout, setEditingLayout } = state.overlays;
+  const sayNarrow = () =>
+    state.failures.setFailureToasts((all) => [
+      ...all.filter((toast) => toast.id !== "layout:narrow").slice(-3),
+      { id: "layout:narrow", tone: "info", durationMs: 5000, title: "The window is too narrow to edit the layout", body: NARROW_LAYOUT_REASON },
+    ]);
   return (
     <div className="titlebar-tools">
       <HelpMenu onTour={startTour} onSettings={(section) => { setSettingsRequest({ section }); setShowSettings(true); }} />
@@ -72,15 +80,17 @@ function TitlebarTools({ state, startTour }: Pick<TitlebarProps, "state" | "star
         label="Plugins"
         tooltip="Plugins: marketplaces and what they list"
       />
+      {/* Below 600 px the editor cannot open; the button stays focusable (aria-disabled) so its
+          reason is reachable by keyboard, and pressing it says the reason in words (F-11). */}
       <IconButton
         icon={PANELS_ICON}
         className="layout-toggle"
-        onClick={() => setEditingLayout((editing) => !editing)}
+        onClick={() => (narrow ? sayNarrow() : setEditingLayout((editing) => !editing))}
         aria-pressed={editingLayout}
-        disabled={narrow}
+        aria-disabled={narrow || undefined}
         data-tour="layout"
         label="Edit layout"
-        tooltip={narrow ? "Editing the layout needs a window at least 600 px wide" : editingLayout ? "Done editing the layout (Esc)" : "Edit layout"}
+        tooltip={narrow ? NARROW_LAYOUT_REASON : editingLayout ? "Done editing the layout (Esc)" : "Edit layout"}
       />
       <IconButton
         icon={Settings}

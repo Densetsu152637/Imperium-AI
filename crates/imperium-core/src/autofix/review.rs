@@ -44,6 +44,8 @@ mod examine;
 mod feedback;
 mod ledger;
 mod owner;
+#[cfg(test)]
+mod parent_folder_tests;
 mod prompt;
 mod replies;
 #[cfg(feature = "testing")]

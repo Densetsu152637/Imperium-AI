@@ -11,7 +11,7 @@ Steps
 | 1 | Open | Settings -> "Appearance" | The 14 rows in the table below, with the same live preview of the window glass (small picture in the "Glass transparency" row) |
 | 2 | Theme | Select "Theme": System, Light, Dark | The whole app switches at once, without a flash; System follows the OS (switch the OS theme to check) |
 | 3 | Palettes | Swatches "Dark palette": Navy, Aubergine, Deep teal, Ember; "Light palette": Lilac, Peach, Mint | The backdrop glow and surfaces change for that theme only; both choices are kept since System may show either; each swatch is a radio with a name |
-| 4 | Accent | Swatches "Accent colour": White (default), Cyan, Teal, Green, Lime, Amber, Orange, Rose, Magenta, Violet, Indigo, Blue, Silver | Primary buttons, highlights and the connection light change; check each in light and dark for contrast (suspected S-05 for White on Light) |
+| 4 | Accent | Swatches "Accent colour": White (default), Cyan, Teal, Green, Lime, Amber, Orange, Rose, Magenta, Violet, Indigo, Blue, Sky, Silver | Primary buttons, highlights and the connection light change; check each in light and dark for contrast (suspected S-05 for White on Light) |
 | 5 | Transparency mode | Select "Transparency": System, Glass, Reduced | Reduced: every surface opaque, window solid, blur off whatever the sliders say; System follows the OS reduced-transparency/contrast settings; forced colours always reduce |
 | 6 | Window transparency | Slider "Window transparency" 0-100% step 5 | At 0% the window is solid; a mark at 15% on the track; above it a warning "Above 15%, some text may be hard to read over bright or busy desktops."; needs Windows 11 or macOS (elsewhere stays solid) |
 | 7 | Glass transparency | Slider "Glass transparency" | Panes more or less see-through; 0% solid; the preview picture updates |
@@ -52,3 +52,5 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/settings-1: step 13: the row button reads "Reset"; Reset app settings asks first and can be undone (S-08).
+- 2026-12-20 UX-REWORK/shell-1: new accent "Sky": sky blue with white ink on the light themes (#0273ae), a lighter sky with dark ink on dark (#38bdf8). The default stays White, which the light palettes draw as their own ink. Step 4 changed (owner request).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: Sky is now light sky #38bdf8 with navy ink #082f49 on the light themes, and is clearly unlike Blue. Checked controls, selected bars, meters and dots use a deeper sky (#0277b5, --accent-strong) to keep 3:1. The focus ring is #0369a1 and accent text #075985.

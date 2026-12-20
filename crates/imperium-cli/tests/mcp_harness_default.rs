@@ -133,3 +133,65 @@ async fn a_profile_without_a_turn_entry_cannot_be_a_root() {
         assert!(error.contains("no turn entry"), "{name}: {error}");
     }
 }
+
+#[tokio::test]
+async fn start_session_with_a_worktree_outside_git_fails_loudly_and_starts_nothing() {
+    let (mut mcp, _endpoint, _data) = mcp(true).await;
+    let project = tempfile::tempdir().unwrap();
+    let error = mcp
+        .refused(
+            "start_session",
+            json!({"project_dir": project.path(), "worktree": true}),
+        )
+        .await;
+    assert!(
+        error.contains("not in a git repository") || error.contains("git repository"),
+        "{error}"
+    );
+    let listed = mcp.ok("list_sessions", json!({})).await;
+    assert!(listed.to_string().contains("\"sessions\":[]"), "{listed}");
+}
+
+#[tokio::test]
+async fn start_session_with_a_worktree_while_worktrees_are_off_fails_and_archives_the_session() {
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
+    let data = tempfile::tempdir().unwrap();
+    let config = format!("{}[worktrees]\nmode = \"off\"\n", config(true));
+    let endpoint = start_daemon(daemon_with(&config, data.path()), data.path(), false).await;
+    let mut mcp = Mcp::start(&endpoint, Route::Socket).await;
+    let repo = tempfile::tempdir().unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "i",
+        ],
+    ] {
+        let status = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let error = mcp
+        .refused(
+            "start_session",
+            json!({"project_dir": repo.path(), "worktree": true}),
+        )
+        .await;
+    assert!(error.contains("worktrees.mode is off"), "{error}");
+    let listed = mcp.ok("list_sessions", json!({})).await;
+    assert_eq!(
+        listed["sessions"].as_array().unwrap().len(),
+        0,
+        "{listed} after {error}"
+    );
+}

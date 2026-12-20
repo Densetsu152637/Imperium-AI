@@ -1,5 +1,5 @@
 // Contrast guards for packages/ui/src/styles/tokens.css (docs/07-desktop-ui.md, Theming): for both themes and
-// all thirteen accents, on every opaque surface and on the worst-case composite of every glass tier,
+// all fourteen accents, on every opaque surface and on the worst-case composite of every glass tier,
 // text meets 4.5:1 bare and under each layer a row can paint (the selected wash, hover, focus,
 // press, selected-hover, selected-press), accent ink meets 4.5:1 on the accent, and the focus ring
 // and control edges meet 3:1; status colours meet 4.5:1 bare and on their own soft fills. The glass worst cases follow where a tier may sit (glass.css):
@@ -8,7 +8,7 @@
 // Run with `pnpm test` (node's test runner).
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 
 import { DEFAULT_SLIDERS, FLOOR_RISE, GLASS_LIMITS, WINDOW_SAFE_LIMIT, glassAlphas } from "../src/settings/glass.ts";
@@ -198,7 +198,7 @@ const ACCENTS = (() => {
 test("tokens.css defines exactly the accents of settings.ts, each for both themes; white is the default", () => {
   const dark = new Set([...css.matchAll(/(?<!\])\[data-accent="([\w-]+)"\]\s*[{,]/g)].map((match) => match[1]));
   assert.deepEqual([...dark].sort(), [...ACCENTS].sort());
-  assert.equal(ACCENTS.length, 13);
+  assert.equal(ACCENTS.length, 14);
   for (const accent of ACCENTS) assert.ok(css.includes(`:root[data-theme="light"][data-accent="${accent}"]`), accent);
   // No data-accent on the root yet (before settings.ts runs): the white accent's values.
   for (const theme of ["dark", "light"]) {
@@ -319,6 +319,8 @@ function failures(theme: string, accent: string, transparency: string, knobs: Kn
       need(`${status} on ${status}-soft over ${row.name}`, ratio(get(status).rgb, over(get(`${status}-soft`), row.rgb)), 4.5);
     }
     need(`--focus on ${row.name}`, ratio(get("--focus").rgb, row.rgb), 3);
+    // The accent as a graphic on its own (a checked control, a selected bar, a meter): 3:1 against the surface.
+    need(`--accent-strong on ${row.name}`, ratio(get("--accent-strong").rgb, row.rgb), 3);
     need(`--border-control on ${row.name}`, ratio(get("--border-control").rgb, row.rgb), 3);
   }
   need("--accent-ink on --accent", ratio(get("--accent-ink").rgb, get("--accent").rgb), 4.5);
@@ -658,4 +660,72 @@ for (const theme of LOOKS) {
       assert.deepEqual(failures, []);
     });
   }
+}
+
+
+// ---- Every ink drawn on a fill ----
+// Each place the CSS draws an ink token on a fill, by file and rule. A new use of an ink token that
+// is not listed here fails, so a pair is never left unchecked; each listed pair is checked in every
+// look, accent and transparency (text 4.5:1, a knob, tick or icon 3:1).
+const INKS = ["--accent-ink", "--accent-strong-ink", "--on-ok", "--on-danger"];
+const INK_USES: { file: string; selector: string; ink: string; fill: string; minimum: number }[] = [
+  { file: "apps/desktop/src/styles/base.css", selector: "button.primary", ink: "--accent-ink", fill: "--accent", minimum: 4.5 },
+  { file: "apps/desktop/src/styles/base.css", selector: "button.primary", ink: "--accent-ink", fill: "--accent-hover", minimum: 4.5 },
+  { file: "apps/desktop/src/styles/primitives/controls.css", selector: ".switch.on .switch-knob", ink: "--accent-strong-ink", fill: "--accent-strong", minimum: 3 },
+  { file: "apps/desktop/src/styles/primitives/controls.css", selector: 'input[type="checkbox"]::after', ink: "--accent-strong-ink", fill: "--accent-strong", minimum: 3 },
+  { file: "apps/desktop/src/styles/primitives/badges.css", selector: ".badge.status.merged", ink: "--on-ok", fill: "--ok", minimum: 4.5 },
+  { file: "apps/desktop/src/styles/session/push-to-talk.css", selector: ".composer .mic.recording", ink: "--on-danger", fill: "--danger", minimum: 3 },
+];
+
+/** Every rule outside the token files that uses an ink token: its file, selector and the ink. */
+function inkUsesInCss(): { file: string; selector: string; ink: string }[] {
+  const repo = new URL("../../../", import.meta.url);
+  const files: string[] = [];
+  const walk = (dir: URL, rel: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === "tokens") continue;
+      const child = new URL(`${entry.name}${entry.isDirectory() ? "/" : ""}`, dir);
+      if (entry.isDirectory()) walk(child, `${rel}${entry.name}/`);
+      else if (entry.name.endsWith(".css")) files.push(`${rel}${entry.name}`);
+    }
+  };
+  walk(new URL("apps/desktop/src/", repo), "apps/desktop/src/");
+  walk(new URL("packages/ui/src/", repo), "packages/ui/src/");
+  const found: { file: string; selector: string; ink: string }[] = [];
+  for (const file of files) {
+    const css = readFileSync(new URL(file, repo), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const rule of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      for (const ink of INKS) {
+        if (!new RegExp(`var\\(${ink}\\)`).test(rule[2])) continue;
+        for (const selector of rule[1].split(",").map((part) => part.trim()).filter(Boolean)) found.push({ file, selector, ink });
+      }
+    }
+  }
+  return found;
+}
+
+test("every ink the CSS draws on a fill is a listed pair", () => {
+  const unlisted = inkUsesInCss().filter((use) => !INK_USES.some((pair) => pair.file === use.file && pair.selector === use.selector && pair.ink === use.ink));
+  assert.deepEqual(unlisted, [], "an ink token is drawn on a fill this test does not check: add the pair to INK_USES");
+  // And the other way: every listed pair is still in the CSS, so the scan is not reading nothing.
+  const uses = inkUsesInCss();
+  const stale = INK_USES.filter((pair) => !uses.some((use) => use.file === pair.file && use.selector === pair.selector && use.ink === pair.ink));
+  assert.deepEqual(stale, [], "a listed ink pair is no longer in the CSS");
+});
+
+for (const theme of LOOKS) {
+  test(`${theme}: every listed ink is readable on its fill, for every accent and transparency`, () => {
+    const found: string[] = [];
+    for (const accent of ACCENTS) {
+      for (const transparency of ["glass", "reduced"]) {
+        const vars = resolve(theme, accent, transparency);
+        const get = (name: string) => parseColour(value(vars, name), `${theme}/${accent} ${name}`).rgb;
+        for (const pair of INK_USES) {
+          const actual = ratio(get(pair.ink), get(pair.fill));
+          if (actual < pair.minimum) found.push(`${accent}/${transparency}: ${pair.ink} on ${pair.fill} (${pair.selector}) is ${actual.toFixed(2)}:1, under ${pair.minimum}:1`);
+        }
+      }
+    }
+    assert.deepEqual(found, []);
+  });
 }

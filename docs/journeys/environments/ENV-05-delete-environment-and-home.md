@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Start deletion from the list | Row menu "More for Scratch" -> Delete | The environment window opens on "Danger zone" |
+| 1 | Start deletion from the list | Row menu "More for Scratch" -> "Delete..." | The environment window opens on "Danger zone" |
 | 2 | Read the warning | Read | "Removes the environment and its settings. Its folders on disk are untouched." |
 | 3 | Confirm | Button "Delete environment" (title "Delete environment (folders on disk are untouched)") then the confirm group "Confirm delete": "Delete" / "Keep" | After Delete the window closes and Scratch is gone from Environments; its sessions are archived or removed per the dialog text (record which) |
 | 4 | Keep | Choose "Keep" instead | Nothing changes |
@@ -38,3 +38,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: the environment menu item is "Delete..." (it asks first, F-20).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: step 1 names the menu item "Delete..." (was a note only).

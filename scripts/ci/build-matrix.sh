@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Print build.yml's bundle matrix as `matrix=<json>` (to $GITHUB_OUTPUT when set):
-#   build-matrix.sh <os> <macos-target>
+#   build-matrix.sh <os> <macos-target> <arch>
 # <os>            all, or a comma-separated list of linux, windows and macos
 # <macos-target>  universal (one app for Apple silicon and Intel Macs) or arm64 (Apple silicon only)
-# The defaults, all and universal, are the full release set.
+# <arch>          all, or x64 for the x86-64 bundles only (Linux x64, Windows x64; the bundle check of a
+#                 pull request into experimental builds those two: the arm and macOS bundles are built
+#                 on the push to experimental, or on a pull request into main)
+# The defaults, all, universal and all, are the full release set.
 set -euo pipefail
 
-os="${1:-all}" macos="${2:-universal}"
+os="${1:-all}" macos="${2:-universal}" arch="${3:-all}"
 out="${GITHUB_OUTPUT:-/dev/stdout}"
 
 # id runner rust-targets tauri-target bundles
@@ -22,6 +25,11 @@ case "$macos" in
   *) echo "::error::unknown macOS target '$macos' (universal or arm64)" >&2; exit 1 ;;
 esac
 
+case "$arch" in
+  all | x64) ;;
+  *) echo "::error::unknown architecture '$arch' (all or x64)" >&2; exit 1 ;;
+esac
+
 wanted=",${os// /},"
 for family in ${wanted//,/ }; do
   case "$family" in
@@ -35,6 +43,7 @@ for row in "${rows[@]}"; do
   read -r id runner rust_targets tauri_target bundles <<< "$row"
   family="${id%%-*}"
   if [ "$wanted" != ",all," ] && [[ "$wanted" != *",$family,"* ]]; then continue; fi
+  if [ "$arch" = x64 ] && [[ "$id" != *-x64 ]]; then continue; fi
   include+="${include:+,}{\"id\":\"$id\",\"runner\":\"$runner\",\"rust_targets\":\"$rust_targets\",\"tauri_target\":\"$tauri_target\",\"bundles\":\"$bundles\"}"
 done
 

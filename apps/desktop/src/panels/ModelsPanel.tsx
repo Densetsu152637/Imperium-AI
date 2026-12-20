@@ -73,6 +73,7 @@ export function ModelsPanel({
   if (!table || table.models.length === 0) {
     return (
       <EmptyState
+        className="compact"
         title="No model table yet"
         body={
           <>

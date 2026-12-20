@@ -9,8 +9,8 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | See a request arrive | Send "Create notes.txt then run cargo test" | Status badge "Needs attention"; in the conversation a group "Permission request": "Allow **<summary>**?" with buttons Allow, Deny, menu "More ways to allow"; the Approvals panel lists the same request as a card with kind badge, summary, command in a code block, buttons Allow / Deny and "Ways to always allow" |
-| 2 | Allow once | Click Allow | Row shows "Answered"; the tool runs; the Approvals panel card becomes "Allowed once" |
-| 3 | Deny | On the next request click Deny | Row "Answered"; the tool result tells the agent it was denied; agent adapts; card says "Denied" |
+| 2 | Allow once | Click Allow | Row shows "Allowed"; the tool runs; the Approvals panel card becomes "Allowed once" |
+| 3 | Deny | On the next request click Deny | Row "Denied"; the tool result tells the agent it was denied; agent adapts; card says "Denied" |
 | 4 | Always for the session | Open "More ways to allow" | Items: for run_command "Always this command, this session" (tooltip "Runs this exact command line again without asking for the rest of the session; any other command still asks."), else "Always this session"; plus "Always allow <pattern>" (tooltip "Adds an allow rule to this environment's permissions (Settings -> Permissions for global rules): ...") when the daemon suggests one. Choose the first |
 | 5 | Add a persistent rule | Choose "Always allow <pattern>" on another request | The rule appears in the environment's Permissions section (ENV-04) and is used at the next call |
 | 6 | Answer questions | When the agent asks, group "Questions from the agent" appears with options per question, a recommended answer pre-selected and a free-text field; click "Send answers" | Group shows "Answered"; the agent continues with the answers |
@@ -21,7 +21,7 @@ Steps
 Success criteria
 
 - Each request is answered exactly once; later identical requests follow the rule chosen; no request stays unanswered after the turn completes.
-- After reload the answered requests show as answered in history; the rule from step 5 is still in Permissions.
+- After reload each answered request still names its decision: "Denied" (from the denied tool result in the history) and "Allowed" (its tool started); "Allowed for this session" reads "Allowed" after a reload, because the history does not record which allow it was. The rule from step 5 is still in Permissions.
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
@@ -48,3 +48,5 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: an answered request names its decision: "Allowed", "Allowed for this session", "Denied", or "Withdrawn: <reason>" when the agent took it back; "Answered" only when the decision is not known (S-17). Steps 2 and 3 changed. In a browser preview the answer goes on the page's own connection (S-01).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: success criterion after reload: decisions come back from the history (deny from the denied tool result, allow from the tool start); once-or-session is not recorded, so it reads "Allowed" (S-17).

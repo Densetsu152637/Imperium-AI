@@ -16,6 +16,35 @@ export const openPanel = (layout: LayoutModel, panels: PanelSet) => (id: string)
   else layout.togglePanel(id, true);
 };
 
+/** How many frames a newly shown panel gets to draw before focus gives up on it. */
+const FOCUS_FRAMES = 30;
+
+/**
+ * Moves focus into the panel `id` once it is drawn: to its first button (an approval's Allow),
+ * else its body. Gives up quietly after `FOCUS_FRAMES` frames (the panel is in a folded column).
+ */
+export function focusPanelWhenShown(id: string, frames = FOCUS_FRAMES): void {
+  const panel = document.querySelector<HTMLElement>(`[data-panel="${id}"] > .panel-body`);
+  const target = panel?.querySelector<HTMLElement>("button:not(:disabled)") ?? panel;
+  if (target && target.getClientRects().length > 0) {
+    if (target === panel && !panel.hasAttribute("tabindex")) panel.setAttribute("tabindex", "-1");
+    target.focus();
+    return;
+  }
+  if (frames > 0) requestAnimationFrame(() => focusPanelWhenShown(id, frames - 1));
+}
+
+/**
+ * Goes to the approvals waiting: shows the Approvals panel (its window, when detached) and moves
+ * focus to the first request. Returns false, doing nothing, when none is waiting.
+ */
+export const goToApprovals = (layout: LayoutModel, panels: PanelSet) => (waiting: number): boolean => {
+  if (waiting === 0) return false;
+  openPanel(layout, panels)("approvals");
+  if (!layout.detached.approvals) focusPanelWhenShown("approvals");
+  return true;
+};
+
 /** Shows a hidden or detached panel, or hides a docked one. */
 export const toggleShortcutPanel = (layout: LayoutModel, panels: PanelSet) => (id: string) => {
   if (layout.detached[id] || layout.shape.hidden.includes(id)) openPanel(layout, panels)(id);

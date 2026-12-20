@@ -18,7 +18,7 @@ export const FIRST_USE_TIPS: Tip[] = [
   {
     id: "composer",
     title: "Writing to an agent",
-    body: "Send with the key chosen in Settings → Appearance. Attach files with the paperclip or by dropping them here, and keep typing while the agent works: messages queue.",
+    body: "Send with the key chosen in Settings → Chat. Attach files with the paperclip or by dropping them here, and keep typing while the agent works: messages queue.",
     target: "form.composer",
   },
   {
