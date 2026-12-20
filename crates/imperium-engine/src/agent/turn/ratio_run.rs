@@ -6,6 +6,9 @@ use std::ops::ControlFlow;
 use super::ratio_events::RatioEvents;
 use super::*;
 
+/// What a profile's report says when its loop stopped at the step cap (`agents.max_steps`).
+const STEP_LIMIT_NOTE: &str = "stopped at the step limit";
+
 impl Agent {
     /// One turn of the session's Ratio harness: the message goes to its `@turn` entry, which
     /// makes the turn's model calls through a [`crate::ratio::RatioHost`] built from this agent's
@@ -170,7 +173,13 @@ impl Agent {
                 .collect(),
             model: model.spec.clone(),
             turn_index: i64::try_from(index).unwrap_or(0),
-            max_steps: self.shared.max_steps,
+            // 0 is no cap (`agents.max_steps`), but a harness reads this as a count: Ratio's
+            // `model.loop` refuses 0 and `steps >= max_steps` would stop at once. No cap is the
+            // largest count, which a turn never reaches.
+            max_steps: match self.shared.max_steps {
+                0 => u32::MAX,
+                capped => capped,
+            },
         };
         let task = sub
             .filter(|_| harness.program.has_task())
@@ -295,6 +304,15 @@ impl Agent {
                 // A subagent's report succeeded only when its harness said so (`Report.ok`, or
                 // a `done` reply); the root's turn completed whatever its status.
                 let ok = sub.is_none() || reply.status == "done";
+                // A profile that ran out of steps is unfinished, however it words its report:
+                // it said `step_limit` (Emperor), or it failed saying it "stopped at the step
+                // limit" (Aedile, Quaestor, Apparitor: their `model.loop` or count ended at the
+                // user's `agents.max_steps` and the report has `ok: false`). The parent
+                // continues it; it never reads "failed" and starts the same task over.
+                let unfinished = sub.is_some()
+                    && !cancelled
+                    && (reply.status == "step_limit"
+                        || (!ok && reply.text.to_lowercase().contains(STEP_LIMIT_NOTE)));
                 // A labelled reply stays whole in the conversation (a later turn on a local
                 // model reads it) but leaves the daemon only as its `k_redact` digest: its
                 // deltas were never streamed, and the turn's text is the placeholder.
@@ -303,7 +321,10 @@ impl Agent {
                 } else {
                     crate::ratio::redacted(&harness.keys.redact(), &reply.text)
                 };
-                self.outcome(text, ok, usage)
+                TurnOutcome {
+                    unfinished,
+                    ..self.outcome(text, ok, usage)
+                }
             }
             Err((kind, message)) => {
                 if labelled {

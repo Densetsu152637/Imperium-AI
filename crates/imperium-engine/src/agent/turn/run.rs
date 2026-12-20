@@ -78,10 +78,20 @@ impl Agent {
                 return outcome;
             }
         }
-        self.fail_turn(
+        self.fail_unfinished(
             format!("stopped after {max_steps} model calls (agents.max_steps)"),
             run.total,
         )
+    }
+
+    /// [`fail_turn`](Self::fail_turn) for a turn that stopped before its task was done with its
+    /// conversation intact (a step cap, the loop guard): the outcome says it is unfinished, so
+    /// the agent is continued rather than replaced.
+    pub(super) fn fail_unfinished(&self, message: String, usage: Usage) -> TurnOutcome {
+        TurnOutcome {
+            unfinished: true,
+            ..self.fail_turn(message, usage)
+        }
     }
 
     /// Ends the turn as failed: says so, and returns the outcome with `usage`.
