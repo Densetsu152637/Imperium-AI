@@ -297,7 +297,14 @@ workflow, so it does not depend on the agent's own model.
   loaded yet gate it: a manifest on a later turn does not ask again for a reference the agent
   loaded earlier, and a compaction keeps loaded context verbatim, so it does not re-arm the gate
   either (a resumed session starts with nothing loaded). One function sets the gate,
-  `Agent::arm_gate` in the engine, which every path that resolves a manifest calls. `"warn"` only records the gap; `"off"`
+  `Agent::arm_gate` in the engine, which every path that resolves a manifest calls. A turn a
+  Ratio harness drives (the `emperor` profile's root, a Ratio-profile subagent) is gated the
+  same way: its message is built by the native turn's builder, so the manifest reaches the
+  harness's main conversation when its entry calls `context.append_turn` or
+  `context.append_task`, and the gate is armed before the harness runs, whether or not the entry
+  appends the turn. A required item that cannot be loaded (a file the pack names but no longer
+  has) keeps the gate closed, and the refusal names it with the reason and the fix (update the
+  pack, or set `workflow.enforce` to `"warn"`). `"warn"` only records the gap; `"off"`
   disables the check.
 - **Fit to the model's window:** the required items are cut to a share of the session model's
   context window (25%; the table's window, or the one a local model's launch settings plan).

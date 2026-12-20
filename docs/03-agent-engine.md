@@ -1707,7 +1707,13 @@ and what it writes and makes belongs to that frame.
 
 - **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
   model on it. On the main conversation a rollback goes back only to a mark of the current turn.
-  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`.
+  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`. It is
+  the message a native turn would add (RATIO-CTX-GATE): the workflow's load manifest, recalled
+  memories and attached files' text, then the message's own text (`context.append_task` puts the
+  same parts before a subagent's brief). Images are not given to a harness yet, which a notice
+  says. The manifest arms the `required-before-action` gate before the harness runs, so a
+  harness's writes and commands are held until it loads the required context, whether or not
+  its entry appends the turn ([workflow contract](18-workflow-contract.md)).
 - **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
   before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
   is constant time and a rollback does not recompute it.

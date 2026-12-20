@@ -104,7 +104,8 @@ impl Agent {
         }
         if images {
             self.emit(SessionEvent::Notice {
-                message: "images attached to the message are not given to a Ratio harness yet;                           it read the message's text and the other attached files"
+                message: "images attached to the message are not given to a Ratio harness yet; \
+                          it read the message's text and the other attached files"
                     .into(),
             });
         }
