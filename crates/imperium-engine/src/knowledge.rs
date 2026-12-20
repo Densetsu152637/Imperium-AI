@@ -246,6 +246,8 @@ fn question_cost(
 fn failed_result(content: &str) -> bool {
     content.starts_with("error:")
         || content.starts_with("The user denied")
+        || content.starts_with("denied: headless")
+        || content.starts_with("No one answered the approval request")
         || content.starts_with("A permission rule denies")
         || content.starts_with("This agent's permission profile")
         || content.starts_with("The session is in plan mode")

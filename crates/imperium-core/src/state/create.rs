@@ -1203,6 +1203,8 @@ impl DaemonState {
                     .map(|eval| eval.run.tool_edits())
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
+                // An evaluation answers every permission request with a deny (nobody is there).
+                headless: eval.is_some(),
                 ratio_harness,
                 // Escalation, bound only by the user's own config (nothing by default); an
                 // evaluation run is unbound.
