@@ -7,6 +7,7 @@
 
 use anyhow::{Context, anyhow, bail};
 use imperium_config::{Paths, SettingDef, SettingKind};
+use imperium_local::caller::Verdict;
 use imperium_protocol::methods::{ConfigSet, ConfigSetParams};
 use serde_json::Value as Json;
 
@@ -94,7 +95,7 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
             bail!("the remote daemon did not answer, so nothing was changed")
         }
         None => {
-            refuse_offline_for_agents(key, imperium_local::caller::may_be_run_for_an_agent())?;
+            refuse_offline_for_agents(key, imperium_local::caller::verdict())?;
             let paths = Paths::from_env()?;
             let value = &offline_default(&paths, key, value)?;
             let state = imperium_config::set_user_setting(&paths, key, value, std::env::vars())
@@ -122,9 +123,14 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
 /// Whether `error` says no daemon is running (as opposed to one that answered and refused).
 fn daemon_not_running(error: &anyhow::Error) -> bool {
     use imperium_cli::client::ClientError;
+    use imperium_protocol::discovery::EndpointError;
     matches!(
         error.downcast_ref::<ClientError>(),
-        Some(ClientError::Endpoint(_) | ClientError::Connect(_) | ClientError::Launch(_))
+        Some(
+            ClientError::Endpoint(EndpointError::NotRunning(_))
+                | ClientError::Connect(_)
+                | ClientError::Launch(_)
+        )
     )
 }
 
@@ -133,13 +139,15 @@ fn daemon_not_running(error: &anyhow::Error) -> bool {
 /// or the walk could not tell): without the daemon nobody judges the
 /// change, and a setting can widen what agents may do, so the file is the user's to edit. Fails
 /// closed for every key: which settings widen access is the daemon's to know, not this command's.
-fn refuse_offline_for_agents(key: &str, may_be_an_agent: bool) -> anyhow::Result<()> {
-    if may_be_an_agent {
-        bail!(
-            "{key} was not changed: the daemon did not answer, and this command runs for an \
-             agent of the daemon, so it does not write config.toml itself; set it from your own \
-             terminal or in the app's Settings"
-        );
+fn refuse_offline_for_agents(key: &str, verdict: Verdict) -> anyhow::Result<()> {
+    match verdict {
+        Verdict::User => {}
+        Verdict::Agent => bail!(
+            "{key} was not changed: the daemon did not answer, and this command runs for an              agent of the daemon, so it does not write config.toml itself; set it from your own              terminal or in the app's Settings"
+        ),
+        Verdict::Unknown => bail!(
+            "{key} was not changed: the daemon did not answer, and this command cannot tell              whether it runs for an agent; start imperium-core (or use the app's Settings) to              change settings"
+        ),
     }
     Ok(())
 }
@@ -227,8 +235,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_caller_is_refused_with_its_own_message() {
+        assert!(refuse_offline_for_agents("k", Verdict::User).is_ok());
+        let agent = refuse_offline_for_agents("k", Verdict::Agent).unwrap_err().to_string();
+        let unknown = refuse_offline_for_agents("k", Verdict::Unknown).unwrap_err().to_string();
+        assert!(agent.contains("runs for an agent"), "{agent}");
+        assert!(unknown.contains("cannot tell"), "{unknown}");
+    }
+
+    #[test]
     fn only_a_daemon_that_is_not_running_leaves_the_file_to_the_command() {
         use imperium_cli::client::ClientError;
+        use imperium_protocol::discovery::EndpointError;
+        let unreadable = anyhow::Error::new(ClientError::Endpoint(EndpointError::Unreadable {
+            path: "endpoint.json".into(),
+            reason: "bad".into(),
+        }));
+        assert!(!daemon_not_running(&unreadable));
+        let absent = anyhow::Error::new(ClientError::Endpoint(EndpointError::NotRunning(
+            "endpoint.json".into(),
+        )));
+        assert!(daemon_not_running(&absent));
         let refused = anyhow::Error::new(ClientError::Protocol("odd".into()));
         assert!(!daemon_not_running(&refused));
         let rejected = anyhow::Error::new(ClientError::LocalSocket("no".into()));
@@ -254,12 +281,12 @@ mod tests {
     #[test]
     fn an_agent_run_command_never_writes_the_config_file_offline() {
         for key in ["policy.personality", "pets.enabled", "models.default"] {
-            let error = refuse_offline_for_agents(key, true)
+            let error = refuse_offline_for_agents(key, Verdict::Agent)
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("not changed"), "{error}");
         }
-        assert!(refuse_offline_for_agents("pets.enabled", false).is_ok());
+        assert!(refuse_offline_for_agents("pets.enabled", Verdict::User).is_ok());
     }
 
     #[test]

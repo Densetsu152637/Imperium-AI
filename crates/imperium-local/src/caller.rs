@@ -20,8 +20,8 @@ const MAX_DEPTH: usize = 64;
 const DAEMON_NAME: &str = "imperium-core";
 
 /// What the ancestor walk found.
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
     /// The mark is set here or on an ancestor, or an ancestor is the daemon itself.
     Agent,
     /// The walk reached the top of the tree without either.
@@ -33,6 +33,11 @@ enum Verdict {
 /// Whether this process, or one it descends from, carries [`SPAWNED_MARK`].
 pub fn run_for_an_agent() -> bool {
     walk() == Verdict::Agent
+}
+
+/// What the ancestor walk found, for a caller that treats [`Verdict::Unknown`] on its own.
+pub fn verdict() -> Verdict {
+    walk()
 }
 
 /// Whether this process may be one run for an agent: [`run_for_an_agent`], or the walk could not
