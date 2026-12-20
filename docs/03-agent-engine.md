@@ -1025,6 +1025,12 @@ beside the tool schemas, and the engine checks a block against it (`subagent_res
   available runtimes), max total cost per session.
 - Hitting a budget ends the child with a partial result and a `budget_exhausted` status.
 
+### Subagents are not capped, and an unfinished one is continued (implemented)
+
+A subagent runs under the session's `agents.max_steps`: 0, the default, is no cap for the native loop and for a Ratio harness alike, and a positive value the user sets caps each turn of every subagent as it does the root's. Nothing else limits a subagent's turns; the loop guard below still ends one that goes round in circles.
+
+A subagent whose turn stops before the task is done, at a cap the user set or at the loop guard's second detection (or a harness's `step_limit` reply), is **unfinished**, not failed. The engine continues it in its own conversation (`run_escalating`: `resume_subagent` with a follow-up that says it stopped early, at most three times), so its work is kept and no second agent repeats it. If it is still unfinished after that, its report reads `unfinished` and tells the parent to call `resume_agent` with its id and not to `spawn_agent` the same task again. Only a hard failure (a model error, a crash) may start a fresh agent, and only with `routing.escalation_attempts` above 0; that agent's brief carries the first one's report and a digest of its calls and latest words.
+
 ### Loop guard (implemented)
 
 A turn has no step cap by default (`agents.max_steps = 0`; a positive value still caps it), so
@@ -1804,7 +1810,7 @@ model's own call id.
   (`RatioHost::stop_session`), but nothing calls it yet: `session.control stop` does not reach
   a harness's calls. A cancelled or timed-out dispatch keeps the results already appended.
 - **Session facts.** `session.info` answers the session id, its folders, the model, the turn's
-  index and `agents.max_steps`, and `session.plan` the agent's latest plan. Ratio gives a host
+  index and `agents.max_steps` (0, no cap, reaches a harness as the largest count, 4294967295, so `model.loop(max_steps: ...)` and a `steps >= max_steps` test never stop it at step 0), and `session.plan` the agent's latest plan. Ratio gives a host
   no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
   names as text, `effort` is none, and `context.pending` reports nothing pending (steering that
   arrives while the model writes its last reply joins at the next turn's first safe point).

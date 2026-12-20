@@ -1431,6 +1431,42 @@ fn steer_refusal(labelled: u32, model: Option<&ResolvedModel>, id: &str) -> Opti
     })
 }
 
+/// How many times an unfinished subagent is continued before its parent is told.
+const MAX_CONTINUATIONS: u32 = 3;
+/// The follow-up an unfinished subagent is continued with.
+const CONTINUE_TEXT: &str = "You stopped before the task was done. Your conversation is kept: carry on from where you left off and finish it. If you were repeating the same step, take a different approach.";
+/// The most characters of a transcript digest.
+const TRANSCRIPT_CHARS: usize = 3_000;
+
+/// What an agent did, for a fresh agent that takes its task over after a hard failure: each
+/// tool call (name and the start of its arguments) and its latest words, newest last, clipped
+/// to the end that matters.
+fn transcript_digest(messages: &[ChatMessage]) -> String {
+    let mut lines = Vec::new();
+    for message in messages {
+        if let ChatMessage::Assistant {
+            content,
+            tool_calls,
+        } = message
+        {
+            for call in tool_calls {
+                let ran = effective_call(call);
+                lines.push(format!(
+                    "- called {} {}",
+                    ran.function.name,
+                    truncate(&ran.function.arguments, 120)
+                ));
+            }
+            if let Some(text) = content.as_deref().filter(|text| !text.trim().is_empty()) {
+                lines.push(format!("- said: {}", truncate(text.trim(), 300)));
+            }
+        }
+    }
+    let text = lines.join("\n");
+    let skip = text.chars().count().saturating_sub(TRANSCRIPT_CHARS);
+    text.chars().skip(skip).collect()
+}
+
 /// What a subagent needs to be retried on a stronger route when it fails.
 pub(super) struct Retry {
     pub(super) tier: Tier,
@@ -1511,6 +1547,180 @@ pub(super) fn named_agent(
     (named, notes)
 }
 
+/// Where a failed or unsure subagent is retried, and the labels its fresh agent carries; the
+/// refusal (empty when there is nothing to say) when it must not be retried: the daemon chooses
+/// the models, a budget waits for approval or is used up, no stronger route exists, or the task
+/// holds secrets a hosted route must not see.
+#[allow(clippy::too_many_arguments)]
+fn route_retry(
+    shared: &Arc<Shared>,
+    id: &str,
+    retry: &Retry,
+    session_model: &ResolvedModel,
+    failed_spec: &str,
+    failed_local: bool,
+    unsure: bool,
+    attempt: u32,
+) -> Result<(crate::model::Routed, u32), String> {
+    // On an initiative turn the daemon chooses the models, not the agent: no escalation.
+    if shared
+        .launcher
+        .as_ref()
+        .is_some_and(|launcher| launcher.model_choice_ignored())
+    {
+        return Err(String::new());
+    }
+    // A budget the user has not approved, or declined, at the model that just ran: stop
+    // rather than spend on a stronger one.
+    if let Some(gate) = &shared.budget_gate
+        && let crate::BudgetVerdict::Ask { .. } = gate.check(failed_spec)
+    {
+        return Err(format!(
+            "{id} on {failed_spec} needs a stronger route but its budget is waiting for approval, so it is not retried"
+        ));
+    }
+    let request = TaskRequest {
+        named: None,
+        tier: retry.tier,
+        location: retry.location,
+        tags: &retry.tags,
+        session: Some(&shared.session_id),
+        needs_tools: !retry.single_call,
+        deadline_s: retry.deadline_s,
+    };
+    let Some(routed) = escalate(
+        &shared.catalog,
+        &shared.routing,
+        session_model,
+        request,
+        failed_spec,
+        attempt,
+        shared.local.as_deref(),
+    ) else {
+        return Err(format!(
+            "{id} on {failed_spec} needs a stronger route and none is available, so it is not retried"
+        ));
+    };
+    let spec = routed.model.spec.clone();
+    // Labelled at spawn, or since (a steered message from a labelled conversation).
+    let labelled = retry.labelled | shared.labels_of(id);
+    if labelled != 0 && !routed.model.local {
+        return Err(format!(
+            "{id} on {failed_spec} needs a stronger route, but {spec} is hosted and the task \
+             holds labelled (secret) data, so it is not retried"
+        ));
+    }
+    // An unsure answer from a local model never sends the task off the machine.
+    if unsure && failed_local && !routed.model.local {
+        return Err(format!(
+            "{id} on {failed_spec} was unsure, but the stronger route {spec} is hosted, so it is not retried"
+        ));
+    }
+    if let Some(gate) = &shared.budget_gate
+        && let crate::BudgetVerdict::Blocked(message) = gate.check(&spec)
+    {
+        return Err(format!(
+            "{id} on {failed_spec} needs a stronger route but was not retried on {spec}: {message}"
+        ));
+    }
+    Ok((routed, labelled))
+}
+
+/// Continues a native subagent that stopped before it was done (a step cap the user set, the
+/// loop guard), in its own conversation, never as a fresh agent that starts over. The loop
+/// guard still ends a turn that goes round in circles, and the rounds are bounded
+/// ([`MAX_CONTINUATIONS`]) so a stop that keeps coming back reaches its parent, who can steer
+/// the subagent with `resume_agent`. Returns the last report.
+async fn continue_unfinished(shared: &Arc<Shared>, id: &str, mut report: TaskReport) -> TaskReport {
+    let mut round = 0;
+    while report.unfinished && round < MAX_CONTINUATIONS {
+        round += 1;
+        shared.emitter.emit(
+            id,
+            SessionEvent::Notice {
+                message: format!(
+                    "{id} stopped before it finished; continuing it in the same conversation ({round} of {MAX_CONTINUATIONS})"
+                ),
+            },
+        );
+        let Ok((handle, _)) = resume_subagent(shared, id, CONTINUE_TEXT.to_string(), None, None)
+        else {
+            break;
+        };
+        match handle.await {
+            Ok(next) => report = next,
+            Err(error) => {
+                // The claim made for the follow-up is let go, or the subagent would stay
+                // "running" and could not be resumed.
+                shared.agents.release(id, AgentStatus::Failed);
+                report.report = format!(
+                    "{}
+
+its continuation crashed: {error}",
+                    report.report
+                );
+                break;
+            }
+        }
+    }
+    report
+}
+
+/// What a fresh agent that takes a hard-failed task over is told: the brief, the first agent's
+/// report, and what it had done before it stopped.
+fn takeover_brief(brief: &str, failed_spec: &str, report: &TaskReport) -> String {
+    let done = if report.transcript.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "
+
+What it had done before it stopped (do not repeat what it found):
+{}",
+            report.transcript
+        )
+    };
+    format!(
+        "{brief}
+
+An earlier attempt at this task, by {failed_spec}, did not succeed or was not confident. Its report:
+{}{done}",
+        truncate(&report.report, REPORT_CHARS)
+    )
+}
+
+/// The fresh agent for a retry on `model` and the text it starts from.
+#[allow(clippy::too_many_arguments)]
+fn fresh_attempt(
+    shared: &Arc<Shared>,
+    id: &str,
+    retry: &Retry,
+    model: ResolvedModel,
+    labelled: u32,
+    brief: &str,
+    failed_spec: &str,
+    report: &TaskReport,
+) -> (Agent, String) {
+    let mut next = Agent::new_in(
+        id.to_string(),
+        Arc::clone(shared),
+        model,
+        false,
+        retry.role.clone(),
+        retry.workspace.clone(),
+        None,
+    )
+    .with_effort(retry.effort);
+    next.labelled = labelled;
+    if let Some(named) = &retry.named {
+        next = next.with_named(named.clone());
+    }
+    if retry.single_call {
+        next = next.single_call();
+    }
+    (next, takeover_brief(brief, failed_spec, report))
+}
+
 /// Runs a subagent and, when it fails, runs the task again on a stronger route: up to
 /// `routing.escalation_attempts` times, each on the model [`escalate`] picks (a rule's
 /// `escalate` list, else the tier above the failed model's), never the model that just failed.
@@ -1533,10 +1743,23 @@ pub(super) async fn run_escalating(
         .unwrap_or_else(|| agent.model.clone());
     let mut failed_spec = agent.model.spec.clone();
     let mut failed_local = agent.model.local;
+    // Only a native subagent is continued here: a harness one needs its frame.
+    let native = agent.ratio.is_none();
     let mut report = run_subagent(agent, brief.clone(), Some(spawned), false).await;
+    // A subagent that stopped before it was done (a step cap the user set, the loop guard) is
+    // continued in its own conversation, never replaced by a fresh agent that starts over. The
+    // loop guard still ends a turn that goes round in circles, and the rounds are bounded so a
+    // stop that keeps coming back reaches its parent, who can steer it with `resume_agent`.
+    if native {
+        report = continue_unfinished(&shared, &id, report).await;
+    }
     let Some(retry) = retry else {
         return report;
     };
+    // An unfinished subagent is the parent's to continue, never replaced by a fresh one.
+    if report.unfinished {
+        return report;
+    }
     let max = shared.routing.escalation_attempts;
     let mut attempt = 0;
     while needs_escalation(&report) && attempt < max {
@@ -1544,100 +1767,40 @@ pub(super) async fn run_escalating(
         let notice = |message: String| {
             shared.emitter.emit(&id, SessionEvent::Notice { message });
         };
-        // On an initiative turn the daemon chooses the models, not the agent: no escalation.
-        if shared
-            .launcher
-            .as_ref()
-            .is_some_and(|launcher| launcher.model_choice_ignored())
-        {
-            break;
-        }
-        // A budget the user has not approved, or declined, at the model that just ran: stop
-        // rather than spend on a stronger one.
-        if let Some(gate) = &shared.budget_gate
-            && let crate::BudgetVerdict::Ask { .. } = gate.check(&failed_spec)
-        {
-            notice(format!(
-                "{id} on {failed_spec} needs a stronger route but its budget is waiting for approval, so it is not retried"
-            ));
-            break;
-        }
-        // The subagent answered but said it is unsure, as opposed to failing.
-        let unsure = report.ok;
-        let request = TaskRequest {
-            named: None,
-            tier: retry.tier,
-            location: retry.location,
-            tags: &retry.tags,
-            session: Some(&shared.session_id),
-            needs_tools: !retry.single_call,
-            deadline_s: retry.deadline_s,
-        };
-        let Some(routed) = escalate(
-            &shared.catalog,
-            &shared.routing,
+        let (routed, labelled) = match route_retry(
+            &shared,
+            &id,
+            &retry,
             &session_model,
-            request,
             &failed_spec,
+            failed_local,
+            report.ok,
             attempt,
-            shared.local.as_deref(),
-        ) else {
-            notice(format!(
-                "{id} on {failed_spec} needs a stronger route and none is available, so it is not retried"
-            ));
-            break;
+        ) {
+            Ok(found) => found,
+            Err(refusal) => {
+                if !refusal.is_empty() {
+                    notice(refusal);
+                }
+                break;
+            }
         };
         let spec = routed.model.spec.clone();
-        // Labelled at spawn, or since (a steered message from a labelled conversation).
-        let labelled = retry.labelled | shared.labels_of(&id);
-        if labelled != 0 && !routed.model.local {
-            notice(format!(
-                "{id} on {failed_spec} needs a stronger route, but {spec} is hosted and the task \
-                 holds labelled (secret) data, so it is not retried"
-            ));
-            break;
-        }
-        // An unsure answer from a local model never sends the task off the machine.
-        if unsure && failed_local && !routed.model.local {
-            notice(format!(
-                "{id} on {failed_spec} was unsure, but the stronger route {spec} is hosted, so it is not retried"
-            ));
-            break;
-        }
-        if let Some(gate) = &shared.budget_gate
-            && let crate::BudgetVerdict::Blocked(message) = gate.check(&spec)
-        {
-            notice(format!(
-                "{id} on {failed_spec} needs a stronger route but was not retried on {spec}: {message}"
-            ));
-            break;
-        }
         notice(format!(
             "{id} did not succeed on {failed_spec}; retrying on {spec} (escalation {attempt} of {max})"
         ));
         for note in routed.notes {
             notice(format!("{id}: {note}"));
         }
-        let mut next = Agent::new_in(
-            id.clone(),
-            Arc::clone(&shared),
+        let (next, text) = fresh_attempt(
+            &shared,
+            &id,
+            &retry,
             routed.model,
-            false,
-            retry.role.clone(),
-            retry.workspace.clone(),
-            None,
-        )
-        .with_effort(retry.effort);
-        next.labelled = labelled;
-        if let Some(named) = &retry.named {
-            next = next.with_named(named.clone());
-        }
-        if retry.single_call {
-            next = next.single_call();
-        }
-        let text = format!(
-            "{brief}\n\nAn earlier attempt at this task, by {failed_spec}, did not succeed or was not confident. Its report:\n{}",
-            truncate(&report.report, REPORT_CHARS)
+            labelled,
+            &brief,
+            &failed_spec,
+            &report,
         );
         failed_spec = spec;
         failed_local = next.model.local;
@@ -1685,6 +1848,8 @@ pub(super) async fn run_subagent(
             ok: answer.ok,
             paused: false,
             report: truncate(&answer.report, REPORT_CHARS),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
     }
@@ -1742,6 +1907,7 @@ pub(super) async fn run_subagent(
             text: next.text,
             ok: next.ok,
             paused: next.paused,
+            unfinished: next.unfinished,
             usage: add_usage(&outcome.usage, &next.usage),
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
@@ -1759,6 +1925,7 @@ pub(super) async fn run_subagent(
             text: next.text,
             ok: next.ok,
             paused: next.paused,
+            unfinished: next.unfinished,
             usage: add_usage(&outcome.usage, &next.usage),
             cost_usd: add_cost(outcome.cost_usd, next.cost_usd),
         };
@@ -1807,6 +1974,8 @@ pub(super) async fn run_subagent(
             ok: false,
             paused: true,
             report: truncate(&outcome.text, REPORT_CHARS),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
     }
@@ -1873,6 +2042,8 @@ pub(super) async fn run_subagent(
         ok: outcome.ok,
         paused: false,
         report: super::result::with_result(truncate(&outcome.text, REPORT_CHARS), result.as_ref()),
+        unfinished: outcome.unfinished && !outcome.ok,
+        transcript: transcript_digest(agent.messages()),
         budget_stopped: agent.budget_stopped,
     }
 }
@@ -2138,6 +2309,33 @@ mod label_tests {
         }
     }
 
+    /// A fresh agent that takes a hard-failed task over is told what the first one did.
+    #[test]
+    fn the_transcript_digest_lists_calls_and_latest_words() {
+        let messages = vec![
+            ChatMessage::Assistant {
+                content: Some("looking at the parser".into()),
+                tool_calls: vec![imperium_api::ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: imperium_api::FunctionCall {
+                        name: "read_file".into(),
+                        arguments: r#"{"path":"a.rs"}"#.into(),
+                    },
+                }],
+            },
+            ChatMessage::Tool {
+                tool_call_id: "c1".into(),
+                content: "fn main() {}".into(),
+            },
+        ];
+        let digest = transcript_digest(&messages);
+        assert!(digest.contains("called read_file"), "{digest}");
+        assert!(digest.contains("a.rs"), "{digest}");
+        assert!(digest.contains("said: looking at the parser"), "{digest}");
+        assert!(transcript_digest(&[]).is_empty());
+    }
+
     /// A message from a labelled conversation reaches a local subagent only: never a hosted
     /// one, nor one whose model is unknown; an unlabelled one goes anywhere.
     #[test]
@@ -2161,6 +2359,7 @@ mod label_tests {
             text: "done".into(),
             ok: true,
             paused: false,
+            unfinished: false,
             usage: Usage::default(),
             cost_usd: Some(0.5),
         };
