@@ -1,0 +1,43 @@
+# MOD-06: Default model, download suggestions and the house-model card
+
+Persona: user who wants the right model picked for new sessions and who decides about suggestions.
+Goal: set and change the default model, handle a "download this model" suggestion inside a session, and dismiss the house-model card.
+Entry state: two usable models; `models.suggest_downloads` on (default); a session whose model is a poor fit (to trigger a suggestion; the fake daemon can emit one).
+Preconditions: F-DEV.
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Set the default | Settings -> Models -> "Default model" (`models.default`) pick a spec, or Local models row "Use" | New sessions start on it; "default" badge in Local models; applies without restart |
+| 2 | Clear it | "reset" on the row | New sessions show Model select with "No model - Pick one later; messages wait until then" |
+| 3 | Default turned off | Switch the default model off in Local models | New session shows "Your default model is off; pick one." |
+| 4 | Suggestion card | In a session an entry "Model download suggestion" appears with a table Model, Quant, Size, Fit, a progress area and buttons "Download", "Not now", "Don't ask again" | "Download" starts a job (progress "<label> progress"), then the card offers to switch the session; "Not now" hides this one ("Not now."); "Don't ask again" turns the setting off |
+| 5 | Suggestions off | After "Don't ask again" | Card text "Suggestions are off; turn them on again in Settings (Suggest model downloads)." where the card still shows; Settings -> Models "Suggest model downloads" is off |
+| 6 | House-model card | New session with nothing set up: card "Imperium's own models" | Text "No model is set up yet. Emperor and Consul are the models Imperium is built around." rows Model and Action; status "Not yet available: still in training"; "Dismiss the model suggestion" removes it permanently (stored as `houseModelsDismissed`) |
+| 7 | Model list for agents | Settings -> Models "Model list for agents" (root, all, off) | Controls how much of the model table agents can see |
+| 8 | Effort default | Settings -> Models "Reasoning effort" (low, medium, high, max) | New sessions start at that effort (SES-05) |
+
+Settings covered here (app settings)
+`houseModelsDismissed`.
+
+Success criteria
+- The default survives restart and drives New session; dismissed cards stay dismissed; suggestion setting persists.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 1 | Chosen model has a problem (no runtime) | Use disabled with the reason |
+| 4 | Download fails | Card shows the failure with Retry via Download; session continues |
+| 4 | Disk space insufficient | Fit column says so; Download still allowed or disabled (record) |
+| 6 | Text mentions Emperor/Consul as models while the Doctrine says Emperor is a Ratio profile and Princeps is the model | Stale wording: suspected issue S-11 |
+| 6 | Once a model exists | Card never shows |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 4 | Buttons in tab order | Card is a labelled group "Model download suggestion"; progress named | muted "Not yet available" 4.5:1 | stays on the card |
+| 6 | Dismiss button labelled | "Dismiss the model suggestion" | icon 3:1 | focus moves to the form |
+
+Variants
+- 560px; light/dark.
+
+What changed
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

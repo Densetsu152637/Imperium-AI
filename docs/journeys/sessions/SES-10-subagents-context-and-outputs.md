@@ -1,0 +1,43 @@
+# SES-10: Subagents, the context drawer and knowledge agents
+
+Persona: power user watching delegation and context use.
+Goal: follow subagents, open one, read the context window breakdown and totals, and keep a finished subagent as a knowledge agent.
+Entry state: session whose root agent delegated 2 subagents (one finished, one running); a model with a known context window.
+Preconditions: F-DEV; the fake daemon `live(sessionId)` can script subagents. Knowledge feature on (SET-08).
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | See delegation | Open the Agents panel | List "Subagents" with title, status, model; empty state "No subagents - Subagents appear here when the agent delegates work." |
+| 2 | Open one | Click a subagent | Agent view with breadcrumb ("Back to <session>", Esc), status, cost (title "Subagent cost"), its own conversation, and a "Working..." line when running |
+| 3 | Row actions | Row menu "More for <title>" | "Open log", "Resume", "Cancel", "Keep as knowledge...", "Retire knowledge agent" (where valid) |
+| 4 | Keep as knowledge | "Keep as knowledge..." | Form "Knowledge agent": field "What it knows about" (placeholder "The billing crate and its invoice rounding"), buttons Keep and Cancel (tooltip "Other agents can then ask it questions instead of reading what it read again") |
+| 5 | Ask it | In the knowledge section field "Ask <title> a question" | A question entry under "Questions"; answers listed; "Nobody has asked it anything yet." initially |
+| 6 | Retire | "Retire" | Stops keeping it (tooltip "Stop keeping it as a knowledge agent; it stays a finished subagent") |
+| 7 | Context drawer | Click the context meter at the right of the session footer (it opens the drawer named "Context and outputs") | Drawer with "Context window" (breakdown chart + table: Region and category, Tokens, Used (in the request), Pre-allocated buffer, Allocated (used + buffer), Unallocated), "Session totals" (Prompt tokens, Cached, Completion, Model calls, Cost) and "Outputs" (last 8 tool outputs or "No tool output yet.") |
+| 8 | Change the agent shown | In the breakdown select "Agent" | Table switches to that agent's context |
+| 9 | Compact | Palette "Compact conversation" | Conversation summarised; context window numbers drop; a compaction notice appears |
+| 10 | Telemetry and Resources | Panels Telemetry / Resources | Models in use with live tokens/s; "No models in use" empty state |
+
+Success criteria
+- Numbers in the drawer equal the Usage panel's session totals (MOD-07/POL-03); a kept knowledge agent persists after reload with its questions.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 1 | Subagent failed | Row shows the failure and "Open log" explains |
+| 4 | `knowledge.enabled` false or `knowledge.max_per_session` reached | Keep refused with the list and a notice naming the setting |
+| 5 | Agent busy / timed out (`knowledge.default_timeout_s`) | Question shows pending then a timeout message |
+| 7 | No model call yet | "No model call yet." |
+| 7 | Context nearly full | Breakdown shows high usage and the compaction auto point (`context.auto_compact_at`, SET-01) |
+| 9 | Session busy | Compact disabled or queued |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 2 | Esc returns to the session | Breadcrumb navigation landmark | n/a | returns to the clicked row |
+| 7 | Chart has a text alternative (the table below it, aria summary) | Summary line read with buffer and unallocated tokens | chart categories distinguishable by label, not hue only | drawer first control; Close button |
+
+Variants
+- Drawer in narrow width; light/dark; forced colours for the chart.
+
+What changed
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

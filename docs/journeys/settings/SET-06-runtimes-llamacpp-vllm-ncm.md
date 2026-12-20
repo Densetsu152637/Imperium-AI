@@ -1,0 +1,71 @@
+# SET-06: Runtime settings: llama.cpp, vLLM and NCM
+
+Persona: user tuning the local inference runtimes; mouse and keyboard.
+Goal: set backend, custom path, update policy, parallel slots, KV cache type, idle unload, GPU rebalance, RAM headroom and extra arguments for llama.cpp, and the vLLM and NCM options.
+Entry state: Settings -> "Models" pane open on a connected app with default values (fixture F-DEV).
+Preconditions: llama.cpp installed (MOD-03). vLLM and NCM are optional (Linux/WSL2; NCM has no public build): record "not walked" when absent. Desktop dev build: every key not marked "user or agent" below is user-only and is saved through the app's own connection, so it fails in the browser preview (README S-01).
+Replaces: none.
+
+Steps (apply the Settings row protocol, README SRP, to every row in the table)
+| # | Intent | Action | Expected visible result |
+| 1 | Find the rows | Ctrl+, then "Models", or type a row label in "Search settings" | Each row shows its label, a description ending in the key in brackets, and its control. These rows are in the Models pane under the routing rows. Many need a restart (notice "Restart imperium-core to apply daemon settings."). File-only runtime keys (pool tokens, slots, flash attention, swap cache, residency, swap gain...) are in CLI-03. |
+| 2 | Change a value | Edit each row in the table below by its control type | Saved without a button: toggles and selects at once, text/number/list on Enter or blur. No error notice. A "reset" link appears and, when the setting needs a restart, the warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
+| 3 | Prove the effect | Do the proof for each group (see "Effects to confirm") | The behaviour changes as described |
+| 4 | Reset | Click "reset" on each changed row | The row returns to its default (shown as placeholder or "Default" in a select) and the link disappears |
+| 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
+
+Effects to confirm
+- `runtime.llamacpp.backend`/`custom_path`/`find_existing`/`auto_install`/`update_external`/`check_updates`/`prefer_user_build`: see MOD-03 for the card they drive; change here and re-check the card.
+- `runtime.llamacpp.context`, `parallel`, `cache_type`, `idle_unload_s`, `gpu_rebalance`, `ram_headroom_mb`, `extra_args`: change, restart the daemon, load a model (MOD-02 Test) and read the effective values in the model configuration dialog (MOD-04) and `imperium models config`.
+- `runtime.vllm.*`: `command`, `version`, `docker_image`, `wsl_distro`, `max_gpu_memory_utilization`, `extra_args` take effect at the next `imperium runtime vllm setup` or serve.
+- `runtime.ncm.*`: `custom_path` is set with `imperium runtime ncm use <path>`, `device`, `context`, `extra_args`.
+
+Settings in this journey
+| Key | Row label | Control | Values | Who may set |
+| --- | --- | --- | --- | --- |
+| `runtime.llamacpp.backend` | llama.cpp backend | select | auto, cpu, vulkan, cuda12, cuda13, rocm, metal | user only |
+| `runtime.llamacpp.custom_path` | Custom llama-server | text (path) | Your own llama-server executable, used instead of an installed runtime for models loaded from then on. | user only |
+| `runtime.llamacpp.find_existing` | Use a llama-server found here | toggle | With no runtime installed and no custom llama-server, use one already on this computer (on PATH or in a lla... | user only |
+| `runtime.llamacpp.context` | Max context per agent | text | Most tokens one agent may use on a local model: auto (what the model was trained for, capped to what fits i... | user only |
+| `runtime.llamacpp.auto_install` | Offer to download llama.cpp | toggle | With no usable llama-server (or only a CPU build on a machine with a GPU), offer llama.cpp's official build... | user only |
+| `runtime.llamacpp.update_external` | Update a package-manager llama.cpp | select | off, ask, auto | user only |
+| `runtime.llamacpp.check_updates` | Check for llama.cpp updates | toggle | Look for a newer llama.cpp release at most once a day (a small request to GitHub, only while local models a... | user only |
+| `runtime.llamacpp.prefer_user_build` | Prefer my own llama.cpp build | toggle | Use the llama.cpp builds installed for you alone (in your data folder) before the machine-wide install. Off... | user only |
+| `runtime.llamacpp.parallel` | Parallel slots | number | Slots per loaded model (agents served at once). | user only |
+| `runtime.llamacpp.cache_type` | KV cache type | select | f16, q8_0, q4_0 | user only |
+| `runtime.llamacpp.idle_unload_s` | Idle unload (seconds) | number | Seconds an unused model stays loaded. | user only |
+| `runtime.llamacpp.gpu_rebalance` | Rebalance GPU offload | toggle | Re-plan how many layers of each running llama.cpp model sit on the GPU as VRAM frees up. A model that start... | user only |
+| `runtime.llamacpp.ram_headroom_mb` | RAM headroom (MB) | number | System memory kept free when placing models. | user only |
+| `runtime.llamacpp.extra_args` | Extra llama-server arguments | list, one per line | Arguments added to every llama-server, such as --flash-attn on. | user only |
+| `runtime.vllm.command` | vLLM command | text | The vllm executable for Hugging Face model folders (Linux, and Windows through WSL2). Empty uses the manage... | user only |
+| `runtime.vllm.max_gpu_memory_utilization` | vLLM GPU memory share | number (decimal) | Upper bound for vLLM's share of GPU memory (0-1). | user only |
+| `runtime.vllm.extra_args` | Extra vLLM arguments | list, one per line | Arguments added to vllm serve. | user only |
+| `runtime.vllm.version` | vLLM version | text | The vLLM release the managed environment installs (imperium runtime vllm setup); empty is the one Imperium ... | user only |
+| `runtime.vllm.docker_image` | vLLM Docker image | text | The Docker image the managed environment pulls (imperium runtime vllm setup --docker); empty is the one Imp... | user only |
+| `runtime.vllm.wsl_distro` | vLLM WSL distribution | text | On Windows, the WSL2 distribution vLLM runs in (imperium runtime vllm setup --wsl); empty is WSL's default ... | user only |
+| `runtime.ncm.custom_path` | ncm-server | text (path) | The ncm-server you built (cargo build --release -p ncm-server --features cuda in Imperium-Models models/ncm... | user only |
+| `runtime.ncm.device` | NCM device | select | auto, cuda, cpu | user only |
+| `runtime.ncm.context` | NCM context per call | text | Most tokens one call to an NCM model may use: auto (the model's ceiling, capped to what fits) or a number o... | user only |
+| `runtime.ncm.extra_args` | Extra ncm-server arguments | list, one per line | Arguments added to every ncm-server. --host and --port are refused: it always listens on 127.0.0.1. | user only |
+
+Success criteria
+- Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
+
+Edge and error branches
+| Step | Condition (SRP) | Expected result and recovery |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Empty text/number | Sends null: default returns |
+| 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
+| 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |
+| 2 | Agent-settable key changed by an agent | Appears in Settings -> Changes by agents when logged (POL-04); the row updates on reload |
+| 5 | Browser preview | User-only keys fail with an error from the app bridge (S-01) |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
+
+Variants
+- Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
+
+What changed
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

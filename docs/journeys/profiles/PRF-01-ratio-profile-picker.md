@@ -1,0 +1,41 @@
+# PRF-01: The Ratio profile picker and the default profile
+
+Persona: advanced user who runs sessions on Ratio profiles (Consul, Emperor, others) instead of the native loop.
+Goal: pick the profile for one session, set the default profile for new sessions, and understand why a profile is not offered.
+Entry state: Ratio profiles on (`ratio.enabled` true), profiles listed by `harnesses.list`; fake daemon `fakeHarnesses` has Consul and Emperor runnable, Aedile, Apparitor and Quaestor not runnable.
+Preconditions: F-DEV. Settings -> Agents reachable.
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Open the picker | New session view -> select "Profile" | Options: "Native - Imperium's own agent loop, without a Ratio profile" plus each profile that can run a session, alphabetical; the user's default is described "Your default - ..." |
+| 2 | Pick for one session | Choose "Emperor" and start a session | Footer badge "Emperor profile" (tooltip "The Ratio profile this session runs, chosen when it was started. A new session can run another."); the setting is not changed |
+| 3 | Check it stuck | Open the next new session | Picker starts on the default again |
+| 4 | Set the default | Settings -> Agents -> row "Default profile" (key `harness.select`) -> choose "Consul" | Setting saved at once; next new session's picker starts on Consul; "reset" link appears |
+| 5 | Reset | Click "reset" (aria "Reset the default profile to native") | Back to Native; key removed |
+| 6 | Turn profiles off | Settings -> Agents -> toggle "Ratio profiles" off | New-session Profile select becomes inert with placeholder "Native" and the note "Off in your settings: Settings -> Agents -> Ratio profiles." with an "Open Settings" button that jumps to Agents |
+| 7 | Default that cannot run | Set `harness.select` to a package without a turn entry (config file) | Settings row lists it as "Cannot start a session: new sessions run native"; New session shows "Your default profile, <name>, cannot run a session; pick one." |
+| 8 | Keyboard pick | Focus Profile, arrows, Enter | Same as mouse; still shown after reopening the session |
+
+Success criteria
+- The session runs the picked profile; the default setting is unchanged by a per-session pick; the choice shows after reload; the Agents pane rows persist.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 1 | Daemon cannot list profiles | No picker is drawn (silent): suspected S-07 (no hint why) |
+| 1 | Loading | Select shows "Loading profiles..." and is inert |
+| 2 | Daemon refuses the profile (-32005, environment says off) | Create fails with the daemon message; draft kept |
+| 4 | Profile list not yet loaded | Row select disabled, placeholder "Loading..." or "Profiles unavailable" with the reason in the description |
+| 6 | Environment's `.imperium/config.toml` turns ratio off | Create-time refusal naming the environment |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 1 | Arrows/Enter/Esc | "Profile" combobox with value and option descriptions | muted descriptions 4.5:1 | returns to the select |
+| 6 | "Open Settings" button reachable after the inert select | The note is linked by aria-describedby | note text 4.5:1 | stays near the select |
+
+Variants
+- Dark and light screenshots of each picker state are written by `apps/desktop/e2e/profiles.spec.ts` to `test-results/profile-picker/`.
+- Width 560.
+
+What changed
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; the e2e J20 covers the pick-by-keyboard path.

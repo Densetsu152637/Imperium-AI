@@ -1,0 +1,52 @@
+# POL-02: Permission defaults, auto mode and the other Permissions settings
+
+Persona: user setting the default posture for all sessions and trying auto mode.
+Goal: set the default permission mode, auto-mode classifier and its fallbacks, redirect/read-only/accept-edits behaviours and subagent push policy, and see each in a session.
+Entry state: defaults; a usable model for the auto-mode classifier.
+Preconditions: F-DEV; desktop dev build (all these keys are user-only).
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Open | Settings -> Permissions, scroll below the rules editor | Rows from the table below (the daemon pane `permissions`) |
+| 2 | Default mode | Select "Permission mode" (options Ask, Default, Auto, Accept edits, Plan, Full) | A new session's footer "Permission mode" starts on the matching label (SES-05 names: Ask every time, Ask by rules, Auto, Accept edits, Plan only, Full access). Existing sessions keep theirs |
+| 3 | Auto mode | Choose "Auto"; set "Auto-mode classifier" (a model spec), "Auto-mode timeout (seconds)", "Auto-mode fallbacks before resting", "Auto-mode rest (seconds)" | New session on Auto: routine in-scope calls run; unsure ones ask. After the fallback count the mode rests (asks) for the rest time, with a notice in the session |
+| 4 | Read-only commands | Toggle "Read-only commands without asking" | With it off even `ls`/`git status` ask |
+| 5 | Redirect targets | Toggle "Allow rules may cover redirects" | With it on, an allowed command that redirects into a file is checked against file rules |
+| 6 | Accept-edits commands | Toggle "accept_edits runs file commands" | In Accept edits mode, commands like `mv`/`cp` run without asking when on |
+| 7 | Subagent pushes | Select "Subagent pushes" (deny, ask) | A subagent's git push is denied or asked |
+| 8 | Restart notice | After a change that needs it | Warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
+
+Success criteria
+- Setting values persist after restart (source badge empty, "reset" link present); new sessions behave per the chosen defaults; the effective mode appears in the session footer.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 3 | Classifier model missing/off | Session refuses Auto with a message or falls back to asking (record) |
+| 3 | Classifier times out | Falls back to asking; counts toward "fallbacks before resting" |
+| 2 | Environment narrows the mode | The stricter one wins; the daemon explains with the "overridden" notice |
+| 2 | Env var `IMPERIUM_PERMISSIONS__MODE` set | Badge "set by an environment variable"; edit shows the notice "...which wins." |
+| any | Browser preview | Save fails: S-01 |
+
+Settings in this journey
+| Key | Row label | Control | Values | Who may set |
+| --- | --- | --- | --- | --- |
+| `permissions.mode` | Permission mode | select | ask, default, auto, accept_edits, plan, full | user only |
+| `permissions.subagent_push` | Subagent pushes | select | deny, ask | user only |
+| `permissions.read_only_commands` | Read-only commands without asking | toggle | Off by default. On, commands that only read or print (ls, cat, head, tail, grep, find, wc, diff, stat, du, ... | user only |
+| `permissions.check_redirect_targets` | Allow rules may cover redirects | toggle | Off by default: any redirect to or from a file keeps an allow rule from matching the command. On, the comma... | user only |
+| `permissions.accept_edits_commands` | accept_edits runs file commands | toggle | Off by default. On, the accept_edits mode will also run mkdir, touch, mv, cp, rm, rmdir and sed -i inside t... | user only |
+| `permissions.auto.model` | Auto-mode classifier | text | The model that classifies calls in the auto permission mode: a model table id or <endpoint>:<model> spec of... | user only |
+| `permissions.auto.timeout_s` | Auto-mode timeout (seconds) | number | Seconds one classification may take, a local model's loading included; a late answer asks you. | user only |
+| `permissions.auto.max_fallbacks` | Auto-mode fallbacks before resting | number | Consecutive classifications that ended in an ask or an error after which the classifier rests and every cal... | user only |
+| `permissions.auto.cooldown_s` | Auto-mode rest (seconds) | number | Seconds the classifier rests after the fallbacks in a row above. | user only |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 2-7 | Rows follow the Settings row protocol (README SRP) | Each control named by its row label | as SRP | as SRP |
+
+Variants
+- As SRP (README): 560px, light/dark, 200% scale.
+
+What changed
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

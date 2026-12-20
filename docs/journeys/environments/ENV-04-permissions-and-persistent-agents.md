@@ -1,0 +1,44 @@
+# ENV-04: Environment permissions and persistent agents (with initiative)
+
+Persona: user who wants an always-available agent in a project that may suggest work on its own.
+Goal: add path grants and rules for one environment, create a persistent agent with narrowed tools, and set its initiative.
+Entry state: existing environment "Proj" saved with at least one folder; global permissions empty (POL-01).
+Preconditions: F-DEV; a usable model.
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Open permissions | Edit "Proj" -> "Permissions" | Text "Added to the global permissions in Settings -> Permissions; applied with Save. ..." then "Paths outside the folders" and "Rules" (same editor as POL-01) |
+| 2 | Grant a path | Click a preset (group "Presets", e.g. a package cache) or type in "Path to grant" and choose "Access for the new path": "Read-only" or "Read and write" | The path appears in "Granted paths" ("Access to <path>" select, "Remove <path>"); a preset not on this machine shows "(not found)" |
+| 3 | Add a rule | Rules: "Action" (Allow/Ask/Deny), "Tool" (run_command, write_file, edit_file, read_file, list_dir, web_fetch, *), "Pattern" (placeholder per tool, e.g. "command prefix, e.g. cargo test") | Rule line appears; "Remove rule <action tool pattern>" removes it; empty state "No rules: reads run, and writes, edits, and commands ask." |
+| 4 | Save | Save | Rules reach running sessions at their next tool call; paths reach sessions started afterwards |
+| 5 | Open Agents | "Agents" section | Intro "Persistent agents are always-available sessions that keep their conversation across days..." and an Add button (title "Add a persistent agent"); empty "No agents - Add one to get an always-available assistant for this environment." |
+| 6 | Create an agent | Add -> form: "Name" (placeholder Planner), "Role", permission scope ("All the environment allows" / "None" / "Only these"), switch "Local files only" (description "No web, browser, search, MCP, plugin or command tools; files stay inside this environment's folders and the agent's scratch folder."), "MCP servers" (placeholder github, slack), "Plugins" (placeholder docs, search) | Note "Permissions only narrow what this environment already allows"; Save the form with Ctrl+S (not the environment Save) |
+| 7 | Start working with it | Click the agent / Open | A persistent session opens; it keeps history across restarts |
+| 8 | Set initiative | In the agent's Initiative group: select "Mode" (off, suggest, act) | Applies immediately; "Review now" button (title "Ask the agent to review the environment now, without waiting for idle time") |
+| 9 | Handle a suggestion | Suggestion list "Suggestions from <agent>" -> Start or Dismiss | Start opens a session told what the suggestion says (tooltip "What the new session is told"); Dismiss moves it to "Handled suggestions"; "Work left" shows the digest |
+| 10 | Delete an agent | Delete icon -> "Delete? Its history is archived." -> Delete or Keep | Agent removed, its sessions archived |
+
+Success criteria
+- Rules and grants persist after reload; the agent shows in the list with its narrowed scope; initiative mode persists and respects the daemon's limits (SET `initiative.*`, CLI-03).
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 3 | Tool empty | Rule dropped on save (empty tool rows are filtered) |
+| 3 | Deny and allow conflict | Deny wins (text under the heading) |
+| 2 | Remote runtime | Grants are paths inside the runtime (hint changes, placeholder /home/me/.cargo) |
+| 5 | Environment not yet created | Add disabled, title "Create the environment first" |
+| 6 | Unsaved agent form while environment Save pressed | Environment Save held back |
+| 8 | `notifyInitiative` on | System notification for suggestions (SHL-02) |
+| 9 | Initiative limits reached | Notice naming the limit |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 3 | Selects and fields in order; Enter adds | "Action", "Tool", "Pattern" labelled | danger remove 4.5:1 | after removal focus moves to a neighbour |
+| 6 | Form fields labelled; Ctrl+S saves the form | "Name", "Role" etc. | n/a | first field |
+
+Variants
+- 560px; light/dark.
+
+What changed
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
