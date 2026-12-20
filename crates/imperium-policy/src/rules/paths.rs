@@ -16,6 +16,7 @@
 use crate::permissions::glob;
 
 use super::RuleKind;
+use super::resolved::resolved_spelling;
 
 /// The folders a path pattern is resolved against, all already normalised with
 /// [`normalise_path`].
@@ -121,17 +122,24 @@ impl PathPattern {
                 }
             }
         };
+        let covers = |pattern: &str| {
+            glob(pattern, path, fold)
+                || glob(&format!("{pattern}/**"), path, fold)
+                || pattern
+                    .strip_suffix("/**")
+                    .is_some_and(|folder| glob(folder, path, fold))
+        };
         candidates.iter().any(|pattern| {
             let pattern = if self.anchor == Anchor::Unc {
                 pattern.clone()
             } else {
                 pattern.replace("//", "/")
             };
-            glob(&pattern, path, fold)
-                || glob(&format!("{pattern}/**"), path, fold)
-                || pattern
-                    .strip_suffix("/**")
-                    .is_some_and(|folder| glob(folder, path, fold))
+            // A deny or ask rule also matches by the other spelling of its folder (a link, a
+            // short name); an allow rule only as written.
+            covers(&pattern)
+                || (kind != RuleKind::Allow
+                    && resolved_spelling(&pattern).is_some_and(|other| covers(&other)))
         })
     }
 
