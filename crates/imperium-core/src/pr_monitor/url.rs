@@ -101,12 +101,28 @@ pub(crate) fn origin_repo(folder: &Path) -> Option<String> {
 /// says the session can reach the repository: it binds nothing, and another session's binding
 /// of a repository does not make it this session's.
 pub(crate) fn check_repo(session: &Session, repo: &str) -> Result<(), String> {
-    checkout_dir(session, repo).map(|_| ())
+    checkout_dir(session, repo, None).map(|_| ())
+}
+
+/// [`check_repo`] on a blocking thread: the walk and the git calls it makes do not run on an
+/// async worker.
+pub(crate) async fn check_repo_blocking(
+    session: std::sync::Arc<Session>,
+    repo: String,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || check_repo(&session, &repo))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 /// The folder the session works on `repo` in: its own folder when that is a checkout of the
-/// repository, else a checkout of it under one of the session's folders.
-pub(crate) fn checkout_dir(session: &Session, repo: &str) -> Result<PathBuf, String> {
+/// repository, else a checkout of it under one of the session's folders (the one on `branch`
+/// when several are of the repository).
+pub(crate) fn checkout_dir(
+    session: &Session,
+    repo: &str,
+    branch: Option<&str>,
+) -> Result<PathBuf, String> {
     let workspace = session.workspace();
     let mut folders = workspace.folders_display();
     folders.push(workspace.root().display().to_string());
@@ -118,7 +134,7 @@ pub(crate) fn checkout_dir(session: &Session, repo: &str) -> Result<PathBuf, Str
     }
     let mut truncated = false;
     for folder in &folders {
-        let (hit, cut) = checkouts::checkout_of(Path::new(folder), repo, Limits::DEFAULT);
+        let (hit, cut) = checkouts::checkout_of(Path::new(folder), repo, branch, Limits::DEFAULT);
         if let Some(path) = hit {
             return Ok(path);
         }
@@ -134,10 +150,25 @@ pub(crate) fn checkout_dir(session: &Session, repo: &str) -> Result<PathBuf, Str
     ))
 }
 
-/// The folder to work `repo` in, as text: [`checkout_dir`], else the session's own folder.
-pub(crate) fn work_folder(session: &Session, repo: &str) -> String {
-    checkout_dir(session, repo).map_or_else(
-        |_| session.project_dir().to_string(),
-        |dir| dir.display().to_string(),
-    )
+/// [`checkout_dir`] as text, on a blocking thread. An error means the session has no checkout
+/// of the repository now, which is not owning it.
+pub(crate) async fn work_folder(
+    session: std::sync::Arc<Session>,
+    repo: String,
+    branch: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        checkout_dir(&session, &repo, branch.as_deref()).map(|dir| dir.display().to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// [`work_folder`] for the callers that are not async.
+pub(crate) fn work_folder_now(
+    session: &Session,
+    repo: &str,
+    branch: Option<&str>,
+) -> Result<String, String> {
+    checkout_dir(session, repo, branch).map(|dir| dir.display().to_string())
 }

@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How far and how wide a walk goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Limits {
     /// Folders below the session's folder that are entered (1 is its children).
     pub depth: usize,
@@ -134,18 +134,26 @@ fn skipped(name: &str) -> bool {
     name.starts_with('.') || SKIPPED.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, Arc<Found>>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Found>>>> = OnceLock::new();
+type Cache = Mutex<HashMap<(PathBuf, Limits), Arc<Found>>>;
+
+fn cache() -> &'static Cache {
+    static CACHE: OnceLock<Cache> = OnceLock::new();
     CACHE.get_or_init(Mutex::default)
 }
 
-/// The cached or fresh walk of `root`.
-pub(crate) fn found_under(root: &Path, limits: Limits) -> Result<Arc<Found>, String> {
+/// A walk that found nothing for a repository is trusted for this long, so a repository cloned
+/// moments ago is found by the next question after it.
+const MISS_FOR: Duration = Duration::from_secs(3);
+
+/// The cached walk of `root` when it is younger than `max_age`, else a fresh one. The cache is
+/// kept per `limits`.
+fn found_under(root: &Path, limits: Limits, max_age: Duration) -> Result<Arc<Found>, String> {
+    let key = (root.to_path_buf(), limits);
     if let Some(known) = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(root)
-        .filter(|known| known.at.elapsed() < CACHE_FOR)
+        .get(&key)
+        .filter(|known| known.at.elapsed() < max_age)
     {
         return Ok(Arc::clone(known));
     }
@@ -153,28 +161,59 @@ pub(crate) fn found_under(root: &Path, limits: Limits) -> Result<Arc<Found>, Str
     let mut cache = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Old answers of other folders go, so the cache cannot grow without bound.
+    // Old answers go, so the cache cannot grow without bound.
     cache.retain(|_, known| known.at.elapsed() < CACHE_FOR);
-    cache.insert(root.to_path_buf(), Arc::clone(&fresh));
+    cache.insert(key, Arc::clone(&fresh));
     Ok(fresh)
 }
 
-/// The first checkout under `root` whose `origin` is `repo`, with whether the walk was cut
-/// short (so the caller can say the repository may be deeper).
-pub(crate) fn checkout_of(root: &Path, repo: &str, limits: Limits) -> (Option<PathBuf>, bool) {
-    let Ok(found) = found_under(root, limits) else {
-        return (None, false);
-    };
-    let hit = found
-        .checkouts
-        .iter()
-        .find(|checkout| {
-            checkout
-                .repo()
-                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
-        })
-        .map(|checkout| checkout.path.clone());
-    (hit, found.truncated)
+/// The branch a checkout is on, when it is on one.
+fn branch_of(path: &Path) -> Option<String> {
+    let mut command = crate::safe_git::command(path);
+    command.args(["symbolic-ref", "--short", "-q", "HEAD"]);
+    let output = crate::safe_git::run(&mut command).ok()?;
+    let branch = crate::safe_git::text(&output);
+    (!branch.is_empty()).then_some(branch)
+}
+
+/// The checkout under `root` whose `origin` is `repo`, with whether the walk was cut short (so
+/// the caller can say the repository may be deeper). Among checkouts of one repository (a clone
+/// and its worktrees) the one on branch `prefer` wins, else the first by path. A cached walk
+/// that has no such checkout is walked again when it is more than [`MISS_FOR`] old.
+pub(crate) fn checkout_of(
+    root: &Path,
+    repo: &str,
+    prefer: Option<&str>,
+    limits: Limits,
+) -> (Option<PathBuf>, bool) {
+    for max_age in [CACHE_FOR, MISS_FOR] {
+        let Ok(found) = found_under(root, limits, max_age) else {
+            return (None, false);
+        };
+        let hits: Vec<&Checkout> = found
+            .checkouts
+            .iter()
+            .filter(|checkout| {
+                checkout
+                    .repo()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            })
+            .collect();
+        let chosen = prefer
+            .filter(|_| hits.len() > 1)
+            .and_then(|want| {
+                hits.iter()
+                    .find(|checkout| branch_of(&checkout.path).as_deref() == Some(want))
+            })
+            .or(hits.first());
+        if let Some(checkout) = chosen {
+            return (Some(checkout.path.clone()), found.truncated);
+        }
+        if found.at.elapsed() < MISS_FOR {
+            return (None, found.truncated);
+        }
+    }
+    (None, false)
 }
 
 #[cfg(test)]

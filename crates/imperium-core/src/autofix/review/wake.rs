@@ -82,7 +82,16 @@ pub(super) async fn wake(
     let owner_checkout = matches!(place, Place::Owner(_));
     let ran = match place {
         Place::Owner(session) => {
-            run_owner(&voice, &before, &work, brief.prompt, &brief.doing, &session).await
+            run_owner(
+                &voice,
+                &before,
+                &work,
+                brief.prompt,
+                &brief.doing,
+                &session,
+                &branch,
+            )
+            .await
         }
         Place::Replacement(why) => {
             let site = Site {
@@ -182,6 +191,21 @@ async fn start_merge(dir: &Path, repo: &str, base: &str) -> Result<(), (&'static
     }
 }
 
+/// The prompt, with the checkout named when the session's own folder is not it (a parent of
+/// several repositories): the turn runs in the session's folder and the daemon commits only in
+/// `dir`, so the session is told where its edits must go.
+pub(super) fn in_checkout(prompt: String, dir: &Path, session_folder: &str) -> String {
+    if dir == Path::new(session_folder) {
+        return prompt;
+    }
+    format!(
+        "Your working folder holds more than one repository. This pull request is the checkout at \
+         {}: make every change, and run every command, inside that folder only, and touch no \
+         other repository.\n\n{prompt}",
+        neutralise(&dir.display().to_string(), false)
+    )
+}
+
 /// Runs the wake as a turn of the owning session. `None` when the wake ended without work to
 /// commit; what happened has been reported (or, for a race, handed back).
 async fn run_owner(
@@ -191,11 +215,27 @@ async fn run_owner(
     prompt: String,
     doing: &str,
     session: &Arc<imperium_engine::Session>,
+    branch: &str,
 ) -> Option<Ran> {
     let (state, repo, number) = (voice.state, voice.repo, voice.number);
     let ledger = state.pr_monitor().ledger();
     let id = session.id().to_string();
-    let dir = PathBuf::from(crate::pr_monitor::work_folder(session, repo));
+    let dir = match crate::pr_monitor::work_folder(
+        Arc::clone(session),
+        repo.to_string(),
+        Some(branch.to_string()),
+    )
+    .await
+    {
+        Ok(dir) => PathBuf::from(dir),
+        Err(reason) => {
+            // The checkout is gone since the wake was chosen: nothing runs in the parent folder.
+            ledger.clear_raced(repo, number);
+            voice.say("failed", Some(id), reason);
+            return None;
+        }
+    };
+    let prompt = in_checkout(prompt, &dir, session.project_dir());
     let merge_base = work.merge_base();
     if let Some(base) = merge_base
         && let Err((status, text)) = start_merge(&dir, repo, base).await

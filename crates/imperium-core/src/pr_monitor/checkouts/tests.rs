@@ -51,10 +51,10 @@ fn a_parent_folder_yields_each_repository_under_it() {
         ["owner/r0", "owner/r1", "owner/r2", "owner/r3", "owner/r4"]
     );
     assert!(!found.truncated);
-    let (hit, _) = checkout_of(parent.path(), "OWNER/r3", Limits::DEFAULT);
+    let (hit, _) = checkout_of(parent.path(), "OWNER/r3", None, Limits::DEFAULT);
     assert_eq!(hit, Some(parent.path().join("r3")));
     assert_eq!(
-        checkout_of(parent.path(), "owner/none", Limits::DEFAULT).0,
+        checkout_of(parent.path(), "owner/none", None, Limits::DEFAULT).0,
         None
     );
 }
@@ -131,7 +131,7 @@ fn the_checkout_and_folder_counts_are_capped() {
     let found = walk(parent.path(), few).unwrap();
     assert_eq!(found.checkouts.len(), 3);
     assert!(found.truncated);
-    let (hit, cut) = checkout_of(parent.path(), "owner/r5", few);
+    let (hit, cut) = checkout_of(parent.path(), "owner/r5", None, few);
     assert_eq!(
         (hit, cut),
         (None, true),
@@ -153,4 +153,111 @@ fn a_checkout_is_not_a_parent_and_a_missing_folder_is_an_error() {
     repo(&own, "nested");
     assert!(walk(&own, Limits::DEFAULT).unwrap().checkouts.is_empty());
     assert!(walk(&parent.path().join("missing"), Limits::DEFAULT).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_is_not_walked() {
+    let outside = tempfile::tempdir().unwrap();
+    repo(outside.path(), "elsewhere");
+    let parent = tempfile::tempdir().unwrap();
+    repo(parent.path(), "own");
+    std::os::unix::fs::symlink(outside.path(), parent.path().join("link")).unwrap();
+    let found = walk(parent.path(), Limits::DEFAULT).unwrap();
+    assert_eq!(repos_of(&found), ["owner/own"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_linked_folder_is_not_walked() {
+    let outside = tempfile::tempdir().unwrap();
+    repo(outside.path(), "elsewhere");
+    let parent = tempfile::tempdir().unwrap();
+    repo(parent.path(), "own");
+    // A junction needs no privilege; skip the check where `mklink` is unavailable.
+    let made = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(parent.path().join("link"))
+        .arg(outside.path())
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if made {
+        let found = walk(parent.path(), Limits::DEFAULT).unwrap();
+        assert_eq!(repos_of(&found), ["owner/own"]);
+    }
+}
+
+#[test]
+fn among_checkouts_of_one_repository_the_one_on_the_branch_wins() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path();
+    let main = repo(root, "app");
+    git(
+        &main,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ],
+    );
+    let tree = root.join("app-feature");
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            &tree.display().to_string(),
+        ],
+    );
+    let on = |branch| checkout_of(root, "owner/app", branch, Limits::DEFAULT).0;
+    // No preference: the first by path.
+    assert_eq!(on(None), Some(main.clone()));
+    assert_eq!(on(Some("feature")), Some(tree));
+    // A branch no checkout is on falls back to the first.
+    assert_eq!(on(Some("nothing")), Some(main));
+}
+
+#[test]
+fn a_repository_cloned_after_a_walk_is_found_soon_and_limits_key_the_cache() {
+    let parent = tempfile::tempdir().unwrap();
+    repo(parent.path(), "first");
+    assert_eq!(
+        checkout_of(parent.path(), "owner/later", None, Limits::DEFAULT).0,
+        None
+    );
+    repo(parent.path(), "later");
+    std::thread::sleep(MISS_FOR + Duration::from_millis(200));
+    assert!(
+        checkout_of(parent.path(), "owner/later", None, Limits::DEFAULT)
+            .0
+            .is_some()
+    );
+    // Another limit is another answer: one checkout kept does not hide the others.
+    let one = Limits {
+        checkouts: 1,
+        ..Limits::DEFAULT
+    };
+    assert_eq!(
+        found_under(parent.path(), one, CACHE_FOR)
+            .unwrap()
+            .checkouts
+            .len(),
+        1
+    );
+    assert_eq!(
+        found_under(parent.path(), Limits::DEFAULT, CACHE_FOR)
+            .unwrap()
+            .checkouts
+            .len(),
+        2
+    );
 }
