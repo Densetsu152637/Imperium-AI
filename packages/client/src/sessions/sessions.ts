@@ -7,6 +7,7 @@ import type {
   EnvironmentInfo,
   ContextCategory,
   PauseCause,
+  PermissionDecision,
   PermissionRule,
   Plan,
   QueuedMessage,
@@ -29,6 +30,9 @@ export { taskTitle };
 
 export const ROOT = "root";
 
+/** What became of a permission request: the user's decision, or withdrawn by the agent. */
+export type PermissionOutcome = PermissionDecision | "withdrawn";
+
 /** A transcript entry; `event` is the index of the history event that started it, which
  * session search hits point at (see sessionSearch.ts). */
 export type Entry = EntryBody & { event?: number };
@@ -50,6 +54,12 @@ type EntryBody =
       /** The rule "Always allow" adds, when the daemon suggests one. */
       suggestedRule?: PermissionRule;
       answered: boolean;
+      /**
+       * How it was answered, when known: the user's decision in this window, `allow` once its
+       * tool started, or `withdrawn` (with `withdrawnReason`) when the agent took it back.
+       */
+      decision?: PermissionOutcome;
+      withdrawnReason?: string;
     }
   | { kind: "questions"; requestId: number; questions: Question[]; answered: boolean }
   | { kind: "task"; taskId: string; title: string; brief: string; model: string }
@@ -447,10 +457,21 @@ export function applyEvent(
   const { agent_id: agentId, event } = agentEvent;
   let entries = state.entries;
 
-  // A request is answered once its agent moves on to running or finishing a tool.
+  // A request is answered once its agent moves on to running or finishing a tool; a tool that
+  // starts was allowed, though not whether once or for the session.
   if (event.type === "tool_started" || event.type === "tool_finished") {
+    const started = event.type === "tool_started";
     entries = entries.map((entry) =>
-      entry.kind === "permission" && entry.agentId === agentId && !entry.answered ? { ...entry, answered: true } : entry,
+      entry.kind === "permission" && entry.agentId === agentId && !entry.answered
+        ? { ...entry, answered: true, ...(started && !entry.decision ? { decision: "allow" as const } : {}) }
+        : entry,
+    );
+  }
+  if (event.type === "permission_withdrawn") {
+    entries = entries.map((entry) =>
+      entry.kind === "permission" && entry.requestId === event.request_id && !entry.answered
+        ? { ...entry, answered: true, decision: "withdrawn" as const, withdrawnReason: event.reason }
+        : entry,
     );
   }
   if (event.type === "permission_requested") {
@@ -657,13 +678,30 @@ export function describeUse(breakdown: ContextBreakdown): string {
   return breakdown.contextWindow ? `${used} / ${formatTokens(breakdown.contextWindow)} tokens` : `${used} tokens`;
 }
 
-export function markAnswered(state: SessionState, requestId: number): SessionState {
+/** Marks a permission request answered, with the user's `decision` when this window made it. */
+export function markAnswered(state: SessionState, requestId: number, decision?: PermissionDecision): SessionState {
   return {
     ...state,
     entries: state.entries.map((entry) =>
-      entry.kind === "permission" && entry.requestId === requestId ? { ...entry, answered: true } : entry,
+      entry.kind === "permission" && entry.requestId === requestId ? { ...entry, answered: true, ...(decision ? { decision } : {}) } : entry,
     ),
   };
+}
+
+/** The words an answered permission request shows for its outcome ("Answered" when it is not known). */
+export function describeOutcome(entry: { decision?: PermissionOutcome; withdrawnReason?: string }): string {
+  switch (entry.decision) {
+    case "allow":
+      return "Allowed";
+    case "allow_for_session":
+      return "Allowed for this session";
+    case "deny":
+      return "Denied";
+    case "withdrawn":
+      return entry.withdrawnReason ? `Withdrawn: ${entry.withdrawnReason}` : "Withdrawn";
+    default:
+      return "Answered";
+  }
 }
 
 export function markQuestionsAnswered(state: SessionState, requestId: number): SessionState {

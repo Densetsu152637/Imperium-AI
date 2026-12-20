@@ -1,0 +1,115 @@
+// The shell's own states outside Settings (UX-REWORK/shell-1): panel bodies the keyboard can
+// scroll, the Local models list on a light theme, the window while Imperium Core is away, and a
+// plain browser preview, where the calls the daemon keeps for the desktop app say so in words.
+
+import { expectAccessible } from "./a11y.ts";
+import { FORBIDDEN, RpcFailure } from "./fake-daemon.ts";
+import { fakeLocalModels, localModel } from "./fake-data.ts";
+import { SETTINGS, expect, test } from "./fixtures.ts";
+import { messageBox, openApp, panel } from "./journeys/journey.ts";
+import { reduceTransparency } from "./transparency.ts";
+
+/** The app's own default arrangement: the side column stacks every panel. */
+const DEFAULT_LAYOUT = { environment: "env-demo", session: "s1" };
+
+/** What the daemon says to a call it keeps for the user's own process (imperium-core `rpc/access.rs`). */
+const REFUSAL = "only a process of your own on the local socket may list the worktrees, and this connection is not on it";
+
+test.describe("panel bodies", () => {
+  test.use({ store: { layout: DEFAULT_LAYOUT } });
+
+  test("a stacked panel that clips its content is a named Tab stop the keyboard scrolls", async ({ page }) => {
+    // Short enough that the side column's stacked panels cannot show all they hold.
+    await page.setViewportSize({ width: 1440, height: 640 });
+    await openApp(page);
+    const body = page.locator("#panel-body-agents");
+    await expect(body).toHaveAttribute("tabindex", "0");
+    await expect(page.getByRole("group", { name: "Agents", exact: true })).toBeVisible();
+    await body.focus();
+    await page.keyboard.press("End");
+    await expect.poll(() => body.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    await reduceTransparency(page);
+    await expectAccessible(page, "shell-scroll-stops");
+  });
+
+  test("a panel body that shows all it holds is not an extra Tab stop", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 2400 });
+    await openApp(page);
+    await expect(page.locator("#panel-body-agents")).not.toHaveAttribute("tabindex", /.*/);
+    await expect(panel(page, "Agents").getByText("Subagents appear here when the agent delegates work.")).toBeInViewport();
+  });
+});
+
+test.describe("light theme", () => {
+  test.use({ colorScheme: "light", viewport: { width: 1440, height: 900 }, store: { layout: DEFAULT_LAYOUT } });
+
+  test("a local model that is off says so in words and keeps readable contrast", async ({ page, daemon }) => {
+    const local = fakeLocalModels(daemon);
+    local.on = true;
+    local.runtimeInstalled = true;
+    local.models = [localModel("tiny-on", false), { ...localModel("tiny-off", false), own_enabled: false }];
+    await openApp(page);
+    await page.getByRole("banner").getByRole("button", { name: "Local models" }).click();
+    const models = page.getByRole("dialog", { name: "Models" });
+    const off = models.getByRole("row", { name: /^tiny-off / });
+    await expect(off.getByRole("cell").first()).toContainText("off (Switched off for this model");
+    // Not faded: the row is drawn at full opacity, its state carried by the word.
+    expect(await off.evaluate((row) => getComputedStyle(row).opacity)).toBe("1");
+    await reduceTransparency(page);
+    await expectAccessible(page, "shell-local-models-light");
+  });
+});
+
+test.describe("while Imperium Core is away", () => {
+  // A user who has not seen the first-use tips yet: none may show over the disconnected window.
+  test.use({ store: { layout: DEFAULT_LAYOUT, settings: { ...SETTINGS, tipsSeen: [] } } });
+
+  test("every empty place says why and where the next step is, and Retry reconnects", async ({ page, daemon }) => {
+    daemon.drop();
+    await page.goto("/");
+    const banner = page.getByRole("status").filter({ hasText: "is not connected" });
+    await expect(banner).toBeVisible();
+    await expect(page.getByText("Reconnect from the bar at the top of the window.").first()).toBeVisible();
+    // No picker waits for profiles a daemon that is not there cannot list.
+    await expect(page.getByText("Loading profiles…")).toHaveCount(0);
+    // No first-use tip points at a composer that cannot send.
+    await page.waitForTimeout(2_000);
+    await expect(page.getByRole("button", { name: /^Dismiss tip:/ })).toHaveCount(0);
+    await reduceTransparency(page);
+    await expectAccessible(page, "shell-disconnected");
+
+    daemon.resume();
+    await banner.getByRole("button", { name: "Retry" }).click();
+    await expect(page.getByRole("status").filter({ hasText: "is not connected" })).toHaveCount(0);
+    await expect(page.getByText("Reconnect from the bar at the top of the window.")).toHaveCount(0);
+  });
+});
+
+test.describe("in a plain browser preview", () => {
+  test.use({ tauri: false, store: { layout: DEFAULT_LAYOUT } });
+
+  test("a user call the daemon allows is made on the page's own connection", async ({ page, daemon }) => {
+    const live = daemon.live("s1");
+    await openApp(page);
+    const session = panel(page, "Session");
+    await messageBox(page).fill("Run the tests");
+    await session.getByRole("button", { name: "Send" }).click();
+    live.ask(1, "run_command", "npm test");
+    const request = session.getByRole("group", { name: "Permission request" }).filter({ hasText: "npm test" });
+    await request.getByRole("button", { name: "Deny" }).click();
+    await expect(request.getByText("Denied", { exact: true })).toBeVisible();
+    await expect.poll(() => [...live.decisions]).toEqual([[1, "deny"]]);
+    await expect(page.getByText(/reading 'invoke'/)).toHaveCount(0);
+  });
+
+  test("a call the daemon keeps for the desktop app says to open the app, never a raw error", async ({ page, daemon }) => {
+    daemon.on("worktrees.list", () => {
+      throw new RpcFailure(FORBIDDEN, REFUSAL);
+    });
+    await openApp(page);
+    const worktrees = panel(page, "Worktrees");
+    await expect(worktrees.getByRole("alert")).toContainText("Open the Imperium desktop app to do this");
+    await expect(worktrees).not.toContainText("only a process of your own");
+    await expect(page.getByText(/reading 'invoke'/)).toHaveCount(0);
+  });
+});

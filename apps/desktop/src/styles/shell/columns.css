@@ -272,6 +272,13 @@ button.icon-only.panel-tool .lucide {
   padding: var(--sp-1) var(--sp-2) var(--sp-2);
 }
 
+/* A body that clips its content is a Tab stop (layout/scrollStop.ts); its ring sits inside its
+   edge, where the body's own overflow cannot clip it. */
+.panel-body:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: calc(-2 * var(--px));
+}
+
 /* The session is the canvas: no header bar, edge to edge. Its title stays for screen readers. */
 .panel[data-panel="session"] {
   background: var(--bg);

@@ -63,16 +63,12 @@
   height: var(--icon-sm);
 }
 
-.models .table tr.unusable {
-  opacity: var(--opacity-disabled);
-}
-
-tr.model-hidden {
-  opacity: var(--opacity-disabled);
-}
-
-tr.model-hidden.unusable {
-  opacity: var(--opacity-faint);
+/* A model that is off, cannot run or is hidden reads in muted text, never faded: opacity takes its
+   text and badges below 4.5:1 on the light themes (docs/22: opacity never mutes text). Its state
+   is in words: the "off" badge, the problem line under it, the "Hidden" group it sits in. */
+.models .table tr.unusable > td,
+tr.model-hidden > td {
+  color: var(--text-muted);
 }
 
 .models .table td.model-id-cell,

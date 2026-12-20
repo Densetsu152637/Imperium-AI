@@ -82,7 +82,7 @@ export function useConnection(windowSinks: ConnectionSinks, setStatus: Dispatch<
       }
       current.current = client;
       // The app's own connection makes the user-only calls; it names this daemon on each one.
-      attachDaemon(target);
+      attachDaemon(target, client);
       if (connection) rememberDevConnection(connection);
       const sinks = latest.current;
       const restored = await loadDaemonState(client, sinks, known, live, listen(client, sinks, { known, announcedDownloads }, live, setStatus));
