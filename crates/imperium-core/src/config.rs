@@ -103,21 +103,10 @@ pub(crate) fn set(
 }
 
 /// `models.default` as it is stored: a model table id or a bare local model id becomes its
-/// `<endpoint>:<model>` spec, or is refused with the form that works.
+/// `<endpoint>:<model>` spec; a spec naming an unknown endpoint or local model is refused, with
+/// the form that works (the same check as `models.use`).
 fn qualify_default(state: &DaemonState, named: &str) -> Result<serde_json::Value, ErrorObject> {
-    let listing = state.local_models();
-    let rows: Vec<(String, String)> = listing
-        .models
-        .iter()
-        .map(|row| (row.runtime.to_string(), row.id.to_string()))
-        .collect();
-    let rows: Vec<(&str, &str)> = rows.iter().map(|(r, i)| (r.as_str(), i.as_str())).collect();
-    state
-        .settings()
-        .models
-        .qualify_default(named, Some(&rows))
-        .map(serde_json::Value::String)
-        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
+    crate::onboarding::spec_of(state, named).map(serde_json::Value::String)
 }
 
 /// What `config.set` reports for a local model's own setting: saved in the app file, in effect

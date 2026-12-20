@@ -855,3 +855,51 @@ async fn config_set_takes_a_local_models_own_setting() {
     .unwrap();
     assert_eq!(daemon.settings().launch_of("tiny").slots, 16);
 }
+
+/// `config.set models.default` stores a spec: a bare local id is qualified, a model-table id
+/// becomes its row's spec, and a typo is refused at set time with the form or the ids that work.
+#[tokio::test]
+async fn config_set_default_qualifies_a_bare_id_and_refuses_what_a_session_could_not_start() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut socket, daemon) = start_daemon(home.path()).await;
+    call(
+        &mut socket,
+        "config.set",
+        json!({"key": "models.local.enabled", "value": true}),
+    )
+    .await
+    .unwrap();
+    let mut set = async |value: &str| {
+        call(
+            &mut socket,
+            "config.set",
+            json!({"key": "models.default", "value": value}),
+        )
+        .await
+    };
+    set("tiny").await.unwrap();
+    assert_eq!(
+        daemon.settings().models.default.as_deref(),
+        Some("llamacpp:tiny")
+    );
+    set("coder").await.unwrap();
+    assert_eq!(
+        daemon.settings().models.default.as_deref(),
+        Some("cloud:coder-1")
+    );
+    set("llamacpp:tiny").await.unwrap();
+    for (value, expect) in [
+        ("llamacpp:Typo", "available: tiny"),
+        ("nope", "must be written as <endpoint>:<model>"),
+        ("ghost:model", "endpoint \"ghost\" is not configured"),
+    ] {
+        let refused = set(value).await.unwrap_err();
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains(expect), "{value}: {message}");
+    }
+    // Nothing was saved by the refusals.
+    assert_eq!(
+        daemon.settings().models.default.as_deref(),
+        Some("llamacpp:tiny")
+    );
+}
