@@ -969,10 +969,16 @@ mod tests {
         let text = report(false, true).render(1000);
         assert!(text.contains("(m, unfinished)"), "{text}");
         assert!(text.contains("resume_agent"), "{text}");
-        assert!(text.contains("Do not spawn_agent the same task again"), "{text}");
+        assert!(
+            text.contains("Do not spawn_agent the same task again"),
+            "{text}"
+        );
         assert!(!needs_escalation_unless_unfinished(&report(false, true)));
         let failed = report(false, false).render(1000);
-        assert!(failed.contains("failed") && !failed.contains("resume_agent"), "{failed}");
+        assert!(
+            failed.contains("failed") && !failed.contains("resume_agent"),
+            "{failed}"
+        );
     }
 
     /// An unfinished report is continued by the engine, never sent to a fresh agent.

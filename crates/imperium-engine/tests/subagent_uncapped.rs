@@ -39,9 +39,20 @@ fn call(n: usize, name: &str, arguments: &Value) -> String {
         "arguments": arguments.to_string()}}]}}]}))
 }
 
-/// The marker of a brief whose subagent's model call is never answered.
 /// Tool calls the scripted subagent makes before it answers.
 const CALLS: usize = 70;
+
+/// How the scripted subagent's model behaves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Reads a different file with each call, then answers.
+    Files,
+    /// Makes the same call again and again: the loop guard stops every turn it runs.
+    Repeats,
+    /// Reads two files, then its model call is refused (a hard failure); a fresh agent that
+    /// starts from an "earlier attempt" brief answers at once.
+    Crashes,
+}
 
 /// The names of the tools a request offers.
 fn offered(body: &Value) -> Vec<String> {
@@ -61,7 +72,7 @@ fn offered(body: &Value) -> Vec<String> {
 /// tools lack `spawn_agent`) reads a different file with each call until it has made `calls`,
 /// then answers `all done`: its own conversation, so each request holds every earlier result.
 /// Returns the URL and every request.
-async fn serve(spawn: Value, calls: usize) -> (String, Arc<Mutex<Vec<Value>>>) {
+async fn serve(spawn: Value, calls: usize, mode: Mode) -> (String, Arc<Mutex<Vec<Value>>>) {
     let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
     let seen = Arc::clone(&bodies);
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -78,6 +89,7 @@ async fn serve(spawn: Value, calls: usize) -> (String, Arc<Mutex<Vec<Value>>>) {
                 let last = messages.last().cloned().unwrap_or_default();
                 let content = last["content"].as_str().unwrap_or_default().to_owned();
                 let root = offered(&body).iter().any(|name| name == "spawn_agent");
+                let mut status = axum::http::StatusCode::OK;
                 let reply = if root && last["role"] == "user" {
                     call(n, "spawn_agent", &spawn)
                 } else if root && content.starts_with("started ") {
@@ -86,13 +98,25 @@ async fn serve(spawn: Value, calls: usize) -> (String, Arc<Mutex<Vec<Value>>>) {
                     stream(&json!({"choices": [{"delta": {"content": format!("root saw: {content}")}}]}))
                 } else {
                     let made = messages.iter().filter(|m| m["role"] == "tool").count();
-                    if made < calls {
+                    let fresh = messages.iter().any(|m| {
+                        m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.contains("An earlier attempt at this task"))
+                    });
+                    if mode == Mode::Repeats {
+                        call(n, "read_file", &json!({"path": "same.txt"}))
+                    } else if mode == Mode::Crashes && fresh {
+                        stream(&json!({"choices": [{"delta": {"content": "all done"}}]}))
+                    } else if mode == Mode::Crashes && made >= 2 {
+                        status = axum::http::StatusCode::BAD_REQUEST;
+                        json!({"error": {"message": "refused"}}).to_string()
+                    } else if made < calls {
                         call(n, "read_file", &json!({"path": format!("f{made}.txt")}))
                     } else {
                         stream(&json!({"choices": [{"delta": {"content": "all done"}}]}))
                     }
                 };
-                ([("content-type", "text/event-stream")], reply)
+                (status, [("content-type", "text/event-stream")], reply)
             }
         }),
     );
@@ -118,7 +142,6 @@ fn compile_one(name: &str, source: &str) -> Program {
     }
 }
 
-/// A worker whose `@task` entry reports the brief, the agent file it runs as and whether its
 /// A worker like Aedile: its loop's cap is `session.info().max_steps`.
 const LOOPER: &str = r#"meta { name: "looper", version: "0.1.0", description: "test worker: model.loop capped by session.info().max_steps" }
 
@@ -129,7 +152,8 @@ pub harness task(task: TaskInput) -> Report
   let conv = context.main()
   context.append_task(conv, task)
   let r = model.loop(conv, max_steps: session.info().max_steps)
-  { text: r.text, ok: not (r.stopped is max_steps) }
+  let limit = if r.stopped is max_steps { "\nNot done: stopped at the step limit." } else { "" }
+  { text: "{r.text}{limit}", ok: not (r.stopped is max_steps) }
 }
 "#;
 
@@ -209,6 +233,7 @@ fn canonical(dir: &Path) -> PathBuf {
     PathBuf::from(imperium_tools::plain_path(&dir.canonicalize().unwrap()))
 }
 
+#[allow(dead_code)]
 struct Run {
     session: Session,
     events: broadcast::Receiver<AgentEvent>,
@@ -233,11 +258,26 @@ struct Setup {
     max_steps: u32,
     /// Tool calls the subagent makes before it answers.
     calls: usize,
+    /// How the subagent's model behaves.
+    mode: Mode,
+    /// `routing.escalation_attempts`, with a stronger row to retry on when above 0.
+    escalations: u32,
 }
 
 /// Starts a session whose root delegates with `spawn`; `registry`: whether the session has
 /// one to resolve subagent harnesses.
 async fn start(spawn: Value, registry: bool, max_steps: u32, calls: usize) -> Run {
+    start_mode(spawn, registry, max_steps, calls, Mode::Files, 0).await
+}
+
+async fn start_mode(
+    spawn: Value,
+    registry: bool,
+    max_steps: u32,
+    calls: usize,
+    mode: Mode,
+    escalations: u32,
+) -> Run {
     start_with(
         spawn,
         Setup {
@@ -248,6 +288,8 @@ async fn start(spawn: Value, registry: bool, max_steps: u32, calls: usize) -> Ru
             send: true,
             max_steps,
             calls,
+            mode,
+            escalations,
         },
     )
     .await
@@ -261,7 +303,7 @@ async fn start_with(spawn: Value, setup: Setup) -> Run {
         None => (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()),
     };
     let root = canonical(dir.path());
-    let (url, bodies) = serve(spawn, setup.calls).await;
+    let (url, bodies) = serve(spawn, setup.calls, setup.mode).await;
     let permissions = Permissions::new(SharedRules::default(), SharedRules::default())
         .with_mode(PermissionMode::Default);
     let workspace = Workspace::new(&root).unwrap().with_permissions(permissions);
@@ -274,25 +316,29 @@ async fn start_with(spawn: Value, setup: Setup) -> Run {
             .collect(),
     );
     let resolver = Arc::new(Registry::default());
+    let session_model = ResolvedModel {
+        spec: "fake:m".into(),
+        endpoint: Endpoint {
+            base_url: url,
+            api_key: None,
+        },
+        model: "m".into(),
+        pricing: None,
+        local: false,
+        context_window: None,
+        kind: "openai".into(),
+        reasoning: None,
+    };
     let session = Session::spawn_with(
         SessionConfig {
             id: "s".into(),
             workspace,
-            model: Some(ResolvedModel {
-                spec: "fake:m".into(),
-                endpoint: Endpoint {
-                    base_url: url,
-                    api_key: None,
-                },
-                model: "m".into(),
-                pricing: None,
-                local: false,
-                context_window: None,
-                kind: "openai".into(),
-                reasoning: None,
-            }),
-            catalog: Vec::new(),
-            routing: imperium_config::RoutingSettings::default(),
+            model: Some(session_model.clone()),
+            catalog: catalog(&session_model, setup.escalations),
+            routing: imperium_config::RoutingSettings {
+                escalation_attempts: setup.escalations,
+                ..Default::default()
+            },
             clients: Default::default(),
             local: None,
             tools: Vec::new(),
@@ -344,6 +390,30 @@ async fn start_with(spawn: Value, setup: Setup) -> Run {
     }
 }
 
+/// The model table: with escalation on, a standard row (the session's model) and a stronger one
+/// at the same endpoint to retry on; empty otherwise, so nothing can be routed away.
+fn catalog(session: &ResolvedModel, escalations: u32) -> Vec<imperium_engine::CatalogModel> {
+    if escalations == 0 {
+        return Vec::new();
+    }
+    let row = |id: &str, tier, spec: &str| imperium_engine::CatalogModel {
+        id: id.into(),
+        model: ResolvedModel {
+            spec: spec.into(),
+            ..session.clone()
+        },
+        tier,
+        location: imperium_config::Location::Cloud,
+        tags: Vec::new(),
+        named_only: false,
+        cpu_lane: false,
+    };
+    vec![
+        row("std", imperium_config::Tier::Standard, "fake:m"),
+        row("big", imperium_config::Tier::Strong, "fake:strong"),
+    ]
+}
+
 /// What the run showed.
 struct Outcome {
     spawned: usize,
@@ -351,6 +421,9 @@ struct Outcome {
     subagent_requests: usize,
     last_subagent_tool_results: usize,
     earlier_attempt_briefs: usize,
+    /// A fresh agent's brief told it what the first one had done.
+    digest_in_brief: bool,
+    notices: Vec<String>,
     root_ok: Option<bool>,
     root_text: String,
 }
@@ -362,6 +435,8 @@ async fn observe(mut run: Run) -> Outcome {
         subagent_requests: 0,
         last_subagent_tool_results: 0,
         earlier_attempt_briefs: 0,
+        digest_in_brief: false,
+        notices: Vec::new(),
         root_ok: None,
         root_text: String::new(),
     };
@@ -376,7 +451,13 @@ async fn observe(mut run: Run) -> Outcome {
         };
         match event.event {
             SessionEvent::TaskSpawned { .. } => out.spawned += 1,
-            SessionEvent::TaskFinished { task_id, ok, report, .. } => {
+            SessionEvent::Notice { message } => out.notices.push(message),
+            SessionEvent::TaskFinished {
+                task_id,
+                ok,
+                report,
+                ..
+            } => {
                 out.finished.push((task_id, ok, report));
             }
             SessionEvent::TurnCompleted { .. } if event.agent_id == ROOT_AGENT => {
@@ -405,6 +486,13 @@ async fn observe(mut run: Run) -> Outcome {
         }) {
             out.earlier_attempt_briefs += 1;
         }
+        if messages.iter().any(|m| {
+            m["content"].as_str().is_some_and(|c| {
+                c.contains("What it had done before it stopped") && c.contains("called read_file")
+            })
+        }) {
+            out.digest_in_brief = true;
+        }
     }
     out.root_text = lock(&run.bodies)
         .iter()
@@ -428,7 +516,11 @@ async fn a_native_subagent_runs_past_the_old_cap_in_one_session() {
     assert_eq!(out.spawned, 1, "one subagent, no duplicate");
     assert_eq!(out.finished.len(), 1, "{:?}", out.finished);
     assert!(out.finished[0].1, "{:?}", out.finished);
-    assert_eq!(out.subagent_requests, CALLS + 1, "one conversation of 71 calls");
+    assert_eq!(
+        out.subagent_requests,
+        CALLS + 1,
+        "one conversation of 71 calls"
+    );
     assert_eq!(out.last_subagent_tool_results, CALLS);
     assert_eq!(out.earlier_attempt_briefs, 0);
     assert!(out.root_text.contains("all done"), "{}", out.root_text);
@@ -451,7 +543,11 @@ async fn a_harness_subagent_runs_past_the_old_cap_when_max_steps_is_zero() {
         assert_eq!(out.spawned, 1, "{harness}");
         assert!(out.finished[0].1, "{harness}: {:?}", out.finished);
         assert_eq!(out.last_subagent_tool_results, CALLS, "{harness}");
-        assert!(out.root_text.contains("all done"), "{harness}: {}", out.root_text);
+        assert!(
+            out.root_text.contains("all done"),
+            "{harness}: {}",
+            out.root_text
+        );
     }
 }
 
@@ -472,5 +568,88 @@ async fn an_unfinished_subagent_is_continued_not_restarted() {
     let (_, ok, report) = out.finished.last().unwrap();
     assert!(ok, "{:?}", out.finished);
     assert!(report.contains("all done"), "{report}");
+    assert!(out.root_text.contains("all done"), "{}", out.root_text);
+}
+
+/// An Aedile-style profile that stops at a cap the user set (its `model.loop` ends with
+/// `ok: false`) is reported `unfinished`, never plain `failed`: the parent reads that it is
+/// resumable and does not spawn the same task again. (The root also makes three calls here,
+/// so the cap of 3 leaves it exactly enough.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capped_profile_is_reported_unfinished_not_failed() {
+    let run = start(
+        json!({"brief": "read seven files", "harness": "user:looper"}),
+        true,
+        3,
+        7,
+    )
+    .await;
+    let out = observe(run).await;
+    assert_eq!(out.root_ok, Some(true));
+    assert_eq!(out.spawned, 1);
+    let (_, ok, _) = out.finished.last().unwrap();
+    assert!(!ok, "{:?}", out.finished);
+    assert!(out.root_text.contains("unfinished"), "{}", out.root_text);
+    assert!(!out.root_text.contains(", failed)"), "{}", out.root_text);
+    assert!(out.root_text.contains("resume_agent"), "{}", out.root_text);
+}
+
+/// A subagent the loop guard keeps stopping is continued a bounded number of times, then reported
+/// `unfinished` to its parent: still one spawn, no fresh agent (escalation is on and a stronger
+/// row exists, so a replacement was possible), and the report says to resume it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subagent_the_loop_guard_keeps_stopping_is_reported_unfinished_not_replaced() {
+    let run = start_mode(
+        json!({"brief": "read the same file", "model": "std"}),
+        false,
+        0,
+        0,
+        Mode::Repeats,
+        2,
+    )
+    .await;
+    let out = observe(run).await;
+    assert_eq!(out.root_ok, Some(true));
+    assert_eq!(out.spawned, 1, "no fresh agent for the same task");
+    assert_eq!(out.earlier_attempt_briefs, 0);
+    let (_, ok, _) = out.finished.last().unwrap();
+    assert!(!ok, "{:?}", out.finished);
+    // The first run and at most three continuations, each ended by the loop guard's second
+    // detection (a dozen calls at most), then the parent is told.
+    assert!(
+        (4..=60).contains(&out.subagent_requests),
+        "bounded: {} requests",
+        out.subagent_requests
+    );
+    assert!(out.root_text.contains("unfinished"), "{}", out.root_text);
+    assert!(out.root_text.contains("resume_agent"), "{}", out.root_text);
+    assert!(out.root_text.contains("loop detected"), "{}", out.root_text);
+}
+
+/// A hard failure (the model call is refused) may start a fresh agent when escalation is on, and
+/// its brief carries what the first one had done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hard_failure_starts_a_fresh_agent_that_is_told_what_was_done() {
+    let run = start_mode(
+        json!({"brief": "read two files", "model": "std"}),
+        false,
+        0,
+        5,
+        Mode::Crashes,
+        1,
+    )
+    .await;
+    let out = observe(run).await;
+    assert_eq!(out.root_ok, Some(true));
+    assert!(
+        out.earlier_attempt_briefs >= 1,
+        "a fresh agent was started: {:?} {:?}",
+        out.notices,
+        out.finished
+    );
+    assert!(
+        out.digest_in_brief,
+        "its brief held the digest of the first agent's calls"
+    );
     assert!(out.root_text.contains("all done"), "{}", out.root_text);
 }
