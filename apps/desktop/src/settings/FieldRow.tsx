@@ -23,8 +23,8 @@ export function FieldRow({
   const { control } = field;
   const changed = value !== DEFAULT_SETTINGS[field.key];
   const badge = changed ? (
-    <button className="ghost reset-link" onClick={() => onChange(field.key, DEFAULT_SETTINGS[field.key])} title="Back to the default">
-      reset
+    <button className="ghost reset-link" onClick={() => onChange(field.key, DEFAULT_SETTINGS[field.key])} aria-label={`Reset ${field.label} to its default`}>
+      Reset
     </button>
   ) : null;
   return (

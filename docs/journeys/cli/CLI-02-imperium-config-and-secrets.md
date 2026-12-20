@@ -17,7 +17,7 @@ Steps
 | 7 | Environment override | `IMPERIUM_DAEMON__PORT=9999 imperium config explain daemon.port` | Shows source environment; set value in the file still shown as overridden |
 | 8 | Agent changes | `imperium config changes`, `imperium config undo <id>` | Same list as Settings -> Changes by agents (POL-04) |
 | 9 | Secrets | `imperium secret set openrouter` (value from stdin or a no-echo prompt), `imperium secret delete openrouter` | Stored in the keychain (or the encrypted file on Linux without Secret Service); never printed; name rules: 1-64 of lowercase letters, digits, `.`, `_`, `-` |
-| 10 | Cross-check | Open Settings and find the same keys | Values and "reset"/source badges match the CLI |
+| 10 | Cross-check | Open Settings and find the same keys | Values and "Reset"/source badges match the CLI; Settings no longer prints the key, so match by label or search by key |
 
 Success criteria
 
@@ -42,3 +42,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Light coverage by design.
+- 2026-12-20 UX-REWORK/settings-1: step 10: the Settings rows no longer show the key (S-20).

@@ -1,0 +1,229 @@
+// The Settings window's rework (UX-REWORK/settings-1): unsaved drafts survive a change of pane and
+// are asked about before Settings closes (S-06); one set of permission-mode names (S-18); Reset app
+// settings asks and can be undone (S-08); rows that need a restart say so (F-03); the long panes
+// have sub-headings and no raw keys (S-19, S-20); and the panes pass axe in the light theme (F-05).
+// Screenshots go to test-results/settings/<browser>-<state>.png.
+
+import { join } from "node:path";
+
+import type { Locator, Page } from "@playwright/test";
+
+import type { BudgetsResult, ConfigEntry, PermissionsResult, PermissionSet } from "@imperium/protocol";
+
+import { expectAccessible } from "./a11y.ts";
+import { expect, test } from "./fixtures.ts";
+import { choose, openApp } from "./journeys/journey.ts";
+
+test.use({ viewport: { width: 1440, height: 900 }, store: { layout: { environment: "env-demo", session: "s1" } } });
+
+const entry = (key: string, label: string, kind: ConfigEntry["kind"], value: unknown, fallback: unknown, extra: Partial<ConfigEntry> = {}): ConfigEntry => ({
+  key,
+  section: key.split(".")[0],
+  label,
+  description: `What ${label.toLowerCase()} does.`,
+  kind,
+  options: [],
+  default: fallback,
+  value,
+  source: value === fallback ? "default" : "user",
+  restart: false,
+  ...extra,
+});
+
+/** A few keys of the Agents and Permissions panes, as `config.describe` lists them. */
+const ENTRIES: ConfigEntry[] = [
+  entry("agents.max_steps", "Steps per turn", "integer", 0, 0, { restart: true }),
+  entry("agents.loop_detection", "Loop detection", "bool", true, true),
+  entry("context.auto_compact_at", "Compact at", "number", 0.8, 0.8),
+  entry("harness.hints", "Ambiguity hints", "bool", true, true, { restart: true }),
+  entry("escalation.threshold", "Escalation threshold", "integer", 3, 3),
+  entry("permissions.mode", "Permission mode", "enum", "default", "default", { options: ["ask", "default", "auto", "accept_edits", "plan", "full"] }),
+  entry("permissions.accept_edits_commands", "accept_edits runs file commands", "bool", false, false),
+];
+
+async function openSettings(page: Page): Promise<Locator> {
+  await openApp(page);
+  await page.getByRole("banner").getByRole("button", { name: "Settings" }).click();
+  return page.getByRole("dialog", { name: "Settings" });
+}
+
+const nav = (settings: Locator) => settings.getByRole("navigation", { name: "Settings sections" });
+/** A sidebar entry by its exact name (Agents is not Changes by agents). */
+const pane = (settings: Locator, name: string) => nav(settings).getByRole("button", { name, exact: true });
+
+async function shot(page: Page, browser: string, state: string): Promise<void> {
+  // A change of pane cross-fades (viewTransition): wait for it, or the picture is the old pane.
+  await expect
+    .poll(() => page.evaluate(() => document.getAnimations().filter((animation) => String((animation.effect as KeyframeEffect | null)?.pseudoElement ?? "").startsWith("::view-transition")).length))
+    .toBe(0);
+  await page.screenshot({ path: join("test-results", "settings", `${browser}-${state}.png`) });
+}
+
+/** Answers `permissions.get` and `permissions.set` like the daemon, keeping what was saved. */
+function fakePermissions(daemon: { on: (method: string, handler: (params: unknown) => unknown) => unknown }) {
+  let saved: PermissionSet = { grants: [], rules: [] };
+  daemon.on("permissions.get", (): PermissionsResult => ({ global: saved, presets: [] }));
+  daemon.on("permissions.set", (params): PermissionsResult => {
+    saved = params as PermissionSet;
+    return { global: saved, presets: [] };
+  });
+}
+
+test("an added path survives a change of pane, and closing asks: keep editing, then save and close", async ({ page, daemon, browserName }) => {
+  fakePermissions(daemon);
+  const settings = await openSettings(page);
+  await nav(settings).getByRole("button", { name: "Permissions" }).click();
+  await settings.getByRole("textbox", { name: "Path to grant" }).fill("/work/shared");
+  await settings.getByRole("button", { name: "Add path" }).click();
+  await expect(settings.getByRole("list", { name: "Granted paths" })).toContainText("/work/shared");
+
+  // Another pane and back: the draft is still there, and the sidebar marks the pane.
+  await nav(settings).getByRole("button", { name: "Budgets" }).click();
+  await expect(nav(settings).getByRole("button", { name: /Permissions/ })).toContainText("Unsaved");
+  await nav(settings).getByRole("button", { name: /Permissions/ }).click();
+  await expect(settings.getByRole("list", { name: "Granted paths" })).toContainText("/work/shared");
+  await expect(settings.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
+
+  // Esc asks instead of closing; Keep editing (which has focus) leaves everything as it was.
+  await page.keyboard.press("Escape");
+  const question = settings.getByRole("alertdialog", { name: "Save changes?" });
+  await expect(question).toContainText("Permissions has changes that are not saved.");
+  await expect(question.getByRole("button", { name: "Keep editing" })).toBeFocused();
+  await shot(page, browserName, "unsaved-question");
+  await expectAccessible(page, "settings: unsaved question");
+  await question.getByRole("button", { name: "Keep editing" }).click();
+  await expect(question).toHaveCount(0);
+  await expect(settings).toBeVisible();
+
+  // Esc while asking keeps editing too.
+  await page.keyboard.press("Escape");
+  await expect(question).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(question).toHaveCount(0);
+  await expect(settings).toBeVisible();
+
+  // Save and close saves the draft through the app's own connection, then closes.
+  await settings.getByRole("button", { name: "Close settings" }).click();
+  await question.getByRole("button", { name: "Save and close" }).click();
+  await expect(settings).toHaveCount(0);
+  const sets = daemon.called<PermissionSet>("permissions.set");
+  expect(sets.map((call) => call.grants.map((grant) => grant.path))).toEqual([["/work/shared"]]);
+});
+
+test("Discard closes without saving, and a clean Settings closes on Esc at once", async ({ page, daemon }) => {
+  fakePermissions(daemon);
+  const settings = await openSettings(page);
+  await nav(settings).getByRole("button", { name: "Permissions" }).click();
+  await settings.getByRole("textbox", { name: "Path to grant" }).fill("/work/shared");
+  await settings.getByRole("button", { name: "Add path" }).click();
+  await expect(pane(settings, "Permissions Unsaved")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await settings.getByRole("alertdialog", { name: "Save changes?" }).getByRole("button", { name: "Discard" }).click();
+  await expect(settings).toHaveCount(0);
+  expect(daemon.called("permissions.set")).toEqual([]);
+
+  // Opened again: nothing unsaved, so Esc closes without a question.
+  await page.getByRole("banner").getByRole("button", { name: "Settings" }).click();
+  await expect(settings).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(settings).toHaveCount(0);
+});
+
+test("a budget edit survives a change of pane and is named in the question", async ({ page, daemon }) => {
+  daemon.on(
+    "budgets.set",
+    (params): BudgetsResult => ({ settings: params as BudgetsResult["settings"], status: [] }),
+  );
+  const settings = await openSettings(page);
+  await nav(settings).getByRole("button", { name: "Budgets" }).click();
+  await settings.getByRole("spinbutton", { name: "Month resets on day" }).fill("15");
+  await pane(settings, "Appearance").click();
+  await nav(settings).getByRole("button", { name: /Budgets/ }).click();
+  await expect(settings.getByRole("spinbutton", { name: "Month resets on day" })).toHaveValue("15");
+  await page.keyboard.press("Escape");
+  await expect(settings.getByRole("alertdialog", { name: "Save changes?" })).toContainText("Budgets has changes that are not saved.");
+});
+
+test("the permission mode has the footer's names and descriptions, and a no-op switch is not offered", async ({ page, daemon, browserName }) => {
+  daemon.config = ENTRIES;
+  const settings = await openSettings(page);
+  await nav(settings).getByRole("button", { name: "Permissions" }).click();
+  const mode = settings.getByRole("combobox", { name: "Permission mode" });
+  await expect(mode).toHaveText("Ask by rules");
+  await mode.click();
+  const list = page.getByRole("listbox", { name: "Permission mode" });
+  const options = list.getByRole("option");
+  const expected = ["Plan only", "Ask every time", "Ask by rules", "Auto", "Accept edits", "Full access"];
+  await expect(options).toHaveCount(expected.length);
+  for (const [index, name] of expected.entries()) await expect(options.nth(index)).toContainText(name);
+  await expect(list.getByRole("option", { name: /Ask by rules/ })).toContainText("Writes and commands ask unless a rule allows them");
+  await expect(list.getByRole("option", { name: /^ask$/ })).toHaveCount(0);
+  await shot(page, browserName, "permission-mode");
+  await page.keyboard.press("Escape");
+  await expect(settings.getByText("accept_edits runs file commands")).toHaveCount(0);
+});
+
+test("Agents is grouped under sub-headings, shows no raw keys, and marks rows that need a restart", async ({ page, daemon, browserName }) => {
+  daemon.config = ENTRIES;
+  daemon.on("config.set", (params) => {
+    const { key, value } = params as { key: string; value: unknown };
+    const changed = ENTRIES.find((row) => row.key === key);
+    return { entry: { ...changed, value, source: "user" }, restart: changed?.restart ?? false, overridden: false };
+  });
+  const settings = await openSettings(page);
+  await pane(settings, "Agents").click();
+  for (const heading of ["Agent loop", "Context", "Small-model aids", "Escalation"]) {
+    await expect(settings.getByRole("heading", { name: heading, level: 3 })).toBeVisible();
+  }
+  await expect(settings.getByText("(agents.max_steps)")).toHaveCount(0);
+  const loop = settings.getByRole("region", { name: "Agent loop" });
+  await expect(loop.getByText("Needs restart")).toHaveCount(1);
+  await shot(page, browserName, "agents-grouped");
+
+  await settings.getByRole("spinbutton", { name: "Steps per turn" }).fill("40");
+  await settings.getByRole("spinbutton", { name: "Steps per turn" }).press("Enter");
+  await expect(settings.getByText("Restart to apply")).toBeVisible();
+  // In a browser this app does not run imperium-core: no Restart now, and the way is named.
+  await expect(settings.getByText(/Restart it from the desktop app or where it runs/)).toBeVisible();
+});
+
+test("Reset app settings asks first, and Undo brings the settings back", async ({ page, browserName }) => {
+  const settings = await openSettings(page);
+  await nav(settings).getByRole("button", { name: "Appearance" }).click();
+  await choose(page, settings, "Density", "Compact");
+  await nav(settings).getByRole("button", { name: "Data and storage" }).click();
+  await settings.getByRole("button", { name: "Reset…" }).click();
+
+  // The question names what changes; Cancel leaves it alone.
+  const question = page.getByRole("alertdialog", { name: "Reset app settings?" });
+  await expect(question).toContainText("Density");
+  await shot(page, browserName, "reset-question");
+  await question.getByRole("button", { name: "Cancel" }).click();
+  await expect(question).toHaveCount(0);
+  await expect(settings).toBeVisible();
+  await expect(settings.getByRole("button", { name: "Reset…" })).toBeEnabled();
+
+  await settings.getByRole("button", { name: "Reset…" }).click();
+  await question.getByRole("button", { name: "Reset app settings" }).click();
+  await expect(settings.getByText("App settings reset to their defaults.")).toBeVisible();
+  await expect(settings.getByRole("button", { name: "Reset…" })).toBeDisabled();
+  await settings.getByRole("button", { name: "Undo" }).click();
+  await nav(settings).getByRole("button", { name: "Appearance" }).click();
+  await expect(settings.getByRole("combobox", { name: "Density" })).toHaveText("Compact");
+});
+
+test.describe("light theme", () => {
+  test.use({ colorScheme: "light" });
+
+  test("the reworked panes pass axe", async ({ page, daemon, browserName }) => {
+    daemon.config = ENTRIES;
+    const settings = await openSettings(page);
+    for (const name of ["Agents", "Permissions", "Budgets", "Data and storage"]) {
+      await pane(settings, name).click();
+      await expect(settings.getByRole("heading", { name, level: 2 })).toBeVisible();
+      await expectAccessible(page, `settings light: ${name}`);
+    }
+    await pane(settings, "Agents").click();
+    await shot(page, browserName, "agents-light");
+  });
+});

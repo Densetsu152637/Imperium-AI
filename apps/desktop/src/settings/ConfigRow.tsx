@@ -6,6 +6,7 @@ import { Badge } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
 import { Switch as Toggle } from "../components/Switch";
+import { enumOptions, optionLabel } from "./configOptions";
 
 const SOURCE_LABEL: Record<ConfigEntry["source"], string> = {
   default: "",
@@ -15,7 +16,7 @@ const SOURCE_LABEL: Record<ConfigEntry["source"], string> = {
   env: "set by an environment variable",
 };
 
-/** One daemon setting; text fields save when they lose focus or on Enter. */
+/** One daemon setting; text fields save when they lose focus, on Enter, or when Esc closes Settings. */
 export function ConfigRow({ entry, disabled, onSet }: { entry: ConfigEntry; disabled: boolean; onSet: (key: string, value: unknown) => void }) {
   const text = (value: unknown) =>
     Array.isArray(value) ? value.join("\n") : value === null || value === undefined ? "" : String(value);
@@ -50,15 +51,19 @@ export function ConfigRow({ entry, disabled, onSet }: { entry: ConfigEntry; disa
   const overridden = SOURCE_LABEL[entry.source];
   const badge = (
     <>
+      {entry.restart && <Badge>Needs restart</Badge>}
       {overridden && <Badge>{overridden}</Badge>}
       {entry.source === "user" && (
-        <button className="ghost reset-link" onClick={() => onSet(entry.key, null)} title="Remove from your config file">
-          reset
+        <button className="ghost reset-link" onClick={() => onSet(entry.key, null)} aria-label={`Reset ${entry.label} to its default`}>
+          Reset
         </button>
       )}
     </>
   );
-  const description = `${entry.description} (${entry.key})`;
+  // A draft typed and left with Esc (which closes Settings) is saved, as leaving the field would.
+  const commitOnEscape = (event: { key: string }) => {
+    if (event.key === "Escape") commit();
+  };
 
   let control: ReactNode;
   if (entry.kind === "bool") {
@@ -67,14 +72,10 @@ export function ConfigRow({ entry, disabled, onSet }: { entry: ConfigEntry; disa
     control = (
       <Select
         value={text(entry.value)}
-        options={entry.options.map((option) => ({
-          value: option,
-          label: humanize(option),
-          description: option === text(entry.default) ? "Default" : undefined,
-        }))}
+        options={enumOptions(entry)}
         onChange={(next) => onSet(entry.key, next)}
         disabled={disabled}
-        placeholder="—"
+        placeholder={entry.default === null || entry.default === undefined ? "Not set" : `Default: ${optionLabel(entry.key, text(entry.default))}`}
         aria-label={entry.label}
       />
     );
@@ -87,6 +88,7 @@ export function ConfigRow({ entry, disabled, onSet }: { entry: ConfigEntry; disa
         placeholder="One per line"
         onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
+        onKeyDown={commitOnEscape}
         disabled={disabled}
         aria-label={entry.label}
       />
@@ -98,25 +100,21 @@ export function ConfigRow({ entry, disabled, onSet }: { entry: ConfigEntry; disa
         type={entry.kind === "integer" || entry.kind === "number" ? "number" : "text"}
         spellCheck={false}
         value={draft}
-        placeholder={text(entry.default) || (entry.kind === "secret_ref" ? "secret name" : "not set")}
+        placeholder={text(entry.default) ? `Default: ${text(entry.default)}` : entry.kind === "secret_ref" ? "Secret name" : "Not set"}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={commit}
-        onKeyDown={(event) => event.key === "Enter" && (event.target as HTMLInputElement).blur()}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") (event.target as HTMLInputElement).blur();
+          commitOnEscape(event);
+        }}
         disabled={disabled}
         aria-label={entry.label}
       />
     );
   }
   return (
-    <Row label={entry.label} description={description} badge={badge}>
+    <Row label={entry.label} description={entry.description} badge={badge}>
       {control}
     </Row>
   );
-}
-
-/** `wait_for_reset` → "Wait for reset"; values with dots or digits (q8_0, cuda12) stay as they are. */
-function humanize(option: string): string {
-  if (/[0-9.]/.test(option) || option.length <= 3) return option;
-  const words = option.replace(/[_-]+/g, " ");
-  return words.charAt(0).toUpperCase() + words.slice(1);
 }
