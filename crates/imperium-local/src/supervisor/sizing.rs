@@ -37,7 +37,9 @@ impl Supervisor {
     }
 
     /// The largest KV pool `model` started with `launch` fits with on an empty machine: while
-    /// every layer fits on the GPU, only pools that keep them all there.
+    /// every layer fits on the GPU, only pools that keep them all there, and for a MoE model
+    /// only pools that leave no more expert layers in RAM than the working context does
+    /// ([`moe_fit`]).
     fn fit_tokens(
         &self,
         model: &LocalModel,
@@ -67,14 +69,16 @@ impl Supervisor {
                 backend.place(footprint, self.start_budget)
             }
         };
-        let Some(base) = place(context::MIN_FIT_TOKENS) else {
-            return context::MIN_FIT_TOKENS;
-        };
-        let whole = base.all_layers_on_gpu;
-        context::largest_fitting(
+        // A MoE model keeps its experts first (see [`moe_fit`]); a dense one has none to keep.
+        let experts = drafted_footprint(model, launch, None, cpu, factor)
+            .experts
+            .layers;
+        let keep_experts = !cpu && moe_fit::keeps_experts(launch, experts);
+        moe_fit::fit_pool(
             context::MIN_FIT_TOKENS,
             context::search_limit(launch, trained),
-            |tokens| place(tokens).is_some_and(|p| !whole || p.all_layers_on_gpu),
+            keep_experts,
+            place,
         )
     }
 
