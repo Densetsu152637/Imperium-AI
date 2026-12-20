@@ -37,7 +37,7 @@ pub(crate) fn replace_matches(
         }
     }
     Err(ToolError::Invalid(format!(
-        "old_string not found in {path}"
+        "old_string not found in {path}; the file may have changed since you read it, so read it again and copy the text exactly"
     )))
 }
 
@@ -75,6 +75,18 @@ mod tests {
 
     fn edit(text: &str, old: &str, new: &str, all: bool) -> Result<(String, usize), ToolError> {
         replace_matches(text, old, new, "f", all)
+    }
+
+    #[test]
+    fn a_missing_old_string_says_to_read_the_file_again() {
+        let error = edit(
+            "a
+", "zzz", "y", false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("old_string not found in f"), "{error}");
+        assert!(error.contains("read it again"), "{error}");
     }
 
     #[test]

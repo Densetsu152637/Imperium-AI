@@ -292,7 +292,13 @@ workflow, so it does not depend on the agent's own model.
   publication guide before the push), or a hook event. Only new items are served.
 - **Gate (configurable):** with `workflow.enforce = "required-before-action"`, write and
   execute tools are held until the agent has loaded every required item; the agent is told
-  which items are missing. `"warn"` only records the gap; `"off"` disables the check.
+  which items are missing, with the rule ("workflow gate") and the next step (call
+  `context_load` once with all of them, then repeat the call). Only items the agent has not
+  loaded yet gate it: a manifest on a later turn does not ask again for a reference the agent
+  loaded earlier, and a compaction keeps loaded context verbatim, so it does not re-arm the gate
+  either (a resumed session starts with nothing loaded). One function sets the gate,
+  `Agent::arm_gate` in the engine, which every path that resolves a manifest calls. `"warn"` only records the gap; `"off"`
+  disables the check.
 - **Fit to the model's window:** the required items are cut to a share of the session model's
   context window (25%; the table's window, or the one a local model's launch settings plan).
   Items are kept in listed order: project instructions, the pack's entry files, the role's files,
