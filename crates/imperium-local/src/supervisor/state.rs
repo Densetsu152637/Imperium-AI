@@ -79,6 +79,11 @@ pub(super) struct Loaded {
     /// A call needs a larger KV pool: no call takes a slot on it, and it restarts with the
     /// larger pool once the calls running on it are done, even with agents mid-turn on it.
     pub(super) growing: bool,
+    /// When `growing` was set (Tokio's clock, which tests can advance): a growth whose running
+    /// calls have not drained within [`GROW_DRAIN_WAIT`] is called off.
+    pub(super) growing_since: Option<tokio::time::Instant>,
+    /// A growth was called off: no call flags another before this time.
+    pub(super) no_growth_until: Option<tokio::time::Instant>,
     /// Started with a smaller pool than `launch` asks for, to keep every layer on the GPU beside
     /// the models loaded then.
     pub(super) squeezed: bool,
@@ -115,6 +120,12 @@ impl Loaded {
         if self.pool.tokens.is_none() || self.launch.pool_fixed || self.squeezed {
             return None;
         }
+        if self
+            .no_growth_until
+            .is_some_and(|until| tokio::time::Instant::now() < until)
+        {
+            return None;
+        }
         let need = context::demand(
             request.prompt_tokens,
             self.pool.max_output_tokens.load(Ordering::SeqCst),
@@ -125,6 +136,26 @@ impl Loaded {
         }
         let filled = self.pool.reserved_tokens().saturating_add(need);
         context::grow_target(pool, filled, self.launch.pool_max)
+    }
+
+    /// Flags it to restart with a new pool once its running calls are done: no new call takes a
+    /// slot on it meanwhile, for at most [`GROW_DRAIN_WAIT`].
+    pub(super) fn flag_growth(&mut self) {
+        self.stale = true;
+        self.growing = true;
+        self.growing_since = Some(tokio::time::Instant::now());
+    }
+
+    /// Whether it waits to grow while calls still run on it past [`GROW_DRAIN_WAIT`]: those calls
+    /// may take any time (a slow reply, a reply its caller holds open), so the growth is called
+    /// off rather than holding every other call back until they end.
+    pub(super) fn growth_stalled(&self) -> bool {
+        self.growing
+            && !self.promoting
+            && self.busy()
+            && self
+                .growing_since
+                .is_some_and(|since| since.elapsed() >= GROW_DRAIN_WAIT)
     }
 
     /// A slot is in use or a call is queued for one.

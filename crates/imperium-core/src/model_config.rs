@@ -907,6 +907,7 @@ mod tests {
             context_auto: false,
             pool_tokens,
             pool_fixed,
+            pool_start_auto: false,
             pool_clamped: false,
             pool_max,
             slots: 4,

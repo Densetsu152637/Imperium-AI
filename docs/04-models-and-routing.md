@@ -887,13 +887,21 @@ model and the machine allow (`imperium-local/src/context.rs`):
   `"auto"` (the default: no limit of their own) or a number of tokens. A model whose header does
   not say what it was trained for gets an `auto` ceiling of 32,768 tokens. The ceiling never
   drops below a working context of 8,192 tokens (or the configured context, if smaller).
-- **The pool** starts at 16,384 tokens (with a fixed context, `context × parallel` if that is
-  smaller; never more than fits), or at what the call that loads the model needs: its prompt estimate plus
+- **The pool** starts at the ceiling by default (`runtime.llamacpp.initial_pool = "auto"`): one
+  agent never makes it grow, so a long conversation never restarts the model (a pool cut to fit
+  beside other loaded models is the exception until it is next loaded). With a numeric
+  `initial_pool` it starts there (with a fixed context, `context × parallel` if that is smaller;
+  never more than fits), or at what the call that loads the model needs: its prompt estimate plus
   `max_output_tokens`. One agent may use all of it, up to the ceiling: `--kv-unified-per-slot` is
-  only passed when the ceiling is below the pool. When a call's prompt and reply no longer fit,
-  the model is marked to grow: no new call takes a slot on it, and as soon as the calls running on
-  it are done it restarts (swap reason `grow`) with the pool doubled until the call fits, rounded
-  up to 1,024 tokens and capped at the ceiling. Unlike a `config` restart this does not wait for
+  only passed when the ceiling is below the pool. When a call's prompt and reply no longer fit (or
+  several agents together fill the pool, which may grow past one ceiling to what fits), the model
+  is marked to grow: no new call takes a slot on it, and as soon as the calls running on it are
+  done it restarts (swap reason `grow`) with the pool doubled until the call fits, rounded up to
+  1,024 tokens and capped at the ceiling. The calls running on it get 30 seconds to finish: a
+  call may take any time (a slow reply, or one whose agent waits on a call the growth holds
+  back), so past that the growth is called off, the model keeps its pool and takes calls again
+  (a call that does not fit waits for tokens like any other), and no new growth is flagged on that
+  server for 5 minutes. Unlike a `config` restart this does not wait for
   agents to finish their turns, since the agent that needs the room is mid-turn itself: the slots
   of agents that can come back are saved and restored into the larger pool (the slot key leaves
   out a pool that grows), and a slot that cannot be restored is read again. A model that is
@@ -1777,7 +1785,7 @@ fits     = required ≤ free_vram (full offload)  or  partial offload within RAM
 ```
 
 In the implementation, the KV cache is one pool of `pool_tokens` shared by every slot (it
-starts small and grows on demand, see above), so llama.cpp is started with `--ctx-size pool_tokens
+starts at the ceiling, or with a numeric `initial_pool` grows on demand, see above), so llama.cpp is started with `--ctx-size pool_tokens
 --kv-unified`; the key and value caches may have different types, each counted at its size.
 `max_gpu_layers` caps the layers offloaded, with the memory split recomputed for the capped
 count. When a model does not fit on the GPU, as many whole layers as

@@ -332,19 +332,54 @@ impl Supervisor {
         {
             return not_loaded();
         }
+        // A growth whose running calls did not drain in time is called off first, so this call
+        // and those waiting with it go on with the pool as it is.
+        let called_off = self.call_off_stalled_growth(&mut state, id);
         // At a request boundary, a model running on the CPU while nothing generates is moved
         // to the GPU: no agent runs on the CPU alone while the GPU is idle.
         let promote = may_load && self.promotes(&state, id, holder, priority);
         if let Some((step, notify)) =
             self.restart_step_for(&mut state, id, request, ticket.seq, may_load, promote)
         {
-            if notify {
+            if notify || called_off {
                 drop(state);
                 self.changed.notify_waiters();
             }
             return Ok(step);
         }
-        self.take_or_queue(&mut state, id, holder, request, ticket.seq, behind)
+        let step = self.take_or_queue(&mut state, id, holder, request, ticket.seq, behind);
+        if called_off {
+            drop(state);
+            self.changed.notify_waiters();
+        }
+        step
+    }
+
+    /// Calls off the growth of `id` when its running calls have not drained within
+    /// [`GROW_DRAIN_WAIT`] ([`Loaded::growth_stalled`]): the model keeps its pool, takes calls
+    /// again (a call that fits beside the running ones starts at once; one that does not waits
+    /// for their tokens like any call, its reply capped at the pool), and flags no other growth
+    /// for [`GROW_RETRY_AFTER`]. Whether it did.
+    fn call_off_stalled_growth(&self, state: &mut State, id: &str) -> bool {
+        let Some(entry) = state
+            .loaded
+            .get_mut(id)
+            .filter(|entry| entry.growth_stalled())
+        else {
+            return false;
+        };
+        let pool = entry.pool.pool_tokens;
+        tracing::warn!(model = %id, pool_tokens = pool, waited_s = GROW_DRAIN_WAIT.as_secs(), "the calls running on a local model did not finish in time for its KV pool to grow; it keeps its pool and takes calls again");
+        entry.growing = false;
+        entry.growing_since = None;
+        entry.no_growth_until = Some(tokio::time::Instant::now() + GROW_RETRY_AFTER);
+        // The next start is the pool it runs with, so it is not taken for stale.
+        lock(&self.grown).insert(id.to_string(), pool);
+        let now = self.launch(id);
+        if let Some(entry) = state.loaded.get_mut(id) {
+            entry.stale = entry.launch.restarts_for(&now);
+        }
+        true
     }
 
     /// Whether the loaded model `id` must restart before it takes `request` (it is growing or
@@ -382,8 +417,7 @@ impl Supervisor {
         } else if may_load && let Some(target) = entry.growth(request) {
             tracing::info!(model = %id, from = entry.pool.pool_tokens, to = target, "a call needs a larger KV pool; the model restarts with it once its running calls are done");
             self.grow_to(id, target);
-            entry.stale = true;
-            entry.growing = true;
+            entry.flag_growth();
         } else {
             return None;
         }

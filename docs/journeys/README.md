@@ -182,6 +182,7 @@ Per journey: EXT-01: 5, POL-02: 9, REM-02: 2, REM-03: 6, SET-01: 9, SET-02: 24, 
 | `runtime.llamacpp.custom_path` | Models | SET-06 |
 | `runtime.llamacpp.find_existing` | Models | SET-06 |
 | `runtime.llamacpp.context` | Models | SET-06 |
+| `runtime.llamacpp.initial_pool` | Models | SET-06 |
 | `runtime.llamacpp.auto_install` | Models | SET-06 |
 | `runtime.llamacpp.update_external` | Models | SET-06 |
 | `runtime.llamacpp.check_updates` | Models | SET-06 |

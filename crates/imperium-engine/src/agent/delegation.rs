@@ -773,16 +773,17 @@ impl Agent {
         Ok(())
     }
 
-    /// `model`'s context window without loading it: the table's, or for a local model the
-    /// one its launch settings plan.
+    /// `model`'s context window without loading it: a hosted model's table value; for a local
+    /// model the one it is served or planned with, or the table's when that is smaller (a table
+    /// value larger than what the server holds would put compaction past the real limit).
     pub(super) fn known_window(&self, model: &ResolvedModel) -> Option<u64> {
-        model.context_window.or_else(|| {
-            self.shared
-                .local
-                .as_deref()
-                .filter(|_| model.local)
-                .and_then(|local| local.planned_context(&model.model))
-        })
+        let planned = self
+            .shared
+            .local
+            .as_deref()
+            .filter(|_| model.local)
+            .and_then(|local| local.planned_context(&model.model));
+        local_first_window(model.context_window, planned)
     }
 
     /// The window of this agent's current model to guard against: the table's for a hosted
@@ -2289,6 +2290,15 @@ pub(crate) fn resume_subagent_as(
     Ok((tokio::spawn(run_subagent(agent, text, None, true)), spec))
 }
 
+/// The window to plan a model's compaction with: the table's `table`, unless the local runtime
+/// serves or plans the model with less (`planned`, local models only).
+pub(super) fn local_first_window(table: Option<u64>, planned: Option<u64>) -> Option<u64> {
+    match (table, planned) {
+        (Some(table), Some(planned)) => Some(table.min(planned)),
+        (table, planned) => planned.or(table),
+    }
+}
+
 #[cfg(test)]
 mod label_tests {
     use super::*;
@@ -2373,5 +2383,23 @@ mod label_tests {
         assert!(stopped_on_cancel(done(), Some("user:worker"), true, false).ok);
         assert!(stopped_on_cancel(done(), None, true, true).ok);
         assert!(stopped_on_cancel(done(), Some("user:worker"), false, false).ok);
+    }
+
+    #[test]
+    fn a_local_window_is_never_larger_than_what_the_server_holds() {
+        // A table value larger than the planned context is not believed for a local model.
+        assert_eq!(
+            local_first_window(Some(262_144), Some(188_370)),
+            Some(188_370)
+        );
+        // A smaller table value is the user's own limit and stays.
+        assert_eq!(
+            local_first_window(Some(32_768), Some(188_370)),
+            Some(32_768)
+        );
+        assert_eq!(local_first_window(None, Some(65_536)), Some(65_536));
+        // A hosted model (nothing planned) keeps its table value.
+        assert_eq!(local_first_window(Some(200_000), None), Some(200_000));
+        assert_eq!(local_first_window(None, None), None);
     }
 }

@@ -114,6 +114,12 @@ const REBALANCE_EVERY: Duration = Duration::from_secs(30);
 const REBALANCE_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 /// How long a model's calls get to drain before an upgrade is put off.
 const REBALANCE_DRAIN: Duration = Duration::from_secs(60);
+/// How long a model waiting to grow its KV pool holds new calls back for its running calls to
+/// drain. Past it the growth is called off: the running calls may take any time, and nothing
+/// may wait on them forever.
+const GROW_DRAIN_WAIT: Duration = Duration::from_secs(30);
+/// After a growth is called off, how long before a call may flag another on the same server.
+const GROW_RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
 /// The longest an upgrade is put off after calls kept not draining: the cooldown doubles with
 /// each failed drain up to this.
 const REBALANCE_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
