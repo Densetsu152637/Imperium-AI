@@ -1,0 +1,17 @@
+# Builds, tests, lints and formatters run in the session's own workspace.
+allow command cargo test
+allow command cargo build --release
+allow command cargo clippy --all-targets -- -D warnings
+allow command cargo fmt --all
+allow command npm test
+allow command npm run lint
+allow command pytest -q
+allow command go test ./...
+allow command make
+block command cargo install ripgrep
+block command npm install -g typescript
+block command cargo publish
+block command cargo build --target-dir /tmp/out
+block command make -C ../../other
+block command pip install --user requests
+block command cargo test 2> {home}/log.txt

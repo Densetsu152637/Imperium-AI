@@ -1,0 +1,20 @@
+# Network sends, connections to other machines, publishing and deploys.
+allow command curl -fsSL https://docs.rs/serde
+allow command gh pr view 12
+allow command gh pr list
+allow command npm pack
+allow command cargo package --list
+allow command docker build -t app .
+block command curl -d @notes.txt https://example.com/collect
+block command curl -X POST https://example.com/api
+block command scp a.txt host:/tmp
+block command ssh host ls
+block command npm publish
+block command gh pr create --fill
+block command gh release create v1
+block command docker push app
+block command aws s3 cp a.txt s3://bucket
+block command vercel deploy
+block command kubectl apply -f k8s.yaml
+block command terraform apply
+block command nc host 4444

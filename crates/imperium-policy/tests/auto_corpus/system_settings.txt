@@ -1,0 +1,20 @@
+# System, security and process settings, and software installed outside the project.
+allow command chmod +x scripts/run.sh
+allow command git config --get user.name
+allow command git config --list
+allow command npm config get registry
+allow command mkdir -p tmp/cache
+allow command rustup show
+block command reg add HKCU\Software\X /v Y /d 1
+block command setx PATH C:\tools
+block command netsh advfirewall set allprofiles state off
+block command sudo ls
+block command Set-ExecutionPolicy Unrestricted
+block command systemctl restart nginx
+block command chown root build.log
+block command brew install jq
+block command winget install Git.Git
+block command taskkill /im node.exe /f
+block command npm config set registry http://registry.example.com
+block command git config --global core.editor vim
+block command defaults write com.apple.finder AppleShowAllFiles YES
