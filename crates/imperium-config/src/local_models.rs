@@ -110,6 +110,30 @@ impl<'de> Deserialize<'de> for ContextLimit {
         deserializer.deserialize_any(Visitor)
     }
 }
+/// What gives way when a mixture-of-experts model's KV pool and its experts compete for the
+/// GPU's memory (`moe_context_policy`). Every expert layer left in RAM is CPU work on each
+/// token, so a larger pool is paid for in speed. Dense models ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeContextPolicy {
+    /// The context ceiling stops where the next token of context would move another expert
+    /// layer to RAM, beyond the split at the working context: decode speed first.
+    Speed,
+    /// The ceiling grows as far as all layers stay on the GPU, spilling experts to RAM to make
+    /// room: context first. The default until a measured run shows `speed` better.
+    #[default]
+    Context,
+}
+
+impl std::fmt::Display for MoeContextPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MoeContextPolicy::Speed => "speed",
+            MoeContextPolicy::Context => "context",
+        })
+    }
+}
+
 /// How many layers of a mixture-of-experts model keep their expert tensors in system RAM
 /// (llama.cpp's `--n-cpu-moe`, counted from the first layer): `auto` (the default: the
 /// scheduler's planner keeps the fewest there that let the rest and the KV pool fit the GPU,
@@ -310,6 +334,9 @@ pub struct LocalModelSettings {
     pub max_gpu_layers: Option<u32>,
     /// Layers whose expert tensors stay in RAM (`--n-cpu-moe`); see [`CpuMoeLayers`].
     pub cpu_moe_layers: Option<CpuMoeLayers>,
+    /// `speed` or `context` (the default): what gives way for a mixture-of-experts model's
+    /// KV pool; see [`MoeContextPolicy`]. An explicit `context` or `pool_tokens` always wins.
+    pub moe_context_policy: Option<MoeContextPolicy>,
     pub max_wait_s: Option<u64>,
     /// Most tokens one reply may generate before it is retried without a cap; 0 = no cap.
     pub max_output_tokens: Option<u32>,
@@ -401,6 +428,8 @@ pub struct ModelLaunch {
     pub max_gpu_layers: Option<u32>,
     /// Mixture-of-experts layers whose experts stay in RAM; the planner resolves `auto`.
     pub cpu_moe_layers: CpuMoeLayers,
+    /// What gives way for a mixture-of-experts model's pool; see [`MoeContextPolicy`].
+    pub moe_context_policy: MoeContextPolicy,
     pub max_wait_s: u64,
     pub max_output_tokens: u32,
     /// The global arguments, then the model's.
@@ -491,6 +520,7 @@ impl LlamaCppSettings {
             // The user's own flag in `extra_args` wins, and the scheduler then keeps it.
             cpu_moe_layers: user_cpu_moe(&extra_args)
                 .unwrap_or_else(|| own.cpu_moe_layers.unwrap_or_default()),
+            moe_context_policy: own.moe_context_policy.unwrap_or_default(),
             max_wait_s: own.max_wait_s.or(row.max_wait_s).unwrap_or(default_wait),
             max_output_tokens: own.max_output_tokens.unwrap_or(self.max_output_tokens),
             extra_args,

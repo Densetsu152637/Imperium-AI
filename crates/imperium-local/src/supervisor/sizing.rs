@@ -73,7 +73,7 @@ impl Supervisor {
         let experts = drafted_footprint(model, launch, None, cpu, factor)
             .experts
             .layers;
-        let keep_experts = !cpu && moe_fit::keeps_experts(MoeContextPolicy::default(), experts);
+        let keep_experts = !cpu && moe_fit::keeps_experts(launch, experts);
         moe_fit::fit_pool(
             context::MIN_FIT_TOKENS,
             context::search_limit(launch, trained),
