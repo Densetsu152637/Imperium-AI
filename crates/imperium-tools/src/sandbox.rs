@@ -361,15 +361,29 @@ fn masks_for(paths: &[PathBuf]) -> Vec<Mask> {
     masks
 }
 
+/// Variables that point a command at the user's desktop session: its bus, agents, display
+/// server and runtime folder, none of which an OS-tier command may reach.
+const SESSION_ENV: [&str; 8] = [
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+    "GPG_AGENT_INFO",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "SWAYSOCK",
+];
+
 /// The inherited environment variables an OS-tier command must not see: everything named
 /// `IMPERIUM_*` (the daemon's home folder, its secret-store passphrase file, port overrides: each
-/// points a nested `imperium` at the daemon or its files) and the desktop session bus address.
+/// points a nested `imperium` at the daemon or its files) and the desktop session's
+/// ([`SESSION_ENV`]).
 fn daemon_env_names(names: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
     names
         .into_iter()
         .filter(|name| {
             let name = name.to_string_lossy();
-            name.starts_with("IMPERIUM_") || name == "DBUS_SESSION_BUS_ADDRESS"
+            name.starts_with("IMPERIUM_") || SESSION_ENV.contains(&name.as_ref())
         })
         .collect()
 }
@@ -658,6 +672,7 @@ fn landlock_command(
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
+    let sockets = sandbox_landlock::session_sockets(&runtime_dirs(), home.as_deref());
     let plan = sandbox_landlock::Plan {
         cwd,
         writable: &writable,
@@ -665,6 +680,7 @@ fn landlock_command(
         hidden: &hidden,
         home: home.as_deref(),
         network,
+        sockets: &sockets,
     };
     sandbox_landlock::confined_command(&plan, command)
 }
@@ -881,6 +897,44 @@ fn displayed(roots: &[&Path]) -> Vec<String> {
         .collect()
 }
 
+/// Where bubblewrap is looked for: fixed system locations only, never `PATH`, which a command
+/// or a session's environment could point at a program of its own.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const BWRAP_PATHS: [&str; 3] = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"];
+
+/// Where `sandbox-exec` is: the system's own copy, never one found through `PATH`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const SANDBOX_EXEC_PATHS: [&str; 1] = ["/usr/bin/sandbox-exec"];
+
+/// The first of `candidates` that is a regular file owned by root, in folders owned by root, none
+/// of them writable by group or others: a program no other user could have put or changed there.
+/// Its resolved path, so no link is followed again at spawn.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn trusted_program(candidates: &[&str]) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let root_owned = |path: &Path, file: bool| {
+        std::fs::metadata(path).is_ok_and(|metadata| {
+            metadata.uid() == 0
+                && metadata.mode() & 0o022 == 0
+                && if file {
+                    metadata.is_file()
+                } else {
+                    metadata.is_dir()
+                }
+        })
+    };
+    candidates.iter().find_map(|candidate| {
+        let resolved = std::fs::canonicalize(candidate).ok()?;
+        (root_owned(&resolved, true)
+            && resolved
+                .ancestors()
+                .skip(1)
+                .all(|folder| root_owned(folder, false)))
+        .then_some(resolved)
+    })
+}
+
 /// Runs `command` in `cwd` with writes allowed only in `writable` (and temporary files), and
 /// never in `protected`, even where a writable path covers it.
 #[cfg(target_os = "linux")]
@@ -892,7 +946,15 @@ fn os_command(
     network: bool,
     extra_hidden: Vec<Mask>,
 ) -> Result<Command, ToolError> {
-    let mut process = Command::new("bwrap");
+    let bwrap = trusted_program(&BWRAP_PATHS).ok_or_else(|| {
+        ToolError::Io(format!(
+            "bubblewrap (bwrap) was not found as a root-owned program at {}, so the OS sandbox \
+             tier cannot run commands; install bubblewrap, or set isolation.tier = \"container\" \
+             or \"policy\"",
+            BWRAP_PATHS.join(", ")
+        ))
+    })?;
+    let mut process = Command::new(bwrap);
     let mut hidden = hidden_masks();
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
@@ -1002,7 +1064,14 @@ fn os_command(
     network: bool,
     extra_hidden: Vec<Mask>,
 ) -> Result<Command, ToolError> {
-    let mut process = Command::new("sandbox-exec");
+    let sandbox_exec = trusted_program(&SANDBOX_EXEC_PATHS).ok_or_else(|| {
+        ToolError::Io(
+            "/usr/bin/sandbox-exec was not found as a root-owned program, so the OS sandbox tier \
+             cannot run commands; set isolation.tier = \"container\" or \"policy\""
+                .into(),
+        )
+    })?;
+    let mut process = Command::new(sandbox_exec);
     let mut hidden = hidden_masks();
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
@@ -1032,7 +1101,9 @@ fn os_command(
 /// denied last, and the last matching rule wins. Writes under the `guarded` folders are denied
 /// too, except under a writable path inside one. The `hidden` paths cannot be read (nor can a
 /// local socket in a hidden folder be connected to), and connections to the daemon's loopback
-/// `ports` are denied: a command can neither read the access token nor reach the daemon.
+/// `ports` are denied: a command can neither read the access token nor reach the daemon. The
+/// services that would start a process outside the sandbox are denied last
+/// ([`PROCESS_SPAWNING`]).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn seatbelt_profile(
     writable: &[String],
@@ -1120,11 +1191,40 @@ fn seatbelt_profile(
     // other `/dev/tty...` (`ttys<n>`, the old `ttyp<n>`, serial lines), every `/dev/pty...` and
     // `/dev/ptmx` (which would make a new one) are refused. Last, so no allow above wins.
     profile.push_str(TERMINAL_DEVICES);
+    // Services that would start a process outside the sandbox for the command. Last, so no
+    // allow above wins.
+    profile.push_str(PROCESS_SPAWNING);
     if !network {
         profile.push_str("(deny network*)");
     }
     profile
 }
+
+/// The Seatbelt rules that keep a command from having a process started outside its sandbox:
+/// the profile allows by default (command-line tools need many system services, and an
+/// allow-list of them would break tools in ways the tests cannot see), so the services that
+/// launch programs are denied by name. Lookups of LaunchServices (`open`, which starts an app
+/// unconfined), the Apple Events and Service Management daemons and the Dock; sending Apple
+/// Events (scripting another app, such as a terminal, to run something); LaunchServices opens;
+/// submitting launchd jobs; running `open`, `osascript`, `osacompile` and `launchctl`; and
+/// connecting to the per-user launchd sockets in `/private/tmp` (the SSH agent's among them).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const PROCESS_SPAWNING: &str = concat!(
+    "(deny mach-lookup",
+    r#" (global-name "com.apple.coreservices.launchservicesd")"#,
+    r#" (global-name "com.apple.CoreServices.coreservicesd")"#,
+    r#" (global-name "com.apple.coreservices.appleevents")"#,
+    r#" (global-name "com.apple.xpc.smd")"#,
+    r#" (global-name "com.apple.dock.server")"#,
+    r##" (global-name-regex #"^com\.apple\.lsd\."))"##,
+    "(deny appleevent-send)",
+    "(deny lsopen)",
+    "(deny job-creation)",
+    "(deny process-exec",
+    r#" (literal "/usr/bin/open") (literal "/usr/bin/osascript")"#,
+    r#" (literal "/usr/bin/osacompile") (literal "/bin/launchctl"))"#,
+    r##"(deny network-outbound (remote unix-socket (regex #"^/private/tmp/com\.apple\.launchd\.")))"##,
+);
 
 /// The Seatbelt rule that refuses other terminals' devices (see [`seatbelt_profile`]).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1302,7 +1402,7 @@ mod tests {
         assert!(profile.contains("(subpath \"/data/scratch\")"), "{profile}");
         assert!(
             profile.ends_with(&format!(
-                "(deny file-write* (subpath \"/home/me/project\")){TERMINAL_DEVICES}(deny network*)"
+                "(deny file-write* (subpath \"/home/me/project\")){TERMINAL_DEVICES}{PROCESS_SPAWNING}(deny network*)"
             )),
             "{profile}"
         );
@@ -1465,13 +1565,16 @@ mod tests {
         assert!(profile.contains("(deny file-write*)"));
         assert!(profile.contains("(subpath \"/home/me/project\")"));
         assert!(profile.contains("(subpath \"/home/me/docs\")"));
-        assert!(!profile.contains("deny network"));
+        assert!(!profile.contains("(deny network*)"));
         assert!(
             seatbelt_profile(&["/p".into()], &[], &Guards::default(), &[], &[], false)
                 .ends_with("(deny network*)")
         );
         // Other terminals' devices are refused after every allow; `/dev/tty` itself is not.
-        assert!(profile.ends_with(TERMINAL_DEVICES), "{profile}");
+        assert!(
+            profile.ends_with(&format!("{TERMINAL_DEVICES}{PROCESS_SPAWNING}")),
+            "{profile}"
+        );
         assert!(TERMINAL_DEVICES.contains(r#"(regex #"^/dev/tty.+")"#));
         assert!(TERMINAL_DEVICES.contains(r#"(regex #"^/dev/pty")"#));
         assert!(TERMINAL_DEVICES.contains(r#"(literal "/dev/ptmx")"#));
@@ -1985,14 +2088,21 @@ mod tests {
         assert!(!outside.contains("--bind /home/me/.local"), "{outside}");
     }
 
-    /// The tiers whose commands can be built here (the OS tier is not available on Windows).
+    /// The tiers whose commands can be built here (the OS tier is not available on Windows, nor
+    /// where its sandbox program is not installed at a fixed system path).
     fn tiers() -> Vec<Sandbox> {
         let mut tiers = vec![Sandbox::Container {
             runtime: "docker".into(),
             image: "img".into(),
             network: true,
         }];
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
+        #[cfg(target_os = "linux")]
+        let os_tier = trusted_program(&BWRAP_PATHS).is_some();
+        #[cfg(target_os = "macos")]
+        let os_tier = trusted_program(&SANDBOX_EXEC_PATHS).is_some();
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let os_tier = false;
+        if os_tier {
             tiers.push(Sandbox::Os { network: true });
         }
         tiers
@@ -2144,5 +2254,101 @@ mod tests {
                 .trim(),
             "made"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_programs_are_taken_only_from_fixed_root_owned_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            BWRAP_PATHS
+                .iter()
+                .chain(&SANDBOX_EXEC_PATHS)
+                .all(|path| Path::new(path).is_absolute())
+        );
+        assert_eq!(trusted_program(&["/nonexistent/imperium/bwrap"]), None);
+        // A program anyone may change, or one in a folder anyone may write (`/tmp`), is refused.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let fake = dir.path().join("bwrap");
+        std::fs::write(&fake, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let fake = fake.display().to_string();
+        assert_eq!(trusted_program(&[fake.as_str()]), None);
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(trusted_program(&[fake.as_str()]), None);
+        // The system's shell passes, by its resolved path.
+        let shell = trusted_program(&[fake.as_str(), "/bin/sh"]);
+        assert!(shell.is_some_and(|shell| shell.is_absolute() && !shell.starts_with(dir.path())));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_os_tier_never_finds_its_sandbox_program_through_path() {
+        let root = Path::new("/");
+        match os_command(root, &[], &[], "true", true, Vec::new()) {
+            Ok(process) => {
+                let program = Path::new(process.as_std().get_program());
+                assert!(program.is_absolute(), "{program:?}");
+                let fixed = BWRAP_PATHS.iter().chain(&SANDBOX_EXEC_PATHS).any(|path| {
+                    std::fs::canonicalize(path).is_ok_and(|resolved| resolved == program)
+                });
+                assert!(fixed, "{program:?}");
+            }
+            Err(error) => {
+                let error = error.to_string();
+                assert!(
+                    error.contains("bwrap") || error.contains("sandbox-exec"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_inherits_no_variable_naming_the_desktop_session() {
+        let names = [
+            "PATH",
+            "SSH_AUTH_SOCK",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "GPG_AGENT_INFO",
+            "XDG_RUNTIME_DIR",
+            "TERM",
+        ]
+        .map(OsString::from);
+        let removed = daemon_env_names(names);
+        assert_eq!(removed.len(), 6, "{removed:?}");
+        assert!(!removed.iter().any(|name| name == "PATH" || name == "TERM"));
+    }
+
+    #[test]
+    fn seatbelt_denies_the_services_that_start_processes_outside_it() {
+        let profile = seatbelt_profile(&["/p".into()], &[], &Guards::default(), &[], &[], true);
+        for rule in [
+            "(global-name \"com.apple.coreservices.launchservicesd\")",
+            "(global-name \"com.apple.coreservices.appleevents\")",
+            "(global-name-regex #\"^com\\.apple\\.lsd\\.\")",
+            "(deny appleevent-send)",
+            "(deny lsopen)",
+            "(deny job-creation)",
+            "(literal \"/usr/bin/osascript\")",
+            "(literal \"/bin/launchctl\")",
+            "(literal \"/usr/bin/open\")",
+            "(remote unix-socket (regex #\"^/private/tmp/com\\.apple\\.launchd\\.\"))",
+        ] {
+            assert!(profile.contains(rule), "{rule} missing from {profile}");
+        }
+        // The denials come after every allow, so none of those wins over them.
+        let denied = profile.find("(deny mach-lookup").unwrap();
+        assert!(profile.rfind("(allow").unwrap() < denied, "{profile}");
+        for allow in [
+            "(allow mach-lookup",
+            "(allow appleevent-send",
+            "(allow process-exec",
+        ] {
+            assert!(!profile.contains(allow), "{profile}");
+        }
     }
 }

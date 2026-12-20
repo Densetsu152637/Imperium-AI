@@ -11,13 +11,21 @@
 //! it cannot hide a folder inside one it allows, so a session folder around a path the daemon
 //! hides or guards is refused (see [`refusal_for`]) where bubblewrap would mask the path.
 //!
-//! Not mediated by Landlock: `connect` to a pathname Unix socket (the daemon's socket is
-//! protected by its token, which lives in files the ruleset hides), UDP, and, before ABI 6, signals
-//! and abstract sockets. The ruleset is described here, in the parent, as an
+//! Of `/dev`, only the harmless device nodes ([`DEVICE_FILES`]) are open; other terminals,
+//! disks and the rest are not. Where the user's session sockets exist on the host (the runtime
+//! folder with the session bus, the systemd user manager, keyring and agents; an SSH or GPG agent
+//! socket; a display server), the ruleset must also deny Unix sockets outside the allowed folders
+//! and abstract ones, which needs Landlock ABI 9 and 6; a kernel without them refuses the command.
+//! Elsewhere a pathname Unix socket outside the allowed folders is not mediated before ABI 9 (the
+//! daemon's socket is protected by its token, which lives in files the ruleset hides), nor is UDP.
+//!
+//! The ruleset is described here, in the parent, as an
 //! [`imperium_limits::confine::Confinement`], and built once to check that the kernel enforces
-//! it. A command with no cap unit applies it in the child by `imperium_ipc::confine_before_exec`;
-//! a command in a cap unit starts through the unit's launcher, which cannot carry that hook, so the
-//! launcher applies the same confinement itself after joining the unit. Either way a kernel that
+//! all of it (it handles exactly the rights the kernel has, and is refused when one it depends on
+//! is missing, so it is never applied in part). A command with no cap unit applies it in the
+//! child by `imperium_ipc::confine_before_exec`; a command in a cap unit starts through the
+//! unit's launcher, which cannot carry that hook, so the launcher applies the same confinement
+//! itself after joining the unit. Either way a kernel that
 //! does not enforce it fails the command, which never runs unconfined.
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -47,6 +55,18 @@ const SYSTEM_FOLDERS: [&str; 8] = [
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt",
 ];
 
+/// The device nodes a command may use (and nothing else in `/dev`): no other terminal, no disk,
+/// no `/dev/pts` (the user's terminal panes) and no `/dev/ptmx`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DEVICE_FILES: [&str; 6] = [
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+];
+
 /// The files of `HOME`, relative to it, a command may read (and nothing else in `HOME`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const HOME_FILES: [&str; 2] = [".gitconfig", ".ssh/known_hosts"];
@@ -67,6 +87,34 @@ pub(crate) struct Plan<'a> {
     pub home: Option<&'a Path>,
     /// Whether TCP `connect` and `bind` stay open.
     pub network: bool,
+    /// The user's session sockets that exist on this host (see [`session_sockets`]): when there
+    /// are any, the ruleset must deny Unix sockets outside the allowed folders.
+    pub sockets: &'a [PathBuf],
+}
+
+/// The places of the user's session sockets that exist now: the runtime folders, the X11 socket
+/// folder (and, where a display is set, its abstract sockets), the SSH agent's socket and the GPG
+/// agent's socket in `~/.gnupg`.
+pub(crate) fn session_sockets(runtime_dirs: &[PathBuf], home: Option<&Path>) -> Vec<PathBuf> {
+    let x11 = PathBuf::from("/tmp/.X11-unix");
+    let display = ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    // The X11 folder counts only when a server has a socket in it: systemd creates the folder
+    // on most hosts whether or not a display server runs.
+    let x11_in_use = std::fs::read_dir(&x11).is_ok_and(|mut entries| entries.next().is_some());
+    let mut found: Vec<PathBuf> = runtime_dirs
+        .iter()
+        .cloned()
+        .chain(x11_in_use.then(|| x11.clone()))
+        .chain(std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from))
+        .chain(home.map(|home| home.join(".gnupg").join("S.gpg-agent")))
+        .filter(|path| !path.as_os_str().is_empty() && path.symlink_metadata().is_ok())
+        .collect();
+    if display && !found.contains(&x11) {
+        found.push(x11);
+    }
+    found
 }
 
 /// Why `plan` cannot be enforced by Landlock, if so: an allowed folder that contains a path the
@@ -78,7 +126,8 @@ pub(crate) fn refusal_for(plan: &Plan<'_>) -> Option<String> {
     let fixed = SYSTEM_FOLDERS
         .iter()
         .map(PathBuf::from)
-        .chain([PathBuf::from("/proc"), PathBuf::from("/dev")])
+        .chain([PathBuf::from("/proc")])
+        .chain(DEVICE_FILES.iter().map(PathBuf::from))
         .chain(
             plan.home
                 .iter()
@@ -280,7 +329,7 @@ pub(crate) fn command(
 }
 
 /// What `plan` allows, with `temp` writable: the system folders (read and run), `/proc` (read),
-/// `/dev` (devices), the named home files (read), the readable and writable folders.
+/// the harmless device nodes, the named home files (read), the readable and writable folders.
 #[cfg(target_os = "linux")]
 fn confinement(plan: &Plan<'_>, temp: &Path) -> Confinement {
     let mut rules: Vec<(PathBuf, Access)> = SYSTEM_FOLDERS
@@ -288,7 +337,11 @@ fn confinement(plan: &Plan<'_>, temp: &Path) -> Confinement {
         .map(|folder| (PathBuf::from(folder), Access::Read))
         .collect();
     rules.push((PathBuf::from("/proc"), Access::Read));
-    rules.push((PathBuf::from("/dev"), Access::Device));
+    rules.extend(
+        DEVICE_FILES
+            .iter()
+            .map(|device| (PathBuf::from(device), Access::Device)),
+    );
     if let Some(home) = plan.home {
         rules.extend(
             HOME_FILES
@@ -310,6 +363,7 @@ fn confinement(plan: &Plan<'_>, temp: &Path) -> Confinement {
     Confinement {
         rules,
         deny_tcp: !plan.network,
+        deny_sockets: !plan.sockets.is_empty(),
     }
 }
 
@@ -325,6 +379,7 @@ fn enforceable_ruleset(confinement: &Confinement) -> Result<landlock::RulesetCre
             "isolation.network = false needs Landlock ABI 4 (Linux 6.7 or later), which this \
              kernel does not have",
         ),
+        ConfineError::Unsupported(what) => unavailable(what),
         ConfineError::Ruleset(message) => ToolError::Io(message),
     })
 }
@@ -414,6 +469,7 @@ mod tests {
                     hidden: &hidden,
                     home: Some(&self.home),
                     network,
+                    sockets: &[],
                 };
                 if !kernel_can(&plan) {
                     return None;
@@ -558,6 +614,7 @@ mod tests {
                 hidden: &hidden,
                 home: None,
                 network: true,
+                sockets: &[],
             };
             let error = command(&plan, "true").unwrap_err().to_string();
             assert!(error.contains("cannot hide a path"), "{error}");
@@ -570,6 +627,7 @@ mod tests {
                 hidden: &[],
                 home: None,
                 network: true,
+                sockets: &[],
             };
             let error = refusal_for(&plan).unwrap();
             assert!(error.contains("read-only folder"), "{error}");
@@ -593,6 +651,7 @@ mod tests {
                     hidden: &hidden,
                     home: Some(&world.home),
                     network: true,
+                    sockets: &[],
                 };
                 let error = command(&plan, "touch ran").unwrap_err().to_string();
                 assert!(error.contains("cannot hide a path"), "{hidden:?}: {error}");
@@ -612,6 +671,7 @@ mod tests {
                 hidden: &hidden,
                 home: None,
                 network: true,
+                sockets: &[],
             };
             if !kernel_can(&plan) {
                 return;
@@ -641,6 +701,7 @@ mod tests {
                 hidden: &[],
                 home: None,
                 network: true,
+                sockets: &[],
             };
             let error = command_with(&plan, "touch ran", false)
                 .unwrap_err()
@@ -671,6 +732,7 @@ mod tests {
                 hidden: &[],
                 home: None,
                 network: false,
+                sockets: &[],
             };
             match command(&plan, &connect) {
                 Ok(mut process) => {
@@ -681,6 +743,122 @@ mod tests {
                     assert!(!landlock_required(), "{error}");
                     eprintln!("skipped (needs Landlock ABI 4): {error}");
                     assert!(error.to_string().contains("ABI 4"));
+                }
+            }
+        }
+
+        #[test]
+        fn of_dev_only_the_harmless_device_nodes_are_open() {
+            let world = world();
+            let writable = [world.workspace.clone()];
+            let plan = Plan {
+                cwd: &world.workspace,
+                writable: &writable,
+                readable: &[],
+                hidden: &[],
+                home: None,
+                network: true,
+                sockets: &[],
+            };
+            let rules = confinement(&plan, &world.workspace).rules;
+            assert!(
+                !rules.iter().any(|(path, _)| path == Path::new("/dev")
+                    || path.starts_with("/dev/pts")
+                    || path == Path::new("/dev/ptmx")),
+                "{rules:?}"
+            );
+            assert!(rules.contains(&(PathBuf::from("/dev/null"), Access::Device)));
+            assert!(rules.contains(&(PathBuf::from("/dev/urandom"), Access::Device)));
+        }
+
+        #[tokio::test]
+        async fn a_command_uses_dev_null_but_cannot_list_or_open_other_devices() {
+            let world = world();
+            let Some((ok, text)) = world
+                .run(
+                    true,
+                    "echo x > /dev/null && head -c 1 /dev/urandom > /dev/null",
+                )
+                .await
+            else {
+                return;
+            };
+            assert!(ok, "{text}");
+            for script in [
+                "ls /dev",
+                "ls /dev/pts",
+                "head -c 1 /dev/ptmx",
+                "ls /dev/shm",
+            ] {
+                let (ok, text) = world.run(true, script).await.unwrap();
+                assert!(!ok, "{script}: {text}");
+            }
+        }
+
+        #[test]
+        fn session_sockets_on_the_host_make_the_ruleset_deny_sockets() {
+            let world = world();
+            let runtime = world.home.join("run-user");
+            std::fs::create_dir_all(&runtime).unwrap();
+            let gone = world.home.join("no-such-runtime");
+            let found = session_sockets(&[runtime.clone(), gone.clone()], Some(&world.home));
+            assert!(found.contains(&runtime), "{found:?}");
+            assert!(!found.contains(&gone), "{found:?}");
+            let writable = [world.workspace.clone()];
+            let with = |sockets: &[PathBuf]| {
+                let plan = Plan {
+                    cwd: &world.workspace,
+                    writable: &writable,
+                    readable: &[],
+                    hidden: &[],
+                    home: None,
+                    network: true,
+                    sockets,
+                };
+                confinement(&plan, &world.workspace).deny_sockets
+            };
+            assert!(with(&found));
+            assert!(!with(&[]));
+        }
+
+        /// A runtime folder with a listening socket in it: the command cannot connect to it,
+        /// or is refused because this kernel cannot keep it from doing so.
+        #[tokio::test]
+        async fn a_session_socket_cannot_be_reached_or_the_command_is_refused() {
+            let world = world();
+            let runtime = world.home.join("runtime");
+            std::fs::create_dir_all(&runtime).unwrap();
+            let socket = runtime.join("bus");
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let writable = [world.workspace.clone()];
+            let sockets = [runtime.clone()];
+            let plan = Plan {
+                cwd: &world.workspace,
+                writable: &writable,
+                readable: &[],
+                hidden: &[],
+                home: None,
+                network: true,
+                sockets: &sockets,
+            };
+            // Python, where present, connects without needing a socket tool on the host.
+            let script = format!(
+                "python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"{}\")' \
+                 && echo CONNECTED",
+                socket.display()
+            );
+            match command(&plan, &script) {
+                Ok(mut process) => {
+                    let output = process.output().await.unwrap();
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    assert!(!text.contains("CONNECTED"), "{text}");
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    assert!(
+                        error.contains("session sockets") || !landlock_required(),
+                        "{error}"
+                    );
                 }
             }
         }
