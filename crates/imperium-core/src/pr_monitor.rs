@@ -21,6 +21,7 @@ use crate::DaemonState;
 
 mod auto_merge;
 mod binding;
+mod checkouts;
 mod orphans;
 mod poll;
 mod status;
@@ -32,7 +33,9 @@ mod url;
 use status::pr_url;
 
 pub use orphans::disable_before_push;
-pub(crate) use url::{authority_end, check_repo, github_repo, origin_repo, parse_pr_url};
+pub(crate) use url::{
+    authority_end, check_repo, github_repo, origin_repo, parse_pr_url, work_folder,
+};
 
 /// How long a repository's allowed merge methods are kept before they are read again.
 const SETTINGS_TTL: Duration = Duration::from_secs(300);

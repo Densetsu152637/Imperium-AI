@@ -204,13 +204,9 @@ impl PrMonitor {
             Self::track(&mut inner, &repo, number, saved.clone(), confirmed);
         }
         if record["auto_fix"].as_bool().unwrap_or(false) {
-            self.review.enroll_if_missing(
-                state,
-                &repo,
-                number,
-                session.id(),
-                session.project_dir(),
-            );
+            let project = super::url::work_folder(session, &repo);
+            self.review
+                .enroll_if_missing(state, &repo, number, session.id(), &project);
         }
         match saved {
             Some(status) => apply_overlay(session, &status),

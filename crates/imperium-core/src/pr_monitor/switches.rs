@@ -49,8 +49,9 @@ impl PrMonitor {
         if let (Some(on), Some((repo, number))) = (auto_fix, target) {
             match (on, state.session(session_id)) {
                 (true, Some(session)) => {
+                    let project = super::url::work_folder(&session, &repo);
                     self.review
-                        .enroll(state, &repo, number, session_id, session.project_dir());
+                        .enroll(state, &repo, number, session_id, &project);
                 }
                 (false, _) => self.review.deactivate(state, &repo, number),
                 (true, None) => {}

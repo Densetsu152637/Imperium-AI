@@ -195,7 +195,7 @@ async fn run_owner(
     let (state, repo, number) = (voice.state, voice.repo, voice.number);
     let ledger = state.pr_monitor().ledger();
     let id = session.id().to_string();
-    let dir = PathBuf::from(session.project_dir());
+    let dir = PathBuf::from(crate::pr_monitor::work_folder(session, repo));
     let merge_base = work.merge_base();
     if let Some(base) = merge_base
         && let Err((status, text)) = start_merge(&dir, repo, base).await

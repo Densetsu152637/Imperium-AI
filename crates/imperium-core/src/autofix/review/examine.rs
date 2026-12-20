@@ -199,14 +199,10 @@ async fn choose_place(
         );
         return None;
     }
-    match checkout_problem(
-        Path::new(session.project_dir()),
-        repo,
-        &pr.head_ref,
-        &pr.head_sha,
-    )
-    .await
-    {
+    // The checkout of the repository the session works in (its own folder, or the one under
+    // a parent folder the pull request's repository was found in).
+    let dir = Path::new(&crate::pr_monitor::work_folder(session, repo)).to_path_buf();
+    match checkout_problem(&dir, repo, &pr.head_ref, &pr.head_sha).await {
         Some(problem) => Some(Place::Replacement(problem)),
         None => Some(Place::Owner(session)),
     }

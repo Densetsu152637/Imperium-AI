@@ -2,7 +2,9 @@
 //! `origin`.
 
 use imperium_engine::Session;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use super::checkouts::{self, Limits};
 
 /// The repository and number in `https://github.com/<owner>/<repo>/pull/<n>`; the page a user
 /// copies may continue with `/files`, `/commits` or `/checks`, a query or a fragment.
@@ -93,18 +95,49 @@ pub(crate) fn origin_repo(folder: &Path) -> Option<String> {
 }
 
 /// Refuses a repository that is not one of the session's own `origin` remotes (a linked
-/// worktree or a subfolder of a checkout resolves to its checkout's `origin`). Another session's
-/// binding of a repository does not make it this session's.
+/// worktree or a subfolder of a checkout resolves to its checkout's `origin`). A folder that is
+/// a parent of repositories (an environment folder holding many checkouts, a worktree root)
+/// counts the checkouts found under it ([`super::checkouts`]), bounded and cached. That only
+/// says the session can reach the repository: it binds nothing, and another session's binding
+/// of a repository does not make it this session's.
 pub(crate) fn check_repo(session: &Session, repo: &str) -> Result<(), String> {
+    checkout_dir(session, repo).map(|_| ())
+}
+
+/// The folder the session works on `repo` in: its own folder when that is a checkout of the
+/// repository, else a checkout of it under one of the session's folders.
+pub(crate) fn checkout_dir(session: &Session, repo: &str) -> Result<PathBuf, String> {
     let workspace = session.workspace();
     let mut folders = workspace.folders_display();
     folders.push(workspace.root().display().to_string());
-    if folders
-        .iter()
-        .filter_map(|folder| origin_repo(Path::new(folder)))
-        .any(|origin| origin.eq_ignore_ascii_case(repo))
-    {
-        return Ok(());
+    let named = |folder: &String| {
+        origin_repo(Path::new(folder)).is_some_and(|origin| origin.eq_ignore_ascii_case(repo))
+    };
+    if let Some(folder) = folders.iter().find(|folder| named(folder)) {
+        return Ok(PathBuf::from(folder));
     }
-    Err(format!("{repo} is not this session's origin repository"))
+    let mut truncated = false;
+    for folder in &folders {
+        let (hit, cut) = checkouts::checkout_of(Path::new(folder), repo, Limits::DEFAULT);
+        if let Some(path) = hit {
+            return Ok(path);
+        }
+        truncated |= cut;
+    }
+    let more = if truncated {
+        " (the search under its folders stopped at its limits)"
+    } else {
+        ""
+    };
+    Err(format!(
+        "{repo} is not this session's origin repository{more}"
+    ))
+}
+
+/// The folder to work `repo` in, as text: [`checkout_dir`], else the session's own folder.
+pub(crate) fn work_folder(session: &Session, repo: &str) -> String {
+    checkout_dir(session, repo).map_or_else(
+        |_| session.project_dir().to_string(),
+        |dir| dir.display().to_string(),
+    )
 }
