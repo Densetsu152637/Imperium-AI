@@ -143,10 +143,14 @@ fn refuse_offline_for_agents(key: &str, verdict: Verdict) -> anyhow::Result<()> 
     match verdict {
         Verdict::User => {}
         Verdict::Agent => bail!(
-            "{key} was not changed: the daemon did not answer, and this command runs for an              agent of the daemon, so it does not write config.toml itself; set it from your own              terminal or in the app's Settings"
+            "{key} was not changed: the daemon did not answer, and this command runs for an \
+             agent of the daemon, so it does not write config.toml itself; set it from your own \
+             terminal or in the app's Settings"
         ),
         Verdict::Unknown => bail!(
-            "{key} was not changed: the daemon did not answer, and this command cannot tell              whether it runs for an agent; start imperium-core (or use the app's Settings) to              change settings"
+            "{key} was not changed: the daemon did not answer, and this command cannot tell \
+             whether it runs for an agent; start imperium-core (or use the app's Settings) to \
+             change settings"
         ),
     }
     Ok(())
@@ -241,6 +245,7 @@ mod tests {
         let unknown = refuse_offline_for_agents("k", Verdict::Unknown).unwrap_err().to_string();
         assert!(agent.contains("runs for an agent"), "{agent}");
         assert!(unknown.contains("cannot tell"), "{unknown}");
+        assert!(!agent.contains("  ") && !unknown.contains("  "), "{agent} / {unknown}");
     }
 
     #[test]
