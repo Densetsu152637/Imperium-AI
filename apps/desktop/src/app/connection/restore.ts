@@ -20,6 +20,7 @@ import { getLayout } from "../../layout/state";
 import { setModelAliases } from "../../models/modelNames";
 import { environmentOf } from "../../panels/NavigationPanels";
 import { loadSettings } from "../../settings/settings";
+import { foldersFromBefore } from "../foldersFromBefore";
 import { migrateProjects, sessionOptions, type MigrationRef } from "../migrateProjects";
 import type { ConnectionSinks } from "./sinks";
 
@@ -110,7 +111,7 @@ const environmentToSelect = (selected: string | null, envs: EnvironmentInfo[], r
 export const listEnvironments = (client: DaemonClient, sinks: ConnectionSinks, restored: Restored, migrationRef: MigrationRef): Promise<EnvironmentInfo[]> =>
   migrateProjects(
     client,
-    restored.map(([, s]) => s.summary.project_dir),
+    foldersFromBefore(restored.map(([, s]) => s.summary)),
     sinks.folderIconsRef.current,
     migrationRef,
   );

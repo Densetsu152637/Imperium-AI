@@ -81,7 +81,7 @@ export function EnvironmentsPanel({
           action={
             connected && onNew ? (
               <button type="button" className="primary" onClick={onNew}>
-                New environment
+                Create an environment
               </button>
             ) : undefined
           }
@@ -347,7 +347,7 @@ export function SessionsPanel({
           action={
             connected && onNew ? (
               <button type="button" className="primary" onClick={onNew}>
-                New session
+                Start a session
               </button>
             ) : undefined
           }
