@@ -51,6 +51,7 @@ use crate::suggestions::{SuggestTool, Suggestions};
 mod agent_config;
 mod archive;
 mod branch;
+mod caller_keys;
 mod create;
 mod environments;
 mod eval;
@@ -238,6 +239,8 @@ pub struct DaemonState {
     /// What each session's root agent runs, as clients see it (`SessionSummary.harness`);
     /// absent: the native loop.
     harness_infos: Mutex<HashMap<String, imperium_protocol::methods::HarnessInfo>>,
+    /// The digests of the sessions' caller keys ([`caller_keys`]).
+    caller_keys: caller_keys::CallerKeys,
     /// What the evaluation sessions recorded, by session id.
     evals: Mutex<HashMap<String, Arc<crate::eval::EvalRun>>>,
     /// Evaluation sessions may be made over loopback TCP, not only on the local socket.
@@ -400,6 +403,15 @@ impl DaemonState {
             &environments.list(),
             &paths.data_dir().join("environments.json"),
         );
+        // So are the rules the stricter precedence now overrules.
+        let precedence = crate::permissions::precedence_notice(
+            &settings.permissions.rules,
+            &environments.list(),
+        );
+        let over_broad_notice = match (over_broad_notice, precedence) {
+            (Some(first), Some(second)) => Some(format!("{first}\n\n{second}")),
+            (first, second) => first.or(second),
+        };
         let budgets = crate::budgets::BudgetBook::load(
             paths.data_dir().join("usage.json"),
             settings.budgets.clone(),
@@ -420,6 +432,7 @@ impl DaemonState {
             sessions: Mutex::new(HashMap::new()),
             placements: Mutex::new(HashMap::new()),
             harness_infos: Mutex::new(HashMap::new()),
+            caller_keys: caller_keys::CallerKeys::default(),
             evals: Mutex::new(HashMap::new()),
             eval_tcp: std::sync::atomic::AtomicBool::new(false),
             environments,

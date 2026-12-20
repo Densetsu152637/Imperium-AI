@@ -57,6 +57,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         1,
         TEST_FIXTURE,
     ),
+    (
+        "crates/imperium-core/src/rpc/caller_key_tests.rs",
+        2,
+        TEST_PROCESS,
+    ),
     ("crates/imperium-core/src/review.rs", 3, BUILDS),
     ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
     ("crates/imperium-core/src/state/workspaces.rs", 4, ONE_SHOT),

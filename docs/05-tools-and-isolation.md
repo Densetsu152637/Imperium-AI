@@ -932,7 +932,8 @@ approve, escalate or widen what agents may do is answered only to a process of t
 the local socket (`peer::may_grant`; `-32005` for an agent's command, a hook or an MCP server,
 which carry the spawn mark, for a loopback TCP client such as a mod's page or a script holding the
 token, for `imperium --remote`/SSH, and for the app's own Terminal pane): allowing a permission
-request (`session.respond` with `allow` or `allow_for_session`), answering an agent's questions
+request (`session.respond` with `allow` or `allow_for_session`, except by the session's creator
+with its [caller key](#caller-keys)), answering an agent's questions
 (`session.answer`), approving a request (`approvals.respond` with `approve`, which a paired phone
 with the `approve` scope still may), a session's permission mode (`session.control`
 `set_permission_mode`, in either direction: narrowing to `plan` or `ask` is the user's call too),
@@ -980,6 +981,29 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 `browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
+
+### Caller keys
+
+**The creator of a session answers its requests (implemented, protocol
+0.109).** A client that starts a session for an outside agent (the [Claude harness](20-claude-harness.md))
+answers that session's permission requests itself, as a subagent's caller does: it asks for the
+session's caller key with `session.create` `caller_key: true`, and presents it as
+`session.respond` `caller_key` with `allow` or `allow_for_session`. The daemon mints the key (a
+random 256-bit secret, of which it keeps only the SHA-256, also in the session's `.meta.json`,
+which resuming the session after a daemon restart carries over, so a restart keeps it) only for a
+creating connection that passes the person check above: never on a server, to a paired device,
+over loopback TCP, or to a process an agent ran, so an Imperium agent that starts a session or a
+harness of its own gets no key and cannot approve its own work; otherwise the session is created
+without one and a warning says why. A key answers only the session it was given for (a branch or
+a rewound fork does not inherit it; archiving and unarchiving keep it), and from any connection,
+loopback TCP included, so the right survives the harness connecting again. Where the daemon can see the
+presenting process (the local socket) it refuses one an agent ran even with the key. The key does
+not reach the requests that stay the user's alone (an extension write marked `user_only`, an MCP
+server's sampling request, a bridged call's request), nor a request the session never raised; it
+changes nothing else (rules, modes, widening settings, profiles, other sessions), and each request
+is still answered explicitly. On a server a call with a key is judged as one without. Over
+loopback TCP the key alone stands for the creator: a process that reads it from the harness's
+memory could use it, as one that reads the endpoint file's token could drive the daemon.
 
 **Who may change a connector, and which secrets it may name (implemented).** A connector is a
 command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,
@@ -1204,65 +1228,96 @@ only their environment's grants.
 
 ### Rules
 
-A rule is a tool name (`*` wildcards allowed; `*` alone is every tool), a pattern, and an
-action: `allow` (run without asking), `ask` (ask even where the tool would not), or `deny`
-(refuse at once; the model is told a rule denied it). The pattern depends on the tool:
+Rules come in two shapes, read side by side in every scope. Claude Code's three lists are the
+canonical shape:
 
-- **`run_command`:** a command prefix matched word by word (`cargo test` matches
-  `cargo test -p x`, not `cargo testing`); a final `*` word matches the rest (`git *`), and `*`
-  or `?` in a word match within it (`npm run test*`). Leading `NAME=value` assignments are
-  skipped, and the program is compared by its file name without `.exe`, `.cmd`, or `.bat` (and
-  case-insensitively on Windows), so `rm` also matches `/bin/rm` and `RM.EXE`. A line is split at
-  `;`, `&&`, `||`, `|`, `&`, and newlines (quotes are not parsed, which only makes rules
-  stricter), and each command is matched on its own: any command denied denies the line, any
-  asked asks, and the line is allowed only when every command is. Allow rules with a pattern
-  never match a line with command substitution (`` ` ``, `$(`, `<(`, `>(`) or output redirection
-  into a file (`2>&1` and redirection to `/dev/null` or `nul` are fine, but only as whole
-  words: `>nul.txt` and `>&1out` name files).
-- **File tools** (`read_file`, `write_file`, `edit_file`, `list_dir`): a path glob. `*` and `?`
-  stay within a path segment, `**` crosses segments, and `dir/**` also matches `dir`. A pattern
-  without `/` matches the file name at any depth (`.env`, `*.pem`); an absolute pattern (or one
-  starting with `~`) matches the absolute path; any other matches the path relative to the
-  working directory. Matching ignores case on Windows, and a `\\?\` prefix on a pattern is
-  ignored. The path a call names is resolved (links, junctions and Windows short names
-  followed) before matching. For a deny or ask rule, the folder an absolute pattern starts with
-  (the part before its first glob character) is resolved too, so another spelling of the same
-  folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches: the rule matches when
-  its written or its resolved spelling matches, and as written if its folder cannot be
-  resolved. A link inside the glob part of a pattern (`C:/a/*/link/**`) is not resolved. An
-  allow rule is never resolved and matches only as written, so it must name the folder's
-  resolved path: an allow written through a link or short name matches nothing and the call
-  asks, and replacing an allowed folder with a link later does not carry the allow to the
+```toml
+[permissions]
+allow = ["Bash(cargo test *)", "Bash(git status)", "Read(~/.cargo/**)", "mcp__github__get_*"]
+ask = ["Bash(git push *)"]
+deny = ["Read(./.env)", "Read(./.env.*)", "Bash(cargo publish *)"]
+```
+
+The older `rules = [{ tool, pattern, action }]` entries are still read: the daemon converts them
+to the lists when it evaluates a call (`imperium permissions migrate --dry-run` prints the
+conversion), and an older allow rule the conversion holds back ("needs review": one that would
+allow more in the new grammar, or let a command run any code) is not applied. The grammar, as in
+Claude Code:
+
+- **Tool names.** `Bash` is `run_command`; `Read` covers `read_file`, `list_dir`, `glob` and
+  `grep`; `Edit` covers `write_file` and `edit_file`; `WebFetch` is `web_fetch`; `WebSearch` is
+  `web_search`; `Agent(name)` is `spawn_agent`; `mcp__<server>__<tool>` as written. Imperium's own
+  names are accepted as aliases (`run_command(cargo test *)`). Other tools keep their names.
+- **`Bash(...)`.** A whole-text glob where `*` matches any text; a trailing `:*`, or a `*` after a space, also
+  matches the bare command (`ls *` matches `ls`). The line is read both as `sh` and as `cmd` read
+  it: it splits at `;`, `&&`, `||`, `|`, `|&`, `&` and newlines, wrappers (`timeout`, `nice`,
+  `nohup`, `xargs`, ...) are stripped before matching, and deny and ask rules also match inside
+  substitutions and control-flow bodies. A deny or ask rule matches when it matches any command
+  of the line in either reading; an allow rule only when every command is allowed in both, and
+  never a line that cannot be read in full (an open quote, a substitution, a dangling `&&`) or
+  that is longer than 10,000 characters.
+- **Redirects.** Output redirect targets and `tee` destinations are checked as `Edit` calls, input
+  redirects as `Read` calls: a deny or ask rule on a target denies or asks for the line. Any
+  redirect to or from a file keeps an allow rule from matching the line (`2>&1` and `/dev/null` or
+  `nul` are not files), unless the user turned on **`permissions.check_redirect_targets`**: then
+  the line may match an allow rule once every target is plainly named (no `~`, glob or
+  variable), lies in the working directory once links are resolved (a dangling link, whose
+  target does not exist yet, never passes), is not covered by the safety floor, and no ask rule
+  names it.
+- **`Read(...)` and `Edit(...)`.** gitignore syntax with four anchors: `//path` from the
+  filesystem root, `~/path` from home, `/path` from the scope's folder (the environment's first
+  folder for environment and repository rules, the configuration folder for the user's), and
+  `path` or `./path` from the working directory. A bare name matches at any depth. **A `Read` deny
+  also refuses an `Edit` of the same path.**
+  Matching ignores case on Windows. The path a call names is resolved (links, junctions and
+  Windows short names followed) before matching. For a deny or ask rule, the folder an absolute
+  pattern starts with (the part before its first glob character) is resolved too, so another
+  spelling of the same folder (`C:/Users/RUNNER~1`, a junction, `/tmp` on macOS) still matches:
+  the rule matches when its written or its resolved spelling matches, and as written if its
+  folder cannot be resolved. A link inside the glob part of a pattern (`C:/a/*/link/**`) is not
+  resolved. An allow rule is never resolved and matches only as written, so it must name the
+  folder's resolved path: an allow written through a link or short name matches nothing and the
+  call asks, and replacing an allowed folder with a link later does not carry the allow to the
   link's target.
-- **Other tools** (MCP tools, web and browser tools, memory, and the app config tools
-  `set_model_card`, `install_extension`, `uninstall_extension`): only rules without a pattern
-  match. `set_model_card` runs without asking by default. `install_extension` and
-  `uninstall_extension` always ask, in every permission mode: an agent never installs an
-  extension without the user's explicit approval. They are the tool provider's `always_asks`
-  (as for `browser_download`, above): approved afresh for each call, not covered by "allow for
-  this session", an allow rule, pre-approval, the `auto` classifier or the `full` mode, with no
-  "always allow" rule offered; a deny rule or plan mode still refuses them
+- **Other tools** (MCP tools, web and browser tools, memory, `set_model_card`,
+  `install_extension`, `uninstall_extension`, and the review pane's `git_commit` and
+  `open_pull_request`): the bare name, or an MCP glob. An allow glob must start with a literal
+  `mcp__<server>__`; an unanchored allow glob (`*`) allows nothing. `install_extension` and
+  `uninstall_extension` always ask, in every permission mode: they are the tool provider's
+  `always_asks` (as for `browser_download`, above), approved afresh for each call, not covered by
+  "allow for this session", an allow rule, pre-approval, the `auto` classifier or the `full`
+  mode; a deny rule or plan mode still refuses them
   ([06](06-extensibility.md#agents-manage-the-app-config-implemented)). Approving the install does
-  not let the installed code run, or load: a skill or plugin an agent installs is withheld by
-  the load-time gate (no skills, commands, agents, hooks or servers) until the user approves it in
-  the Imperium desktop app, and a plugin with hooks or MCP servers is also installed turned off,
-  so `activate_plugin` (which never asks) cannot start it.
-- **The review pane's steps** `git_commit` (commit a session's changes) and
-  `open_pull_request` (push the branch and open a pull request with `gh`): not agent tools but
-  the user's own actions from the review pane, gated the same way with rules without a
-  pattern. Without a rule they ask (the pane asks for a yes before running); `allow` runs them
-  at once, `deny` refuses them. A wildcard rule counts too: `{ tool = "*", action = "allow" }`
-  also allows `git_commit` and `open_pull_request`, so they no longer ask
+  not let the installed code run, or load: a skill or plugin an agent installs is withheld by the
+  load-time gate until the user approves it in the Imperium desktop app. `git_commit` and
+  `open_pull_request` ask without a rule (the pane asks for a yes before running)
   ([review pane](14-projects-and-automation.md#review-pane-implemented)).
 
-Evaluation: every matching rule of both scopes is collected; an environment rule overrides the
-global rules of equal specificity (both name the tool exactly or both use a wildcard, and their
-patterns have the same number of literal characters); of what is left, **deny wins over ask,
-and ask over allow**. So a specific allow does not lift a broader deny, while an environment can
-turn a global `deny run_command cargo publish` into an allow with the same rule. With no
-matching rule the tool's default applies. A rule is checked before `tool.before` hooks run; an
-allow rule skips the approval but not the required-context check of
+**Precedence: deny, then ask, then allow, across every scope** (implemented). The scopes are the
+user's `[permissions]` (its lists and older rules), the environment's rules in
+`environments.json`, and the repository's files (below). The first list with a match decides;
+which scope a rule comes from, and how specific it is, never changes the order. So no
+environment allow lifts a global deny or ask any more (the older "an environment rule overrides a
+global rule of equal specificity" is gone): where a saved pair relied on it, the call now asks or
+is refused, never the reverse, and the first session someone watches shows a one-time notice
+naming each such pair. Allow rules from different scopes may cover different commands of one
+line. With no matching rule, the mode and the tool's default decide, or, for a command, the
+[read-only command set](#the-read-only-command-set) when it is on. A rule is checked before
+`tool.before` hooks run; an allow rule skips the approval but not the required-context check of
 [workflow enforcement](18-workflow-contract.md).
+
+**A bare-tool deny takes the tool away** (implemented): a deny rule with no specifier (`Bash`,
+`WebFetch`, `mcp__github`, an older `{ tool = "web_search", action = "deny" }`) also removes the
+tool from the list the model is given, from the next call on. A call to it is still refused by
+the rule.
+
+**The repository's rules.** A project's `.imperium/config.toml` (with `config.local.toml`) and its
+`.claude/settings.json` add their `ask` and `deny` lists to every session of the environment from
+the first call (an older `rules` entry there adds its ask and deny rules too). Their `allow`
+rules are read and held for the trust step, and **change no decision before trust**: a
+repository's allow never reaches a call here. A malformed `.claude/settings.json` adds nothing
+and is named in the migration report.
+
 *Always this session* allows a tool for the session where its default would ask, but an ask
 rule asks every time, whatever the session allowed (an allow rule is how to stop the asking).
 For `run_command` (and a provider tool that runs a command, judged as `run_command`) it allows
@@ -1272,7 +1327,111 @@ session* and `imperium chat` *[a]lways this exact command this session*. A tool-
 `run_command` session allowance (as an older daemon kept) is ignored, with a warning logged once
 per session; a tool an unattended session was started with pre-approved is not a session
 allowance and still runs as described under [permission modes](#permission-modes-implemented).
-Rules apply to running sessions from their next call.
+Rules apply to running sessions from their next call; the opt-in settings below, to sessions
+started after they change.
+
+#### The decision pipeline
+
+The daemon decides a call in this order; nothing later undoes an earlier step
+(`Permissions::judge`, and the engine's checks before it):
+
+1. **Configuration refusal:** a file tool's write into the user's skills, agents, commands,
+   mods, plugins or `config.toml`, and a command that changes what only the user may (the trusted
+   projects, an opt-in setting, any `user_only` key), are refused in every mode.
+2. **Profile narrowing:** an agent permission profile hides and refuses tools before any rule is
+   read.
+3. **Deny rules** refuse.
+4. **Plan mode** refuses writes, commands outside the read-only set, and tools that would ask.
+5. **Agent installs** (`always_asks`) ask every time.
+6. **The safety floor** asks every time (and a subagent's `git push` is refused).
+7. **A capped turn** asks for everything but reads, the read-only set included.
+8. **User-only and bridged requests** are answered by the user only.
+9. **Ask rules** ask every time.
+10. **Allow rules, the read-only set and the mode** decide what is left.
+
+A test in `imperium-policy` (`tests/precedence.rs`) holds an allow rule for every tool and the
+read-only set on, and checks that each of steps 1 to 9 still decides.
+
+#### The read-only command set
+
+Off until the user turns on **`permissions.read_only_commands`**. Then a command that only reads
+or prints runs without a rule in every mode but `ask` (in `plan` it runs like a read), unless a
+deny or ask rule, the floor or a capped turn says otherwise. The set (`imperium_policy::read_only`):
+`ls`, `cat`, `head`, `tail`, `grep` (`egrep`, `fgrep`), `find`, `wc`, `diff`, `stat`, `du`,
+`tree`, `cut`, `sort`, `file`, `realpath`, `cd`, `pwd`, `echo`, `which`, `date`, `true`,
+`false`, `whoami`, `uname`, `basename`, `dirname`, `tr`; read-only `git` (`status`, `log`,
+`diff`, `show`, `rev-parse`, `ls-files`, `blame`, `describe`, and the listing forms of `branch`,
+`tag`, `remote` and `stash`); `dir`, `type`, `findstr` and `where` on Windows; and pure-compute
+one-liners whose words prove they only print: `echo $((270 + 167))` (digits and operators only)
+and `awk 'BEGIN {print 7305+166}'` (one single-quoted `BEGIN` program, no `system`, `getline`,
+`ENVIRON`, `>` or `|`). The line is read as the shell that runs it reads it (`cmd` on Windows,
+`sh` elsewhere), so the two compute one-liners count only under `sh`. **Interpreter one-liners
+(`python -c`, `perl -e`, `node -e`) are never in the set.**
+
+**Flags are allowed per command, not banned.** Each command (and each `git` subcommand) is in
+the set only with flags from its own list, matched exactly: a flag not on it keeps the line out,
+and so does an abbreviation GNU programs would accept (`grep --recur`, `sort --o=`), a value the
+list does not take (`grep -d rec`, `--files0=`), and any `--name=value` the list does not name.
+A flag whose value GNU takes from the next word but another build (BSD, macOS) takes no value
+for is in the set only with the value attached (`grep -C0`, `--context=1`, `ls -w80`): `grep -r
+-C 0 x`, `ls -I x` and `tree --charset x` ask, since GNU would read the working directory there.
+No listed flag writes, runs a program or names a file the check below does not cover, so these
+are never on a list: `find -exec`/`-delete`/`-fprint`/`-newer`, `sort -o`/`-T`/`--compress-program`,
+`tail -f`, `diff --from-file`/`-l`, `grep -d`/`--exclude-from`, `wc --files0-from`, `git -c`,
+`git diff --output`/`-O`/`--ext-diff`, `git blame --contents`/`-S`, `git log -L`, `date -s`,
+`which` with reading flags, and `findstr /f:` or `/d:`. Windows' `sort`, `find` and `tree` are
+read both as `cmd`'s program and as a POSIX build of the same name, and must pass either way
+(`tree /f` walks the working directory).
+
+Also kept out: **a word that may expand, anywhere in the command** (`basename "$GITHUB_TOKEN"`,
+`date "+$KEY"`, a backquote, and under `cmd` `%VAR%` or `!VAR!`, even quoted), since it could
+print a secret held in the environment; only `echo`'s arithmetic (`$((270 + 167))`) is read.
+Quoting is not looked at, so `grep 'end$' file` asks too. Under `cmd` a single quote anywhere
+keeps the line out (Git for Windows' POSIX programs strip it, so `cat '.env'` opens `.env`), and
+so does a `:` in a `where` word (`where C:\Users\me\.ssh:*` lists that folder). Also any redirect to or from a file, a
+substitution, a wrapper or launcher (`sudo`, `env`, `timeout`, `xargs`), a leading assignment
+(`PATH=...`), a program named by path (`./cat`), `ps`, and an unreadable or over-long line.
+
+**Path arguments are `Read` calls.** Every path a command of the set names, and the folder a
+recursive one starts from, is resolved to its real path (symbolic
+links, junctions and other reparse points) and checked. A command that reads the working
+directory when it names no path (`ls`, `dir`, `grep -r x`, `find`, `ls -R`, `du`, `tree`, `dir /s`)
+has `.` checked as if named, so `cd ~/.ssh && ls` asks. `findstr /s` and `dir /s` match a file
+spec in every folder below the one it names, so that folder is checked as a recursive command's
+(`findstr /s key *.pem` asks when a `.pem` lies in any subfolder):
+
+- a `Read` deny rule on it refuses the command, and a `Read` ask rule makes it ask, whether the
+  set is on or off;
+- a secret file (the floor's list: `.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`,
+  `id_ed25519*`, `id_ecdsa*`, `.npmrc`, `.pypirc`, `.netrc`, ...) or a path in a credential
+  folder (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.azure`, `~/.kube`, `~/.docker`,
+  `~/.config/gcloud`, `~/.config/gh`, `~/.password-store`, `~/.git-credentials`,
+  `~/.cargo/credentials`, ...; `CREDENTIAL_PATHS`) keeps the command out of the set, so it asks
+  (and in a headless run is denied);
+- so does a path that cannot be read from its words (`$HOME/...`, `${X}`, `~user`, a glob outside
+  the last segment), a glob any of whose matches is one of the above (`cat ~/.ssh/*`), a recursive
+  command that starts at or above a credential folder (`grep -r token ~`), or one whose folder
+  holds a secret file or a link to one (within its first 5,000 entries; a larger folder counts as
+  holding one), and a secret path named inside a revision (`git show HEAD:.env`).
+
+The set needs the session's folder on this machine: commands in a container, WSL or SSH runtime
+are never in it.
+
+#### Opt-in settings
+
+Every change to what runs unasked is off until the user turns it on, in Settings or with
+`imperium config set permissions.<name> true` from their own terminal:
+
+| Setting | Default | What it changes when on |
+| --- | --- | --- |
+| `permissions.read_only_commands` | `false` | the [read-only command set](#the-read-only-command-set) runs without a rule |
+| `permissions.check_redirect_targets` | `false` | a command with a redirect may match an allow rule once its targets pass the check above |
+| `permissions.accept_edits_commands` | `false` | `accept_edits` will also run in-scope `mkdir`, `touch`, `mv`, `cp`, `rm`, `rmdir`, `sed -i` (read and kept; applied when the modes' update lands) |
+
+All three are [user-only](#user-only-settings): `config.set` of one from anyone but the user's own
+process (the MCP bridge, a harness client, an agent's command) is refused with
+`USER_ONLY_SETTING` (`-32013`), the floor refuses an agent's `imperium config set|unset` of one,
+and file tools never write `config.toml`.
 
 Approval requests carry a `suggested_rule` (`permission_requested`): the command and its
 subcommand for a simple command line (none for a line of several commands, substitution, or
@@ -1319,13 +1478,14 @@ a warning for each, and the first session someone watches (not a background, pre
 evaluation one) shows a one-time notice, beginning "Saved allow rules that would let a command
 run any code are not applied", that names each rule and the file it is in, so the user can
 review it in Settings → Permissions. `imperium chat` writes that notice to standard error as a
-`warning:` line. A later stage migrates them.
+`warning:` line. The conversion to the lists holds them as "needs review", not applied.
 
 Rules are a convenience on top of the folder sandbox and the isolation tiers, not a sandbox of
-their own: a shell can reach a denied program in ways a prefix cannot see (`sh -c`, scripts,
-aliases). Not yet: domain rules for `web_fetch`, and logging every decision in the session
-journal beyond the events it already records (the [`auto` mode](#auto-mode-implemented)
-journals its own).
+their own: a shell can reach a denied program in ways the line's text cannot show (scripts,
+aliases). Not yet: `WebFetch(domain:...)` and `Agent(name)` rules with a specifier decide
+nothing (the calls carry no host or profile to the rules yet; bare `WebFetch` and `Agent` rules
+apply), and logging every decision in the session journal beyond the events it already records
+(the [`auto` mode](#auto-mode-implemented) journals its own).
 
 ### Agent permission profiles (implemented)
 
@@ -2209,7 +2369,7 @@ command the daemon.
 | Endpoint file (access token, port, socket path) | `<data>/daemon.json` | Linux: `/dev/null` bound over it; macOS: `file-read*` denied |
 | Local socket (`daemon.socket`) | `<data>/ipc/`, or the `daemon.socket_dir` folder (`daemon.sock`, `endpoint.json`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
 | Paired phones | `<data>/devices.json` (SHA-256 of each token) | hidden like the endpoint file |
-| Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: the remote's token and its forwarded loopback port) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
+| Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: for an SSH forward, the remote's token and its forwarded loopback port; a TLS remote's record holds its address and pin only, its token being a secret in the secret store) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
 | Encrypted secret store and its key | `<data>/secrets.enc`, `secrets.key`, `secrets.lock`, and the file named by `IMPERIUM_SECRETS_PASSPHRASE_FILE` | hidden like the endpoint file (a keychain-backed store has no files) |
 | The signed-in browser profile (cookies, sign-ins) | `<data>/browser` | hidden like the socket folder (tmpfs, or denied); made at daemon start so it exists to be hidden |
 | The user's runtime folder: the session bus and keyring (the Secret Service holds the keychain's secrets), the systemd user manager's private socket (`systemd-run --user` would start a process outside the sandbox), ssh and gpg agent sockets, a rootless container runtime's socket | `$XDG_RUNTIME_DIR`, or `/run/user/<uid>` when it is unset | Linux: the whole folder is replaced by an empty tmpfs. Hiding it whole, not socket by socket, is deliberate: any one socket left in it can hand a command more than the sandbox gives it, and a list of known ones goes stale. The cost is that a Wayland socket there is hidden too, so Wayland programs do not start in the OS tier. X11 is not hidden by this: see the abstract-socket limit below |
@@ -2819,6 +2979,40 @@ recorded endpoint then has no URL, only that socket
 ([02](02-architecture.md#protocol)). For a server in a container, `--server-dir <host folder>` (with `--socket`) reads the folder's `endpoint.json` with `cat` and forwards its `daemon.sock`, without `imperium` on the host or anything started there. Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
 recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
+
+<a id="tls-remotes"></a>**TLS remotes (implemented, server package stage 6):** a server's remote TLS
+listener ([02](02-architecture.md#remote-tls-listener)) is reached directly, without SSH:
+
+- `imperium remote add <name> wss://<host>:<port> [--pin sha256/<base64>]` records the listener
+  in `<data>/remotes/<name>.json` (address and pin only, with `/rpc` added to a bare address) and
+  reads the server's remote token from standard input, or prompts for it without echo at a
+  terminal. The token is never an argument, so it is not in the process list. It is stored as the
+  secret `remote.<name>.token` in this machine's secret store (not at all where secrets are a
+  read-only folder of Docker secrets: the command is refused first, naming the secret). A name is
+  lower case letters, digits, `-` and `_`; an address is `wss://` only (no plain-text remote),
+  with no user name, query or fragment; an existing remote is not replaced (`remove` it first).
+  `imperium remote list` shows each remote's name, kind, address and what is trusted, never a
+  token; `imperium remote remove <name>` forgets a TLS remote and its token.
+- `imperium --remote <name> ...` reads the record, then the token from the secret store, and
+  connects to the listener with TLS 1.3 and `Authorization: Bearer <token>` on the upgrade. The
+  pin is what `imperium server info` prints on the server (the SHA-256 of the certificate's
+  SubjectPublicKeyInfo). **With a pin, the server is trusted only if its key matches** (chain,
+  host name and dates are not consulted, and the handshake must be signed by that key); a
+  self-signed listener, which is what the daemon makes by default, needs one. **Without a pin**
+  the platform's certificate verifier decides, host name included, for an operator certificate
+  from a public CA. There is no trust on first use: a pin is never learned or updated from what
+  the server shows. A key that changed (the generated key file was deleted) fails as a mismatch
+  until the remote is added again with the new pin.
+- Failure never weakens the connection. A server that fails the pin or the platform check is an
+  error before any request is sent (the token is only sent after the handshake is verified),
+  and is not retried differently; there is no plain-text, unpinned or unauthenticated fallback.
+  The client also refuses to send a token in the clear to a `ws://` address that is not on this
+  machine, and a `wss://` remote with no stored token is an error rather than an unauthenticated
+  request. Errors and the record name the secret, never its value. A connection attempt gives up
+  after 20 s.
+- The listener serves what the local socket does not: the calls only the local socket may make
+  stay refused over TLS ([02](02-architecture.md#remote-tls-listener)). The desktop app's
+  forwarder for a TLS server is separate work (server package stage 10).
 
 - Hosts are configured from `~/.ssh/config` entries or added manually; keys stay in the user's
   SSH agent. Imperium never stores SSH passwords.
