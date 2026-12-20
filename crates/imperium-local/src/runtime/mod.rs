@@ -38,6 +38,7 @@ mod extract;
 mod release;
 mod resolve;
 mod roots;
+mod tag;
 #[cfg(test)]
 mod tests;
 mod verdict;
@@ -48,4 +49,5 @@ pub(crate) use self::extract::*;
 pub use self::release::*;
 pub use self::resolve::*;
 pub use self::roots::*;
+pub use self::tag::*;
 pub use self::verdict::*;

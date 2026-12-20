@@ -137,14 +137,21 @@ pub(super) fn device_family(backend: &str) -> Option<&'static str> {
     }
 }
 
-/// The llama.cpp build number in a `--version` line such as `version: 6000 (58670d1)` (or
-/// `version: b6000 (...)`), comparable with a release ref's ([`ref_build`]).
+/// The llama.cpp build number in a `--version` line, in either form it has had: the older
+/// `version: 6000 (58670d1)` (or `version: b6000 (...)`) and the semver one,
+/// `version: 1.1.0-dev (build 12823, commit 3ab385146)`. Comparable with a release ref's
+/// ([`ref_build`]).
 pub fn build_number(version: Option<&str>) -> Option<u64> {
-    let word = version?
-        .trim()
-        .strip_prefix("version:")?
-        .split_whitespace()
-        .next()?;
+    let text = version?.trim().strip_prefix("version:")?.trim();
+    let named = text.split_once("(build ").map(|(_, rest)| {
+        rest.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+    });
+    if let Some(build) = named.and_then(|digits| digits.parse().ok()) {
+        return Some(build);
+    }
+    let word = text.split_whitespace().next()?;
     word.strip_prefix('b').unwrap_or(word).parse().ok()
 }
 

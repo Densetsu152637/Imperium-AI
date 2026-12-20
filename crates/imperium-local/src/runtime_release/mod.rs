@@ -107,7 +107,7 @@ pub fn plan(release: &Release, packs: &[String], api: &str) -> Result<Plan, Inst
     if !valid_ref(&release.tag_name) {
         return Err(InstallError::Release(
             release.tag_name.clone(),
-            "the release is not a build such as b12180".into(),
+            "the release is not a resolved build such as b12180 (a version such as v1.2.0 is read as the build it names)".into(),
         ));
     }
     let mut first: Option<Plan> = None;
