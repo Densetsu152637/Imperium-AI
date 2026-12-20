@@ -932,7 +932,8 @@ approve, escalate or widen what agents may do is answered only to a process of t
 the local socket (`peer::may_grant`; `-32005` for an agent's command, a hook or an MCP server,
 which carry the spawn mark, for a loopback TCP client such as a mod's page or a script holding the
 token, for `imperium --remote`/SSH, and for the app's own Terminal pane): allowing a permission
-request (`session.respond` with `allow` or `allow_for_session`), answering an agent's questions
+request (`session.respond` with `allow` or `allow_for_session`, except by the session's creator
+with its [caller key](#caller-keys)), answering an agent's questions
 (`session.answer`), approving a request (`approvals.respond` with `approve`, which a paired phone
 with the `approve` scope still may), a session's permission mode (`session.control`
 `set_permission_mode`, in either direction: narrowing to `plan` or `ask` is the user's call too),
@@ -980,6 +981,29 @@ the local daemon for a window (`session_erase`, `plugin_approve`, `auto_merge_en
 `browser_control`, `browser_act`) make the same check: the window names the daemon it is attached
 to, and a session, plugin or pull request named for another daemon is refused before anything is
 sent.
+
+### Caller keys
+
+**The creator of a session answers its requests (implemented, protocol
+0.109).** A client that starts a session for an outside agent (the [Claude harness](20-claude-harness.md))
+answers that session's permission requests itself, as a subagent's caller does: it asks for the
+session's caller key with `session.create` `caller_key: true`, and presents it as
+`session.respond` `caller_key` with `allow` or `allow_for_session`. The daemon mints the key (a
+random 256-bit secret, of which it keeps only the SHA-256, also in the session's `.meta.json`,
+which resuming the session after a daemon restart carries over, so a restart keeps it) only for a
+creating connection that passes the person check above: never on a server, to a paired device,
+over loopback TCP, or to a process an agent ran, so an Imperium agent that starts a session or a
+harness of its own gets no key and cannot approve its own work; otherwise the session is created
+without one and a warning says why. A key answers only the session it was given for (a branch or
+a rewound fork does not inherit it; archiving and unarchiving keep it), and from any connection,
+loopback TCP included, so the right survives the harness connecting again. Where the daemon can see the
+presenting process (the local socket) it refuses one an agent ran even with the key. The key does
+not reach the requests that stay the user's alone (an extension write marked `user_only`, an MCP
+server's sampling request, a bridged call's request), nor a request the session never raised; it
+changes nothing else (rules, modes, widening settings, profiles, other sessions), and each request
+is still answered explicitly. On a server a call with a key is judged as one without. Over
+loopback TCP the key alone stands for the creator: a process that reads it from the harness's
+memory could use it, as one that reads the endpoint file's token could drive the daemon.
 
 **Who may change a connector, and which secrets it may name (implemented).** A connector is a
 command the daemon runs or a URL it sends a keychain secret to, so `mcp.save`, `mcp.install`,
@@ -2345,7 +2369,7 @@ command the daemon.
 | Endpoint file (access token, port, socket path) | `<data>/daemon.json` | Linux: `/dev/null` bound over it; macOS: `file-read*` denied |
 | Local socket (`daemon.socket`) | `<data>/ipc/`, or the `daemon.socket_dir` folder (`daemon.sock`, `endpoint.json`) | Linux: empty tmpfs over the folder; macOS: `file-read*` and `network-outbound` to a unix socket under it denied |
 | Paired phones | `<data>/devices.json` (SHA-256 of each token) | hidden like the endpoint file |
-| Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: the remote's token and its forwarded loopback port) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
+| Forwarded remote daemons (`imperium remote`) | `<data>/remotes/` (`<name>.json`: for an SSH forward, the remote's token and its forwarded loopback port; a TLS remote's record holds its address and pin only, its token being a secret in the secret store) | hidden like the socket folder (tmpfs, or denied). The forwarded local ports are not denied on macOS: they are not known when the daemon starts, and the token is hidden |
 | Encrypted secret store and its key | `<data>/secrets.enc`, `secrets.key`, `secrets.lock`, and the file named by `IMPERIUM_SECRETS_PASSPHRASE_FILE` | hidden like the endpoint file (a keychain-backed store has no files) |
 | The signed-in browser profile (cookies, sign-ins) | `<data>/browser` | hidden like the socket folder (tmpfs, or denied); made at daemon start so it exists to be hidden |
 | The user's runtime folder: the session bus and keyring (the Secret Service holds the keychain's secrets), the systemd user manager's private socket (`systemd-run --user` would start a process outside the sandbox), ssh and gpg agent sockets, a rootless container runtime's socket | `$XDG_RUNTIME_DIR`, or `/run/user/<uid>` when it is unset | Linux: the whole folder is replaced by an empty tmpfs. Hiding it whole, not socket by socket, is deliberate: any one socket left in it can hand a command more than the sandbox gives it, and a list of known ones goes stale. The cost is that a Wayland socket there is hidden too, so Wayland programs do not start in the OS tier. X11 is not hidden by this: see the abstract-socket limit below |
@@ -2955,6 +2979,40 @@ recorded endpoint then has no URL, only that socket
 ([02](02-architecture.md#protocol)). For a server in a container, `--server-dir <host folder>` (with `--socket`) reads the folder's `endpoint.json` with `cat` and forwards its `daemon.sock`, without `imperium` on the host or anything started there. Not yet: installing `imperium-core` on the host,
 `~/.ssh/config` discovery in the app, choosing a remote in the desktop app (its connection form accepts the
 recorded URL and token), and cross-host routing. The calls the daemon answers only to a process of the user's own on its local socket (pairing a phone, the OpenAI-compatible API and its token, connectors, plugin secrets, runtime downloads, the terminal settings) are refused over `imperium --remote` and any other SSH-forwarded connection, and from the app's own Terminal pane (its shell carries the spawn mark): they need a local session on the host itself.
+
+<a id="tls-remotes"></a>**TLS remotes (implemented, server package stage 6):** a server's remote TLS
+listener ([02](02-architecture.md#remote-tls-listener)) is reached directly, without SSH:
+
+- `imperium remote add <name> wss://<host>:<port> [--pin sha256/<base64>]` records the listener
+  in `<data>/remotes/<name>.json` (address and pin only, with `/rpc` added to a bare address) and
+  reads the server's remote token from standard input, or prompts for it without echo at a
+  terminal. The token is never an argument, so it is not in the process list. It is stored as the
+  secret `remote.<name>.token` in this machine's secret store (not at all where secrets are a
+  read-only folder of Docker secrets: the command is refused first, naming the secret). A name is
+  lower case letters, digits, `-` and `_`; an address is `wss://` only (no plain-text remote),
+  with no user name, query or fragment; an existing remote is not replaced (`remove` it first).
+  `imperium remote list` shows each remote's name, kind, address and what is trusted, never a
+  token; `imperium remote remove <name>` forgets a TLS remote and its token.
+- `imperium --remote <name> ...` reads the record, then the token from the secret store, and
+  connects to the listener with TLS 1.3 and `Authorization: Bearer <token>` on the upgrade. The
+  pin is what `imperium server info` prints on the server (the SHA-256 of the certificate's
+  SubjectPublicKeyInfo). **With a pin, the server is trusted only if its key matches** (chain,
+  host name and dates are not consulted, and the handshake must be signed by that key); a
+  self-signed listener, which is what the daemon makes by default, needs one. **Without a pin**
+  the platform's certificate verifier decides, host name included, for an operator certificate
+  from a public CA. There is no trust on first use: a pin is never learned or updated from what
+  the server shows. A key that changed (the generated key file was deleted) fails as a mismatch
+  until the remote is added again with the new pin.
+- Failure never weakens the connection. A server that fails the pin or the platform check is an
+  error before any request is sent (the token is only sent after the handshake is verified),
+  and is not retried differently; there is no plain-text, unpinned or unauthenticated fallback.
+  The client also refuses to send a token in the clear to a `ws://` address that is not on this
+  machine, and a `wss://` remote with no stored token is an error rather than an unauthenticated
+  request. Errors and the record name the secret, never its value. A connection attempt gives up
+  after 20 s.
+- The listener serves what the local socket does not: the calls only the local socket may make
+  stay refused over TLS ([02](02-architecture.md#remote-tls-listener)). The desktop app's
+  forwarder for a TLS server is separate work (server package stage 10).
 
 - Hosts are configured from `~/.ssh/config` entries or added manually; keys stay in the user's
   SSH agent. Imperium never stores SSH passwords.

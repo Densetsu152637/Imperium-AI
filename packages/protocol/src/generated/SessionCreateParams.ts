@@ -44,4 +44,13 @@ read_only?: boolean,
  * at creation (`SessionSummary.harness`). Needs `ratio.enabled` in the user's own
  * configuration, and only the user selects one (`-32005` to anyone else). Added in 0.103.
  */
-harness?: string, };
+harness?: string, 
+/**
+ * Ask for the session's caller key (`SessionCreateResult.caller_key`): the right to allow
+ * this session's permission requests, and only this session's, from any later connection
+ * that presents it with `session.respond`. It is given only to a creating connection that
+ * is a process of the user's own on the local socket (the person check every grant passes),
+ * never on a server, to a paired device, over loopback TCP or to a process an agent ran;
+ * otherwise the session is created without one and a warning says why. Added in 0.109.
+ */
+caller_key?: boolean, };

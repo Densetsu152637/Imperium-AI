@@ -338,6 +338,7 @@ impl DaemonState {
                 "pinned": summary.pinned,
             })
         });
+        // The rest of the record, the caller key's digest included, is kept for an unarchive.
         meta["archived"] = Value::Bool(true);
         meta["archived_at"] = summary.archived_at.into();
         meta["title"] = summary.title.clone().into();
@@ -592,6 +593,7 @@ impl DaemonState {
             ] {
                 fields.remove(key);
             }
+            // The caller key's digest is kept: the resume below carries it over.
         }
         if let Err(error) = write_meta(&path, &meta.to_string()) {
             restore(self);

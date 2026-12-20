@@ -178,6 +178,15 @@ pub struct SessionCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub harness: Option<String>,
+    /// Ask for the session's caller key (`SessionCreateResult.caller_key`): the right to allow
+    /// this session's permission requests, and only this session's, from any later connection
+    /// that presents it with `session.respond`. It is given only to a creating connection that
+    /// is a process of the user's own on the local socket (the person check every grant passes),
+    /// never on a server, to a paired device, over loopback TCP or to a process an agent ran;
+    /// otherwise the session is created without one and a warning says why. Added in 0.109.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub caller_key: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -200,6 +209,11 @@ pub struct SessionCreateResult {
     /// because `worktrees.mode` is `off`.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// The caller key `caller_key: true` asked for, when it was given: a secret the creator
+    /// keeps and never shows, and presents as `SessionRespondParams.caller_key`. Added in 0.109.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub caller_key: Option<String>,
 }
 
 /// An environment: a named set of folders sessions work in. The folders are the sandbox the

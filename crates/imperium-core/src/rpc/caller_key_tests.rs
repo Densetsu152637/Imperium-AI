@@ -1,0 +1,377 @@
+//! The caller key (protocol 0.109): the connection that created a session may allow that
+//! session's permission requests, and only that session's, from any later connection; an
+//! agent-run process, a server and every other session's requests stay where they were.
+
+use super::*;
+use imperium_config::{Config, Layer, MemorySecrets, Paths};
+use imperium_protocol::jsonrpc::Outcome;
+use imperium_protocol::session::SessionEvent;
+
+struct Daemon {
+    state: Arc<DaemonState>,
+    home: tempfile::TempDir,
+}
+
+fn daemon(server: bool) -> Daemon {
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+    settings.daemon.server = server;
+    let state = DaemonState::with_secrets(
+        Paths::under(home.path()),
+        settings,
+        None,
+        Arc::new(MemorySecrets::new()),
+    );
+    Daemon { state, home }
+}
+
+fn request(id: i64, method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+
+fn handshaken(connection: Connection) -> Connection {
+    let mut connection = connection;
+    connection.handle_text(&request(
+        1,
+        Handshake::NAME,
+        json!({
+            "client": {"name": "test", "version": "0"},
+            "protocol": {"major": PROTOCOL_VERSION.major, "minor": PROTOCOL_VERSION.minor}
+        }),
+    ));
+    connection
+}
+
+fn outcome(handled: &Handled) -> Result<Value, ErrorObject> {
+    match &handled
+        .response
+        .as_ref()
+        .expect("an immediate reply")
+        .outcome
+    {
+        Outcome::Result(result) => Ok(result.clone()),
+        Outcome::Error(error) => Err(error.clone()),
+    }
+}
+
+fn refused(handled: &Handled) -> String {
+    match outcome(handled) {
+        Err(error) if error.code == codes::FORBIDDEN => error.message,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Creates a session over `creator`, asking for its caller key.
+fn create(creator: &mut Connection, folder: &std::path::Path) -> Value {
+    outcome(&creator.handle_text(&request(
+        2,
+        SessionCreate::NAME,
+        json!({"project_dir": folder, "caller_key": true}),
+    )))
+    .expect("the session is created")
+}
+
+/// Records a permission request in session `id`, as its agent would raise one.
+fn ask(connection: &Connection, id: &str, request_id: u64, tool: &str, user_only: bool) {
+    connection
+        .session(id)
+        .unwrap()
+        .notify(SessionEvent::PermissionRequested {
+            request_id,
+            tool: tool.into(),
+            summary: format!("{tool} something"),
+            suggested_rule: None,
+            user_only: user_only.then_some(true),
+        });
+}
+
+fn respond(connection: &mut Connection, id: &str, request_id: u64, key: Option<&str>) -> Handled {
+    let mut params = json!({"session_id": id, "request_id": request_id, "decision": "allow"});
+    if let Some(key) = key {
+        params["caller_key"] = json!(key);
+    }
+    connection.handle_text(&request(3, SessionRespond::NAME, params))
+}
+
+/// A process that lives a few seconds; with `marked`, one an agent ran (it carries the spawn
+/// mark).
+fn process(marked: bool) -> std::process::Child {
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("ping");
+        command.args(["-n", "8", "127.0.0.1"]);
+        command
+    } else {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("7");
+        command
+    };
+    if marked {
+        command.env(imperium_tools::SPAWNED_MARK, "1");
+    } else {
+        command.env_remove(imperium_tools::SPAWNED_MARK);
+    }
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    child
+}
+
+fn now() -> u64 {
+    imperium_api::time::unix_ms() / 1000
+}
+
+/// The creator, here the user's own process, is given a key; a later connection over loopback
+/// TCP (as the harness's is after it connects again) allows the session's request with it, and
+/// without it is refused as before.
+#[tokio::test]
+async fn the_creator_answers_its_own_sessions_request_from_a_new_connection() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut creator, folder.path());
+    let id = created["session_id"].as_str().unwrap().to_string();
+    let key = created["caller_key"]
+        .as_str()
+        .expect("a caller key")
+        .to_string();
+    assert_eq!(key.len(), 64);
+    ask(&creator, &id, 7, "edit_file", false);
+
+    let mut reconnected = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    refused(&respond(&mut reconnected, &id, 7, None));
+    assert_eq!(
+        outcome(&respond(&mut reconnected, &id, 7, Some(&key))),
+        Ok(json!({}))
+    );
+    let for_session = reconnected.handle_text(&request(
+        4,
+        SessionRespond::NAME,
+        json!({"session_id": id, "request_id": 7, "decision": "allow_for_session",
+               "caller_key": key}),
+    ));
+    assert_eq!(outcome(&for_session), Ok(json!({})));
+
+    // A daemon started again reads the key's digest back from the session's record when it
+    // resumes the session, and not before.
+    let again = DaemonState::with_secrets(
+        Paths::under(daemon.home.path()),
+        Config::from_layers([Layer::defaults()]).settings().unwrap(),
+        None,
+        Arc::new(MemorySecrets::new()),
+    );
+    assert!(!again.caller_key_matches(&id, &key));
+    again.resume_sessions();
+    assert!(again.caller_key_matches(&id, &key));
+    assert!(!again.caller_key_matches(&id, &"0".repeat(64)));
+}
+
+/// A key answers only the session it was given for, and a key nobody was given answers nothing:
+/// another MCP client, which holds no key of this session, cannot allow its requests.
+#[tokio::test]
+async fn a_key_does_not_answer_another_session_or_another_clients_guess() {
+    let daemon = daemon(false);
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let first = create(&mut creator, one.path());
+    let second = create(&mut creator, two.path());
+    let first_key = first["caller_key"].as_str().unwrap();
+    let second_id = second["session_id"].as_str().unwrap();
+    ask(&creator, second_id, 1, "edit_file", false);
+
+    let mut other = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    let message = refused(&respond(&mut other, second_id, 1, Some(first_key)));
+    assert!(message.contains("not session"), "{message}");
+    refused(&respond(&mut other, second_id, 1, Some(&"f".repeat(64))));
+    refused(&respond(&mut other, second_id, 1, Some("")));
+    // Denying stays open to anyone, key or not.
+    let deny = other.handle_text(&request(
+        5,
+        SessionRespond::NAME,
+        json!({"session_id": second_id, "request_id": 1, "decision": "deny"}),
+    ));
+    assert_eq!(outcome(&deny), Ok(json!({})));
+}
+
+/// The requests only the user may answer stay the user's with the key, and a request the session
+/// never raised is not allowed blind.
+#[tokio::test]
+async fn a_key_does_not_answer_a_request_only_the_user_may() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut creator, folder.path());
+    let id = created["session_id"].as_str().unwrap();
+    let key = created["caller_key"].as_str().unwrap();
+    ask(&creator, id, 1, "write_file", true);
+    ask(&creator, id, 2, "mcp_sampling", false);
+    let mut harness = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    for request_id in [1, 2, 3] {
+        refused(&respond(&mut harness, id, request_id, Some(key)));
+    }
+}
+
+/// A process an agent ran gets no key for a session it creates (so an agent cannot start a
+/// session, or a harness of its own, and approve its own work), and a key it got hold of answers
+/// nothing from it.
+#[tokio::test]
+async fn a_process_an_agent_ran_gets_no_key_and_cannot_use_one() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut agent = process(true);
+    let mut marked =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).with_peer(Some((agent.id(), now()))));
+    let created = create(&mut marked, folder.path());
+    assert!(created.get("caller_key").is_none(), "{created}");
+    let warning = created["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("no caller key"), "{warning}");
+
+    // Over loopback TCP the daemon cannot see the creator, so it gives no key either.
+    let mut loopback = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    assert!(
+        create(&mut loopback, folder.path())
+            .get("caller_key")
+            .is_none()
+    );
+
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut creator, folder.path());
+    let id = created["session_id"].as_str().unwrap();
+    let key = created["caller_key"].as_str().unwrap();
+    ask(&creator, id, 1, "edit_file", false);
+    let message = refused(&respond(&mut marked, id, 1, Some(key)));
+    assert!(message.contains("not one an agent ran"), "{message}");
+    let _ = agent.kill();
+    let _ = agent.wait();
+}
+
+/// On a server nobody is given a key, whoever creates the session, and answering is judged as it
+/// was without one.
+#[tokio::test]
+async fn a_server_gives_no_key() {
+    let daemon = daemon(true);
+    let folder = tempfile::tempdir().unwrap();
+    let mut person = process(false);
+    for connection in [
+        Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests(),
+        Connection::new(Arc::clone(&daemon.state)).with_peer(Some((person.id(), now()))),
+    ] {
+        let mut connection = handshaken(connection);
+        let created = create(&mut connection, folder.path());
+        assert!(created.get("caller_key").is_none(), "{created}");
+        let warning = created["warnings"][0].as_str().unwrap();
+        assert!(warning.contains("server mode"), "{warning}");
+    }
+    let _ = person.kill();
+    let _ = person.wait();
+}
+
+/// A daemon over the same data folder as `daemon`, as after a restart.
+fn restarted(daemon: &Daemon) -> Arc<DaemonState> {
+    DaemonState::with_secrets(
+        Paths::under(daemon.home.path()),
+        Config::from_layers([Layer::defaults()]).settings().unwrap(),
+        None,
+        Arc::new(MemorySecrets::new()),
+    )
+}
+
+/// The digest in session `id`'s record (`caller_key_sha256`), if any.
+fn recorded_digest(daemon: &Daemon, id: &str) -> Option<String> {
+    let path = Paths::under(daemon.home.path())
+        .data_dir()
+        .join("sessions")
+        .join(format!("{id}.meta.json"));
+    let text = std::fs::read_to_string(path).unwrap();
+    serde_json::from_str::<Value>(&text).unwrap()["caller_key_sha256"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A daemon started again resumes the session, which rewrites its record from scratch; the
+/// key's digest is carried into the new record, so the creator's key still allows the resumed
+/// session's request, and still does after one more restart.
+#[tokio::test]
+async fn the_creators_key_answers_the_session_after_a_daemon_restart() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut creator, folder.path());
+    let id = created["session_id"].as_str().unwrap().to_string();
+    let key = created["caller_key"].as_str().unwrap().to_string();
+    let digest = recorded_digest(&daemon, &id).expect("the digest is recorded");
+
+    let again = restarted(&daemon);
+    assert!(again.resume_sessions() >= 1);
+    assert!(again.session(&id).is_some(), "the session is resumed");
+    assert_eq!(recorded_digest(&daemon, &id), Some(digest.clone()));
+    let mut harness = handshaken(Connection::new(Arc::clone(&again)));
+    ask(&harness, &id, 4, "edit_file", false);
+    refused(&respond(&mut harness, &id, 4, None));
+    assert_eq!(
+        outcome(&respond(&mut harness, &id, 4, Some(&key))),
+        Ok(json!({}))
+    );
+
+    let third = restarted(&daemon);
+    assert!(third.resume_sessions() >= 1);
+    assert_eq!(recorded_digest(&daemon, &id), Some(digest));
+    assert!(third.caller_key_matches(&id, &key));
+
+    // Deleting the session forgets the digest in memory too.
+    assert!(third.holds_caller_key(&id));
+    third
+        .delete_session(&id, false)
+        .expect("the session is deleted");
+    assert!(!third.holds_caller_key(&id));
+    assert!(!third.caller_key_matches(&id, &key));
+}
+
+/// A branch of the session is a session of its own: its record carries no digest, so the
+/// parent's key does not allow the branch's requests, before or after a restart.
+#[tokio::test]
+async fn a_branch_does_not_accept_the_parents_key() {
+    let daemon = daemon(false);
+    let folder = tempfile::tempdir().unwrap();
+    let mut creator =
+        handshaken(Connection::new(Arc::clone(&daemon.state)).as_desktop_app_for_tests());
+    let created = create(&mut creator, folder.path());
+    let id = created["session_id"].as_str().unwrap().to_string();
+    let key = created["caller_key"].as_str().unwrap().to_string();
+    let branch = daemon
+        .state
+        .branch(&SessionBranchParams {
+            session_id: id.clone(),
+            at: None,
+            title: None,
+            worktree: false,
+        })
+        .expect("the session is branched")
+        .session_id;
+    assert_ne!(branch, id);
+    assert_eq!(recorded_digest(&daemon, &branch), None);
+
+    let mut harness = handshaken(Connection::new(Arc::clone(&daemon.state)));
+    ask(&harness, &branch, 1, "edit_file", false);
+    let message = refused(&respond(&mut harness, &branch, 1, Some(&key)));
+    assert!(message.contains("not session"), "{message}");
+    // The parent keeps its own.
+    ask(&harness, &id, 2, "edit_file", false);
+    assert_eq!(
+        outcome(&respond(&mut harness, &id, 2, Some(&key))),
+        Ok(json!({}))
+    );
+
+    let again = restarted(&daemon);
+    again.resume_sessions();
+    assert!(again.caller_key_matches(&id, &key));
+    assert!(!again.caller_key_matches(&branch, &key));
+}

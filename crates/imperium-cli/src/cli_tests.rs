@@ -155,3 +155,26 @@ mod help_snapshot {
         std::fs::write(dir.join("help.txt"), text).expect("write the help snapshot");
     }
 }
+
+/// `imperium remote add` takes the remote's token from standard input only: no argument carries
+/// one, so it is never in the process list.
+#[cfg(test)]
+mod remote_token_input {
+    use clap::Parser;
+
+    use crate::cli::Cli;
+
+    #[test]
+    fn remote_add_has_no_argument_for_the_token() {
+        let base = ["imperium", "remote", "add", "box", "wss://h:7443"];
+        assert!(Cli::try_parse_from(base).is_ok());
+        for extra in [["--token", "x"], ["--password", "x"], ["--secret", "x"]] {
+            let error = Cli::try_parse_from(base.into_iter().chain(extra)).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{extra:?}"
+            );
+        }
+    }
+}

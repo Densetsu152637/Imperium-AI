@@ -30,6 +30,7 @@ import { CONFIG_SECTIONS, APP_SECTIONS, PERMISSIONS_SECTION, BUDGETS_SECTION, AP
 import { WorktreeLocationNotice } from "./WorktreeLocationNotice";
 import { FieldRow } from "./FieldRow";
 import { WorkspacesRootRow } from "./WorkspacesRootRow";
+import { DefaultProfileRow } from "./DefaultProfileRow";
 import { PersonalityRow } from "./PersonalityRow";
 import { ConfigRow } from "./ConfigRow";
 import { userOnlySetting } from "./userOnlySettings";
@@ -166,6 +167,8 @@ export function SettingsWindow(props: Props) {
     entries.map((entry) =>
       entry.key === "policy.personality" && client ? (
         <PersonalityRow key={entry.key} entry={entry} client={client} onSet={setConfigValue} />
+      ) : entry.key === "harness.select" && client ? (
+        <DefaultProfileRow key={entry.key} entry={entry} client={client} onSet={setConfigValue} />
       ) : entry.key === "workspaces.root" && client ? (
         <WorkspacesRootRow key={entry.key} entry={entry} client={client} onSet={setConfigValue} />
       ) : (
