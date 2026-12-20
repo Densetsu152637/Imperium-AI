@@ -457,7 +457,7 @@ fn a_plugin_folder_that_cannot_be_made_does_not_block_commands() {
     let broken = file.join("plugins");
     super::protect::guard_plugin_dir(&broken);
     let sandbox = imperium_tools::Sandbox::Os { network: false };
-    let outcome = sandbox.named_command(&[home.path()], &[], "true", None, false);
+    let outcome = sandbox.command(&[home.path()], &[], "true");
     imperium_tools::forget_daemon_paths([broken]);
     if let Err(error) = outcome {
         assert!(!error.to_string().contains("is missing"), "{error}");
