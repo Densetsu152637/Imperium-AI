@@ -17,7 +17,7 @@ use imperium_protocol::methods::SESSION_UPDATED;
 use imperium_protocol::session::{AgentEvent, ROOT_AGENT, SessionEvent};
 use tokio::sync::broadcast;
 
-use super::{DaemonState, write_meta};
+use super::DaemonState;
 
 /// Words a title has at most; a model's longer answer is cut.
 const MAX_WORDS: usize = 6;
@@ -73,22 +73,21 @@ impl DaemonState {
     }
 
     /// Writes the title to the session's meta file. Sessions that are not remembered (project
-    /// agents) have none; their title lasts until the daemon stops.
+    /// agents) have none; their title lasts until the daemon stops. One locked read-modify-write
+    /// ([`DaemonState::modify_meta`]): a title generated while the session is archived keeps
+    /// the record's `archived`, which a write from an earlier read would drop, leaving a
+    /// temporary environment behind and the session resumed as live at the next start.
     pub(super) fn record_title(
         &self,
         id: &str,
         title: Option<&str>,
         by_user: bool,
     ) -> std::io::Result<()> {
-        let path = self.meta_path(id);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Ok(());
-        };
-        let mut meta: serde_json::Value =
-            serde_json::from_str(&text).map_err(std::io::Error::other)?;
-        meta["title"] = title.into();
-        meta["title_by_user"] = (by_user && title.is_some()).into();
-        write_meta(&path, &meta.to_string())
+        self.modify_meta(id, |meta| {
+            meta.insert("title".into(), title.into());
+            meta.insert("title_by_user".into(), (by_user && title.is_some()).into());
+        })
+        .map(|_| ())
     }
 
     /// The local runtime, as models are asked through it.

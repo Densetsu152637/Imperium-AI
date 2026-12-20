@@ -350,6 +350,11 @@ pub struct DaemonState {
     compare_fault: std::sync::atomic::AtomicUsize,
     /// Serialises moves of the environments' working folders.
     workspaces_lock: Mutex<()>,
+    /// Held across every read-modify-write of a session's `.meta.json`, and its delete, so a
+    /// writer never puts back a record changed since it read it (a title written from a read
+    /// taken before an archive would drop `archived`). The innermost lock: taken last, and no
+    /// other lock is taken while it is held.
+    meta_lock: Mutex<()>,
     /// Why the working folders are not where the configuration says (a move that failed at start).
     workspaces_warning: Mutex<Option<String>>,
     /// The desktop app's terminals ([`crate::terminal`]).
@@ -493,6 +498,7 @@ impl DaemonState {
             preview_ports: imperium_web::browser::SessionPorts::default(),
             compare_fault: std::sync::atomic::AtomicUsize::new(0),
             workspaces_lock: Mutex::new(()),
+            meta_lock: Mutex::new(()),
             workspaces_warning: Mutex::new(None),
             terminals: crate::terminal::TerminalService::default(),
             files: Arc::default(),

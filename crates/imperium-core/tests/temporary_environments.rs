@@ -684,3 +684,61 @@ async fn a_session_record_that_cannot_be_read_keeps_the_temporary_environment() 
         "an environment is never deleted under a session that may exist"
     );
 }
+
+/// A title written while the session is archived (the title watcher and the release watcher
+/// both wake on the turn's end) must not put back the record without `archived`: the sweep
+/// would then see a live session and keep the temporary environment, and the next start would
+/// resume the session as live. The two writes are released together, many times over, so a
+/// write from a read taken before the archive would show here (it did in most rounds before
+/// the record's writes were serialised).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_title_written_while_archiving_keeps_the_session_archived_and_the_environment_swept() {
+    use imperium_core::SessionOptions;
+    const ROUNDS: usize = 200;
+    let home = tempfile::tempdir().unwrap();
+    let folder = project();
+    let state = daemon(home.path());
+    let sessions = Paths::under(home.path()).data_dir().join("sessions");
+    for round in 0..ROUNDS {
+        let env = state
+            .environments()
+            .create(imperium_protocol::methods::EnvironmentCreateParams {
+                name: format!("race {round}"),
+                folders: vec![folder.path().to_string_lossy().into_owned()],
+                temporary: Some(true),
+                ..Default::default()
+            })
+            .unwrap()
+            .id;
+        let options = SessionOptions {
+            may_wait_for_model: true,
+            ..SessionOptions::default()
+        };
+        let (session, _events) = state.create_in_environment(&env, None, options).unwrap();
+        let id = session.id().to_string();
+        drop(session);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let titler = {
+            let (state, id, barrier) = (Arc::clone(&state), id.clone(), Arc::clone(&barrier));
+            std::thread::spawn(move || {
+                barrier.wait();
+                state.set_title(&id, "Generated Title", false)
+            })
+        };
+        tokio::task::block_in_place(|| {
+            barrier.wait();
+            state.archive(&id).unwrap();
+        });
+        titler.join().unwrap().unwrap();
+        let meta: Value = serde_json::from_str(
+            &std::fs::read_to_string(sessions.join(format!("{id}.meta.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["archived"], true, "round {round}: {meta}");
+        assert!(
+            state.environments().get(&env).is_none(),
+            "round {round}: the temporary environment is swept ({meta})"
+        );
+    }
+    untouched(&folder);
+}
