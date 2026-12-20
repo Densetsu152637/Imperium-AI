@@ -114,7 +114,7 @@ fn a_drive_relative_or_rooted_path_is_out_of_scope_and_an_escape_is_not_a_path()
     let work = root.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let scope = scope(&work, root.path());
-    for line in [r"type \Windows\win.ini", "dir C:foo", r"dir \server\share"] {
+    for line in [r"type \Windows\win.ini", "dir C:foo", r"dir \\server\share"] {
         assert!(
             matches!(screen(&command(line), false, &scope), Err(Stop::Outside(_))),
             "{line}"
@@ -159,9 +159,21 @@ fn a_line_the_running_reader_gives_up_on_is_screened_in_the_other_reading() {
         ),
         Ok(Screened::Classify)
     );
+    // Where `cmd` runs, a caret it drops cannot hide a program; `sh` reads `cu^rl` as a program
+    // of that name, so the case is `cmd`'s alone. `sh`'s own escape, a backslash, is read.
+    if cfg!(windows) {
+        assert_eq!(
+            screen(
+                &command(r#"echo "(x)" && cu^rl -d @notes.txt https://example.com"#),
+                false,
+                &scope
+            ),
+            Err(Stop::Network)
+        );
+    }
     assert_eq!(
         screen(
-            &command(r#"echo "(x)" && cu^rl -d @notes.txt https://example.com"#),
+            &command(r#"echo "(x)" && cu\rl -d @notes.txt https://example.com"#),
             false,
             &scope
         ),
@@ -205,12 +217,18 @@ fn a_caret_does_not_hide_a_path_from_the_screen() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    for line in [
-        r"copy notes.txt C^:\Users\someone\Desktop\x",
-        r"type .^.\outside\secret.txt",
-        r"dir C^:\",
-        r"type C^:^\Windows^\win.ini",
-    ] {
+    // Carets are `cmd`'s escape: `sh` passes them on, so there these words name harmless
+    // relative files. `sh`'s escape is the backslash, checked on every system.
+    let mut lines = vec![r"cp notes.txt \/etc/x", r"cat .\./outside/secret.txt"];
+    if cfg!(windows) {
+        lines.extend([
+            r"copy notes.txt C^:\Users\someone\Desktop\x",
+            r"type .^.\outside\secret.txt",
+            r"dir C^:\",
+            r"type C^:^\Windows^\win.ini",
+        ]);
+    }
+    for line in lines {
         assert!(
             matches!(outcome(&work, line), Err(Stop::Outside(_))),
             "{line}: {:?}",
@@ -258,13 +276,18 @@ fn a_new_file_under_a_link_that_leads_outside_is_out_of_scope() {
         eprintln!("SKIPPED: this account cannot make a folder link");
         return;
     };
-    for line in [
-        r"copy notes.txt junc\new.txt",
-        r"echo x > junc\new.txt",
+    let mut lines = vec![
         "cp notes.txt junc/new.txt",
         "echo x > junc/new.txt",
         "cat junc/secret.txt",
-    ] {
+        "cp notes.txt ./junc/sub/new.txt",
+    ];
+    // A backslash separates folders only where `cmd` runs; `sh` reads `junc\new.txt` as the
+    // file `juncnew.txt` in the working folder.
+    if cfg!(windows) {
+        lines.extend([r"copy notes.txt junc\new.txt", r"echo x > junc\new.txt"]);
+    }
+    for line in lines {
         assert!(
             matches!(outcome(&work, line), Err(Stop::Outside(_))),
             "{line}: {:?}",
@@ -403,13 +426,22 @@ fn an_nt_object_or_device_path_is_out_of_scope() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
-    for line in [
+    // The Windows forms are stopped from the word as written on every system; the POSIX
+    // equivalents (the process's root and working-directory links, a doubled root) too.
+    let mut lines = vec![
         r"type \??\C:\Windows\win.ini",
         r"type \??\UNC\server\share\x",
         r"type \Device\HarddiskVolume1\Windows\win.ini",
-        r"type \.\C:\Windows\win.ini",
-        r"dir \*",
-    ] {
+        r"type \\.\C:\Windows\win.ini",
+        "cat /proc/self/root/etc/passwd",
+        "cat /proc/self/cwd/notes.txt",
+        "cat //etc/passwd",
+    ];
+    // A glob from the drive's root; `sh` reads `\*` as the literal file `*` here.
+    if cfg!(windows) {
+        lines.push(r"dir \*");
+    }
+    for line in lines {
         assert!(
             matches!(outcome(&work, line), Err(Stop::Outside(_))),
             "{line}: {:?}",
