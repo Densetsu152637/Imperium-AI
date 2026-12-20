@@ -44,10 +44,13 @@ What it does not do:
   `uninstall_extension`: an agent never installs an extension without the user's explicit
   approval, so a harness driven by another agent cannot give it. The refusal is the harness's
   (it reads the asked tool's name), and the daemon refuses these requests to a caller key too.
-- **It answers only the sessions it started.** The caller vets each request of the sessions it
-  started against its own rules, as it would a subagent's, and allows or denies it; allowing a
-  request in any other session is refused by the harness (another MCP client's sessions, or the
-  user's, stay with the user). `start_session` asks the daemon for the session's
+- **It acts only on the sessions it started.** Every tool that takes a `session_id`
+  (`get_session`, `wait_for_turn`, `get_tool_log`, `get_transcript`, `send_message`,
+  `respond_permission`, `answer_questions`, `stop_session`, `end_session` and the session file
+  tools) refuses any other session before the daemon is asked: another MCP client's sessions, and
+  the user's, stay with the user. `list_sessions` marks the harness's own with `started_here`.
+  The caller vets each request of the sessions it started against its own rules, as it would a
+  subagent's, and allows or denies it. `start_session` asks the daemon for the session's
   [caller key](05-tools-and-isolation.md#caller-keys), which the daemon gives only when the
   harness is a process of the user's own on its local socket (not one an Imperium agent ran, not
   on a server); the harness keeps it in memory, never in a tool result, and presents it with
@@ -70,14 +73,14 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | Tool | What it does |
 | ---- | ------------ |
 | `list_environments` | The environments (id, name, folders, runtime, `temporary`). |
-| `list_sessions` | Sessions with status, model and environment; filter by `environment`, `include_archived`. |
+| `list_sessions` | Sessions with status, model and environment; filter by `environment`, `include_archived`. `started_here` marks the ones this harness started, the only ones the other session tools act on. |
 | `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `profile`) and, with `prompt`, sends the first message. `profile` (deprecated alias `harness`; giving both with different values is an error) is the Ratio profile, a Ratio execution script, the root agent runs: left out, `emperor`, a coordinator that spawns Aedile subagents itself, since an MCP client is most often an agent handing work to subagents. A `harness.select` of the user's other than `native` wins over that default, as the user's own stated preference. A `harness.select = "native"` does not: the daemon reports it the same as no setting, so the default still applies, and `profile: "native"` is the per-session opt-out. `native` runs the native loop; another profile such as `consul` (`aedile`, `apparitor` and `quaestor` have no turn entry, so they cannot be a root and are refused); or a Ratio package that `harness.offered` lists ([selecting a Ratio profile](03-agent-engine.md#ratio-harness-selection-implemented)). When the default `emperor` cannot run (`ratio.enabled` off, no `emperor` profile, the connection not on the local socket) the session starts in the native loop and the result's `note` says why. A profile named explicitly fails loudly instead: a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and the daemon refuses a Ratio profile without `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders, `profile` (what the session runs, `native` included), `note` when the default fell back, a `cursor`, and `warnings` when the daemon changed something (no caller key, say). With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
 | `send_message` | Sends `text` to a session: it starts a turn when idle and queues otherwise (`steer` joins the running turn). Returns a `cursor`; `wait_timeout_s` waits as above. |
 | `wait_for_turn` | Waits (`timeout_s`, default 60, at most 600) for the turn that began at `since`, or the latest turn. Returns an `outcome`: `completed`, `failed`, `stopped`, `permission_required`, `questions_asked`, or `timeout` (still running: call again). It also returns `assistant_text`, the `tool_log` of the window, `pending_permissions`, `pending_questions`, token `usage` and a `cursor` (see below). |
 | `get_session` | Status, pending permission requests and questions, and the latest turn's outcome. |
 | `get_tool_log` | Tool calls with arguments, results (clipped) and permission requests, oldest first (`since`, `limit`). |
 | `get_transcript` | The daemon's export of the whole session (`markdown` or `json`), including subagents. Verbatim: it may hold secrets the agents read. A long one loses its start (`max_chars`). |
-| `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. Allowing is refused for a session this harness did not start. |
+| `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. Refused for a session this harness did not start. |
 | `answer_questions` | Answers an `ask_user` batch, one string per question. |
 | `stop_session` | Stops a session's work (`session.control` `stop`); it can be messaged again. |
 | `end_session` | Finishes a task: archives a session this connection started (`session.control` `archive`). When it was the last live session in a [temporary environment](14-projects-and-automation.md#temporary-environments-implemented) the daemon deletes the environment's record (never its folders); the result says `environment_removed`. |
@@ -95,9 +98,9 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | `model_card` | A repository's model card, at most 64 KiB, framed as untrusted. |
 | `download_model` | Downloads a model (`repo`, `quant?`, `file?`, `revision?`, `mmproj?`, `max_bytes?`); needs `--allow-models`. |
 | `wait_for_download` | Waits (`timeout_s`, default 60, at most 600) for a download to end; returns its state or `timeout`. |
-| `cancel_download` | Stops a running download; its partial files stay to resume from. |
+| `cancel_download` | Stops a running download; its partial files stay to resume from. Needs `--allow-models`. |
 | `remove_model` | Deletes a model the daemon downloaded (`model`, `confirm`); needs `--allow-models`. |
-| `set_default_model` | Makes a model the default for new sessions (`models.use`). |
+| `set_default_model` | Makes a model the default for new sessions (`models.use`); needs `--allow-models`. |
 | `runtime_status` | Whether llama.cpp and vLLM can run here, and the command to install what is missing. |
 
 A **cursor** is a position in a session's event history. `send_message` and `start_session`
@@ -183,9 +186,10 @@ has no stream to resume.
 
 The model tools call the daemon's `models.*` methods and `runtime.status`
 ([04](04-models-and-routing.md#downloading-from-hugging-face)), so the daemon's own checks
-apply. Reading tools are always offered. The two that spend bandwidth or disk:
+apply. Reading tools are always offered. The ones that change the machine's models:
 
-- **Off unless `--allow-models`.** `download_model` and `remove_model` run only when the server
+- **Off unless `--allow-models`.** `download_model`, `cancel_download`, `remove_model` and
+  `set_default_model` run only when the server
   was started with `imperium mcp-serve --allow-models`; otherwise they return an error saying
   how to turn them on. The flag cannot be combined with `--tools`.
 - **Local models on.** With `models.local.enabled` off, `download_model` refuses and says how to

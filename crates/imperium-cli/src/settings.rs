@@ -1,7 +1,9 @@
 //! `imperium config set` and `imperium config unset`: change one setting from the settings
 //! registry (the same table the desktop Settings window uses). With a daemon running the change
 //! goes through it, so settings it applies at once (such as `policy.personality`) take effect
-//! for new sessions; otherwise the user's `config.toml` is written directly.
+//! for new sessions; otherwise the user's `config.toml` is written directly. A command run for
+//! one of the daemon's agents never writes the file itself: the daemon judges such a caller's
+//! change, and with no daemon to ask nothing is written ([`refuse_offline_for_agents`]).
 
 use anyhow::{Context, anyhow, bail};
 use imperium_config::{Paths, SettingDef, SettingKind};
@@ -89,6 +91,7 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
             bail!("the remote daemon did not answer, so nothing was changed")
         }
         None => {
+            refuse_offline_for_agents(key, imperium_local::caller::run_for_an_agent())?;
             let paths = Paths::from_env()?;
             let value = &offline_default(&paths, key, value)?;
             let state = imperium_config::set_user_setting(&paths, key, value, std::env::vars())
@@ -109,6 +112,21 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
     println!("{key} = {shown}");
     if restart {
         println!("Restart imperium-core for the change to apply.");
+    }
+    Ok(())
+}
+
+/// Refuses the offline write for a command run for one of the daemon's agents (it, or a process
+/// it descends from, carries the daemon's spawned mark): without the daemon nobody judges the
+/// change, and a setting can widen what agents may do, so the file is the user's to edit. Fails
+/// closed for every key: which settings widen access is the daemon's to know, not this command's.
+fn refuse_offline_for_agents(key: &str, run_for_an_agent: bool) -> anyhow::Result<()> {
+    if run_for_an_agent {
+        bail!(
+            "{key} was not changed: the daemon did not answer, and this command runs for an \
+             agent of the daemon, so it does not write config.toml itself; set it from your own \
+             terminal or in the app's Settings"
+        );
     }
     Ok(())
 }
@@ -206,6 +224,17 @@ mod tests {
         assert_eq!(of(&["auto"]), Json::from("auto"));
         assert_eq!(of(&["true"]), Json::from(true));
         assert_eq!(of(&["--a", "--b"]), Json::from(vec!["--a", "--b"]));
+    }
+
+    #[test]
+    fn an_agent_run_command_never_writes_the_config_file_offline() {
+        for key in ["policy.personality", "pets.enabled", "models.default"] {
+            let error = refuse_offline_for_agents(key, true)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("not changed"), "{error}");
+        }
+        assert!(refuse_offline_for_agents("pets.enabled", false).is_ok());
     }
 
     #[test]

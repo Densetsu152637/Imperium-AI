@@ -3113,7 +3113,9 @@ host's daemon with `imperium daemon start` if it is not running, then forwards a
 port to the remote daemon's loopback port (`ssh -N -L`, with `ExitOnForwardFailure` and
 keep-alives) until Ctrl+C. The forwarded endpoint, with the remote daemon's per-launch token,
 is recorded in `<data>/remotes/<name>.json` (readable only by the user on Unix) and removed on
-disconnect; `imperium --remote <name> <command>` talks to the remote daemon, which owns the
+disconnect. A name (`--name`, `--remote`, or the destination with every other character made
+`_`) is up to 64 ASCII letters, digits, `.`, `-` and `_`, starting with a letter or digit, with
+no `..`, no trailing `.` and no Windows device name; any other is refused before a path is made; `imperium --remote <name> <command>` talks to the remote daemon, which owns the
 host's files, processes, models, and GPUs (its own `models.folders`, runtimes, and isolation
 apply). With `daemon.socket` on at the host (Unix hosts), `imperium remote connect
 <destination> --socket` forwards the host's Unix socket to a local socket instead of a TCP

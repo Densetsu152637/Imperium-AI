@@ -58,7 +58,9 @@ them.
   applies at once, as the model dialog's save does; a setting a local model does not have is
   refused. `config explain` takes the same key.
   With a daemon running they go through `config.set`, so settings it applies at once take
-  effect; otherwise they write the user file directly.
+  effect; otherwise they write the user file directly, except when the command runs for one of
+  the daemon's agents (it carries the daemon's spawned mark): then nothing is written, since
+  only the daemon judges such a caller's change.
 
 ### Editing settings from the app
 

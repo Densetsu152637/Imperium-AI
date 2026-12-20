@@ -107,7 +107,7 @@ async fn connect_via(
     let paths = Paths::from_env()?;
     let remote = REMOTE.get().and_then(Option::as_deref);
     let file = match remote {
-        Some(name) => remote::endpoint_file(&paths, name),
+        Some(name) => remote::endpoint_file(&paths, name)?,
         None => paths.daemon_endpoint_file(),
     };
     // A command the daemon's own agents run (`run_command`, hooks, MCP servers) is a
