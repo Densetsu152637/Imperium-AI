@@ -4,11 +4,11 @@
 
 #![warn(unreachable_pub)]
 
+pub mod auto_scope;
 mod floor;
 mod git_rules;
 #[cfg(test)]
 mod golden_tests;
-pub mod auto_scope;
 pub mod migrate;
 pub mod packs;
 pub mod permissions;
