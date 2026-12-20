@@ -1,0 +1,291 @@
+//! The loop guard on a Ratio harness's turn (`agents.loop_detection`): the calls the harness
+//! dispatches are watched as the native loop's are, a first detection tells the model, and a
+//! second ends the turn with `stopped: loop detected`.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::post;
+use imperium_api::PermissionMode;
+use imperium_engine::ratio::{Harness, Keys, MemoryJournal, Program, compile};
+use imperium_engine::{LoopGuardConfig, ResolvedModel, Session, SessionConfig, SessionOptions};
+use imperium_models::Endpoint;
+use imperium_policy::permissions::{Permissions, SharedRules};
+use imperium_protocol::session::{ROOT_AGENT, SessionEvent};
+use imperium_tools::Workspace;
+use ratio::frame::Card;
+use ratio::{MemoryRegistry, PackageId, RelPath, Source};
+use serde_json::{Value, json};
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn stream(chunk: Value) -> String {
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+/// What the scripted model does at request `n` (from 0): a call of `(tool, arguments)`, or `None`
+/// to answer `done`.
+type Script = dyn Fn(usize) -> Option<(&'static str, Value)> + Send + Sync;
+
+async fn serve(script: Arc<Script>) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let seen = Arc::clone(&bodies);
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let seen = Arc::clone(&seen);
+            let n = count.fetch_add(1, Ordering::SeqCst);
+            let step = script(n);
+            async move {
+                lock(&seen).push(body);
+                let reply = match step {
+                    Some((name, arguments)) => {
+                        stream(json!({"choices": [{"delta": {"tool_calls": [{
+                        "index": 0, "id": format!("call-{n}"),
+                        "function": {"name": name, "arguments": arguments.to_string()}}]}}]}))
+                    }
+                    None => stream(json!({"choices": [{"delta": {"content": "done"}}]})),
+                };
+                ([("content-type", "text/event-stream")], reply)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, bodies)
+}
+
+/// `std:default`'s loop: the model is called on the main conversation with the agent's tools
+/// offered and its calls dispatched, until it answers with no call.
+fn model_loop() -> Program {
+    let source = r#"meta { name: "loop_probe", version: "0.1.0", description: "loop guard test loop" }
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  loop {
+    let reply = model.chat(conv)
+    if list.is_empty(reply.tool_calls) {
+      break { text: reply.text, status: ReplyStatus.done }
+    }
+    let results = tools.dispatch_all(conv, reply.tool_calls)
+  }
+}
+"#;
+    let mut reg = MemoryRegistry::new();
+    let pkg = PackageId::new(
+        Source::User,
+        ratio::PackageName::parse("loop_probe").expect("a package name"),
+    );
+    let rel = RelPath::parse("main.ratio").unwrap();
+    reg.set_entry(&pkg, rel.clone());
+    reg.add_file(&pkg, rel, source.as_bytes().to_vec());
+    match compile(&reg, "user:loop_probe") {
+        Ok(program) => program,
+        Err(e) => panic!("the loop does not compile: {e:?}"),
+    }
+}
+
+struct Seen {
+    /// The turn's failure message, when it failed.
+    failed: Option<String>,
+    /// What the model was sent, request by request.
+    bodies: Vec<Value>,
+}
+
+impl Seen {
+    /// The first request that carried the loop notice.
+    fn nudged_at(&self) -> Option<usize> {
+        self.bodies
+            .iter()
+            .position(|body| body.to_string().contains("Loop guard:"))
+    }
+}
+
+async fn run(script: Arc<Script>, loop_guard: LoopGuardConfig) -> Seen {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = tempfile::tempdir().unwrap();
+    let root = PathBuf::from(imperium_tools::plain_path(
+        &dir.path().canonicalize().unwrap(),
+    ));
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let (url, bodies) = serve(script).await;
+    let permissions = Permissions::new(SharedRules::default(), SharedRules::default())
+        .with_mode(PermissionMode::Full);
+    let workspace = Workspace::new(&root).unwrap().with_permissions(permissions);
+    let options = SessionOptions {
+        ratio_harness: Some(Arc::new(Harness {
+            program: model_loop(),
+            source: "user".into(),
+            aliases: Default::default(),
+            settings: Default::default(),
+            headless: false,
+            cost_cap: None,
+            token_cap: None,
+            card: Card {
+                max_output: Some(4000),
+                window: Some(32_768),
+                prices: None,
+                local: false,
+                structured: ratio::host::Structured::None,
+                logprobs: false,
+            },
+            watch: None,
+            keys: Keys::derive(&[7; 32]),
+            journal: Arc::new(MemoryJournal::default()),
+            tape: None,
+            store: Arc::default(),
+            limits: ratio::Limits::default(),
+        })),
+        ..SessionOptions::default()
+    };
+    let session = Session::spawn_with(
+        SessionConfig {
+            id: "s".into(),
+            workspace,
+            model: Some(ResolvedModel {
+                spec: "fake:m".into(),
+                endpoint: Endpoint {
+                    base_url: url,
+                    api_key: None,
+                },
+                model: "m".into(),
+                pricing: None,
+                local: false,
+                context_window: None,
+                kind: "openai".into(),
+                reasoning: None,
+            }),
+            catalog: Vec::new(),
+            routing: imperium_config::RoutingSettings::default(),
+            clients: Default::default(),
+            local: None,
+            tools: Vec::new(),
+            notices: Vec::new(),
+            extensions: Default::default(),
+            memory: None,
+            context: None,
+            enforce: imperium_config::Enforce::Warn,
+            pre_approved: Vec::new(),
+            launcher: None,
+            resume: false,
+            resume_policy: imperium_engine::default_resume_policy(),
+            instructions: None,
+            personality: None,
+            max_steps: 0,
+            loop_guard,
+            auto_compact: false,
+            auto_compact_at: None,
+            attended: true,
+            attachments: Default::default(),
+            auto_permissions: Default::default(),
+            harness: Default::default(),
+            background: None,
+            checkpoints: None,
+            budget_gate: None,
+            keep_agent_state: true,
+            effort: Default::default(),
+            knowledge: Default::default(),
+            journal_path: journal.path().join("s.jsonl"),
+        },
+        options,
+    )
+    .unwrap();
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let mut failed = None;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(60), events.recv())
+            .await
+            .expect("an event within 60 s")
+            .unwrap();
+        if event.agent_id != ROOT_AGENT {
+            continue;
+        }
+        match event.event {
+            SessionEvent::TurnFailed { message } => {
+                failed = Some(message);
+                break;
+            }
+            SessionEvent::TurnCompleted { .. } => break,
+            _ => {}
+        }
+    }
+    let bodies = lock(&bodies).clone();
+    session.stop();
+    Seen { failed, bodies }
+}
+
+/// A model that goes round `period` distinct read-only calls, `rounds` calls in all, then
+/// answers.
+fn cycle(period: usize, calls: usize) -> Arc<Script> {
+    Arc::new(move |n| {
+        (n < calls).then(|| ("read_file", json!({"path": format!("f{}.txt", n % period)})))
+    })
+}
+
+const STOPPED: &str = "stopped: loop detected";
+
+async fn nudged_then_stopped(period: usize) {
+    let seen = run(cycle(period, 1000), LoopGuardConfig::default()).await;
+    let failed = seen.failed.clone().unwrap_or_default();
+    assert!(
+        failed.starts_with(STOPPED),
+        "period {period}: {failed:?} after {} model calls, nudged at {:?}",
+        seen.bodies.len(),
+        seen.nudged_at()
+    );
+    // Three rounds of the cycle tell the model before its next call; three more end the turn.
+    assert_eq!(seen.nudged_at(), Some(3 * period), "period {period}");
+    assert!(
+        seen.bodies.len() <= 6 * period + 1,
+        "{} model calls",
+        seen.bodies.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identical_read_only_calls_nudge_then_end_the_turn() {
+    nudged_then_stopped(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_two_call_cycle_nudges_then_ends_the_turn() {
+    nudged_then_stopped(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn five_and_seven_call_cycles_are_detected() {
+    nudged_then_stopped(5).await;
+    nudged_then_stopped(7).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_detection_never_nudges_or_stops() {
+    for period in [1, 2, 5] {
+        let seen = run(cycle(period, 60), LoopGuardConfig::off()).await;
+        assert_eq!(seen.failed, None);
+        assert_eq!(seen.nudged_at(), None);
+        assert_eq!(seen.bodies.len(), 61);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn polling_never_trips_the_guard() {
+    let script: Arc<Script> =
+        Arc::new(|n| (n < 40).then(|| ("command_output", json!({"command_id": "none"}))));
+    let seen = run(script, LoopGuardConfig::default()).await;
+    assert_eq!(seen.failed, None);
+    assert_eq!(seen.nudged_at(), None);
+    assert_eq!(seen.bodies.len(), 41);
+}
