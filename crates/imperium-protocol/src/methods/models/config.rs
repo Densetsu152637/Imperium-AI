@@ -133,6 +133,17 @@ pub struct LocalModelConfig {
     pub expert_layers: Option<u32>,
 }
 
+/// `moe_context_policy`: what gives way for a mixture-of-experts model's KV pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MoeContextPolicy {
+    /// Decode speed first: the context ceiling stops before more experts move to RAM.
+    Speed,
+    /// Context first (the default): the ceiling grows, spilling experts to RAM.
+    Context,
+}
+
 /// `cpu_moe_layers`: `"off"`, `"auto"`, or a number of layers (0 is off).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(untagged)]
@@ -196,6 +207,12 @@ pub struct LocalLaunchSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cpu_moe_layers: Option<CpuMoeLayers>,
+    /// Mixture-of-experts models: `"context"` (the default) lets the KV pool and context
+    /// ceiling grow by moving experts to RAM; `"speed"` stops them where the next expert layer
+    /// would move. A fixed `pool_tokens` or an explicit `context` always wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub moe_context_policy: Option<MoeContextPolicy>,
     /// Longest a call waits for a slot or for room to load the model.
     #[serde(default)]
     #[ts(type = "number | null")]
@@ -260,6 +277,10 @@ pub struct LocalLaunchEffective {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cpu_moe_layers: Option<CpuMoeLayers>,
+    /// `moe_context_policy` in effect (`context` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub moe_context_policy: Option<MoeContextPolicy>,
     #[ts(type = "number")]
     pub max_wait_s: u64,
     pub max_output_tokens: u32,

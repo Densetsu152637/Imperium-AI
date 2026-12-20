@@ -915,6 +915,7 @@ mod tests {
     fn launch(slots: u32, pool_tokens: u32, k: &str, v: &str) -> ModelLaunch {
         ModelLaunch {
             cpu_moe_layers: Default::default(),
+            moe_context_policy: Default::default(),
             context: 4096,
             context_auto: false,
             pool_tokens,
