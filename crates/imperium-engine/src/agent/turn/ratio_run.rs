@@ -18,17 +18,21 @@ impl Agent {
     /// A subagent's harness (`sub`) runs its `@task` entry with the message as the brief when
     /// the package has one (its `@turn` entry otherwise), in a session scope narrowed to the
     /// authority of whoever started it, and can be cancelled while it runs.
+    ///
+    /// The turn's message is built as a native turn's is (RATIO-CTX-GATE): the load manifest,
+    /// recalled memories (`context`) and attached files go before it, and the manifest arms the
+    /// context gate before the harness runs, whether or not its entry appends the turn.
     pub(super) async fn run_ratio_turn(
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
         text: String,
         attachments: Vec<Attachment>,
-        recalled: bool,
+        context: Option<String>,
     ) -> TurnOutcome {
         let shown = self.shown.take().unwrap_or_else(|| text.clone());
         self.note_user_request(&text);
-        let attached = !attachments.is_empty();
+        let rendered = self.render_attachments(&attachments).await;
         self.emit(SessionEvent::TurnStarted {
             text: shown,
             attachments,
@@ -51,11 +55,19 @@ impl Agent {
             )
         });
         if let ControlFlow::Break(outcome) = self
-            .ratio_preflight(harness, sub, &cancel, attached, recalled)
+            .ratio_preflight(harness, sub, &cancel, !rendered.images.is_empty())
             .await
         {
             return outcome;
         }
+        // Before anything of the harness runs: the gate is armed here, not by its entry, against
+        // the conversation the harness is seeded with, and the required context goes in the
+        // message itself.
+        lock(&self.inline_pending).clear();
+        let history: Vec<String> = self.ratio_history().1.into_iter().map(|m| m.text).collect();
+        let serving = super::run::Serving::Inline { history: &history };
+        let parts = self.turn_parts(&text, context, rendered.text, serving);
+        let preamble = self.preamble(parts);
         let model = self.model.clone();
         let index = self
             .messages
@@ -65,24 +77,32 @@ impl Agent {
         // The program's tool calls come back here and run through this agent's own path,
         // between the harness's steps.
         let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let side = self.ratio_side(harness, sub, &text, &model, &cancel, index, calls);
+        let side = self.ratio_side(
+            harness,
+            sub,
+            &text,
+            &model,
+            &cancel,
+            index,
+            calls,
+            preamble.clone(),
+        );
         let (turn, usage) = self
             .drive_ratio(harness, side, &text, index, &mut jobs)
             .await;
         let cancelled = cancel.is_cancelled();
-        self.settle_ratio(harness, sub, text, turn, usage, cancelled)
+        self.settle_ratio(harness, sub, preamble.message(text), turn, usage, cancelled)
     }
 
     /// The checks before a harness turn runs, each ending it as a failed turn: a cancellation
-    /// that came first, a used-up budget. Notes what the harness is not given
-    /// yet.
+    /// that came first, a used-up budget. Notes what the harness is not given yet: images, which
+    /// its conversations do not carry (their descriptions and every file's text are given).
     async fn ratio_preflight(
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
         cancel: &::ratio::CancelToken,
-        attached: bool,
-        recalled: bool,
+        images: bool,
     ) -> ControlFlow<TurnOutcome> {
         if sub.is_some() && cancel.is_cancelled() {
             self.cancelled = true;
@@ -91,17 +111,10 @@ impl Agent {
                 Usage::default(),
             ));
         }
-        if attached {
+        if images {
             self.emit(SessionEvent::Notice {
-                message: "files attached to the message are not given to a Ratio harness yet; \
-                          it read the message's text"
-                    .into(),
-            });
-        }
-        if recalled {
-            self.emit(SessionEvent::Notice {
-                message: "memories recalled for this message are not given to a Ratio harness \
-                          yet; it read the message's text"
+                message: "images attached to the message are not given to a Ratio harness yet; \
+                          it read the message's text and the other attached files"
                     .into(),
             });
         }
@@ -155,6 +168,7 @@ impl Agent {
         cancel: &::ratio::CancelToken,
         index: usize,
         calls: tokio::sync::mpsc::UnboundedSender<crate::ratio::DispatchJob>,
+        preamble: crate::turn_message::TurnPreamble,
     ) -> crate::ratio::AgentSide {
         let bridge = Arc::new(RatioEvents::new(Arc::clone(&self.shared), self.id.clone()));
         let shared = Arc::clone(&self.shared);
@@ -227,6 +241,7 @@ impl Agent {
                 Arc::clone(&self.shared),
                 self.workspace.clone(),
             ))),
+            preamble,
         }
     }
 
@@ -266,12 +281,13 @@ impl Agent {
     }
 
     /// Takes the harness's finished turn into the conversation and ends the turn: its notices,
-    /// the message and the reply (or the failure), and the labels it left on the conversation.
+    /// the message (`message`, as built for a native turn, with its parts' spans) and the reply
+    /// (or the failure), and the labels it left on the conversation.
     fn settle_ratio(
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
-        text: String,
+        message: (String, crate::breakdown::Spans),
         turn: crate::ratio::HarnessTurn,
         usage: Usage,
         cancelled: bool,
@@ -280,8 +296,9 @@ impl Agent {
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
-        let text = self.defang_incoming(text);
-        self.messages.push(ChatMessage::user(text));
+        let (content, spans) = message;
+        self.spans.insert(self.messages.len(), spans);
+        self.messages.push(ChatMessage::user(content));
         let labelled = !turn.labels.is_empty();
         if labelled {
             self.labelled |= turn.labels.bits();

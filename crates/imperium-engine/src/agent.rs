@@ -220,6 +220,9 @@ pub(crate) struct Agent {
     /// for the ones not in here: a compaction keeps what was loaded verbatim (`compact::
     /// pinned_context`), so what the agent has read stays read for the agent's life.
     loaded: Mutex<HashSet<String>>,
+    /// Required references a Ratio turn placed in its message, counted as loaded once the
+    /// harness has appended that message (RATIO-CTX-GATE).
+    inline_pending: Mutex<Vec<String>>,
     /// The latest local call's exact prompt plus completion tokens, and the number of messages
     /// (its reply included) they cover; the next call's prompt estimate starts from it.
     last_call: Option<(u64, usize)>,
@@ -599,6 +602,7 @@ impl Agent {
             role: "leaf".into(),
             unloaded: Mutex::new(Vec::new()),
             loaded: Mutex::new(HashSet::new()),
+            inline_pending: Mutex::new(Vec::new()),
             last_call: None,
             last_reported: None,
             single_call: false,

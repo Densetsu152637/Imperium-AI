@@ -162,6 +162,9 @@ pub(crate) struct AgentSide {
     pub(crate) cancel: CancelToken,
     /// For a harness subagent: its budget, and the frame its turn is charged to.
     pub(crate) carve: Option<TurnCarve>,
+    /// What goes before the turn's message in the main conversation, built by the agent as
+    /// for a native turn (RATIO-CTX-GATE).
+    pub(crate) preamble: crate::turn_message::TurnPreamble,
 }
 
 /// A harness subagent's budget for one turn: its own carve, and the frame of its run.
