@@ -128,6 +128,44 @@ impl ModelSettings {
             .map_or(name, |entry| entry.spec.as_str())
     }
 
+    /// The `<endpoint>:<model>` spec to store when `models.default` is set to `name`.
+    ///
+    /// A spec is kept as written. A model table id becomes that row's spec. A bare local model
+    /// id becomes `<runtime>:<id>` when exactly one of `local` (`(runtime, id)` pairs) has it.
+    /// `local` is `None` where the local models are unknown (the offline CLI), so a bare id that
+    /// is not a table id is refused. The error names the form that works.
+    pub fn qualify_default(
+        &self,
+        name: &str,
+        local: Option<&[(&str, &str)]>,
+    ) -> Result<String, String> {
+        let name = name.trim();
+        if let Some((endpoint, model)) = name.split_once(':') {
+            return if endpoint.is_empty() || model.is_empty() {
+                Err(bad_default(name))
+            } else {
+                Ok(name.to_string())
+            };
+        }
+        if let Some(row) = self.catalog.iter().find(|row| row.id == name) {
+            return Ok(row.spec.clone());
+        }
+        let Some(local) = local else {
+            return Err(bad_default(name));
+        };
+        let mut found = local.iter().filter(|(_, id)| *id == name);
+        match (found.next(), found.next()) {
+            (Some((runtime, id)), None) => Ok(format!("{runtime}:{id}")),
+            (Some(_), Some(_)) => Err(format!(
+                "models.default {name:?} names local models on more than one runtime; write it as <runtime>:{name}, for example llamacpp:{name} or vllm:{name}"
+            )),
+            (None, _) => Err(format!(
+                "{} (no local model called {name:?} was found in the model folders)",
+                bad_default(name)
+            )),
+        }
+    }
+
     /// Whether `models.default` names a model that is switched off (by spec or table id).
     pub fn default_is_disabled(&self) -> bool {
         self.default
@@ -267,4 +305,12 @@ impl ModelSettings {
             .or_else(|| self.folders.first().cloned())
             .unwrap_or_else(|| data_dir.join("models"))
     }
+}
+
+/// Why a `models.default` that is not `<endpoint>:<model>` is refused.
+fn bad_default(name: &str) -> String {
+    format!(
+        "models.default {name:?} must be written as <endpoint>:<model>; for a local model that is llamacpp:{} (`imperium models` lists the local ids)",
+        name.trim_matches(':')
+    )
 }

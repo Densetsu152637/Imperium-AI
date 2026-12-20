@@ -46,6 +46,7 @@ mod access;
 mod models;
 mod profile;
 mod workspace;
+mod worktree;
 
 use crate::mcp_bridge::{Bridge, BridgeOptions};
 use imperium_client::{Client, ClientError};
@@ -1155,6 +1156,12 @@ async fn start_session(
         .as_str()
         .ok_or("the daemon did not return a session id")?
         .to_string();
+    if let Some(reason) = worktree::unmet(flag(args, "worktree"), &created) {
+        return Err(match worktree::discard(hub, &session_id).await {
+            Ok(()) => reason,
+            Err(left) => format!("{reason}; session {session_id} could not be archived: {left}"),
+        });
+    }
     hub.started
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2135,7 +2142,7 @@ fn tools() -> Vec<Value> {
                 "model": {"type": "string", "description": "A model table id or <endpoint>:<model>; the daemon's default when left out. The runtime is the environment's."},
                 "subfolder": {"type": "string", "description": "Narrow the session to this folder inside the environment."},
                 "read_only": {"type": "boolean", "description": "Mount the folders read-only."},
-                "worktree": {"type": "boolean", "description": "Work on new git worktrees of the environment's repositories."},
+                "worktree": {"type": "boolean", "description": "Work on new git worktrees of the environment's repositories. Fails, starting nothing, when none can be made (no folder in a git repository, or worktrees.mode is off); never falls back to the main checkout."},
                 "profile": {"type": "string", "description": "The Ratio profile (a Ratio execution script) the session's root agent runs. Left out: emperor, a coordinator that spawns Aedile subagents to do the work (unless the user's harness.select names another default); when emperor cannot run (ratio.enabled off, or the daemon refuses it) the session starts in the native loop and the result's note says why. native: the native loop, no Ratio profile; pass it to opt a session out of the emperor default (a harness.select = \"native\" in config cannot be told from no setting, so it does not). Others: consul, or one of your agents/ files that names a Ratio script; or a Ratio package that harness.offered lists (std:* by default). aedile, apparitor and quaestor have no turn entry and cannot be a root, so they are refused, as are a file or an unoffered package, and a profile named here that the daemon refuses (ratio.enabled off) is an error."},
                 "harness": {"type": "string", "description": "Deprecated alias of profile."},
                 "wait_timeout_s": wait,

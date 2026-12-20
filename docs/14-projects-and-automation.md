@@ -612,7 +612,7 @@ worktree_branch? }` (the **Start in a new worktree** switch in the desktop's
 --worktree [BRANCH]`) starts a session on git worktrees: every folder of the environment inside
 a git repository is replaced by a new worktree of that repository on a new branch,
 `imperium/<first 8 characters of the session id>` unless a branch is named, made from the
-repository's current `HEAD`. Folders outside git are used as they are; a subfolder of a
+repository's current `HEAD`. Folders outside git are used as they are, but a request (`worktree: true`) for an environment with no folder in a git repository is refused, and starts nothing; the MCP `start_session` also refuses it when `worktrees.mode` is `off`, instead of starting the agent in the main checkout. A subfolder of a
 repository becomes the same subfolder of its worktree. Where worktrees go has one global home,
 Settings → Worktrees (the `[worktrees]` settings below), and one resolver that every consumer
 uses (session worktrees, writer subagents' worktrees, and the folders `imperium runtime ncm use`
