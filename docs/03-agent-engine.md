@@ -1713,7 +1713,18 @@ and what it writes and makes belongs to that frame.
 
 - **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
   model on it. On the main conversation a rollback goes back only to a mark of the current turn.
-  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`.
+  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`. It is
+  the message a native turn would add (RATIO-CTX-GATE): the workflow's load manifest, recalled
+  memories and attached files' text, then the message's own text (`context.append_task` puts the
+  same parts before a subagent's brief). Images are not given to a harness yet, which a notice
+  says. The required items' text follows the manifest (it is not placed again while an earlier
+  message holds it), since the harness's conversation keeps no `context_load` result and a
+  frame may not be able to call it. The manifest arms the `required-before-action` gate before
+  the harness runs, and the placed items count as loaded once the entry appends the turn
+  ([workflow contract](18-workflow-contract.md)). The native harness aids (dereference, session
+  state, ambiguity hints) are not added: they are the native loop's aids for small models, and a
+  Ratio profile owns its own (decision, RATIO-CTX-GATE). Follow-ups: Ratio model calls emit no
+  context breakdown yet, and images are not given to a harness.
 - **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
   before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
   is constant time and a rollback does not recompute it.
