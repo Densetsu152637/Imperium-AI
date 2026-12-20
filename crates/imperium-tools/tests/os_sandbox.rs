@@ -515,3 +515,44 @@ async fn a_guard_for_a_missing_config_folder_still_blocks_creating_a_config() {
     assert!(!cfg.join("other.toml").exists(), "{text}");
     forget_daemon_paths([cfg]);
 }
+
+/// What the daemon loads as the project's own configuration (its `.imperium` settings, `.claude`
+/// skills and settings, `.mcp.json`) cannot be changed by a command, though the rest of the
+/// workspace stays writable.
+#[tokio::test]
+async fn a_command_cannot_change_the_projects_own_configuration() {
+    let _serial = SERIAL.lock().await;
+    let fixture = fixture(false);
+    let workspace = &fixture.workspace;
+    std::fs::create_dir_all(workspace.join(".imperium")).unwrap();
+    std::fs::create_dir_all(workspace.join(".claude/skills")).unwrap();
+    std::fs::write(workspace.join(".imperium/config.toml"), "# kept\n").unwrap();
+    std::fs::write(workspace.join(".mcp.json"), "{}").unwrap();
+    if !sandbox_works(workspace).await {
+        return;
+    }
+    for script in [
+        "echo x >> .imperium/config.toml",
+        "echo x > .imperium/config.local.toml",
+        "mkdir .claude/skills/new",
+        "echo x > .claude/settings.json",
+        "echo x >> .mcp.json",
+        "mv .claude .claude-old",
+        "rm .mcp.json",
+    ] {
+        let (ok, text) = in_sandbox(workspace, script).await.unwrap();
+        assert!(!ok, "{script} should fail: {text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".imperium/config.toml")).unwrap(),
+        "# kept\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".mcp.json")).unwrap(),
+        "{}"
+    );
+    assert!(!workspace.join(".claude/settings.json").exists());
+    assert!(!workspace.join(".claude/skills/new").exists());
+    let (ok, text) = in_sandbox(workspace, "echo x > other.txt").await.unwrap();
+    assert!(ok, "{text}");
+}

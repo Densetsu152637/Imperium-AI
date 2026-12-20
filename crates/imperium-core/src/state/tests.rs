@@ -426,3 +426,40 @@ fn notices_come_in_the_order_pinned_check_then_listed_then_pinned_load() {
         ))
     );
 }
+
+/// A folder of `extensions.plugin_dirs` is guarded from commands in the OS and container tiers,
+/// not only from the file tools: the guard makes a missing folder so that it can be mounted
+/// read-only (and refuses commands while it is missing).
+#[test]
+fn plugin_folders_are_guarded_from_sandboxed_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let plugins = home.path().join("my-plugins");
+    let toml = format!(
+        "[extensions]\nplugin_dirs = [{:?}]\n",
+        plugins.display().to_string()
+    );
+    let _state = state_with(home.path(), &toml);
+    assert!(plugins.is_dir());
+    // Straight through the shared helper too (the environments' and a session's merged folders).
+    let merged = home.path().join("environment-plugins");
+    super::protect::guard_plugin_dir(&merged);
+    assert!(merged.is_dir());
+    imperium_tools::forget_daemon_paths([plugins, merged]);
+}
+
+/// The TLS listeners' folders (their private keys) and the transcripts are hidden from commands;
+/// the transcripts' folders are made up front so one written while a command runs is hidden too.
+#[test]
+fn tls_keys_and_transcripts_are_hidden_from_sandboxed_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let paths = imperium_config::Paths::under(home.path());
+    let _state = state_with(home.path(), "");
+    let private = super::protect::daemon_private_paths(&paths);
+    for name in ["tls", "phone-tls", "sessions", "index"] {
+        assert!(private.contains(&paths.data_dir().join(name)), "{name}");
+    }
+    for name in ["sessions", "index"] {
+        assert!(paths.data_dir().join(name).is_dir(), "{name}");
+    }
+    imperium_tools::forget_daemon_paths(private);
+}

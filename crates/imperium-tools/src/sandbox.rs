@@ -572,11 +572,13 @@ impl Sandbox {
                         .filter(|grant| grant.writable)
                         .map(|grant| grant.path.as_path()),
                 );
-                // A writable grant inside (or around) a read-only folder must not reopen it.
+                // A writable grant inside (or around) a read-only folder must not reopen it, and
+                // what the daemon loads as a writable folder's own configuration stays read-only.
+                let config = project_config_paths(&writable);
                 let protected: Vec<&Path> = if read_only {
                     roots.to_vec()
                 } else {
-                    Vec::new()
+                    config.iter().map(PathBuf::as_path).collect()
                 };
                 os_command(
                     root,
@@ -611,6 +613,60 @@ impl Sandbox {
             }
         }
     }
+}
+
+/// What the daemon loads, unconfined, as a project folder's own configuration and extensions
+/// (its `.imperium` settings, `.claude` skills, commands, agents, settings and hooks, a plugin
+/// manifest, `.mcp.json`): a command in the OS tier may not write them, even in a folder it may
+/// otherwise write, since the next session would run what it put there.
+pub(crate) const PROJECT_CONFIG: [&str; 4] =
+    [".imperium", ".claude", ".claude-plugin", ".mcp.json"];
+
+/// The [`PROJECT_CONFIG`] paths that exist directly in the `writable` folders. bubblewrap can
+/// only bind an existing path read-only (the Seatbelt profile also covers missing ones, see
+/// [`project_config_rule`]); being a mount point, a bound one cannot be renamed away either.
+fn project_config_paths(writable: &[&Path]) -> Vec<PathBuf> {
+    writable
+        .iter()
+        .flat_map(|folder| PROJECT_CONFIG.iter().map(|name| folder.join(name)))
+        .filter(|path| path.symlink_metadata().is_ok())
+        .collect()
+}
+
+/// The Seatbelt rule that denies writes to the [`PROJECT_CONFIG`] paths of `folder`, existing
+/// or not and in any case (macOS volumes usually ignore case, so `.Claude` is `.claude`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn project_config_rule(folder: &str) -> String {
+    let regex_escape = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c == '"' {
+                    "\\\"".to_string()
+                } else if ".^$*+?()[]{}|\\".contains(c) {
+                    format!("\\{c}")
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    };
+    let any_case = |name: &str| -> String {
+        name.chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() {
+                    format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase())
+                } else {
+                    regex_escape(&c.to_string())
+                }
+            })
+            .collect()
+    };
+    let names: Vec<String> = PROJECT_CONFIG.iter().map(|name| any_case(name)).collect();
+    format!(
+        "(deny file-write* (regex #\"^{}/({})(/|$)\"))",
+        regex_escape(folder.trim_end_matches('/')),
+        names.join("|")
+    )
 }
 
 /// The error for a command that could not be started: a Landlock ruleset the child could not
@@ -1142,6 +1198,10 @@ fn seatbelt_profile(
                 profile.push_str(&format!("(allow file-write* (subpath \"{inner}\"))"));
             }
         }
+    }
+    // A project folder's own configuration is never written, existing or not.
+    for path in writable {
+        profile.push_str(&project_config_rule(path));
     }
     for path in protected {
         let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
@@ -2321,6 +2381,42 @@ mod tests {
         let removed = daemon_env_names(names);
         assert_eq!(removed.len(), 6, "{removed:?}");
         assert!(!removed.iter().any(|name| name == "PATH" || name == "TERM"));
+    }
+
+    #[test]
+    fn the_projects_own_configuration_is_never_writable_in_the_os_tier() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join(".mcp.json"), "{}").unwrap();
+        let found = project_config_paths(&[dir.path()]);
+        assert_eq!(
+            found,
+            vec![dir.path().join(".claude"), dir.path().join(".mcp.json")]
+        );
+        // Seatbelt: every name, existing or not, in any case, under each writable folder.
+        let profile = seatbelt_profile(
+            &["/Users/me/my.project".into()],
+            &[],
+            &Guards::default(),
+            &[],
+            &[],
+            true,
+        );
+        let rule = project_config_rule("/Users/me/my.project");
+        assert!(profile.contains(&rule), "{profile}");
+        assert!(
+            rule.starts_with(r#"(deny file-write* (regex #"^/Users/me/my\.project/("#),
+            "{rule}"
+        );
+        assert!(rule.contains(r"\.[cC][lL][aA][uU][dD][eE]|"), "{rule}");
+        assert!(rule.contains(r"\.[mM][cC][pP]\.[jJ][sS][oO][nN]"), "{rule}");
+        assert!(
+            rule.contains(r"\.[iI][mM][pP][eE][rR][iI][uU][mM]|"),
+            "{rule}"
+        );
+        assert!(rule.ends_with(r#")(/|$)"))"#), "{rule}");
+        // After the writable folders are allowed, so the allow does not win over it.
+        assert!(profile.find("(allow file-write*").unwrap() < profile.find(&rule).unwrap());
     }
 
     #[test]
