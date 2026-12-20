@@ -921,8 +921,19 @@ mod tests {
         })
     }
 
+    /// Cap units for the tests that spawn nothing. Linux needs a launcher to make them (other
+    /// systems ignore it); these tests never launch through it.
     fn units() -> Arc<Limits> {
-        Arc::new(Limits::new(imperium_limits::Config::default()).expect("units"))
+        Arc::new(
+            Limits::new(imperium_limits::Config {
+                launcher: Some(imperium_limits::Launcher {
+                    program: "/bin/false".into(),
+                    args: Vec::new(),
+                }),
+                ..imperium_limits::Config::default()
+            })
+            .expect("units"),
+        )
     }
 
     #[test]
