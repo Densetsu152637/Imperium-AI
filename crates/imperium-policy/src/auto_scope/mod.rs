@@ -196,7 +196,9 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
             };
             let values: Vec<String> = part.core.iter().map(|raw| value(raw, dialect)).collect();
             for (raw, value) in part.core.iter().zip(&values) {
-                if forms::unknown_variable(raw, dialect == Dialect::Posix, cmd_runs) {
+                if forms::unknown_variable(raw, dialect == Dialect::Posix, cmd_runs)
+                    || (dialect == Dialect::Posix && forms::brace_expansion(raw))
+                {
                     return Err(Stop::Unreadable);
                 }
                 words::check_word(raw, scope)?;

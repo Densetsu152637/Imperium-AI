@@ -2133,10 +2133,15 @@ A call that would ask with the session allowance offered goes through two steps.
      argument or redirect target) into `.git`, `.imperium` or `.claude` inside the folders;
    - **a line it cannot read whole**: a line neither the `sh` nor the `cmd` reading parses, a
      program the shell builds (`$CMD`), a redirect target it cannot know, an encoded PowerShell
-     command, any word holding a variable it does not resolve (`$X`, `${X}`, `$(...)`,
-     `$env:X` outside single quotes, and where `cmd` runs the line `%X%`, substrings such as
-     `%CD:~0,3%`, `!X!` and `%1`; so `git log --format=%h%n` asks on Windows), a short 8.3 name
-     in a path (`GIT~1\config`) and an NTFS stream or index suffix (`.git::$INDEX_ALLOCATION`).
+     command, any word holding a variable it does not resolve (`$X`, `${X}` and its defaults
+     such as `${X:-/etc}`, `$(...)`, `$env:X`, ANSI-C and locale quoting `$'...'` and `$"..."`,
+     outside single quotes; a single quote inside double quotes does not hide one; and where
+     `cmd` runs the line `%X%`, substrings such as `%CD:~0,3%`, `!X!` and `%1`; so
+     `git log --format=%h%n` asks on Windows), an unquoted brace expansion (`{/etc,x}`,
+     `{1..3}`, nested or not: `bash`, also `sh` on macOS, expands it into words the screen did
+     not read), a short 8.3 name in a path (`GIT~1\config`) and an NTFS stream or index suffix
+     (`.git::$INDEX_ALLOCATION`). A tilde word other than `~` and `~/...` (`~root/`, `~+`, `~-`)
+     is outside.
      A line only the running shell's reading fails on (the `cmd` reader gives up on any bracket
      or caret, so `git commit -m "fix(parser): x"` on Windows) is screened in the other reading,
      and every word of it is also checked as a path, a written path, a variable and as if it

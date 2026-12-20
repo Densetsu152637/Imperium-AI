@@ -459,3 +459,73 @@ fn npm_link_without_a_package_installs_globally() {
     assert!(outcome(&work, "npm link ../lib").is_err());
     assert_eq!(outcome(&work, "npm link local-pkg"), Ok(Screened::Classify));
 }
+
+#[test]
+fn a_brace_expansion_is_not_read() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for line in [
+        "cat {/etc,x}/passwd",
+        "cat {,/}etc/passwd",
+        "cp notes.txt {/tmp/x,y}",
+        "cat x{a,{b,/c}}",
+        "touch f{1..3}",
+        r#"cat {"a",/etc}/passwd"#,
+    ] {
+        assert_eq!(outcome(&work, line), Err(Stop::Unreadable), "{line}");
+    }
+    assert!(forms::brace_expansion("x{a,{b,/c}}"));
+    assert!(!forms::brace_expansion("'{a,b}'"));
+    // Quoted braces, and braces without a list or a range, are literal words.
+    for line in [
+        "echo '{/etc,x}'",
+        r#"echo "{a,b}""#,
+        "find . -name x -exec echo {} ;",
+        "git show HEAD@{1}",
+    ] {
+        assert!(
+            outcome(&work, line).is_ok(),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+}
+
+#[test]
+fn tilde_ansi_c_quoting_and_variable_defaults_are_not_read_as_plain_words() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    // Another account's home, and the old or current directory by tilde.
+    for line in ["cat ~root/x", "ls ~+", "ls ~-", "cp notes.txt ~-/x"] {
+        assert!(
+            matches!(outcome(&work, line), Err(Stop::Outside(_))),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+    // ANSI-C and locale quoting, a default inside a variable, and a variable a single quote
+    // inside double quotes does not hide.
+    for line in [
+        "cat $'..'/x",
+        r"cat $'\x2fetc\x2fpasswd'",
+        r#"cat $"/etc/passwd""#,
+        "cat ${VAR:-/etc}/passwd",
+        "cat ${VAR:=..}/x",
+        r#"cat "'"$X"#,
+    ] {
+        // Unreadable from the POSIX reading; where only another reading parses the line, its
+        // own path check may stop it first as Outside. Either way it never runs unasked.
+        assert!(
+            matches!(
+                outcome(&work, line),
+                Err(Stop::Unreadable | Stop::Outside(_))
+            ),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+    assert!(forms::unknown_variable("$'..'", true, false));
+    assert!(forms::unknown_variable(r#""'"$X"#, true, false));
+}

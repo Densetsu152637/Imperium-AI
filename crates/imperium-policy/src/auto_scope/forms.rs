@@ -49,20 +49,23 @@ fn known_at(raw: &str, start: usize) -> bool {
     })
 }
 
-/// The byte offsets of the `$` expansions in `raw`, read as `sh` reads quotes and backslashes.
+/// The byte offsets of the `$` expansions in `raw`, read as `sh` reads quotes and backslashes:
+/// a single quote inside double quotes is literal, and `$'...'` (ANSI-C quoting, whose escapes
+/// can spell any path) and `$"..."` count as expansions.
 fn posix_variables(raw: &str) -> Vec<usize> {
     let mut found = Vec::new();
-    let mut single = false;
+    let (mut single, mut double) = (false, false);
     let mut chars = raw.char_indices().peekable();
     while let Some((at, c)) = chars.next() {
         match c {
-            '\'' => single = !single,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
             '\\' if !single => {
                 chars.next();
             }
             '$' if !single => {
                 let next = chars.peek().map(|(_, next)| *next);
-                if next.is_some_and(|n| n.is_alphanumeric() || "_{(?#@*!$-".contains(n)) {
+                if next.is_some_and(|n| n.is_alphanumeric() || "_{(?#@*!$-'\"".contains(n)) {
                     found.push(at);
                 }
             }
@@ -70,6 +73,43 @@ fn posix_variables(raw: &str) -> Vec<usize> {
         }
     }
     found
+}
+
+/// Whether `raw` (a word of the POSIX reading) holds an unquoted brace expansion (`{a,b}`,
+/// `{1..3}`), which `bash` (also `sh` on macOS) expands into words the screen did not read.
+/// Nested or not, any unquoted `{` that a later unquoted `}` closes with a `,` or `..` between
+/// counts.
+pub(super) fn brace_expansion(raw: &str) -> bool {
+    let (mut single, mut double) = (false, false);
+    let mut opens: Vec<String> = Vec::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '\\' if !single => {
+                chars.next();
+            }
+            '{' if !single && !double => opens.push(String::new()),
+            '}' if !single && !double => {
+                if let Some(inside) = opens.pop() {
+                    if inside.contains(',') || inside.contains("..") {
+                        return true;
+                    }
+                    if let Some(outer) = opens.last_mut() {
+                        outer.push_str(&inside);
+                    }
+                }
+            }
+            c if !single && !double => {
+                if let Some(inside) = opens.last_mut() {
+                    inside.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The byte offsets of `cmd` expansions delimited by `mark` (`%NAME%`, `!NAME!`): a pair with
