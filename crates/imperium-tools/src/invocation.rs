@@ -14,7 +14,9 @@ pub enum ToolError {
     UnknownTool(String),
     #[error("invalid arguments: {0}")]
     Invalid(String),
-    #[error("{0} is outside the workspace")]
+    #[error(
+        "{0} is outside the workspace; use a path inside it (a relative path works, and `.` is the workspace root)"
+    )]
     OutsideWorkspace(String),
     #[error("{0} is read-only: a read-only grant or mount allows reading it, not writing")]
     ReadOnly(String),
@@ -645,6 +647,13 @@ pub fn specs() -> Vec<ToolSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_outside_the_workspace_says_what_to_use_instead() {
+        let error = ToolError::OutsideWorkspace("/x".into()).to_string();
+        assert!(error.starts_with("/x is outside the workspace"), "{error}");
+        assert!(error.contains("a relative path works"), "{error}");
+    }
 
     #[test]
     fn every_built_in_tool_has_an_access_by_name() {
