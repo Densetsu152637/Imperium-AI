@@ -235,7 +235,7 @@ async fn lock_target(workspace: &Workspace, path: &str) -> Result<(PathBuf, File
 /// a link swapped in for the file or for a folder on the way after the checks ran makes the
 /// write fail rather than land outside.
 async fn open_checked(
-    _workspace: &Workspace,
+    workspace: &Workspace,
     path: &str,
     full: &Path,
     create: bool,
@@ -294,12 +294,15 @@ async fn open_checked(
     }
     // The checks ran on `full`, which is fully resolved; a handle that reached any other place
     // (a folder swapped for a link after the checks) is refused, because the permission floor
-    // never ran on the place reached.
+    // never ran on the place reached. Names are compared as the volume compares them: exactly
+    // where case matters, so a place whose name differs only in case is another place.
     let reached = file_locks::final_path(&file).map_err(io_error)?;
-    let reached = file_locks::plain(&reached).to_string_lossy().to_lowercase();
-    if reached != file_locks::plain(full).to_string_lossy().to_lowercase() {
+    if !file_locks::same_place(&reached, full) {
         return Err(ToolError::OutsideWorkspace(path.to_string()));
     }
+    // The workspace's own containment and refusal checks run again on the place reached. They
+    // only read the path, so no later swap changes their answer.
+    workspace.check_resolved(&reached, path, true)?;
     Ok(tokio::fs::File::from_std(file))
 }
 

@@ -800,3 +800,117 @@ async fn writes_refuse_a_folder_swapped_for_a_link_to_project_config() {
         "kept"
     );
 }
+
+/// Starts a write (or an edit) of `path` in `workspace`, parks it after every check ran, lets
+/// `swap` change the folders, and returns what the tool then did.
+#[cfg(target_os = "linux")]
+async fn write_after_swap(
+    workspace: Workspace,
+    path: &'static str,
+    edit: bool,
+    needle: &str,
+    swap: impl FnOnce(),
+) -> Result<String, ToolError> {
+    let workspace = std::sync::Arc::new(workspace);
+    let hook = hooks::install("before_write", needle);
+    let tool = tokio::spawn({
+        let workspace = std::sync::Arc::clone(&workspace);
+        async move {
+            if edit {
+                edit_file(&workspace, path, "x", "y", false).await
+            } else {
+                write_file(&workspace, path, "y").await
+            }
+        }
+    });
+    hook.arrived().await;
+    swap();
+    hook.release();
+    tool.await.unwrap()
+}
+
+/// On a file system where case matters, a folder on the way swapped for a link to a folder
+/// outside the workspace whose path differs from the checked one only in case is another
+/// place: the write is refused and that folder's file keeps its contents.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn writes_refuse_a_folder_swapped_for_a_link_to_a_case_twin_outside() {
+    for edit in [false, true] {
+        let base = tempfile::tempdir().unwrap();
+        let inside = base.path().join("ws");
+        let twin = base.path().join("WS");
+        std::fs::create_dir_all(inside.join("sub")).unwrap();
+        std::fs::create_dir_all(twin.join("sub")).unwrap();
+        std::fs::write(inside.join("sub").join("a.txt"), "x").unwrap();
+        std::fs::write(twin.join("sub").join("a.txt"), "kept x").unwrap();
+        let workspace = Workspace::new(&inside).unwrap();
+        let needle = base.path().to_string_lossy().into_owned();
+        let outcome = write_after_swap(workspace, "sub/a.txt", edit, &needle, || {
+            std::fs::rename(inside.join("sub"), inside.join("moved")).unwrap();
+            std::os::unix::fs::symlink(twin.join("sub"), inside.join("sub")).unwrap();
+        })
+        .await;
+        assert!(
+            matches!(outcome, Err(ToolError::OutsideWorkspace(_))),
+            "edit: {edit}: {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(twin.join("sub").join("a.txt")).unwrap(),
+            "kept x"
+        );
+    }
+}
+
+/// The same inside the workspace: a folder swapped for a link to the case twin of a folder the
+/// file tools refuse to write is refused, and the refused folder's file is not written.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn writes_refuse_a_folder_swapped_for_a_link_to_a_refused_case_twin() {
+    for edit in [false, true] {
+        let base = tempfile::tempdir().unwrap();
+        let inside = base.path().join("ws");
+        let refused = inside.join(".cfg");
+        let other = inside.join(".Cfg");
+        std::fs::create_dir_all(&refused).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(refused.join("x.md"), "kept x").unwrap();
+        std::fs::write(other.join("x.md"), "x").unwrap();
+        imperium_policy::permissions::refuse_writes_under(&refused);
+        let workspace = Workspace::new(&inside).unwrap();
+        let needle = base.path().to_string_lossy().into_owned();
+        let outcome = write_after_swap(workspace, ".Cfg/x.md", edit, &needle, || {
+            std::fs::rename(&other, inside.join("moved")).unwrap();
+            std::os::unix::fs::symlink(&refused, &other).unwrap();
+        })
+        .await;
+        assert!(outcome.is_err(), "edit: {edit}: {outcome:?}");
+        assert_eq!(
+            std::fs::read_to_string(refused.join("x.md")).unwrap(),
+            "kept x"
+        );
+    }
+}
+
+/// A path whose final name is the one it was checked by, case and all, still opens: the write
+/// and the edit land, and a place only compares equal to itself where case matters.
+#[tokio::test]
+async fn writes_open_a_path_reached_in_the_same_case() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("Sub")).unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    write_file(&workspace, "Sub/A.txt", "x").await.unwrap();
+    edit_file(&workspace, "Sub/A.txt", "x", "y", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("Sub").join("A.txt")).unwrap(),
+        "y"
+    );
+    let place = dir.path().join("Sub").join("A.txt");
+    assert!(file_locks::same_place(&place, &place));
+    let twin = dir.path().join("sub").join("a.txt");
+    assert_eq!(
+        file_locks::same_place(&place, &twin),
+        cfg!(any(windows, target_os = "macos"))
+    );
+}
