@@ -5,6 +5,7 @@ use std::time::Duration;
 use imperium_protocol::methods::PromptPreview;
 
 use super::*;
+use crate::environments::FolderGuard;
 use crate::eval::{EvalRun, PREVIEW_MESSAGE, Prepared};
 
 /// How long a session that hit its deadline stays, so its client can still read the record.
@@ -56,6 +57,7 @@ impl DaemonState {
         environment_id: Option<&str>,
         project_dir: Option<&str>,
         prepared: Arc<Prepared>,
+        guarded: bool,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
         let options = || SessionOptions {
             permission_mode: Some(prepared.permission_mode),
@@ -70,7 +72,12 @@ impl DaemonState {
         let environment = match (environment_id, project_dir) {
             (Some(env), _) => env.to_string(),
             (None, Some(dir)) => {
-                let env = self.environments().claim_for_run(dir)?;
+                // A caller that is not the user gets no environment on a protected folder: the
+                // store judges the folder it keeps.
+                let guard = guarded.then(|| crate::environment_access::protected_folder_guard(self));
+                let env = self
+                    .environments()
+                    .claim_for_run(dir, guard.as_ref().map(|guard| guard as FolderGuard<'_>))?;
                 claimed = Some(env.id.clone());
                 env.id
             }
@@ -113,11 +120,12 @@ impl DaemonState {
         project_dir: Option<&str>,
         prepared: Arc<Prepared>,
         owner: &crate::rpc::EvalSessions,
+        guarded: bool,
     ) -> Result<PromptPreview, String> {
         let run = Arc::clone(&prepared.run);
         let preview_harness = prepared.preview_harness.clone();
         let (session, mut events) = self
-            .create_eval(environment_id, project_dir, prepared)
+            .create_eval(environment_id, project_dir, prepared, guarded)
             .map_err(|error| error.to_string())?;
         let id = session.id().to_string();
         // The connection that asked owns it: if that goes before the preview ends, the session

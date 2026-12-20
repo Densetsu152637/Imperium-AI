@@ -3957,7 +3957,7 @@ mod tests {
         let prepared = Arc::new(crate::eval::Prepared::new(&params.options, true).unwrap());
         // The preview is under way: its session exists, in an environment made for the run.
         let (session, _events) = state
-            .create_eval(None, params.project_dir.as_deref(), prepared)
+            .create_eval(None, params.project_dir.as_deref(), prepared, false)
             .unwrap();
         let id = session.id().to_string();
         drop(session);
@@ -3981,7 +3981,7 @@ mod tests {
         let prepared = Arc::new(crate::eval::Prepared::new(&params.options, true).unwrap());
         // The connection ended between the request and the session's creation.
         let preview = state
-            .prompt_preview(None, params.project_dir.as_deref(), prepared, &owner)
+            .prompt_preview(None, params.project_dir.as_deref(), prepared, &owner, false)
             .await;
         assert!(preview.is_err(), "no preview for a client that has gone");
         assert!(state.sessions().is_empty());

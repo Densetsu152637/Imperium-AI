@@ -786,7 +786,7 @@ pub harness turn(turn: Turn) -> Reply
         let run = || {
             let prepared = Arc::new(crate::eval::Prepared::new(&options, false).unwrap());
             state
-                .create_eval(Some(&environment), None, prepared)
+                .create_eval(Some(&environment), None, prepared, false)
                 .map(|(session, _)| session)
         };
 

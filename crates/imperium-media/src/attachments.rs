@@ -100,7 +100,7 @@ pub fn stage(
             let canonical = path
                 .canonicalize()
                 .map_err(|error| AttachmentError::Io(shown.clone(), error))?;
-            // The policy floor (credential stores, sign-ins, the daemon's secrets): no file
+            // The policy floor's own entries (`refused_access`: the browser profile): no file
             // tool reads there, so no attachment is copied out of there either, whoever asks.
             // Both the path as given and as it resolves are checked, so a link cannot lead in.
             if refused_floor(&path) || refused_floor(&canonical) {

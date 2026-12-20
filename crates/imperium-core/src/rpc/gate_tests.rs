@@ -533,3 +533,148 @@ async fn a_caller_archives_only_the_sessions_it_created() {
     assert!(daemon.state.session(&own).is_none());
     assert!(daemon.state.session(&users).is_some());
 }
+
+// Evaluation sessions, WSL folders, the store's own guard and reclaimed sessions.
+
+/// A connection that is not the user, standing in for the `imperium` command over loopback.
+fn eval_caller(daemon: &Daemon) -> Connection {
+    daemon.state.allow_eval_over_tcp();
+    let mut connection = Connection::new(Arc::clone(&daemon.state));
+    connection.handle_text(&request(
+        1,
+        Handshake::NAME,
+        json!({
+            "client": {"name": imperium_protocol::methods::EVAL_CLIENT, "version": "0"},
+            "protocol": {"major": PROTOCOL_VERSION.major, "minor": PROTOCOL_VERSION.minor}
+        }),
+    ));
+    connection
+}
+
+fn eval_params(folder: &str, mode: Option<&str>) -> Value {
+    let mut options = json!({"model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"}});
+    if let Some(mode) = mode {
+        options["permission_mode"] = json!(mode);
+    }
+    json!({"project_dir": folder, "options": options})
+}
+
+#[tokio::test]
+async fn an_evaluation_session_is_gated_like_a_plain_one() {
+    let daemon = daemon();
+    let protected = protected_folder(&daemon);
+    let before = daemon.state.environments().list().len();
+    for method in ["session.eval_create", "session.prompt_preview"] {
+        let refused = call(
+            &mut eval_caller(&daemon),
+            method,
+            eval_params(&protected, None),
+        )
+        .await;
+        assert_refused(&refused, &format!("{method} on a protected folder"));
+    }
+    assert_eq!(daemon.state.environments().list().len(), before);
+    assert!(daemon.state.sessions().is_empty());
+
+    // A plain folder with the default mode still runs; a widening mode is the user's own.
+    let plain = tempfile::tempdir().unwrap();
+    let plain_dir = plain.path().display().to_string();
+    let admitted = call(
+        &mut eval_caller(&daemon),
+        "session.eval_create",
+        eval_params(&plain_dir, None),
+    )
+    .await;
+    assert_admitted(&admitted, "an evaluation session on a plain folder");
+    for mode in ["full", "accept_edits"] {
+        let refused = call(
+            &mut eval_caller(&daemon),
+            "session.eval_create",
+            eval_params(&plain_dir, Some(mode)),
+        )
+        .await;
+        assert_refused(&refused, &format!("an evaluation session in {mode} mode"));
+    }
+}
+
+#[test]
+fn a_wsl_mount_is_judged_as_the_windows_folder_it_is() {
+    let daemon = daemon();
+    let guard = crate::environment_access::protected_folder_guard(&daemon.state);
+    assert!(guard("/mnt/c", "/mnt/c").is_some(), "a drive root is refused");
+    assert!(guard("/mnt/d/", "/mnt/d").is_some());
+    assert!(guard("/srv/project", "/srv/project").is_none());
+}
+
+#[test]
+fn the_store_judges_the_folder_it_keeps_for_a_bare_folder_and_a_run() {
+    let daemon = daemon();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().display().to_string();
+    let refuse_all = |_: &str, _: &str| Some("refused for the test".to_string());
+    let before = daemon.state.environments().list().len();
+    let marked = daemon
+        .state
+        .environments()
+        .for_folder_marked(&path, true, Some(&refuse_all));
+    assert!(matches!(
+        marked,
+        Err(crate::environments::EnvironmentError::Refused(_))
+    ));
+    let claimed = daemon
+        .state
+        .environments()
+        .claim_for_run(&path, Some(&refuse_all));
+    assert!(matches!(
+        claimed,
+        Err(crate::environments::EnvironmentError::Refused(_))
+    ));
+    assert_eq!(daemon.state.environments().list().len(), before);
+}
+
+#[tokio::test]
+async fn a_harness_that_claimed_a_task_back_archives_it() {
+    let daemon = daemon();
+    let folder = tempfile::tempdir().unwrap();
+    let mut first = other(&daemon);
+    let created = call(
+        &mut first,
+        SessionCreate::NAME,
+        json!({"project_dir": folder.path(), "temporary_environment": true}),
+    )
+    .await
+    .expect("the session is created");
+    let id = created["session_id"].as_str().unwrap().to_string();
+
+    // After a reconnect the new connection claims the session; it may then end it.
+    let mut second = other(&daemon);
+    let refused = call(
+        &mut second,
+        SessionControl::NAME,
+        json!({"session_id": id, "action": "archive"}),
+    )
+    .await;
+    assert_refused(&refused, "archiving before claiming it");
+    call(
+        &mut second,
+        SessionControl::NAME,
+        json!({"session_id": id, "action": "release_on_idle"}),
+    )
+    .await
+    .expect("the claim is taken");
+    // The claim belongs to the second connection alone.
+    let refused = call(
+        &mut other(&daemon),
+        SessionControl::NAME,
+        json!({"session_id": id, "action": "archive"}),
+    )
+    .await;
+    assert_refused(&refused, "archiving a session another connection claimed");
+    call(
+        &mut second,
+        SessionControl::NAME,
+        json!({"session_id": id, "action": "archive"}),
+    )
+    .await
+    .expect("the claiming connection archives its task");
+}

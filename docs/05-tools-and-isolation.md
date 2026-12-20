@@ -1760,6 +1760,7 @@ the class nor that list.
   gates of the permissions, isolation, phone, API and terminal settings answer first with
   `-32005` (`FORBIDDEN`). On a server the callers cannot be told apart (see
   [server mode](02-architecture.md#server-mode-implemented)).
+- **Other calls that are the user's own (`-32005`):** plugin enable, update and uninstall and marketplace add and remove; model downloads and tests; rewinds and review actions; `environments.add_folder`, `remove_folder` and `delete`; archiving a session the caller did not create or claim. `plugins.install` and a marketplace refresh stay open: a plugin with code waits for the app's approval, a code-free one from a marketplace the user added loads without it.
 - **The same settings by other names:** `workspaces.move` (which is `config.set` of
   `workspaces.root`) and `models.set_config` (saved model settings: hidden and switched-off
   models, a row's endpoint, context and launch settings), `models.use`, `models.add_folder`,

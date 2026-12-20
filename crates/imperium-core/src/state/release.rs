@@ -99,6 +99,20 @@ impl DaemonState {
         });
     }
 
+    /// Whether session `id` is marked for release to connection `owner` and sits in a temporary
+    /// environment: a session this connection started or claimed for a task, which it may end
+    /// by archiving. Any caller can already claim a session and disconnect, which archives it,
+    /// so this gives no power the claim did not.
+    pub(crate) fn is_task_of(&self, id: &str, owner: u64) -> bool {
+        matches!(self.releases.owners().get(id), Some(Owner::Connection(by)) if *by == owner)
+            && self
+                .placement(id)
+                .environment_id
+                .as_deref()
+                .and_then(|environment| self.environments.get(environment))
+                .is_some_and(|env| env.temporary)
+    }
+
     /// Carries the mark over a resume: the record `meta` is the one read before the resume
     /// rewrote it. The connection that held the session is not there any more.
     pub(super) fn restore_release(&self, id: &str, meta: &serde_json::Value) {

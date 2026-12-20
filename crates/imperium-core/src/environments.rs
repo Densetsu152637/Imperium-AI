@@ -748,7 +748,7 @@ impl Environments {
         if let Some(env) = self.existing_for_folder(folder)? {
             return Ok(env);
         }
-        self.create_for_folder(folder)
+        self.create_for_folder(folder, None)
     }
 
     /// Like [`Self::for_folder`], and says whether the environment was made now: one made now is
@@ -758,22 +758,28 @@ impl Environments {
         &self,
         folder: &str,
         temporary: bool,
+        guard: Option<FolderGuard<'_>>,
     ) -> Result<(EnvironmentInfo, bool), EnvironmentError> {
         if let Some(env) = self.existing_for_folder(folder)? {
             return Ok((env, false));
         }
-        Ok((self.create_for_folder_as(folder, temporary)?, true))
+        Ok((self.create_for_folder_as(folder, temporary, guard)?, true))
     }
 
     /// Creates an environment named after `folder`, without looking for one first.
-    fn create_for_folder(&self, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
-        self.create_for_folder_as(folder, false)
+    fn create_for_folder(
+        &self,
+        folder: &str,
+        guard: Option<FolderGuard<'_>>,
+    ) -> Result<EnvironmentInfo, EnvironmentError> {
+        self.create_for_folder_as(folder, false, guard)
     }
 
     fn create_for_folder_as(
         &self,
         folder: &str,
         temporary: bool,
+        guard: Option<FolderGuard<'_>>,
     ) -> Result<EnvironmentInfo, EnvironmentError> {
         let folder = existing_folder(folder)?;
         let name = Path::new(&folder)
@@ -781,12 +787,16 @@ impl Environments {
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| folder.clone());
-        self.create(EnvironmentCreateParams {
-            name,
-            folders: vec![folder],
-            temporary: temporary.then_some(true),
-            ..EnvironmentCreateParams::default()
-        })
+        // The guard judges the folder the store keeps, resolved by the call that saves it.
+        self.create_guarded(
+            EnvironmentCreateParams {
+                name,
+                folders: vec![folder],
+                temporary: temporary.then_some(true),
+                ..EnvironmentCreateParams::default()
+            },
+            guard,
+        )
     }
 
     /// The environment whose working directory is `folder`, if there is one: nothing is created.
@@ -814,7 +824,11 @@ impl Environments {
     /// made for the runs only. Runs on the same new folder share the one made (the first
     /// creates it, under the lock the others wait on), and it is deleted when the last of them
     /// releases it.
-    pub fn claim_for_run(&self, folder: &str) -> Result<EnvironmentInfo, EnvironmentError> {
+    pub fn claim_for_run(
+        &self,
+        folder: &str,
+        guard: Option<FolderGuard<'_>>,
+    ) -> Result<EnvironmentInfo, EnvironmentError> {
         let mut made = self
             .run_made
             .lock()
@@ -828,7 +842,7 @@ impl Environments {
         // Created here, never looked up again: only an environment this call made is marked, so
         // one the user made in between (a lost race gives two, which is harmless) is never
         // taken for the run's and deleted.
-        let env = self.create_for_folder(folder)?;
+        let env = self.create_for_folder(folder, guard)?;
         made.insert(env.id.clone(), 1);
         write_run_made(&self.path, &made.keys().cloned().collect());
         Ok(env)
@@ -1348,7 +1362,7 @@ mod tests {
             let envs = store(data.path());
             let kept = new(&envs, "kept", None, &[path(&kept_folder)]).unwrap();
             // A daemon that dies mid-run: the run's environment is saved and marked.
-            let run = envs.claim_for_run(&path(&run_folder)).unwrap();
+            let run = envs.claim_for_run(&path(&run_folder), None).unwrap();
             (kept, run)
         };
         assert!(data.path().join("environments-run-made.json").exists());
@@ -1370,7 +1384,7 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let (envs, folder) = (std::sync::Arc::clone(&envs), folder.clone());
-                std::thread::spawn(move || envs.claim_for_run(&folder).unwrap().id)
+                std::thread::spawn(move || envs.claim_for_run(&folder, None).unwrap().id)
             })
             .collect();
         let claims: Vec<String> = handles
@@ -1394,7 +1408,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let extra = tempfile::tempdir().unwrap();
         let envs = store(data.path());
-        let claimed = envs.claim_for_run(&path(&folder)).unwrap();
+        let claimed = envs.claim_for_run(&path(&folder), None).unwrap();
         envs.add_folder(&claimed.id, &path(&extra)).unwrap();
         assert!(
             !data.path().join("environments-run-made.json").exists(),
@@ -1419,10 +1433,10 @@ mod tests {
         std::fs::write(temp_folder.path().join("keep.txt"), "mine").unwrap();
         let envs = store(data.path());
         let mine = new(&envs, "mine", None, &[path(&mine_folder)]).unwrap();
-        let (temp, made) = envs.for_folder_marked(&path(&temp_folder), true).unwrap();
+        let (temp, made) = envs.for_folder_marked(&path(&temp_folder), true, None).unwrap();
         assert!(made && temp.temporary);
         // A folder that has an environment gets it back as it is, never marked.
-        let (again, made) = envs.for_folder_marked(&path(&mine_folder), true).unwrap();
+        let (again, made) = envs.for_folder_marked(&path(&mine_folder), true, None).unwrap();
         assert!(!made && !again.temporary && again.id == mine.id);
         // Marked on disk: a new store reads it back.
         assert_eq!(store(data.path()).temporary_ids(), vec![temp.id.clone()]);
@@ -1445,7 +1459,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let envs = store(data.path());
         let mine = new(&envs, "mine", None, &[path(&folder)]).unwrap();
-        let claimed = envs.claim_for_run(&path(&folder)).unwrap();
+        let claimed = envs.claim_for_run(&path(&folder), None).unwrap();
         assert_eq!(claimed.id, mine.id);
         envs.release_run(&claimed.id);
         assert!(envs.get(&mine.id).is_some());

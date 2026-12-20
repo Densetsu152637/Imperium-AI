@@ -185,6 +185,30 @@ pub(crate) fn protected_folder_guard(
             .unwrap_or_else(|_| std::path::PathBuf::from(stored));
         folders::refusal(given.trim(), &resolved, &list)
             .or_else(|| folders::refusal(stored, &resolved, &list))
+            .or_else(|| {
+                // A WSL folder under `/mnt/<drive>` is a folder of this machine's own drive.
+                let windows = windows_form(stored)?;
+                folders::refusal(&windows, std::path::Path::new(&windows), &list)
+            })
+    }
+}
+
+/// The Windows spelling of a WSL path under `/mnt/<drive>` (`/mnt/c/Users/me` is
+/// `C:/Users/me`; the drive alone is `C:/`), the inverse of the runtime's path mapping: a
+/// remote runtime's folder never resolves here, so it would otherwise be judged only as
+/// written and match no entry of the protected list. `None` for any other path.
+fn windows_form(path: &str) -> Option<String> {
+    let rest = path.trim().replace('\\', "/");
+    let rest = rest.strip_prefix("/mnt/")?;
+    let (drive, inside) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut letters = drive.chars();
+    match (letters.next(), letters.next()) {
+        (Some(letter), None) if letter.is_ascii_alphabetic() => Some(format!(
+            "{}:/{}",
+            letter.to_ascii_uppercase(),
+            inside.trim_matches('/')
+        )),
+        _ => None,
     }
 }
 

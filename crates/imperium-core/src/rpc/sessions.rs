@@ -3,6 +3,7 @@ use imperium_protocol::jsonrpc::server_features;
 use super::pull_requests::forbidden;
 
 use super::*;
+use crate::environments::FolderGuard;
 
 impl Connection {
     /// The `sessions` methods: `None` for a method of another group.
@@ -48,7 +49,11 @@ impl Connection {
                 |params: SessionEvalCreateParams| {
                     let state = Arc::clone(&self.state);
                     let owner = Arc::clone(&self.eval_sessions);
-                    let forbidden = self.eval_forbidden().err();
+                    let forbidden = self
+                        .eval_forbidden()
+                        .and_then(|()| self.eval_gate(&params))
+                        .err();
+                    let guarded = !self.is_the_user();
                     async move {
                         if let Some(error) = forbidden {
                             return Err(error);
@@ -61,6 +66,7 @@ impl Connection {
                                 params.project_dir.as_deref(),
                                 Arc::new(prepared),
                                 &owner,
+                                guarded,
                             )
                             .await
                             .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))
@@ -79,7 +85,17 @@ impl Connection {
                         // Archiving stops the session and takes it off the list: the user's own
                         // call, except for a session this connection created (a harness ending
                         // the work it started).
-                        "archive" if self.created_sessions.contains(&params.session_id) => Ok(()),
+                        // A session this connection claimed for a task, in a temporary
+                        // environment, is the same (a harness that reconnected and claimed
+                        // its sessions back).
+                        "archive"
+                            if self.created_sessions.contains(&params.session_id)
+                                || self
+                                    .state
+                                    .is_task_of(&params.session_id, self.release_id) =>
+                        {
+                            Ok(())
+                        }
                         "archive" => self.user_only_widening(false, "archive a session"),
                         // Resuming starts the session's turns again, as a message would.
                         "resume" | "resume_now" | "unarchive" => {
@@ -676,12 +692,70 @@ impl Connection {
         }
     }
 
+    /// What an evaluation session may be given by a caller that is not the user, the same as
+    /// `session.create` and `set_permission_mode`: no folder the protected list holds (also
+    /// judged by the store as it saves the environment), no mode that runs edits or everything
+    /// unasked, no harness, agent profile or plugin folder of its own choosing, and no
+    /// environment whose own permissions allow more.
+    fn eval_gate(&self, params: &SessionEvalCreateParams) -> Result<(), ErrorObject> {
+        if self.is_the_user() {
+            return Ok(());
+        }
+        if params.environment_id.is_none()
+            && let Some(dir) = &params.project_dir
+            && let Some(reason) =
+                crate::environment_access::protected_folder_refusal(&self.state, dir)
+        {
+            return Err(forbidden(reason));
+        }
+        let options = &params.options;
+        let widening_mode = options.permission_mode.as_deref().is_some_and(|mode| {
+            !matches!(
+                mode.parse::<imperium_api::PermissionMode>(),
+                Ok(imperium_api::PermissionMode::Default
+                    | imperium_api::PermissionMode::Plan
+                    | imperium_api::PermissionMode::Ask)
+            )
+        });
+        if widening_mode
+            || options.harness.is_some()
+            || options.agent.is_some()
+            || !options.plugin_dirs.is_empty()
+        {
+            self.user_only_widening(
+                false,
+                "start an evaluation session with its own mode, harness, agent or plugins",
+            )?;
+        }
+        let target = match (&params.environment_id, &params.project_dir) {
+            (Some(env), _) => self.state.environments().get(env),
+            (None, Some(dir)) => self
+                .state
+                .environments()
+                .existing_for_folder(dir)
+                .ok()
+                .flatten(),
+            (None, None) => None,
+        };
+        if target
+            .as_ref()
+            .is_some_and(|env| widening_permissions(&env.permissions))
+        {
+            self.user_only_widening(
+                false,
+                "start a session in an environment whose own permissions allow more",
+            )?;
+        }
+        Ok(())
+    }
+
     /// `session.eval_create`: a session with the options of an evaluation run.
     pub(super) fn create_eval_session(
         &self,
         params: SessionEvalCreateParams,
     ) -> Result<(SessionCreateResult, broadcast::Receiver<AgentEvent>), ErrorObject> {
         self.eval_forbidden()?;
+        self.eval_gate(&params)?;
         // `--sandbox require` with no throwaway sandbox: refused before a session (and so a
         // model call) exists.
         if let Some(refusal) = crate::eval::sandbox_refusal(&params.options) {
@@ -695,6 +769,7 @@ impl Connection {
                 params.environment_id.as_deref(),
                 params.project_dir.as_deref(),
                 Arc::new(prepared),
+                !self.is_the_user(),
             )
             .map_err(|error| {
                 let code = match &error {
@@ -805,13 +880,21 @@ impl Connection {
             harness: params.harness.clone(),
             ..SessionOptions::default()
         };
+        // The store judges a bare folder again as it saves its environment, so a link swapped
+        // after the check above is refused too.
+        let guard = (!self.is_the_user())
+            .then(|| crate::environment_access::protected_folder_guard(&self.state));
         let created = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.create_in_environment(env, model, options()),
             // A bare folder: the environment it is the working directory of, made if needed.
             (None, Some(dir)) => match self
                 .state
                 .environments()
-                .for_folder_marked(dir, params.temporary_environment == Some(true))
+                .for_folder_marked(
+                    dir,
+                    params.temporary_environment == Some(true),
+                    guard.as_ref().map(|guard| guard as FolderGuard<'_>),
+                )
             {
                 Ok((env, made)) => {
                     let created = self.state.create_in_environment(&env.id, model, options());
