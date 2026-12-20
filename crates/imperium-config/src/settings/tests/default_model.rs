@@ -26,8 +26,16 @@ fn a_bare_local_id_is_qualified_when_unambiguous() {
 
 #[test]
 fn a_table_id_becomes_its_spec() {
-    let mut models = ModelSettings::default();
-    models.catalog =
-        vec![toml::from_str::<CatalogEntry>("id = \"fast\"\nspec = \"cloud:m1\"").unwrap()];
+    let row = toml::from_str::<CatalogEntry>(
+        "id = \"fast\"
+spec = \"cloud:m1\"
+location = \"cloud\"
+tier = \"standard\"",
+    )
+    .unwrap();
+    let models = ModelSettings {
+        catalog: vec![row],
+        ..ModelSettings::default()
+    };
     assert_eq!(models.qualify_default("fast", None).unwrap(), "cloud:m1");
 }

@@ -33,20 +33,16 @@ pub(super) fn unmet(requested: bool, created: &Value) -> Option<String> {
     })
 }
 
-/// Stops and removes a session that was started without the worktree it was asked for.
-pub(super) async fn discard(hub: &Hub, session_id: &str) {
-    let _ = hub
-        .call(
-            "session.control",
-            json!({"session_id": session_id, "action": "stop"}),
-        )
-        .await;
-    let _ = hub
-        .call(
-            "session.delete",
-            json!({"session_id": session_id, "remove_worktrees": false}),
-        )
-        .await;
+/// Archives a session that was started without the worktree it was asked for (archiving also
+/// stops it and, in a temporary environment, removes the environment with its last session).
+/// An error says what could not be undone, so the caller can name the leftover session.
+pub(super) async fn discard(hub: &Hub, session_id: &str) -> Result<(), String> {
+    hub.call(
+        "session.control",
+        json!({"session_id": session_id, "action": "archive"}),
+    )
+    .await
+    .map(drop)
 }
 
 #[cfg(test)]

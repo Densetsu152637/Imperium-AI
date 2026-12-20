@@ -1157,8 +1157,10 @@ async fn start_session(
         .ok_or("the daemon did not return a session id")?
         .to_string();
     if let Some(reason) = worktree::unmet(flag(args, "worktree"), &created) {
-        worktree::discard(hub, &session_id).await;
-        return Err(reason);
+        return Err(match worktree::discard(hub, &session_id).await {
+            Ok(()) => reason,
+            Err(left) => format!("{reason}; session {session_id} could not be archived: {left}"),
+        });
     }
     hub.started
         .lock()

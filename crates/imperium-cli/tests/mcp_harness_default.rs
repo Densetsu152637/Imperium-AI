@@ -153,7 +153,7 @@ async fn start_session_with_a_worktree_outside_git_fails_loudly_and_starts_nothi
 }
 
 #[tokio::test]
-async fn start_session_with_a_worktree_while_worktrees_are_off_fails_and_removes_the_session() {
+async fn start_session_with_a_worktree_while_worktrees_are_off_fails_and_archives_the_session() {
     imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let data = tempfile::tempdir().unwrap();
     let config = format!("{}[worktrees]\nmode = \"off\"\n", config(true));
@@ -188,8 +188,10 @@ async fn start_session_with_a_worktree_while_worktrees_are_off_fails_and_removes
         )
         .await;
     assert!(error.contains("worktrees.mode is off"), "{error}");
-    let listed = mcp
-        .ok("list_sessions", json!({"include_archived": true}))
-        .await;
-    assert_eq!(listed["sessions"].as_array().unwrap().len(), 0, "{listed}");
+    let listed = mcp.ok("list_sessions", json!({})).await;
+    assert_eq!(
+        listed["sessions"].as_array().unwrap().len(),
+        0,
+        "{listed} after {error}"
+    );
 }
