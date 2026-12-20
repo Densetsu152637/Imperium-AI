@@ -22,6 +22,7 @@
 //! Interim: PP/6b replaces this with the v2 policy (block-and-continue and configurable lists).
 
 mod forms;
+mod globs;
 mod programs;
 mod words;
 
@@ -203,6 +204,9 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
                 }
                 words::check_word(raw, scope)?;
                 words::check_word(value, scope)?;
+                if forms::unquoted_wildcard(raw, dialect == Dialect::Posix) {
+                    words::check_glob(value, scope)?;
+                }
             }
             let name = program_name(first);
             programs::check(&name, &values[1..])?;
@@ -232,6 +236,10 @@ fn fallback_words(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
         }
         words::check_word(word, scope)?;
         words::check_write_target(word, scope)?;
+        // Quotes are gone here: every wildcard is taken as one a program may expand.
+        if forms::unquoted_wildcard(word, false) {
+            words::check_glob(word, scope)?;
+        }
         // A nested shell's line, as `cmd` passes it on, is screened again.
         let name = crate::rules::reader::name_of(word);
         if let Some(inner) = programs::inline_command(&name, &words[at + 1..])? {

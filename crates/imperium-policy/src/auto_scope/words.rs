@@ -160,6 +160,20 @@ pub(super) fn check_word(word: &str, scope: &Scope) -> Result<(), Stop> {
     Ok(())
 }
 
+/// A word whose wildcards the shell (or an MSYS program) expands: every path it may expand to
+/// must lie in the folders once its links are resolved (`ju*/secret.txt` through a link that
+/// leads outside is out of scope).
+pub(super) fn check_glob(word: &str, scope: &Scope) -> Result<(), Stop> {
+    if word.contains("://") {
+        return Ok(());
+    }
+    let paths = super::globs::expand(word, &scope.cwd, scope.local)?.unwrap_or_default();
+    match paths.iter().find(|path| inside(path, scope).is_err()) {
+        Some(path) => Err(Stop::Outside(path.display().to_string())),
+        None => Ok(()),
+    }
+}
+
 /// The path a word may name: `None` for an empty word, a URL, a `cmd` switch or a device; every
 /// other word is taken as a path (a flag or a name resolves inside the working directory). A
 /// word that names a place the screen cannot know is out of scope.

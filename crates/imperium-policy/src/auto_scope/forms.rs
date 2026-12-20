@@ -75,6 +75,26 @@ fn posix_variables(raw: &str) -> Vec<usize> {
     found
 }
 
+/// Whether `raw` holds a wildcard (`*`, `?`, `[`) the shell would expand: outside quotes and
+/// backslash escapes in the POSIX reading, outside double quotes in `cmd`'s (where an MSYS
+/// program expands its own arguments).
+pub(super) fn unquoted_wildcard(raw: &str, posix: bool) -> bool {
+    let (mut single, mut double) = (false, false);
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if posix && !double => single = !single,
+            '"' if !single => double = !double,
+            '\\' if posix && !single => {
+                chars.next();
+            }
+            '*' | '?' | '[' if !single && !double => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether `raw` (a word of the POSIX reading) holds an unquoted brace expansion (`{a,b}`,
 /// `{1..3}`), which `bash` (also `sh` on macOS) expands into words the screen did not read.
 /// Nested or not, any unquoted `{` that a later unquoted `}` closes with a `,` or `..` between

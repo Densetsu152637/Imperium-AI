@@ -461,6 +461,66 @@ fn npm_link_without_a_package_installs_globally() {
 }
 
 #[test]
+fn a_wildcard_that_can_spell_dot_dot_is_not_read() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for line in [
+        "cat .?/outside/secret.txt",
+        "cat .[.]/outside/secret.txt",
+        "cat .*/outside/secret.txt",
+        "ls .?",
+        "cat src/[.]x/y",
+    ] {
+        assert_eq!(outcome(&work, line), Err(Stop::Unreadable), "{line}");
+    }
+    // Quoted, the same text is a literal pattern for the program (a regex, a find name).
+    for line in ["grep '.*' notes.txt", "find . -name '.*'"] {
+        assert!(
+            outcome(&work, line).is_ok(),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_through_a_link_that_leads_outside_is_out_of_scope() {
+    let Some((_root, work)) = linked_machine() else {
+        eprintln!("SKIPPED: this account cannot make a folder link");
+        return;
+    };
+    std::fs::create_dir_all(work.join("src/a")).unwrap();
+    std::fs::create_dir_all(work.join("src/b")).unwrap();
+    std::fs::write(work.join("src/a/mod.rs"), "x").unwrap();
+    std::fs::write(work.join("src/b/mod.rs"), "x").unwrap();
+    for line in [
+        "cat ju*/secret.txt",
+        "cat j?nc/secret.txt",
+        "ls ju*",
+        "cat *c/secret.txt",
+    ] {
+        assert!(
+            matches!(outcome(&work, line), Err(Stop::Outside(_))),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+    // Wildcards whose every match stays inside are read as before.
+    for line in [
+        "cat src/*/mod.rs",
+        "ls src/?/mod.rs",
+        "wc -l src/[ab]/mod.rs",
+    ] {
+        assert!(
+            outcome(&work, line).is_ok(),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+}
+
+#[test]
 fn a_brace_expansion_is_not_read() {
     let root = tempfile::tempdir().unwrap();
     let work = root.path().join("work");

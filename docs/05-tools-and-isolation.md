@@ -2139,9 +2139,15 @@ A call that would ask with the session allowance offered goes through two steps.
      `cmd` runs the line `%X%`, substrings such as `%CD:~0,3%`, `!X!` and `%1`; so
      `git log --format=%h%n` asks on Windows), an unquoted brace expansion (`{/etc,x}`,
      `{1..3}`, nested or not: `bash`, also `sh` on macOS, expands it into words the screen did
-     not read), a short 8.3 name in a path (`GIT~1\config`) and an NTFS stream or index suffix
-     (`.git::$INDEX_ALLOCATION`). A tilde word other than `~` and `~/...` (`~root/`, `~+`, `~-`)
-     is outside.
+     not read), an unquoted wildcard part that could spell `.` or `..` (one starting with `.`,
+     or a bracket class naming `.`: `.?/x`, `.*/x`, `.[.]/x`), a wildcard expansion past 2,000
+     entries or matches, a short 8.3 name in a path (`GIT~1\config`) and an NTFS stream or
+     index suffix (`.git::$INDEX_ALLOCATION`). A tilde word other than `~` and `~/...`
+     (`~root/`, `~+`, `~-`) is outside. Other unquoted wildcards are expanded against the
+     folders as the shell would (names starting with `.` never match), and every match must
+     lie inside once its links are resolved, so `ju*/secret.txt` through a link that leads
+     outside is outside while `src/*/mod.rs` reads. A remote workspace cannot list folders, so
+     a wildcard before the last part of a path is not read there.
      A line only the running shell's reading fails on (the `cmd` reader gives up on any bracket
      or caret, so `git commit -m "fix(parser): x"` on Windows) is screened in the other reading,
      and every word of it is also checked as a path, a written path, a variable and as if it
