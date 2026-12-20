@@ -61,12 +61,35 @@ async function apart(id: string, what: string, one: Locator, other: Locator): Pr
   return { id, what, alike: (await signature(one)) === (await signature(other)) };
 }
 
-/** Whether one element is painted apart before and after `change` (which a second call undoes). */
+/** A control's checked state as it tells assistive technology (`aria-checked`, else `checked`). */
+async function checkedState(target: Locator): Promise<string> {
+  return target.evaluate((element) => element.getAttribute("aria-checked") ?? String((element as HTMLInputElement).checked));
+}
+
+/** Waits, up to two seconds, for `target`'s checked state to differ from `from`; quietly on timeout. */
+async function settled(target: Locator, from: string): Promise<void> {
+  await expect
+    .poll(() => checkedState(target), { timeout: 2_000 })
+    .not.toBe(from)
+    .catch(() => undefined);
+}
+
+/**
+ * Whether one element is painted apart before and after `change` (which a second call undoes).
+ * A change can land a moment after the click (a setting the daemon saves before the control
+ * shows it), so the control's checked state is waited for before it is read, and again after
+ * the undo, so the next check starts from the state this one found. The wait is on the state,
+ * never on the paint: a state that does not paint apart is still found alike.
+ */
 async function changes(id: string, what: string, target: Locator, change: () => Promise<void>): Promise<Finding> {
+  const state = await checkedState(target);
   const before = await signature(target, true);
   await change();
+  await settled(target, state);
+  const changed = await checkedState(target);
   const after = await signature(target, true);
   await change();
+  await settled(target, changed);
   return { id, what, alike: before === after };
 }
 

@@ -607,8 +607,11 @@ async fn model_twins(case: &Case) -> (Seen, Seen) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_refuses_the_harness_call_as_it_refuses_the_models() {
+    // A deny with a pattern, so the tool stays on the list: a bare-tool deny takes it off, and
+    // the harness then refuses the call at its scope (`tools.call_tool` is an error, with no
+    // tool result) where the native loop answers it with the rule's refusal.
     let mut c = case("deny rule", "write_file", write("a.txt"), "rule");
-    c.rules = vec![rule("write_file", "", RuleAction::Deny)];
+    c.rules = vec![rule("write_file", "a.txt", RuleAction::Deny)];
     twins(c).await;
 }
 
