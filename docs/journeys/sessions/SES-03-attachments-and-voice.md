@@ -1,0 +1,49 @@
+# SES-03: Attachments, paste, drag-and-drop and push-to-talk
+
+Persona: user sharing a screenshot and dictating a prompt; mouse and keyboard.
+Goal: attach files three ways, understand how the model will receive them, and dictate text into the composer.
+Entry state: open session; a vision model and a non-vision model available; speech-to-text configured for the voice branch (Settings -> Media and voice, `voice.transcription`).
+Preconditions: image and text files on disk; microphone permission; for local transcription a whisper-server and model (SET-11).
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Attach by button | Click paperclip "Attach files" (tooltip "Attach files (or paste, or drop them here)") | File dialog; chosen file shows as a chip in the "Attachments" list; while uploading the chip is "Uploading" |
+| 2 | Attach by paste | Paste an image from the clipboard in the message box | Image chip with thumbnail |
+| 3 | Attach by drop | Drag a file over the composer | Composer shows the dragging state; drop adds a chip |
+| 4 | Read the delivery note | Hover a chip | Title shows the path and how the file reaches the model (vision, or described by another model, or as text/reference) |
+| 5 | Remove one | Click "Remove <name>" on a chip | Chip disappears; if it came from an `@` mention the token is removed from the text |
+| 6 | Send | Enter | Message goes with ready chips only; chips clear; attachments appear in the transcript |
+| 7 | Push-to-talk by key | Hold the push-to-talk key (default Ctrl+Space) with focus in the session panel | Status strip "Recording 0:03 - release to transcribe, Esc to cancel" with a dot; release shows "Transcribing..." then the words land in the message box (not sent) |
+| 8 | Push-to-talk by mic | Press and hold the mic button (label "Hold to talk"; while recording "Recording: release to transcribe") | Same as step 7; keyboard activation toggles start/stop |
+| 9 | Cancel | Press Esc while recording | Recording discarded; status strip disappears |
+
+Success criteria
+
+- Sent message lists exactly the attachments that were ready; failed chips never send.
+- Dictated text is inserted at the box and is editable; nothing is sent automatically.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 1 | File larger than "Largest attachment (MiB)" (`sessions.attachment_max_mib`) | Chip fails with a reason; can be removed; send still works with the others |
+| 1 | Model cannot see images and `attachments.describe` off | Chip says it will not be seen (delivery label); with describe on a describing model summarises it |
+| 3 | Dropping a non-file (text) | Ignored |
+| 6 | A chip is still uploading | Send disabled until all uploads finish (comments alone can send) |
+| 7 | Push-to-talk key "Off (mic button only)" | Key does nothing; the mic works |
+| 7 | No speech-to-text set up | Status strip shows an error with Dismiss; message names the missing setting; mic button stays visible (suspected S-04: the mic is offered when it cannot work) |
+| 7 | Microphone denied | Error strip with the microphone message, Dismiss |
+| 7 | Key chosen collides with a rebound shortcut | In Settings -> Chat the key is refused: "<key> is used by the <action> shortcut. Change that shortcut in Keyboard first." |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 1,5 | Paperclip and each chip's Remove button are Tab stops | "Attach files"; chips list "Attachments"; "Remove <name>" | chip text 4.5:1 | after remove, focus moves to a sensible neighbour (check) |
+| 7-9 | Key hold needs no mouse; mic button toggles on Enter/Space | Recording strip is a `status` region; mic exposes `aria-pressed` | recording dot is not the only signal (text too) | focus stays in the box |
+
+Variants
+
+- Width 560: chips wrap. Light/dark. Reduced motion: no pulsing dot (check).
+- Push-to-talk options: Ctrl+Space, Alt+Space, Ctrl+Shift+Space, F8, Off.
+
+What changed
+
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
