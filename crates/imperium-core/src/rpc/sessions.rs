@@ -90,9 +90,7 @@ impl Connection {
                         // its sessions back).
                         "archive"
                             if self.created_sessions.contains(&params.session_id)
-                                || self
-                                    .state
-                                    .is_task_of(&params.session_id, self.release_id) =>
+                                || self.state.is_task_of(&params.session_id, self.release_id) =>
                         {
                             Ok(())
                         }
@@ -776,9 +774,9 @@ impl Connection {
                     CreateError::UnavailableOnServer(feature) => {
                         return errors::unavailable_on_server(feature);
                     }
-                    CreateError::Environment(crate::environments::EnvironmentError::Refused(
-                        _,
-                    )) => codes::FORBIDDEN,
+                    CreateError::Environment(crate::environments::EnvironmentError::Refused(_)) => {
+                        codes::FORBIDDEN
+                    }
                     CreateError::Project(..)
                     | CreateError::Environment(_)
                     | CreateError::Runtime(_)
@@ -907,15 +905,11 @@ impl Connection {
         let created = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.create_in_environment(env, model, options()),
             // A bare folder: the environment it is the working directory of, made if needed.
-            (None, Some(dir)) => match self
-                .state
-                .environments()
-                .for_folder_marked(
-                    dir,
-                    params.temporary_environment == Some(true),
-                    guard.as_ref().map(|guard| guard as FolderGuard<'_>),
-                )
-            {
+            (None, Some(dir)) => match self.state.environments().for_folder_marked(
+                dir,
+                params.temporary_environment == Some(true),
+                guard.as_ref().map(|guard| guard as FolderGuard<'_>),
+            ) {
                 Ok((env, made)) => {
                     // The environment the store returned is the one judged, not the one the
                     // early lookup saw: a link flipped in between changes nothing here.

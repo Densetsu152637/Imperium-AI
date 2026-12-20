@@ -601,7 +601,10 @@ async fn an_evaluation_session_is_gated_like_a_plain_one() {
 fn a_wsl_mount_is_judged_as_the_windows_folder_it_is() {
     let daemon = daemon();
     let guard = crate::environment_access::protected_folder_guard(&daemon.state);
-    assert!(guard("/mnt/c", "/mnt/c").is_some(), "a drive root is refused");
+    assert!(
+        guard("/mnt/c", "/mnt/c").is_some(),
+        "a drive root is refused"
+    );
     assert!(guard("/mnt/d/", "/mnt/d").is_some());
     assert!(guard("/srv/project", "/srv/project").is_none());
 }
@@ -694,6 +697,9 @@ async fn a_bare_folder_found_as_a_widening_environment_is_the_users() {
         json!({"project_dir": link_path}),
     )
     .await;
-    assert_refused(&refused, "a session in a widening environment found by link");
+    assert_refused(
+        &refused,
+        "a session in a widening environment found by link",
+    );
     assert!(daemon.state.sessions().is_empty());
 }

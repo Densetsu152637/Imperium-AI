@@ -1457,10 +1457,14 @@ mod tests {
         std::fs::write(temp_folder.path().join("keep.txt"), "mine").unwrap();
         let envs = store(data.path());
         let mine = new(&envs, "mine", None, &[path(&mine_folder)]).unwrap();
-        let (temp, made) = envs.for_folder_marked(&path(&temp_folder), true, None).unwrap();
+        let (temp, made) = envs
+            .for_folder_marked(&path(&temp_folder), true, None)
+            .unwrap();
         assert!(made && temp.temporary);
         // A folder that has an environment gets it back as it is, never marked.
-        let (again, made) = envs.for_folder_marked(&path(&mine_folder), true, None).unwrap();
+        let (again, made) = envs
+            .for_folder_marked(&path(&mine_folder), true, None)
+            .unwrap();
         assert!(!made && !again.temporary && again.id == mine.id);
         // Marked on disk: a new store reads it back.
         assert_eq!(store(data.path()).temporary_ids(), vec![temp.id.clone()]);

@@ -74,7 +74,8 @@ impl DaemonState {
             (None, Some(dir)) => {
                 // A caller that is not the user gets no environment on a protected folder: the
                 // store judges the folder it keeps.
-                let guard = guarded.then(|| crate::environment_access::protected_folder_guard(self));
+                let guard =
+                    guarded.then(|| crate::environment_access::protected_folder_guard(self));
                 let env = self
                     .environments()
                     .claim_for_run(dir, guard.as_ref().map(|guard| guard as FolderGuard<'_>))?;
