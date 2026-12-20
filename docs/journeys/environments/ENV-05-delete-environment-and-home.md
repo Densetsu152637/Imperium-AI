@@ -38,3 +38,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: the environment menu item is "Delete..." (it asks first, F-20).

@@ -60,7 +60,7 @@ export function WorktreesPanel({
   }, [client]);
   useEffect(load, [load]);
 
-  if (!client) return <EmptyState className="compact" title="Not connected" body="Worktrees appear once imperium-core is connected." />;
+  if (!client) return <EmptyState className="compact" title="Not connected" body="Worktrees appear once Imperium Core is connected." />;
   if (!rows) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState label="Listing worktrees…" />;
 
   const groups = groupByRepo(rows, environmentId);

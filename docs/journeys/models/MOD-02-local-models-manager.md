@@ -48,3 +48,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: an off, unusable or hidden model row reads in muted text at full opacity, its state in the "off" badge or problem line, so it passes 4.5:1 on light themes (F-05); row actions wrap inside the dialog (F-08).

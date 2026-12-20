@@ -53,6 +53,11 @@ test.describe("light theme", () => {
     const models = page.getByRole("dialog", { name: "Models" });
     const off = models.getByRole("row", { name: /^tiny-off / });
     await expect(off.getByRole("cell").first()).toContainText("off (Switched off for this model");
+    // Every row's controls stay inside the dialog (F-08: Test overhung it by 8 px).
+    const edge = await models.evaluate((dialog) => dialog.getBoundingClientRect().right);
+    for (const test of await models.getByRole("button", { name: "Test", exact: true }).all()) {
+      expect((await test.boundingBox())!.x + (await test.boundingBox())!.width).toBeLessThanOrEqual(edge);
+    }
     // Not faded: the row is drawn at full opacity, its state carried by the word.
     expect(await off.evaluate((row) => getComputedStyle(row).opacity)).toBe("1");
     await reduceTransparency(page);
@@ -193,5 +198,22 @@ test.describe("the Sky accent on the dark theme", () => {
     await openApp(page);
     const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim());
     expect(accent).toBe("#38bdf8");
+  });
+});
+
+test.describe("a narrow window", () => {
+  test.use({ viewport: { width: 560, height: 800 }, store: { layout: DEFAULT_LAYOUT } });
+
+  test("Edit layout stays focusable and says in words why it cannot open", async ({ page }) => {
+    await openApp(page);
+    const edit = page.getByRole("banner").getByRole("button", { name: "Edit layout" });
+    await expect(edit).toHaveAttribute("aria-disabled", "true");
+    await edit.focus();
+    await expect(edit).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(page.getByText("Editing the layout needs a window at least 600 px wide. Widen the window, then try again.").first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "Done", exact: true })).toHaveCount(0);
+    await reduceTransparency(page);
+    await expectAccessible(page, "shell-narrow");
   });
 });

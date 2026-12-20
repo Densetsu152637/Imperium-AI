@@ -40,7 +40,7 @@ function listen(client: DaemonClient, sinks: ConnectionSinks, memory: Connection
   const handlers = notificationHandlers({ ...sinks, ...memory, client, live, onSessionEvent: events.push });
   client.onNotification((notification) => handlers.get(notification.method)?.(notification.params));
   client.onClose(() => {
-    if (live()) setStatus({ kind: "failed", message: "Lost the connection to imperium-core." });
+    if (live()) setStatus({ kind: "failed", message: "Lost the connection to Imperium Core." });
   });
   return events;
 }

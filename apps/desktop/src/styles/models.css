@@ -378,8 +378,10 @@ tr.model-hidden-group button {
   text-align: left;
 }
 
+/* The row's controls wrap rather than overhang the dialog's edge (F-08). */
 .local-model-table .model-actions-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: var(--sp-1);

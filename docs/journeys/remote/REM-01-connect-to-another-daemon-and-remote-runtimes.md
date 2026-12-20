@@ -8,7 +8,7 @@ Replaces: none.
 
 Steps
 | # | Intent | Action | Expected visible result |
-| 1 | Reach the connect form | In the browser preview with no daemon saved, or when the daemon is down | Banner "imperium-core is not connected." with fields "Daemon URL" (placeholder ws://127.0.0.1:port/rpc), "Token" (placeholder token), Connect and Retry |
+| 1 | Reach the connect form | In the browser preview with no daemon saved, or when the daemon is down | Banner "Imperium Core is not connected." with fields "Daemon URL" (placeholder ws://127.0.0.1:port/rpc), "Token" (placeholder token), Connect and Retry |
 | 2 | Connect | Fill both and click Connect | App loads the other daemon's environments and sessions; the URL and token are saved in local storage for the next visit |
 | 3 | Use it | Start a session | Works as local; About shows that daemon's version and protocol (Settings -> About "imperium-core") |
 | 4 | Attached to a non-local daemon | Open Settings -> Permissions and try Save | The app's own connection refuses calls for a daemon that is not the local one ("an approval by number must never answer an unrelated request on another daemon"); the user sees an error (record wording; suspected S-01/S-02) |
@@ -40,3 +40,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: banner text now names "Imperium Core" (F-23).

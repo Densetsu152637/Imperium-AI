@@ -47,3 +47,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: with no environments the panel offers "Create an environment" (connected) or says where to reconnect (F-12, F-22). The one-time move to environments no longer adopts worktree folders or sessions that already have an environment (F-04).

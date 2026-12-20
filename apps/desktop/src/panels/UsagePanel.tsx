@@ -62,7 +62,7 @@ export function UsagePanel({ client }: { client: DaemonClient | null }) {
     };
   }, [client, scope]);
 
-  if (!client) return <EmptyState className="compact" title="Not connected" body="Usage appears once imperium-core is connected." />;
+  if (!client) return <EmptyState className="compact" title="Not connected" body="Usage appears once Imperium Core is connected." />;
   if (!report) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState label="Reading usage…" />;
   const statuses = budgets?.status ?? [];
   const picked = statuses.find((status) => status.budget.id === scope) ?? null;

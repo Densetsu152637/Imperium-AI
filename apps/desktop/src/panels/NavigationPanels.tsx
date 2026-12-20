@@ -123,7 +123,7 @@ export function EnvironmentsPanel({
                       : { label: "Pin", icon: Pin, onSelect: () => actions.onSetPinned(env, true), disabled: !connected },
                     ...(env.builtin
                       ? []
-                      : [{ label: "Delete", icon: Trash, danger: true, onSelect: () => actions.onDelete(env.id), disabled: !connected }]),
+                      : [{ label: "Delete…", icon: Trash, danger: true, onSelect: () => actions.onDelete(env.id), disabled: !connected }]),
                   ]}
                 />
               </div>

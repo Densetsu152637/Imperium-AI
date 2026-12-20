@@ -59,7 +59,9 @@ button:active:not(:disabled) {
   background: var(--surface-active);
 }
 
-button:disabled {
+/* aria-disabled: off but still focusable, so its reason can be read (the narrow window's Edit layout). */
+button:disabled,
+button[aria-disabled="true"] {
   opacity: var(--opacity-disabled);
   cursor: default;
 }
