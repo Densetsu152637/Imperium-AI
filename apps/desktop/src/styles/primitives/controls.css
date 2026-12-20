@@ -91,8 +91,8 @@ button.select.open .select-chevron {
 
 .switch.on,
 .switch.on:hover:not(:disabled) {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
 }
 
 .switch.on .switch-knob {
@@ -206,8 +206,8 @@ input[type="checkbox"]:hover:not(:disabled) {
 
 input[type="checkbox"]:checked,
 input[type="checkbox"]:indeterminate {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
 }
 
 input[type="checkbox"]::after {

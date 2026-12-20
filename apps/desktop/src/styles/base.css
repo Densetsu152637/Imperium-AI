@@ -134,7 +134,7 @@ textarea:focus-visible {
 input[type="checkbox"],
 input[type="radio"],
 input[type="range"] {
-  accent-color: var(--accent);
+  accent-color: var(--accent-strong);
 }
 
 /* A slider's track is 16 px; its row is the target, so it is as tall as the smallest control. */

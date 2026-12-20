@@ -319,6 +319,8 @@ function failures(theme: string, accent: string, transparency: string, knobs: Kn
       need(`${status} on ${status}-soft over ${row.name}`, ratio(get(status).rgb, over(get(`${status}-soft`), row.rgb)), 4.5);
     }
     need(`--focus on ${row.name}`, ratio(get("--focus").rgb, row.rgb), 3);
+    // The accent as a graphic on its own (a checked control, a selected bar, a meter): 3:1 against the surface.
+    need(`--accent-strong on ${row.name}`, ratio(get("--accent-strong").rgb, row.rgb), 3);
     need(`--border-control on ${row.name}`, ratio(get("--border-control").rgb, row.rgb), 3);
   }
   need("--accent-ink on --accent", ratio(get("--accent-ink").rgb, get("--accent").rgb), 4.5);

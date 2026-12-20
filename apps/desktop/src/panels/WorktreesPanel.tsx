@@ -114,16 +114,21 @@ export function WorktreesPanel({
   return (
     <div className="resources worktrees">
       {error && <Notice tone="warn">{error}</Notice>}
-      <div>
-        <IconButton icon={RefreshCw} size="sm" label="Refresh" onClick={load} disabled={loading} />
-      </div>
-      {groups.length === 0 && (
+      {groups.length === 0 ? (
         <EmptyState
           className="compact"
-          icon={GitBranch}
           title="No worktrees"
-          body="Worktrees of the git repositories your environments use appear here."
+          body="Git worktrees of your environments appear here."
+          action={
+            <button type="button" className="small" onClick={load} disabled={loading}>
+              <RefreshCw aria-hidden="true" /> Refresh
+            </button>
+          }
         />
+      ) : (
+        <div>
+          <IconButton icon={RefreshCw} size="sm" label="Refresh" onClick={load} disabled={loading} />
+        </div>
       )}
       {groups.map((group) => (
         <section key={group.repo} className="resource-section" aria-label={group.repo}>

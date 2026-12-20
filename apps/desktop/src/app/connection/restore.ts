@@ -20,7 +20,6 @@ import { getLayout } from "../../layout/state";
 import { setModelAliases } from "../../models/modelNames";
 import { environmentOf } from "../../panels/NavigationPanels";
 import { loadSettings } from "../../settings/settings";
-import { foldersFromBefore } from "../foldersFromBefore";
 import { migrateProjects, sessionOptions, type MigrationRef } from "../migrateProjects";
 import type { ConnectionSinks } from "./sinks";
 
@@ -107,14 +106,9 @@ const environmentToSelect = (selected: string | null, envs: EnvironmentInfo[], r
   );
 };
 
-/** The environments of this daemon, with project folders known from before migrated the first time. */
-export const listEnvironments = (client: DaemonClient, sinks: ConnectionSinks, restored: Restored, migrationRef: MigrationRef): Promise<EnvironmentInfo[]> =>
-  migrateProjects(
-    client,
-    foldersFromBefore(restored.map(([, s]) => s.summary)),
-    sinks.folderIconsRef.current,
-    migrationRef,
-  );
+/** The environments of this daemon, with the folders opened here before environments migrated the first time. */
+export const listEnvironments = (client: DaemonClient, sinks: ConnectionSinks, migrationRef: MigrationRef): Promise<EnvironmentInfo[]> =>
+  migrateProjects(client, sinks.folderIconsRef.current, migrationRef);
 
 /** Puts the environments in the window and selects one; asks which of them can start on worktrees. */
 export function showEnvironments(client: DaemonClient, sinks: ConnectionSinks, envs: EnvironmentInfo[], restored: Restored, live: () => boolean): void {

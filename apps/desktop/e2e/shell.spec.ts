@@ -3,7 +3,7 @@
 // plain browser preview, where the calls the daemon keeps for the desktop app say so in words.
 
 import { expectAccessible } from "./a11y.ts";
-import { FORBIDDEN, RpcFailure } from "./fake-daemon.ts";
+import { FORBIDDEN, RpcFailure, fakeSession } from "./fake-daemon.ts";
 import { fakeLocalModels, localModel } from "./fake-data.ts";
 import { SETTINGS, expect, test } from "./fixtures.ts";
 import { messageBox, openApp, panel } from "./journeys/journey.ts";
@@ -144,9 +144,9 @@ test.describe("panel shortcuts", () => {
     await openApp(page);
     const worktrees = panel(page, "Worktrees");
     await expect(worktrees).toBeVisible();
-    await page.keyboard.press("Control+Shift+T");
+    await page.keyboard.press("Control+Shift+K");
     await expect(worktrees).toHaveCount(0);
-    await page.keyboard.press("Control+Shift+T");
+    await page.keyboard.press("Control+Shift+K");
     await expect(worktrees).toBeVisible();
 
     await page.keyboard.press("Control+K");
@@ -167,12 +167,11 @@ test.describe("the Sky accent", () => {
       return { accent: style.getPropertyValue("--accent").trim(), ink: style.getPropertyValue("--accent-ink").trim(), chosen: document.documentElement.dataset.accent };
     });
 
-  test("on the light theme it is a sky blue with white ink, and the window passes axe", async ({ page, daemon }) => {
+  test("on the light theme it is a light sky blue with navy ink, apart from Blue, and the window passes axe", async ({ page, daemon }) => {
     const live = daemon.live("s1");
     await openApp(page);
     const drawn = await look(page);
-    expect(drawn).toMatchObject({ accent: "#0273ae", chosen: "sky" });
-    expect(drawn.ink).toMatch(/^#fff(fff)?$/);
+    expect(drawn).toMatchObject({ accent: "#38bdf8", ink: "#082f49", chosen: "sky" });
     // A primary control and a waiting request draw on the accent.
     await messageBox(page).fill("Run the tests");
     await panel(page, "Session").getByRole("button", { name: "Send" }).click();
@@ -190,7 +189,7 @@ test.describe("the Sky accent", () => {
       const send = panel(page, "Session").getByRole("button", { name: "Send" });
       await messageBox(page).fill("x");
       const fill = await send.evaluate((button) => getComputedStyle(button).backgroundColor);
-      expect(fill).not.toBe("rgb(2, 115, 174)");
+      expect(fill).not.toBe("rgb(56, 189, 248)");
       await expectAccessible(page, "shell-sky-forced");
     });
   });
@@ -219,5 +218,59 @@ test.describe("a narrow window", () => {
     await expect(page.getByRole("button", { name: "Done", exact: true })).toHaveCount(0);
     await reduceTransparency(page);
     await expectAccessible(page, "shell-narrow");
+  });
+});
+
+test.describe("the move to environments in a fresh window", () => {
+  // The exact session folders the browser walk saw become environments (UX-JOURNEYS/walk-browser-1, F-04).
+  const WALK_FOLDERS = [
+    String.raw`D:\Imperium-Work\home\sessions\282b36dbaae5f799`,
+    String.raw`D:\Imperium-Work\home\sessions\99804f09645832a9`,
+    String.raw`D:\Imperium-Work\home\sessions\9a25404b07296d8f`,
+    String.raw`D:\Imperium-Work\home\sessions\e23849f65bbf9bd1`,
+    String.raw`F:\Git-Worktrees\Imperium-AI\ci-macos`,
+    String.raw`F:\Git-Worktrees\Imperium-AI\mcp-perm`,
+    String.raw`F:\Git-Worktrees\Imperium-AI\rh4e-test`,
+    String.raw`F:\Git-Worktrees\Ratio\r27-scout`,
+  ];
+  test.use({ store: { layout: DEFAULT_LAYOUT } });
+
+  test("makes no environment from a session's folder, and warns about none", async ({ page, daemon }) => {
+    daemon.sessions = [
+      ...daemon.sessions,
+      ...WALK_FOLDERS.map((folder, index) => ({ ...fakeSession(`w${index}`, `Walk ${index}`, folder), environment_id: null, worktrees: [] })),
+    ];
+    const warnings: string[] = [];
+    page.on("console", (message) => {
+      if (message.type() === "warning") warnings.push(message.text());
+    });
+    await openApp(page);
+    await expect(panel(page, "Sessions").getByText("Walk 7")).toBeVisible();
+    expect(daemon.called("environments.create")).toEqual([]);
+    expect(warnings.filter((text) => text.includes("an environment"))).toEqual([]);
+  });
+});
+
+test.describe("panel empty states at 1440x900", () => {
+  test.use({ viewport: { width: 1440, height: 900 }, store: { layout: DEFAULT_LAYOUT } });
+
+  test("each side panel's empty-state hint shows whole, not clipped by its stacked panel", async ({ page }) => {
+    await openApp(page);
+    const hints: [string, string][] = [
+      ["Agents", "Subagents appear here when the agent delegates work."],
+      ["Models", "Add one from Imperium Cloud or your config."],
+      ["Usage", "No budgets yet. Add them in Settings → Budgets."],
+      ["Worktrees", "Git worktrees of your environments appear here."],
+    ];
+    for (const [name, hint] of hints) {
+      const text = panel(page, name).getByText(hint);
+      await expect(text).toBeVisible();
+      const inside = await text.evaluate((element) => {
+        const body = element.closest(".panel-body")!.getBoundingClientRect();
+        const box = element.getBoundingClientRect();
+        return box.top >= body.top - 1 && box.bottom <= body.bottom + 1;
+      });
+      expect(inside, `${name}: "${hint}" is clipped`).toBe(true);
+    }
   });
 });

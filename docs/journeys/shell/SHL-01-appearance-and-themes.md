@@ -52,3 +52,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: new accent "Sky": sky blue with white ink on the light themes (#0273ae), a lighter sky with dark ink on dark (#38bdf8). The default stays White, which the light palettes draw as their own ink. Step 4 changed (owner request).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: Sky is now light sky #38bdf8 with navy ink #082f49 on the light themes, and is clearly unlike Blue. Checked controls, selected bars, meters and dots use a deeper sky (#0277b5, --accent-strong) to keep 3:1. The focus ring is #0369a1 and accent text #075985.

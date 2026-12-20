@@ -155,7 +155,7 @@
   inset: 0;
   margin: auto;
   border-radius: calc(2 * var(--px));
-  background: var(--accent);
+  background: var(--accent-strong);
   opacity: 0;
   transition: opacity var(--dur-fast) var(--ease-standard);
 }

@@ -86,7 +86,7 @@ export function useConnection(windowSinks: ConnectionSinks, setStatus: Dispatch<
       if (connection) rememberDevConnection(connection);
       const sinks = latest.current;
       const restored = await loadDaemonState(client, sinks, known, live, listen(client, sinks, { known, announcedDownloads }, live, setStatus));
-      const envs = await listEnvironments(client, sinks, restored, migration);
+      const envs = await listEnvironments(client, sinks, migration);
       if (!live()) return;
       showEnvironments(client, sinks, envs, restored, live);
       setStatus({ kind: "connected", client });

@@ -30,6 +30,9 @@ export { taskTitle };
 
 export const ROOT = "root";
 
+/** How a denied tool call's output begins (imperium-engine `agent/rejections.rs` DENIED). */
+const DENIED_OUTPUT = "The user denied this action.";
+
 /** What became of a permission request: the user's decision, or withdrawn by the agent. */
 export type PermissionOutcome = PermissionDecision | "withdrawn";
 
@@ -457,13 +460,16 @@ export function applyEvent(
   const { agent_id: agentId, event } = agentEvent;
   let entries = state.entries;
 
-  // A request is answered once its agent moves on to running or finishing a tool; a tool that
-  // starts was allowed, though not whether once or for the session.
+  // A request is answered once its agent moves on to running or finishing a tool. A tool that
+  // starts was allowed (not whether once or for the session); one that finishes, unstarted, with
+  // the engine's denial (imperium-engine `agent/rejections.rs` DENIED) was denied. Both come back
+  // from the session's history, so the decision still reads right after a reload.
   if (event.type === "tool_started" || event.type === "tool_finished") {
-    const started = event.type === "tool_started";
+    const inferred: PermissionOutcome | undefined =
+      event.type === "tool_started" ? "allow" : !event.ok && event.output.startsWith(DENIED_OUTPUT) ? "deny" : undefined;
     entries = entries.map((entry) =>
       entry.kind === "permission" && entry.agentId === agentId && !entry.answered
-        ? { ...entry, answered: true, ...(started && !entry.decision ? { decision: "allow" as const } : {}) }
+        ? { ...entry, answered: true, ...(inferred && !entry.decision ? { decision: inferred } : {}) }
         : entry,
     );
   }

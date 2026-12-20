@@ -78,7 +78,7 @@ export function UsagePanel({ client }: { client: DaemonClient | null }) {
           <Gauge aria-hidden={true} /> Budgets
         </h3>
         {statuses.length === 0 ? (
-          <EmptyState className="compact" title="No budgets" body="Add them in Settings → Budgets." />
+          <p className="muted usage-empty">No budgets yet. Add them in Settings → Budgets.</p>
         ) : (
           <ul className="budget-list">
             {statuses.map((status) => (

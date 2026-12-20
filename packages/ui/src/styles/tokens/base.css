@@ -229,7 +229,11 @@
   --ctx-manifest: #e3b25a;
   --ctx-memories: #c98d3f;
   --ctx-attachments: #d9779b;
-  --ctx-user: var(--accent);
+  /* The accent where it stands alone on a surface (a checked control, a selected row's bar, a meter,
+     a status dot) and needs 3:1 against it: the accent itself, except where an accent's fill is too
+     light for that (light Sky), which sets a deeper one. */
+  --accent-strong: var(--accent);
+  --ctx-user: var(--accent-strong);
   --ctx-assistant: var(--ok);
   --ctx-results: var(--text-muted);
   --ctx-overhead: #8b93a8;

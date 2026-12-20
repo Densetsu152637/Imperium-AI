@@ -1,12 +1,12 @@
-// Which session folders the one-time move to environments (migrateProjects.ts) adopts: only a
-// session from before environments, one the daemon files under no environment, working in its
-// own folder. A session in an environment already has one, and a session on a git worktree works
-// in a folder Imperium made for it (`<data>/worktrees/...`), which must never become an
-// environment: a fresh window (a new browser profile, cleared storage) would otherwise make one
-// for every worktree it found, and warn about each worktree since removed (F-04).
+// Which folders the one-time move to environments (migrateProjects.ts) adopts: only the folders
+// the user opened in this app before environments existed (the layout's `folders` and `project`).
+// Session folders are never adopted (F-04): a fresh window (a new browser profile, cleared
+// storage) runs the move again, and the sessions it lists include git worktrees made outside
+// Imperium, the scratch homes of bare-folder sessions (`<data>/home/sessions/<hex>`), and the
+// folders of sessions an agent, a schedule or auto-fix started, none of which the user chose as a
+// place to work. Leaving all session folders out is the safe choice: a folder the user wants is
+// one click away in New environment, while a wrong environment is clutter they must delete.
 
-import type { SessionSummary } from "@imperium/protocol";
-
-/** The folders of the sessions that predate environments, in order. */
-export const foldersFromBefore = (summaries: Pick<SessionSummary, "project_dir" | "environment_id" | "worktrees">[]): string[] =>
-  summaries.filter((summary) => !summary.environment_id && (summary.worktrees ?? []).length === 0).map((summary) => summary.project_dir);
+/** The folders to make environments of, in order, without repeats. */
+export const foldersFromBefore = (layout: { folders: readonly string[]; project: string | null }): string[] =>
+  [...new Set([...layout.folders, ...(layout.project ? [layout.project] : [])])];

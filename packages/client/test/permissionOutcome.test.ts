@@ -35,8 +35,21 @@ test("a request answered elsewhere shows Allowed once its tool starts, and keeps
   const started = event({ type: "tool_started", call_id: "c1", tool: "run_command", summary: "cargo test" });
   assert.equal(outcome(applyEvent(asked(1), started)), "Allowed");
   assert.equal(outcome(applyEvent(markAnswered(asked(1), 1, "allow_for_session"), started)), "Allowed for this session");
-  // A tool that finished without starting does not say how it was answered.
-  assert.equal(outcome(applyEvent(asked(1), event({ type: "tool_finished", call_id: "c1", ok: false, output: "denied" }))), "Answered");
+  // A tool that finished without starting, for another reason, does not say how it was answered.
+  assert.equal(outcome(applyEvent(asked(1), event({ type: "tool_finished", call_id: "c1", ok: false, output: "the command failed" }))), "Answered");
+});
+
+test("a deny reads Denied after a reload: the history's denied tool result says so", () => {
+  const denied = event({
+    type: "tool_finished",
+    call_id: "c1",
+    ok: false,
+    output: "The user denied this action. Do not repeat this call; ask the user what to do instead, or choose another approach.",
+  });
+  // A fresh window replays the history: the request, then the denied result; no decision was made here.
+  assert.equal(outcome(applyEvent(asked(1), denied)), "Denied");
+  // A successful result that happens to quote the words is not a denial.
+  assert.equal(outcome(applyEvent(asked(1), event({ type: "tool_finished", call_id: "c1", ok: true, output: "The user denied this action." }))), "Answered");
 });
 
 test("a request the agent withdraws says so, with its reason, and offers no buttons", () => {

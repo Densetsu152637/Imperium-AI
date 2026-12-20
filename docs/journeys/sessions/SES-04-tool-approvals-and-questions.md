@@ -21,7 +21,7 @@ Steps
 Success criteria
 
 - Each request is answered exactly once; later identical requests follow the rule chosen; no request stays unanswered after the turn completes.
-- After reload the answered requests show as answered in history; the rule from step 5 is still in Permissions.
+- After reload each answered request still names its decision: "Denied" (from the denied tool result in the history) and "Allowed" (its tool started); "Allowed for this session" reads "Allowed" after a reload, because the history does not record which allow it was. The rule from step 5 is still in Permissions.
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
@@ -49,3 +49,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/shell-1: an answered request names its decision: "Allowed", "Allowed for this session", "Denied", or "Withdrawn: <reason>" when the agent took it back; "Answered" only when the decision is not known (S-17). Steps 2 and 3 changed. In a browser preview the answer goes on the page's own connection (S-01).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: success criterion after reload: decisions come back from the history (deny from the denied tool result, allow from the tool start); once-or-session is not recorded, so it reads "Allowed" (S-17).

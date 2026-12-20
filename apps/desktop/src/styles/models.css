@@ -624,7 +624,7 @@ tr.model-hidden-group button {
   width: 100%;
   height: calc(6 * var(--px));
   margin: var(--sp-1) 0;
-  accent-color: var(--accent);
+  accent-color: var(--accent-strong);
 }
 
 .download p {

@@ -158,17 +158,20 @@
   --focus: #165392;
 }
 
-/* Sky: a clear sky blue (hue 200°, greener than Blue). The fill is as light as white ink at 4.5:1
-   allows; hover and press go deeper, and its text and focus ring deeper still, for the wash. */
+/* Sky: a light, clearly cyan-leaning sky blue (#38bdf8), set apart from Blue by lightness as well
+   as hue, with dark navy ink on it. Fills and washes are the light sky; what must stand 3:1 against
+   the surface on its own (checked controls, selected bars, meters, dots: --accent-strong) and the
+   focus ring are deeper skies, and accent text the deepest, for 4.5:1 on the wash. */
 :root[data-theme="light"][data-accent="sky"] {
-  --accent: #0273ae;
-  --accent-hover: #02679c;
-  --accent-soft: rgb(2 132 199 / 0.1);
-  --selected-hover: rgb(2 132 199 / 0.13);
-  --selected-press: rgb(2 132 199 / 0.15);
-  --accent-ink: #ffffff;
-  --accent-text: #03527d;
-  --focus: #03527d;
+  --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --accent-strong: #0277b5;
+  --accent-soft: rgb(56 189 248 / 0.16);
+  --selected-hover: rgb(56 189 248 / 0.22);
+  --selected-press: rgb(56 189 248 / 0.28);
+  --accent-ink: #082f49;
+  --accent-text: #075985;
+  --focus: #0369a1;
 }
 
 :root[data-theme="light"][data-accent="silver"] {

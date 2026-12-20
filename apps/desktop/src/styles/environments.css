@@ -155,7 +155,7 @@ button.tile-choice:hover:not(:disabled) {
 }
 
 button.tile-choice[aria-checked="true"] {
-  border-color: var(--accent);
+  border-color: var(--accent-strong);
   background: var(--accent-soft);
 }
 

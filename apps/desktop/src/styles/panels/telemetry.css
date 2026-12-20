@@ -2,7 +2,12 @@
    panel shows the title and its line instead of clipping the line. */
 .empty-state.compact {
   gap: var(--sp-1);
-  padding: var(--sp-2) var(--sp-3);
+  padding: var(--sp-1) var(--sp-3);
+}
+
+/* A compact empty state's action sits close under its line. */
+.empty-state.compact .empty-state-action {
+  margin-top: 0;
 }
 
 /* Telemetry: the Markdown table of the models in use, on the shared table. The figures stay on
@@ -128,7 +133,7 @@
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--accent);
+  background: var(--accent-strong);
   transition: width var(--dur-base) var(--ease-standard);
 }
 
@@ -154,7 +159,7 @@
 
 .sparkline polyline {
   fill: none;
-  stroke: var(--accent);
+  stroke: var(--accent-strong);
   stroke-width: 1.5;
   stroke-linejoin: round;
 }

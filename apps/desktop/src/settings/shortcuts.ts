@@ -71,8 +71,8 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "panel.agents.toggle", label: "Agents panel", description: "Show or hide the Agents panel (G for aGents).", default: "Mod+Shift+G" },
   { id: "panel.telemetry.toggle", label: "Telemetry panel", description: "Show or hide the Telemetry panel (L for teLemetry).", default: "Mod+Shift+L" },
   { id: "panel.resources.toggle", label: "Resources panel", description: "Show or hide the Resources panel (H for hardware).", default: "Mod+Shift+H" },
-  { id: "panel.worktrees.toggle", label: "Worktrees panel", description: "Show or hide the Worktrees panel (T for trees).", default: "Mod+Shift+T" },
-  { id: "panel.preview.toggle", label: "Preview panel", description: "Show or hide the Preview panel.", default: "Mod+Shift+P" },
+  { id: "panel.worktrees.toggle", label: "Worktrees panel", description: "Show or hide the Worktrees panel.", default: "Mod+Shift+K" },
+  { id: "panel.preview.toggle", label: "Preview panel", description: "Show or hide the Preview panel.", default: "Mod+Shift+Y" },
   { id: "panel.browser.toggle", label: "Browser panel", description: "Show or hide the Browser panel.", default: "Mod+Shift+B" },
 ];
 

@@ -42,3 +42,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (surface-completeness pass).
 - 2026-12-20 UX-REWORK/shell-1: step 6: the banner and Send tooltip name "Imperium Core"; empty lists say where to reconnect (F-12, F-23).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: F-23 is partly done: banners and empty states say "Imperium Core", but the titlebar shows the daemon's own name "imperium-core <version>", and Settings -> Daemon and the mods keep other names (open for shell-2).
