@@ -257,22 +257,19 @@ impl DaemonState {
         if self.take_archived(id).is_none() {
             return false;
         }
-        let path = self.meta_path(id);
-        if let Some(mut meta) = read_meta(&path) {
-            if let Some(fields) = meta.as_object_mut() {
-                for key in [
-                    "archived",
-                    "archived_at",
-                    "status",
-                    "status_detail",
-                    "pull_request_url",
-                ] {
-                    fields.remove(key);
-                }
+        let unarchived = self.modify_meta(id, |fields| {
+            for key in [
+                "archived",
+                "archived_at",
+                "status",
+                "status_detail",
+                "pull_request_url",
+            ] {
+                fields.remove(key);
             }
-            if let Err(error) = write_meta(&path, &meta.to_string()) {
-                tracing::warn!(session = %id, %error, "could not unarchive the session's metadata");
-            }
+        });
+        if let Err(error) = unarchived {
+            tracing::warn!(session = %id, %error, "could not unarchive the session's metadata");
         }
         true
     }
@@ -286,8 +283,15 @@ impl DaemonState {
         let (summary, idle) = self.archive_locked(id, now, retired_agent)?;
         // After the working-folders lock is let go: removing a worktree runs git, which must not
         // hold up every other change to the working folders.
+        if idle.is_some() {
+            self.forget_release(id);
+        }
         if let Some(idle) = idle {
             self.clean_worktrees_after_archive(id, idle);
+            // Its last session archived, a temporary environment has served its task.
+            if let Some(environment) = &summary.environment_id {
+                self.sweep_temporary_environment(environment);
+            }
         }
         Ok(summary)
     }
@@ -329,6 +333,9 @@ impl DaemonState {
             summary.status_detail = None;
         }
         let path = self.meta_path(id);
+        // Read and written under `meta_lock`, so a title or other change written meanwhile from
+        // an earlier read cannot drop `archived` (it reads this record again first).
+        let meta_guard = self.lock_meta();
         let mut meta = read_meta(&path).unwrap_or_else(|| {
             serde_json::json!({
                 "project_dir": summary.project_dir,
@@ -352,6 +359,7 @@ impl DaemonState {
         }
         meta["pull_request_url"] = summary.pull_request_url.clone().into();
         write_meta(&path, &meta.to_string())?;
+        drop(meta_guard);
         // Finished before the scratch folder is deleted below: a command still running in it
         // would keep the folder from being removed.
         run_blocking(|| session.stop_processes_now());
@@ -527,11 +535,10 @@ impl DaemonState {
             summary.worktrees.retain(|tree| !gone(&tree.path));
             summary.clone()
         };
-        let path = self.meta_path(id);
-        if let Some(mut meta) = read_meta(&path) {
-            meta["worktrees"] = serde_json::to_value(&summary.worktrees).unwrap_or(Value::Null);
-            let _ = write_meta(&path, &meta.to_string());
-        }
+        let worktrees = serde_json::to_value(&summary.worktrees).unwrap_or(Value::Null);
+        let _ = self.modify_meta(id, |meta| {
+            meta.insert("worktrees".into(), worktrees);
+        });
         drop(workspaces);
         self.announce(SESSION_UPDATED, &summary);
     }
@@ -573,13 +580,18 @@ impl DaemonState {
         let Some(archived) = self.archived_map().remove(id) else {
             return Err(ArchiveError::NotFound(id.to_string()));
         };
+        self.forget_release(id);
         let path = self.meta_path(id);
         let restore = |state: &Self| {
             state
                 .archived_map()
                 .insert(id.to_string(), archived.clone());
         };
+        // The record is read and written under `meta_lock`, and let go before the resume below,
+        // which records the session itself.
+        let meta_guard = self.lock_meta();
         let Some(mut meta) = read_meta(&path) else {
+            drop(meta_guard);
             restore(self);
             return Err(ArchiveError::NotFound(id.to_string()));
         };
@@ -590,15 +602,19 @@ impl DaemonState {
                 "status",
                 "status_detail",
                 "pull_request_url",
+                // Someone resuming the session takes it over from the harness that made it.
+                super::release::META_FIELD,
             ] {
                 fields.remove(key);
             }
             // The caller key's digest is kept: the resume below carries it over.
         }
         if let Err(error) = write_meta(&path, &meta.to_string()) {
+            drop(meta_guard);
             restore(self);
             return Err(error.into());
         }
+        drop(meta_guard);
         match self.resume_from_meta(id, &meta, &self.journal_path(id), false) {
             Ok((session, _)) => {
                 let summary = self.summary(&session);
@@ -606,9 +622,10 @@ impl DaemonState {
                 Ok(summary)
             }
             Err(error) => {
-                meta["archived"] = Value::Bool(true);
-                meta["archived_at"] = archived.archived_at.into();
-                let _ = write_meta(&path, &meta.to_string());
+                let _ = self.modify_meta(id, |meta| {
+                    meta.insert("archived".into(), Value::Bool(true));
+                    meta.insert("archived_at".into(), archived.archived_at.into());
+                });
                 restore(self);
                 Err(error.into())
             }

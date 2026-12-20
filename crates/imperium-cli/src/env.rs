@@ -591,6 +591,7 @@ mod tests {
             worktree_dir: None,
             plugins: Default::default(),
             builtin: false,
+            temporary: false,
         }
     }
 

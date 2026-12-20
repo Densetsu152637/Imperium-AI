@@ -69,7 +69,7 @@ requests are read from the session's event history (`session.subscribe`), and a 
 
 | Tool | What it does |
 | ---- | ------------ |
-| `list_environments` | The environments (id, name, folders, runtime). |
+| `list_environments` | The environments (id, name, folders, runtime, `temporary`). |
 | `list_sessions` | Sessions with status, model and environment; filter by `environment`, `include_archived`. |
 | `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `profile`) and, with `prompt`, sends the first message. `profile` (deprecated alias `harness`; giving both with different values is an error) is the Ratio profile, a Ratio execution script, the root agent runs: left out, `emperor`, a coordinator that spawns Aedile subagents itself, since an MCP client is most often an agent handing work to subagents. A `harness.select` of the user's other than `native` wins over that default, as the user's own stated preference. A `harness.select = "native"` does not: the daemon reports it the same as no setting, so the default still applies, and `profile: "native"` is the per-session opt-out. `native` runs the native loop; another profile such as `consul` (`aedile`, `apparitor` and `quaestor` have no turn entry, so they cannot be a root and are refused); or a Ratio package that `harness.offered` lists ([selecting a Ratio profile](03-agent-engine.md#ratio-harness-selection-implemented)). When the default `emperor` cannot run (`ratio.enabled` off, no `emperor` profile, the connection not on the local socket) the session starts in the native loop and the result's `note` says why. A profile named explicitly fails loudly instead: a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and the daemon refuses a Ratio profile without `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders, `profile` (what the session runs, `native` included), `note` when the default fell back, a `cursor`, and `warnings` when the daemon changed something (no caller key, say). With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
 | `send_message` | Sends `text` to a session: it starts a turn when idle and queues otherwise (`steer` joins the running turn). Returns a `cursor`; `wait_timeout_s` waits as above. |
@@ -80,7 +80,8 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | `respond_permission` | `allow`, `allow_for_session` or `deny` for a `request_id` from `pending_permissions`. Allowing is refused for a session this harness did not start. |
 | `answer_questions` | Answers an `ask_user` batch, one string per question. |
 | `stop_session` | Stops a session's work (`session.control` `stop`); it can be messaged again. |
-| `create_environment` | Creates an environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
+| `end_session` | Finishes a task: archives a session this connection started (`session.control` `archive`). When it was the last live session in a [temporary environment](14-projects-and-automation.md#temporary-environments-implemented) the daemon deletes the environment's record (never its folders); the result says `environment_removed`. |
+| `create_environment` | Creates a temporary environment (`name`, `folders`, optional `model`); see [below](#environments-and-session-files). |
 | `add_environment_folder` | Asks to add an existing folder to an environment (`environment`, `folder`, optional `wait_timeout_s`). A request, not a change: the daemon refuses system folders, the home folder, credential stores and its own data, applies it when an `environment_add_folder` allow rule covers the folder, and otherwise asks the user in the app. Replies `applied`, `unchanged`, `pending` (with `approval_id`; applied later when the user approves) or `denied`. The harness cannot approve it. See [`environments.request_folder`](14-projects-and-automation.md#environments-implemented). |
 | `add_environment_memory` | Asks to write an entry into an environment's `Memory.md` (`environment`, `name`, `description`, `type`, `body`, optional `wait_timeout_s`), under `memory.write.environment` (`ask` shows the user the whole entry). Same replies. |
 | `list_session_files` | Lists a folder of a session this connection started (`session_id`, `root?`, `path?`). |
@@ -207,8 +208,30 @@ apply. Reading tools are always offered. The two that spend bandwidth or disk:
 
 ### Environments and session files
 
-`create_environment` makes an environment over `environments.create` (`name`, `folders` that
-exist). Environments keep no model of their own: a `model` given here is remembered by this
+`create_environment` makes a temporary environment over `environments.create` (`name`, `folders`
+that exist, `temporary: true`). `start_session` with `project_dir` likewise makes a temporary
+environment unless one already has the folder. A task's environment is not a permanent entry in
+the user's list: call `end_session` when the agent is done, and the daemon deletes the
+environment with its last session (see
+[temporary environments](14-projects-and-automation.md#temporary-environments-implemented)).
+
+The harness cannot be counted on to say it is done: Claude Code may kill it the moment the agent
+stops, with a turn still running. So the daemon does the ending. `start_session` sends
+`session.create` `release_on_idle`, which ties the session to the harness's daemon connection.
+When that connection ends (end of input, a killed process, anything), the daemon archives the
+session as soon as it has nothing left to do and its environment is temporary: at once if it is
+idle, or when its turn ends if one is running, which survives the process dying. A session that is
+`needs_attention` (a permission or a question the user can answer in the app), `paused` (a usage
+limit) or still working is not archived while it is; it is left for the user, and archived by the
+daemon only when it finishes. A short grace after the connection ends lets a harness that lost its
+connection and opened it again take its sessions back (`session.control` `release_on_idle`, which
+it sends for every session it started). A session in an environment the user made is never
+archived this way. At end of input the harness also archives, at once and without waiting, the
+sessions it started in a temporary environment that are idle, watching a pull request or merged;
+everything else is the daemon's to release. A daemon that cannot be reached leaves the sessions
+as they are, and the daemon's start sweep does not remove an environment that still has a live
+session. Only the record goes: folders and files stay. An environment the user made, found by name, id or folder, is used
+as it is and never deleted. Environments keep no model of their own: a `model` given here is remembered by this
 connection and used by `start_session` in that environment when no model is given.
 
 `start_session` with `environment` (a name, case-insensitively, or an id) starts in that
@@ -275,6 +298,7 @@ Both flows are driven by Claude Code calling the tools; the results are JSON.
    (in the environment's folders) before trusting the result. `send_message` continues the same
    session with feedback.
 6. `stop_session` ends work that has gone wrong.
+7. `end_session` when the task is finished, so a temporary environment made for it is deleted.
 
 ### Smoke-test an agent capability
 
