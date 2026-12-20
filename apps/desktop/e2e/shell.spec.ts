@@ -258,7 +258,7 @@ test.describe("panel empty states at 1440x900", () => {
     await openApp(page);
     const hints: [string, string][] = [
       ["Agents", "Subagents appear here when the agent delegates work."],
-      ["Models", "Add one from Imperium Cloud or your config."],
+      ["Models", "Add a model in Settings → Models → Configure models"],
       ["Usage", "No budgets yet. Add them in Settings → Budgets."],
       ["Worktrees", "Git worktrees of your environments appear here."],
     ];
