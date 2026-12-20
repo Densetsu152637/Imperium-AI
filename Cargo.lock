@@ -3624,6 +3624,7 @@ dependencies = [
  "imperium-policy",
  "imperium-tools",
  "landlock",
+ "libc",
  "regex",
  "rustix",
  "serde",

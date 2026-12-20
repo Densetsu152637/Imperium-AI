@@ -649,3 +649,95 @@ async fn list_dir_pages_a_long_folder_and_leaves_a_short_one_alone() {
     let past = list_dir(&workspace, ".", Some(900)).await.unwrap();
     assert_eq!(past, "[no entries past offset 900 (620 in all)]");
 }
+
+/// A link whose target does not exist yet is part of the path, not a name to create inside
+/// the folder: a write through it (as the file or as a folder on the way) is refused and
+/// nothing appears where it points.
+#[cfg(unix)]
+#[tokio::test]
+async fn write_file_refuses_dangling_links_out_of_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path().join("planted.txt"), dir.path().join("file"))
+        .unwrap();
+    std::os::unix::fs::symlink(outside.path().join("new"), dir.path().join("folder")).unwrap();
+    let workspace = Workspace::new(dir.path()).unwrap();
+    // Resolving is refused already, for every tool that resolves before writing.
+    assert!(workspace.resolve_writable("file").is_err());
+    assert!(workspace.resolve_writable("folder/f.txt").is_err());
+    assert!(write_file(&workspace, "file", "x").await.is_err());
+    assert!(write_file(&workspace, "folder/f.txt", "x").await.is_err());
+    assert!(!outside.path().join("planted.txt").exists());
+    assert!(!outside.path().join("new").exists());
+}
+
+/// A link swapped in for the file after every check ran is not followed: the write and the
+/// edit fail and the file it points at keeps its contents.
+#[cfg(unix)]
+#[tokio::test]
+async fn writes_refuse_a_link_swapped_in_after_the_checks() {
+    for edit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target.txt");
+        std::fs::write(&target, "kept x").unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let workspace = std::sync::Arc::new(Workspace::new(dir.path()).unwrap());
+        let unique = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let hook = hooks::install("before_write", &unique);
+        let tool = tokio::spawn({
+            let workspace = std::sync::Arc::clone(&workspace);
+            async move {
+                if edit {
+                    edit_file(&workspace, "a.txt", "x", "y", false).await
+                } else {
+                    write_file(&workspace, "a.txt", "y").await
+                }
+            }
+        });
+        hook.arrived().await;
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        hook.release();
+        assert!(tool.await.unwrap().is_err(), "edit: {edit}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept x");
+    }
+}
+
+/// The same with a folder on the way swapped for a link: the handle the write opened is
+/// checked against the workspace before anything is truncated.
+#[cfg(unix)]
+#[tokio::test]
+async fn writes_refuse_a_folder_swapped_for_a_link_after_the_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("a.txt");
+    std::fs::write(&target, "kept").unwrap();
+    let folder = dir.path().join("sub");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "x").unwrap();
+    let workspace = std::sync::Arc::new(Workspace::new(dir.path()).unwrap());
+    let unique = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let hook = hooks::install("before_write", &unique);
+    let tool = tokio::spawn({
+        let workspace = std::sync::Arc::clone(&workspace);
+        async move { write_file(&workspace, "sub/a.txt", "y").await }
+    });
+    hook.arrived().await;
+    std::fs::rename(&folder, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &folder).unwrap();
+    hook.release();
+    assert!(tool.await.unwrap().is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+}

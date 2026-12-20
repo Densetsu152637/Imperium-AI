@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use tokio::io::AsyncReadExt;
+
 use crate::edit_match::replace_matches;
 use crate::file_locks::{self, FileGuard, hooks};
 use crate::{ToolError, Workspace, remote_files};
@@ -225,6 +227,98 @@ async fn lock_target(workspace: &Workspace, path: &str) -> Result<(PathBuf, File
     )))
 }
 
+/// Opens the file a write was checked for, for reading and writing, without truncating it.
+///
+/// A link at the last part of the path is never followed (`O_NOFOLLOW`; on Windows the link
+/// itself is opened and refused), something other than a regular file is refused, and the
+/// path the open handle actually reached must still be a writable place in the workspace, so
+/// a link swapped in for the file or for a folder on the way after the checks ran makes the
+/// write fail rather than land outside.
+async fn open_checked(
+    workspace: &Workspace,
+    path: &str,
+    full: &Path,
+    create: bool,
+) -> Result<tokio::fs::File, ToolError> {
+    let io_error = |error: std::io::Error| ToolError::Io(format!("{path}: {error}"));
+    hooks::park("before_write", full).await;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true).write(true).create(create);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    // FILE_FLAG_OPEN_REPARSE_POINT: a link or junction is opened as itself, not followed.
+    options.custom_flags(0x0020_0000);
+    let file = options.open(full).await.map_err(|error| {
+        if is_link_refusal(&error) {
+            ToolError::Invalid(format!("{path}: is a symbolic link; not written"))
+        } else {
+            io_error(error)
+        }
+    })?;
+    let file = file.into_std().await;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() || is_reparse_point(&metadata) {
+        return Err(ToolError::Invalid(format!(
+            "{path}: not a regular file; not written"
+        )));
+    }
+    let reached = file_locks::final_path(&file).map_err(io_error)?;
+    if file_locks::plain(&reached) != file_locks::plain(full)
+        && workspace
+            .resolve_writable(&reached.to_string_lossy())
+            .is_err()
+    {
+        return Err(ToolError::OutsideWorkspace(path.to_string()));
+    }
+    Ok(tokio::fs::File::from_std(file))
+}
+
+/// Whether an open failed because the last part of the path is a link `O_NOFOLLOW` refused.
+fn is_link_refusal(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Whether the opened file is a link or junction (Windows opens it as itself, see
+/// [`open_checked`]).
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Replaces everything in an open file with `bytes`.
+async fn replace_contents(
+    file: &mut tokio::fs::File,
+    bytes: &[u8],
+    path: &str,
+) -> Result<(), ToolError> {
+    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+    let io_error = |error: std::io::Error| ToolError::Io(format!("{path}: {error}"));
+    file.set_len(0).await.map_err(io_error)?;
+    file.seek(std::io::SeekFrom::Start(0))
+        .await
+        .map_err(io_error)?;
+    file.write_all(bytes).await.map_err(io_error)?;
+    file.flush().await.map_err(io_error)?;
+    Ok(())
+}
+
 pub(crate) async fn write_file(
     workspace: &Workspace,
     path: &str,
@@ -240,9 +334,8 @@ pub(crate) async fn write_file(
             .await
             .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
     }
-    tokio::fs::write(&full, content)
-        .await
-        .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
+    let mut file = open_checked(workspace, path, &full, true).await?;
+    replace_contents(&mut file, content.as_bytes(), path).await?;
     Ok(format!(
         "wrote {} bytes to {}",
         content.len(),
@@ -267,11 +360,15 @@ pub(crate) async fn edit_file(
         return Ok(edited(&shown, count, replace_all));
     }
     let (full, _lock) = lock_target(workspace, path).await?;
-    let text = read_text(&full, path).await?;
-    let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
-    tokio::fs::write(&full, replaced)
+    let mut file = open_checked(workspace, path, &full, false).await?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
         .await
         .map_err(|error| ToolError::Io(format!("{path}: {error}")))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ToolError::Invalid(format!("{path} is not UTF-8 text")))?;
+    let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
+    replace_contents(&mut file, replaced.as_bytes(), path).await?;
     Ok(edited(&workspace.display(&full), count, replace_all))
 }
 
@@ -336,13 +433,6 @@ pub(crate) async fn list_dir(
     }
     entries.sort();
     Ok(page_listing(&workspace.display(&full), &entries, offset))
-}
-
-async fn read_text(full: &Path, shown: &str) -> Result<String, ToolError> {
-    let bytes = tokio::fs::read(full)
-        .await
-        .map_err(|error| ToolError::Io(format!("{shown}: {error}")))?;
-    String::from_utf8(bytes).map_err(|_| ToolError::Invalid(format!("{shown} is not UTF-8 text")))
 }
 
 #[cfg(test)]

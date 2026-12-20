@@ -31,6 +31,10 @@ landlock = "0.4.8"
 # (The confinement test probe, `confine-probe`, also restricts itself with it, with the rule the
 # CAS front applies.)
 
+[target.'cfg(unix)'.dependencies]
+# `O_NOFOLLOW` for the file tools' writes (`files::open_checked`).
+libc = "0.2.191"
+
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
 # The final path of an open file (`F_GETPATH`), the key of its lock (`file_locks`).
 rustix = { version = "1.1.6", features = ["fs"] }
