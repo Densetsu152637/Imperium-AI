@@ -25,6 +25,27 @@ fn repo(parent: &Path, name: &str) -> PathBuf {
     dir
 }
 
+/// Whether two spellings name one folder: Windows reports a temp folder by its 8.3 short name
+/// (`RUNNER~1`) or its long name, and the OS resolves both to the same canonical path.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+#[test]
+fn two_spellings_of_one_folder_are_the_same_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    // A redundant component spells the folder differently, as an 8.3 short name does on
+    // Windows; a raw comparison tells the spellings apart, the canonical one does not.
+    std::fs::create_dir_all(folder.path().join("sub")).unwrap();
+    let spelled = folder.path().join("sub").join("..");
+    assert_ne!(spelled, folder.path());
+    assert!(same_folder(&spelled, folder.path()));
+    assert!(!same_folder(&folder.path().join("sub"), folder.path()));
+}
+
 fn daemon() -> (std::sync::Arc<DaemonState>, tempfile::TempDir) {
     let settings = imperium_config::Config::from_layers([
         imperium_config::Layer::defaults(),
@@ -57,16 +78,17 @@ async fn enrolment_and_the_work_folder_name_the_checkout_not_the_parent() {
     assert!(monitor.set_switches(&state, session.id(), Some(true), None));
 
     let entry = monitor.ledger().entry("owner/r1", 7).expect("enrolled");
-    assert_eq!(
-        entry.project, paths[1],
-        "the checkout, not the parent folder"
+    assert!(
+        same_folder(&entry.project, &paths[1]),
+        "the checkout, not the parent folder: {:?}",
+        entry.project
     );
 
     let dir = crate::pr_monitor::work_folder(session.clone(), "owner/r1".into(), None).await;
-    assert_eq!(PathBuf::from(dir.unwrap()), paths[1]);
+    assert!(same_folder(&PathBuf::from(dir.unwrap()), &paths[1]));
     // Nothing under the folder is another repository's work folder.
     let other = crate::pr_monitor::work_folder(session.clone(), "owner/r2".into(), None).await;
-    assert_eq!(PathBuf::from(other.unwrap()), paths[2]);
+    assert!(same_folder(&PathBuf::from(other.unwrap()), &paths[2]));
 }
 
 #[tokio::test]
