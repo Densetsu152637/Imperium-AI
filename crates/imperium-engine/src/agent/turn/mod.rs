@@ -26,6 +26,6 @@ mod support;
 mod tool_round;
 
 use model_call::Called;
-pub(crate) use ratio_loop::RatioLoopWatch;
+pub(crate) use ratio_loop::{RatioLoopWatch, turn_token};
 use support::thinking_finished;
 pub(super) use support::{Streamed, TurnCost, add_cost, add_usage, maybe_signalled, signalled};

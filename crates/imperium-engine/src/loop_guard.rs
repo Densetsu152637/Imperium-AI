@@ -150,7 +150,7 @@ impl LoopGuard {
             // Only calls not seen lately count as quiet: a cycle coming round again is the
             // loop the warning is about, so the lap that follows it must still stop the turn.
             self.quiet += 1;
-            if self.quiet >= self.window() {
+            if self.quiet >= self.window().max(MAX_PERIOD + 1) {
                 self.nudged = false;
             }
         }
@@ -258,7 +258,8 @@ pub(crate) fn nudge_text(what: &str) -> String {
 /// The words of [`nudge_text`] without its tag, for a caller that frames the notice itself.
 pub(crate) fn nudge_body(what: &str) -> String {
     format!(
-        "Loop guard: {what}. You are repeating yourself without making progress.          Change your approach, or finish and report what you have."
+        "Loop guard: {what}. You are repeating yourself without making progress. \
+         Change your approach, or finish and report what you have."
     )
 }
 
@@ -580,6 +581,36 @@ mod tests {
                 "period {period}: {found:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_nudge_text_is_unchanged() {
+        assert_eq!(
+            nudge_text("x"),
+            "<loop-notice>Loop guard: x. You are repeating yourself without making progress. Change your approach, or finish and report what you have.</loop-notice>"
+        );
+    }
+
+    #[test]
+    fn a_small_window_still_stops_a_cycle_after_the_warning() {
+        // The reset after a warning counts new calls only, so a cycle shorter than the window
+        // that goes on after the warning is stopped, whatever the window.
+        let mut guard = LoopGuard::new(LoopGuardConfig {
+            window: 3,
+            ..LoopGuardConfig::default()
+        });
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            for step in 0..5 {
+                let args = format!(r#"{{"n":{step}}}"#);
+                seen.extend(round(&mut guard, "grep", &args, &format!("r{step}")));
+            }
+        }
+        assert!(
+            matches!(seen.first(), Some(Detection::Nudge(_))),
+            "{seen:?}"
+        );
+        assert!(matches!(seen.get(1), Some(Detection::Stop(_))), "{seen:?}");
     }
 
     #[test]

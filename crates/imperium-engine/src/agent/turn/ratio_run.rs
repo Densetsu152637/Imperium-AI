@@ -77,13 +77,17 @@ impl Agent {
         // The program's tool calls come back here and run through this agent's own path,
         // between the harness's steps.
         let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let watch = Arc::new(RatioLoopWatch::new(self.shared.loop_guard, cancel.clone()));
+        let (turn_cancel, forward) = turn_token(&cancel);
+        let watch = Arc::new(RatioLoopWatch::new(
+            self.shared.loop_guard,
+            turn_cancel.clone(),
+        ));
         let mut side = self.ratio_side(
             harness,
             sub,
             &text,
             &model,
-            &cancel,
+            &turn_cancel,
             index,
             calls,
             preamble.clone(),
@@ -92,9 +96,10 @@ impl Agent {
         let (turn, usage) = self
             .drive_ratio(harness, side, &text, index, &mut jobs, &watch)
             .await;
+        forward.abort();
         // A turn the loop guard ended says so, and was not cancelled by anyone.
         let stopped = watch.stopped();
-        let cancelled = cancel.is_cancelled() && stopped.is_none();
+        let cancelled = cancel.is_cancelled();
         self.settle_ratio(
             harness,
             sub,

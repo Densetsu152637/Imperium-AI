@@ -21,6 +21,19 @@ struct State {
     stopped: Option<String>,
 }
 
+/// The token a harness turn runs under: cancelled when `outer` is (a cancelled subagent), and
+/// by the loop watch, which ends only this turn and so must not cancel `outer`, whose lifetime
+/// is the subagent's whole run. The returned task does the forwarding; abort it with the turn.
+pub(crate) fn turn_token(outer: &CancelToken) -> (CancelToken, tokio::task::JoinHandle<()>) {
+    let turn = CancelToken::new();
+    let (from, to) = (outer.clone(), turn.clone());
+    let forward = tokio::spawn(async move {
+        from.cancelled().await;
+        to.cancel();
+    });
+    (turn, forward)
+}
+
 impl RatioLoopWatch {
     pub(crate) fn new(config: LoopGuardConfig, cancel: CancelToken) -> Self {
         Self {
@@ -70,5 +83,36 @@ impl crate::ratio::SafePoints for RatioLoopWatch {
 
     fn notices(&self) -> Vec<String> {
         self.end_round().into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_loop_stop_ends_the_turn_token_and_not_the_runs() {
+        let outer = CancelToken::new();
+        let (turn, forward) = turn_token(&outer);
+        let watch = RatioLoopWatch::new(LoopGuardConfig::default(), turn.clone());
+        for _ in 0..2 {
+            for _ in 0..3 {
+                watch.record("read_file", "{}", "x");
+            }
+            watch.end_round();
+        }
+        assert!(watch.stopped().is_some());
+        assert!(turn.is_cancelled());
+        assert!(!outer.is_cancelled(), "the run's token stays live");
+        forward.abort();
+    }
+
+    #[tokio::test]
+    async fn the_runs_cancellation_reaches_the_turn_token() {
+        let outer = CancelToken::new();
+        let (turn, forward) = turn_token(&outer);
+        outer.cancel();
+        forward.await.unwrap();
+        assert!(turn.is_cancelled());
     }
 }
