@@ -37,7 +37,7 @@ Edge and error branches
 | 8 | Interface scale 300% at 560px | Layout stays usable; no clipped controls; panels may collapse to sheets |
 | 8 | Message text 50% | Still selectable and readable by zoom; no overlap |
 | 12 | Motion triggered from script (palette, tour) | Respects `reduceMotion` and the OS preference |
-| 13 | Reset app settings | Keeps tour and tips seen; shows the count of changed settings in its description |
+| 13 | Reset app settings | Keeps the tour and tips seen, mods turned on or off, and favourite and hidden models; shows the count of changed settings in its description |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |

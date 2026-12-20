@@ -8,11 +8,13 @@ import { join } from "node:path";
 
 import type { Locator, Page } from "@playwright/test";
 
-import type { BudgetsResult, ConfigEntry, PermissionsResult, PermissionSet } from "@imperium/protocol";
+import type { ApiStatus, BudgetsResult, ConfigEntry, PermissionsResult, PermissionSet } from "@imperium/protocol";
 
 import { expectAccessible } from "./a11y.ts";
+import { RpcFailure } from "./fake-daemon.ts";
 import { expect, test } from "./fixtures.ts";
 import { choose, openApp } from "./journeys/journey.ts";
+import { TOUR_STEPS } from "../src/tour/tourSteps.ts";
 
 test.use({ viewport: { width: 1440, height: 900 }, store: { layout: { environment: "env-demo", session: "s1" } } });
 
@@ -196,7 +198,8 @@ test("Reset app settings asks first, and Undo brings the settings back", async (
 
   // The question names what changes; Cancel leaves it alone.
   const question = page.getByRole("alertdialog", { name: "Reset app settings?" });
-  await expect(question).toContainText("Density");
+  await expect(question).toContainText("1 app setting goes back to the default: Density.");
+  await expect(question).toContainText("Kept: mods you turned on or off, favourite and hidden models");
   await shot(page, browserName, "reset-question");
   await question.getByRole("button", { name: "Cancel" }).click();
   await expect(question).toHaveCount(0);
@@ -210,6 +213,124 @@ test("Reset app settings asks first, and Undo brings the settings back", async (
   await settings.getByRole("button", { name: "Undo" }).click();
   await nav(settings).getByRole("button", { name: "Appearance" }).click();
   await expect(settings.getByRole("combobox", { name: "Density" })).toHaveText("Compact");
+});
+
+/** Opens Permissions and adds a path, so Permissions holds a draft. */
+async function permissionsDraft(page: Page): Promise<Locator> {
+  const settings = await openSettings(page);
+  await pane(settings, "Permissions").click();
+  await settings.getByRole("textbox", { name: "Path to grant" }).fill("/work/shared");
+  await settings.getByRole("button", { name: "Add path" }).click();
+  await expect(pane(settings, "Permissions Unsaved")).toBeVisible();
+  return settings;
+}
+
+const question = (settings: Locator) => settings.getByRole("alertdialog", { name: "Save changes?" });
+
+test("the Settings shortcut asks before closing with a draft; dismissing puts focus back", async ({ page, daemon }) => {
+  fakePermissions(daemon);
+  const settings = await permissionsDraft(page);
+  const field = settings.getByRole("textbox", { name: "Path to grant" });
+  await field.focus();
+  await page.keyboard.press("Control+Comma");
+  await expect(question(settings)).toBeVisible();
+  await expect(question(settings)).toHaveAccessibleDescription("Permissions has changes that are not saved.");
+  await page.keyboard.press("Escape");
+  await expect(question(settings)).toHaveCount(0);
+  await expect(field).toBeFocused();
+  // Asked again, Discard closes.
+  await page.keyboard.press("Control+Comma");
+  await question(settings).getByRole("button", { name: "Discard" }).click();
+  await expect(settings).toHaveCount(0);
+  expect(daemon.called("permissions.set")).toEqual([]);
+});
+
+test("Open connectors and Take the tour ask first with a draft, then go on", async ({ page, daemon }) => {
+  fakePermissions(daemon);
+  const settings = await permissionsDraft(page);
+  await pane(settings, "Connectors").click();
+  await settings.getByRole("button", { name: "Open connectors" }).click();
+  await expect(question(settings)).toBeVisible();
+  await question(settings).getByRole("button", { name: "Keep editing" }).click();
+  await expect(settings).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Connectors" })).toHaveCount(0);
+
+  await pane(settings, "About").click();
+  await settings.getByRole("button", { name: "Take the tour" }).click();
+  await expect(question(settings)).toBeVisible();
+  await question(settings).getByRole("button", { name: "Save and close" }).click();
+  await expect(settings).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: TOUR_STEPS[0].title })).toBeVisible();
+  expect(daemon.called<PermissionSet>("permissions.set").map((call) => call.grants.map((grant) => grant.path))).toEqual([["/work/shared"]]);
+});
+
+test("a draft and its Unsaved mark survive imperium-core going away, and closing still asks", async ({ page, daemon }) => {
+  fakePermissions(daemon);
+  const settings = await permissionsDraft(page);
+  daemon.drop();
+  await expect(settings.getByText("Your unsaved changes are kept; save them once it is back.")).toBeVisible();
+  await expect(settings.getByRole("list", { name: "Granted paths" })).toContainText("/work/shared");
+  await expect(pane(settings, "Permissions Unsaved")).toBeVisible();
+  // Still guarded while away: closing asks, and Keep editing keeps the draft.
+  await page.keyboard.press("Escape");
+  await expect(question(settings)).toBeVisible();
+  await question(settings).getByRole("button", { name: "Keep editing" }).click();
+  await expect(settings.getByRole("list", { name: "Granted paths" })).toContainText("/work/shared");
+});
+
+test("a save that fails during Save and close keeps Settings open on that pane with the reason", async ({ page, daemon }) => {
+  daemon.on("permissions.get", (): PermissionsResult => ({ global: { grants: [], rules: [] }, presets: [] }));
+  daemon.on("permissions.set", () => {
+    throw new RpcFailure(-32602, "path must be absolute");
+  });
+  const settings = await permissionsDraft(page);
+  await pane(settings, "Appearance").click();
+  await page.keyboard.press("Escape");
+  await question(settings).getByRole("button", { name: "Save and close" }).click();
+  await expect(settings).toBeVisible();
+  await expect(settings.getByRole("heading", { name: "Permissions", level: 2 })).toBeVisible();
+  await expect(settings.getByRole("alert").filter({ hasText: "path must be absolute" })).toBeVisible();
+  await expect(settings.getByRole("list", { name: "Granted paths" })).toContainText("/work/shared");
+});
+
+test("a typed API port is a draft; a second click on the close button discards it", async ({ page, daemon }) => {
+  let status: ApiStatus = { enabled: true, running: false, bind: "127.0.0.1", port: 11500, allow_lan: false, base_url: null, expose: [], error: null, models: [] };
+  daemon.on("api.get", () => status);
+  daemon.on("api.set", (params) => (status = { ...status, ...(params as Partial<ApiStatus>) }));
+  const settings = await openSettings(page);
+  await pane(settings, "API").click();
+  await settings.getByRole("spinbutton", { name: "API port" }).fill("11600");
+  await expect(pane(settings, "API Unsaved")).toBeVisible();
+  await settings.getByRole("button", { name: "Close settings" }).click();
+  await expect(question(settings)).toContainText("API has changes that are not saved.");
+  await settings.getByRole("button", { name: "Close settings" }).click();
+  await expect(settings).toHaveCount(0);
+  expect(daemon.called("api.set")).toEqual([]);
+});
+
+test.describe("dark theme", () => {
+  test.use({ colorScheme: "dark" });
+
+  test("the draft question, the Unsaved mark, Needs restart and the reset notice pass axe", async ({ page, daemon }) => {
+    fakePermissions(daemon);
+    daemon.config = ENTRIES;
+    const settings = await permissionsDraft(page);
+    await page.keyboard.press("Escape");
+    await expect(question(settings)).toBeVisible();
+    await expectAccessible(page, "settings dark: draft question");
+    await question(settings).getByRole("button", { name: "Keep editing" }).click();
+    await pane(settings, "Agents").click();
+    await expect(settings.getByText("Needs restart").first()).toBeVisible();
+    await expectAccessible(page, "settings dark: Agents with Needs restart");
+    await pane(settings, "Appearance").click();
+    await choose(page, settings, "Density", "Compact");
+    await pane(settings, "Data and storage").click();
+    await settings.getByRole("button", { name: "Reset…" }).click();
+    await expectAccessible(page, "settings dark: reset question");
+    await page.getByRole("alertdialog", { name: "Reset app settings?" }).getByRole("button", { name: "Reset app settings" }).click();
+    await expect(settings.getByRole("button", { name: "Undo" })).toBeVisible();
+    await expectAccessible(page, "settings dark: after reset");
+  });
 });
 
 test.describe("light theme", () => {

@@ -5,7 +5,16 @@ import { Notice } from "@imperium/ui";
 
 import type { Daemon } from "../shared/DaemonControl";
 
-export function RestartNotice({ daemon, onRestarted }: { daemon: Daemon | null; onRestarted: () => void }) {
+export function RestartNotice({
+  daemon,
+  beforeRestart,
+  onRestarted,
+}: {
+  daemon: Daemon | null;
+  /** Resolves false to hold the restart back (drafts not saved). */
+  beforeRestart: () => Promise<boolean>;
+  onRestarted: () => void;
+}) {
   const canRestart = Boolean(daemon?.status.can_start);
   return (
     <Notice
@@ -15,10 +24,13 @@ export function RestartNotice({ daemon, onRestarted }: { daemon: Daemon | null; 
         canRestart ? (
           <button
             className="primary"
-            onClick={() => {
-              daemon?.run("restart");
-              onRestarted();
-            }}
+            onClick={() =>
+              void beforeRestart().then((go) => {
+                if (!go) return;
+                daemon?.run("restart");
+                onRestarted();
+              })
+            }
           >
             Restart now
           </button>

@@ -76,7 +76,7 @@ export function ModelsPanel({
         title="No model table yet"
         body={
           <>
-            Add <code>[[models.catalog]]</code> entries (id, spec, location, tier) to your config
+            Add a model in Settings → Models → Configure models
             {onAddCloudModel ? ", or pick a model from Imperium Cloud" : ""}.
           </>
         }

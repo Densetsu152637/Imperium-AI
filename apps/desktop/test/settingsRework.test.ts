@@ -103,3 +103,41 @@ test("the permission switch that does nothing yet is shown in no pane", () => {
   assert.equal(paneOf({ key: "permissions.accept_edits_commands", section: "permissions" }), undefined);
   assert.equal(paneOf({ key: "permissions.mode", section: "permissions" }), "permissions");
 });
+
+test("a reset keeps user data, names every key it resets, and counts keys", async () => {
+  const { KEPT_BY_RESET, RESET_NAMES, changedKeys, changedNames, resetQuestion, resetSettings } = await import("../src/settings/resetScope.ts");
+  // Every key of DEFAULT_SETTINGS a reset changes has a name: a Settings row's label (fields.ts)
+  // or RESET_NAMES. (settings.ts and fields.ts import the app, which node cannot load: read them.)
+  const settings = readFileSync(new URL("../src/settings/settings.ts", import.meta.url), "utf8");
+  const block = settings.slice(settings.indexOf("export const DEFAULT_SETTINGS"), settings.indexOf("};", settings.indexOf("export const DEFAULT_SETTINGS")));
+  const keys = [...block.matchAll(/^\s+([a-zA-Z]+):/gm)].map((match) => match[1]);
+  assert.ok(keys.length > 30, `${keys.length} keys`);
+  const fields = new Set([...readFileSync(new URL("../src/settings/fields.ts", import.meta.url), "utf8").matchAll(/key: "([a-zA-Z]+)"/g)].map((match) => match[1]));
+  for (const key of keys.filter((key) => !KEPT_BY_RESET.has(key))) assert.ok(fields.has(key) || RESET_NAMES[key], `${key} has no name`);
+  for (const kept of ["modelMarks", "enabledMods", "tour", "tipsSeen"]) assert.ok(KEPT_BY_RESET.has(kept), kept);
+
+  const defaults = { theme: "system", density: "comfortable", modelMarks: {}, enabledMods: {}, tour: null, tipsSeen: [], shortcuts: {} } as Record<string, unknown>;
+  const changed = { ...defaults, theme: "light", modelMarks: { a: "favourite" }, enabledMods: { m: false }, shortcuts: { x: "Ctrl+J" } };
+  assert.deepEqual(changedKeys(changed, defaults), ["theme", "shortcuts"]);
+  assert.deepEqual(resetSettings(changed, defaults), { ...defaults, modelMarks: { a: "favourite" }, enabledMods: { m: false } });
+  const label = (key: string) => (key === "theme" ? "Theme" : undefined);
+  assert.equal(changedNames(["theme", "shortcuts"], label), "Theme and Keyboard shortcuts");
+  assert.equal(changedNames(["a", "b", "c", "d", "e"], (key) => key.toUpperCase()), "A, B, C and 2 more");
+  assert.match(resetQuestion(["theme", "shortcuts"], label), /^2 app settings go back to the default: Theme and Keyboard shortcuts\. Kept: mods you turned on or off, favourite and hidden models/);
+  assert.match(resetQuestion(["houseModelsDismissed"], () => undefined), /^1 app setting goes back to the default: Dismissed model suggestions\./);
+});
+
+test("closing Settings from outside goes through its guard, or straight on when none is open", async () => {
+  const { registerSettingsCloser, requestSettingsClose } = await import("../src/settings/closeGuard.ts");
+  const ran: string[] = [];
+  requestSettingsClose(() => ran.push("closed with no window"));
+  const held: (() => void)[] = [];
+  const withdraw = registerSettingsCloser((then) => held.push(then));
+  requestSettingsClose(() => ran.push("closed after asking"));
+  assert.deepEqual(ran, ["closed with no window"]);
+  held[0]();
+  assert.deepEqual(ran, ["closed with no window", "closed after asking"]);
+  withdraw();
+  requestSettingsClose(() => ran.push("again with no window"));
+  assert.equal(ran.at(-1), "again with no window");
+});

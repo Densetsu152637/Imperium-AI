@@ -10,7 +10,7 @@ import type { ConfigDescribeResult, ConfigEntry, ConfigSetResult, ModListResult 
 import { ApiSection } from "../components/ApiSection";
 import { BenchmarkSection } from "../components/BenchmarkSection";
 import { BudgetsSection } from "../components/BudgetsEditor";
-import { Badge, EmptyState, Notice } from "@imperium/ui";
+import { Badge, EmptyState, Notice, useConfirm } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
 import { matches, DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { ShortcutsSection } from "../components/ShortcutsSection";
@@ -40,6 +40,7 @@ import { PermissionsSection } from "./PermissionsSection";
 import { DataSection } from "./DataSection";
 import { AboutSection } from "./AboutSection";
 import { DRAFT_PANES, UnsavedEditsContext, UnsavedEditsQuestion, useSettingsGuard } from "./unsavedEdits";
+import { pendingNames, saveAll } from "./pendingEdits";
 
 type Props = {
   layoutControls: LayoutControls;
@@ -89,6 +90,29 @@ export function SettingsWindow(props: Props) {
     setQuery("");
   });
   const { edits, visited } = guard;
+  // The draft panes keep the connection they loaded with while they hold drafts, so a disconnect
+  // or a restart does not unmount them and lose the drafts (their saves go through the app's own
+  // connection, userCall.ts); with no drafts they follow the current connection.
+  const [paneClient, setPaneClient] = useState(client);
+  useEffect(() => {
+    if (client && (!guard.dirty || !paneClient)) setPaneClient(client);
+  }, [client, guard.dirty, paneClient]);
+  // Restart now with drafts: save them first, or keep editing.
+  const [restartQuestion, confirmRestart] = useConfirm();
+  const saveBeforeRestart = async (): Promise<boolean> => {
+    if (!guard.dirty) return true;
+    const yes = await confirmRestart({
+      title: "Save changes before restarting?",
+      body: `${pendingNames(edits)} ${Object.keys(edits).length > 1 ? "have" : "has"} changes that are not saved. Save them, then restart imperium-core.`,
+      confirmLabel: "Save and restart",
+    });
+    if (!yes) return false;
+    const failed = await saveAll(edits);
+    if (failed.length === 0) return true;
+    setSection(failed[0]);
+    setQuery("");
+    return false;
+  };
 
   const [config, setConfig] = useState<ConfigDescribeResult | null>(null);
   const [configError, setConfigError] = useState<string | null>(null);
@@ -198,19 +222,19 @@ export function SettingsWindow(props: Props) {
 
   /** A pane that edits a draft (Permissions, Budgets, API); kept mounted once opened. */
   const draftPane = (id: string): ReactNode => {
-    if (!client) return null;
+    if (!paneClient) return null;
     if (id === "permissions")
       return (
         <>
-          <PermissionsSection client={client} />
+          <PermissionsSection client={paneClient} />
           {paneRows("permissions")}
         </>
       );
-    if (id === "budgets") return <BudgetsSection client={client} />;
-    return <ApiSection client={client} />;
+    if (id === "budgets") return <BudgetsSection client={paneClient} />;
+    return <ApiSection client={paneClient} />;
   };
   const showing = query.trim() ? null : section;
-  const keptPanes = client
+  const keptPanes = paneClient
     ? [...new Set([...visited, ...(DRAFT_PANES.has(section) ? [section] : [])])].map((id) => (
         <div key={id} className="settings-kept-pane" hidden={id !== showing}>
           {draftPane(id)}
@@ -245,13 +269,13 @@ export function SettingsWindow(props: Props) {
       if (id !== "models") return rows;
       return (
         <>
-          <ModelsHead onOpenModels={props.onOpenModels} onAddFolder={() => void addFolder()} />
+          <ModelsHead onOpenModels={guard.closeThen(props.onOpenModels)} onAddFolder={() => void addFolder()} />
           {rows}
           <BenchmarkSection client={client} />
         </>
       );
     }
-    if (DRAFT_PANES.has(section) && client) return null;
+    if (DRAFT_PANES.has(section) && paneClient) return null;
     switch (section) {
       case "panels":
         return (
@@ -286,7 +310,7 @@ export function SettingsWindow(props: Props) {
       case "connectors":
         return (
           <>
-            <ConnectorsHead onOpenConnectors={props.onOpenConnectors} onOpenPlugins={props.onOpenPlugins} />
+            <ConnectorsHead onOpenConnectors={guard.closeThen(props.onOpenConnectors)} onOpenPlugins={guard.closeThen(props.onOpenPlugins)} />
             {paneRows("connectors")}
           </>
         );
@@ -310,7 +334,7 @@ export function SettingsWindow(props: Props) {
           </>
         );
       case "about":
-        return <AboutSection updates={props.updates} client={client} onStartTour={props.onStartTour} />;
+        return <AboutSection updates={props.updates} client={client} onStartTour={guard.closeThen(props.onStartTour)} />;
       default:
         return (
           <>
@@ -363,15 +387,21 @@ export function SettingsWindow(props: Props) {
   const notice = (
     <>
       {guard.asking && (
-        <UnsavedEditsQuestion edits={edits} busy={guard.saving} onKeep={guard.keepEditing} onDiscard={onClose} onSave={() => void guard.saveAndClose()} />
+        <UnsavedEditsQuestion edits={edits} busy={guard.saving} onKeep={guard.keepEditing} onDiscard={guard.discard} onSave={() => void guard.saveAndClose()} />
       )}
-      {needsRestart && <RestartNotice daemon={props.daemon} onRestarted={() => setNeedsRestart(false)} />}
+      {!client && guard.dirty && (
+        <Notice tone="warn" title="Not connected">
+          imperium-core is not connected. Your unsaved changes are kept; save them once it is back.
+        </Notice>
+      )}
+      {needsRestart && <RestartNotice daemon={props.daemon} beforeRestart={saveBeforeRestart} onRestarted={() => setNeedsRestart(false)} />}
       {configError && <Notice tone="danger">{configError}</Notice>}
     </>
   );
 
   return (
     <Dialog label="Settings" title={title} nav={nav} notice={notice} onClose={() => guard.requestClose()} onKeyDown={guard.onKeyDown}>
+      {restartQuestion}
       <UnsavedEditsContext.Provider value={guard.report}>
         {body()}
         {keptPanes}

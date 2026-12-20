@@ -1653,11 +1653,17 @@ every setting:
   Enter, on blur, and when Esc closes Settings.
 - **Unsaved drafts:** Permissions, Budgets and the API port and address are drafts with *Save*
   (or *Apply*). A pane with a draft stays mounted when another pane is chosen, so the draft
-  survives, and its sidebar entry shows an *Unsaved* badge. Esc, the × and a click outside then
-  ask **Save changes?** in the notice area, naming the panes: *Keep editing* (focused; Esc does
+  survives, and its sidebar entry shows an *Unsaved* badge. Every way of closing then asks
+  **Save changes?** in the notice area, naming the panes: Esc, the ×, a click outside, the
+  Settings shortcut and the title-bar gear (through `settings/closeGuard.ts`), and the panes'
+  buttons that open another window (Open connectors, Open plugins, Configure models, Take the
+  tour), which go on to that window once answered. Its buttons: *Keep editing* (focused; Esc does
   the same), *Discard* (closes), and *Save and close*, which saves each draft and closes, or, if a
   save fails, stays open on that pane with its error. A second click on × closes, as the
-  environment window does (`src/settings/unsavedEdits.tsx`, `pendingEdits.ts`).
+  environment window does (`src/settings/unsavedEdits.tsx`, `pendingEdits.ts`). Dismissing the
+  question puts focus back where it was. The draft panes keep the connection they loaded with
+  while they hold drafts, so a disconnect or a restart does not lose them (a *Not connected*
+  notice says they are kept), and **Restart now** asks *Save changes before restarting?* first.
 - **Permissions** (under Agent and daemon): the global path grants and permission rules; see
   [permissions](#permissions-implemented).
 - **API** (under Agent and daemon): the OpenAI-compatible local API; see
@@ -1674,8 +1680,10 @@ every setting:
   ([below](#installing-a-mod-implemented)).
 - **Data and storage** shows where everything is kept (the app's folder and imperium-core's
   *Config file*) and resets app settings or the layout. *Reset…* asks first in an app dialog that
-  names the changed settings (up to three, then a count); once confirmed, a notice offers **Undo**,
-  which restores them until another setting changes.
+  counts and names the changed settings (up to three, then a count) and says what is kept: a reset
+  does not touch mods' on/off choices, favourite and hidden models, the tour or the tips
+  (`src/settings/resetScope.ts`). Once confirmed, a notice offers **Undo**, which restores them
+  until another setting changes.
 
 App settings, the layout (panel sizes, closed panels, the selected environment and session),
 and the last-known sessions are files in `desktop/` inside Imperium's config folder, beside the
