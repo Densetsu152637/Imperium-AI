@@ -10,8 +10,11 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::post;
-use imperium_config::{Enforce, RoutingSettings};
-use imperium_engine::ratio::{Harness, Keys, MemoryJournal, Program, compile};
+use imperium_config::{Enforce, HarnessMode, HarnessSettings, RoutingSettings};
+use imperium_engine::ratio::{
+    Harness, HarnessNamer, Keys, MemoryJournal, Program, SubagentHarness, SubagentHarnesses,
+    compile,
+};
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
@@ -231,6 +234,17 @@ impl Setup {
 
     /// A session under `required-before-action`, driven by `harness` (the native loop without).
     fn session(&self, url: &str, harness: Option<Arc<Harness>>) -> Session {
+        self.session_with(url, harness, HarnessSettings::default(), None)
+    }
+
+    /// [`Self::session`] with the harness aids `aids` and a registry of subagent harnesses.
+    fn session_with(
+        &self,
+        url: &str,
+        harness: Option<Arc<Harness>>,
+        aids: HarnessSettings,
+        subagents: Option<Arc<dyn SubagentHarnesses>>,
+    ) -> Session {
         let context = ContextIndex::new(vec![Pack::load(self.pack.path()).unwrap()], &self.root());
         let config = SessionConfig {
             id: "ctx".into(),
@@ -274,7 +288,7 @@ impl Setup {
             attended: true,
             attachments: Default::default(),
             auto_permissions: Default::default(),
-            harness: Default::default(),
+            harness: aids,
             keep_agent_state: true,
             effort: Default::default(),
             knowledge: Default::default(),
@@ -282,6 +296,7 @@ impl Setup {
         };
         let options = SessionOptions {
             ratio_harness: harness,
+            subagent_harnesses: subagents,
             ..SessionOptions::default()
         };
         Session::spawn_with(config, options).unwrap()
@@ -345,15 +360,24 @@ fn attachment(path: &Path) -> Attachment {
 /// The user message the model was sent for a turn with an attached file (with `<pack>` and
 /// `<project>` for the temporary folders), and what the turn showed.
 async fn message_sent(harness: Option<Arc<Harness>>) -> (String, Seen) {
+    message_sent_with(harness, "summarise the notes", HarnessSettings::default()).await
+}
+
+/// [`message_sent`] for `text`, with the harness aids `aids`.
+async fn message_sent_with(
+    harness: Option<Arc<Harness>>,
+    text_sent: &str,
+    aids: HarnessSettings,
+) -> (String, Seen) {
     let setup = Setup::new();
     let notes = setup.root().join("notes.txt");
     std::fs::write(&notes, "the launch code is 4242").unwrap();
     let (url, bodies) = serve(|_| text("done")).await;
-    let session = setup.session(&url, harness);
+    let session = setup.session_with(&url, harness, aids, None);
     let mut events = session.subscribe();
     session
         .send_with_attachments(
-            "summarise the notes".into(),
+            text_sent.into(),
             vec![attachment(&notes)],
             SendMode::Queue,
             None,
@@ -390,8 +414,12 @@ async fn append_turn_matches_native() {
     ] {
         assert!(native.contains(part), "native lacks {part:?}: {native}");
     }
+    // A Ratio turn's message is the native one with the required references' text placed
+    // after the manifest (a harness's conversation does not keep `context_load` results).
+    assert!(ratio.contains(ENTRY_BLOCK), "{ratio}");
     assert_eq!(
-        ratio, native,
+        strip_inline(&ratio),
+        native,
         "the Ratio turn's message differs from the native one"
     );
     assert!(
@@ -416,9 +444,9 @@ async fn a_ratio_turn_emits_the_context_manifest() {
     assert_eq!(seen.manifests, 1, "{seen:?}");
 }
 
-/// A write by a harness's own `tools.call_tool`, with the turn appended (`append`) or not:
-/// refused by the gate, and nothing written.
-async fn probe_is_refused(append: bool) {
+/// A write by a harness's own `tools.call_tool`, with the turn appended (`append`) or not, and
+/// the session's tool results.
+async fn probe(append: bool) -> (Setup, Seen) {
     let setup = Setup::new();
     let (url, _) = serve(|_| text("done")).await;
     let session = setup.session(&url, Some(harness(write_probe(append))));
@@ -426,23 +454,30 @@ async fn probe_is_refused(append: bool) {
     session.send("write a.txt".into()).unwrap();
     let seen = turn(&session, &mut events).await;
     session.stop();
-    let (ok, output) = seen.finished.first().expect("the write was dispatched");
-    assert!(!ok, "append={append}: {output}");
-    assert!(
-        output.contains("workflow gate") && output.contains("context_load"),
-        "append={append}: {output}"
-    );
-    assert!(!setup.root().join("a.txt").exists(), "append={append}");
+    (setup, seen)
 }
 
+/// CTX-G2: the required context is in the main conversation once the entry appends the turn,
+/// so the write runs; it ran only because the text the gate requires is there.
 #[tokio::test]
-async fn required_before_action_refuses_write_on_ratio_turn() {
-    probe_is_refused(true).await;
+async fn required_before_action_lets_a_ratio_turn_write_once_its_message_holds_the_context() {
+    let (setup, seen) = probe(true).await;
+    let (ok, output) = seen.finished.first().expect("the write was dispatched");
+    assert!(ok, "{output}");
+    assert!(setup.root().join("a.txt").is_file());
 }
 
+/// CTX-G6: an entry that never appends the turn never put the required context anywhere, so
+/// its write is refused, and the refusal says how a harness passes the gate.
 #[tokio::test]
 async fn a_ratio_entry_that_skips_append_turn_is_still_gated() {
-    probe_is_refused(false).await;
+    let (setup, seen) = probe(false).await;
+    let (ok, output) = seen.finished.first().expect("the write was dispatched");
+    assert!(!ok, "{output}");
+    for part in ["workflow gate", "context.append_turn", "AGENTS.md"] {
+        assert!(output.contains(part), "{part}: {output}");
+    }
+    assert!(!setup.root().join("a.txt").exists());
 }
 
 /// The model loads what its message's manifest requires, then writes: the gate opens on a Ratio
@@ -475,10 +510,11 @@ async fn a_ratio_turn_writes_once_the_required_context_is_loaded() {
 
 /// A required reference that cannot be loaded (its file went missing after the manifest named
 /// it) still holds the gate, and the refusal names it and what to do instead of asking for it
-/// forever.
+/// forever. (A Ratio turn reads the file as the turn starts, so it holds the text already; the
+/// refusal text is the same function's.)
 #[tokio::test]
 async fn an_unloadable_required_reference_is_named_in_the_refusal() {
-    for harnessed in [false, true] {
+    for harnessed in [false] {
         let setup = Setup::new();
         let entry = setup.pack.path().join("AGENTS.md");
         let (url, _) = serve(move |body| match step(body) {
@@ -558,4 +594,229 @@ fn collect(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
             out.push((path, text));
         }
     }
+}
+
+/// The pack entry's text as a turn's message carries it when served inline.
+const ENTRY_BLOCK: &str = "<loaded reference=\"<pack>:AGENTS.md\">\nRules.\n\n</loaded>\n";
+
+/// The opening of the part that carries required references served inline.
+const INLINE_OPENING: &str = "The required references above are loaded here";
+
+/// `message` without the part that carries inlined references (and the separator after it).
+fn strip_inline(message: &str) -> String {
+    let Some(start) = message.find(INLINE_OPENING) else {
+        return message.to_owned();
+    };
+    let end = message[start..]
+        .rfind("</loaded>\n")
+        .map(|at| start + at + "</loaded>\n".len() + "\n\n".len())
+        .unwrap();
+    format!("{}{}", &message[..start], &message[end..])
+}
+
+/// How many user messages a request holds: the turn it belongs to.
+fn turn_of(body: &Value) -> usize {
+    body["messages"]
+        .as_array()
+        .map_or(0, |m| m.iter().filter(|m| m["role"] == "user").count())
+}
+
+/// How often the text of the pack entry, as loaded, occurs in a request.
+fn entry_copies(body: &Value, setup: &Setup) -> usize {
+    let pack = setup
+        .pack
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let block = ENTRY_BLOCK.replace("<pack>", &pack);
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["content"].as_str())
+        .map(|content| content.matches(&block).count())
+        .sum()
+}
+
+/// F1: a Ratio follow-up turn. The harness's conversation is seeded from the user messages and
+/// replies only; the first turn's message holds the entry's text, so the second turn finds it
+/// there (once, not placed again) and its write runs.
+#[tokio::test]
+async fn a_ratio_follow_up_turn_keeps_the_required_context_in_view() {
+    let setup = Setup::new();
+    let (url, bodies) = serve(|body| match step(body) {
+        0 => call(
+            "write_file",
+            json!({"path": format!("t{}.txt", turn_of(body)), "content": "x"}),
+        ),
+        _ => text("done"),
+    })
+    .await;
+    let session = setup.session(&url, Some(harness(model_loop())));
+    let mut events = session.subscribe();
+    for n in 1..=2 {
+        session.send(format!("turn {n}")).unwrap();
+        let seen = turn(&session, &mut events).await;
+        assert!(
+            seen.finished.iter().all(|(ok, _)| *ok),
+            "turn {n}: {seen:?}"
+        );
+    }
+    session.stop();
+    assert!(setup.root().join("t1.txt").is_file() && setup.root().join("t2.txt").is_file());
+    let last = lock(&bodies).last().cloned().unwrap();
+    assert_eq!(entry_copies(&last, &setup), 1, "{last}");
+}
+
+/// F1: a native turn loads the entry with `context_load` (a tool result the harness's
+/// conversation does not keep), then the session switches to a harness: the Ratio turn's own
+/// message carries the entry's text again, so the window holds what the gate counts as loaded.
+#[tokio::test]
+async fn a_ratio_turn_after_a_native_turn_places_what_the_native_turn_loaded() {
+    let setup = Setup::new();
+    let (url, bodies) = serve(|body| match (turn_of(body), step(body)) {
+        (1, 0) => call("context_load", json!({"references": required_refs(body)})),
+        (1, 1) => call("write_file", json!({"path": "t1.txt", "content": "x"})),
+        (2, 0) => call("write_file", json!({"path": "t2.txt", "content": "x"})),
+        _ => text("done"),
+    })
+    .await;
+    let session = setup.session(&url, None);
+    let mut events = session.subscribe();
+    session.send("turn 1".into()).unwrap();
+    let first = turn(&session, &mut events).await;
+    assert!(first.finished.iter().all(|(ok, _)| *ok), "{first:?}");
+    session
+        .set_harness(Some(harness(model_loop())))
+        .await
+        .unwrap();
+    session.send("turn 2".into()).unwrap();
+    let second = turn(&session, &mut events).await;
+    session.stop();
+    assert!(second.finished.iter().all(|(ok, _)| *ok), "{second:?}");
+    let last = lock(&bodies).last().cloned().unwrap();
+    let pack = setup
+        .pack
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        last_user(&last).contains(&ENTRY_BLOCK.replace("<pack>", &pack)),
+        "the Ratio turn's message lacks the entry: {}",
+        last_user(&last)
+    );
+}
+
+/// G1, a recorded decision: the native harness aids (dereference, session state, ambiguity
+/// hints) are not added to a Ratio turn's message. They are aids of the native loop for small
+/// models (the dereference makes a model call of its own); a Ratio profile owns its aids. With
+/// the hints on, the native message carries them and the Ratio one is otherwise the same.
+#[tokio::test]
+async fn harness_aids_stay_out_of_a_ratio_turns_message() {
+    let aids = HarnessSettings {
+        hints: HarnessMode::On,
+        ..HarnessSettings::default()
+    };
+    let said = "fix it in the notes";
+    let (native, _) = message_sent_with(None, said, aids.clone()).await;
+    let (ratio, _) = message_sent_with(Some(harness(model_loop())), said, aids).await;
+    let hints =
+        imperium_protocol::patterns::render(&imperium_protocol::patterns::retrieve(said, 2))
+            .expect("the message triggers a hint");
+    assert!(native.contains(&hints), "{native}");
+    assert!(!ratio.contains(&hints), "{ratio}");
+    assert_eq!(
+        strip_inline(&ratio),
+        native.replacen(&format!("{hints}\n\n"), "", 1)
+    );
+}
+
+/// Serves the shipped Apparitor to a model's `spawn_agent`.
+#[derive(Debug, Default)]
+struct Apparitor;
+
+impl SubagentHarnesses for Apparitor {
+    fn resolve(&self, name: &str, _by: HarnessNamer<'_>) -> Result<SubagentHarness, String> {
+        if name != "user:apparitor" {
+            return Err(format!("`{name}` is not offered"));
+        }
+        let source = include_str!("../../../harnesses/apparitor/main.ratio").to_owned();
+        Ok(SubagentHarness {
+            harness: Arc::unwrap_or_clone(harness(compile_one("apparitor", source))),
+            notices: Vec::new(),
+        })
+    }
+}
+
+/// F2: an Apparitor worker whose brief names only `write_file` cannot call `context_load` (its
+/// harness refuses every other tool), so its required context is placed in its brief's message:
+/// its write runs and its task succeeds, under `required-before-action`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_apparitor_worker_with_required_items_writes_and_succeeds() {
+    let setup = Setup::new();
+    let (url, _) = serve(|body| {
+        let all = body.to_string();
+        let last = body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .cloned()
+            .unwrap_or_default();
+        let content = last["content"].as_str().unwrap_or_default().to_owned();
+        if all.contains("You are Apparitor") {
+            match step(body) {
+                0 => call("write_file", json!({"path": "a.txt", "content": "x"})),
+                _ => text("done"),
+            }
+        } else if last["role"] == "user" {
+            call(
+                "spawn_agent",
+                json!({"brief": "Tools: write_file\n1. Write a.txt.", "harness": "user:apparitor"}),
+            )
+        } else if content.starts_with("started ") {
+            call("await_tasks", json!({}))
+        } else {
+            text("root done")
+        }
+    })
+    .await;
+    let session = setup.session_with(
+        &url,
+        None,
+        HarnessSettings::default(),
+        Some(Arc::new(Apparitor)),
+    );
+    let mut events = session.subscribe();
+    session.send("delegate it".into()).unwrap();
+    let mut finished = None;
+    let mut worker_tools = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(60), events.recv())
+            .await
+            .expect("an event within 60 s")
+            .unwrap();
+        match event.event {
+            SessionEvent::PermissionRequested { request_id, .. } => {
+                let _ = session.respond(request_id, PermissionDecision::Allow);
+            }
+            SessionEvent::ToolFinished { ok, output, .. } if event.agent_id != ROOT_AGENT => {
+                worker_tools.push((ok, output));
+            }
+            SessionEvent::TaskFinished { ok, report, .. } => finished = Some((ok, report)),
+            SessionEvent::TurnCompleted { .. } | SessionEvent::TurnFailed { .. }
+                if event.agent_id == ROOT_AGENT =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+    session.stop();
+    assert!(worker_tools.iter().all(|(ok, _)| *ok), "{worker_tools:?}");
+    let (ok, report) = finished.expect("the worker finished");
+    assert!(ok, "{report}");
+    assert!(setup.root().join("a.txt").is_file());
 }

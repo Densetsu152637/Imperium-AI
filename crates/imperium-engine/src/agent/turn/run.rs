@@ -27,6 +27,30 @@ pub(super) struct TurnRun {
     pub(super) guard: crate::loop_guard::LoopGuard,
 }
 
+/// How a turn's required context reaches its conversation (RATIO-CTX-GATE).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Serving<'a> {
+    /// The model loads it with `context_load`. What this agent loaded in an earlier turn is
+    /// still in its conversation: the native loop keeps tool results, and a compaction keeps
+    /// loaded context.
+    OnRequest,
+    /// Placed in the turn's message (a Ratio turn). A harness's main conversation is seeded
+    /// each turn from the user messages and replies only (`history`, their texts), so an earlier
+    /// `context_load` result is not in it; and a harness frame may be unable to call
+    /// `context_load` at all (Apparitor's `Tools:` line, a frame narrower than the session), so
+    /// asking for it would leave the gate closed for good.
+    Inline { history: &'a [String] },
+}
+
+/// The message part that carries required references served inline.
+fn inline_text(blocks: &[String]) -> String {
+    format!(
+        "The required references above are loaded here (or earlier in this conversation); do not \
+         call context_load for them.\n{}",
+        blocks.concat()
+    )
+}
+
 /// What a model call's answer led to, once recorded.
 struct Recorded {
     /// The answer's tool calls, whatever the agent does with them.
@@ -156,7 +180,7 @@ impl Agent {
             attachments,
         });
         let (mut parts, user_text) = self.harness_aids(&text).await;
-        parts.extend(self.turn_parts(&text, context, rendered.text));
+        parts.extend(self.turn_parts(&text, context, rendered.text, Serving::OnRequest));
         let (content, spans) = self.preamble(parts).message(user_text);
         self.spans.insert(self.messages.len(), spans);
         self.messages.push(ChatMessage::User {
@@ -226,8 +250,9 @@ impl Agent {
         text: &str,
         context: Option<String>,
         attached: String,
+        serving: Serving<'_>,
     ) -> Vec<(Category, String)> {
-        let mut parts: Vec<(Category, String)> = self.manifest_part(text).into_iter().collect();
+        let mut parts = self.manifest_part(text, serving);
         parts.extend(context.map(|memories| (Category::Memories, self.defang_incoming(memories))));
         if !attached.is_empty() {
             parts.push((Category::Attachments, self.defang_incoming(attached)));
@@ -248,20 +273,27 @@ impl Agent {
     }
 
     /// The load manifest for the message, when the session has a context index and the
-    /// manifest names anything. Notes what it requires and has not loaded yet as unloaded.
-    fn manifest_part(&self, text: &str) -> Option<(Category, String)> {
-        if self.single_call {
-            return None;
-        }
-        let index = self.shared.context.as_ref()?;
+    /// manifest names anything, and with [`Serving::Inline`] the required references' text the
+    /// conversation does not hold yet. Notes what it requires and has not loaded yet as unloaded.
+    fn manifest_part(&self, text: &str, serving: Serving<'_>) -> Vec<(Category, String)> {
+        let Some(index) = self.shared.context.as_ref().filter(|_| !self.single_call) else {
+            return Vec::new();
+        };
         let mut manifest = index.resolve(&self.role, text);
         self.fit_manifest(&mut manifest);
         if manifest.is_empty() {
-            return None;
+            return Vec::new();
+        }
+        let mut parts = vec![(Category::Manifest, manifest.render())];
+        if let Serving::Inline { history } = serving {
+            let blocks = self.serve_inline(manifest.required(), history);
+            if !blocks.is_empty() {
+                parts.push((Category::Manifest, inline_text(&blocks)));
+            }
         }
         self.arm_gate(manifest.required());
         self.emit(manifest_event(&manifest));
-        Some((Category::Manifest, manifest.render()))
+        parts
     }
 
     /// The state a turn's steps share, set up as the turn's first model call is about to be

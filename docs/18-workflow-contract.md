@@ -299,10 +299,15 @@ workflow, so it does not depend on the agent's own model.
   either (a resumed session starts with nothing loaded). One function sets the gate,
   `Agent::arm_gate` in the engine, which every path that resolves a manifest calls. A turn a
   Ratio harness drives (the `emperor` profile's root, a Ratio-profile subagent) is gated the
-  same way: its message is built by the native turn's builder, so the manifest reaches the
-  harness's main conversation when its entry calls `context.append_turn` or
-  `context.append_task`, and the gate is armed before the harness runs, whether or not the entry
-  appends the turn. A required item that cannot be loaded (a file the pack names but no longer
+  same way, judged against the conversation the harness actually reads. Its message is built
+  by the native turn's builder, and the required items' text is placed in it after the
+  manifest (inline): a harness's main conversation is seeded each turn from the user messages
+  and replies only, so an earlier `context_load` result is not in it, and a harness frame may be
+  unable to call `context_load` at all (Apparitor's `Tools:` line, a frame narrower than the
+  session). An item already held word for word by an earlier message of that conversation is
+  not placed again. The gate is armed before the harness runs; placed items count as loaded
+  only once the entry appends the turn (`context.append_turn` or `context.append_task`), so an
+  entry that never appends it stays held, and its refusal says so. A required item that cannot be loaded (a file the pack names but no longer
   has) keeps the gate closed, and the refusal names it with the reason and the fix (update the
   pack, or set `workflow.enforce` to `"warn"`). `"warn"` only records the gap; `"off"`
   disables the check.

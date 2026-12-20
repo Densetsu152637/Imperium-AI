@@ -57,8 +57,14 @@ impl Agent {
         {
             return outcome;
         }
-        // Before anything of the harness runs: the gate is armed here, not by its entry.
-        let preamble = self.preamble(self.turn_parts(&text, context, rendered.text));
+        // Before anything of the harness runs: the gate is armed here, not by its entry, against
+        // the conversation the harness is seeded with, and the required context goes in the
+        // message itself.
+        lock(&self.inline_pending).clear();
+        let history: Vec<String> = self.ratio_history().1.into_iter().map(|m| m.text).collect();
+        let serving = super::run::Serving::Inline { history: &history };
+        let parts = self.turn_parts(&text, context, rendered.text, serving);
+        let preamble = self.preamble(parts);
         let model = self.model.clone();
         let index = self
             .messages
