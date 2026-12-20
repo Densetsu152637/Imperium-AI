@@ -1486,7 +1486,14 @@ pull requests" and is reported as a failure.
 the URL (`https://github.com/<owner>/<repo>/pull/<n>`, optionally followed by `/files`,
 `/commits` or `/checks`, a query or a fragment; nothing else) and answers with the pull request's
 **status**. The repository must be the session's `origin` remote (read from the folder's git
-config; a linked worktree or a subfolder resolves to its checkout's `origin`), and a repository
+config; a linked worktree or a subfolder resolves to its checkout's `origin`; a folder that is a
+*parent* of repositories, such as `D:/Git Repositories` or a worktree root, counts the checkouts and
+worktrees found under it: a lazy walk, at most 3 folders deep, 64 checkouts and 4000 folders, skipping
+hidden folders, `node_modules`, `target` and links, not entering a checkout, kept for 30 s; when a limit
+cut it short the refusal says so). Finding a repository only lets the session bind it: nothing is
+bound by discovery, so each pull request belongs only to the session that follows it (the one that
+opened it or the user attached it to) and a session's auto-fix works in the matching checkout, never
+in the other repositories under the folder. A repository
 another session has bound does not count: a binding must not let a session follow, and later be
 woken by, a repository that is not its own. A bind answers from the cache when the pull request
 was read less than one poll interval ago, so repeated binds spend no GitHub quota. A

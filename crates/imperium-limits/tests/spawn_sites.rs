@@ -42,6 +42,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         3,
         TEST_FIXTURE,
     ),
+    (
+        "crates/imperium-core/src/autofix/review/parent_folder_tests.rs",
+        2,
+        TEST_FIXTURE,
+    ),
     ("crates/imperium-core/src/checkpoints.rs", 1, BUILDS),
     ("crates/imperium-core/src/cloud/mod.rs", 4, ONE_SHOT),
     ("crates/imperium-core/src/extension_install.rs", 1, BUILDS),
@@ -52,6 +57,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         MODELS,
     ),
     ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
+    (
+        "crates/imperium-core/src/pr_monitor/checkouts/tests.rs",
+        3,
+        TEST_FIXTURE,
+    ),
     (
         "crates/imperium-core/src/pr_monitor/tests.rs",
         1,
