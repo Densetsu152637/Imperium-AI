@@ -2091,10 +2091,12 @@ A call that would ask with the session allowance offered goes through two steps.
    - a path **outside the working folders** (the folders, their project worktrees, writable
      grants and the scratch folder): an absolute path, `~`, `$HOME`, `$PWD` and their Windows
      spellings at the start of a word, a network path or one from a drive's root (`\Windows`,
-     `C:foo`), `..` that climbs out, a `file://` URL, a relative path that resolves outside
+     `C:foo`, also a glob such as `\*`), an NT object or device path (`\??\C:\x`, `\Device\`,
+     `\\.\`, `\\?\`), `..` that climbs out, a `file://` URL, a relative path that resolves outside
      through its deepest existing folder (a link or junction, also a new file under one), a
      redirect target outside, and `cd` to the home folder. `cmd`'s unquoted carets are removed
-     first (`C^:\`, `.^.\x`). A `cmd` switch (`/s`, `/b`, `/d:x`) and `/dev/null` are not paths;
+     first (`C^:\`, `.^.\x`), and where `cmd` runs, a line with an unquoted escaped caret (`^^`,
+     which a nested `cmd /c` would read again) is not read. A `cmd` switch (`/s`, `/b`, `/d:x`) and `/dev/null` are not paths;
    - **credentials and secrets**: a word naming a credential folder or file (`.ssh`, `.aws`,
      `.netrc`, `.git-credentials` and the rest of the read-only set's list), a secret file
      (`.env`, `*.pem`, `*.key`, `id_rsa*` and the rest of the floor's list), a variable whose
@@ -2122,7 +2124,7 @@ A call that would ask with the session allowance offered goes through two steps.
      `npm config set`;
    - **software installed outside the project**: system package managers (`brew`, `apt`,
      `winget`, `choco`, `scoop`, ...), `pipx`, global `npm`/`pnpm`/`bun` installs and
-     `yarn global`, `cargo install`, `go install`, `gem install`, `pip install --user` (or
+     `yarn global`, `npm link` with no package, `cargo install`, `go install`, `gem install`, `pip install --user` (or
      `--target`, `--prefix`, `--root`, `--break-system-packages`), `dotnet tool install -g`,
      `rustup` other than `show`, `which`, `run` and `doc`, and editor extension installs;
    - **links**: creating a link or junction (`mklink`, `ln`, `junction`, `New-Item -ItemType
@@ -2186,7 +2188,11 @@ through its words (a credential path or a secret variable in the code is still c
 otherwise left to the classifier, and an unknown program always goes to the classifier, never
 straight to running. A recursive read that the classifier allows can still follow a link deep
 inside the folders to somewhere outside, and is not checked against `Read` rules entry by entry
-(as before the interim policy). A word that merely mentions a secret file (`git commit -m "ignore .env"`)
+(as before the interim policy). Paths are checked when the call is screened, not when it runs:
+a link or junction that another process creates in between (a classifier-approved `tar -xf`,
+`git clone` of a repository with symbolic links, a script) can still redirect a checked write;
+every direct way to create one is stopped, but text screening cannot close that gap. A word
+that merely mentions a secret file (`git commit -m "ignore .env"`)
 asks, on the safe side. The classifier model is not checked for being abliterated or uncensored
 (roadmap node AUTO-NOABLIT): that check does not exist yet, so `permissions.auto.model` should
 name a model with its refusals intact.

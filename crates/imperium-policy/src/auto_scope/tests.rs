@@ -374,3 +374,56 @@ fn short_names_and_stream_forms_are_not_read() {
     // A revision is not a short name.
     assert!(outcome(&work, "git diff HEAD~1 -- src/a.rs").is_ok());
 }
+
+#[test]
+fn a_caret_escaped_for_a_nested_cmd_is_not_read() {
+    if !cfg!(windows) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for line in [
+        r"cmd /c type C^^:\Windows\win.ini",
+        r"cmd /c cmd /c type C^^^^:\x",
+        r"type C^^:\Windows\win.ini",
+    ] {
+        assert!(
+            outcome(&work, line).is_err(),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+    // A caret inside quotes is literal: a regex still reads.
+    assert!(outcome(&work, r#"findstr "^fn" notes.txt"#).is_ok());
+}
+
+#[test]
+fn an_nt_object_or_device_path_is_out_of_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for line in [
+        r"type \??\C:\Windows\win.ini",
+        r"type \??\UNC\server\share\x",
+        r"type \Device\HarddiskVolume1\Windows\win.ini",
+        r"type \.\C:\Windows\win.ini",
+        r"dir \*",
+    ] {
+        assert!(
+            matches!(outcome(&work, line), Err(Stop::Outside(_))),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+}
+
+#[test]
+fn npm_link_without_a_package_installs_globally() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    assert_eq!(outcome(&work, "npm link"), Err(Stop::Install));
+    assert!(outcome(&work, "npm link ../lib").is_err());
+    assert_eq!(outcome(&work, "npm link local-pkg"), Ok(Screened::Classify));
+}

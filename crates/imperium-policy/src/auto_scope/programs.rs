@@ -462,6 +462,8 @@ fn node(name: &str, args: &[String]) -> Option<Stop> {
         ) => Some(Stop::Publish),
         Some("npm") if name == "yarn" && has(rest, &["publish"]) => Some(Stop::Publish),
         Some("global") if name == "yarn" => Some(Stop::Install),
+        // `npm link` with no package links the project into the global prefix.
+        Some("link" | "ln") if operand(rest, &[]).0.is_none() => Some(Stop::Install),
         Some(
             "install" | "i" | "add" | "uninstall" | "remove" | "rm" | "un" | "update" | "up"
             | "upgrade" | "link" | "ln",

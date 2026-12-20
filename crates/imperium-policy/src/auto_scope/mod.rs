@@ -159,6 +159,11 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
         return Err(Stop::Unreadable);
     }
     words::check_secret_markers(line)?;
+    // An escaped caret (`^^`) outside quotes leaves a caret for a nested `cmd` to read again
+    // (`cmd /c type C^^:\x`): where `cmd` runs, such a line is not read.
+    if running() == Dialect::Cmd && forms::nested_caret(line) {
+        return Err(Stop::Unreadable);
+    }
     let readings = [Dialect::Posix, Dialect::Cmd].map(|dialect| (dialect, analyse(line, dialect)));
     if readings.iter().all(|(_, analysis)| !analysis.parseable) {
         return Err(Stop::Unreadable);
@@ -167,7 +172,7 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
         .iter()
         .any(|(dialect, analysis)| *dialect == running() && !analysis.parseable)
     {
-        fallback_words(line, scope)?;
+        fallback_words(line, scope, depth)?;
     }
     for (dialect, analysis) in readings {
         if !analysis.parseable {
@@ -210,19 +215,26 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
 /// The words of a line the running shell's reader gave up on (`^` escapes and quotes removed,
 /// split at spaces and shell punctuation): each is checked as if it began a command, as a path
 /// and as a written path, and for a variable.
-fn fallback_words(line: &str, scope: &Scope) -> Result<(), Stop> {
+fn fallback_words(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
     programs::named_anywhere(line)?;
     let flat = value(line, Dialect::Cmd);
     let cmd_runs = running() == Dialect::Cmd;
-    for word in flat
+    let words: Vec<String> = flat
         .split(|c: char| c.is_whitespace() || "'()&|;<>`".contains(c))
         .filter(|word| !word.is_empty())
-    {
+        .map(str::to_string)
+        .collect();
+    for (at, word) in words.iter().enumerate() {
         if forms::unknown_variable(word, false, cmd_runs) {
             return Err(Stop::Unreadable);
         }
         words::check_word(word, scope)?;
         words::check_write_target(word, scope)?;
+        // A nested shell's line, as `cmd` passes it on, is screened again.
+        let name = crate::rules::reader::name_of(word);
+        if let Some(inner) = programs::inline_command(&name, &words[at + 1..])? {
+            screen_line(&inner, scope, depth + 1)?;
+        }
     }
     Ok(())
 }

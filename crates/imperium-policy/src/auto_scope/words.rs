@@ -199,6 +199,14 @@ fn named_path(word: &str, scope: &Scope) -> Result<Option<PathBuf>, Stop> {
     if (word.starts_with('$') || word.starts_with('%')) && word.contains(['/', '\\']) {
         return Err(outside());
     }
+    // An NT object path (`\??\C:\x`, `\Device\HarddiskVolume1\x`) or a device path (`\\.\`).
+    let lower_slashes = lower.replace('/', "\\");
+    if ["\\??\\", "\\device\\", "\\\\.\\", "\\\\?\\", "\\global??\\"]
+        .iter()
+        .any(|prefix| lower_slashes.starts_with(prefix))
+    {
+        return Err(outside());
+    }
     // A network path, or one from the root of the current drive (`\Windows`).
     // An escape such as `\n` in `printf '\n'` is too short to be one.
     let rooted = word.strip_prefix('\\').is_some_and(|rest| {
@@ -232,7 +240,10 @@ fn named_path(word: &str, scope: &Scope) -> Result<Option<PathBuf>, Stop> {
     // out of scope. A glob is checked through the folder before its first wildcard.
     if scope.local && word.len() < 512 {
         let plain = match word.find(['*', '?', '[', '{']) {
-            Some(at) => word[..at].rfind(['/', '\\']).map_or("", |sep| &word[..sep]),
+            // The folder before the wildcard; a leading separator keeps the root (`\x*`).
+            Some(at) => word[..at]
+                .rfind(['/', '\\'])
+                .map_or("", |sep| &word[..sep.max(1)]),
             None => word,
         };
         return Ok(Some(scope.cwd.join(plain)));

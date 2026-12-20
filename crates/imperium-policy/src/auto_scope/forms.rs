@@ -97,6 +97,21 @@ fn cmd_variables(raw: &str, mark: char) -> Vec<usize> {
     found
 }
 
+/// Whether `line` holds an unquoted escaped caret (`^^`), which one round of `cmd` turns into
+/// a caret for the next round to read.
+pub(super) fn nested_caret(line: &str) -> bool {
+    let mut quoted = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '^' if !quoted && chars.next() == Some('^') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether a path names a file by an alias the screen cannot compare: an NTFS stream or index
 /// suffix (`.git::$INDEX_ALLOCATION`, `x:$DATA`), or a short 8.3 name (`GIT~1\config`) in a
 /// word that is plainly a path (it holds a separator, so a revision such as `HEAD~1` is not).
