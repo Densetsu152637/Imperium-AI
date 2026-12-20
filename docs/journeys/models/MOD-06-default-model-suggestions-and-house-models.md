@@ -21,6 +21,7 @@ Settings covered here (app settings)
 `houseModelsDismissed`.
 
 Success criteria
+
 - The default survives restart and drives New session; dismissed cards stay dismissed; suggestion setting persists.
 
 Edge and error branches
@@ -37,7 +38,9 @@ Accessibility per step
 | 6 | Dismiss button labelled | "Dismiss the model suggestion" | icon 3:1 | focus moves to the form |
 
 Variants
+
 - 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

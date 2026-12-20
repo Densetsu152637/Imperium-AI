@@ -19,6 +19,7 @@ Steps
 | 9 | Use it | In a session ask the main agent to delegate to the helper | The Agents panel shows the subagent with the helper's name and tool limits |
 
 Success criteria
+
 - File exists in the expected folder with the edited content; sessions started afterwards can delegate to it; invalid files never run.
 
 Edge and error branches
@@ -36,7 +37,9 @@ Accessibility per step
 | 7 | Confirm buttons | labelled "Delete <name>" | danger 4.5:1 | initial focus Cancel (verify) |
 
 Variants
+
 - 560px; light/dark; monospace editor at 200% scale.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

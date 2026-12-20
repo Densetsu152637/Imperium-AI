@@ -17,6 +17,7 @@ Steps
 | 7 | Side by side | In a branch click "Compare side by side" | The comparison panel for the shared comparison id |
 
 Success criteria
+
 - Source session unchanged except for merged files; losing branches are archived, not deleted; comparison costs visible per branch.
 
 Edge and error branches
@@ -36,8 +37,10 @@ Accessibility per step
 | 5 | Dialog focus trap; Esc | Dialog titled "Merge branch" | danger/primary distinguishable | Merge not default if destructive (check) |
 
 Variants
+
 - 560px: drawer becomes full width; comparison table scrolls (check the scroll container is reachable by keyboard).
 - Light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

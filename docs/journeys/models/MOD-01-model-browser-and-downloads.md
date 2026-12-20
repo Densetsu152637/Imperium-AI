@@ -19,6 +19,7 @@ Steps
 | 9 | Gated repo | Repository that needs a token | Message with the command `imperium secret set huggingface` and a Dismiss; after setting the token the download works |
 
 Success criteria
+
 - The file exists in the first model folder (or `models.download_dir`) and shows in Local models after Rescan; Download tray clears dismissed rows; after restart an unfinished download is shown as interrupted/resumable (record).
 
 Edge and error branches
@@ -39,7 +40,9 @@ Accessibility per step
 | 3 | Card content readable in reading order | Region "Model card" | n/a | n/a |
 
 Variants
+
 - Browser at 560px: results and detail stack, not side by side; light/dark; reduced motion (no animated progress shimmer).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

@@ -20,6 +20,7 @@ Steps
 | 10 | Pin | Row menu -> Pin | Environment moves to the pinned area (aria "Pinned") |
 
 Success criteria
+
 - Environment listed with chosen name/colour/icon/folders after reload; sessions started there run in the first folder; discarding leaves the saved version intact.
 
 Edge and error branches
@@ -40,7 +41,9 @@ Accessibility per step
 | 9 | alertdialog | "Discard changes?" read | warn notice 4.5:1 | "Keep editing" focused |
 
 Variants
+
 - Window at 560px (nav collapses); light/dark; forced colours (selected tile visible by outline).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

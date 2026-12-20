@@ -19,6 +19,7 @@ Steps
 | 9 | Not connected | Stop the daemon | Panels say "Not connected - Resources appear once imperium-core is connected." |
 
 Success criteria
+
 - A completed benchmark row survives restart and is keyed to this machine and runtime build; Resources numbers move when a model loads or unloads.
 
 Edge and error branches
@@ -36,7 +37,9 @@ Accessibility per step
 | 5 | Gauges have text values ("Machine usage" label) | CPU/RAM/VRAM percent read as text | gauge fill vs track 3:1; not colour-only | n/a |
 
 Variants
+
 - Panels in a narrow sheet; light/dark; forced colours for gauges.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

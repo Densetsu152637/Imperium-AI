@@ -18,6 +18,7 @@ Steps
 | 8 | Start | Type the first message, press Enter (or Ctrl+Enter if Settings -> Chat "Send with" is Ctrl+Enter), or click "Start session" | Session opens; first message shown; footer shows model, profile badge "<Name> profile", permission mode, effort |
 
 Success criteria
+
 - Session summary in the footer/options drawer ("Session options") shows the project and isolation; for a worktree the Worktrees panel lists a new "Session <id>" row; read-only session refuses writes (see SES-04).
 - After reload the session is in the list with the same model and profile.
 
@@ -41,9 +42,11 @@ Accessibility per step
 | 8 | Enter starts; Shift+Enter newline | Status "Working" announced via live region | n/a | focus moves to the session composer |
 
 Variants
+
 - Width 560: footer row wraps, selects keep readable text.
 - Send key Ctrl+Enter: placeholder reads "(Ctrl+Enter starts the session)".
 - Dark/light, reduced transparency, 150% scale.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

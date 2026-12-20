@@ -20,6 +20,7 @@ Steps
 | 10 | Palette actions | Ctrl+K: "Archive session", "Pin session", "Compact conversation", "Next session"/"Previous session" (Ctrl+PageDown/PageUp) | Same effects as the menu; next/previous skip archived sessions |
 
 Success criteria
+
 - After reload: order, pins, titles and archive state persist; deleted sessions do not return; search finds only live (and flagged archived) sessions.
 
 Edge and error branches
@@ -42,7 +43,9 @@ Accessibility per step
 | 9 | Dialog traps focus; Esc cancels | Dialog title "Delete session" | danger button 4.5:1 | initial focus on Cancel (verify) |
 
 Variants
+
 - Sheet mode at 560px (Sessions in a sheet); light/dark; 200% scale.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

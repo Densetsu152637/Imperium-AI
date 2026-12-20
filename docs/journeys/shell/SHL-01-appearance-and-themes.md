@@ -26,6 +26,7 @@ Settings covered here (app settings in the local settings document; none are dae
 `theme`, `darkPalette`, `lightPalette`, `accent`, `transparency`, `windowTransparency`, `glassTransparency`, `uiScale`, `proseScale`, `codeScale`, `maxProseCh`, `density`, `proseFont`, `reduceMotion`.
 
 Success criteria
+
 - Every change is visible within a frame, readable (text 4.5:1, UI 3:1) in all palette and accent combinations, and persists across restart and in other open windows.
 
 Edge and error branches
@@ -44,7 +45,9 @@ Accessibility per step
 | 6-9 | Sliders are keyboard adjustable (arrows, Home/End) | value announced with units (%, ch) | track and thumb 3:1; safe-limit mark visible without colour | stays on the slider |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800. Light, dark, System; reduced transparency; forced colours (Windows contrast themes); text scale 200% and 300%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

@@ -19,6 +19,7 @@ Steps
 | 9 | Vulkan/CUDA choice | Settings -> Models -> "llama.cpp backend" (auto, cpu, vulkan, cuda12, cuda13, rocm, metal) | Next install/update picks that pack; the Backend row shows it |
 
 Success criteria
+
 - After restart the runtime source and version persist; `imperium runtime` agrees; nothing downloads without an explicit approve click.
 
 Edge and error branches
@@ -37,7 +38,9 @@ Accessibility per step
 | 5 | "Use detected..." select labelled by its label element | read | n/a | n/a |
 
 Variants
+
 - 560px: card stacks; light/dark; reduced motion.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

@@ -20,6 +20,7 @@ Steps
 | 10 | Cross-check | Open Settings and find the same keys | Values and "reset"/source badges match the CLI |
 
 Success criteria
+
 - CLI and Settings window show identical values for every key set from the CLI; invalid input never changes the file; secrets are never echoed.
 
 Edge and error branches
@@ -35,7 +36,9 @@ Accessibility per step
 | all | Terminal use; output is plain text; no colour-only meaning; the secret prompt has no echo | n/a | n/a | n/a |
 
 Variants
+
 - 80 and 40 columns; `NO_COLOR=1`; Windows PowerShell and a POSIX shell.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Light coverage by design.

@@ -20,6 +20,7 @@ Settings covered here (app settings read by the native side)
 `updateIntervalDays`, `checkUpdatesAtLogin`.
 
 Success criteria
+
 - After install the version in About matches; schedule and startup choice persist and are honoured by the native updater (verify the login item exists in the OS startup list).
 
 Edge and error branches
@@ -37,7 +38,9 @@ Accessibility per step
 | 4 | Confirm dialog focus trap | "Switch to the Experimental channel?" | n/a | initial focus Cancel (verify) |
 
 Variants
+
 - Windows/macOS/Linux installers; 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

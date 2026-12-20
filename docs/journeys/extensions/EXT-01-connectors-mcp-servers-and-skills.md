@@ -11,7 +11,7 @@ Steps
 | 1 | Open Connectors | Titlebar "Connectors" (or Settings -> Connectors -> "Open connectors") | Window "Connectors" with tabs "Installed", "Browse", "Agents" (aria "Connector views"), search box (aria "Search connectors"); Installed shows "MCP servers" with empty state "No MCP servers yet - Connectors give agents tools such as GitHub, a database, or a browser." and button "Browse connectors" |
 | 2 | Browse | Tab "Browse" | "Loading the directory..." then cards by category (list "Categories", with "All"); each has "Add <name>" (aria) and "Learn more"; installed ones show "Added" (title "Already installed"); search with no hit: "Try another word, or pick All." |
 | 3 | Add one | "Add <name>" | Form "Add <name>": field "Name" and the variables it needs (secret values go to the keychain); buttons Add and Cancel |
-| 4 | Custom server | "Custom connector - Any MCP server: Add a server by the command that starts it or the URL it serves on." | Form: "Name" (my-server), "Type" (Local command: "A process speaking MCP on stdin/stdout"; Remote URL: "A streamable-HTTP MCP endpoint"); for command: "Command" (npx), "Arguments" (one per line, e.g. -y / @scope/server), "Environment" (KEY=value lines), "Secret variables" (rows: "Variable name" API_TOKEN, "Value of <name>", "Remove <name>"); for URL: "URL" (https://example.com/mcp), "Bearer token", "Headers"; both: "Tools that run without asking", "Timeout (seconds)" |
+| 4 | Custom server | "Custom connector - Any MCP server: Add a server by the command that starts it or the URL it serves on." | Form: "Name" (my-server), "Type" (Local command: "A process speaking MCP on stdin/stdout"; Remote URL: "A streamable-HTTP MCP endpoint"); for command: "Command" (npx), "Arguments" (one per line, e.g. -y / @scope/server), "Environment" (KEY=value lines), "Secret variables" (rows: "Variable name" API_TOKEN, "Value of <name>", "Remove <name>"); for URL: "URL" (<https://example.com/mcp>), "Bearer token", "Headers"; both: "Tools that run without asking", "Timeout (seconds)" |
 | 5 | Test | Row menu "More for <server>" -> "Test connection" | Status Connected with the tool list under "Tools", or Error with the message; "Needs sign-in" shows the Sign in action |
 | 6 | Sign in | Menu -> "Sign in" | "Finish signing in in your browser. If it did not open, use this address:" with "Open again", "Copy address", "Cancel"; on success the status updates |
 | 7 | Toggle | Switch "<server> enabled" | Off: badge "Off"; agents lose its tools in new sessions ("New sessions use these servers; running sessions keep the ones they started with.") |
@@ -21,6 +21,7 @@ Steps
 | 11 | Trusted projects and extensions settings | Settings -> Connectors rows below the buttons | Rows from the table below |
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `mcp.trusted_projects` | Trusted MCP projects | list, one per line | Project folders whose .mcp.json servers may start. | user only |
@@ -30,6 +31,7 @@ Settings in this journey
 | `extensions.eager` | Always-loaded extensions | list, one per line | Skills and plugins, by name, loaded up front even when extensions load on use. | user only |
 
 Success criteria
+
 - Server persists after restart in `mcp.servers.<name>`; secrets are in the keychain, absent from config and UI; a new session lists the server's tools; removing it removes them.
 
 Edge and error branches
@@ -51,7 +53,9 @@ Accessibility per step
 | 7 | Switch named "<server> enabled" | state read | n/a | stays |
 
 Variants
+
 - Window at 560px: tabs stay reachable; light/dark; Interface scale 150%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

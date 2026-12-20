@@ -20,6 +20,7 @@ Steps
 | 10 | Telemetry and Resources | Panels Telemetry / Resources | Models in use with live tokens/s; "No models in use" empty state |
 
 Success criteria
+
 - Numbers in the drawer equal the Usage panel's session totals (MOD-07/POL-03); a kept knowledge agent persists after reload with its questions.
 
 Edge and error branches
@@ -37,7 +38,9 @@ Accessibility per step
 | 7 | Chart has a text alternative (the table below it, aria summary) | Summary line read with buffer and unallocated tokens | chart categories distinguishable by label, not hue only | drawer first control; Close button |
 
 Variants
+
 - Drawer in narrow width; light/dark; forced colours for the chart.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

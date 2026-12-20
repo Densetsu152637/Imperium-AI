@@ -15,6 +15,7 @@ Steps
 | 5 | Agent-installed items start off | Settings -> Mods / Connectors | Agent-installed mods and skills are opt-in until you approve (see EXT-02, EXT-03) |
 
 Success criteria
+
 - Undo reverts exactly the recorded change; after reload "undone" persists; the CLI and app lists agree.
 
 Edge and error branches
@@ -29,7 +30,9 @@ Accessibility per step
 | 2-3 | Undo buttons named with the change (check accessible name includes the item) | read | "undone" text not colour only | after Undo focus moves to the row or next |
 
 Variants
+
 - 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

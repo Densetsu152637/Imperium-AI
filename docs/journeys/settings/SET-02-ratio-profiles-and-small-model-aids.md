@@ -15,6 +15,7 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `ratio.enabled` off: the New session profile picker is inert (PRF-01 step 6).
 - `harness.select` is edited by the special "Default profile" row (PRF-01 step 4), not a plain field.
 - `harness.dereference`, `harness.state`, `harness.hints`, `harness.clarify`, `harness.tool_loading`, `harness.task_scope` (each auto, on or off): with "on" the session shows the aid (rewritten message, state block, clarifying question, tool-search, scoped context); with "off" it never does; "auto" depends on the model size.
@@ -22,6 +23,7 @@ Effects to confirm
 - `harness.result_spill`, `harness.clear_stale_results`, `harness.parallel_reads`, `harness.adaptive_effort`: confirm via the tool log (large results saved to a file, stale results cleared first, read-only calls run in parallel, effort lowered on easy turns).
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `harness.dereference` | Rewrite messages | select | auto, on, off | user only |
@@ -50,6 +52,7 @@ Settings in this journey
 | `harness.select` | Default profile | select (special row: Native plus profiles that can run a session) | The Ratio profile new sessions start on: native (Imperium's own agent loop, also when empty), a profile such as emperor or consul, a package name, or the absolute path of a .ratio file. The new-session picker starts on it, and a pick there is for that session only. Needs Ratio profiles on; only your own settings set it, never an environment's or an agent's. New sessions use a change at once. | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -66,7 +69,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

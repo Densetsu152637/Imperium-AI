@@ -21,6 +21,7 @@ Settings covered here (app settings)
 `soundOnApproval`, `soundOnFinish`, `titleBadge`, `notifyOnlyInBackground`, `notifyApproval`, `notifyFinished`, `notifyFailed`, `notifyBudget`, `notifyDownload`, `notifyUpdate`, `notifyInitiative`.
 
 Success criteria
+
 - Each switch changes only its own notification type; do-not-disturb of the OS still applies; settings persist.
 
 Edge and error branches
@@ -38,7 +39,9 @@ Accessibility per step
 | 4 | The title dot and badge are not the only cue for a screen reader: approvals also announce in the live conversation | read | n/a | n/a |
 
 Variants
+
 - Windows/macOS/Linux notification styles; 560px for the page; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

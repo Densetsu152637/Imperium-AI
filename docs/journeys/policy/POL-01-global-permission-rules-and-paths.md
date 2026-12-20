@@ -14,12 +14,13 @@ Steps
 | 4 | Type a path | "Path to grant" (placeholder "~/.cargo or an absolute path") + select "Access for the new path" (Read-only / Read and write) + add | Row appears; duplicates (same path ignoring case and slashes) are not added twice |
 | 5 | Change a grant | Select "Access to <path>" -> Read and write | Row updated |
 | 6 | Remove a grant | "Remove <path>" (title "Remove this grant (the folder itself is untouched)") | Row gone |
-| 7 | Add a rule | Rules -> add row: "Action" Allow/Ask/Deny, "Tool" (run_command, write_file, edit_file, read_file, list_dir, web_fetch, * or any name like mcp__github__*), "Pattern" (placeholder by tool) | Row; help text "Deny wins over ask, and ask over allow; a rule of an environment overrides a global rule" |
+| 7 | Add a rule | Rules -> add row: "Action" Allow/Ask/Deny, "Tool" (run_command, write_file, edit_file, read_file, list_dir, web_fetch, *or any name like mcp__github__*), "Pattern" (placeholder by tool) | Row; help text "Deny wins over ask, and ask over allow; a rule of an environment overrides a global rule" |
 | 8 | Save | Click Save | Notice "Saved. Rules apply to running sessions from their next tool call; paths apply to sessions started from now on."; Revert and Save disable |
 | 9 | Prove a rule | In an open session ask the agent to run a command matching an allow rule, then one matching a deny rule | Allow runs without a prompt; deny is refused with the rule named |
 | 10 | Revert | Edit then click Revert | Draft returns to the saved set |
 
 Success criteria
+
 - After reload the rules and grants persist; `imperium permissions` lists the same; the prove-it step behaves as set.
 
 Edge and error branches
@@ -39,7 +40,9 @@ Accessibility per step
 | 8 | Save/Revert reachable | Notice read as status | ok notice 4.5:1 | stays |
 
 Variants
+
 - 560px: rule rows wrap; light/dark; forced colours.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

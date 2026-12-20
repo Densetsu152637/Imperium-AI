@@ -27,6 +27,7 @@ Settings in this journey
 | `daemon.socket` | Local socket | toggle | Also listen on a local socket only your user can open (a Unix domain socket, or a Windows named pipe), speaking the same protocol with the same token, which the imperium command needs for evaluation runs and the desktop app for plugin approvals, and which an SSH forward can reach. On by default. | user only |
 
 Success criteria
+
 - State shown matches `imperium daemon status`; changes persist; stopping never loses a running turn silently (sessions pause or the app warns).
 
 Edge and error branches
@@ -43,7 +44,9 @@ Accessibility per step
 | 6 | Log is a scrollable region reachable by Tab | labelled "Log" | code 4.5:1 | n/a |
 
 Variants
+
 - 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

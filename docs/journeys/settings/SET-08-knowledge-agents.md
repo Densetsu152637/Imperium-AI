@@ -15,11 +15,13 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `knowledge.enabled` off: "Keep as knowledge..." disappears and the tools are not offered to the agent.
 - `knowledge.max_per_session`, `parallel_answers`, `answer_max_steps`, `max_questions_per_turn`, `answer_reserve`, `stale_threshold`, `default_timeout_s`: change and exercise via SES-10; a changed value applies to new sessions, not running ones.
 - `routing.knowledge_model`: the model such agents prefer (shown here though it is a routing key).
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `routing.knowledge_model` | Knowledge agent model | text | The model subagents meant to be kept as knowledge agents prefer, as a model table id or <endpoint>:<model>. Empty prefers Emperor when it is installed. A model that is turned off, missing or not in the model table falls back to normal routing, with a note. | user only |
@@ -33,6 +35,7 @@ Settings in this journey
 | `knowledge.default_timeout_s` | Question timeout (seconds) | number | How long a question waits for its answer unless the call asks for another time (at most 600). The wait pauses while the session is stopped. | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -49,7 +52,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

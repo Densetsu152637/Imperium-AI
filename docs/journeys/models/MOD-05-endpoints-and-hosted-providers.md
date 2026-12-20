@@ -23,6 +23,7 @@ Settings covered here (app settings)
 `modelMarks` (favourites and hidden models, by spec).
 
 Success criteria
+
 - The endpoint's key is in the OS keychain and never appears in the UI or config file; rows persist after restart; sessions on the model complete.
 
 Edge and error branches
@@ -42,7 +43,9 @@ Accessibility per step
 | 8 | List navigable by arrows/Tab; filter labelled | "Data policy of <id>" read | warning badge 4.5:1 | filter autofocus |
 
 Variants
+
 - Table at 560px: horizontal scroll or card layout (record); light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Gap G-2 recorded (no in-app removal of an endpoint).

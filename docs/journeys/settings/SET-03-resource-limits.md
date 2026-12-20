@@ -15,6 +15,7 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `limits.mode` enforce: a command over `limits.commands.memory_mb` is killed with a message naming the limit; warn: only a notice; off: nothing.
 - `limits.commands.processes` and `cpu_percent`: a fork bomb stops at the cap; CPU is throttled to the percentage.
 - The same three for `limits.mcp.*`, `limits.hooks.*`, `limits.browser.*`, `limits.internal.*` (check the Resources panel, MOD-07).
@@ -23,6 +24,7 @@ Effects to confirm
 - `limits.watchdog.enabled` and `limits.watchdog.reserve_mb`: with free memory under the reserve the daemon pauses new work and says why.
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `limits.mode` | Resource caps | select | enforce, warn, off | user only |
@@ -51,6 +53,7 @@ Settings in this journey
 | `limits.watchdog.reserve_mb` | Watchdog reserve (MiB) | text | Free memory the watchdog keeps: auto (8% of RAM, at least 2 GiB) or a number of MiB. | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -67,7 +70,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

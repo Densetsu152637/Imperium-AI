@@ -18,6 +18,7 @@ Steps
 | 8 | Prove | Start a session with the New session switch on | A worktree appears at the resolved path (WT-02 shows it) |
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `sessions.worktree_dir` | Worktree folder | text (typed path, no picker) | Deprecated: use worktrees.location. Where sessions started in a git worktree put it, as <folder>/<repo>/<branch>; an absolute folder without { or }. Only the user changes it, as with worktrees.*. Empty: inside the repository, in .worktrees/<branch> (excluded from git). While worktrees.location is in-repo, a folder set here still applies, as worktrees.location = custom with this layout; with any other worktrees.location it has no effect and the config warnings say so. Settings → Worktrees moves it there (Move to Worktrees settings, which rewrites only your config.toml); the settings window no longer shows it. | user only |
@@ -32,6 +33,7 @@ Settings in this journey
 | `worktrees.max_disk_gb` | Most worktree disk (GB) | number | Most disk the worktrees the daemon made may take per repository, in gigabytes; a new one is refused above it. | user only |
 
 Success criteria
+
 - The first new worktree lands at the displayed location with the prefix; cleanup follows the setting; settings persist after restart.
 
 Edge and error branches
@@ -48,7 +50,9 @@ Accessibility per step
 | 1-7 | Settings row protocol (README SRP) | as SRP; the notice announced as status | warn notice 4.5:1 | stays on the changed row |
 
 Variants
+
 - As SRP.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

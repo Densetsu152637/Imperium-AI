@@ -18,6 +18,7 @@ Steps
 | 8 | Restart notice | After a change that needs it | Warn notice "Restart imperium-core to apply daemon settings." with "Restart now" |
 
 Success criteria
+
 - Setting values persist after restart (source badge empty, "reset" link present); new sessions behave per the chosen defaults; the effective mode appears in the session footer.
 
 Edge and error branches
@@ -29,6 +30,7 @@ Edge and error branches
 | any | Browser preview | Save fails: S-01 |
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `permissions.mode` | Permission mode | select | ask, default, auto, accept_edits, plan, full | user only |
@@ -46,7 +48,9 @@ Accessibility per step
 | 2-7 | Rows follow the Settings row protocol (README SRP) | Each control named by its row label | as SRP | as SRP |
 
 Variants
+
 - As SRP (README): 560px, light/dark, 200% scale.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

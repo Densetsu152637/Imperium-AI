@@ -15,10 +15,12 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `pets.enabled` off: the Nursery shows nothing.
 - `pets.pet`: the default pet (environments can override in ENV-01 "Pet"); `pets.folders`: extra folders scanned for pets; `pets.sleep_after_minutes`: the pet sleeps after idle; `pets.fidget`: idle animations on/off (also off under Reduce motion, check).
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `pets.enabled` | Pets | toggle | Show a desktop pet. | user or agent |
@@ -28,6 +30,7 @@ Settings in this journey
 | `pets.fidget` | Pet fidgets | toggle | Idle fidget animations. | user or agent |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -44,7 +47,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

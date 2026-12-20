@@ -15,12 +15,14 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `runtime.llamacpp.backend`/`custom_path`/`find_existing`/`auto_install`/`update_external`/`check_updates`/`prefer_user_build`: see MOD-03 for the card they drive; change here and re-check the card.
 - `runtime.llamacpp.context`, `parallel`, `cache_type`, `idle_unload_s`, `gpu_rebalance`, `ram_headroom_mb`, `extra_args`: change, restart the daemon, load a model (MOD-02 Test) and read the effective values in the model configuration dialog (MOD-04) and `imperium models config`.
 - `runtime.vllm.*`: `command`, `version`, `docker_image`, `wsl_distro`, `max_gpu_memory_utilization`, `extra_args` take effect at the next `imperium runtime vllm setup` or serve.
 - `runtime.ncm.*`: `custom_path` is set with `imperium runtime ncm use <path>`, `device`, `context`, `extra_args`.
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `runtime.llamacpp.backend` | llama.cpp backend | select | auto, cpu, vulkan, cuda12, cuda13, rocm, metal | user only |
@@ -49,6 +51,7 @@ Settings in this journey
 | `runtime.ncm.extra_args` | Extra ncm-server arguments | list, one per line | Arguments added to every ncm-server. --host and --port are refused: it always listens on 127.0.0.1. | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -65,7 +68,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

@@ -21,6 +21,7 @@ Settings covered here (app settings)
 `sendKey`, `renderMarkdown`, `wrapCode`, `autoScroll`, `pushToTalkKey` (also SES-03).
 
 Success criteria
+
 - Each toggle changes the live view within one frame, with no reload; reset returns the default; values persist after restart.
 
 Edge and error branches
@@ -38,8 +39,10 @@ Accessibility per step
 | 3 | Raw mode remains readable by a screen reader | n/a | code in raw mode 4.5:1 | n/a |
 
 Variants
+
 - Light/dark; Message text 50% and 300%; Code text 50% and 300%; Line length 50 and 200 ch; Message font sans, serif, monospace (SHL-01 owns those rows, check them together here once).
 - Width 560.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

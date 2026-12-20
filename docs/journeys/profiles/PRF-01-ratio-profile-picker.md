@@ -18,6 +18,7 @@ Steps
 | 8 | Keyboard pick | Focus Profile, arrows, Enter | Same as mouse; still shown after reopening the session |
 
 Success criteria
+
 - The session runs the picked profile; the default setting is unchanged by a per-session pick; the choice shows after reload; the Agents pane rows persist.
 
 Edge and error branches
@@ -34,8 +35,10 @@ Accessibility per step
 | 6 | "Open Settings" button reachable after the inert select | The note is linked by aria-describedby | note text 4.5:1 | stays near the select |
 
 Variants
+
 - Dark and light screenshots of each picker state are written by `apps/desktop/e2e/profiles.spec.ts` to `test-results/profile-picker/`.
 - Width 560.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; the e2e J20 covers the pick-by-keyboard path.

@@ -24,6 +24,7 @@ Settings covered here (app settings)
 `shortcuts` (the per-action override map).
 
 Success criteria
+
 - No two actions share a chord; bindings persist; the palette and tooltips (Stop button, panel menus) display current chords.
 
 Edge and error branches
@@ -42,7 +43,9 @@ Accessibility per step
 | 5-6 | The prompt and error are announced (role=status on the status cell) | "Press the new keys..." then the message | Kbd chips 4.5:1 | stays on the Change button |
 
 Variants
+
 - macOS (Cmd, symbols); Linux/Windows; 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

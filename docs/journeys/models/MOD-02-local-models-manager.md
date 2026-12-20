@@ -21,6 +21,7 @@ Steps
 | 11 | Remove | "Remove <name>" (tooltip "Delete the downloaded files") | Confirm group "Confirm removing <name>": question text, "Delete files", "Cancel" |
 
 Success criteria
+
 - Switch states, folders and the default persist after restart; removed files are gone from disk; unloaded models free VRAM/RAM.
 
 Edge and error branches
@@ -41,7 +42,9 @@ Accessibility per step
 | 11 | Confirm group focus trap not needed; Esc cancels | group named "Confirm removing <name>" | danger button 4.5:1 | initial focus on Cancel (verify) |
 
 Variants
+
 - Table at 560px scrolls horizontally inside a labelled scroll container (check keyboard reachability); light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

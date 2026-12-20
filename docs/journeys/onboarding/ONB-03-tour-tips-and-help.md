@@ -21,6 +21,7 @@ Settings covered here (app settings)
 `tour` (how the tour last ended) and `tipsSeen` (the tips already shown).
 
 Success criteria
+
 - Tour not shown again at next launch after finishing or skipping; each tip appears once (`tipsSeen` persists) and does not return after reload.
 - Settings -> Data and storage "Reset app settings" keeps `tour` and `tipsSeen` (they are excluded from reset).
 
@@ -37,7 +38,9 @@ Accessibility per step
 | 5 | Esc dismisses; Tab reaches the dismiss button | Tip announced as a status, not stealing focus | Tip text 4.5:1 | Focus unchanged |
 
 Variants
+
 - Viewports 1440x900 and 560x800. Light/dark. Reduced motion: no animated spotlight transition (check `reduceMotion`). Text scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

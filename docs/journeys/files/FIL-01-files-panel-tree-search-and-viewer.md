@@ -24,6 +24,7 @@ Steps
 | 14 | Comment on a selection | Select text in the viewer or in a Markdown preview | "Comment on selection" popover (textarea "Comment", placeholder "Comment on this..."); saving adds a comment above the session composer (SES-02 step 9) |
 
 Success criteria
+
 - Every file kind is shown or explained; keyboard-only flow tree -> viewer -> tree works; the open file and expanded folders survive a panel move or reload of the window (record what is restored).
 
 Edge and error branches
@@ -47,7 +48,9 @@ Accessibility per step
 | 11-12 | States are empty-state blocks with titles | title and body read | icon decorative | n/a |
 
 Variants
+
 - Panel docked, detached and in a narrow sheet (560px); light/dark and forced colours (syntax colours may be lost: text must stay legible); code text 50%-300%; wrap code on and off; e2e `files.spec.ts`, `comments.spec.ts`, `markdown.spec.ts` cover parts of this.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (the critic found the Files panel had none).

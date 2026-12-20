@@ -21,6 +21,7 @@ Steps
 | 11 | Zoom | Browser zoom 400% at 1280 wide | Reflows at the narrow layout |
 
 Success criteria
+
 - No keyboard trap; every interactive control has an accessible name; automated axe run reports no new serious or critical violations beyond the listed known ones (`KNOWN_VIOLATIONS` in `e2e/a11y.ts`).
 
 Edge and error branches
@@ -37,7 +38,9 @@ Accessibility per step
 | all | This journey is the accessibility check itself: record per step the keys used, the announcement heard, contrast measured (4.5:1 text, 3:1 UI) and where focus went | | | |
 
 Variants
+
 - Dark, light, forced colours, reduced transparency; 560px and 1440px; Chromium and WebKit (e2e runs both).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

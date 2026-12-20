@@ -15,10 +15,12 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `hardware.vram_mb` and `hardware.ram_mb`: set smaller values; the Resources panel and every fit estimate (MOD-01, MOD-04) use them.
 - `gpu.enabled`, `gpu.backend` (afterburner), `gpu.afterburner_path`, `gpu.compute_profile`, `gpu.restore_profile`, `gpu.max_clock_mhz`: with it on, loading a model switches the GPU to the compute profile and restores yours afterwards; the clock warning appears above the limit.
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `hardware.vram_mb` | VRAM override (MB) | number | Overrides the probed GPU memory; empty uses the probe. | user only |
@@ -31,6 +33,7 @@ Settings in this journey
 | `gpu.max_clock_mhz` | Clock warning (MHz) | number | Warn when the GPU's graphics clock is above this as a job starts. Empty never warns. | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -47,7 +50,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

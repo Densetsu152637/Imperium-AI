@@ -17,6 +17,7 @@ Steps
 | 7 | Disconnect | Stop the other daemon | Banner returns; messages cannot send; reconnect restores |
 
 Success criteria
+
 - The interface shows the remote daemon's state; the saved connection is reused after reload; remote runtime sessions execute on the remote host (verify `hostname` in a tool call).
 
 Edge and error branches
@@ -33,7 +34,9 @@ Accessibility per step
 | 1-2 | Fields labelled "Daemon URL", "Token"; Enter connects | banner is an alert | warn text 4.5:1 | first field focused (verify) |
 
 Variants
+
 - 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

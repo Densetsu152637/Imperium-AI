@@ -25,6 +25,7 @@ Settings covered here (app settings / local layout documents)
 Panel visibility, layout and detached windows are stored in the layout document (not in `AppSettings`); `restoreSession` is exercised in SHL-06.
 
 Success criteria
+
 - Layout persists after restart per project; detached windows reopen where they were; a repo layout never runs code and is ignored with a visible reason when invalid.
 
 Edge and error branches
@@ -43,7 +44,9 @@ Accessibility per step
 | 12 | Sheet is a dialog with a focus trap | "Close <label>" button | sheet scrim contrast | returns to the opener |
 
 Variants
+
 - 1440x900, 1024x700, 560x800; light/dark; reduced motion (no sliding sheets).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

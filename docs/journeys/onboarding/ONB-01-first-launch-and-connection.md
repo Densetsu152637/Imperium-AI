@@ -18,6 +18,7 @@ Settings covered here (app settings)
 `restoreSession` ("Reopen where you left off", also SHL-06) and `autoStartDaemon` (also SHL-07).
 
 Success criteria
+
 - Main window connected to one daemon; Settings -> Daemon shows it running; About shows `v<version> - <channel>` and `<daemon version> - protocol x.y`.
 - After reload/relaunch the layout, chosen environment and settings persist (they live in the app settings document shown under Settings -> Data and storage).
 
@@ -38,8 +39,10 @@ Accessibility per step
 | 3 | Ctrl+, opens Settings; search box autofocused | Dialog labelled "Settings" | Row text 4.5:1 | Focus in "Search settings" |
 
 Variants
+
 - Viewports: 1440x900 (wide), 1024x700, 560x800 (narrow: panels become sheets, check the titlebar overflow "More panels").
 - Themes: System/Light/Dark first-launch default follows the OS; reduced transparency; text scale 200% via Interface scale.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created from the code as of origin/experimental 89f6d003e; not yet walked.

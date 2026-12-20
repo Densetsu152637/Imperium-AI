@@ -23,6 +23,7 @@ Steps
 | 13 | Uninstall | "Uninstall <plugin>" -> confirm "Uninstall"/"Cancel" | Removed; undo toast "Undo" within the window; secrets removed on request |
 
 Success criteria
+
 - Approved plugins load in new sessions only; the trust list matches the files; withheld plugins never load; uninstall removes files and (optionally) secrets.
 
 Edge and error branches
@@ -41,7 +42,9 @@ Accessibility per step
 | 13 | Confirm buttons labelled | read | danger 4.5:1 | initial focus Cancel (verify) |
 
 Variants
+
 - 560px; light/dark; Interface scale 200% (trust lists must not clip).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

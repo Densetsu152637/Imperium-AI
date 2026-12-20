@@ -19,6 +19,7 @@ Steps
 | 9 | Cancel | Press Esc while recording | Recording discarded; status strip disappears |
 
 Success criteria
+
 - Sent message lists exactly the attachments that were ready; failed chips never send.
 - Dictated text is inserted at the box and is editable; nothing is sent automatically.
 
@@ -39,8 +40,10 @@ Accessibility per step
 | 7-9 | Key hold needs no mouse; mic button toggles on Enter/Space | Recording strip is a `status` region; mic exposes `aria-pressed` | recording dot is not the only signal (text too) | focus stays in the box |
 
 Variants
+
 - Width 560: chips wrap. Light/dark. Reduced motion: no pulsing dot (check).
 - Push-to-talk options: Ctrl+Space, Alt+Space, Ctrl+Shift+Space, F8, Off.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

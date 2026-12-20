@@ -17,6 +17,7 @@ Steps
 | 7 | Regain it | Start the daemon, or Retry | Banner clears; sessions list returns; pending toasts remain until dismissed; a message typed meanwhile is still in the box |
 
 Success criteria
+
 - No failure is only a console message; no toast disappears before it can be read; the stack never hides the send button; offline is explained in one place and recovers without a reload.
 
 Edge and error branches
@@ -34,7 +35,9 @@ Accessibility per step
 | 6 | Retry reachable | banner announced | warn banner 4.5:1 | stays |
 
 Variants
+
 - 560 and 1440; light/dark; forced colours (toast boundary visible).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (surface-completeness pass).

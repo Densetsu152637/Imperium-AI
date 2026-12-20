@@ -28,6 +28,7 @@ Settings covered here
 | `workspaces.root` | Working folders | text + button to pick a folder (moves the working folders) | The folder that holds a working folder for every environment: its Memory.md and a scratch folder per session (deleted when the session is archived). Changing it moves what is there. Empty: <data>/workspaces. | user only |
 
 Success criteria
+
 - Search finds every setting by label; reset returns defaults; after restart with "Reopen where you left off" on the last environment and session are selected.
 
 Edge and error branches
@@ -45,7 +46,9 @@ Accessibility per step
 | 3 | Results are the same rows; empty state is a status | read | n/a | stays in search |
 
 Variants
+
 - Dialog at 560px (nav stacks); light/dark; 200% scale.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

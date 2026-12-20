@@ -19,12 +19,14 @@ Steps
 | 9 | Refuse risky values | Set a non-loopback `phone.bind` with the network switch off | Save refuses with the daemon message (loopback only unless allowed) |
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `phone.bind` | Phone listener address | text | Address and port to serve paired phones on, such as 127.0.0.1:7681; empty is off. Only loopback addresses are accepted unless the next setting allows more: reach it from a phone through an encrypting proxy such as tailscale serve. | user only |
 | `phone.allow_lan` | Allow the phone listener on the network | toggle | Lets the phone address be one that other computers can reach, and makes the listener serve HTTPS with a self-signed certificate. Risky on a shared network: the phone must accept the certificate warning, so compare the fingerprint imperium phone pair prints before you do. | user only |
 
 Success criteria
+
 - A paired phone can approve and decline but not read files or run terminals (scoped); revocation is immediate; after daemon restart paired devices persist.
 
 Edge and error branches
@@ -42,7 +44,9 @@ Accessibility per step
 | 5 | The phone page is a separate client; its own a11y is out of this desktop walk (record a pointer) | n/a | n/a | n/a |
 
 Variants
+
 - 560px for the Settings page; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Gap G-3 recorded (no pairing or device list in the desktop UI).

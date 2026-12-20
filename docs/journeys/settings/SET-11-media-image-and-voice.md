@@ -15,11 +15,13 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `media.image.*`: an agent asked for an image calls the image tool via the chosen backend; wrong endpoint gives a tool error naming the setting.
 - `voice.transcription` hosted/local: SES-03 steps 7-9 transcribe via the chosen path.
 - `voice.local.*`: binary, model (or download with `voice.local.download`, repository and file), GPU auto/off, threads, language, idle stop, start timeout, ffmpeg convert, extra args: change and dictate; the whisper process starts and stops as configured.
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `media.image.backend` | Image backend | select | openai, comfyui | user or agent |
@@ -42,6 +44,7 @@ Settings in this journey
 | `voice.local.extra_args` | Whisper extra arguments | list, one per line | Extra command-line arguments for whisper-server. | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -58,7 +61,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

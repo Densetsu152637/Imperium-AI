@@ -21,6 +21,7 @@ Steps
 | 11 | Copy and branch | Hover or focus a message | Actions such as "Branch from here" appear (SES-08); text is selectable for comments (SES-02 step 9) |
 
 Success criteria
+
 - Collapsed by default so a long turn stays scannable; every state (running, ok, failed) is visible by text or icon name, not colour only; reload shows the same entries.
 
 Edge and error branches
@@ -39,7 +40,9 @@ Accessibility per step
 | 8 | Failure entry in the polite log | read once | danger text 4.5:1 | n/a |
 
 Variants
+
 - Message text 50%-300%; code text and wrap on/off (SES-11); width 560; light/dark; reduced motion (no pulse).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (surface-completeness pass).

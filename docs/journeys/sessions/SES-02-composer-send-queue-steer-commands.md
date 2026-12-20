@@ -20,6 +20,7 @@ Steps
 | 10 | Jump to latest | Scroll up during output | "Jump to latest" button (title "Jump to latest and follow new output") appears; click returns and re-follows |
 
 Success criteria
+
 - Queued messages run in order after the turn; steered ones appear inside the turn; nothing typed is lost on a failed send (draft and chips restored).
 - Slash/mention pickers close on Esc and never swallow a plain Enter when no option is highlighted.
 
@@ -41,8 +42,10 @@ Accessibility per step
 | 4 | Steer button reachable by Tab | Name announced as above | icon 3:1 | stays on row |
 
 Variants
+
 - Width 560 and 1440; Message text 50%-300%; Line length 50-200ch; Message font Serif/Mono.
 - Light/dark; reduced motion (no smooth scroll).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

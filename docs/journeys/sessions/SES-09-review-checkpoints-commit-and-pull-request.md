@@ -15,10 +15,11 @@ Steps
 | 5 | Commit | Footer: select "Repository to commit in", field "Commit message" (prefilled from the session title), Commit | Confirm group "Confirm" ("Commit ...?" ); after confirming the changes leave the list |
 | 6 | Open a pull request | "Open pull request" | Confirm "Push the branch and open a pull request?"; Cancel keeps; a PR card appears in the session when done; if `gh` is unavailable the panel shows "Commands to open the pull request" to run yourself |
 | 7 | PR card | In the session header area | Card "Pull request": title, status, "Failing checks", "Open on GitHub in your browser" (opens the system browser, see LinkDialog), merge method select ("Merge method"), auto-fix and auto-merge toggles with their reasons |
-| 8 | Bind an existing PR | "Bind a pull request" -> field "Pull request address" (placeholder https://github.com/owner/repo/pull/12) -> Bind | Card shows that PR; wrong repo gives "It must be a pull request in this session's repository." |
+| 8 | Bind an existing PR | "Bind a pull request" -> field "Pull request address" (placeholder <https://github.com/owner/repo/pull/12>) -> Bind | Card shows that PR; wrong repo gives "It must be a pull request in this session's repository." |
 | 9 | Untrusted comment notice | When PR comment text was handled | Notice "Untrusted comment text was handled" with "Got it" |
 
 Success criteria
+
 - Working tree matches the accept/reject choices; commit exists in the chosen repo; PR card reflects status; after reload the card and review state persist.
 
 Edge and error branches
@@ -41,7 +42,9 @@ Accessibility per step
 | 7 | Status uses text not colour only | "Status" list; "Failing checks" list | status chips 4.5:1 | n/a |
 
 Variants
+
 - Review panel narrow (sheet) at 560px; light/dark; forced colours (diff stays legible).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

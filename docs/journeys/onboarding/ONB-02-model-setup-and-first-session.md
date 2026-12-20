@@ -12,12 +12,13 @@ Steps
 | 2 | Understand what is missing | Read the view | Card "Set up a model": "Sessions need a model. Use models you already have, download one, or connect an API." with three actions: "Add folder", "Download", "Connect". The house-model card "Imperium's own models" may show above it (see ONB-02 edge) |
 | 3a | Use my own models | Click "Add folder" | A native folder picker opens (browser preview: a text prompt for an absolute path). Choose the models folder. The model lists refresh; the card disappears once a local model is usable; Model select shows the models |
 | 3b | Download one | Click "Download" | The model dialog opens on Local models with the Hugging Face form (see MOD-01) |
-| 3c | Connect an API | Click "Connect" | Form "Connect an API endpoint": Name (placeholder openrouter), Base URL (https://openrouter.ai/api/v1), API key ("kept in the system keychain"), Model (optional, openai/gpt-4.1-mini). Note "With a model, it becomes the default for new sessions." Fill and submit |
+| 3c | Connect an API | Click "Connect" | Form "Connect an API endpoint": Name (placeholder openrouter), Base URL (<https://openrouter.ai/api/v1>), API key ("kept in the system keychain"), Model (optional, openai/gpt-4.1-mini). Note "With a model, it becomes the default for new sessions." Fill and submit |
 | 4 | Pick the model | Open the Model select | The new model is listed (favourites first); choose it (or it is already the default) |
 | 5 | Send the first message | Type "Say hello" in "First message", press Enter (or click "Start session") | The session opens in the Session panel; the user message shows; status badge changes Working then Idle; an assistant reply streams in |
 | 6 | Check persistence | Reload/restart the app | The session is in the Sessions list; the default model persists (Settings -> Models "Default model") |
 
 Success criteria
+
 - A session exists with the chosen model shown in its footer model select; one assistant reply is visible; the endpoint key is not shown anywhere in plain text afterward.
 - After restart: session listed, model set, "Set up a model" card gone.
 
@@ -39,8 +40,10 @@ Accessibility per step
 | 4 | Model select opens with Enter/Space, arrows choose, Esc closes | "Model" combobox, selected value | Dropdown items 4.5:1 | Returns to the select |
 
 Variants
+
 - Narrow (560x800): footer selects wrap; setup card stacks.
 - Dark/light; reduced transparency; Interface scale 150%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

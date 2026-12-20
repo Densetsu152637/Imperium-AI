@@ -21,6 +21,7 @@ Steps
 | 11 | Prove | In a session ask the agent to search the web and fetch a page | A cited answer; tool calls show provider and URL |
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `web.enabled` | Web tools | toggle | Offer web_fetch (and web_search with a provider) to agents. | user only |
@@ -45,6 +46,7 @@ Settings in this journey
 | `web.download_max_mb` | Largest download (MB) | number | The largest file browser_download saves; 0 turns downloads off. Browsers never download on their own. | user only |
 
 Success criteria
+
 - Each setting persists (source badge empty, "reset" available); agents obey on new sessions; no key appears in config or UI.
 
 Edge and error branches
@@ -61,7 +63,9 @@ Accessibility per step
 | 1-10 | Settings row protocol (README SRP) | as SRP | as SRP | as SRP |
 
 Variants
+
 - As SRP: 560px, light/dark, 200% scale.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

@@ -15,12 +15,14 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `workflow.enabled` off: sessions start without manifests.
 - `workflow.packs`: add a folder (one per line); the pack appears for sessions (`imperium pack list`).
 - `workflow.default_pack`: the pack new sessions use.
 - `workflow.enforce` (required-before-action, warn, off): an agent writing a file before loading a required instruction is blocked, warned, or allowed.
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `workflow.enabled` | Workflow packs | toggle | Serve workflow packs and project instruction files to agents. | user only |
@@ -29,6 +31,7 @@ Settings in this journey
 | `workflow.enforce` | Enforce workflow | select | required-before-action, warn, off | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -45,7 +48,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

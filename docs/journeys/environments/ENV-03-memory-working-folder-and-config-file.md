@@ -16,6 +16,7 @@ Steps
 | 6 | Agent writes memory | In a session ask the agent to remember something (policy `memory.write.environment`) | Memory.md gains the entry (or an approval asks first when the policy is "ask") |
 
 Success criteria
+
 - Memory.md content persists on disk and is read by new sessions; the Applied/Refused lists match what `imperium env config <env>` prints.
 
 Edge and error branches
@@ -33,7 +34,9 @@ Accessibility per step
 | 4 | Lists readable as lists | "Applied" and "Refused" lists named | refused entries marked by text not colour | n/a |
 
 Variants
+
 - 560px; light/dark; monospace rendering at 200% scale (no clipped lines).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

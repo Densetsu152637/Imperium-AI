@@ -15,6 +15,7 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `sessions.auto_archive_after_days` and `sessions.auto_archive_on_pr_close`: idle sessions move to Archived (SES-07); closing a PR archives its session.
 - `sessions.agent_state_keep` and `sessions.checkpoints`: how long state and checkpoints are kept; Review "Rewind" lists them (SES-09).
 - `resume.mode`, `resume.at_time`, `resume.retry_every_minutes`, `resume.max_wait_hours`: the default for new sessions of the "When usage runs out" policy (SES-06 step 6).
@@ -22,6 +23,7 @@ Effects to confirm
 - `terminal.enabled` and `terminal.shell`: whether terminal panes can open and which shell they run (the Terminal panel is not built yet in the desktop; record).
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `resume.mode` | When usage runs out | select | wait_for_reset, at_time, retry_every, stop | user only |
@@ -43,6 +45,7 @@ Settings in this journey
 | `sessions.attachment_max_mib` | Largest attachment (MiB) | number | The largest file that can be attached to a message. Files pasted or dropped from outside the session's folders are copied into its attachments folder; uploads from the app travel over the daemon connection, which takes about 12 MiB at most. | user or agent |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -59,7 +62,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

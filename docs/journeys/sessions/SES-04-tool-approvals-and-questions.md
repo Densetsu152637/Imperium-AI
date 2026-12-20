@@ -19,6 +19,7 @@ Steps
 | 9 | Nothing pending | Open the Approvals panel when idle | Empty state "Nothing to approve - Requests that need your yes or no appear here." |
 
 Success criteria
+
 - Each request is answered exactly once; later identical requests follow the rule chosen; no request stays unanswered after the turn completes.
 - After reload the answered requests show as answered in history; the rule from step 5 is still in Permissions.
 
@@ -40,8 +41,10 @@ Accessibility per step
 | 6 | Options are buttons (pressed state by colour: check it is also exposed as aria-pressed or similar) | "Questions from the agent" group | selected option distinct beyond colour | first question focused |
 
 Variants
+
 - Widths 560/1440; light/dark; forced colours (Allow vs Deny distinguishable by label and icon).
 - Reduced motion: no flashing attention state.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

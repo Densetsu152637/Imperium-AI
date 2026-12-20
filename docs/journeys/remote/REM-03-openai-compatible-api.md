@@ -20,6 +20,7 @@ Steps
 | 10 | Concurrency | `api.openai_compatible.max_concurrent` | No control in the pane (gap G-4); set it with `imperium config set api.openai_compatible.max_concurrent 2` and confirm a 3rd concurrent call gets 429 `rate_limit_exceeded` |
 
 Settings in this journey
+
 | Key | Row label in the UI | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `api.openai_compatible.enabled` | OpenAI-compatible API | toggle | Serve local models (and exposed hosted ones) to other tools; starts and stops at once | user only |
@@ -30,6 +31,7 @@ Settings in this journey
 | `api.openai_compatible.expose` | "Hosted models" section: one switch "Serve <name>" per hosted model-table row | switches | Hosted models other tools may use, spending your keys | user only |
 
 Success criteria
+
 - Calls with the token succeed and appear in Usage under source "api"; without the token they fail 401; after restart the API state, port and exposure persist.
 
 Edge and error branches
@@ -47,7 +49,9 @@ Accessibility per step
 | 2-8 | Switches and buttons reachable; port field has aria "API port" | "Serve <name>" switches | warning text 4.5:1 | after Rotate dialog focus returns to the Rotate button |
 
 Variants
+
 - 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Gap G-4 recorded (no UI for `max_concurrent`).

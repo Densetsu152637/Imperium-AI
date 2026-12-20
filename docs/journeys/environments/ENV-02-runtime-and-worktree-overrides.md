@@ -20,6 +20,7 @@ Steps
 | 10 | Back to this machine | Runtime -> "This machine" ("Under the configured isolation tier") | Fields hide; the isolation tier from Settings -> Isolation applies |
 
 Success criteria
+
 - After Save and reload, the runtime fields persist; a session started in the environment runs its commands in the chosen runtime (check `uname`/hostname output in a tool call); Test shows success.
 
 Edge and error branches
@@ -38,7 +39,9 @@ Accessibility per step
 | 7 | Switch reachable | Name is the long label; hint read as description | n/a | n/a |
 
 Variants
+
 - 560px dialog; light/dark; Interface scale 150%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

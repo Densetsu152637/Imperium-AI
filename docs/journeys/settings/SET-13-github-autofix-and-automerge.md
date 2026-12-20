@@ -15,12 +15,14 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `github.autofix.enabled` plus `poll_s`, `responders`, `model`, `max_attempts_per_pr`: the PR card (SES-09) shows auto-fix state and a session starts on a failing check.
 - `github.autofix.push` ask/auto and `comment` ask/auto with `comment_replies_per_hour`, `budget_usd_per_day`: pushes and replies wait for approval ("ask") or happen alone, within the limits.
 - `github.automerge.allowed` and `default_method` (squash, merge, rebase): the PR card toggle and the "Merge method" select follow.
 - `github.session_gh`: environments that keep gh's login in sessions (others run `gh` signed out).
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `github.autofix.enabled` | GitHub auto-fix | toggle | Fix your pull requests whose checks fail. | user only |
@@ -37,6 +39,7 @@ Settings in this journey
 | `github.autofix.budget_usd_per_day` | Auto-fix daily budget (USD) | number (decimal) | What auto-fix wakes may spend per day on models with prices; once spent, wakes stop until the next day. 0 is no limit. | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -53,7 +56,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

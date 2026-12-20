@@ -15,10 +15,12 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `isolation.tier`: policy = rules only; os = OS sandbox; container = each command in a fresh container. A write outside the folders succeeds, or is refused, accordingly (SES-01 read-only needs os or container).
 - `isolation.os_backend` (bwrap, landlock), `isolation.container_runtime`, `isolation.container_image`, `isolation.network`: with network off a `curl` in a command fails.
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `isolation.tier` | Isolation tier | select | policy, os, container | user only |
@@ -28,6 +30,7 @@ Settings in this journey
 | `isolation.network` | Network in sandbox | toggle | Whether sandboxed and container commands may use the network. | user only |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -44,7 +47,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

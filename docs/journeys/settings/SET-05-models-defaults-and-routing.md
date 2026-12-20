@@ -15,11 +15,13 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `models.default`, `models.local.enabled`, `models.folders`, `models.download_dir`, `models.effort`, `models.suggest_downloads`, `models.list_models`: see MOD-02, MOD-06 and SES-05 for the visible effects; change each here and confirm the matching screen updates without restart (these apply at once).
 - `routing.prefer`: with "local" delegated subagents choose local models when they fit, with "cheapest" the lowest price, with "cloud" hosted ones (check the Agents panel model column).
 - `routing.builtin_cpu_lane`, `routing.max_queue_wait_s`, `routing.cost_score`, `routing.score_mtok`, `routing.wait_usd_per_min`, `routing.deadline_tokens`, `routing.long_context_tokens`, `routing.escalation_attempts`: tune and observe routing choices in the tool log with a long-context task and a queued local model.
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `models.default` | Default model | text | Model for new sessions, as <endpoint>:<model>. | user only |
@@ -40,6 +42,7 @@ Settings in this journey
 | `routing.escalation_attempts` | Escalation retries | number | Times a failed subagent is retried on a stronger route (a rule's escalate list, else the next tier up); Off by default (0): each retry is another model run and is charged to its budget. An unsure local model is never retried on a hosted one. | user or agent |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -56,7 +59,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

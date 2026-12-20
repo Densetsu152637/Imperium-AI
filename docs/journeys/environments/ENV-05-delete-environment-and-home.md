@@ -16,6 +16,7 @@ Steps
 | 6 | New session in Home | New session with Home | Subfolder and Read-only controls absent; Environment select describes Home "Built in: web files and connectors" |
 
 Success criteria
+
 - Folders on disk are untouched; the environment is gone after reload; Home remains undeletable.
 
 Edge and error branches
@@ -31,7 +32,9 @@ Accessibility per step
 | 3 | Confirm buttons reachable; Delete is not the default focus | "Confirm delete" group; Delete labelled | danger button 4.5:1 | initial focus on Keep (verify) |
 
 Variants
+
 - 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

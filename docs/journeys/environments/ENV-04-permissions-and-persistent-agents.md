@@ -20,6 +20,7 @@ Steps
 | 10 | Delete an agent | Delete icon -> "Delete? Its history is archived." -> Delete or Keep | Agent removed, its sessions archived |
 
 Success criteria
+
 - Rules and grants persist after reload; the agent shows in the list with its narrowed scope; initiative mode persists and respects the daemon's limits (SET `initiative.*`, CLI-03).
 
 Edge and error branches
@@ -38,7 +39,9 @@ Accessibility per step
 | 6 | Form fields labelled; Ctrl+S saves the form | "Name", "Role" etc. | n/a | first field |
 
 Variants
+
 - 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

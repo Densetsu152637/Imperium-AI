@@ -16,6 +16,7 @@ Steps
 | 6 | Project files | Put narrowing keys in `<project>/.imperium/config.toml` | Environment -> "Configuration file" (ENV-03) lists them as Applied or Refused |
 
 Settings that are not Settings-window rows (every key not in the registry table), with the screen or command that edits them and the journey that exercises that path:
+
 | Keys | How they are edited | Journey |
 | --- | --- | --- |
 | `budgets.week_start`, `budgets.month_start_day`, `budgets.thresholds`, `budgets.limits[]` (id, name, scope, target, window, tokens, cost_usd, action, thresholds) | Settings -> Budgets | POL-03 |
@@ -42,6 +43,7 @@ Settings that are not Settings-window rows (every key not in the registry table)
 | `sessions.worktree_dir` (deprecated) | hidden in the app; migrated by the Worktrees pane notice | WT-01 |
 
 Success criteria
+
 - Each row above was read from the file, shown by `config explain`, and the matching screen (or its absence) recorded; no key silently ignored (a daemon that ignores a key must say so in its log).
 
 Edge and error branches
@@ -55,7 +57,9 @@ Accessibility per step
 | all | Terminal and editor work; the app parts follow their own journeys | n/a | n/a | n/a |
 
 Variants
+
 - Windows and POSIX paths; line endings; a config file with comments (they are kept by `config set`).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Light coverage by design.

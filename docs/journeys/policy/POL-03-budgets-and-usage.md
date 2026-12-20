@@ -19,6 +19,7 @@ Steps
 | 9 | Cap API calls | Scope "API calls" budget | Used-up budget refuses OpenAI-compatible API calls with a 429 error (REM-03) |
 
 Success criteria
+
 - Budgets persist after reload; a budget with action Block stops new turns; thresholds notify once per window; Usage panel numbers equal the session totals.
 
 Edge and error branches
@@ -37,7 +38,9 @@ Accessibility per step
 | 8 | Chart "Usage per day" has a table or text alternative | read | series distinguishable without hue | n/a |
 
 Variants
+
 - 560px: budget rows wrap into stacked fields; light/dark; forced colours for bars.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

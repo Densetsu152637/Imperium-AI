@@ -10,7 +10,7 @@ Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Open Mods | Settings -> "Mods" | Buttons "Install a mod..." (disabled without a client); a row per mod with a switch, badges (bundled, installed by an agent, modified); empty state "No mods are installed." with "Put one in the mods folder of the Imperium config folder." |
 | 2 | Toggle | Switch a mod | Its panels appear or disappear (Settings -> Panels / palette "Open <panel>"); the choice is stored by mod id |
-| 3 | Start installing | "Install a mod..." | Dialog "Install a mod": "Git URL or folder" (placeholder https://example.com/my-mod.git), "Branch, tag or commit (optional)", "Folder inside it (optional)"; buttons Cancel and the inspect action |
+| 3 | Start installing | "Install a mod..." | Dialog "Install a mod": "Git URL or folder" (placeholder <https://example.com/my-mod.git>), "Branch, tag or commit (optional)", "Folder inside it (optional)"; buttons Cancel and the inspect action |
 | 4 | Review | Submit | The daemon inspects the source: shows name, version, what it contributes and a trust summary; title "Not trusted; nothing was installed" appears if refused; buttons "Trust and install" and "Back" |
 | 5 | Install | "Trust and install" | OS confirmation; dialog shows "Done"; the mod list refreshes |
 | 6 | Fault | A mod whose entry throws | Row shows "<id> was not loaded" with the reason; other mods keep working; the console shows the fault |
@@ -22,6 +22,7 @@ Settings covered here (app settings)
 `enabledMods` (the per-mod on/off choices).
 
 Success criteria
+
 - Enabled mods persist (`enabledMods` in the app settings); a modified mod stays off after restart; installs leave a record in "Changes by agents" only when an agent did it.
 
 Edge and error branches
@@ -39,7 +40,9 @@ Accessibility per step
 | 3-5 | Dialog fields labelled; Tab order; Esc cancels | "Install a mod" dialog | notice 4.5:1 | first field focused; returns to the button |
 
 Variants
+
 - 560px; light/dark; mod panels in sheet mode.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

@@ -19,6 +19,7 @@ Steps
 | 9 | Compare models | Footer "Compare models" button | Drawer "Compare models" (see SES-08) |
 
 Success criteria
+
 - Footer shows the chosen mode, effort and model; the daemon uses them for the next call (verify by a write attempt in Plan only and by the Context drawer's model).
 - Reload keeps mode, effort and model for the session.
 
@@ -39,8 +40,10 @@ Accessibility per step
 | 4 | Confirmation dialog traps focus | dialog name and consequence read | n/a | confirm default is the safe choice |
 
 Variants
+
 - Width 560: footer wraps onto two lines; selects remain readable.
 - Light/dark; 200% interface scale.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

@@ -17,6 +17,7 @@ Steps
 | 7 | Verify disk | Check the folder | Removed worktree folder is gone; the branch is kept or removed per dialog text |
 
 Success criteria
+
 - No work is lost without an explicit "Remove anyway"; list refreshes after each action and after reload matches `git worktree list`.
 
 Edge and error branches
@@ -34,7 +35,9 @@ Accessibility per step
 | 6 | Dialog focus trap; Esc cancels | dialog title read | "Remove anyway" distinct (danger) | initial focus Cancel (verify) |
 
 Variants
+
 - 560px: table scrolls inside its container; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

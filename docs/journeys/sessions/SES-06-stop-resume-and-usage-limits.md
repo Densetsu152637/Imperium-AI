@@ -19,6 +19,7 @@ Steps
 | 9 | Subagent control | Agents panel row menu: "Open log", "Resume", "Cancel" | Row state changes; a subagent paused for a steering message shows "Paused for a steering message to the root agent. Resume it, message it to re-brief it, or cancel it." |
 
 Success criteria
+
 - Stop is acknowledged within the next safe point; Resume restores working state; policy persists in the session summary after reload.
 
 Edge and error branches
@@ -37,7 +38,9 @@ Accessibility per step
 | 5 | WaitLine buttons reachable | elapsed time announced as label `waiting for <time>` | n/a | n/a |
 
 Variants
+
 - Widths 560/1440; light/dark; reduced motion (no spinner animation on waiting).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

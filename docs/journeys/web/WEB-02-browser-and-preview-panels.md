@@ -14,11 +14,12 @@ Steps
 | 4 | Sign in myself | Enter credentials on the site as the user (the walk uses a test site only) | The agent never sees the values |
 | 5 | Navigate | Type an address in "Browser address", Enter | Only http and https are accepted; else "Enter an http or https address." |
 | 6 | Give back | "Give back to agent" | The banner goes; the agent resumes using the browser |
-| 7 | Preview panel | Panel "Preview" | "No preview yet" with tool name `preview_open`; field "Preview address" (placeholder http://localhost:5173) and "Show"; "Reload the preview" button; "Live preview" title when active |
+| 7 | Preview panel | Panel "Preview" | "No preview yet" with tool name `preview_open`; field "Preview address" (placeholder <http://localhost:5173>) and "Show"; "Reload the preview" button; "Live preview" title when active |
 | 8 | Show a local app | Type the address, "Show" | The page appears inside the panel |
 | 9 | Files preview | Open a Markdown or image file in Files (WT/SHL) | Preview of the rendered file; remote images are not loaded ("Remote image not loaded: <name> (<host>)" with "Open in browser"); links ask first (dialog "Open this address?" with Address, Host, Link text; "Open in browser" / Cancel) |
 
 Success criteria
+
 - Control state is consistent: while taken over the agent's browser tools refuse; after giving back they work; the panel states persist across panel moves.
 
 Edge and error branches
@@ -36,7 +37,9 @@ Accessibility per step
 | 3 | Banner is a status | read | warn text 4.5:1 | n/a |
 
 Variants
+
 - Panel docked, detached ("<title> options" -> detach) and in a sheet at 560px; light/dark.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

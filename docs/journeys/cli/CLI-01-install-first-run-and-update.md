@@ -19,6 +19,7 @@ Steps
 | 9 | Uninstall | Remove the app through the OS | The data folder and keychain secrets remain (record what is documented) |
 
 Success criteria
+
 - App, CLI and daemon agree on one data folder (`IMPERIUM_HOME` or the default) and one daemon; versions in `imperium --version` and Settings -> About match.
 
 Edge and error branches
@@ -36,7 +37,9 @@ Accessibility per step
 | 3-7 | Terminal text output is plain, no colour-only meaning (check help text and errors with `NO_COLOR=1`) | n/a | terminal colours readable on light and dark terminals | n/a |
 
 Variants
+
 - Windows, macOS, Linux; terminals 80x24 and 40 columns (help text wraps); `NO_COLOR=1`.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Light coverage by design.

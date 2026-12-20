@@ -15,6 +15,7 @@ Steps (apply the Settings row protocol, README SRP, to every row in the table)
 | 5 | Persist | Restart the daemon (Restart now) and reload the app | Values and sources persist; no row falls back silently |
 
 Effects to confirm
+
 - `agents.max_steps` = 3: a turn that needs more stops after 3 model calls with a clear notice; 0 means no cap.
 - `agents.loop_detection` on with `agents.loop_repeat_limit` 2 and `agents.loop_window` 6: the same call repeated shows the "change approach" notice, a second detection ends the turn as "needs attention".
 - `agents.resume_days` 1: a session idle for longer is not resumed after a daemon restart.
@@ -22,6 +23,7 @@ Effects to confirm
 - `escalation.profile`/`kinds`/`threshold`: after repeated failures the task escalates to the named profile (check the Agents panel row).
 
 Settings in this journey
+
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `agents.max_steps` | Steps per turn | number | Model calls an agent may make in one turn before it stops; 0 (the default) is no cap. Token, cost and time budgets and the loop guard still end a turn. | user only |
@@ -35,6 +37,7 @@ Settings in this journey
 | `context.auto_compact_at` | Compact at | number (decimal) | Compact an agent's conversation mid-turn when the next model call would use this share of its model's context window (0.85 is 85%); 0 never does. Needs a known context window. | user or agent |
 
 Success criteria
+
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
@@ -51,7 +54,9 @@ Accessibility per step
 | 1-4 | Tab through rows; Space toggles; select opens with Enter; text commits on Enter/blur; list fields commit on blur | Each control has the row label as its accessible name; switches announce on/off; enum selects announce value | muted descriptions 4.5:1; "set by..." badges 4.5:1 | stays on the edited control; the "reset" link is reachable next in order |
 
 Variants
+
 - Viewports 1440x900, 1024x700, 560x800 (rows stack, controls full width); light, dark, reduced transparency, forced colours; Interface scale 200%.
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.

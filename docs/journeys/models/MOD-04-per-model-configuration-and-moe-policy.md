@@ -21,6 +21,7 @@ Steps
 | 11 | Notes placeholder | Field "Model card" | Placeholder "Good at: coding, tool use. Notes: fast; weak at long documents." |
 
 Success criteria
+
 - Saved values appear in `<config>/models.toml` (shown as "set in the model configuration" on the Settings row it overrides); the memory estimate matches `imperium models config`; after restart edits persist.
 
 Edge and error branches
@@ -39,7 +40,9 @@ Accessibility per step
 | 6 | Radio-like choice group reachable; number field labelled | "Experts in RAM: layers" | n/a | n/a |
 
 Variants
+
 - Dialog at 560px: nav collapses above the form; light/dark; forced colours (edited and loaded badges legible).
 
 What changed
+
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Gap G-1 recorded (no UI for `moe_context_policy`).
