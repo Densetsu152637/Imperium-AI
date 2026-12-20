@@ -175,7 +175,7 @@
   width: 0.4rem;
   height: 0.4rem;
   border-radius: var(--radius-full);
-  background: var(--accent);
+  background: var(--accent-strong);
   animation: pulse var(--dur-spin) ease-in-out infinite;
 }
 
@@ -204,7 +204,7 @@
 .questions {
   padding: var(--sp-3) var(--sp-4);
   background: var(--surface-raised);
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-strong) 45%, transparent);
   border-radius: var(--radius);
   font-size: var(--fs-md);
 }

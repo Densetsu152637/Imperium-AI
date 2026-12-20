@@ -30,7 +30,7 @@ Edge and error branches
 | 3 | Dropping a non-file (text) | Ignored |
 | 6 | A chip is still uploading | Send disabled until all uploads finish (comments alone can send) |
 | 7 | Push-to-talk key "Off (mic button only)" | Key does nothing; the mic works |
-| 7 | No speech-to-text set up | Status strip shows an error with Dismiss; message names the missing setting; mic button stays visible (suspected S-04: the mic is offered when it cannot work) |
+| 7 | No speech-to-text set up | Status strip "Speech-to-text is not set up. Turn it on in Settings -> Media and voice, then hold the microphone again." with Dismiss (no configuration keys); a window with no usable microphone says "This window cannot use a microphone..." instead of "Not supported" (S-04) |
 | 7 | Microphone denied | Error strip with the microphone message, Dismiss |
 | 7 | Key chosen collides with a rebound shortcut | In Settings -> Chat the key is refused: "<key> is used by the <action> shortcut. Change that shortcut in Keyboard first." |
 
@@ -47,3 +47,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: step 7 "no speech-to-text" branch: plain messages that name the next step (S-04). The mic button is still drawn when speech-to-text is off (open, see the shell-1 report).

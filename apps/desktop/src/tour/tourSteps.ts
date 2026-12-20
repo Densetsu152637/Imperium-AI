@@ -59,12 +59,12 @@ export const TOUR_STEPS: TourStep[] = [
   {
     id: "approvals",
     title: "Permissions and approvals",
-    body: "Agents ask before they change things. Approvals appear in their own panel and as a notification; Settings → Permissions sets what is always allowed, asked, or refused.",
+    body: "Agents ask before they change things: in the session, or, for unattended work, in an Approvals panel that appears while a request waits (Ctrl+Shift+A goes to it). Settings → Permissions sets what is always allowed, asked, or refused.",
   },
   {
     id: "memory",
     title: "Memory",
-    body: "Imperium can remember facts across sessions, per environment or for you, and shows what it saved so you can edit or delete it. Memory settings live under Settings.",
+    body: "Imperium can remember facts across sessions, per environment or for you. An environment's saved memories are in its window; Memory settings live under Settings.",
   },
   {
     id: "models",

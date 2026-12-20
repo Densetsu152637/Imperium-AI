@@ -77,7 +77,7 @@
 }
 
 .compare-models label.on {
-  border-color: var(--accent);
+  border-color: var(--accent-strong);
   background: var(--accent-soft);
 }
 

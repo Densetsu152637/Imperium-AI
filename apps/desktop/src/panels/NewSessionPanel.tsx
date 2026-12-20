@@ -161,7 +161,7 @@ export function NewSessionPanel({
     ...modelOptions(models, localModels, model || null, settings.modelMarks),
   ];
   const blocker = !client
-    ? "Not connected to imperium-core"
+    ? "Imperium Core is not connected. Reconnect from the bar at the top of the window."
     : !environment
       ? environments.length === 0
         ? "Create an environment first (Environments → + New environment)"
@@ -312,7 +312,7 @@ export function NewSessionPanel({
           </label>
         )}
         <span className="session-footer-spacer" />
-        {blocker && client && <span className="muted new-session-blocker">{blocker}</span>}
+        {blocker && <span className="muted new-session-blocker">{blocker}</span>}
       </div>
     </div>
   );

@@ -371,7 +371,7 @@
 .settings-nav .settings-nav-item.active {
   background: var(--accent-soft);
   border-color: transparent;
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 2px 0 0 var(--accent-strong);
   font-weight: var(--fw-medium);
 }
 

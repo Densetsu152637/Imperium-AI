@@ -138,6 +138,17 @@
   --focus: #69a9e7;
 }
 
+:root[data-accent="sky"] {
+  --accent: #38bdf8;
+  --accent-hover: #6acdf9;
+  --accent-soft: rgb(56 189 248 / 0.12);
+  --selected-hover: rgb(56 189 248 / 0.14);
+  --selected-press: rgb(56 189 248 / 0.16);
+  --accent-ink: #0a1433;
+  --accent-text: #56c6f8;
+  --focus: #56c6f8;
+}
+
 :root[data-accent="silver"] {
   --accent: #b9b3a7;
   --accent-hover: #c8c4ba;

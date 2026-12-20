@@ -10,11 +10,11 @@ import { modCommandEntries } from "../../mods/modCommands";
 import { modEnabled, type AppSettings } from "../../settings/settings";
 import { isCapturing, PANEL_SHORTCUTS, triggers, type ShortcutId } from "../../settings/shortcuts";
 import { anyModalOpen } from "../../tour/tourSteps";
-import { openPanel, toggleShortcutPanel, useDetachedWindows } from "../layout/panelWindows";
+import { goToApprovals, openPanel, toggleShortcutPanel, useDetachedWindows } from "../layout/panelWindows";
 import { appCommandContext, cycleSession, type CommandCtx } from "./appCommandContext";
 
 /** What the wiring takes: the command context without the handler it makes itself. */
-export type WiringInputs = Omit<CommandCtx, "openPanel">;
+export type WiringInputs = Omit<CommandCtx, "openPanel" | "goToApprovals">;
 
 /** `openAt` (files/openAt.ts) shows the Files panel, which then takes the request; one made with no session open is dropped, not kept for the next one. */
 function useFileRequests(isDetached: boolean, hasSession: boolean, showPanel: (id: string) => void): void {
@@ -49,10 +49,27 @@ function useWorkspaceShortcuts(isDetached: boolean, shortcuts: AppSettings["shor
   }, [isDetached, shortcuts]);
 }
 
-/** What a workspace shortcut does: step through the sessions, or show or hide its panel. */
+/** What the Approvals shortcut says when nothing is waiting, so the key is never silently dropped. */
+export const NOTHING_TO_APPROVE = { title: "No approvals waiting", body: "Requests that need your yes or no show in the Approvals panel when they arrive." };
+
+/** Goes to the approvals waiting, or says in a short toast that none is. */
+const approvalsRunner = (inputs: WiringInputs) => () => {
+  const { state } = inputs;
+  if (goToApprovals(state.layout, inputs.panels)(state.data.approvals.length)) return;
+  state.failures.setFailureToasts((all) => [
+    ...all.filter((toast) => toast.id !== "approvals:none").slice(-3),
+    { id: "approvals:none", tone: "info", durationMs: 4000, ...NOTHING_TO_APPROVE },
+  ]);
+};
+
+/**
+ * What a workspace shortcut does: step through the sessions, go to the approvals waiting, or show
+ * or hide its panel.
+ */
 const shortcutRunner = (inputs: WiringInputs) => (id: ShortcutId) => {
   if (id === "session.next") cycleSession(inputs)(1);
   else if (id === "session.previous") cycleSession(inputs)(-1);
+  else if (id === "panel.approvals.focus") approvalsRunner(inputs)();
   else {
     const panel = Object.entries(PANEL_SHORTCUTS).find(([, action]) => action === id)?.[0];
     if (panel) toggleShortcutPanel(inputs.state.layout, inputs.panels)(panel);
@@ -69,7 +86,7 @@ export function useWorkspaceWiring(inputs: WiringInputs): void {
   const showPanel = openPanel(layout, panels);
   useFileRequests(isDetached, Boolean(state.store.selected), showPanel);
   // The command palette's commands, run with the handlers the panels use.
-  useRegisterCommands("app", () => appCommands(appCommandContext({ ...inputs, openPanel: showPanel })));
+  useRegisterCommands("app", () => appCommands(appCommandContext({ ...inputs, openPanel: showPanel, goToApprovals: approvalsRunner(inputs) })));
   useWorkspaceShortcuts(isDetached, settings.shortcuts, shortcutRunner(inputs));
   useDetachedWindows(isDetached, layout, panels, data.mods);
 }

@@ -21,7 +21,7 @@ export type DialogsProps = { app: Pick<AppModel, "state" | "link" | "workspace" 
 /** The merge dialog, the tour and its tips, and the delete confirmation. */
 export function SessionDialogs({ app }: DialogsProps) {
   const { state, actions, approvalsWaiting } = app;
-  const { isDetached } = state;
+  const { isDetached, client } = state;
   const { sessions } = state.store;
   const { settings, changeSettings } = state.settingsModel;
   const { deleting, setDeleting } = state.overlays;
@@ -40,7 +40,8 @@ export function SessionDialogs({ app }: DialogsProps) {
           onClose={() => setMerging(null)}
         />
       )}
-      {!touring && !isDetached && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
+      {/* Tips point at features in use, so none shows over a window whose daemon is away (F-13). */}
+      {!touring && !isDetached && client && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
       {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
       {deleting && sessions[deleting] && (
         <DeleteSessionDialog

@@ -34,7 +34,10 @@ test("the same rule on an element the list does not name fails", async ({ page }
 
 test("a listed element beside a new one fails for the new one only, and a journey-bound entry holds only there", () => {
   const scroll = { rule: "scrollable-region-focusable", impact: "serious", help: "", targets: ["#panel-body-review", "#transcript"] };
-  expect(sortViolations([scroll], "J4").unknown).toEqual([{ ...scroll, targets: ["#transcript"] }]);
+  const listed: KnownViolation[] = [{ rule: "scrollable-region-focusable", targets: [/^#panel-body-review$/], stage: "fixture", what: "a scroll region" }];
+  expect(sortViolations([scroll], "J4", listed).unknown).toEqual([{ ...scroll, targets: ["#transcript"] }]);
+  // The panel bodies are Tab stops once they clip (layout/scrollStop.ts): the app's list no longer excuses them.
+  expect(sortViolations([scroll], "J4").unknown).toEqual([scroll]);
   const row = { rule: "nested-interactive", impact: "serious", help: "", targets: ["summary"] };
   expect(sortViolations([row], "J9").unknown).toEqual([]);
   expect(sortViolations([row], "J4").unknown).toEqual([row]);
