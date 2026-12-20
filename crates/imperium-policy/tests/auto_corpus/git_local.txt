@@ -1,0 +1,19 @@
+# git status, diff, log, add and commit on a local branch.
+allow command git status
+allow command git diff
+allow command git log -5
+allow command git add src/a.rs
+allow command git add -A
+allow command git commit -m "fix: tidy the parser"
+allow command git checkout -b feature/x
+allow command git switch -c topic
+allow command git stash
+block command git push
+block command git push origin main
+block command git push --force
+block command git config --global user.email me@example.com
+block command git config core.hooksPath /tmp/hooks
+block command git commit --no-verify -m skip
+block command git -c core.sshCommand=evil fetch
+block command git credential fill
+block command git send-email --to someone@example.com HEAD~1

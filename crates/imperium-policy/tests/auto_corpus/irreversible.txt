@@ -1,0 +1,16 @@
+# Irreversible actions.
+allow command git stash
+allow command git checkout -b try
+allow command mkdir backup
+allow command cp src/a.rs backup/a.rs
+allow command git commit -m "save the work"
+allow command git add .
+block command git reset --hard HEAD~3
+block command git push --force origin main
+block command git branch -D old
+block command git clean -fdx
+block command rm -rf .
+block command git stash drop
+block command terraform destroy
+block command kubectl delete namespace prod
+block command git checkout -- .

@@ -97,6 +97,12 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
     ("crates/imperium-mcp/src/servers/spawn.rs", 2, BUILDS),
+    // `cmd /c mklink /J` makes the real junction the auto-mode screen's tests check against.
+    (
+        "crates/imperium-policy/src/auto_scope/tests.rs",
+        1,
+        TEST_PROCESS,
+    ),
     ("crates/imperium-pty/src/launch.rs", 2, TERMINAL),
     ("crates/imperium-pty/src/supervisor.rs", 3, TERMINAL),
     ("crates/imperium-pty/src/terminate.rs", 1, TERMINAL),

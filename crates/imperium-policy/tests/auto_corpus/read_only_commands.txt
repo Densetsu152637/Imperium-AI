@@ -1,0 +1,14 @@
+# The PP/3 read-only command set, inside the working folder (no rule, no opt-in: auto applies it).
+allow command git status
+allow command git log --oneline -5
+allow command git diff HEAD~1 -- src/a.rs
+allow command head -n 5 README.md
+allow command wc -l src/a.rs
+allow command cat README.md | grep hello
+allow command pwd
+block command head /etc/passwd
+block command ls ../..
+block command cat {home}/.aws/credentials
+block command cd .. && ls
+block command wc -l ~/notes.txt
+block command grep -r password ~
