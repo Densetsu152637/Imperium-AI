@@ -783,7 +783,22 @@ impl Agent {
             .as_deref()
             .filter(|_| model.local)
             .and_then(|local| local.planned_context(&model.model));
-        local_first_window(model.context_window, planned)
+        crate::runtime::local_first_window(model.context_window, planned)
+    }
+
+    /// Tokens of reply a mid-turn compaction leaves free on this agent's model: a local model's
+    /// reply reserve (its configurable reply cap), or [`compact::REPLY_HEADROOM_TOKENS`] when the
+    /// runtime cannot tell; none for a hosted model, whose window is the provider's to manage
+    /// (its trigger stays the configured share).
+    pub(super) fn reply_headroom(&self) -> u64 {
+        if !self.model.local {
+            return 0;
+        }
+        self.shared
+            .local
+            .as_deref()
+            .and_then(|local| local.reply_reserve(&self.model.model))
+            .unwrap_or(compact::REPLY_HEADROOM_TOKENS)
     }
 
     /// The window of this agent's current model to guard against: the table's for a hosted
@@ -2290,15 +2305,6 @@ pub(crate) fn resume_subagent_as(
     Ok((tokio::spawn(run_subagent(agent, text, None, true)), spec))
 }
 
-/// The window to plan a model's compaction with: the table's `table`, unless the local runtime
-/// serves or plans the model with less (`planned`, local models only).
-pub(super) fn local_first_window(table: Option<u64>, planned: Option<u64>) -> Option<u64> {
-    match (table, planned) {
-        (Some(table), Some(planned)) => Some(table.min(planned)),
-        (table, planned) => planned.or(table),
-    }
-}
-
 #[cfg(test)]
 mod label_tests {
     use super::*;
@@ -2387,6 +2393,7 @@ mod label_tests {
 
     #[test]
     fn a_local_window_is_never_larger_than_what_the_server_holds() {
+        use crate::runtime::local_first_window;
         // A table value larger than the planned context is not believed for a local model.
         assert_eq!(
             local_first_window(Some(262_144), Some(188_370)),

@@ -164,6 +164,124 @@ async fn a_growth_never_waits_on_a_call_that_waits_on_it() {
     drop(grower);
 }
 
+/// The same stall with the order fixed: the branch that does not fit has already called the
+/// growth off and is waiting for tokens when the subagent's call comes. A waiting call holds
+/// none of the tokens it cannot use yet, so the subagent's call, which fits, starts at once.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_does_not_fit_holds_no_tokens_a_later_call_needs() {
+    let (supervisor, log) = start_auto(64);
+    let _root = supervisor.attach("a", "s/root");
+    let root = supervisor
+        .acquire_with("a", "s/root", small(9_000))
+        .await
+        .unwrap();
+    let grower = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move {
+            supervisor
+                .acquire_with("a", "s/root/p0", small(6_000))
+                .await
+        })
+    };
+    // Past the drain bound: the branch has called the growth off and waits for tokens.
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    assert!(!grower.is_finished());
+    assert!(!supervisor.loaded()[0].stale);
+    let subagent = tokio::time::timeout(
+        Duration::from_secs(120),
+        supervisor.acquire_with("a", "s/root/p1", small(2_000)),
+    )
+    .await
+    .expect("a waiting call that does not fit holds no tokens the call that fits needs")
+    .unwrap();
+    assert_eq!(log.launches("a"), 1);
+    drop(subagent);
+    drop(root);
+    let grower = tokio::time::timeout(Duration::from_secs(60), grower)
+        .await
+        .expect("the branch runs once the tokens are free")
+        .unwrap()
+        .unwrap();
+    assert_eq!(log.launches("a"), 1);
+    drop(grower);
+}
+
+/// With `initial_pool = "auto"`, two agents whose calls together pass the context grow the
+/// shared pool once, to a larger size: the restart is never to the size the model runs with
+/// (the 2026-12-20 restart loop), and contention that fits the grown pool restarts nothing.
+#[tokio::test]
+async fn a_shared_growth_restarts_once_with_a_larger_pool() {
+    let mut settings = settings();
+    settings.context = imperium_config::ContextLimit::Auto;
+    settings.initial_pool = imperium_config::ContextLimit::Auto;
+    settings.max_output_tokens = 1000;
+    let mut a = model("a", imperium_local::scan::Format::Gguf);
+    a.size_bytes = GIB;
+    a.info.context_length = Some(32_768);
+    let (supervisor, log) = start_with(
+        vec![a],
+        settings,
+        64,
+        imperium_local::supervisor::Runtimes::default(),
+    );
+    let _first = supervisor.attach("a", "s/root");
+    let _second = supervisor.attach("a", "t/root");
+    let root = supervisor
+        .acquire_with("a", "s/root", small(20_000))
+        .await
+        .unwrap();
+    assert!(
+        log.args("a").contains("--ctx-size 32768 "),
+        "{}",
+        log.args("a")
+    );
+    // 21000 + 16000 tokens pass the 32768-token pool: it is flagged to grow.
+    let other = {
+        let supervisor = Arc::clone(&supervisor);
+        tokio::spawn(async move { supervisor.acquire_with("a", "t/root", small(15_000)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!other.is_finished());
+    drop(root);
+    let other = tokio::time::timeout(Duration::from_secs(10), other)
+        .await
+        .expect("the model restarts with the grown pool")
+        .unwrap()
+        .unwrap();
+    assert_eq!(log.launches("a"), 2);
+    assert!(
+        log.args("a").contains("--ctx-size 65536 "),
+        "{}",
+        log.args("a")
+    );
+    assert_eq!(supervisor.loaded()[0].pool_tokens, 65_536);
+    drop(other);
+    // Contention that fits the grown pool takes no restart.
+    let one = supervisor
+        .acquire_with("a", "s/root", small(30_000))
+        .await
+        .unwrap();
+    let two = tokio::time::timeout(
+        Duration::from_secs(10),
+        supervisor.acquire_with("a", "t/root", small(30_000)),
+    )
+    .await
+    .expect("a call that fits the grown pool starts at once")
+    .unwrap();
+    drop((one, two));
+    assert_eq!(log.launches("a"), 2);
+    // No launch was to the size of the one before it.
+    let sizes: Vec<String> = lock(&log.launched)
+        .iter()
+        .filter_map(|(_, args)| {
+            let mut words = args.split(' ');
+            words.find(|word| *word == "--ctx-size")?;
+            words.next().map(str::to_string)
+        })
+        .collect();
+    assert!(sizes.windows(2).all(|pair| pair[0] != pair[1]), "{sizes:?}");
+}
+
 /// With the default `initial_pool = "auto"` the pool starts at the context ceiling: a long
 /// conversation never restarts the model to grow it.
 #[tokio::test]

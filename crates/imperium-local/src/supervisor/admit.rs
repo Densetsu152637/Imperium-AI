@@ -1,6 +1,7 @@
 //! Admission: taking a slot, promotion past queued calls, and stepping a call forward.
 
 use super::*;
+use tokio::sync::TryAcquireError;
 
 impl Supervisor {
     /// Takes a slot on `id` for `holder`'s call, loading the model first if needed; `cause` is
@@ -138,13 +139,8 @@ impl Supervisor {
         let tokens = match (queued.tokens.take(), &pool.tokens) {
             (Some(tokens), _) => Some(tokens),
             (None, Some(semaphore)) => Some(
-                tokio::time::timeout_at(
-                    deadline,
-                    Arc::clone(semaphore).acquire_many_owned(queued.want),
-                )
-                .await
-                .map_err(|_| adm.too_long())?
-                .map_err(|_| "the model was unloaded".to_string())?,
+                self.take_tokens(adm, semaphore, queued.want, deadline)
+                    .await?,
             ),
             (None, None) => None,
         };
@@ -168,6 +164,43 @@ impl Supervisor {
             adm.request.priority,
             adm.ticket.seq,
         )?)
+    }
+
+    /// Takes `want` tokens of `semaphore` once they are all free, looking again whenever a call
+    /// lets go of its tokens (and every [`RECHECK`]) until `deadline`.
+    ///
+    /// It never joins the semaphore's own queue: Tokio hands a queued `acquire_many` every free
+    /// permit as it comes and holds them until the rest arrive, so a call that does not fit
+    /// would sit on tokens a smaller call could run with, and if that smaller call is the one
+    /// whose answer ends the calls it waits for (a subagent its root waits on), nothing would
+    /// move again. A call that does not fit takes nothing; the trade-off is that a large call
+    /// may wait while smaller ones keep fitting beside the running calls, bounded by its
+    /// `max_wait_s`.
+    async fn take_tokens(
+        &self,
+        adm: &Admission<'_>,
+        semaphore: &Arc<Semaphore>,
+        want: u32,
+        deadline: tokio::time::Instant,
+    ) -> Result<OwnedSemaphorePermit, AcquireError> {
+        loop {
+            // Listen before looking, so a release between the two is not missed.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match Arc::clone(semaphore).try_acquire_many_owned(want) {
+                Ok(tokens) => return Ok(tokens),
+                Err(TryAcquireError::Closed) => {
+                    return Err("the model was unloaded".to_string().into());
+                }
+                Err(TryAcquireError::NoPermits) => {}
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(adm.too_long().into());
+            }
+            let _ = tokio::time::timeout(RECHECK.min(deadline - now), changed.as_mut()).await;
+        }
     }
 
     /// A call whose model waits to restart (a new pool size or placement): takes the swap and
@@ -373,8 +406,20 @@ impl Supervisor {
         entry.growing = false;
         entry.growing_since = None;
         entry.no_growth_until = Some(tokio::time::Instant::now() + GROW_RETRY_AFTER);
-        // The next start is the pool it runs with, so it is not taken for stale.
-        lock(&self.grown).insert(id.to_string(), pool);
+        // The next start is the pool it runs with, so it is not taken for stale; the resize
+        // called off (a call's growth or a `ResizePool`) is reported, never dropped silently.
+        let wanted = lock(&self.grown).insert(id.to_string(), pool);
+        self.record(Move::failed(
+            Action::ResizePool {
+                model: id.to_string(),
+                tokens: wanted.unwrap_or(pool),
+            },
+            Reason::Grow,
+            format!(
+                "called off: the calls running on it did not finish within {} s, so it keeps                  its pool of {pool} tokens",
+                GROW_DRAIN_WAIT.as_secs()
+            ),
+        ));
         let now = self.launch(id);
         if let Some(entry) = state.loaded.get_mut(id) {
             entry.stale = entry.launch.restarts_for(&now);
@@ -415,8 +460,16 @@ impl Supervisor {
             entry.stale = true;
             entry.promoting = true;
         } else if may_load && let Some(target) = entry.growth(request) {
-            tracing::info!(model = %id, from = entry.pool.pool_tokens, to = target, "a call needs a larger KV pool; the model restarts with it once its running calls are done");
             self.grow_to(id, target);
+            // The pool it would restart with: a restart to the size it runs with frees nothing,
+            // so it is not flagged, and no call flags another growth for a while.
+            let next = self.launch(id).pool_tokens;
+            if next <= entry.pool.pool_tokens {
+                tracing::warn!(model = %id, pool_tokens = entry.pool.pool_tokens, wanted = target, "a call needs a larger KV pool, but the model would restart with the pool it has; it keeps its pool");
+                entry.no_growth_until = Some(tokio::time::Instant::now() + GROW_RETRY_AFTER);
+                return None;
+            }
+            tracing::info!(model = %id, from = entry.pool.pool_tokens, to = next, "a call needs a larger KV pool; the model restarts with it once its running calls are done");
             entry.flag_growth();
         } else {
             return None;

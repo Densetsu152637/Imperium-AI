@@ -728,6 +728,7 @@ fn effective(launch: &ModelLaunch) -> LocalLaunchEffective {
         pool_tokens: launch.pool_tokens,
         pool_max: launch.pool_max.max(launch.pool_tokens),
         pool_fixed: launch.pool_fixed,
+        pool_start_auto: launch.pool_start_auto,
         pool_clamped: launch.pool_clamped,
         slots: launch.slots,
         cache_type_k: launch.cache_type_k.clone(),

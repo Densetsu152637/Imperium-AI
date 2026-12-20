@@ -1131,8 +1131,10 @@ turn. The desktop shows it in the session's *Context and outputs* section
 - **Mid-turn compaction (implemented):** each agent, the root and every subagent, checks before
   each model call whether the next request would reach `context.auto_compact_at` (default
   `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window, or earlier
-  when that share would leave less than 8,192 tokens for the reply (a local model's KV pool
-  cannot grow past its window, so the reply must fit; never below half the window). The size is the latest call's reported
+  for a local model when that share would leave less room than its reply's reserve (its reply
+  cap, `runtime.llamacpp.max_output_tokens` or its own; 8,192 tokens when uncapped): a local
+  model's KV pool cannot grow past its window, so the reply must fit; never below half the window.
+  A hosted model's trigger is the share alone. The size is the latest call's reported
   prompt tokens plus an estimate of the messages added since, or an estimate of the whole request
   before any call has reported. At or past it, the agent runs the [same
   compaction](#switching-models-and-compaction) a model switch uses, emits `compaction_started`
