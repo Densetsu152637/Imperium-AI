@@ -155,6 +155,10 @@ pub struct SessionOptions {
     pub tool_edits: imperium_protocol::methods::ToolEdits,
     /// Told what the root agent's tools are and which of them it reaches on demand.
     pub tool_watch: Option<Arc<dyn crate::ToolWatch>>,
+    /// Whether nobody can answer a permission request in this session: the host answers each
+    /// with a deny (a headless evaluation). The model is then told that, not that a user
+    /// declined.
+    pub headless: bool,
     /// Runs the root agent's turns as this Ratio harness instead of the native loop.
     pub ratio_harness: Option<Arc<crate::ratio::Harness>>,
     /// The user's binding of escalation, a takeover of a subagent task that keeps being rejected.

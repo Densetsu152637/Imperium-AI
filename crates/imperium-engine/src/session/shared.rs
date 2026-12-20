@@ -105,6 +105,8 @@ pub(crate) struct Shared {
     /// The Ratio harness the root agent's turns run, when set; replaced only between turns
     /// (`Session::set_harness`).
     pub ratio_harness: Mutex<Option<Arc<crate::ratio::Harness>>>,
+    /// Whether nobody can answer a permission request: see [`crate::SessionOptions::headless`].
+    pub headless: bool,
     /// The escalation binding and ledger (inert when the user bound nothing).
     pub escalation: crate::escalation::Escalation,
     /// Resolves the harness a subagent names, when subagents may run one.

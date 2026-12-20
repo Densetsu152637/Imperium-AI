@@ -227,7 +227,7 @@ impl Agent {
     }
 
     /// The load manifest for the message, when the session has a context index and the
-    /// manifest names anything. Notes what it requires as unloaded.
+    /// manifest names anything. Notes what it requires and has not loaded yet as unloaded.
     fn manifest_part(&self, text: &str) -> Option<(Category, String)> {
         if self.single_call {
             return None;
@@ -238,7 +238,15 @@ impl Agent {
         if manifest.is_empty() {
             return None;
         }
-        *lock(&self.unloaded) = manifest.required().map(str::to_string).collect();
+        // Only what this agent has not loaded yet gates its next action: a reference it read in
+        // an earlier turn is still in its conversation (a compaction keeps loaded context).
+        let loaded = lock(&self.loaded);
+        *lock(&self.unloaded) = manifest
+            .required()
+            .filter(|reference| !loaded.contains(*reference))
+            .map(str::to_string)
+            .collect();
+        drop(loaded);
         self.emit(manifest_event(&manifest));
         Some((Category::Manifest, manifest.render()))
     }

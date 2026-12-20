@@ -514,7 +514,8 @@ impl SearchProvider for OfflineSearch {
     ) -> SearchFuture<'a> {
         Box::pin(async {
             Err(WebError::Http(
-                "web search is turned off in headless evals".into(),
+                "web search is turned off in headless evals; do not retry it. Use the files in the workspace, or say the step needs the web."
+                    .into(),
             ))
         })
     }

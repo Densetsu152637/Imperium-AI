@@ -148,7 +148,7 @@ pub struct SearchOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum WebError {
     #[error(
-        "no search provider is configured; ask the user to set one up in Settings, Web (a SearXNG URL, or a Brave, Tavily, Kagi or Exa key)"
+        "no search provider is configured, so web_search cannot work: do not retry it. Use web_fetch on a URL you know, or ask the user to set a provider up in Settings, Web (a SearXNG URL, or a Brave, Tavily, Kagi or Exa key)"
     )]
     NoProvider,
     #[error("{0} is not an http or https URL")]
@@ -157,7 +157,9 @@ pub enum WebError {
     Http(String),
     #[error("{0} is not a text page ({1})")]
     NotText(String, String),
-    #[error("robots.txt disallows fetching {0} (set web.robots to off to ignore robots.txt)")]
+    #[error(
+        "robots.txt disallows fetching {0}: the site forbids automated fetching. Do not retry this URL or other pages of the host; use another source, or ask the user (only they can allow it, by setting web.robots to off)"
+    )]
     Robots(String),
     /// Bot protection or an access rule answered instead of the page.
     #[error("{}", blocked_message(.url, .reason, .tried))]
@@ -1104,6 +1106,12 @@ mod tests {
         let refused = web.fetch(&format!("{base}/named"), 0, 0).await.unwrap_err();
         assert!(matches!(refused, WebError::Robots(_)), "{refused}");
         assert!(refused.to_string().contains("web.robots"), "{refused}");
+        // The refusal names the rule and the next step: do not retry, use another source.
+        assert!(
+            refused.to_string().contains("forbids automated fetching"),
+            "{refused}"
+        );
+        assert!(refused.to_string().contains("Do not retry"), "{refused}");
         assert!(web.fetch(&format!("{base}/open"), 0, 0).await.is_ok());
         assert_eq!(count(&pages), 2, "the disallowed page was never requested");
         assert_eq!(count(&robots), 1, "robots.txt is fetched once per host");

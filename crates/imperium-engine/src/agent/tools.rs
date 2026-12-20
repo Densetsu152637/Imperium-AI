@@ -390,7 +390,7 @@ impl Agent {
         let unloaded = lock(&self.unloaded);
         (!unloaded.is_empty()).then(|| {
             format!(
-                "error: load the required context first with context_load: {}",
+                "error: workflow gate (writes and commands are held until the required context is loaded): load the required context first by calling context_load once with all of these references, then repeat this call: {}",
                 unloaded.join(", ")
             )
         })
@@ -423,6 +423,7 @@ impl Agent {
             }
         }
         lock(&self.unloaded).retain(|reference| !loaded.contains(reference));
+        lock(&self.loaded).extend(loaded.iter().cloned());
         if !loaded.is_empty() {
             self.emit(SessionEvent::ContextLoaded { references: loaded });
         }
@@ -1147,7 +1148,7 @@ impl Agent {
                     approved = self.approve_with(&name, &question, None, false, false) => approved,
                 };
                 (!asked).then(|| {
-                    let text = "The user denied this action.".to_owned();
+                    let text = self.denial_text(Approval::Declined).to_owned();
                     denied(
                         DeniedBy::User,
                         self.tool_finished(&tool_call, &name, false, text, None),
@@ -1223,11 +1224,21 @@ impl Agent {
         self.tool_finished_as(call, tool, ok, false, output, started)
     }
 
-    /// A call whose approval was not given never ran. The model is told the same either way;
-    /// only a person's own decline is a rejection for escalation (`approval_declined`), never a
+    /// What the model is told when `approval` was not given, naming who refused: a person, the
+    /// headless host, or no one.
+    fn denial_text(&self, approval: Approval) -> &'static str {
+        match approval {
+            Approval::TimedOut => rejections::UNANSWERED,
+            _ if self.shared.headless => rejections::DENIED_HEADLESS,
+            _ => rejections::DENIED,
+        }
+    }
+
+    /// A call whose approval was not given never ran. The model is told who refused (see
+    /// [`Agent::denial_text`]); only a person's own decline is a rejection for escalation (`approval_declined`), never a
     /// program's approval time running out.
     fn denied_approval(&self, call: &ToolCall, tool: &str, approval: Approval) -> String {
-        let text = self.denied(DeniedBy::User, rejections::DENIED.into());
+        let text = self.denied(DeniedBy::User, self.denial_text(approval).into());
         self.tool_finished_as(
             call,
             tool,

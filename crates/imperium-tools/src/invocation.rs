@@ -14,7 +14,9 @@ pub enum ToolError {
     UnknownTool(String),
     #[error("invalid arguments: {0}")]
     Invalid(String),
-    #[error("{0} is outside the workspace")]
+    #[error(
+        "{0} is outside the workspace; use a path inside it (a relative path works, and `.` is the workspace root)"
+    )]
     OutsideWorkspace(String),
     #[error("{0} is read-only: a read-only grant or mount allows reading it, not writing")]
     ReadOnly(String),

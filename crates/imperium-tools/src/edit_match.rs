@@ -37,7 +37,7 @@ pub(crate) fn replace_matches(
         }
     }
     Err(ToolError::Invalid(format!(
-        "old_string not found in {path}"
+        "old_string not found in {path}; the file may have changed since you read it, so read it again and copy the text exactly"
     )))
 }
 
