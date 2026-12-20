@@ -2441,7 +2441,9 @@ command, where bubblewrap would mask the path. Unlike bubblewrap's masks, the ru
 `~/.config/gh` unreadable whatever `github.session_gh` says, since nothing in `HOME` but the two
 files is allowed. For the same reason this backend cannot keep a session folder's own `.imperium`,
 `.claude`, `.claude-plugin` and `.mcp.json` read-only, as bubblewrap (for those that exist) and
-Seatbelt (existing or not) do; that gap is known and tracked.
+Seatbelt (existing or not) do; that gap is known and tracked. The Seatbelt rule covers those names
+at any depth, so a command on macOS cannot write a nested one either (an `npm install` of a package
+that ships a `.claude` folder fails there).
 
 What the backend mediates depends on the kernel. The ruleset handles exactly the rights the
 kernel has, and only a ruleset the kernel enforces whole counts as confinement: a partly enforced

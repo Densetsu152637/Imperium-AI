@@ -263,6 +263,28 @@ async fn open_checked(
             "{path}: not a regular file; not written"
         )));
     }
+    // Windows: a cloud placeholder or compressed file carries a reparse tag that is not a link;
+    // the handle above bypassed the filter driver that serves it, so the write goes through an
+    // ordinary handle. The path check below still decides what it reached.
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            let reopened = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(full)
+                .map_err(io_error)?;
+            if !reopened.metadata().map_err(io_error)?.is_file() {
+                return Err(ToolError::Invalid(format!(
+                    "{path}: not a regular file; not written"
+                )));
+            }
+            reopened
+        } else {
+            file
+        }
+    };
     // A second name for the same file (a hard link a confined command made to a guarded file)
     // is refused: the permission floor ran on this name, not on the other one.
     if has_other_names(&metadata) {

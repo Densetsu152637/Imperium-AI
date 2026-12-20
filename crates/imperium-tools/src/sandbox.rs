@@ -590,7 +590,7 @@ impl Sandbox {
                     && let Some(link) = linked_config(&writable)
                 {
                     return Err(ToolError::Io(format!(
-                        "{} is a symbolic link; the OS tier cannot keep a command from replacing                          it, so commands are refused until it is a plain file or folder",
+                        "{} is a symbolic link; the OS tier cannot keep a command from replacing it, so commands are refused until it is a plain file or folder",
                         link.display()
                     )));
                 }
@@ -619,6 +619,12 @@ impl Sandbox {
                 image,
                 network,
             } => {
+                if !read_only && let Some(link) = linked_config(roots) {
+                    return Err(ToolError::Io(format!(
+                        "{} is a symbolic link; the container tier cannot keep a command from                          replacing it, so commands are refused until it is a plain file or folder",
+                        link.display()
+                    )));
+                }
                 let mut process = Command::new(runtime);
                 let mut args = container_args(roots, grants, image, *network, command, read_only);
                 // After `run --rm -i`: the caps are the container's own, since its memory is
@@ -2471,7 +2477,9 @@ mod tests {
         let rule = project_config_rule("/Users/me/my.project");
         assert!(profile.contains(&rule), "{profile}");
         assert!(
-            rule.starts_with(r#"(deny file-write* file-link (regex #"^/Users/me/my\.project/(.*/)?("#),
+            rule.starts_with(
+                r#"(deny file-write* file-link (regex #"^/Users/me/my\.project/(.*/)?("#
+            ),
             "{rule}"
         );
         assert!(rule.contains(r"\.[cC][lL][aA][uU][dD][eE]|"), "{rule}");
@@ -2500,7 +2508,10 @@ mod tests {
             "{profile}"
         );
         let rule = project_config_rule("/Users/me/ws");
-        assert!(rule.starts_with("(deny file-write* file-link (regex"), "{rule}");
+        assert!(
+            rule.starts_with("(deny file-write* file-link (regex"),
+            "{rule}"
+        );
         assert!(rule.contains("/(.*/)?("), "{rule}");
     }
 
@@ -2541,6 +2552,16 @@ mod tests {
             Some(dir.path().join(".claude"))
         );
         let error = Sandbox::Os { network: false }
+            .named_command(&[dir.path()], &[], "x", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        let container = Sandbox::Container {
+            runtime: "docker".into(),
+            image: "img".into(),
+            network: false,
+        };
+        let error = container
             .named_command(&[dir.path()], &[], "x", None, false)
             .unwrap_err()
             .to_string();

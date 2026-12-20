@@ -182,7 +182,7 @@ impl Support {
                 "this host has the user's session sockets (session bus, systemd user manager, \
                  keyring, SSH or GPG agent, display server), and this kernel's Landlock cannot \
                  keep commands from connecting to them (it needs Landlock ABI 9); use \
-                 isolation.os_backend = \"bwrap\", which hides their files and folders (with                  isolation.network = true it shares the host's network namespace, so abstract                  sockets such as X11's stay reachable)",
+                 isolation.os_backend = \"bwrap\", which hides their files and folders (with isolation.network = true it shares the host's network namespace, so abstract sockets such as X11's stay reachable)",
             ));
         }
         None
