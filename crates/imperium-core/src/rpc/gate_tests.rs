@@ -640,41 +640,60 @@ async fn a_harness_that_claimed_a_task_back_archives_it() {
     let created = call(
         &mut first,
         SessionCreate::NAME,
-        json!({"project_dir": folder.path(), "temporary_environment": true}),
+        json!({"project_dir": folder.path(), "temporary_environment": true,
+               "release_on_idle": true}),
     )
     .await
     .expect("the session is created");
     let id = created["session_id"].as_str().unwrap().to_string();
+    let claim = json!({"session_id": id, "action": "release_on_idle"});
+    let archive = json!({"session_id": id, "action": "archive"});
 
-    // After a reconnect the new connection claims the session; it may then end it.
+    // While the creator is connected nobody else takes its task or ends it.
     let mut second = other(&daemon);
-    let refused = call(
-        &mut second,
-        SessionControl::NAME,
-        json!({"session_id": id, "action": "archive"}),
-    )
-    .await;
-    assert_refused(&refused, "archiving before claiming it");
+    let refused = call(&mut second, SessionControl::NAME, claim.clone()).await;
+    assert_refused(&refused, "claiming a live connection's session");
+    let refused = call(&mut second, SessionControl::NAME, archive.clone()).await;
+    assert_refused(&refused, "archiving it");
+
+    // Once the creator is gone (a reconnecting harness) the claim is open, and only the
+    // claiming connection may then archive.
+    drop(first);
+    call(&mut second, SessionControl::NAME, claim)
+        .await
+        .expect("the claim is taken");
+    let refused = call(&mut other(&daemon), SessionControl::NAME, archive.clone()).await;
+    assert_refused(&refused, "archiving a session another connection claimed");
+    call(&mut second, SessionControl::NAME, archive)
+        .await
+        .expect("the claiming connection archives its task");
+}
+
+#[tokio::test]
+async fn a_bare_folder_found_as_a_widening_environment_is_the_users() {
+    let daemon = daemon();
+    let folder = tempfile::tempdir().unwrap();
     call(
-        &mut second,
-        SessionControl::NAME,
-        json!({"session_id": id, "action": "release_on_idle"}),
+        &mut user(&daemon),
+        "environments.create",
+        json!({"name": "Wide", "folders": [folder.path()], "permissions": {"grants": [],
+            "rules": [{"tool": "bash", "pattern": "*", "action": "allow"}]}}),
     )
     .await
-    .expect("the claim is taken");
-    // The claim belongs to the second connection alone.
+    .expect("the environment is created with an allow rule");
+    // The folder reached through a link: the environment the store finds is the one judged.
+    let link = tempfile::tempdir().unwrap();
+    let link_path = link.path().join("project");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(folder.path(), &link_path).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_dir(folder.path(), &link_path).unwrap();
     let refused = call(
         &mut other(&daemon),
-        SessionControl::NAME,
-        json!({"session_id": id, "action": "archive"}),
+        SessionCreate::NAME,
+        json!({"project_dir": link_path}),
     )
     .await;
-    assert_refused(&refused, "archiving a session another connection claimed");
-    call(
-        &mut second,
-        SessionControl::NAME,
-        json!({"session_id": id, "action": "archive"}),
-    )
-    .await
-    .expect("the claiming connection archives its task");
+    assert_refused(&refused, "a session in a widening environment found by link");
+    assert!(daemon.state.sessions().is_empty());
 }

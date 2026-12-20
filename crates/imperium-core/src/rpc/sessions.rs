@@ -776,6 +776,9 @@ impl Connection {
                     CreateError::UnavailableOnServer(feature) => {
                         return errors::unavailable_on_server(feature);
                     }
+                    CreateError::Environment(crate::environments::EnvironmentError::Refused(
+                        _,
+                    )) => codes::FORBIDDEN,
                     CreateError::Project(..)
                     | CreateError::Environment(_)
                     | CreateError::Runtime(_)
@@ -787,6 +790,23 @@ impl Connection {
                 ErrorObject::new(code, error.to_string())
             })?;
         let summary = self.state.summary(&session);
+        // The environment the store handed the run is the one judged for widening
+        // permissions, not the one `eval_gate` saw before: one that allows more is the user's.
+        if let Some(env) = summary
+            .environment_id
+            .as_deref()
+            .and_then(|id| self.state.environments().get(id))
+            && widening_permissions(&env.permissions)
+            && let Err(error) = self.user_only_widening(
+                false,
+                "start a session in an environment whose own permissions allow more",
+            )
+        {
+            let id = session.id().to_string();
+            drop(session);
+            let _ = self.state.delete_session(&id, false);
+            return Err(error);
+        }
         Ok((
             SessionCreateResult {
                 session_id: session.id().to_string(),
@@ -897,6 +917,19 @@ impl Connection {
                 )
             {
                 Ok((env, made)) => {
+                    // The environment the store returned is the one judged, not the one the
+                    // early lookup saw: a link flipped in between changes nothing here.
+                    if widening_permissions(&env.permissions)
+                        && let Err(error) = self.user_only_widening(
+                            false,
+                            "start a session in an environment whose own permissions allow more",
+                        )
+                    {
+                        if made {
+                            self.state.sweep_temporary_environment(&env.id);
+                        }
+                        return Err(error);
+                    }
                     let created = self.state.create_in_environment(&env.id, model, options());
                     // A temporary environment made for a session that did not start is not left.
                     if made && created.is_err() {
@@ -917,6 +950,9 @@ impl Connection {
             let code = match &error {
                 CreateError::UnavailableOnServer(feature) => {
                     return errors::unavailable_on_server(feature);
+                }
+                CreateError::Environment(crate::environments::EnvironmentError::Refused(_)) => {
+                    codes::FORBIDDEN
                 }
                 CreateError::Project(..)
                 | CreateError::Environment(_)
@@ -1000,6 +1036,8 @@ impl Connection {
     ) -> impl Future<Output = Result<SessionControlResult, ErrorObject>> + Send + 'static {
         let state = Arc::clone(&self.state);
         let release_id = self.release_id;
+        let created_here = self.created_sessions.contains(&params.session_id);
+        let is_user = self.is_the_user();
         async move {
             // Archiving works on archived sessions too (which are not running).
             match params.action.as_str() {
@@ -1008,6 +1046,14 @@ impl Connection {
                         return Err(ErrorObject::new(
                             codes::INVALID_PARAMS,
                             format!("no running session {}", params.session_id),
+                        ));
+                    }
+                    // Only the user, the session's creator, or anyone once its owner is gone
+                    // (a harness that reconnected) claims it: a live connection's task cannot
+                    // be taken over and archived by another.
+                    if !created_here && !is_user && !state.release_orphaned(&params.session_id) {
+                        return Err(forbidden(
+                            "another connection holds this session; it can be claimed once                              that connection has ended",
                         ));
                     }
                     state.claim_release(&params.session_id, release_id);

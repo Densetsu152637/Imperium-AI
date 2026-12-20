@@ -99,6 +99,13 @@ impl DaemonState {
         });
     }
 
+    /// Whether session `id`'s release is orphaned: its connection ended (or the daemon
+    /// restarted), so any harness may claim it. A session held by a connection that is still
+    /// open, or not marked at all, is not.
+    pub(crate) fn release_orphaned(&self, id: &str) -> bool {
+        matches!(self.releases.owners().get(id), Some(Owner::Orphaned(_)))
+    }
+
     /// Whether session `id` is marked for release to connection `owner` and sits in a temporary
     /// environment: a session this connection started or claimed for a task, which it may end
     /// by archiving. Any caller can already claim a session and disconnect, which archives it,

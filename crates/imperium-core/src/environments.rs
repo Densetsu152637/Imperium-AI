@@ -290,11 +290,10 @@ impl Environments {
             .map_err(EnvironmentError::Invalid)?
             .unwrap_or_default();
         let mut checked: Vec<String> = Vec::new();
+        let mut given_as: Vec<(String, String)> = Vec::new();
         for given in &params.folders {
             let folder = folder_for(&runtime, given)?;
-            if let Some(reason) = guard.and_then(|guard| guard(given, &folder)) {
-                return Err(EnvironmentError::Refused(reason));
-            }
+            given_as.push((given.clone(), folder.clone()));
             if !checked
                 .iter()
                 .any(|known| same_in(&runtime, known, &folder))
@@ -327,6 +326,13 @@ impl Environments {
         }
         normalize(&mut env);
         self.change(|list| {
+            // The guard runs under the store's lock, as the environment is added: no other
+            // change to the list lies between the judgement and the insert.
+            for (given, folder) in &given_as {
+                if let Some(reason) = guard.and_then(|guard| guard(given, folder)) {
+                    return Err(EnvironmentError::Refused(reason));
+                }
+            }
             list.push(env.clone());
             Ok(())
         })?;
@@ -761,6 +767,7 @@ impl Environments {
         guard: Option<FolderGuard<'_>>,
     ) -> Result<(EnvironmentInfo, bool), EnvironmentError> {
         if let Some(env) = self.existing_for_folder(folder)? {
+            guard_first_folder(&env, guard)?;
             return Ok((env, false));
         }
         Ok((self.create_for_folder_as(folder, temporary, guard)?, true))
@@ -834,6 +841,7 @@ impl Environments {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(env) = self.existing_for_folder(folder)? {
+            guard_first_folder(&env, guard)?;
             if let Some(users) = made.get_mut(&env.id) {
                 *users += 1;
             }
@@ -1027,6 +1035,22 @@ pub(crate) fn narrowed_folder(
             .is_ok_and(|folder| canonical.starts_with(folder))
     });
     if inside { Ok(resolved) } else { Err(outside()) }
+}
+
+/// Judges the folder an existing environment was found by (its first, the working directory)
+/// with `guard`, as a folder the caller is about to be given: a link flipped between the
+/// caller's own check and this lookup cannot hand over an environment on a protected folder.
+fn guard_first_folder(
+    env: &EnvironmentInfo,
+    guard: Option<FolderGuard<'_>>,
+) -> Result<(), EnvironmentError> {
+    match (guard, env.folders.first()) {
+        (Some(guard), Some(first)) => match guard(first, first) {
+            Some(reason) => Err(EnvironmentError::Refused(reason)),
+            None => Ok(()),
+        },
+        _ => Ok(()),
+    }
 }
 
 /// A folder as the environment keeps it: an existing local folder, or for a remote runtime an
