@@ -258,17 +258,24 @@ async fn open_checked(
     })?;
     let file = file.into_std().await;
     let metadata = file.metadata().map_err(io_error)?;
-    if !metadata.is_file() || is_reparse_point(&metadata) {
+    if !metadata.is_file() || is_name_surrogate(&metadata) {
         return Err(ToolError::Invalid(format!(
             "{path}: not a regular file; not written"
         )));
     }
+    // A second name for the same file (a hard link a confined command made to a guarded file)
+    // is refused: the permission floor ran on this name, not on the other one.
+    if has_other_names(&metadata) {
+        return Err(ToolError::Invalid(format!(
+            "{path}: has more than one hard link; not written"
+        )));
+    }
+    // The checks ran on `full`, which is fully resolved; a handle that reached any other place
+    // (a folder swapped for a link after the checks) is refused, because the permission floor
+    // never ran on the place reached.
     let reached = file_locks::final_path(&file).map_err(io_error)?;
-    if file_locks::plain(&reached) != file_locks::plain(full)
-        && workspace
-            .resolve_writable(&reached.to_string_lossy())
-            .is_err()
-    {
+    let reached = file_locks::plain(&reached).to_string_lossy().to_lowercase();
+    if reached != file_locks::plain(full).to_string_lossy().to_lowercase() {
         return Err(ToolError::OutsideWorkspace(path.to_string()));
     }
     Ok(tokio::fs::File::from_std(file))
@@ -288,17 +295,24 @@ fn is_link_refusal(error: &std::io::Error) -> bool {
 }
 
 /// Whether the opened file is a link or junction (Windows opens it as itself, see
-/// [`open_checked`]).
-fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
+/// [`open_checked`]). Only name surrogates count: a cloud file (OneDrive) keeps a reparse
+/// attribute while it is an ordinary file, and its writes are fine.
+fn is_name_surrogate(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Whether the file has other names (hard links). Not known on Windows, where the std API for
+/// the count is unstable; a confined Windows command cannot link into the workspace.
+fn has_other_names(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
     {
-        use std::os::windows::fs::MetadataExt;
-        // FILE_ATTRIBUTE_REPARSE_POINT
-        metadata.file_attributes() & 0x400 != 0
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink() > 1
     }
-    #[cfg(not(windows))]
+    #[cfg(not(unix))]
     {
-        metadata.file_type().is_symlink()
+        let _ = metadata;
+        false
     }
 }
 

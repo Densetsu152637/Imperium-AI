@@ -55,16 +55,16 @@ const SYSTEM_FOLDERS: [&str; 8] = [
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt",
 ];
 
-/// The device nodes a command may use (and nothing else in `/dev`): no other terminal, no disk,
-/// no `/dev/pts` (the user's terminal panes) and no `/dev/ptmx`.
+/// The device nodes a command may use (and nothing else in `/dev`): no terminal (not even
+/// `/dev/tty`, whose `ioctl` can inject keystrokes into the daemon's own terminal), no disk, no
+/// `/dev/pts` (the user's terminal panes) and no `/dev/ptmx`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const DEVICE_FILES: [&str; 6] = [
+const DEVICE_FILES: [&str; 5] = [
     "/dev/null",
     "/dev/zero",
     "/dev/full",
     "/dev/random",
     "/dev/urandom",
-    "/dev/tty",
 ];
 
 /// The files of `HOME`, relative to it, a command may read (and nothing else in `HOME`).
@@ -769,6 +769,7 @@ mod tests {
             );
             assert!(rules.contains(&(PathBuf::from("/dev/null"), Access::Device)));
             assert!(rules.contains(&(PathBuf::from("/dev/urandom"), Access::Device)));
+            assert!(!rules.iter().any(|(path, _)| path == Path::new("/dev/tty")));
         }
 
         #[tokio::test]

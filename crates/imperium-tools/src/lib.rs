@@ -40,8 +40,8 @@ pub use runtime::{ProcessRunner, ProcessSpec, Remote, RunOutput, Runner};
 #[cfg(feature = "test-support")]
 pub use sandbox::forget_daemon_paths;
 pub use sandbox::{
-    Sandbox, guard_from_commands, hide_from_os_sandbox, hide_loopback_port,
-    leave_writable_in_guards, require_present,
+    Sandbox, guard_from_commands, guard_from_commands_if_made, hide_from_os_sandbox,
+    hide_loopback_port, leave_writable_in_guards, require_present,
 };
 pub use search::{GrepQuery, Scope};
 pub use workspace::{

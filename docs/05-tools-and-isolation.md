@@ -2354,7 +2354,8 @@ and close and checks none holds one). Opening the pseudo terminal with close-on-
 would need replacing `portable-pty`'s spawn; it is not done.
 
 The OS sandbox tier hides the device: bubblewrap mounts a fresh `/dev` (`--dev /dev`, with a
-devpts of its own), so the host's `/dev/pts/<n>` is not there, and the
+devpts of its own) and starts the command in a new session (`--new-session`, no controlling
+terminal; the Landlock backend does not open `/dev/tty` either), so the host's `/dev/pts/<n>` is not there, and the
 Seatbelt profile refuses reading, writing and `ioctl` on every `/dev/tty...` but `/dev/tty`
 itself (the command's own controlling terminal), every `/dev/pty...` and `/dev/ptmx`, after every
 allow (`/dev/null`, `/dev/zero` and `/dev/urandom` stay). A test opens a terminal, runs a
@@ -2455,7 +2456,8 @@ connection needs, which lives in files the ruleset hides, is the protection. Whe
 session sockets exist on the host (the runtime folder with the session bus, the systemd user
 manager, the keyring and agents; `SSH_AUTH_SOCK`; `~/.gnupg/S.gpg-agent`; an X11 socket or a
 display), the backend needs ABI 9 and 6 so that it can deny them, and an older kernel **refuses**
-the command (use the bubblewrap backend, which hides them). The variables that name the desktop
+the command (the bubblewrap backend hides the socket files and folders, but with the network on it
+shares the host's network namespace, so abstract sockets such as X11's stay reachable). The variables that name the desktop
 session (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
 `XDG_RUNTIME_DIR` and the like) are removed from every OS-tier command. UDP is never covered.
 A kernel without Landlock (or without the ABI `isolation.network = false` needs) **fails

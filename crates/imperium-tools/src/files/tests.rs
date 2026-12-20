@@ -741,3 +741,62 @@ async fn writes_refuse_a_folder_swapped_for_a_link_after_the_checks() {
     assert!(tool.await.unwrap().is_err());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
 }
+
+/// A second name for a guarded file (a hard link a confined command made inside the workspace)
+/// is not written: the permission floor ran on this name, not on the guarded one.
+#[cfg(unix)]
+#[tokio::test]
+async fn writes_refuse_a_file_with_another_hard_link() {
+    for edit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude");
+        std::fs::create_dir(&config).unwrap();
+        let guarded = config.join("settings.json");
+        std::fs::write(&guarded, "kept x").unwrap();
+        std::fs::hard_link(&guarded, dir.path().join("link.txt")).unwrap();
+        let workspace = Workspace::new(dir.path()).unwrap();
+        let outcome = if edit {
+            edit_file(&workspace, "link.txt", "x", "y", false).await
+        } else {
+            write_file(&workspace, "link.txt", "y").await
+        };
+        assert!(outcome.is_err(), "edit: {edit}");
+        assert_eq!(std::fs::read_to_string(&guarded).unwrap(), "kept x");
+    }
+}
+
+/// A folder on the way swapped for a link to another place inside the workspace (project
+/// configuration, which the floor only asks about) is refused too, not only one that leaves the
+/// workspace: the floor ran on the requested name.
+#[cfg(unix)]
+#[tokio::test]
+async fn writes_refuse_a_folder_swapped_for_a_link_to_project_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join(".claude");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(config.join("settings.json"), "kept").unwrap();
+    let folder = dir.path().join("sub");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("settings.json"), "x").unwrap();
+    let workspace = std::sync::Arc::new(Workspace::new(dir.path()).unwrap());
+    let unique = dir
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let hook = hooks::install("before_write", &unique);
+    let tool = tokio::spawn({
+        let workspace = std::sync::Arc::clone(&workspace);
+        async move { write_file(&workspace, "sub/settings.json", "y").await }
+    });
+    hook.arrived().await;
+    std::fs::rename(&folder, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&config, &folder).unwrap();
+    hook.release();
+    assert!(tool.await.unwrap().is_err());
+    assert_eq!(
+        std::fs::read_to_string(config.join("settings.json")).unwrap(),
+        "kept"
+    );
+}

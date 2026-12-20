@@ -68,6 +68,18 @@ pub fn guard_from_commands(paths: impl IntoIterator<Item = PathBuf>) {
     }
 }
 
+/// Like [`guard_from_commands`] for folders the operator names (plugin folders): one that does
+/// not exist and cannot be made (an unmounted drive, a folder of a removed environment) is left
+/// unguarded and returned, instead of refusing every command in the OS and container tiers
+/// until the daemon restarts. A command cannot reach what is not there to write.
+pub fn guard_from_commands_if_made(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let (made, unmade): (Vec<PathBuf>, Vec<PathBuf>) = paths
+        .into_iter()
+        .partition(|path| std::fs::create_dir_all(path).is_ok());
+    guard_from_commands(made);
+    unmade
+}
+
 /// Registers files that must exist while the daemon runs (its endpoint file). While one that
 /// existed here is missing, every command in the OS and container tiers is refused: a missing
 /// path cannot be masked, and a folder renamed away is how it would go missing.
@@ -574,6 +586,14 @@ impl Sandbox {
                 );
                 // A writable grant inside (or around) a read-only folder must not reopen it, and
                 // what the daemon loads as a writable folder's own configuration stays read-only.
+                if cfg!(not(target_os = "macos"))
+                    && let Some(link) = linked_config(&writable)
+                {
+                    return Err(ToolError::Io(format!(
+                        "{} is a symbolic link; the OS tier cannot keep a command from replacing                          it, so commands are refused until it is a plain file or folder",
+                        link.display()
+                    )));
+                }
                 let config = project_config_paths(&writable);
                 let protected: Vec<&Path> = if read_only {
                     roots.to_vec()
@@ -633,6 +653,18 @@ fn project_config_paths(writable: &[&Path]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A [`PROJECT_CONFIG`] entry directly in a `writable` folder that is a symbolic link. A bind
+/// mount lands on the link's target, so the link itself could be removed and replaced.
+fn linked_config(writable: &[&Path]) -> Option<PathBuf> {
+    writable
+        .iter()
+        .flat_map(|folder| PROJECT_CONFIG.iter().map(|name| folder.join(name)))
+        .find(|path| {
+            path.symlink_metadata()
+                .is_ok_and(|found| found.file_type().is_symlink())
+        })
+}
+
 /// The Seatbelt rule that denies writes to the [`PROJECT_CONFIG`] paths of `folder`, existing
 /// or not and in any case (macOS volumes usually ignore case, so `.Claude` is `.claude`).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -663,7 +695,7 @@ fn project_config_rule(folder: &str) -> String {
     };
     let names: Vec<String> = PROJECT_CONFIG.iter().map(|name| any_case(name)).collect();
     format!(
-        "(deny file-write* (regex #\"^{}/({})(/|$)\"))",
+        "(deny file-write* file-link (regex #\"^{}/(.*/)?({})(/|$)\"))",
         regex_escape(folder.trim_end_matches('/')),
         names.join("|")
     )
@@ -847,6 +879,26 @@ fn container_args_guarding(
             ""
         };
         args.extend(["-v".into(), format!("{shown}:{target}{mode}")]);
+        if mode.is_empty() {
+            // What the daemon loads as the folder's own configuration stays read-only inside
+            // the writable mount, as in the other tiers (see `PROJECT_CONFIG`).
+            for name in PROJECT_CONFIG {
+                let is_plain = source
+                    .join(name)
+                    .symlink_metadata()
+                    .is_ok_and(|found| !found.file_type().is_symlink());
+                if is_plain {
+                    args.extend([
+                        "-v".into(),
+                        format!(
+                            "{}/{name}:{}/{name}:ro",
+                            shown.trim_end_matches('/'),
+                            target.trim_end_matches('/')
+                        ),
+                    ]);
+                }
+            }
+        }
         let inside = |inner: &Path| -> Option<String> {
             let relative = inner.strip_prefix(source).ok()?;
             if relative.as_os_str().is_empty() {
@@ -1104,7 +1156,13 @@ fn bwrap_args(
         }
     }
     args.extend(["--chdir".into(), cwd.to_string()]);
-    args.extend(["--unshare-pid".into(), "--die-with-parent".into()]);
+    // `--new-session`: no controlling terminal, so `/dev/tty`'s `ioctl` cannot inject keystrokes
+    // into the terminal the daemon was started from.
+    args.extend([
+        "--unshare-pid".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+    ]);
     if !network {
         args.push("--unshare-net".into());
     }
@@ -1189,7 +1247,11 @@ fn seatbelt_profile(
             .to_string()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-        profile.push_str(&format!("(deny file-write* (subpath \"{quoted}\"))"));
+        // `file-link` too: a hard link to a guarded file made inside a writable folder
+        // would be another name for it, writable there.
+        profile.push_str(&format!(
+            "(deny file-write* file-link (subpath \"{quoted}\"))"
+        ));
     }
     for guard in &guards.folders {
         for path in writable {
@@ -1205,7 +1267,11 @@ fn seatbelt_profile(
     }
     for path in protected {
         let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
-        profile.push_str(&format!("(deny file-write* (subpath \"{quoted}\"))"));
+        // `file-link` too: a hard link to a guarded file made inside a writable folder
+        // would be another name for it, writable there.
+        profile.push_str(&format!(
+            "(deny file-write* file-link (subpath \"{quoted}\"))"
+        ));
     }
     let mut ancestors: Vec<&Path> = Vec::new();
     for mask in hidden {
@@ -1462,7 +1528,7 @@ mod tests {
         assert!(profile.contains("(subpath \"/data/scratch\")"), "{profile}");
         assert!(
             profile.ends_with(&format!(
-                "(deny file-write* (subpath \"/home/me/project\")){TERMINAL_DEVICES}{PROCESS_SPAWNING}(deny network*)"
+                "(deny file-write* file-link (subpath \"/home/me/project\")){TERMINAL_DEVICES}{PROCESS_SPAWNING}(deny network*)"
             )),
             "{profile}"
         );
@@ -1908,7 +1974,7 @@ mod tests {
         };
         let profile = seatbelt_profile(&writable, &[], &guards, &[], &[], true);
         let deny = profile
-            .find("(deny file-write* (subpath \"/Users/me/data\"))")
+            .find("(deny file-write* file-link (subpath \"/Users/me/data\"))")
             .expect(&profile);
         let allow = profile
             .find("(allow file-write* (subpath \"/Users/me/data/workspaces/p\"))")
@@ -2405,7 +2471,7 @@ mod tests {
         let rule = project_config_rule("/Users/me/my.project");
         assert!(profile.contains(&rule), "{profile}");
         assert!(
-            rule.starts_with(r#"(deny file-write* (regex #"^/Users/me/my\.project/("#),
+            rule.starts_with(r#"(deny file-write* file-link (regex #"^/Users/me/my\.project/(.*/)?("#),
             "{rule}"
         );
         assert!(rule.contains(r"\.[cC][lL][aA][uU][dD][eE]|"), "{rule}");
@@ -2417,6 +2483,96 @@ mod tests {
         assert!(rule.ends_with(r#")(/|$)"))"#), "{rule}");
         // After the writable folders are allowed, so the allow does not win over it.
         assert!(profile.find("(allow file-write*").unwrap() < profile.find(&rule).unwrap());
+    }
+
+    /// A hard link to a guarded or project-config file is denied in Seatbelt (it would be another,
+    /// writable name for it), and the config rule covers any depth, not only the folder's own.
+    #[test]
+    fn seatbelt_denies_links_to_guarded_files_and_config_at_any_depth() {
+        let writable = vec!["/Users/me/ws".to_string()];
+        let guards = Guards {
+            folders: vec![PathBuf::from("/Users/me/ws/plugins")],
+            open: Vec::new(),
+        };
+        let profile = seatbelt_profile(&writable, &[], &guards, &[], &[], true);
+        assert!(
+            profile.contains("(deny file-write* file-link (subpath \"/Users/me/ws/plugins\"))"),
+            "{profile}"
+        );
+        let rule = project_config_rule("/Users/me/ws");
+        assert!(rule.starts_with("(deny file-write* file-link (regex"), "{rule}");
+        assert!(rule.contains("/(.*/)?("), "{rule}");
+    }
+
+    /// The container tier mounts the project's own configuration read-only inside a writable
+    /// folder, as the other tiers do.
+    #[test]
+    fn the_container_tier_mounts_project_config_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join(".mcp.json"), "{}").unwrap();
+        let args = container_args(&[dir.path()], &[], "img", true, "x", false).join(" ");
+        let shown = dir.path().display().to_string();
+        assert!(
+            args.contains(&format!("-v {shown}/.claude:/workspace/.claude:ro")),
+            "{args}"
+        );
+        assert!(
+            args.contains(&format!("-v {shown}/.mcp.json:/workspace/.mcp.json:ro")),
+            "{args}"
+        );
+        assert!(!args.contains(".imperium"), "{args}");
+        // Read-only already: no second mount.
+        let args = container_args(&[dir.path()], &[], "img", true, "x", true).join(" ");
+        assert!(!args.contains("/.claude:"), "{args}");
+    }
+
+    /// A symlinked config entry cannot be bound read-only (the bind lands on its target, so the
+    /// link itself could be replaced): the OS tier refuses commands there instead.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_symlinked_project_config_entry_refuses_os_tier_commands() {
+        let _only = MISSING.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join(".claude")).unwrap();
+        assert_eq!(
+            linked_config(&[dir.path()]),
+            Some(dir.path().join(".claude"))
+        );
+        let error = Sandbox::Os { network: false }
+            .named_command(&[dir.path()], &[], "x", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symbolic link"), "{error}");
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(linked_config(&[plain.path()]), None);
+    }
+
+    #[test]
+    fn bwrap_leaves_no_controlling_terminal() {
+        let args = bwrap_args(&["/p".into()], &[], &Guards::default(), &[], "/p", true);
+        assert!(args.iter().any(|arg| arg == "--new-session"), "{args:?}");
+    }
+
+    /// A plugin folder that cannot be made is neither guarded nor recorded as required.
+    #[test]
+    fn a_folder_that_cannot_be_made_is_left_unguarded_when_asked() {
+        let _only = MISSING.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("not-a-folder");
+        std::fs::write(&file, "x").unwrap();
+        let broken = file.join("plugins");
+        let unmade = guard_from_commands_if_made([broken.clone()]);
+        assert_eq!(unmade, vec![broken.clone()]);
+        assert!(!current_guards().folders.contains(&broken));
+        for sandbox in tiers() {
+            assert!(
+                sandbox
+                    .named_command(&[dir.path()], &[], "x", None, false)
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

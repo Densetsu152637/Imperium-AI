@@ -447,6 +447,23 @@ fn plugin_folders_are_guarded_from_sandboxed_commands() {
     imperium_tools::forget_daemon_paths([plugins, merged]);
 }
 
+/// A plugin folder that cannot be made is left unguarded (and logged) instead of refusing every
+/// command in the OS and container tiers daemon-wide.
+#[test]
+fn a_plugin_folder_that_cannot_be_made_does_not_block_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("not-a-folder");
+    std::fs::write(&file, "x").unwrap();
+    let broken = file.join("plugins");
+    super::protect::guard_plugin_dir(&broken);
+    let sandbox = imperium_tools::Sandbox::Os { network: false };
+    let outcome = sandbox.named_command(&[home.path()], &[], "true", None, false);
+    imperium_tools::forget_daemon_paths([broken]);
+    if let Err(error) = outcome {
+        assert!(!error.to_string().contains("is missing"), "{error}");
+    }
+}
+
 /// The TLS listeners' folders (their private keys) and the transcripts are hidden from commands;
 /// the transcripts' folders are made up front so one written while a command runs is hidden too.
 #[test]
@@ -455,10 +472,18 @@ fn tls_keys_and_transcripts_are_hidden_from_sandboxed_commands() {
     let paths = imperium_config::Paths::under(home.path());
     let _state = state_with(home.path(), "");
     let private = super::protect::daemon_private_paths(&paths);
-    for name in ["tls", "phone-tls", "sessions", "index"] {
+    for name in [
+        "tls",
+        "phone-tls",
+        "sessions",
+        "index",
+        "attachments",
+        "logs",
+        "imperium-core.log",
+    ] {
         assert!(private.contains(&paths.data_dir().join(name)), "{name}");
     }
-    for name in ["sessions", "index"] {
+    for name in ["sessions", "index", "attachments", "logs"] {
         assert!(paths.data_dir().join(name).is_dir(), "{name}");
     }
     imperium_tools::forget_daemon_paths(private);
