@@ -31,4 +31,9 @@ project_worktrees?: boolean,
  * started afterwards (an override of the global `worktrees.*`); an empty path clears it,
  * so `worktrees.*` (Settings → Worktrees) applies again.
  */
-worktree_dir?: string, };
+worktree_dir?: string, 
+/**
+ * `false` keeps a temporary environment for good (`EnvironmentInfo.temporary`); `true` is
+ * refused, so no environment of the user's can be made deletable. Added in 0.110.
+ */
+temporary?: boolean, };

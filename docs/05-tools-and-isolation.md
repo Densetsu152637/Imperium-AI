@@ -789,7 +789,8 @@ marker when there is one), so the person knows the call came from code. Auto mod
 such calls: a command, a file write or edit, or any call to a provider's or an MCP server's tool
 (an activated plugin's included) is not given to the classifier but decided as in default mode (a
 rule or a session allowance, otherwise the user is asked; in a headless run nobody answers, so it
-is denied and the program gets `RuntimeError("The user denied this action.")`), because a value
+is denied and the program gets a `RuntimeError` saying no one is there to approve it:
+"denied: headless evaluation has no one to approve this ..."), because a value
 from an earlier result can reach a later call's arguments without the model reading it. Inner
 reads are classified as direct ones are, with the program's code (cut to 4,000 characters) in the
 classifier's input as data. A program's total wait for approvals is bounded

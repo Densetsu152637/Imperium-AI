@@ -216,6 +216,10 @@ pub(crate) struct Agent {
     role: String,
     /// Required references from the latest manifest that are not loaded yet.
     unloaded: Mutex<Vec<String>>,
+    /// References this agent loaded with `context_load`. A later turn's manifest asks again only
+    /// for the ones not in here: a compaction keeps what was loaded verbatim (`compact::
+    /// pinned_context`), so what the agent has read stays read for the agent's life.
+    loaded: Mutex<HashSet<String>>,
     /// The latest local call's exact prompt plus completion tokens, and the number of messages
     /// (its reply included) they cover; the next call's prompt estimate starts from it.
     last_call: Option<(u64, usize)>,
@@ -594,6 +598,7 @@ impl Agent {
             pause: None,
             role: "leaf".into(),
             unloaded: Mutex::new(Vec::new()),
+            loaded: Mutex::new(HashSet::new()),
             last_call: None,
             last_reported: None,
             single_call: false,

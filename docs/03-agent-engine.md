@@ -1956,7 +1956,9 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 
 The root agent has the engine's own tools, plus `web_search` and `web_fetch`: the schemas and
 citation rules are the real ones, search returns an error ("turned off in headless evals"), and
-`web_fetch` asks, so it is denied unless the mode is `full`. Harness aids that talk to a person
+`web_fetch` asks, so it is denied unless the mode is `full`; the denial says so ("denied:
+headless evaluation has no one to approve this; use an allowed tool or report the step as
+blocked") instead of reporting a user's decision. Harness aids that talk to a person
 (`request_clarification`, rewrites, hints) are off unless `--flag attended=true`, and `auto`
 counts as on only with `--local` (the root model runs on this machine, as in the product). What
 makes a run differ between machines is left out: the user's models (subagents use the run's own
