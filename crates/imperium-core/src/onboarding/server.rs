@@ -21,6 +21,14 @@ pub(crate) fn apply_setting(state: &DaemonState, key: &str) {
         "policy.personality" => apply_saved(state, |next, fresh| {
             next.policy.clone_from(&fresh.policy);
         }),
+        // Read when a session is created and by `harnesses.list`, so new sessions and the
+        // desktop's profile picker use them at once; a running session keeps its pinned harness.
+        "ratio.enabled" => apply_saved(state, |next, fresh| {
+            next.ratio.enabled = fresh.ratio.enabled;
+        }),
+        "harness.select" => apply_saved(state, |next, fresh| {
+            next.harness.select.clone_from(&fresh.harness.select);
+        }),
         "runtime.llamacpp.custom_path" => apply_saved(state, |next, fresh| {
             next.runtime
                 .llamacpp
