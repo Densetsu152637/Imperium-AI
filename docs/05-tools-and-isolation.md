@@ -2419,7 +2419,8 @@ commands in bubblewrap, which needs namespaces and mounts that Docker's default 
 AppArmor profiles refuse. With `os_backend = "landlock"` the command's own process restricts
 itself, just before it runs its program, with no namespace and no mount. The ruleset is an
 allow-list: read and execute in `/usr`, `/bin`, `/sbin`, `/lib*`, `/etc`, `/opt` and `/proc`;
-read, write and `ioctl` of device files in `/dev`; from `HOME` only `.gitconfig` and
+read, write and `ioctl` of only the harmless device nodes (`/dev/null`, `zero`, `full`, `random`,
+`urandom`, `tty`), not the rest of `/dev`; from `HOME` only `.gitconfig` and
 `.ssh/known_hosts`, read only (so `~/.ssh/id_*`, `~/.config/gh/hosts.yml` and
 `~/.git-credentials` cannot be read, and nothing can be written in `HOME`); read and write in the
 session's folders and writable grants (read only in a read-only mount and for read-only grants);
@@ -2437,17 +2438,26 @@ grant, or one of the system folders above, that contains something the daemon hi
 workspace of `~` that holds the daemon's data folder, a passphrase file under `/etc`) refuses the
 command, where bubblewrap would mask the path. Unlike bubblewrap's masks, the ruleset leaves
 `~/.config/gh` unreadable whatever `github.session_gh` says, since nothing in `HOME` but the two
-files is allowed.
+files is allowed. For the same reason this backend cannot keep a session folder's own `.imperium`,
+`.claude`, `.claude-plugin` and `.mcp.json` read-only, as bubblewrap (for those that exist) and
+Seatbelt (existing or not) do; that gap is known and tracked.
 
-What the backend mediates depends on the kernel, and the ruleset asks for all of it, best effort.
-File rights are enforced from Linux 5.13 (ABI 1), truncation from 6.2 (ABI 3), device `ioctl`
-from 6.10 (ABI 5). TCP `connect` and `bind` are denied with `isolation.network = false` from 6.7
+What the backend mediates depends on the kernel. The ruleset handles exactly the rights the
+kernel has, and only a ruleset the kernel enforces whole counts as confinement: a partly enforced
+one is refused, never used. Truncation (Linux 6.2, ABI 3) is required, so a kernel older than
+6.2 refuses commands; device `ioctl` is mediated from 6.10 (ABI 5). TCP `connect` and `bind` are denied with `isolation.network = false` from 6.7
 (ABI 4), a hard requirement for that setting. From 6.12 (ABI 6) signals to, and abstract Unix
 sockets of, processes outside the command's domain are scoped. Connecting to a pathname Unix
 socket is checked only from ABI 9 (a kernel newer than 6.12): there it needs a rule, and only the
 session's folders and the per-command folder have one; on older kernels a command **can** connect
 to `/run/imperium/daemon.sock` even though it cannot read the folder, and the token that every
-connection needs, which lives in files the ruleset hides, is the protection. UDP is never covered.
+connection needs, which lives in files the ruleset hides, is the protection. Where the user's
+session sockets exist on the host (the runtime folder with the session bus, the systemd user
+manager, the keyring and agents; `SSH_AUTH_SOCK`; `~/.gnupg/S.gpg-agent`; an X11 socket or a
+display), the backend needs ABI 9 and 6 so that it can deny them, and an older kernel **refuses**
+the command (use the bubblewrap backend, which hides them). The variables that name the desktop
+session (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
+`XDG_RUNTIME_DIR` and the like) are removed from every OS-tier command. UDP is never covered.
 A kernel without Landlock (or without the ABI `isolation.network = false` needs) **fails
 closed**: the command is not run, and the message names the two choices, a host with Landlock or
 `isolation.tier = "policy"` set knowingly, which gives agents' commands every secret. On macOS
