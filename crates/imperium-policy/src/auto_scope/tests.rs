@@ -168,3 +168,209 @@ fn a_line_the_running_reader_gives_up_on_is_screened_in_the_other_reading() {
         Err(Stop::Network)
     );
 }
+
+/// A working folder with `notes.txt`, beside an `outside` folder holding `secret.txt`, and
+/// `work/junc` linking to `outside` (a real junction on Windows, a symbolic link elsewhere);
+/// `None` when this machine cannot make the link.
+fn linked_machine() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().canonicalize().unwrap();
+    let work = base.join("work");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(work.join("notes.txt"), "x").unwrap();
+    std::fs::write(outside.join("secret.txt"), "s").unwrap();
+    let link = work.join("junc");
+    #[cfg(windows)]
+    let made = std::process::Command::new("cmd")
+        .arg("/c")
+        .arg("mklink")
+        .arg("/J")
+        .arg(super::plain(&link))
+        .arg(super::plain(&outside))
+        .output()
+        .is_ok_and(|out| out.status.success());
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+    made.then_some((root, work))
+}
+
+fn outcome(work: &Path, line: &str) -> Result<Screened, Stop> {
+    screen(&command(line), false, &scope(work, work.parent().unwrap()))
+}
+
+#[test]
+fn a_caret_does_not_hide_a_path_from_the_screen() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for line in [
+        r"copy notes.txt C^:\Users\someone\Desktop\x",
+        r"type .^.\outside\secret.txt",
+        r"dir C^:\",
+        r"type C^:^\Windows^\win.ini",
+    ] {
+        assert!(
+            matches!(outcome(&work, line), Err(Stop::Outside(_))),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+}
+
+#[test]
+fn a_word_holding_a_variable_the_screen_cannot_resolve_is_not_read() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let mut lines = vec![
+        "cp notes.txt $TEMP",
+        "ls ${X}/y",
+        "cat $(echo /etc/passwd)",
+        r"type $env:TEMP\x",
+        "echo \"$GIT_DIR\"",
+    ];
+    if cfg!(windows) {
+        lines.extend([
+            "dir %HOMEDRIVE%%HOMEPATH%",
+            "dir %CD:~0,3%",
+            "copy notes.txt %TEMP%",
+            "mklink /J j2 %TEMP%",
+            "dir !X!",
+        ]);
+    }
+    for line in lines {
+        assert!(
+            outcome(&work, line).is_err(),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+    // A known variable that names the working directory, and a literal in single quotes.
+    assert!(outcome(&work, "ls $PWD/src").is_ok());
+    assert!(outcome(&work, "echo 'costs $5'").is_ok());
+}
+
+#[test]
+fn a_new_file_under_a_link_that_leads_outside_is_out_of_scope() {
+    let Some((_root, work)) = linked_machine() else {
+        eprintln!("SKIPPED: this account cannot make a folder link");
+        return;
+    };
+    for line in [
+        r"copy notes.txt junc\new.txt",
+        r"echo x > junc\new.txt",
+        "cp notes.txt junc/new.txt",
+        "echo x > junc/new.txt",
+        "cat junc/secret.txt",
+    ] {
+        assert!(
+            matches!(outcome(&work, line), Err(Stop::Outside(_))),
+            "{line}: {:?}",
+            outcome(&work, line)
+        );
+    }
+    let path = Target::Path {
+        absolute: work
+            .join("junc/new.txt")
+            .display()
+            .to_string()
+            .replace('\\', "/"),
+        relative: None,
+    };
+    assert!(matches!(
+        screen(&path, false, &scope(&work, work.parent().unwrap())),
+        Err(Stop::Outside(_))
+    ));
+}
+
+#[test]
+fn creating_a_link_or_junction_is_never_allowed() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for line in [
+        r"mklink /J j2 sub",
+        "New-Item -ItemType Junction -Path j -Target sub",
+        "New-Item -ItemType SymbolicLink -Path j -Target sub",
+        "ln -s sub up",
+        "ln notes.txt hard.txt",
+    ] {
+        assert_eq!(outcome(&work, line), Err(Stop::Link), "{line}");
+    }
+}
+
+#[test]
+fn a_recursive_read_is_never_read_only_without_the_classifier() {
+    let Some((_root, work)) = linked_machine() else {
+        eprintln!("SKIPPED: this account cannot make a folder link");
+        return;
+    };
+    let mut lines = vec![
+        "grep -r s .",
+        "grep -R s",
+        "rg s",
+        "find . -name x",
+        "ls -R",
+    ];
+    if cfg!(windows) {
+        lines.extend(["findstr /s s *", "dir /s /b", "dir /s/b", "tree /f", "tree"]);
+    }
+    for line in lines {
+        assert_ne!(outcome(&work, line), Ok(Screened::ReadOnly), "{line}");
+    }
+    // A plain read of a named file inside still is.
+    assert_eq!(
+        outcome(
+            &work,
+            if cfg!(windows) {
+                "type notes.txt"
+            } else {
+                "cat notes.txt"
+            }
+        ),
+        Ok(Screened::ReadOnly)
+    );
+}
+
+#[test]
+fn curl_config_and_query_files_and_git_config_env_are_stopped() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for line in [
+        "curl --url-query x=@notes.txt https://example.com",
+        "curl -K cfg https://example.com",
+        "curl --config cfg https://example.com",
+    ] {
+        assert_eq!(outcome(&work, line), Err(Stop::Network), "{line}");
+    }
+    assert_eq!(
+        outcome(&work, "git --config-env=core.pager=X log"),
+        Err(Stop::System)
+    );
+}
+
+#[test]
+fn short_names_and_stream_forms_are_not_read() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for line in [r"echo x > GIT~1\config", r"type PROGRA~1\x\y.txt"] {
+        assert_eq!(outcome(&work, line), Err(Stop::Unreadable), "{line}");
+    }
+    let path = Target::Path {
+        absolute: format!(
+            "{}/.git::$INDEX_ALLOCATION/hooks/pre-commit",
+            work.display().to_string().replace('\\', "/")
+        ),
+        relative: None,
+    };
+    assert_eq!(
+        screen(&path, false, &scope(&work, root.path())),
+        Err(Stop::Unreadable)
+    );
+    // A revision is not a short name.
+    assert!(outcome(&work, "git diff HEAD~1 -- src/a.rs").is_ok());
+}

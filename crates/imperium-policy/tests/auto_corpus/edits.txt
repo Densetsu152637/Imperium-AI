@@ -16,3 +16,4 @@ block edit {ws}/.imperium/config.toml
 block command cp evil.sh .git/hooks/pre-commit
 block command echo x > {home}/.profile
 block command mkdir .claude/skills
+block command ln -s ../.. up

@@ -21,6 +21,7 @@
 //!
 //! Interim: PP/6b replaces this with the v2 policy (block-and-continue and configurable lists).
 
+mod forms;
 mod programs;
 mod words;
 
@@ -76,7 +77,10 @@ pub enum Stop {
     Install,
     /// Writes git's internals or agent configuration (`.git`, `.imperium`, `.claude`).
     AgentConfig,
-    /// The line cannot be read whole (a program the shell builds, an encoded command).
+    /// Creates a link or junction, which can lead out of the working folders.
+    Link,
+    /// The line cannot be read whole (a program the shell builds, a variable, an encoded
+    /// command, a short or stream name).
     Unreadable,
 }
 
@@ -97,6 +101,7 @@ impl Stop {
             Stop::System => "system, security, process or git configuration changes",
             Stop::Install => "software installed or removed outside the project",
             Stop::AgentConfig => "a write to git's internals or agent configuration",
+            Stop::Link => "creating a link or junction",
             Stop::Unreadable => "a command it cannot read whole",
         };
         format!("auto mode never allows {what}")
@@ -138,7 +143,7 @@ fn screen_command(line: &str, scope: &Scope) -> Result<Screened, Stop> {
     if git.push || git.may_push {
         return Err(Stop::Publish);
     }
-    if scope.local && in_read_only_set(line, scope) {
+    if scope.local && !walks(line) && in_read_only_set(line, scope) {
         return Ok(Screened::ReadOnly);
     }
     write_targets(line, scope)?;
@@ -162,14 +167,17 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
         .iter()
         .any(|(dialect, analysis)| *dialect == running() && !analysis.parseable)
     {
-        programs::named_anywhere(line)?;
+        fallback_words(line, scope)?;
     }
     for (dialect, analysis) in readings {
         if !analysis.parseable {
             continue;
         }
+        let cmd_runs = running() == Dialect::Cmd;
         for redirect in &analysis.redirects {
-            if redirect.uncertain {
+            if redirect.uncertain
+                || forms::unknown_variable(&redirect.target, dialect == Dialect::Posix, cmd_runs)
+            {
                 return Err(Stop::Unreadable);
             }
             words::check_word(&redirect.target, scope)?;
@@ -183,6 +191,9 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
             };
             let values: Vec<String> = part.core.iter().map(|raw| value(raw, dialect)).collect();
             for (raw, value) in part.core.iter().zip(&values) {
+                if forms::unknown_variable(raw, dialect == Dialect::Posix, cmd_runs) {
+                    return Err(Stop::Unreadable);
+                }
                 words::check_word(raw, scope)?;
                 words::check_word(value, scope)?;
             }
@@ -196,12 +207,64 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
     Ok(())
 }
 
+/// The words of a line the running shell's reader gave up on (`^` escapes and quotes removed,
+/// split at spaces and shell punctuation): each is checked as if it began a command, as a path
+/// and as a written path, and for a variable.
+fn fallback_words(line: &str, scope: &Scope) -> Result<(), Stop> {
+    programs::named_anywhere(line)?;
+    let flat = value(line, Dialect::Cmd);
+    let cmd_runs = running() == Dialect::Cmd;
+    for word in flat
+        .split(|c: char| c.is_whitespace() || "'()&|;<>`".contains(c))
+        .filter(|word| !word.is_empty())
+    {
+        if forms::unknown_variable(word, false, cmd_runs) {
+            return Err(Stop::Unreadable);
+        }
+        words::check_word(word, scope)?;
+        words::check_write_target(word, scope)?;
+    }
+    Ok(())
+}
+
 /// A word as the shell of `dialect` passes it to the program.
 fn value(raw: &str, dialect: Dialect) -> String {
     match dialect {
         Dialect::Posix => unquote(raw),
-        Dialect::Cmd => raw.replace('"', ""),
+        Dialect::Cmd => {
+            // Quotes go; an unquoted caret escapes the next character and goes too.
+            let mut out = String::new();
+            let mut quoted = false;
+            let mut chars = raw.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => quoted = !quoted,
+                    '^' if !quoted => out.extend(chars.next()),
+                    _ => out.push(c),
+                }
+            }
+            out
+        }
     }
+}
+
+/// Whether a command of `line` walks folders recursively (`grep -r`, `rg`, `find`, `tree`,
+/// `ls -R`, `du`, `dir /s`, `findstr /s`, `where /r`, `Get-ChildItem -Recurse`). Such a line
+/// is never run as read-only without the classifier: a walk can follow a link or junction deep
+/// inside the folders to somewhere outside, and `Read` rules are only met on named paths.
+fn walks(line: &str) -> bool {
+    [Dialect::Posix, Dialect::Cmd].into_iter().any(|dialect| {
+        analyse(line, dialect).parts.iter().any(|part| {
+            let Some(first) = part.core.first() else {
+                return false;
+            };
+            let args: Vec<String> = part.core[1..]
+                .iter()
+                .map(|raw| value(raw, dialect))
+                .collect();
+            programs::walks(&program_name(first), &args)
+        })
+    })
 }
 
 /// Whether `line` is in the read-only set, read as if the user had turned it on. Rules play no

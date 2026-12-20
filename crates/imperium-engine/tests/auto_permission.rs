@@ -32,6 +32,8 @@ enum Classifier {
     /// The replies in turn, starting over after the last.
     Cycle(Vec<String>),
     Error,
+    /// llama.cpp's refusal of a request its context cannot hold.
+    Overflow,
 }
 
 fn verdict(allow: bool, reason: &str) -> Classifier {
@@ -119,6 +121,11 @@ async fn fake_with_subagent(
                         Classifier::Error => {
                             (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response()
                         }
+                        Classifier::Overflow => (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            "Context size has been exceeded",
+                        )
+                            .into_response(),
                     };
                 }
                 let reply = if system.starts_with("You are an Imperium subagent") {
@@ -621,6 +628,35 @@ async fn the_classifier_rests_after_repeated_fallbacks() {
 }
 
 #[tokio::test]
+async fn a_request_the_classifier_cannot_hold_asks_but_is_not_a_fallback() {
+    let fake = fake(
+        vec![
+            tool_call("write_file", r#"{"path":"1.txt","content":"x"}"#),
+            tool_call("write_file", r#"{"path":"2.txt","content":"x"}"#),
+            tool_call("write_file", r#"{"path":"3.txt","content":"x"}"#),
+            sse("Done."),
+        ],
+        Classifier::Overflow,
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::hosted(&fake);
+    setup.settings.max_fallbacks = 2;
+    let session = start(dir.path(), setup);
+    let turn = run(&session, "write three files", PermissionDecision::Deny).await;
+    assert_eq!(turn.asked.len(), 3, "{:?}", turn.asked);
+    // Every call reached the classifier: an overflow never made it rest.
+    assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
+    assert!(
+        turn.asked
+            .iter()
+            .all(|(_, summary)| !summary.contains("resting")),
+        "{:?}",
+        turn.asked
+    );
+}
+
+#[tokio::test]
 async fn an_allow_resets_the_fallback_count() {
     // ask, allow, ask, allow: never two fallbacks in a row, so the classifier never rests.
     let reply = |allow: bool| {
@@ -855,6 +891,12 @@ async fn a_command_or_path_too_long_to_read_whole_asks_without_the_classifier() 
         (
             "write_file",
             json!({"path": "d/".repeat(600), "content": "x"}).to_string(),
+        ),
+        // An edit's old and new text together over the limit, each under it.
+        (
+            "edit_file",
+            json!({"path": "run.sh", "old_string": "a".repeat(7_000), "new_string": "y".repeat(7_000)})
+                .to_string(),
         ),
         // A content over the limit: the rest of a long file is where a command can hide.
         (

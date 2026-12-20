@@ -237,11 +237,9 @@ fn command_input(command: &str, extra: &str) -> CallInput {
 /// a content longer than its limit is not classified, since the classifier would approve what it
 /// had not seen (the rest of a long file is where a command can hide).
 fn file_input(path: &str, fields: &[(&str, &str)]) -> CallInput {
-    if path.chars().count() > MAX_PATH_CHARS
-        || fields
-            .iter()
-            .any(|(_, value)| value.chars().count() > MAX_CONTENT_CHARS)
-    {
+    // The cap is on all the fields together (an edit's old and new text), not on each.
+    let content: usize = fields.iter().map(|(_, value)| value.chars().count()).sum();
+    if path.chars().count() > MAX_PATH_CHARS || content > MAX_CONTENT_CHARS {
         return Err(TOO_LONG.into());
     }
     let mut out = format!("{{\"path\": {}", quoted(path));
@@ -366,6 +364,10 @@ pub(super) fn classifier_request(
 enum Failure {
     /// The session was stopped, or this agent paused: nothing is asked, nothing counted.
     Stopped,
+    /// The request does not fit the classifier's context: the user is asked, with this reason,
+    /// and it is not a fallback (a long call says nothing about the classifier, and must not
+    /// make it rest).
+    TooLarge(String),
     /// Anything else: the user is asked, with this reason.
     Failed(String),
 }
@@ -518,6 +520,7 @@ impl Agent {
             Ok(Classified { allow, reason }) => (allow, reason, !allow),
             Err(Failure::Stopped) => return AutoGate::Stopped,
             Err(Failure::Failed(reason)) => (false, reason, true),
+            Err(Failure::TooLarge(reason)) => (false, reason, false),
         };
         // A stop that came while the classifier worked is not a fallback either.
         if self.halted() {
@@ -690,13 +693,25 @@ impl Agent {
                     + compact::MESSAGE_FORMATTING
             })
             .sum();
+        // A request the model cannot hold is asked about without the call, and not counted as
+        // a fallback.
+        if model
+            .context_window
+            .is_some_and(|window| estimate + u64::from(MAX_CLASSIFY_TOKENS) > window)
+        {
+            return Err(Failure::TooLarge(format!(
+                "the call does not fit {}'s context window",
+                model.spec
+            )));
+        }
         let prompt_tokens = u32::try_from(estimate).ok();
         let holder = self.holder();
         let started = Instant::now();
         let call = async {
             let ticket = self
                 .client_for(&model, &holder, prompt_tokens, false)
-                .await?;
+                .await
+                .map_err(|error| Failure::Failed(format!("{} failed: {error}", model.spec)))?;
             let mut ignore = |_: &str| {};
             let result = ticket
                 .client
@@ -719,7 +734,12 @@ impl Agent {
                 .await
                 .map_err(|error| {
                     self.book_failed_call(&error, &model.spec);
-                    error.to_string()
+                    let reason = format!("{} failed: {error}", model.spec);
+                    if error.is_context_overflow() {
+                        Failure::TooLarge(reason)
+                    } else {
+                        Failure::Failed(reason)
+                    }
                 });
             drop(ticket);
             result
@@ -730,9 +750,7 @@ impl Agent {
             Ok(_) = stop.wait_for(|stopped| *stopped) => return Err(Failure::Stopped),
             result = tokio::time::timeout(limit, call) => match result {
                 Ok(Ok(completion)) => completion,
-                Ok(Err(error)) => {
-                    return Err(Failure::Failed(format!("{} failed: {error}", model.spec)));
-                }
+                Ok(Err(failure)) => return Err(failure),
                 Err(_) => {
                     return Err(Failure::Failed(format!(
                         "{} took longer than {} s (permissions.auto.timeout_s)",

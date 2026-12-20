@@ -105,6 +105,9 @@ impl Folders {
 
 /// A file tool's absolute path: inside the working folders, also once its links are resolved.
 pub(super) fn check_path(absolute: &str, scope: &Scope) -> Result<(), Stop> {
+    if super::forms::alias_form(absolute) {
+        return Err(Stop::Unreadable);
+    }
     inside(Path::new(absolute), scope).map_err(|()| Stop::Outside(absolute.to_string()))
 }
 
@@ -145,6 +148,9 @@ pub(super) fn check_word(word: &str, scope: &Scope) -> Result<(), Stop> {
         candidates.push(value.trim_matches(|c| c == '"' || c == '\''));
     }
     for candidate in candidates {
+        if super::forms::alias_form(candidate) {
+            return Err(Stop::Unreadable);
+        }
         if let Some(path) = named_path(candidate, scope)?
             && inside(&path, scope).is_err()
         {
@@ -154,9 +160,9 @@ pub(super) fn check_word(word: &str, scope: &Scope) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The path a word names, when it plainly names one: `None` for a word that is not a path (a
-/// flag, a name, a URL) or a plain relative path that does not climb out with `..` and is not
-/// a link. A word that names a place the screen cannot know is out of scope.
+/// The path a word may name: `None` for an empty word, a URL, a `cmd` switch or a device; every
+/// other word is taken as a path (a flag or a name resolves inside the working directory). A
+/// word that names a place the screen cannot know is out of scope.
 fn named_path(word: &str, scope: &Scope) -> Result<Option<PathBuf>, Stop> {
     let outside = || Stop::Outside(word.to_string());
     if word.is_empty() {
@@ -221,13 +227,15 @@ fn named_path(word: &str, scope: &Scope) -> Result<Option<PathBuf>, Stop> {
     if climbs {
         return Ok(Some(scope.cwd.join(word)));
     }
-    // A plain relative word that names something on this machine: checked as it resolves, so
-    // a link (or a path through a linked folder) that leads outside is out of scope.
-    if scope.local && !word.contains(['*', '?', '[', '{']) && word.len() < 512 {
-        let path = scope.cwd.join(word);
-        if path.symlink_metadata().is_ok() {
-            return Ok(Some(path));
-        }
+    // A plain relative word: checked as it resolves on this machine, through its deepest
+    // existing folder, so a link or a junction (or a new file under one) that leads outside is
+    // out of scope. A glob is checked through the folder before its first wildcard.
+    if scope.local && word.len() < 512 {
+        let plain = match word.find(['*', '?', '[', '{']) {
+            Some(at) => word[..at].rfind(['/', '\\']).map_or("", |sep| &word[..sep]),
+            None => word,
+        };
+        return Ok(Some(scope.cwd.join(plain)));
     }
     Ok(None)
 }
@@ -249,6 +257,11 @@ fn separator(c: char) -> bool {
 
 /// The line names a credential folder or file, a secret file, or a secret variable.
 pub(super) fn check_secret_markers(line: &str) -> Result<(), Stop> {
+    // `cmd` drops an unquoted caret: `.e^nv` names `.env`.
+    let uncareted = line.replace('^', "");
+    if uncareted != line {
+        check_secret_markers(&uncareted)?;
+    }
     let flat = line.replace('\\', "/").to_lowercase();
     for entry in CREDENTIAL_PATHS {
         let entry = entry.to_lowercase();

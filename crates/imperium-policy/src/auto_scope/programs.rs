@@ -64,6 +64,7 @@ const SYSTEM: &[&str] = &[
     "icacls",
     "cacls",
     "takeown",
+    "fsutil",
     "bcdedit",
     "crontab",
     "systemctl",
@@ -189,6 +190,16 @@ pub(super) fn check(name: &str, args: &[String]) -> Result<(), Stop> {
             })
             .then_some(Stop::Network),
         "git" => git(args),
+        "mklink" | "ln" | "junction" | "junction64" => Some(Stop::Link),
+        "new-item" | "ni" => args
+            .iter()
+            .any(|arg| {
+                let lower = arg.to_ascii_lowercase();
+                ["symboliclink", "junction", "hardlink"]
+                    .iter()
+                    .any(|kind| lower.contains(kind))
+            })
+            .then_some(Stop::Link),
         "gh" | "glab" | "hub" => forge(args),
         "npm" | "pnpm" | "yarn" | "bun" => node(name, args),
         "kubectl" | "oc" => not_one_of(
@@ -326,6 +337,9 @@ fn curl_sends(args: &[String]) -> bool {
             || lower.starts_with("--json")
             || lower.starts_with("--user")
             || lower.starts_with("--oauth2")
+            // `--url-query x=@file` sends a file; `-K`/`--config` reads options from one.
+            || lower.starts_with("--url-query")
+            || lower.starts_with("--config")
         {
             return true;
         }
@@ -339,7 +353,7 @@ fn curl_sends(args: &[String]) -> bool {
             }
         } else if let Some(letters) = arg.strip_prefix('-').filter(|rest| !rest.starts_with('-')) {
             // Short flags may be bundled (`-sSd@file`); `-X` takes the rest or the next word.
-            if letters.contains(['d', 'F', 'T', 'u']) {
+            if letters.contains(['d', 'F', 'T', 'u', 'K']) {
                 return true;
             }
             if let Some((_, value)) = letters.split_once('X') {
@@ -382,6 +396,8 @@ fn git(args: &[String]) -> Option<Stop> {
                 at += 2;
             }
             "-C" | "--git-dir" | "--work-tree" | "--namespace" => at += 2,
+            // `--config-env=core.pager=VAR` sets configuration like `-c`, from a variable.
+            word if word.starts_with("--config-env") => return Some(Stop::System),
             word if word.starts_with('-') => at += 1,
             _ => break,
         }
@@ -523,4 +539,40 @@ pub(super) fn named_anywhere(line: &str) -> Result<(), Stop> {
         check(&crate::rules::reader::name_of(word), &words[at + 1..])?;
     }
     Ok(())
+}
+
+/// Whether a command walks folders recursively: `name` is its program, `args` its words.
+pub(super) fn walks(name: &str, args: &[String]) -> bool {
+    let short = |letters: &[char]| {
+        args.iter().any(|arg| {
+            arg.strip_prefix('-')
+                .filter(|rest| !rest.starts_with('-'))
+                .is_some_and(|rest| rest.contains(letters))
+        })
+    };
+    // A `cmd` switch, also bundled (`/s/b`, `/B /S`).
+    let switch = |letter: &str| {
+        args.iter().any(|arg| {
+            arg.starts_with('/') && arg.split('/').any(|part| part.eq_ignore_ascii_case(letter))
+        })
+    };
+    match name {
+        "find" | "tree" | "du" | "rg" | "ripgrep" | "fd" | "ag" | "ack" => true,
+        "grep" | "egrep" | "fgrep" => {
+            short(&['r', 'R'])
+                || args.iter().any(|arg| {
+                    arg.starts_with("--recursive")
+                        || arg.starts_with("--dereference-recursive")
+                        || arg.starts_with("--directories=recurse")
+                        || arg.starts_with("--include")
+                })
+        }
+        "ls" => short(&['R']) || args.iter().any(|arg| arg == "--recursive"),
+        "dir" | "findstr" => switch("s"),
+        "where" => switch("r"),
+        "get-childitem" | "gci" => args
+            .iter()
+            .any(|arg| arg.to_ascii_lowercase().starts_with("-r")),
+        _ => false,
+    }
 }
