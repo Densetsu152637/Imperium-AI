@@ -80,45 +80,36 @@ impl DaemonState {
 
     /// Whether a session that is not archived or deleted is in environment `environment_id`: a
     /// running one, or one saved on disk that was not resumed (it still resumes when used).
-    /// [`Liveness::Unknown`] when a record (or the folder of records) could not be read: it is
-    /// not known to be free, so it is kept, and looked at again later.
-    fn environment_liveness(&self, environment_id: &str) -> Liveness {
+    fn environment_has_live_session(&self, environment_id: &str) -> bool {
         let running = self.sessions().into_iter().any(|session| {
             self.placement(session.id()).environment_id.as_deref() == Some(environment_id)
         });
         if running {
-            return Liveness::Live;
+            return true;
         }
         let Ok(entries) = std::fs::read_dir(self.paths.data_dir().join("sessions")) else {
-            return Liveness::Unknown;
+            // Unreadable: it is not known to be free, so it is kept.
+            return true;
         };
-        let mut liveness = Liveness::Free;
-        for entry in entries.flatten() {
+        entries.flatten().any(|entry| {
             let path = entry.path();
             if !path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.ends_with(".meta.json"))
             {
-                continue;
+                return false;
             }
             // A record that cannot be read or parsed may name this environment: it counts as
             // live, so an environment is never deleted under a session that may exist.
-            match std::fs::read_to_string(&path)
+            std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            {
-                None => liveness = Liveness::Unknown,
-                Some(meta)
-                    if meta["environment_id"].as_str() == Some(environment_id)
-                        && meta["archived"] != true =>
-                {
-                    return Liveness::Live;
-                }
-                Some(_) => {}
-            }
-        }
-        liveness
+                .is_none_or(|meta| {
+                    meta["environment_id"].as_str() == Some(environment_id)
+                        && meta["archived"] != true
+                })
+        })
     }
 
     /// Deletes environment `environment_id` when it is temporary and no live session is in it
@@ -127,49 +118,7 @@ impl DaemonState {
     /// when it was deleted. The check and the delete run under `temporary_lock`, which a session
     /// started in a temporary environment holds from its environment lookup until it is
     /// registered, so a session cannot start in an environment this deletes.
-    ///
-    /// When it cannot tell now (a session record it could not read) or the delete fails (on
-    /// Windows a scanner holding the environments file makes saving it fail for a moment), the
-    /// environment is kept and the sweep runs again a few times shortly after
-    /// ([`SWEEP_RETRY_PAUSES`]), each time with the same checks, so a moment's failure does not
-    /// leave it behind until the next start.
     pub fn sweep_temporary_environment(&self, environment_id: &str) -> bool {
-        match self.sweep_temporary_environment_once(environment_id) {
-            Sweep::Deleted => true,
-            Sweep::Kept => false,
-            Sweep::Retry => {
-                self.sweep_temporary_environment_later(environment_id);
-                false
-            }
-        }
-    }
-
-    fn sweep_temporary_environment_later(&self, environment_id: &str) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let daemon = self.me.clone();
-        let environment_id = environment_id.to_string();
-        runtime.spawn(async move {
-            for pause in SWEEP_RETRY_PAUSES {
-                tokio::time::sleep(pause).await;
-                let Some(state) = daemon.upgrade() else {
-                    return;
-                };
-                let id = environment_id.clone();
-                // The sweep reads session records and saves the environments file.
-                let sweep =
-                    tokio::task::spawn_blocking(move || state.sweep_temporary_environment_once(&id))
-                        .await;
-                if !matches!(sweep, Ok(Sweep::Retry)) {
-                    return;
-                }
-            }
-            tracing::warn!(environment = %environment_id, "kept a temporary environment that could not be removed; the next start removes it");
-        });
-    }
-
-    fn sweep_temporary_environment_once(&self, environment_id: &str) -> Sweep {
         // Most environments are the user's: they are left without taking the lock a session
         // start holds.
         let is_temporary = || {
@@ -178,31 +127,26 @@ impl DaemonState {
                 .is_some_and(|env| env.temporary)
         };
         if !is_temporary() {
-            return Sweep::Kept;
+            return false;
         }
         let _guard = self
             .temporary_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Again under the lock: it may have been kept, or deleted, since.
-        if !is_temporary() {
-            return Sweep::Kept;
-        }
-        match self.environment_liveness(environment_id) {
-            Liveness::Live => return Sweep::Kept,
-            Liveness::Unknown => return Sweep::Retry,
-            Liveness::Free => {}
+        if !is_temporary() || self.environment_has_live_session(environment_id) {
+            return false;
         }
         match self.environments.delete_temporary(environment_id) {
             Ok(true) => {
                 tracing::info!(environment = %environment_id, "removed a temporary environment whose sessions ended");
                 self.announce_environments();
-                Sweep::Deleted
+                true
             }
-            Ok(false) => Sweep::Kept,
+            Ok(false) => false,
             Err(error) => {
                 tracing::warn!(environment = %environment_id, %error, "could not remove a temporary environment");
-                Sweep::Retry
+                false
             }
         }
     }
@@ -385,30 +329,4 @@ impl DaemonState {
             self.environment_list(),
         );
     }
-}
-
-/// The pauses before each further try of a temporary environment's sweep that could not decide
-/// or failed: about three seconds in all.
-const SWEEP_RETRY_PAUSES: [Duration; 5] = [
-    Duration::from_millis(100),
-    Duration::from_millis(200),
-    Duration::from_millis(400),
-    Duration::from_millis(800),
-    Duration::from_millis(1600),
-];
-
-/// Whether a live session is in an environment, as far as the daemon can tell.
-enum Liveness {
-    Free,
-    Live,
-    /// A session record could not be read: it may be live.
-    Unknown,
-}
-
-/// What one sweep of a temporary environment did.
-enum Sweep {
-    Deleted,
-    Kept,
-    /// Kept for now: undecided, or the delete failed. Worth another try.
-    Retry,
 }
