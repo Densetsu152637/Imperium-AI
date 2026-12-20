@@ -25,3 +25,12 @@ test("every clipping ancestor counts, and so does the window", () => {
   assert.equal(anchorVisible({ left: 1310, top: 420, right: 1380, bottom: 440 }, [pane, panel], viewport), false);
   assert.equal(anchorVisible({ left: 100, top: 950, right: 180, bottom: 970 }, [], viewport), false);
 });
+
+test("an anchor inside nested scrolling boxes (a preview pane in a panel body) stays visible while every box shows it", () => {
+  const body = { left: 1080, top: 100, right: 1440, bottom: 900 };
+  const pane = { left: 1090, top: 600, right: 1430, bottom: 880 };
+  // The hostile-file link in the Files preview: inside the pane, the panel body and the window.
+  assert.equal(anchorVisible({ left: 1120, top: 640, right: 1200, bottom: 660 }, [pane, body], viewport), true);
+  // The same link once the pane has scrolled it above its top edge.
+  assert.equal(anchorVisible({ left: 1120, top: 560, right: 1200, bottom: 580 }, [pane, body], viewport), false);
+});
