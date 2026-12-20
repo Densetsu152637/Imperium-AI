@@ -25,7 +25,7 @@ use imperium_protocol::methods::{
 use imperium_protocol::session::{AgentStatus, ROOT_AGENT, SessionEvent};
 
 use super::merge::{background_idle, blocks};
-use super::{DaemonState, same_path, write_meta};
+use super::{DaemonState, same_path};
 use crate::merge;
 use crate::safe_git;
 use crate::worktrees as trees;
@@ -436,17 +436,20 @@ impl DaemonState {
                 .retain(|tree| !same_path(&tree.path, recorded));
             summary.clone()
         });
-        let path = self.meta_path(session);
-        if let Some(mut meta) = read_json(&path) {
-            let kept: Vec<SessionWorktree> =
-                serde_json::from_value::<Vec<SessionWorktree>>(meta["worktrees"].clone())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|tree| !same_path(&tree.path, recorded))
-                    .collect();
-            meta["worktrees"] = serde_json::to_value(&kept).unwrap_or(serde_json::Value::Null);
-            let _ = write_meta(&path, &meta.to_string());
-        }
+        let _ = self.modify_meta(session, |meta| {
+            let kept: Vec<SessionWorktree> = meta
+                .get("worktrees")
+                .cloned()
+                .and_then(|trees| serde_json::from_value::<Vec<SessionWorktree>>(trees).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|tree| !same_path(&tree.path, recorded))
+                .collect();
+            meta.insert(
+                "worktrees".into(),
+                serde_json::to_value(&kept).unwrap_or(serde_json::Value::Null),
+            );
+        });
         drop(workspaces);
         if let Some(summary) = archived {
             self.announce(SESSION_UPDATED, &summary);

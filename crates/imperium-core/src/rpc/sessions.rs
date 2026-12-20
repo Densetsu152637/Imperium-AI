@@ -760,9 +760,17 @@ impl Connection {
         let created = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.create_in_environment(env, model, options()),
             // A bare folder: the environment it is the working directory of, made if needed.
-            (None, Some(dir)) => match self.state.environments().for_folder(dir) {
-                Ok(env) => {
+            (None, Some(dir)) => match self
+                .state
+                .environments()
+                .for_folder_marked(dir, params.temporary_environment == Some(true))
+            {
+                Ok((env, made)) => {
                     let created = self.state.create_in_environment(&env.id, model, options());
+                    // A temporary environment made for a session that did not start is not left.
+                    if made && created.is_err() {
+                        self.state.sweep_temporary_environment(&env.id);
+                    }
                     self.state.announce_environments();
                     created
                 }
@@ -796,6 +804,9 @@ impl Connection {
             };
             ErrorObject::new(code, error.to_string())
         })?;
+        if params.release_on_idle == Some(true) {
+            self.state.claim_release(session.id(), self.release_id);
+        }
         let summary = self.state.summary(&session);
         // A request the settings overrule is answered, not silently dropped.
         let mut warnings = Vec::new();
@@ -857,9 +868,20 @@ impl Connection {
         params: SessionControlParams,
     ) -> impl Future<Output = Result<SessionControlResult, ErrorObject>> + Send + 'static {
         let state = Arc::clone(&self.state);
+        let release_id = self.release_id;
         async move {
             // Archiving works on archived sessions too (which are not running).
             match params.action.as_str() {
+                "release_on_idle" => {
+                    if state.session(&params.session_id).is_none() {
+                        return Err(ErrorObject::new(
+                            codes::INVALID_PARAMS,
+                            format!("no running session {}", params.session_id),
+                        ));
+                    }
+                    state.claim_release(&params.session_id, release_id);
+                    return Ok(SessionControlResult::default());
+                }
                 "archive" => {
                     state.archive(&params.session_id).map_err(archive_error)?;
                     return Ok(SessionControlResult::default());
@@ -1123,6 +1145,9 @@ impl Connection {
         // whose own permissions allow more is the user's own to start or steer.
         self.steering_gate(&params.session_id, "send a message to this session")?;
         let session = self.session(&params.session_id)?;
+        // Anyone but the harness that made the session writing to it takes it over.
+        self.state
+            .release_taken_over(&params.session_id, self.release_id);
         // A message that starts a turn waits on the session's budgets; steering
         // joins a running turn, which always finishes.
         let steering = params.mode == Some(imperium_protocol::session::SendMode::Steer)

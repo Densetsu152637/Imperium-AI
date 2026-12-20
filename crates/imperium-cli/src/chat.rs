@@ -84,6 +84,8 @@ pub fn run(
                 read_only: read_only.then_some(true),
                 harness: None,
                 caller_key: None,
+                temporary_environment: None,
+                release_on_idle: None,
             })
             .await?;
         let mut session_id = session.session_id.clone();
