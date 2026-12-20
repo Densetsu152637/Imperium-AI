@@ -15,6 +15,7 @@ import { RpcFailure } from "./fake-daemon.ts";
 import { expect, test } from "./fixtures.ts";
 import { choose, openApp } from "./journeys/journey.ts";
 import { TOUR_STEPS } from "../src/tour/tourSteps.ts";
+import { CONFIG_SECTIONS, SECTION_PANES, SETTINGS_SECTIONS, paneOf } from "../src/settings/sections.ts";
 
 test.use({ viewport: { width: 1440, height: 900 }, store: { layout: { environment: "env-demo", session: "s1" } } });
 
@@ -333,20 +334,40 @@ test.describe("dark theme", () => {
   });
 });
 
+/**
+ * One daemon row for every pane made of daemon settings, beside ENTRIES, so the sidebar shows every
+ * pane SETTINGS_SECTIONS lists and the axe pass below reaches all of them.
+ */
+const EVERY_PANE: ConfigEntry[] = [
+  ...ENTRIES,
+  ...Object.keys(CONFIG_SECTIONS)
+    .filter((id) => !ENTRIES.some((row) => paneOf(row) === `config:${id}`))
+    .map((id) => {
+      const section = Object.entries(SECTION_PANES).find(([, pane]) => pane === `config:${id}`)?.[0] ?? id;
+      return entry(`${section}.example_switch`, `Example switch for ${CONFIG_SECTIONS[id]}`, "bool", false, false);
+    }),
+];
+
 test.describe("light theme", () => {
   test.use({ colorScheme: "light" });
 
-  test("every Settings pane passes axe", async ({ page, daemon, browserName }) => {
-    daemon.config = ENTRIES;
+  test("the sidebar lists every pane the axe pass below covers", async ({ page, daemon }) => {
+    daemon.config = EVERY_PANE;
     const settings = await openSettings(page);
     const names = await nav(settings).getByRole("button").evaluateAll((items) => items.map((item) => item.querySelector(".settings-nav-item-label")?.textContent ?? ""));
-    expect(names).toContain("Agents");
-    for (const name of names.filter(Boolean)) {
-      await pane(settings, name).click();
-      await expect(settings.getByRole("heading", { name, level: 2 })).toBeVisible();
-      await expectAccessible(page, `settings light: ${name}`);
-    }
-    await pane(settings, "Agents").click();
-    await shot(page, browserName, "agents-light");
+    expect(names.filter(Boolean)).toEqual(SETTINGS_SECTIONS.map((section) => section.label));
   });
+
+  // One test per pane: a pass over all of them in one test took 43 s of WebKit's 60 s locally
+  // and timed out on CI, where WebKit is slower; apart, each pane has the whole budget.
+  for (const { label } of SETTINGS_SECTIONS) {
+    test(`Settings → ${label} passes axe`, async ({ page, daemon, browserName }) => {
+      daemon.config = EVERY_PANE;
+      const settings = await openSettings(page);
+      await pane(settings, label).click();
+      await expect(settings.getByRole("heading", { name: label, level: 2 })).toBeVisible();
+      await expectAccessible(page, `settings light: ${label}`);
+      if (label === "Agents") await shot(page, browserName, "agents-light");
+    });
+  }
 });
