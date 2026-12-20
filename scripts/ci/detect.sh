@@ -11,9 +11,7 @@ out="${GITHUB_OUTPUT:-/dev/stdout}"
 has() { if [ -e "$1" ]; then echo true; else echo false; fi; }
 {
   echo "rust=$(has Cargo.toml)"
-  echo "web=$(has package.json)"
   echo "python=$(has sidecars/media/pyproject.toml)"
-  echo "python_cas=$(has sidecars/cas/pyproject.toml)"
   echo "desktop=$(has apps/desktop/src-tauri/tauri.conf.json)"
   echo "harnesses=$(has harnesses/RATIO_REV)"
 } >> "$out"
@@ -29,13 +27,45 @@ server_paths+='scripts/ci/install-linux-deps\.sh|scripts/ci/detect\.sh|\.github/
 server_paths+=')'
 
 # The relay wire protocol's fuzz job (10 minutes of cargo fuzz) runs when the crate's fuzz target
-# exists and the change touches the crate (its fuzz target included), the lockfile or toolchain, the
-# fuzz script, the workflow or this script.
+# exists and the change touches the crate (its fuzz target included), the fuzz script, the workflow
+# or this script. A change to the lockfile or toolchain alone does not run it: the nightly workflow
+# (nightly.yml) fuzzes the protocol on whatever the lock then holds.
 remote_proto_exists="$(has crates/imperium-remote-proto/fuzz/Cargo.toml)"
 remote_proto_paths='^('
-remote_proto_paths+='crates/imperium-remote-proto/|Cargo\.lock|Cargo\.toml|rust-toolchain\.toml|'
+remote_proto_paths+='crates/imperium-remote-proto/|'
 remote_proto_paths+='scripts/ci/fuzz-remote-proto\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml'
 remote_proto_paths+=')'
+
+# Pull requests into experimental only (a push, a merge group, a pull request into main and a tag run
+# everything that exists):
+# - the CAS sidecar's checks (three OS legs of Python) run when the sidecar, the scripts it runs
+#   through, this script or the workflow change;
+# - the web job (lint, typecheck, unit tests and the end-to-end journeys in Chromium and WebKit) runs
+#   when the interface, the shared packages, the workspace's package files, its script, this script
+#   or the workflow change (the generated protocol types live in packages/).
+python_cas_exists="$(has sidecars/cas/pyproject.toml)"
+python_cas_paths='^('
+python_cas_paths+='sidecars/cas/|scripts/check-python\.sh|scripts/limited\.sh|'
+python_cas_paths+='scripts/ci/detect\.sh|\.github/workflows/ci\.yml'
+python_cas_paths+=')'
+web_exists="$(has package.json)"
+web_paths='^('
+web_paths+='apps/desktop/|packages/|package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|'
+web_paths+='scripts/check-web\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml'
+web_paths+=')'
+
+# The Windows legs of the rust, limits and script-worker families. Everywhere but a pull request
+# into experimental they always run. On one, a normal change needs only Linux (the owner's merge rule
+# of 2026-12-20: the standardised tests on one OS); Windows runs when the change touches code that
+# differs per OS (the limits, terminal, sandbox, tools, local-model and script-worker crates, the
+# desktop shell, the toolchain, the CI scripts and workflows), or the pull request carries the
+# `security` label (gate-any-os.sh then requires Windows and Linux green). PR_LABELS is the JSON list
+# of the pull request's label names.
+windows_paths='^('
+windows_paths+='crates/imperium-(limits|pty|sandbox|tools|local|script-worker)/|'
+windows_paths+='apps/desktop/src-tauri/|Cargo\.toml|rust-toolchain\.toml|\.cargo/|deny\.toml|'
+windows_paths+='scripts/ci/|scripts/check-rust\.sh|scripts/limited\.sh|\.github/workflows/'
+windows_paths+=')'
 
 # The paths the presence end-to-end test covers (.github/workflows/presence-e2e.yml): the approval
 # flow, what it is built and run with, and this detection itself.
@@ -59,6 +89,9 @@ docs_only_paths='^docs/.+[.]md$'
 presence=true
 server="$server_exists"
 remote_proto="$remote_proto_exists"
+python_cas="$python_cas_exists"
+web="$web_exists"
+windows=true
 code=true
 docs_only=false
 base_green=false
@@ -79,6 +112,23 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
   if [ "$remote_proto_exists" = true ] &&
     ! git diff --name-only --no-renames "$base" HEAD | grep -qE "$remote_proto_paths"; then
     remote_proto=false
+  fi
+  if [ "${EVENT_NAME:-}" = pull_request ]; then
+    names="$(git diff --name-only --no-renames "$base" HEAD)"
+    # Only a pull request into experimental is filtered; one into main runs everything (full green).
+    if [ "${BASE_REF:-}" = experimental ]; then
+      if [ "$python_cas_exists" = true ] && ! grep -qE "$python_cas_paths" <<< "$names"; then
+        python_cas=false
+      fi
+      if [ "$web_exists" = true ] && ! grep -qE "$web_paths" <<< "$names"; then
+        web=false
+      fi
+      if grep -qE "$windows_paths" <<< "$names" || grep -q '"security"' <<< "${PR_LABELS:-}"; then
+        windows=true
+      else
+        windows=false
+      fi
+    fi
   fi
   # Only a pull request or a merge group may skip: a push to experimental or main runs everything.
   # An empty or unreadable diff runs everything too, and so does a path git has to quote.
@@ -107,6 +157,9 @@ fi
   echo "presence=$presence"
   echo "server=$server"
   echo "remote_proto=$remote_proto"
+  echo "python_cas=$python_cas"
+  echo "web=$web"
+  echo "windows=$windows"
   echo "docs_only=$docs_only"
   echo "base_green=$base_green"
   echo "code=$code"
