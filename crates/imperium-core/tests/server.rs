@@ -172,12 +172,15 @@ async fn resource_snapshots_reach_only_subscribed_connections() {
     );
     assert!(seen.contains(&"reply 2".to_string()), "{seen:?}");
 
-    // The bystander's next frame is the reply to its own call, not a snapshot.
+    // The bystander's next frame is the reply to its own call, not a snapshot. Unloading is the
+    // user's own call; the TCP client stands in for the user's process here.
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     bystander
         .send(call(3, "models.unload", json!({"model": "none"})))
         .await
         .unwrap();
     let reply = next_json(&mut bystander).await;
+    imperium_core::treat_every_caller_as_the_user_for_tests(false);
     assert_eq!(reply["id"], 3, "{reply}");
     assert!(
         reply["error"]["message"]

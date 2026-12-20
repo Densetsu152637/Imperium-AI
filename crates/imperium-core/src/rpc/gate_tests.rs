@@ -1,0 +1,535 @@
+//! Authority gates applied consistently across the RPC surface: each call that widens what
+//! agents reach, destroys work or spends resources answers a caller that is not the user (here a
+//! loopback connection, as a mod's page or any token holder opens) with `-32005`, and still
+//! works for the user's own process (a connection standing in for the desktop app).
+
+use super::*;
+use imperium_config::{Config, Layer, MemorySecrets, Paths};
+use imperium_protocol::jsonrpc::Outcome;
+use imperium_protocol::methods::PullRequestsSetMonitor;
+
+struct Daemon {
+    state: Arc<DaemonState>,
+    _home: tempfile::TempDir,
+}
+
+fn daemon_with(edit: impl FnOnce(&mut imperium_config::Settings)) -> Daemon {
+    let home = tempfile::tempdir().unwrap();
+    let mut settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+    edit(&mut settings);
+    let state = DaemonState::with_secrets(
+        Paths::under(home.path()),
+        settings,
+        None,
+        Arc::new(MemorySecrets::new()),
+    );
+    Daemon { state, _home: home }
+}
+
+fn daemon() -> Daemon {
+    daemon_with(|_| {})
+}
+
+fn request(id: i64, method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+
+fn handshaken(connection: Connection) -> Connection {
+    let mut connection = connection;
+    connection.handle_text(&request(
+        1,
+        Handshake::NAME,
+        json!({
+            "client": {"name": "test", "version": "0"},
+            "protocol": {"major": PROTOCOL_VERSION.major, "minor": PROTOCOL_VERSION.minor}
+        }),
+    ));
+    connection
+}
+
+/// A caller that is not the user: a loopback connection with the token.
+fn other(daemon: &Daemon) -> Connection {
+    handshaken(Connection::new(Arc::clone(&daemon.state)))
+}
+
+/// The user's own process (the desktop app).
+fn user(daemon: &Daemon) -> Connection {
+    handshaken(Connection::new(Arc::clone(&daemon.state))).as_desktop_app_for_tests()
+}
+
+/// The reply to `method`, waiting for it when it is deferred.
+async fn call(
+    connection: &mut Connection,
+    method: &str,
+    params: Value,
+) -> Result<Value, ErrorObject> {
+    let handled = connection.handle_text(&request(2, method, params));
+    let response = match handled.deferred {
+        Some(later) => later.await,
+        None => handled.response.expect("an immediate reply"),
+    };
+    match response.outcome {
+        Outcome::Result(result) => Ok(result),
+        Outcome::Error(error) => Err(error),
+    }
+}
+
+#[track_caller]
+fn assert_refused(outcome: &Result<Value, ErrorObject>, what: &str) {
+    match outcome {
+        Err(error) if error.code == codes::FORBIDDEN => {}
+        other => panic!("{what}: expected a refusal (-32005), got {other:?}"),
+    }
+}
+
+/// The call got past its gate: it succeeded, or failed for another reason than authority.
+#[track_caller]
+fn assert_admitted(outcome: &Result<Value, ErrorObject>, what: &str) {
+    if let Err(error) = outcome {
+        assert_ne!(
+            error.code,
+            codes::FORBIDDEN,
+            "{what}: the user was refused: {}",
+            error.message
+        );
+    }
+}
+
+/// A folder no environment may be given: the daemon's own data folder.
+fn protected_folder(daemon: &Daemon) -> String {
+    let dir = daemon.state.paths().data_dir().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.display().to_string()
+}
+
+async fn new_environment(connection: &mut Connection, folder: &std::path::Path) -> String {
+    let created = call(
+        connection,
+        "environments.create",
+        json!({"name": "Work", "folders": [folder]}),
+    )
+    .await
+    .expect("the environment is created");
+    created["id"].as_str().unwrap().to_string()
+}
+
+async fn new_session(connection: &mut Connection, folder: &std::path::Path) -> String {
+    let created = call(
+        connection,
+        SessionCreate::NAME,
+        json!({"project_dir": folder}),
+    )
+    .await
+    .expect("the session is created");
+    created["session_id"].as_str().unwrap().to_string()
+}
+
+// 1. environments.add_folder
+
+#[tokio::test]
+async fn only_the_user_adds_a_folder_to_an_environment() {
+    let daemon = daemon();
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let id = new_environment(&mut user(&daemon), one.path()).await;
+    let params = json!({"id": id, "folder": two.path()});
+
+    let refused = call(
+        &mut other(&daemon),
+        "environments.add_folder",
+        params.clone(),
+    )
+    .await;
+    assert_refused(&refused, "add_folder from a caller that is not the user");
+    let env = daemon.state.environments().get(&id).unwrap();
+    assert_eq!(env.folders.len(), 1, "nothing was added");
+
+    let added = call(&mut user(&daemon), "environments.add_folder", params)
+        .await
+        .expect("the user adds a folder");
+    assert_eq!(added["folders"].as_array().unwrap().len(), 2);
+}
+
+/// On a server the widening gate stays open (nobody can be told from a person there), so the
+/// store's own check still keeps the protected folders out.
+#[tokio::test]
+async fn the_store_refuses_a_protected_folder_where_the_gate_stays_open() {
+    let daemon = daemon_with(|settings| settings.daemon.server = true);
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut connection = other(&daemon);
+    let id = new_environment(&mut connection, one.path()).await;
+
+    let protected = protected_folder(&daemon);
+    let refused = call(
+        &mut connection,
+        "environments.add_folder",
+        json!({"id": id, "folder": protected}),
+    )
+    .await;
+    assert_refused(&refused, "a protected folder on a server");
+    assert_eq!(
+        daemon.state.environments().get(&id).unwrap().folders.len(),
+        1
+    );
+
+    let added = call(
+        &mut connection,
+        "environments.add_folder",
+        json!({"id": id, "folder": two.path()}),
+    )
+    .await
+    .expect("a plain folder is added");
+    assert_eq!(added["folders"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn the_store_applies_a_guard_before_saving() {
+    let daemon = daemon();
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let envs = daemon.state.environments();
+    let env = envs
+        .create(imperium_protocol::methods::EnvironmentCreateParams {
+            name: "Guarded".into(),
+            folders: vec![one.path().display().to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+    let refuse_all = |_: &str, _: &str| Some("no".to_string());
+    let refused = envs.add_folder_stored(
+        &env.id,
+        &two.path().display().to_string(),
+        Some(&refuse_all),
+    );
+    assert!(
+        matches!(
+            refused,
+            Err(crate::environments::EnvironmentError::Refused(_))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(envs.get(&env.id).unwrap().folders.len(), 1);
+    let allow_all = |_: &str, _: &str| None;
+    let (_, _, added) = envs
+        .add_folder_stored(&env.id, &two.path().display().to_string(), Some(&allow_all))
+        .unwrap();
+    assert!(added);
+}
+
+// 2. environments.create with folders, session.create with project_dir
+
+#[tokio::test]
+async fn a_caller_that_is_not_the_user_cannot_create_an_environment_on_a_protected_folder() {
+    let daemon = daemon();
+    let protected = protected_folder(&daemon);
+    let before = daemon.state.environments().list().len();
+    let refused = call(
+        &mut other(&daemon),
+        "environments.create",
+        json!({"name": "Data", "folders": [protected], "temporary": true}),
+    )
+    .await;
+    assert_refused(&refused, "environments.create on a protected folder");
+    assert_eq!(
+        daemon.state.environments().list().len(),
+        before,
+        "nothing was saved"
+    );
+
+    // A plain folder still works for that caller (the MCP harness's temporary environments).
+    let plain = tempfile::tempdir().unwrap();
+    let created = call(
+        &mut other(&daemon),
+        "environments.create",
+        json!({"name": "Task", "folders": [plain.path()], "temporary": true}),
+    )
+    .await;
+    assert_admitted(&created, "environments.create on a plain folder");
+    assert!(created.is_ok(), "{created:?}");
+
+    // And for the user.
+    let mine = tempfile::tempdir().unwrap();
+    new_environment(&mut user(&daemon), mine.path()).await;
+}
+
+#[tokio::test]
+async fn a_caller_that_is_not_the_user_cannot_start_a_session_on_a_protected_folder() {
+    let daemon = daemon();
+    let protected = protected_folder(&daemon);
+    let refused = call(
+        &mut other(&daemon),
+        SessionCreate::NAME,
+        json!({"project_dir": protected, "temporary_environment": true}),
+    )
+    .await;
+    assert_refused(&refused, "session.create on a protected folder");
+    assert!(daemon.state.sessions().is_empty(), "no session started");
+
+    let plain = tempfile::tempdir().unwrap();
+    new_session(&mut other(&daemon), plain.path()).await;
+    let mine = tempfile::tempdir().unwrap();
+    new_session(&mut user(&daemon), mine.path()).await;
+}
+
+// 3. session.attach with a plain path
+
+#[tokio::test]
+async fn a_plain_path_is_copied_only_for_the_user() {
+    let daemon = daemon();
+    let project = tempfile::tempdir().unwrap();
+    let id = new_session(&mut user(&daemon), project.path()).await;
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("notes.txt");
+    std::fs::write(&file, "outside the session's folders").unwrap();
+    let store = crate::attachments::store_dir(daemon.state.data_dir(), &id);
+    let stored = || std::fs::read_dir(&store).map_or(0, Iterator::count);
+
+    // Anyone else's path is a mention: held to the session's folders, so nothing is copied.
+    let refused = call(
+        &mut other(&daemon),
+        SessionAttach::NAME,
+        json!({"session_id": id, "path": file, "name": ""}),
+    )
+    .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(stored(), 0, "nothing was copied into the session's store");
+
+    // A file inside the session's folders is still attached for that caller.
+    let inside = project.path().join("readme.txt");
+    std::fs::write(&inside, "inside").unwrap();
+    let mentioned = call(
+        &mut other(&daemon),
+        SessionAttach::NAME,
+        json!({"session_id": id, "path": inside, "name": ""}),
+    )
+    .await
+    .expect("a file inside the session's folders is attached");
+    assert_eq!(mentioned["attachment"]["copied"], false);
+
+    // The user's own path is copied as before.
+    let attached = call(
+        &mut user(&daemon),
+        SessionAttach::NAME,
+        json!({"session_id": id, "path": file, "name": ""}),
+    )
+    .await
+    .expect("the user attaches a file from anywhere");
+    assert_eq!(attached["attachment"]["copied"], true);
+    assert_eq!(stored(), 1);
+}
+
+// 4. plugins
+
+#[tokio::test]
+async fn plugin_changes_that_widen_are_the_users() {
+    let daemon = daemon();
+    let calls = [
+        (
+            PluginsSetEnabled::NAME,
+            json!({"name": "nope", "enabled": true}),
+        ),
+        (PluginsUpdate::NAME, json!({"name": "nope", "sha256": "00"})),
+        (PluginsUninstall::NAME, json!({"name": "nope"})),
+        (
+            PluginsMarketplaceAdd::NAME,
+            json!({"source": "/definitely/not/a/marketplace"}),
+        ),
+        (PluginsMarketplaceRemove::NAME, json!({"name": "nope"})),
+    ];
+    for (method, params) in &calls {
+        let refused = call(&mut other(&daemon), method, params.clone()).await;
+        assert_refused(&refused, method);
+        let admitted = call(&mut user(&daemon), method, params.clone()).await;
+        assert_admitted(&admitted, method);
+    }
+    // Switching a plugin off narrows: it stays open.
+    let off = call(
+        &mut other(&daemon),
+        PluginsSetEnabled::NAME,
+        json!({"name": "nope", "enabled": false}),
+    )
+    .await;
+    assert_admitted(&off, "switching a plugin off");
+}
+
+// 5. destructive or spending calls
+
+#[tokio::test]
+async fn destructive_environment_calls_are_the_users() {
+    let daemon = daemon();
+    let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut mine = user(&daemon);
+    let id = new_environment(&mut mine, one.path()).await;
+    call(
+        &mut mine,
+        "environments.add_folder",
+        json!({"id": id, "folder": two.path()}),
+    )
+    .await
+    .unwrap();
+    let agent = call(
+        &mut mine,
+        "environments.agent_create",
+        json!({"environment_id": id, "name": "Helper"}),
+    )
+    .await
+    .expect("the user adds an agent");
+    let agent_id = agent["id"].as_str().unwrap().to_string();
+
+    let remove_folder = json!({"id": id, "folder": two.path()});
+    let agent_delete = json!({"environment_id": id, "agent_id": agent_id});
+    let delete = json!({"id": id});
+    for (method, params) in [
+        ("environments.remove_folder", &remove_folder),
+        ("environments.agent_delete", &agent_delete),
+        ("environments.delete", &delete),
+    ] {
+        let refused = call(&mut other(&daemon), method, params.clone()).await;
+        assert_refused(&refused, method);
+    }
+    let env = daemon.state.environments().get(&id).expect("still there");
+    assert_eq!((env.folders.len(), env.agents.len()), (2, 1));
+
+    for (method, params) in [
+        ("environments.remove_folder", &remove_folder),
+        ("environments.agent_delete", &agent_delete),
+        ("environments.delete", &delete),
+    ] {
+        call(&mut mine, method, params.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{method}: {error:?}"));
+    }
+    assert!(daemon.state.environments().get(&id).is_none());
+}
+
+#[tokio::test]
+async fn archiving_rewinding_files_and_rejecting_a_hunk_are_the_users() {
+    let daemon = daemon();
+    let project = tempfile::tempdir().unwrap();
+    let id = new_session(&mut user(&daemon), project.path()).await;
+
+    let rewind_files = json!({"session_id": id, "checkpoint": 1, "mode": "files"});
+    let rewind_both = json!({"session_id": id, "checkpoint": 1});
+    let reject =
+        json!({"session_id": id, "repo": ".", "path": "a", "hunk": "h", "action": "reject"});
+    let archive = json!({"session_id": id, "action": "archive"});
+    for (method, params) in [
+        (SessionRewind::NAME, &rewind_files),
+        (SessionRewind::NAME, &rewind_both),
+        (SessionReviewHunk::NAME, &reject),
+        (SessionControl::NAME, &archive),
+    ] {
+        let refused = call(&mut other(&daemon), method, params.clone()).await;
+        assert_refused(&refused, method);
+        // The user passes the gate (the checkpoint and hunk are made up, so these fail later).
+        if method != SessionControl::NAME {
+            let admitted = call(&mut user(&daemon), method, params.clone()).await;
+            assert_admitted(&admitted, method);
+        }
+    }
+    assert!(daemon.state.session(&id).is_some(), "not archived");
+
+    // The narrow forms stay open.
+    let conversation = call(
+        &mut other(&daemon),
+        SessionRewind::NAME,
+        json!({"session_id": id, "checkpoint": 1, "mode": "conversation"}),
+    )
+    .await;
+    assert_admitted(&conversation, "rewinding only the conversation");
+    let accept = call(
+        &mut other(&daemon),
+        SessionReviewHunk::NAME,
+        json!({"session_id": id, "repo": ".", "path": "a", "hunk": "h", "action": "accept"}),
+    )
+    .await;
+    assert_admitted(&accept, "accepting a hunk");
+
+    call(&mut user(&daemon), SessionControl::NAME, archive)
+        .await
+        .expect("the user archives the session");
+    assert!(daemon.state.session(&id).is_none(), "archived");
+}
+
+#[tokio::test]
+async fn acknowledging_untrusted_pull_request_content_is_the_users() {
+    let daemon = daemon();
+    let params = json!({
+        "session_id": "nope",
+        "url": "https://github.com/o/r/pull/1",
+        "ack_untrusted": true,
+    });
+    let refused = call(
+        &mut other(&daemon),
+        PullRequestsSetMonitor::NAME,
+        params.clone(),
+    )
+    .await;
+    assert_refused(&refused, "ack_untrusted");
+    let admitted = call(&mut user(&daemon), PullRequestsSetMonitor::NAME, params).await;
+    assert_admitted(&admitted, "ack_untrusted");
+    let plain = call(
+        &mut other(&daemon),
+        PullRequestsSetMonitor::NAME,
+        json!({"session_id": "nope", "url": "https://github.com/o/r/pull/1", "auto_fix": false}),
+    )
+    .await;
+    assert_admitted(&plain, "set_monitor without the acknowledgement");
+}
+
+#[tokio::test]
+async fn model_and_initiative_calls_that_spend_are_the_users() {
+    // Local models off: a download the user starts stops before it reaches the network.
+    let daemon = daemon_with(|settings| settings.models.local.enabled = false);
+    let calls = [
+        (ModelTest::NAME, json!({"model": "nope"})),
+        (ModelDownload::NAME, json!({"repo": "o/r"})),
+        (ModelBench::NAME, json!({"model": "nope"})),
+        (ModelUnload::NAME, json!({"model": "nope"})),
+        (
+            InitiativeReview::NAME,
+            json!({"environment_id": "nope", "agent_id": "nope"}),
+        ),
+    ];
+    for (method, params) in &calls {
+        let refused = call(&mut other(&daemon), method, params.clone()).await;
+        assert_refused(&refused, method);
+        let admitted = call(&mut user(&daemon), method, params.clone()).await;
+        assert_admitted(&admitted, method);
+    }
+}
+
+/// A harness that is not the user may end the work it started (archive a session its own
+/// connection created), and nothing else.
+#[tokio::test]
+async fn a_caller_archives_only_the_sessions_it_created() {
+    let daemon = daemon();
+    let (mine_dir, theirs_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let users = new_session(&mut user(&daemon), mine_dir.path()).await;
+    let mut harness = other(&daemon);
+    let own = new_session(&mut harness, theirs_dir.path()).await;
+
+    let refused = call(
+        &mut harness,
+        SessionControl::NAME,
+        json!({"session_id": users, "action": "archive"}),
+    )
+    .await;
+    assert_refused(&refused, "archiving a session another connection created");
+    // Another connection of the same kind cannot archive the harness's session either.
+    let refused = call(
+        &mut other(&daemon),
+        SessionControl::NAME,
+        json!({"session_id": own, "action": "archive"}),
+    )
+    .await;
+    assert_refused(&refused, "archiving a session another connection created");
+
+    call(
+        &mut harness,
+        SessionControl::NAME,
+        json!({"session_id": own, "action": "archive"}),
+    )
+    .await
+    .expect("the harness archives its own session");
+    assert!(daemon.state.session(&own).is_none());
+    assert!(daemon.state.session(&users).is_some());
+}

@@ -172,6 +172,14 @@ impl Connection {
         self.user_or_phone(false, what)
     }
 
+    /// Whether this connection passes [`Self::user_only`]: a process of the user's own on the
+    /// local socket. False for every other caller, and for everyone on a server, where nobody can
+    /// be told from a person: the checks kept for callers that are not the user (the protected
+    /// folders, mention semantics for attachments) then apply to every caller.
+    pub(super) fn is_the_user(&self) -> bool {
+        self.user_or_phone(false, "act as the user").is_ok()
+    }
+
     /// [`Self::user_only`] for a call that writes a secret (`writes`), except that while the store
     /// is read-only (a server's Docker secrets) the call is let through to be refused by the
     /// store itself, with `-32010` naming the secret: it can write nothing, and the user-only

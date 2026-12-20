@@ -57,6 +57,14 @@ pub enum AttachmentError {
     TooMany,
     #[error("an attachment preview must be a data:image URL of at most {PREVIEW_BYTES} bytes")]
     BadPreview,
+    #[error("{0} is in a folder the daemon keeps file tools out of, so it cannot be attached")]
+    Refused(String),
+}
+
+/// Whether `path` is under a folder of the policy floor
+/// ([`imperium_policy::permissions::refused_access`]).
+fn refused_floor(path: &Path) -> bool {
+    imperium_policy::permissions::refused_access(&path.display().to_string())
 }
 
 /// Where a staged file comes from.
@@ -92,6 +100,12 @@ pub fn stage(
             let canonical = path
                 .canonicalize()
                 .map_err(|error| AttachmentError::Io(shown.clone(), error))?;
+            // The policy floor (credential stores, sign-ins, the daemon's secrets): no file
+            // tool reads there, so no attachment is copied out of there either, whoever asks.
+            // Both the path as given and as it resolves are checked, so a link cannot lead in.
+            if refused_floor(&path) || refused_floor(&canonical) {
+                return Err(AttachmentError::Refused(shown));
+            }
             let metadata = std::fs::metadata(&canonical)
                 .map_err(|error| AttachmentError::Io(shown.clone(), error))?;
             if !metadata.is_file() {
@@ -843,6 +857,65 @@ mod tests {
             readable,
             max_bytes: 1024,
         }
+    }
+
+    /// A file under the policy floor is never staged, whether named directly, through a link
+    /// or where the session could read it; a file beside it still is.
+    #[test]
+    fn a_file_under_the_policy_floor_is_refused() {
+        let floor = tempfile::tempdir().unwrap();
+        let canonical = floor.path().canonicalize().unwrap();
+        imperium_policy::permissions::refuse_access_under(&canonical);
+        let secret = canonical.join("token.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let (never, always) = (|_: &Path| false, |_: &Path| true);
+        let readables: [&dyn Fn(&Path) -> bool; 2] = [&never, &always];
+        for readable in readables {
+            let refused = stage(
+                &staging(store.path(), readable),
+                "a1",
+                "",
+                Source::Path(secret.clone()),
+            );
+            assert!(
+                matches!(refused, Err(AttachmentError::Refused(_))),
+                "{refused:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let link = elsewhere.path().join("innocent.txt");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let refused = stage(
+                &staging(store.path(), &|_| false),
+                "a2",
+                "",
+                Source::Path(link),
+            );
+            assert!(
+                matches!(refused, Err(AttachmentError::Refused(_))),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(store.path()).unwrap().count(),
+            0,
+            "nothing was copied"
+        );
+
+        let beside = tempfile::tempdir().unwrap();
+        let plain = beside.path().join("notes.txt");
+        std::fs::write(&plain, "notes").unwrap();
+        let staged = stage(
+            &staging(store.path(), &|_| false),
+            "a3",
+            "",
+            Source::Path(plain),
+        )
+        .expect("a file outside the floor is staged");
+        assert!(staged.copied);
     }
 
     #[test]

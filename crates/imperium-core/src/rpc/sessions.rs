@@ -13,6 +13,7 @@ impl Connection {
         Some(match c.method {
             SessionCreate::NAME => call::<SessionCreate>(c.params.take(), |params| {
                 let (result, events) = self.create_session(params)?;
+                self.created_sessions.insert(result.session_id.clone());
                 *c.subscription = Some(Subscription {
                     session_id: result.session_id.clone(),
                     events,
@@ -75,6 +76,11 @@ impl Connection {
                             self.user_only_widening(false, "change a session's permission mode")
                         }
                         "set_harness" => self.user_only("change a session's harness"),
+                        // Archiving stops the session and takes it off the list: the user's own
+                        // call, except for a session this connection created (a harness ending
+                        // the work it started).
+                        "archive" if self.created_sessions.contains(&params.session_id) => Ok(()),
+                        "archive" => self.user_only_widening(false, "archive a session"),
                         // Resuming starts the session's turns again, as a message would.
                         "resume" | "resume_now" | "unarchive" => {
                             self.steering_gate(&params.session_id, "resume this session")
@@ -145,7 +151,15 @@ impl Connection {
                 call::<SessionSend>(c.params.take(), |params| self.send_message(params))
             }
             SessionAttach::NAME => {
-                call_later::<SessionAttach, _>(c.params.take(), c.later, |params| {
+                call_later::<SessionAttach, _>(c.params.take(), c.later, |mut params| {
+                    // A plain path copies any file the daemon can read into the session's
+                    // store, where its tools may read it: that is the user's own call. Anyone
+                    // else's path is taken as a mention, held to what the file tools allow
+                    // (inside the session's folders or grants, no rule asking or denying).
+                    if params.path.is_some() && params.mention != Some(true) && !self.is_the_user()
+                    {
+                        params.mention = Some(true);
+                    }
                     let state = Arc::clone(&self.state);
                     let session = self.session(&params.session_id);
                     async move {
@@ -230,8 +244,20 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionRewindParams| {
+                    // Rewinding files overwrites and deletes files in the session's folders:
+                    // the user's own call. Rewinding only the conversation stays open.
+                    let admitted = match params.mode {
+                        imperium_protocol::methods::RewindMode::Conversation => Ok(()),
+                        imperium_protocol::methods::RewindMode::Both
+                        | imperium_protocol::methods::RewindMode::Files => {
+                            self.user_only_widening(false, "rewind a session's files")
+                        }
+                    };
                     let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::checkpoints::rewind(&state, &params)).await }
+                    async move {
+                        admitted?;
+                        blocking(move || crate::checkpoints::rewind(&state, &params)).await
+                    }
                 },
             ),
             SessionBranch::NAME => call_later::<SessionBranch, _>(
@@ -300,8 +326,18 @@ impl Connection {
                 c.params.take(),
                 c.later,
                 |params: SessionReviewHunkParams| {
+                    // Rejecting reverts the change in the working tree: the user's own call.
+                    let admitted = match params.action {
+                        imperium_protocol::methods::ReviewAction::Accept => Ok(()),
+                        imperium_protocol::methods::ReviewAction::Reject => {
+                            self.user_only_widening(false, "reject a change in review")
+                        }
+                    };
                     let state = Arc::clone(&self.state);
-                    async move { blocking(move || crate::review::act_on_hunk(&state, &params)).await }
+                    async move {
+                        admitted?;
+                        blocking(move || crate::review::act_on_hunk(&state, &params)).await
+                    }
                 },
             ),
             SessionReviewCommit::NAME => call_later::<SessionReviewCommit, _>(
@@ -709,6 +745,17 @@ impl Connection {
             .is_some_and(|spec| spec.trim() != "native")
         {
             self.user_only("select a session's harness")?;
+        }
+        // A bare folder becomes (or finds) an environment for it: a caller that is not the user
+        // may name only a folder the daemon would hand out to `environments.request_folder`,
+        // never a protected one (the home folder, a credential store, the daemon's own data).
+        if params.environment_id.is_none()
+            && let Some(dir) = &params.project_dir
+            && !self.is_the_user()
+            && let Some(reason) =
+                crate::environment_access::protected_folder_refusal(&self.state, dir)
+        {
+            return Err(forbidden(reason));
         }
         let target = match (&params.environment_id, &params.project_dir) {
             (Some(env), _) => self.state.environments().get(env),

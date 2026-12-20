@@ -209,7 +209,8 @@ async fn fixture(home: &Path, extra: &str) -> Fixture {
     let data_dir = paths.data_dir().to_path_buf();
     let state =
         DaemonState::with_secrets(paths, settings, Some(local), Arc::new(MemorySecrets::new()));
-    let connection = Connection::new(Arc::clone(&state));
+    // The user's own process: benchmarking and unloading models are the user's calls.
+    let connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
     let mut fixture = Fixture {
         state,
         connection,

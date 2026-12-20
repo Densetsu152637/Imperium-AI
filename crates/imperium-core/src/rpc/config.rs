@@ -371,10 +371,15 @@ impl Connection {
                     }
                 },
             ),
+            // Which marketplaces plugins come from, and which plugins are installed, on and
+            // current, widen what agents may run: the user's own calls, as `config.set` of
+            // `extensions.disabled_plugins` is. Switching a plugin off stays open.
             PluginsMarketplaceAdd::NAME => {
                 call_later::<PluginsMarketplaceAdd, _>(c.params.take(), c.later, |params| {
+                    let admitted = self.user_only_widening(false, "add a plugin marketplace");
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         crate::marketplaces::add(&state, params)
                             .await
                             .map_err(refused)
@@ -399,8 +404,10 @@ impl Connection {
             }
             PluginsMarketplaceRemove::NAME => {
                 call_later::<PluginsMarketplaceRemove, _>(c.params.take(), c.later, |params| {
+                    let admitted = self.user_only_widening(false, "remove a plugin marketplace");
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         crate::marketplaces::remove(&state, params)
                             .await
                             .map_err(refused)
@@ -483,13 +490,20 @@ impl Connection {
             ),
             PluginsSetEnabled::NAME => {
                 call::<PluginsSetEnabled>(c.params.take(), |params: PluginsSetEnabledParams| {
+                    // Switching one on writes `extensions.disabled_plugins` (or an environment's
+                    // switch), a widening setting.
+                    if params.enabled {
+                        self.user_only_widening(false, "change extensions.disabled_plugins")?;
+                    }
                     crate::plugin_install::set_enabled(&self.state, params).map_err(refused)
                 })
             }
             PluginsUpdate::NAME => {
                 call_later::<PluginsUpdate, _>(c.params.take(), c.later, |params| {
+                    let admitted = self.user_only_widening(false, "update a plugin");
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         crate::plugin_install::update(&state, params)
                             .await
                             .map_err(refused)
@@ -498,8 +512,10 @@ impl Connection {
             }
             PluginsUninstall::NAME => {
                 call_later::<PluginsUninstall, _>(c.params.take(), c.later, |params| {
+                    let admitted = self.user_only_widening(false, "uninstall a plugin");
                     let state = Arc::clone(&self.state);
                     async move {
+                        admitted?;
                         crate::plugin_install::uninstall(&state, params)
                             .await
                             .map_err(refused)

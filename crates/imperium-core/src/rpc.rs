@@ -144,6 +144,8 @@ mod agent_files;
 #[cfg(test)]
 mod caller_key_tests;
 mod cloud;
+#[cfg(test)]
+mod gate_tests;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
 pub(crate) use sessions::widening_permissions;
@@ -277,6 +279,9 @@ pub struct Connection {
     /// Names this connection to the sessions that are released when it ends
     /// (`session.create` `release_on_idle`).
     release_id: u64,
+    /// The sessions this connection created with `session.create`: a caller that is not the
+    /// user may archive these (ending work it started itself), and no other.
+    created_sessions: std::collections::HashSet<String>,
 }
 
 impl Connection {
@@ -306,6 +311,7 @@ impl Connection {
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
             release_id: next_release_id(),
+            created_sessions: std::collections::HashSet::new(),
         }
     }
 
@@ -385,6 +391,7 @@ impl Connection {
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
             release_id: next_release_id(),
+            created_sessions: std::collections::HashSet::new(),
         }
     }
 
@@ -3666,7 +3673,7 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_are_archived_and_unarchived_over_rpc() {
-        let mut connection = handshaken();
+        let mut connection = handshaken().as_desktop_app_for_tests();
         let mut notices = connection.state.announcements();
         let dir = tempfile::tempdir().unwrap();
         let created = result_of(&connection.handle_text(&request(
@@ -3802,7 +3809,7 @@ mod tests {
 
     #[test]
     fn environments_are_managed_over_rpc() {
-        let mut connection = handshaken();
+        let mut connection = handshaken().as_desktop_app_for_tests();
         let one = tempfile::tempdir().unwrap();
         let two = tempfile::tempdir().unwrap();
         let created = result_of(&connection.handle_text(&request(
