@@ -17,15 +17,33 @@ export type ShortcutId =
   | "panel.review.toggle"
   | "panel.models.toggle"
   | "panel.usage.toggle"
-  | "panel.files.toggle";
+  | "panel.files.toggle"
+  | "panel.approvals.focus"
+  | "panel.agents.toggle"
+  | "panel.telemetry.toggle"
+  | "panel.resources.toggle"
+  | "panel.worktrees.toggle"
+  | "panel.preview.toggle"
+  | "panel.browser.toggle";
 
-/** The panel each panel-toggle shortcut opens or closes, by the panel's id. */
+/**
+ * The panel each panel shortcut is for, by the panel's id: every built-in panel has one. Each
+ * shows or hides its panel, except Approvals, a safety panel that is never hidden by a key: its
+ * shortcut shows it and moves focus to the first request waiting.
+ */
 export const PANEL_SHORTCUTS: Readonly<Record<string, ShortcutId>> = {
   projects: "panel.projects.toggle",
   sessions: "panel.sessions.toggle",
+  approvals: "panel.approvals.focus",
+  agents: "panel.agents.toggle",
   review: "panel.review.toggle",
   models: "panel.models.toggle",
+  telemetry: "panel.telemetry.toggle",
+  resources: "panel.resources.toggle",
   usage: "panel.usage.toggle",
+  worktrees: "panel.worktrees.toggle",
+  preview: "panel.preview.toggle",
+  browser: "panel.browser.toggle",
   files: "panel.files.toggle",
 };
 
@@ -49,6 +67,13 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   { id: "panel.models.toggle", label: "Models panel", description: "Show or hide the Models panel.", default: "Mod+Shift+M" },
   { id: "panel.usage.toggle", label: "Usage panel", description: "Show or hide the Usage panel.", default: "Mod+Shift+U" },
   { id: "panel.files.toggle", label: "Toggle files", description: "Show or hide the Files panel.", default: "Mod+Shift+F" },
+  { id: "panel.approvals.focus", label: "Approvals", description: "Go to the first approval waiting for your answer, showing the Approvals panel.", default: "Mod+Shift+A" },
+  { id: "panel.agents.toggle", label: "Agents panel", description: "Show or hide the Agents panel (G for aGents).", default: "Mod+Shift+G" },
+  { id: "panel.telemetry.toggle", label: "Telemetry panel", description: "Show or hide the Telemetry panel (L for teLemetry).", default: "Mod+Shift+L" },
+  { id: "panel.resources.toggle", label: "Resources panel", description: "Show or hide the Resources panel (H for hardware).", default: "Mod+Shift+H" },
+  { id: "panel.worktrees.toggle", label: "Worktrees panel", description: "Show or hide the Worktrees panel (T for trees).", default: "Mod+Shift+T" },
+  { id: "panel.preview.toggle", label: "Preview panel", description: "Show or hide the Preview panel.", default: "Mod+Shift+P" },
+  { id: "panel.browser.toggle", label: "Browser panel", description: "Show or hide the Browser panel.", default: "Mod+Shift+B" },
 ];
 
 /** What the user changed, by action; an action without an entry uses its default. */

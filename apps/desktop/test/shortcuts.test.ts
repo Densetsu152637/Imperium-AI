@@ -189,3 +189,17 @@ test("session switching and panel toggles are rebindable actions with their own 
   assert.deepEqual(sanitizeOverrides({ "panel.usage.toggle": "Mod+PageDown" }), {});
   assert.equal(findConflict({}, "panel.models.toggle", "Mod+Shift+U")?.with, "panel.usage.toggle");
 });
+
+test("every built-in panel has a shortcut, and Approvals' goes to it rather than hiding it", async () => {
+  const { PANELS } = await import("../src/app/panelCatalog.ts");
+  for (const panel of PANELS) assert.ok(PANEL_SHORTCUTS[panel.id], `${panel.id} has no shortcut`);
+  assert.equal(PANEL_SHORTCUTS.approvals, "panel.approvals.focus");
+  assert.equal(triggers(key("a", { ctrlKey: true, shiftKey: true }), {}, "panel.approvals.focus"), true);
+  assert.equal(triggers(key("a", { metaKey: true, shiftKey: true }), {}, "panel.approvals.focus"), true);
+  // The scheme stays one family: Mod+Shift and a letter, none clashing with another or a reserved chord.
+  for (const action of Object.values(PANEL_SHORTCUTS)) {
+    const chord = bindingFor({}, action);
+    assert.match(chord, /^Mod\+Shift\+[A-Z]$/, action);
+    assert.equal(findConflict({}, action, chord), null, action);
+  }
+});
