@@ -1639,8 +1639,25 @@ every setting:
   returns, by name, with the default marked, local ones labelled, and None. *Default profile*
   (`harness.select`) is a select of the Ratio profiles that can run a session, as the new-session
   picker lists them.
-  Changes go to the user config file through `config.set` and apply when the daemon restarts
-  (the window offers the restart), except Personality, which applies to new sessions at once.
+  Long panes group their rows under sub-headings by key prefix (`src/settings/configGroups.ts`:
+  Agents has *Agent loop*, *Context*, *Ratio profiles*, *Small-model aids*, *Escalation* and
+  *Resource limits*; Models has *Models*, *Routing*, *llama.cpp*, *vLLM*, *Princeps runtime*,
+  *Hardware* and *GPU profile*; Media and voice, GitHub, Sessions and Permissions likewise); a
+  pane of one group has none. A row shows its label and description, never its key (search still
+  finds it by key); enum values read as words (*Ask*, *CPU*, *On request*) and an unset select
+  reads *Default: value*. `permissions.accept_edits_commands` shows in no pane: nothing reads it
+  yet. Changes go to the user config file through `config.set`. A row whose key needs a restart
+  (`ConfigEntry.restart`) carries a *Needs restart* badge; after such a change the notice
+  *Restart to apply* offers **Restart now** where this app runs imperium-core, and otherwise says
+  to restart it from the desktop app or where it runs. A text, number or list field saves on
+  Enter, on blur, and when Esc closes Settings.
+- **Unsaved drafts:** Permissions, Budgets and the API port and address are drafts with *Save*
+  (or *Apply*). A pane with a draft stays mounted when another pane is chosen, so the draft
+  survives, and its sidebar entry shows an *Unsaved* badge. Esc, the × and a click outside then
+  ask **Save changes?** in the notice area, naming the panes: *Keep editing* (focused; Esc does
+  the same), *Discard* (closes), and *Save and close*, which saves each draft and closes, or, if a
+  save fails, stays open on that pane with its error. A second click on × closes, as the
+  environment window does (`src/settings/unsavedEdits.tsx`, `pendingEdits.ts`).
 - **Permissions** (under Agent and daemon): the global path grants and permission rules; see
   [permissions](#permissions-implemented).
 - **API** (under Agent and daemon): the OpenAI-compatible local API; see
@@ -1655,7 +1672,10 @@ every setting:
   checked, or sandboxed because it was not trusted), why a trusted mod was not loaded, and
   behaviour faults and load problems. **Install a mod…** opens the install dialog
   ([below](#installing-a-mod-implemented)).
-- **Data and storage** shows where everything is kept and resets app settings or the layout.
+- **Data and storage** shows where everything is kept (the app's folder and imperium-core's
+  *Config file*) and resets app settings or the layout. *Reset…* asks first in an app dialog that
+  names the changed settings (up to three, then a count); once confirmed, a notice offers **Undo**,
+  which restores them until another setting changes.
 
 App settings, the layout (panel sizes, closed panels, the selected environment and session),
 and the last-known sessions are files in `desktop/` inside Imperium's config folder, beside the
@@ -1714,8 +1734,12 @@ parts, styled like the environment's folder list:
   `run_command`, `write_file`, `*`; wildcards like `mcp__github__*` work), and pattern, whose
   placeholder says what it matches for that tool; *Add rule* and *×*.
 
-Settings saves with *Save* (and *Revert* drops the draft). Rules reach running sessions at their
-next tool call; paths reach sessions started afterwards.
+Settings saves with *Save* (and *Revert* drops the draft); a draft survives a change of pane and
+closing asks first (see [settings and persistence](#settings-and-persistence-implemented)). Rules
+reach running sessions at their next tool call; paths reach sessions started afterwards. The
+*Permission mode* row (the mode new sessions start in) lists the same names, order and
+descriptions as the session footer's picker, from one list (`src/settings/permissionModes.ts`):
+Plan only, Ask every time, Ask by rules (the default), Auto, Accept edits, Full access.
 
 A permission prompt in a session offers **Always allow** beside *Always this session* when the
 daemon suggests a rule (the event's `suggested_rule`: the command and its subcommand, such as
