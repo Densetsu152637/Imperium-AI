@@ -35,7 +35,7 @@ use status::pr_url;
 pub use orphans::disable_before_push;
 pub(crate) use url::{
     authority_end, check_repo, check_repo_blocking, github_repo, origin_repo, parse_pr_url,
-    work_folder, work_folder_now,
+    work_folder,
 };
 
 /// How long a repository's allowed merge methods are kept before they are read again.
