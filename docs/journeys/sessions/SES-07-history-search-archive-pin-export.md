@@ -32,7 +32,7 @@ Edge and error branches
 | 5 | Session is running | Archiving stops it or is refused with a message (record which) |
 | 9 | Session has worktrees/PR | Dialog warns what else is removed (worktree files); Cancel keeps all |
 | 9 | Delete fails | Danger toast; row stays |
-| 1 | No sessions | Empty body "Start one with + (New session) above." |
+| 1 | No sessions | Empty state "No sessions yet" with the button "Start a session" (while disconnected: "Imperium Core is not connected. Reconnect from the bar at the top of the window.", no button) |
 | 1 | Daemon auto-archive (`sessions.auto_archive_after_days`, SET-15) | Idle sessions appear under Archived without user action |
 
 Accessibility per step
@@ -49,3 +49,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: the empty Sessions list offers "Start a session" instead of describing the "+" (F-22, F-12).

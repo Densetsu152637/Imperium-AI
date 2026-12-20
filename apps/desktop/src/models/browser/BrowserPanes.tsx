@@ -149,7 +149,7 @@ export function DetailPane({
         </Notice>
       )}
       {error && <Notice tone="danger">{error}</Notice>}
-      {!connected && <EmptyState title="Not connected" body="The model browser needs imperium-core." />}
+      {!connected && <EmptyState title="Not connected" body="The model browser needs Imperium Core. Reconnect from the bar at the top of the window." />}
       {connected && !selected && (
         <EmptyState
           icon={PackageSearch}

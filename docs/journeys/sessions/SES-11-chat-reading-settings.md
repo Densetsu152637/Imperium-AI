@@ -9,7 +9,7 @@ Replaces: none.
 Steps
 | # | Intent | Action | Expected visible result |
 | 1 | Open the pane | Ctrl+, -> "Chat" | Rows: "Send with", "Render Markdown", "Wrap long code lines", "Follow new output", "Push-to-talk key" |
-| 2 | Send key | "Send with" -> "Ctrl+Enter" | Composer and new-session placeholders say "Ctrl+Enter"; Enter inserts a newline; Ctrl+Enter sends |
+| 2 | Send key | "Send with" -> "Ctrl+Enter" | Composer and new-session placeholders say "Ctrl+Enter"; the Send tooltip reads "Send (Ctrl+Enter)" and Queue "Queue for after this turn (Ctrl+Enter)"; Enter inserts a newline; Ctrl+Enter sends |
 | 3 | Markdown off | Toggle "Render Markdown" off | Replies show raw text with asterisks and pipes; the session drawer "Session options" has its own "Render Markdown" switch which overrides per session |
 | 4 | Wrap code | Toggle "Wrap long code lines" on | Code blocks and tool output wrap instead of scrolling sideways |
 | 5 | Follow output | Toggle "Follow new output" off | While the agent writes, the view stays where it is; "Jump to latest" appears |
@@ -46,3 +46,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: step 2: the Send and Queue tooltips follow the send key (S-03).

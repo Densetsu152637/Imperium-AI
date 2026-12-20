@@ -28,6 +28,8 @@
   --danger: #a0221b;
   --danger-soft: rgb(160 34 27 / 0.1);
   --ok: #11613b;
+  --on-ok: #ffffff;
+  --on-danger: #ffffff;
   --ok-soft: rgb(17 97 59 / 0.1);
   --warn: #714d00;
   --warn-soft: rgb(113 77 0 / 0.1);

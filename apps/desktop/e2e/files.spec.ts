@@ -317,7 +317,7 @@ test("Files: the empty, error and offline states, and Toggle files", async ({ pa
   await expect(files.getByRole("combobox", { name: "Find a file" })).toBeDisabled();
   await expect(contents(files, "main.rs")).toContainText("let answer = 42;");
   daemon.resume();
-  await page.getByRole("status").filter({ hasText: "imperium-core is not connected." }).getByRole("button", { name: "Retry" }).click();
+  await page.getByRole("status").filter({ hasText: "Imperium Core is not connected." }).getByRole("button", { name: "Retry" }).click();
   await expect(files.getByText("Showing the last content read.")).toHaveCount(0);
   await expect(files.getByRole("combobox", { name: "Find a file" })).toBeEnabled();
 });

@@ -25,6 +25,7 @@ import {
   Puzzle,
   Route,
   Settings,
+  ShieldCheck,
   SunMoon,
   X,
   type LucideIcon,
@@ -48,6 +49,10 @@ export type AppCommandContext = {
   localModels: LocalModelRow[];
   /** Favourite and hidden models by spec: favourites are offered first, hidden ones not at all. */
   modelMarks: ModelMarks;
+  /** How many approvals wait for the user's answer. */
+  approvalsWaiting: number;
+  /** Goes to the first approval waiting, or says none is. */
+  goToApprovals: () => void;
   /** Panels that can be opened, closed, or detached, with where each is now. */
   panels: { id: string; title: string; state: "docked" | "closed" | "detached"; closable: boolean }[];
   /** Settings sections by id. */
@@ -255,10 +260,22 @@ export function appCommands(app: AppCommandContext): Command[] {
   }
 
   // ---- Panels ----
+  // Approvals is a safety panel shown only while a request waits; going to it is always offered,
+  // so "approve" or "permission" finds it, and its shortcut belongs to this command.
+  add({
+    id: "approvals.go",
+    group: "panels",
+    title: "Go to approvals",
+    subtitle: app.approvalsWaiting > 0 ? `${app.approvalsWaiting} waiting for your answer` : "None waiting",
+    keywords: ["approvals", "approve", "permission", "requests", "allow", "deny", "panel"],
+    icon: ShieldCheck,
+    shortcutAction: "panel.approvals.focus",
+    run: app.goToApprovals,
+  });
   for (const panel of app.panels) {
     const icon = PANEL_ICONS[panel.id] ?? PanelTop;
     const keywords = ["panel", "show", "view"];
-    const shortcutAction = PANEL_SHORTCUTS[panel.id];
+    const shortcutAction = panel.id === "approvals" ? undefined : PANEL_SHORTCUTS[panel.id];
     if (panel.state === "closed") {
       add({ id: `panel.open:${panel.id}`, group: "panels", title: `Open ${panel.title}`, keywords, icon, shortcutAction, run: () => app.openPanel(panel.id) });
       continue;

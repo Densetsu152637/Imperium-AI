@@ -91,12 +91,12 @@ button.select.open .select-chevron {
 
 .switch.on,
 .switch.on:hover:not(:disabled) {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
 }
 
 .switch.on .switch-knob {
-  background: var(--accent-ink);
+  background: var(--accent-strong-ink);
   transform: translate(calc(100% + 2 * var(--px)), -50%);
 }
 
@@ -206,15 +206,15 @@ input[type="checkbox"]:hover:not(:disabled) {
 
 input[type="checkbox"]:checked,
 input[type="checkbox"]:indeterminate {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
 }
 
 input[type="checkbox"]::after {
   content: "";
   position: absolute;
   inset: 0;
-  background: var(--accent-ink);
+  background: var(--accent-strong-ink);
   mask: center / 80% no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.5 8.5 3 3 6-7'/%3E%3C/svg%3E");
   opacity: 0;
 }

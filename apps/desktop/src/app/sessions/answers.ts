@@ -11,7 +11,7 @@ import type { SessionCtx } from "./context";
 export const respond = (ctx: SessionCtx) => (requestId: number, decision: PermissionDecision) => {
   const { client, selected } = ctx;
   if (!client || !selected) return;
-  ctx.setSessions((all) => ({ ...all, [selected]: markAnswered(all[selected], requestId) }));
+  ctx.setSessions((all) => ({ ...all, [selected]: markAnswered(all[selected], requestId, decision) }));
   userCaller.call("session.respond", { session_id: selected, request_id: requestId, decision }).catch(ctx.fail("Could not send your answer"));
 };
 
@@ -23,7 +23,7 @@ export const alwaysAllow = (ctx: SessionCtx) => (requestId: number, rule: Permis
   userCaller
     .call("permissions.add_rule", { session_id: sessionId, rule })
     .then(() => {
-      ctx.setSessions((all) => ({ ...all, [sessionId]: markAnswered(all[sessionId], requestId) }));
+      ctx.setSessions((all) => ({ ...all, [sessionId]: markAnswered(all[sessionId], requestId, "allow") }));
       return userCaller.call("session.respond", { session_id: sessionId, request_id: requestId, decision: "allow" });
     })
     .catch(ctx.fail("Could not save the permission rule"));
