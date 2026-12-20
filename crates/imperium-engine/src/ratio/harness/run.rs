@@ -310,6 +310,7 @@ pub(crate) async fn run(
     config.tool_specs = side.tools.clone();
     config.info = side.info.clone();
     config.plan = side.plan.clone();
+    config.preamble = side.preamble.clone();
     let host = RatioHost::new(config);
     let input = match side.task.clone() {
         Some(task) => EntryInput::Task(task),

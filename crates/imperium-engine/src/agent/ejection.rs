@@ -46,13 +46,7 @@ impl Agent {
 
     /// `text` taken in from outside, made safe while task scopes are on ([`scope_eject::defang`]).
     pub(super) fn defang_incoming(&self, text: String) -> String {
-        if !self.scopes.enabled() {
-            return text;
-        }
-        match scope_eject::defang(&text) {
-            std::borrow::Cow::Borrowed(_) => text,
-            std::borrow::Cow::Owned(defanged) => defanged,
-        }
+        crate::turn_message::defang_text(self.scopes.enabled(), text)
     }
 
     /// Ejects every closed scope that may go now. A failed summary leaves its scope whole and is

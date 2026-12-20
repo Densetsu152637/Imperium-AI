@@ -60,13 +60,11 @@ impl Agent {
         // A budget stop belongs to the turn it ended.
         self.budget_stopped = false;
         self.turn_cost = TurnCost::default();
-        let (text, attachments) = match self
-            .choose_driver(text, attachments, context.is_some())
-            .await
-        {
-            ControlFlow::Break(outcome) => return outcome,
-            ControlFlow::Continue(kept) => kept,
-        };
+        let (text, attachments, context) =
+            match self.choose_driver(text, attachments, context).await {
+                ControlFlow::Break(outcome) => return outcome,
+                ControlFlow::Continue(kept) => kept,
+            };
         self.start_native_turn(text, attachments, context).await;
         let mut run = self.begin_run();
         // 0 is no cap: the turn runs until the model ends it, a budget stops it, or the loop
@@ -102,8 +100,8 @@ impl Agent {
         &mut self,
         text: String,
         attachments: Vec<Attachment>,
-        recalled: bool,
-    ) -> ControlFlow<TurnOutcome, (String, Vec<Attachment>)> {
+        context: Option<String>,
+    ) -> ControlFlow<TurnOutcome, (String, Vec<Attachment>, Option<String>)> {
         // A message queued from a labelled conversation labels this agent.
         self.labelled |= self.shared.labels_of(&self.id);
         if self.labelled != 0 && !self.model.local {
@@ -121,17 +119,17 @@ impl Agent {
             && let Some(harness) = ratio_harness
         {
             return ControlFlow::Break(
-                self.run_ratio_turn(&harness, None, text, attachments, recalled)
+                self.run_ratio_turn(&harness, None, text, attachments, context)
                     .await,
             );
         }
         if let Some(sub) = self.ratio.clone() {
             return ControlFlow::Break(
-                self.run_ratio_turn(&sub.harness, Some(&sub), text, attachments, recalled)
+                self.run_ratio_turn(&sub.harness, Some(&sub), text, attachments, context)
                     .await,
             );
         }
-        ControlFlow::Continue((text, attachments))
+        ControlFlow::Continue((text, attachments, context))
     }
 
     /// Opens a native turn: the message, with what goes before it (the harness's aids, the
@@ -158,15 +156,8 @@ impl Agent {
             attachments,
         });
         let (mut parts, user_text) = self.harness_aids(&text).await;
-        parts.extend(self.manifest_part(&text));
-        // What is inlined from outside (recalled memories, attached files) and the user's text
-        // may not pose as a scope's summary, stub or index.
-        parts.extend(context.map(|memories| (Category::Memories, self.defang_incoming(memories))));
-        if !rendered.text.is_empty() {
-            parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
-        }
-        parts.push((Category::User, self.defang_incoming(user_text)));
-        let (content, spans) = join_parts(parts);
+        parts.extend(self.turn_parts(&text, context, rendered.text));
+        let (content, spans) = self.preamble(parts).message(user_text);
         self.spans.insert(self.messages.len(), spans);
         self.messages.push(ChatMessage::User {
             content,
@@ -224,6 +215,36 @@ impl Agent {
             parts.push((Category::Memories, block));
         }
         (parts, user_text)
+    }
+
+    /// The parts every turn's message carries before its text, whoever drives the turn (the
+    /// native loop or a Ratio harness, RATIO-CTX-GATE): the load manifest, which arms the context
+    /// gate ([`Self::manifest_part`]), then recalled memories and attached files' text. What is
+    /// inlined from outside may not pose as a scope's summary, stub or index.
+    pub(super) fn turn_parts(
+        &self,
+        text: &str,
+        context: Option<String>,
+        attached: String,
+    ) -> Vec<(Category, String)> {
+        let mut parts: Vec<(Category, String)> = self.manifest_part(text).into_iter().collect();
+        parts.extend(context.map(|memories| (Category::Memories, self.defang_incoming(memories))));
+        if !attached.is_empty() {
+            parts.push((Category::Attachments, self.defang_incoming(attached)));
+        }
+        parts
+    }
+
+    /// `parts` as the preamble of a turn's message, whose text is defanged as
+    /// [`Self::defang_incoming`] does.
+    pub(super) fn preamble(
+        &self,
+        parts: Vec<(Category, String)>,
+    ) -> crate::turn_message::TurnPreamble {
+        crate::turn_message::TurnPreamble {
+            parts,
+            defang: self.scopes.enabled(),
+        }
     }
 
     /// The load manifest for the message, when the session has a context index and the

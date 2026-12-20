@@ -395,13 +395,40 @@ impl Agent {
         if self.shared.enforce != Enforce::RequiredBeforeAction {
             return None;
         }
-        let unloaded = lock(&self.unloaded);
-        (!unloaded.is_empty()).then(|| {
-            format!(
-                "error: workflow gate (writes and commands are held until the required context is loaded): load the required context first by calling context_load once with all of these references, then repeat this call: {}",
-                unloaded.join(", ")
-            )
-        })
+        let unloaded = lock(&self.unloaded).clone();
+        if unloaded.is_empty() {
+            return None;
+        }
+        let mut message = format!(
+            "error: workflow gate (writes and commands are held until the required context is loaded): load the required context first by calling context_load once with all of these references, then repeat this call: {}",
+            unloaded.join(", ")
+        );
+        let unloadable = self.unloadable(&unloaded);
+        if !unloadable.is_empty() {
+            message.push_str(&format!(
+                "\nThese required references cannot be loaded, so the gate stays closed until the workflow is fixed: {}. The workflow names files its pack does not serve (a stale manifest): stop and tell the user, who can update the workflow pack or set workflow.enforce to \"warn\".",
+                unloadable.join("; ")
+            ));
+        }
+        Some(message)
+    }
+
+    /// Of `references`, those this agent's role cannot load now, each with the reason, such as
+    /// a file the pack's index names that is missing from it. The gate still holds for them
+    /// (it fails closed); the refusal names them so the stall is not silent.
+    fn unloadable(&self, references: &[String]) -> Vec<String> {
+        let Some(index) = self.shared.context.as_ref() else {
+            return Vec::new();
+        };
+        references
+            .iter()
+            .filter_map(|reference| {
+                index
+                    .load_as(&self.role, reference)
+                    .err()
+                    .map(|error| format!("{reference} ({error})"))
+            })
+            .collect()
     }
 
     pub(super) fn context_load(&self, arguments: &str) -> Result<String, String> {
