@@ -26,7 +26,7 @@ Settings in this journey
 | `mcp.trusted_projects` | Trusted MCP projects | list, one per line | Project folders whose .mcp.json servers may start. | user only |
 | `extensions.plugin_dirs` | Plugin folders | list, one per line | More plugin folders (Claude Code layout), besides <config>/plugins. | user only |
 | `extensions.disabled_plugins` | Disabled plugins | list, one per line | Plugins, by name, whose skills, commands, hooks, and servers are not loaded. | user only |
-| `extensions.lazy` | Load extensions on use | toggle | Agents start with each skill's and plugin's name and description, and load the rest on first use. Off loads... | user only |
+| `extensions.lazy` | Load extensions on use | toggle | Agents start with each skill's and plugin's name and description, and load the rest on first use. Off loads every skill's instructions and starts every plugin's servers up front. | user only |
 | `extensions.eager` | Always-loaded extensions | list, one per line | Skills and plugins, by name, loaded up front even when extensions load on use. | user only |
 
 Success criteria

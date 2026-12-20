@@ -28,26 +28,26 @@ Settings in this journey
 | `resume.at_time` | Resume at | text | Local HH:MM time to resume, for at_time. | user only |
 | `resume.retry_every_minutes` | Retry every (minutes) | number | Retry interval, for retry_every. | user only |
 | `resume.max_wait_hours` | Longest wait (hours) | number | Longest a session waits in one turn. | user only |
-| `sessions.auto_archive_after_days` | Archive idle sessions after (days) | number | Archive a session after this many days without activity; 0 never does. Working, waiting, pinned, and projec... | user or agent |
+| `sessions.auto_archive_after_days` | Archive idle sessions after (days) | number | Archive a session after this many days without activity; 0 never does. Working, waiting, pinned, and project-agent sessions are never archived. | user or agent |
 | `sessions.auto_archive_on_pr_close` | Archive when the pull request closes | toggle | Archive a session once the pull request it watches is merged or closed. | user or agent |
-| `sessions.agent_state_keep` | Keep agent state | toggle | Keep each agent's conversation, plan, and usage beside the session's files, so finished subagents can be re... | user or agent |
-| `sessions.checkpoints` | Checkpoints | toggle | Before each turn that changes files in a git repository, record the session's files as a commit on a privat... | user only |
-| `attachments.describe` | Describe images | toggle | When the session's model cannot see images, describe an attached image (or the pages of a scanned PDF) with... | user or agent |
-| `attachments.describe_with` | Describing model | text | The model that describes images: a model table id or <endpoint>:<model> spec of a row in the model table, u... | user only |
+| `sessions.agent_state_keep` | Keep agent state | toggle | Keep each agent's conversation, plan, and usage beside the session's files, so finished subagents can be resumed with a follow-up, also after a restart. Deleted with the session. | user or agent |
+| `sessions.checkpoints` | Checkpoints | toggle | Before each turn that changes files in a git repository, record the session's files as a commit on a private ref (refs/imperium/checkpoints/<session>/<n>), so the files and the conversation can be rewound. The index, HEAD, and branches are never touched. | user only |
+| `attachments.describe` | Describe images | toggle | When the session's model cannot see images, describe an attached image (or the pages of a scanned PDF) with a vision-capable model and give the model the description, marked as machine-generated, in place of the image. Off, or with no such model, the model is told the image could not be seen. | user or agent |
+| `attachments.describe_with` | Describing model | text | The model that describes images: a model table id or <endpoint>:<model> spec of a row in the model table, used as given: naming a hosted row sends the image to that provider even when the session's model runs on this machine. Empty: a row tagged vision, picked by routing (on this machine when the session's model runs here; in a hosted session possibly another provider's). | user only |
 | `attachments.describe_max_tokens` | Description length (tokens) | number | Most tokens one image's description may take. | user or agent |
-| `attachments.describe_timeout_s` | Description timeout (seconds) | number | Seconds one description may take, a local model's loading included, before the image is noted as not descri... | user or agent |
+| `attachments.describe_timeout_s` | Description timeout (seconds) | number | Seconds one description may take, a local model's loading included, before the image is noted as not described. A message's descriptions take twice this at most; a model that timed out or failed is not asked again for its other images. | user or agent |
 | `attachments.describe_max_images` | Images described per message | number | Most images described for one message; the rest are noted as not described. | user or agent |
 | `attachments.describe_max_chars` | Description budget (characters) | number | Most characters of image descriptions one message may carry in all. | user or agent |
-| `terminal.enabled` | Terminals | toggle | Let the desktop app open terminals in a session's working folder. Off refuses new terminals. Only this file... | user only |
-| `terminal.shell` | Terminal shell | list, one per line | The shell terminals run, as the program and its arguments. Empty: your account's login shell on macOS and L... | user only |
-| `sessions.attachment_max_mib` | Largest attachment (MiB) | number | The largest file that can be attached to a message. Files pasted or dropped from outside the session's fold... | user or agent |
+| `terminal.enabled` | Terminals | toggle | Let the desktop app open terminals in a session's working folder. Off refuses new terminals. Only this file is read for it, never a project's. | user only |
+| `terminal.shell` | Terminal shell | list, one per line | The shell terminals run, as the program and its arguments. Empty: your account's login shell on macOS and Linux (when /etc/shells lists it), PowerShell on Windows. A bare name is looked up on PATH, skipping relative folders and the session's own folders. Only this file is read for it, never a project's. | user only |
+| `sessions.attachment_max_mib` | Largest attachment (MiB) | number | The largest file that can be attached to a message. Files pasted or dropped from outside the session's folders are copied into its attachments folder; uploads from the app travel over the daemon connection, which takes about 12 MiB at most. | user or agent |
 
 Success criteria
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

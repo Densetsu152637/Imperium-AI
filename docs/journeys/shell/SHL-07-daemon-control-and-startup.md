@@ -3,7 +3,7 @@
 Persona: user who wants to know and control the background daemon.
 Goal: see whether imperium-core runs, start/stop/restart it, read its log, decide whether it outlives the app, and set its port and local socket.
 Entry state: bundled daemon running; defaults ("Start imperium-core with Imperium" on, keep running off).
-Preconditions: desktop dev build with a bundled daemon (a dev checkout may say "This build has no bundled imperium-core").
+Preconditions: an installed app, or a dev build where the app finds `imperium-core` beside it (a plain `tauri dev` does not; it may say "This build has no bundled imperium-core").
 Replaces: none.
 
 Steps
@@ -23,8 +23,8 @@ Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `daemon.port` | Port | number | Port of the local WebSocket listener; 0 picks a free port at each start. | user only |
-| `daemon.server` | Server mode | toggle | Run as a server: plugin approvals, turning auto-merge on, trust and prompt grants of mods, and the containe... | user only |
-| `daemon.socket` | Local socket | toggle | Also listen on a local socket only your user can open (a Unix domain socket, or a Windows named pipe), spea... | user only |
+| `daemon.server` | Server mode | toggle | Run as a server: plugin approvals, turning auto-merge on, trust and prompt grants of mods, and the container tier are refused, and clients are told. The server image sets it through IMPERIUM_DAEMON__SERVER, which config.toml cannot override. | user only |
+| `daemon.socket` | Local socket | toggle | Also listen on a local socket only your user can open (a Unix domain socket, or a Windows named pipe), speaking the same protocol with the same token, which the imperium command needs for evaluation runs and the desktop app for plugin approvals, and which an SSH forward can reach. On by default. | user only |
 
 Success criteria
 - State shown matches `imperium daemon status`; changes persist; stopping never loses a running turn silently (sessions pause or the app warns).

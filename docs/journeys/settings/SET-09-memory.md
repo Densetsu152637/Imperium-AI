@@ -32,14 +32,14 @@ Settings in this journey
 | `memory.max_recall_tokens` | Recall budget | number | Tokens for recalled memories per message. | user or agent |
 | `memory.session_search` | Session search | toggle | Index sessions in the background so they can be searched, and let agents search earlier sessions. | user or agent |
 | `memory.session_search_scope` | Agents search sessions in | select | environment, all | user only |
-| `memory.embedding_model` | Embedding model | text | Model table id or <endpoint>:<model> of an embedding model for search by meaning; empty searches by keyword... | user only |
+| `memory.embedding_model` | Embedding model | text | Model table id or <endpoint>:<model> of an embedding model for search by meaning; empty searches by keyword only. | user only |
 
 Success criteria
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

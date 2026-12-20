@@ -23,9 +23,9 @@ Settings in this journey
 | --- | --- | --- | --- | --- |
 | `hardware.vram_mb` | VRAM override (MB) | number | Overrides the probed GPU memory; empty uses the probe. | user only |
 | `hardware.ram_mb` | RAM override (MB) | number | Overrides the probed system memory; empty uses the probe. | user only |
-| `gpu.enabled` | GPU compute profile | toggle | While a local model, training run or media job uses the GPU, select the saved compute profile; select your ... | user only |
+| `gpu.enabled` | GPU compute profile | toggle | While a local model, training run or media job uses the GPU, select the saved compute profile; select your own again when the last stops. Imperium only selects saved profiles; it never changes clocks. If Afterburner is not running, the first job can wait up to 10 seconds for the switch. | user only |
 | `gpu.backend` | GPU profile backend | select | afterburner | user only |
-| `gpu.afterburner_path` | Afterburner executable | text (path) | MSIAfterburner.exe, started with -ProfileN. | user only |
+| `gpu.afterburner_path` | Afterburner executable | text (typed path, no picker) | MSIAfterburner.exe, started with -ProfileN. | user only |
 | `gpu.compute_profile` | Compute profile (1-5) | number | The saved profile to use while the GPU computes, such as one at stock clocks. Unset keeps switching off. | user only |
 | `gpu.restore_profile` | Your profile (1-5) | number | The saved profile to select when the last GPU job stops. Unset keeps switching off. | user only |
 | `gpu.max_clock_mhz` | Clock warning (MHz) | number | Warn when the GPU's graphics clock is above this as a job starts. Empty never warns. | user only |
@@ -35,7 +35,7 @@ Success criteria
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

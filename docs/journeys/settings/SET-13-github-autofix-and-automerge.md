@@ -26,22 +26,22 @@ Settings in this journey
 | `github.autofix.enabled` | GitHub auto-fix | toggle | Fix your pull requests whose checks fail. | user only |
 | `github.autofix.push` | Auto-fix pushes | select | ask, auto | user only |
 | `github.autofix.max_attempts_per_pr` | Auto-fix attempts | number | Failing commits per pull request before auto-fix stops. | user only |
-| `github.automerge.allowed` | Allow auto-merge | toggle | Whether the desktop app may ask GitHub to auto-merge a pull request when you turn the switch on. Off refuse... | user only |
+| `github.automerge.allowed` | Allow auto-merge | toggle | Whether the desktop app may ask GitHub to auto-merge a pull request when you turn the switch on. Off refuses every request. It never turns auto-merge on by itself, and only this file (not a project's) is read for it. | user only |
 | `github.automerge.default_method` | Preferred merge method | select | squash, merge, rebase | user or agent |
-| `github.session_gh` | Environments that keep gh's login | list, one per line | Ids of environments whose sessions keep the GitHub CLI's login: their commands keep GH_TOKEN, GITHUB_TOKEN ... | user only |
+| `github.session_gh` | Environments that keep gh's login | list, one per line | Ids of environments whose sessions keep the GitHub CLI's login: their commands keep GH_TOKEN, GITHUB_TOKEN and GH_CONFIG_DIR and the OS sandbox does not hide gh's config folder. Off for every other environment. | user only |
 | `github.autofix.poll_s` | Auto-fix polling (seconds) | number | How often pull requests are checked. | user only |
-| `github.autofix.responders` | Auto-fix responders | list, one per line | Which kinds of wake exist at all: fix_ci, address_review and resolve_conflicts. A pull request's own auto-f... | user only |
+| `github.autofix.responders` | Auto-fix responders | list, one per line | Which kinds of wake exist at all: fix_ci, address_review and resolve_conflicts. A pull request's own auto-fix switch then turns them on for that pull request; a wake needs both. | user only |
 | `github.autofix.model` | Auto-fix model | text | Model for fix sessions; empty uses the default model. | user only |
 | `github.autofix.comment` | Auto-fix replies | select | ask, auto | user only |
 | `github.autofix.comment_replies_per_hour` | Auto-fix replies per hour | number | Replies to review threads per pull request per hour; more are held and not posted. | user only |
-| `github.autofix.budget_usd_per_day` | Auto-fix daily budget (USD) | number (decimal) | What auto-fix wakes may spend per day on models with prices; once spent, wakes stop until the next day. 0 i... | user only |
+| `github.autofix.budget_usd_per_day` | Auto-fix daily budget (USD) | number (decimal) | What auto-fix wakes may spend per day on models with prices; once spent, wakes stop until the next day. 0 is no limit. | user only |
 
 Success criteria
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

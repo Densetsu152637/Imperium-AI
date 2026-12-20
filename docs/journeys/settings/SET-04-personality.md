@@ -22,14 +22,14 @@ Effects to confirm
 Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
-| `policy.personality` | Personality | text | The root agent's voice with the user, by id: a file in <config>/personalities/ (which wins) or a workflow p... | user or agent |
+| `policy.personality` | Personality | select (special row: personalities from the daemon, plus None) | The root agent's voice with the user, by id: a file in <config>/personalities/ (which wins) or a workflow pack's personalities/ folder. none turns it off; an id that is not found uses marcus_aurelius. Applies to new sessions; subagents never get one. | user or agent |
 
 Success criteria
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

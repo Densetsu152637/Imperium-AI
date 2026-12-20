@@ -27,21 +27,21 @@ Settings in this journey
 | `web.search` | Web search provider | select | none, searxng, brave, tavily, kagi, exa | user only |
 | `web.searxng_url` | SearXNG URL | text | A SearXNG instance with the JSON format enabled. | user only |
 | `web.api_key` | Search API key | text (secret name) | Keychain secret holding the Brave, Tavily, Kagi, or Exa key; a provider's own key below wins over it. | user only |
-| `web.search_fallback` | Search fallback providers | list, one per line | Providers tried in this order after the one above when it is blocked, fails or finds nothing: searxng, brav... | user only |
+| `web.search_fallback` | Search fallback providers | list, one per line | Providers tried in this order after the one above when it is blocked, fails or finds nothing: searxng, brave, tavily, kagi, or exa. The result says which one answered. Empty: no fallback. | user only |
 | `web.brave_key` | Brave Search API key | text (secret name) | Keychain secret holding your Brave Search API key. | user only |
 | `web.tavily_key` | Tavily API key | text (secret name) | Keychain secret holding your Tavily key. | user only |
 | `web.kagi_key` | Kagi API token | text (secret name) | Keychain secret holding your Kagi Search API token. | user only |
 | `web.exa_key` | Exa API key | text (secret name) | Keychain secret holding your Exa key. | user only |
-| `web.archive_fallback` | Archived copies of blocked pages | toggle | Off by default. When web_fetch meets a CAPTCHA or bot-protection challenge, ask the Wayback Machine (web.ar... | user only |
+| `web.archive_fallback` | Archived copies of blocked pages | toggle | Off by default. When web_fetch meets a CAPTCHA or bot-protection challenge, ask the Wayback Machine (web.archive.org) for a copy; the result says it is archived and when. Sends only the page's URL, and only for public pages: never for URLs with credentials, single-label or private-network names (.local, .internal, .corp, .lan, .home.arpa), private or loopback addresses, or names that resolve to them. | user only |
 | `web.allow_domains` | Allowed domains | list, one per line | Domains web_fetch reads without asking (subdomains included). | user only |
-| `web.cache_ttl_s` | Fetch cache lifetime (seconds) | number | How long web_fetch reuses a page it has read; 0 turns the cache off. Pages with Cache-Control no-store, pri... | user only |
+| `web.cache_ttl_s` | Fetch cache lifetime (seconds) | number | How long web_fetch reuses a page it has read; 0 turns the cache off. Pages with Cache-Control no-store, private or no-cache, cookies, or authentication are never cached. | user only |
 | `web.cache_max_mb` | Fetch cache size (MB) | number | The most disk the web_fetch cache may use; the oldest pages go first. 0 turns the cache off. | user only |
 | `web.robots` | robots.txt | select | respect, off | user only |
 | `web.robots_unreachable` | Unreadable robots.txt | select | allow, deny | user only |
 | `web.browser` | Browser tools | toggle | Offer browser tools (Chrome, Chromium, or Edge over CDP). | user only |
-| `web.browser_path` | Browser path | text (path) | The browser to drive; found automatically when empty. | user only |
+| `web.browser_path` | Browser path | text (typed path, no picker) | The browser to drive; found automatically when empty. | user only |
 | `web.headless` | Headless browser | toggle | Run the browser without a window. | user only |
-| `web.download_dir` | Browser downloads folder | text (path) | Where browser_download saves files, an absolute folder. Empty means a downloads folder in the session's scr... | user only |
+| `web.download_dir` | Browser downloads folder | text (typed path, no picker) | Where browser_download saves files, an absolute folder. Empty means a downloads folder in the session's scratch folder. | user only |
 | `web.download_max_mb` | Largest download (MB) | number | The largest file browser_download saves; 0 turns downloads off. Browsers never download on their own. | user only |
 
 Success criteria

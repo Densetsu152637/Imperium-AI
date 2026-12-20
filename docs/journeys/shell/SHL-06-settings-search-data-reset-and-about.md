@@ -25,7 +25,7 @@ Settings covered here
 
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
-| `workspaces.root` | Working folders | text (path) | The folder that holds a working folder for every environment: its Memory.md and a scratch folder per sessio... | user only |
+| `workspaces.root` | Working folders | text + button to pick a folder (moves the working folders) | The folder that holds a working folder for every environment: its Memory.md and a scratch folder per session (deleted when the session is archived). Changing it moves what is there. Empty: <data>/workspaces. | user only |
 
 Success criteria
 - Search finds every setting by label; reset returns defaults; after restart with "Reopen where you left off" on the last environment and session are selected.

@@ -22,22 +22,22 @@ Effects to confirm
 Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
-| `routing.knowledge_model` | Knowledge agent model | text | The model subagents meant to be kept as knowledge agents prefer, as a model table id or <endpoint>:<model>.... | user only |
-| `knowledge.enabled` | Knowledge agents | toggle | Let agents keep finished research subagents as knowledge agents and ask them questions instead of reading t... | user or agent |
+| `routing.knowledge_model` | Knowledge agent model | text | The model subagents meant to be kept as knowledge agents prefer, as a model table id or <endpoint>:<model>. Empty prefers Emperor when it is installed. A model that is turned off, missing or not in the model table falls back to normal routing, with a note. | user only |
+| `knowledge.enabled` | Knowledge agents | toggle | Let agents keep finished research subagents as knowledge agents and ask them questions instead of reading the same files again. | user or agent |
 | `knowledge.max_per_session` | Knowledge agents per session | number | Most knowledge agents one session keeps. | user only |
 | `knowledge.parallel_answers` | Parallel answers | number | Questions one knowledge agent answers at once on a hosted model (a local model always answers one at a time). | user only |
 | `knowledge.answer_max_steps` | Steps per answer | number | Most model calls one answer may make. | user only |
 | `knowledge.max_questions_per_turn` | Questions per turn | number | Most questions one agent may ask in one turn. | user only |
-| `knowledge.answer_reserve` | Answer reserve | number (decimal) | Share of the model's context window a knowledge agent's conversation must leave free for answers (0.25 is 2... | user only |
-| `knowledge.stale_threshold` | Stale share | number (decimal) | Share of a knowledge agent's file sources that changed since they were read, above which its answers are ma... | user or agent |
-| `knowledge.default_timeout_s` | Question timeout (seconds) | number | How long a question waits for its answer unless the call asks for another time (at most 600). The wait paus... | user only |
+| `knowledge.answer_reserve` | Answer reserve | number (decimal) | Share of the model's context window a knowledge agent's conversation must leave free for answers (0.25 is 25%). | user only |
+| `knowledge.stale_threshold` | Stale share | number (decimal) | Share of a knowledge agent's file sources that changed since they were read, above which its answers are marked degraded. | user or agent |
+| `knowledge.default_timeout_s` | Question timeout (seconds) | number | How long a question waits for its answer unless the call asks for another time (at most 600). The wait pauses while the session is stopped. | user only |
 
 Success criteria
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

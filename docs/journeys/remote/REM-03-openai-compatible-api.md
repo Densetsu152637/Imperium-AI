@@ -23,11 +23,11 @@ Settings in this journey
 | Key | Row label in the UI | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `api.openai_compatible.enabled` | OpenAI-compatible API | toggle | Serve local models (and exposed hosted ones) to other tools; starts and stops at once | user only |
-| `api.openai_compatible.port` | Port (aria "API port") + Apply | number 1-65535 | 0 means none chosen yet: first enable picks a free port from 11500 up and keeps it | user only |
-| `api.openai_compatible.bind` | Address (aria "API address") + Apply; shown only while "Allow other computers" is on | text | Loopback unless allow_lan; e.g. 0.0.0.0 | user only |
+| `api.openai_compatible.port` | Port (aria "API port") + Apply | number 1-65535 | 0 means none chosen yet: first enable picks a free port from 11500 up and keeps it; Apply disabled unless a positive integer | user only |
+| `api.openai_compatible.bind` | Address (aria "API address") + Apply; shown only while "Allow other computers" is on | text | Loopback unless allow_lan; e.g. 0.0.0.0; non-loopback refused when allow_lan is off | user only |
 | `api.openai_compatible.allow_lan` | Allow other computers | toggle | Plain HTTP on the network: risky | user only |
 | `api.openai_compatible.max_concurrent` | no row in the pane (gap G-4) | number | Most calls in flight at once (default 4); one more gets 429 `rate_limit_exceeded` | user only |
-| `api.openai_compatible.expose` | "Hosted models" section: one switch "Serve <name>" per hosted model-table row | list of specs | Hosted models other tools may use, spending your keys | user only |
+| `api.openai_compatible.expose` | "Hosted models" section: one switch "Serve <name>" per hosted model-table row | switches | Hosted models other tools may use, spending your keys | user only |
 
 Success criteria
 - Calls with the token succeed and appear in Usage under source "api"; without the token they fail 401; after restart the API state, port and exposure persist.

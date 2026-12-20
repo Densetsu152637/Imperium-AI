@@ -30,31 +30,31 @@ Settings in this journey
 | `harness.dereference_history_chars` | Rewrite history (characters) | number | Characters of earlier conversation the rewriting call reads. | user only |
 | `harness.state` | Session state | select | auto, on, off | user only |
 | `harness.state_max_chars` | Session state size (characters) | number | Most characters the session state may take; the oldest entries are dropped first. | user only |
-| `harness.state_reemit_turns` | Repeat the state after (turns) | number | Repeat the session state at the top of a turn when its newest copy is this many user turns back; 0 repeats ... | user only |
+| `harness.state_reemit_turns` | Repeat the state after (turns) | number | Repeat the session state at the top of a turn when its newest copy is this many user turns back; 0 repeats it only when it changes. | user only |
 | `harness.hints` | Ambiguity hints | select | auto, on, off | user only |
 | `harness.clarify` | Ask instead of guessing | select | auto, on, off | user only |
 | `harness.clarify_below` | Ask below confidence | number (decimal) | Confidence (0 to 1) below which the root agent asks with request_clarification instead of guessing. | user only |
-| `harness.adaptive_effort` | Adaptive reasoning effort | toggle | Think at low effort on a model call that follows a tool result that worked, and at the session's effort on ... | user only |
+| `harness.adaptive_effort` | Adaptive reasoning effort | toggle | Think at low effort on a model call that follows a tool result that worked, and at the session's effort on the first call of a turn and after a failure. Off sends the session's effort on every call. | user only |
 | `harness.tool_loading` | Reach tools on demand | select | auto, on, off | user only |
 | `harness.task_scope` | Scope context to the task | select | auto, on, off | user only |
 | `harness.task_scope_summary_tokens` | Scope summary size (tokens) | number | Most tokens the summary that replaces a finished task's tool results may take. | user only |
-| `harness.task_scope_min_tokens` | Smallest scope to eject (tokens) | number | A finished task whose tool results are smaller than this stays in the conversation: a summary would save li... | user only |
+| `harness.task_scope_min_tokens` | Smallest scope to eject (tokens) | number | A finished task whose tool results are smaller than this stays in the conversation: a summary would save little. | user only |
 | `harness.task_scope_store_mib` | Scope store size (MiB) | number | Most MiB the scope store may take for one session. Only your own configuration sets it. | user only |
-| `harness.task_scope_max_mib` | Largest scope (MiB) | number | Most MiB one finished task's results may take in the scope store; a larger one is not ejected. Never more t... | user only |
-| `harness.result_spill` | Save large tool results to a file | toggle | When a tool result is too large for the conversation (a sixteenth of the agent's context window, never belo... | user only |
-| `harness.result_spill_min_chars` | Large result minimum (characters) | number | The fewest characters of a tool result kept whole in the conversation before it is saved to a file, whateve... | user only |
-| `harness.clear_stale_results` | Clear stale tool results first | toggle | When a conversation reaches the compaction threshold, first replace the results of file reads, searches and... | user only |
-| `harness.parallel_reads` | Parallel read-only calls | number | When a model step makes several file reads, listings or searches in a row, run up to this many at the same ... | user only |
+| `harness.task_scope_max_mib` | Largest scope (MiB) | number | Most MiB one finished task's results may take in the scope store; a larger one is not ejected. Never more than the whole store. | user only |
+| `harness.result_spill` | Save large tool results to a file | toggle | When a tool result is too large for the conversation (a sixteenth of the agent's context window, never below the minimum), save it to a file in the session's results folder and show the agent its first and last lines and the path, so it reads ranges with read_file or searches with grep. Applies to every agent. Off keeps results in the conversation. | user only |
+| `harness.result_spill_min_chars` | Large result minimum (characters) | number | The fewest characters of a tool result kept whole in the conversation before it is saved to a file, whatever the context window. | user only |
+| `harness.clear_stale_results` | Clear stale tool results first | toggle | When a conversation reaches the compaction threshold, first replace the results of file reads, searches and fetches from older turns with a short stub (the call and its arguments stay), and skip the summary when that frees enough room. Nothing changes below the threshold. | user only |
+| `harness.parallel_reads` | Parallel read-only calls | number | When a model step makes several file reads, listings or searches in a row, run up to this many at the same time (0 or 1 runs them one after another, 8 is the most). Results go back to the model in the order it called them; anything that writes, runs a command or asks for approval keeps its place in the order. | user only |
 | `harness.clear_after_turns` | Keep tool results of the last (turns) | number | How many of the latest user turns keep their tool results when stale ones are cleared; at least 1. | user only |
-| `ratio.enabled` | Ratio profiles | toggle | Let sessions run a Ratio profile (Emperor, Consul, or one of your own) instead of Imperium's own agent loop... | user only |
-| `harness.select` | Default profile | text | The Ratio profile new sessions start on: native (Imperium's own agent loop, also when empty), a profile suc... | user only |
+| `ratio.enabled` | Ratio profiles | toggle | Let sessions run a Ratio profile (Emperor, Consul, or one of your own) instead of Imperium's own agent loop. On by default; off, every session runs the native loop and the new-session profile picker is disabled. Only your own settings set it, never an environment's or an agent's (an environment's file can only turn it off). New sessions use a change at once. | user only |
+| `harness.select` | Default profile | select (special row: Native plus profiles that can run a session) | The Ratio profile new sessions start on: native (Imperium's own agent loop, also when empty), a profile such as emperor or consul, a package name, or the absolute path of a .ratio file. The new-session picker starts on it, and a pick there is for that session only. Needs Ratio profiles on; only your own settings set it, never an environment's or an agent's. New sessions use a change at once. | user only |
 
 Success criteria
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

@@ -30,7 +30,7 @@ Edge and error branches
 | 8 | Save fails (disk, user-only call refused) | Danger notice; draft stays |
 | 8 | Daemon not connected | Empty state "Connect to imperium-core to change permissions." |
 | 1 | Old-shape or Claude-style lists in the file (`allow`, `ask`, `deny`) | Not editable here; read and reported by `imperium permissions migrate --dry-run` (CLI-01) |
-| any | Navigate away with unsaved edits | Draft is lost silently or kept (record; suspected S-06 if silent) |
+| any | Navigate away with unsaved edits | Draft is lost silently or kept (record; suspected S-02 if silent) |
 
 Accessibility per step
 | Step | Keyboard only | Screen reader announcement | Contrast | Focus |

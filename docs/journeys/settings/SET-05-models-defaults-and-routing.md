@@ -23,28 +23,28 @@ Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `models.default` | Default model | text | Model for new sessions, as <endpoint>:<model>. | user only |
-| `models.folders` | Model folders | list, one per line | Folders scanned for GGUF models, LM Studio and Hugging Face cache folders, and Hugging Face model folders; ... | user only |
-| `models.local.enabled` | Local models | toggle | Local models (llama.cpp, vLLM) are off until you turn them on: while off, none is routed to, picked for a s... | user only |
-| `models.download_dir` | Model downloads folder | text (path) | Where Hugging Face downloads go (absolute). Defaults to the first model folder, else <data>/models. | user only |
+| `models.folders` | Model folders | list, one per line | Folders scanned for GGUF models, LM Studio and Hugging Face cache folders, and Hugging Face model folders; scanned again at once when changed. | user only |
+| `models.local.enabled` | Local models | toggle | Local models (llama.cpp, vLLM) are off until you turn them on: while off, none is routed to, picked for a session, started, downloaded or installed, though they and their runtimes stay listed (as off) and can be set up. Each model also has its own switch; a local model runs only when both are on. The daemon writes it once, at the first start of the version that introduced it: on if you had set up local models before (a model folder or download folder with models, a local model row, per-model settings, a custom llama-server, a local default), else off. After that an unset value means off, and adding a folder or a download folder never turns it on. Downloads and runtime installs are refused while it is off. An agent cannot turn it on. | user only |
+| `models.download_dir` | Model downloads folder | text (typed path, no picker) | Where Hugging Face downloads go (absolute). Defaults to the first model folder, else <data>/models. | user only |
 | `models.effort` | Reasoning effort | select | low, medium, high, max | user or agent |
-| `models.suggest_downloads` | Suggest model downloads | toggle | Sessions offer to download a suitable local model from Hugging Face when the best one available is poor for... | user or agent |
+| `models.suggest_downloads` | Suggest model downloads | toggle | Sessions offer to download a suitable local model from Hugging Face when the best one available is poor for the task. Nothing downloads without your consent. | user or agent |
 | `models.list_models` | Model list for agents | select | root, all, off | user or agent |
 | `routing.prefer` | Routing preference | select | cheapest, local, cloud | user only |
-| `routing.builtin_cpu_lane` | CPU lane for critiques | toggle | Send critique, review, verify and proof-check subagent tasks to a model pinned to the CPU lane when one can... | user or agent |
-| `routing.max_queue_wait_s` | Longest queue wait (seconds) | number | A local model whose expected wait for a slot is longer than this is skipped for the next eligible route, wi... | user or agent |
-| `routing.cost_score` | Cost score | toggle | Rank subagent models by price plus the cost of waiting for them to load and queue, instead of by price alon... | user only |
+| `routing.builtin_cpu_lane` | CPU lane for critiques | toggle | Send critique, review, verify and proof-check subagent tasks to a model pinned to the CPU lane when one can take them now, unless a rule of yours matches the task. | user or agent |
+| `routing.max_queue_wait_s` | Longest queue wait (seconds) | number | A local model whose expected wait for a slot is longer than this is skipped for the next eligible route, with a notice; 0 turns the check off. | user or agent |
+| `routing.cost_score` | Cost score | toggle | Rank subagent models by price plus the cost of waiting for them to load and queue, instead of by price alone; ties within a cent go to local models. Off by default. | user only |
 | `routing.score_mtok` | Cost score task size (Mtok) | number (decimal) | Millions of tokens a task is priced at in the cost score (0.02 is about 20,000 tokens). | user only |
 | `routing.wait_usd_per_min` | Cost of waiting (USD per minute) | number (decimal) | What a minute of model load and queue time counts for in the cost score. | user only |
-| `routing.deadline_tokens` | Deadline check (tokens) | number | Tokens a task is assumed to generate when a task's deadline_s is checked against a local model's measured s... | user or agent |
+| `routing.deadline_tokens` | Deadline check (tokens) | number | Tokens a task is assumed to generate when a task's deadline_s is checked against a local model's measured speed; a model too slow to finish in time is skipped. | user or agent |
 | `routing.long_context_tokens` | Long context (tokens) | number | Context window a model needs to count as long-context for a task that requires it. | user or agent |
-| `routing.escalation_attempts` | Escalation retries | number | Times a failed subagent is retried on a stronger route (a rule's escalate list, else the next tier up); Off... | user or agent |
+| `routing.escalation_attempts` | Escalation retries | number | Times a failed subagent is retried on a stronger route (a rule's escalate list, else the next tier up); Off by default (0): each retry is another model run and is charged to its budget. An unsure local model is never retried on a hosted one. | user or agent |
 
 Success criteria
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

@@ -3,7 +3,7 @@
 Persona: first-time desktop user on Windows 11 (also macOS, Linux), mouse and keyboard, no screen reader. Knows nothing about Imperium internals.
 Goal: open Imperium for the first time and reach a connected main window with the daemon running.
 Entry state: fresh install (fixture F-FRESH in the README): empty `IMPERIUM_HOME`, no config file, no models, no environments except the built-in Home. Settings document absent (all app settings at defaults, tour not yet taken).
-Preconditions: desktop dev build launched as in README "Launching for a walk", method A. For the browser-preview branch use method B.
+Preconditions: in a dev checkout the daemon is started separately before `tauri dev` (README method A: `tauri dev` does not bundle imperium-core); an installed app starts its own. Desktop dev build launched as in README "Launching for a walk", method A. For the browser-preview branch use method B.
 Replaces: none.
 
 Steps
@@ -23,6 +23,7 @@ Success criteria
 
 Edge and error branches
 | Step | Condition | Expected result and recovery |
+| 1 | Dev build with no daemon running | Banner "imperium-core is not connected." and Settings -> Daemon says "This build has no bundled imperium-core; start and stop it where you run it." Start `imperium-core` in a terminal and Retry |
 | 1 | Daemon not running and "Start imperium-core with Imperium" off | Banner "imperium-core is not connected." with Retry; start it via Settings -> Daemon (Start) or `imperium-core` in a terminal; Retry connects |
 | 1 | Build has no bundled daemon | Settings -> Daemon says "This build has no bundled imperium-core; start and stop it where you run it." |
 | 1 | Browser preview (method B, no Tauri) | Banner has fields "Daemon URL" (placeholder ws://127.0.0.1:port/rpc) and "Token" and a Connect button; after Connect the app loads; the URL and token are remembered in local storage |

@@ -24,22 +24,22 @@ Effects to confirm
 Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
-| `agents.max_steps` | Steps per turn | number | Model calls an agent may make in one turn before it stops; 0 (the default) is no cap. Token, cost and time ... | user only |
-| `agents.loop_detection` | Loop detection | toggle | Watch each turn for an agent going round in circles (the same call with the same result, a cycle of 2 to 4 ... | user only |
-| `agents.loop_repeat_limit` | Loop repeat limit | number | How many times the same call with the same result, a cycle, or a reply must repeat to count as a loop (at l... | user only |
+| `agents.max_steps` | Steps per turn | number | Model calls an agent may make in one turn before it stops; 0 (the default) is no cap. Token, cost and time budgets and the loop guard still end a turn. | user only |
+| `agents.loop_detection` | Loop detection | toggle | Watch each turn for an agent going round in circles (the same call with the same result, a cycle of 2 to 4 calls, or the same reply with no new tool result). The first detection tells the agent to change approach and shows a notice; a second in the same turn ends the turn (needs attention). | user only |
+| `agents.loop_repeat_limit` | Loop repeat limit | number | How many times the same call with the same result, a cycle, or a reply must repeat to count as a loop (at least 2). | user only |
 | `agents.loop_window` | Loop window | number | How many recent calls the same-call check looks at. | user only |
 | `agents.resume_days` | Resume sessions (days) | number | Sessions active within this many days continue after the daemon restarts. | user or agent |
-| `escalation.profile` | Escalation profile | text | The harness profile (one of your own agent files, or a built-in one such as consul) that takes over a subag... | user only |
-| `escalation.kinds` | Escalation counts | list, one per line | Which rejections count toward a takeover: approval_declined (you declined an approval), tool_failed (a tool... | user only |
-| `escalation.threshold` | Escalation threshold | number | Counted rejections of one subagent task within one turn that start a takeover (1 to 10). Default 2. The cou... | user only |
-| `context.auto_compact_at` | Compact at | number (decimal) | Compact an agent's conversation mid-turn when the next model call would use this share of its model's conte... | user or agent |
+| `escalation.profile` | Escalation profile | text | The harness profile (one of your own agent files, or a built-in one such as consul) that takes over a subagent task that keeps being rejected: it continues that task from where it stands, with the same conversation, tools, permission mode, budget and location, at most once per task. Empty (the default) binds nothing. Only you set it, in your own config.toml: an agent, a project file, the environment or the app settings file cannot, and changing it asks you every time. | user only |
+| `escalation.kinds` | Escalation counts | list, one per line | Which rejections count toward a takeover: approval_declined (you declined an approval), tool_failed (a tool did not run or returned an error) and critic_rejected (a critic the engine started for that task refused its result). Default: critic_rejected only. | user only |
+| `escalation.threshold` | Escalation threshold | number | Counted rejections of one subagent task within one turn that start a takeover (1 to 10). Default 2. The count is per task, never across tasks. | user only |
+| `context.auto_compact_at` | Compact at | number (decimal) | Compact an agent's conversation mid-turn when the next model call would use this share of its model's context window (0.85 is 85%); 0 never does. Needs a known context window. | user or agent |
 
 Success criteria
 - Every row above was changed, observed, reset and re-checked after restart; the daemon file (shown under Settings -> Data and storage "Daemon settings") contains exactly the changed keys while set and none after reset.
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

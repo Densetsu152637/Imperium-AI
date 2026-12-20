@@ -21,8 +21,8 @@ Steps
 Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
-| `phone.bind` | Phone listener address | text | Address and port to serve paired phones on, such as 127.0.0.1:7681; empty is off. Only loopback addresses a... | user only |
-| `phone.allow_lan` | Allow the phone listener on the network | toggle | Lets the phone address be one that other computers can reach, and makes the listener serve HTTPS with a sel... | user only |
+| `phone.bind` | Phone listener address | text | Address and port to serve paired phones on, such as 127.0.0.1:7681; empty is off. Only loopback addresses are accepted unless the next setting allows more: reach it from a phone through an encrypting proxy such as tailscale serve. | user only |
+| `phone.allow_lan` | Allow the phone listener on the network | toggle | Lets the phone address be one that other computers can reach, and makes the listener serve HTTPS with a self-signed certificate. Risky on a shared network: the phone must accept the certificate warning, so compare the fingerprint imperium phone pair prints before you do. | user only |
 
 Success criteria
 - A paired phone can approve and decline but not read files or run terminals (scoped); revocation is immediate; after daemon restart paired devices persist.

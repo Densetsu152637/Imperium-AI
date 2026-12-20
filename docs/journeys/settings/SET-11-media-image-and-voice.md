@@ -26,11 +26,11 @@ Settings in this journey
 | `media.image.endpoint` | Image endpoint | text | The [endpoints] entry for the openai backend. | user only |
 | `media.image.model` | Image model | text | Model for the openai backend. | user or agent |
 | `media.image.comfyui_url` | ComfyUI URL | text | ComfyUI server for the comfyui backend. | user only |
-| `media.image.workflow` | ComfyUI workflow | text (path) | API-format ComfyUI workflow containing {{prompt}}. | user only |
+| `media.image.workflow` | ComfyUI workflow | text (typed path, no picker) | API-format ComfyUI workflow containing {{prompt}}. | user only |
 | `voice.transcription` | Push-to-talk transcription | select | hosted, local | user or agent |
-| `voice.local.binary` | whisper-server | text (path) | The whisper.cpp whisper-server executable for local transcription; found on PATH when empty. | user only |
-| `voice.local.model` | Whisper model | text (path) | The ggml whisper model file (such as ggml-base.en.bin) for local transcription. | user or agent |
-| `voice.local.download` | Download the whisper model | toggle | With no model file set, download voice.local.model_file from voice.local.model_repo on Hugging Face the fir... | user only |
+| `voice.local.binary` | whisper-server | text (typed path, no picker) | The whisper.cpp whisper-server executable for local transcription; found on PATH when empty. | user only |
+| `voice.local.model` | Whisper model | text (typed path, no picker) | The ggml whisper model file (such as ggml-base.en.bin) for local transcription. | user or agent |
+| `voice.local.download` | Download the whisper model | toggle | With no model file set, download voice.local.model_file from voice.local.model_repo on Hugging Face the first time local transcription is used. Off: nothing is downloaded. | user only |
 | `voice.local.model_repo` | Whisper model repository | text | The Hugging Face repository the model is downloaded from. | user only |
 | `voice.local.model_file` | Whisper model file | text | The file in that repository to download. | user only |
 | `voice.local.gpu` | Whisper on the GPU | select | auto, off | user or agent |
@@ -38,7 +38,7 @@ Settings in this journey
 | `voice.local.language` | Whisper language | text | A language code such as en, or auto to detect it. | user or agent |
 | `voice.local.idle_stop_s` | Stop whisper after idle (seconds) | number | Seconds without a transcription before whisper-server stops and gives its memory back; 0 keeps it running. | user or agent |
 | `voice.local.start_timeout_s` | Whisper start timeout (seconds) | number | Seconds whisper-server may take to load its model before starting is abandoned. | user or agent |
-| `voice.local.convert` | Decode recordings with ffmpeg | toggle | Start whisper-server with --convert so the app's WebM/Opus recordings are decoded by ffmpeg, which must be ... | user or agent |
+| `voice.local.convert` | Decode recordings with ffmpeg | toggle | Start whisper-server with --convert so the app's WebM/Opus recordings are decoded by ffmpeg, which must be installed. | user or agent |
 | `voice.local.extra_args` | Whisper extra arguments | list, one per line | Extra command-line arguments for whisper-server. | user only |
 
 Success criteria
@@ -46,7 +46,7 @@ Success criteria
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |

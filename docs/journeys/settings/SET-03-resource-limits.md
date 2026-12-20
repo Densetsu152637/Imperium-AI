@@ -26,28 +26,28 @@ Settings in this journey
 | Key | Row label | Control | Values | Who may set |
 | --- | --- | --- | --- | --- |
 | `limits.mode` | Resource caps | select | enforce, warn, off | user only |
-| `limits.commands.memory_mb` | Commands: memory (MiB) | text | Memory of one unit of an agent's commands (foreground, background, scheduled, environment runtimes, install... | user only |
-| `limits.commands.processes` | Commands: processes | text | Processes in one unit of an agent's commands (foreground, background, scheduled, environment runtimes, inst... | user only |
-| `limits.commands.cpu_percent` | Commands: CPU (%) | number | Share of the whole machine's CPU one unit of an agent's commands (foreground, background, scheduled, enviro... | user only |
-| `limits.mcp.memory_mb` | MCP servers: memory (MiB) | text | Memory of one unit of stdio MCP servers, plugin servers included: auto (2 GiB) or a number of MiB (at least... | user only |
-| `limits.mcp.processes` | MCP servers: processes | text | Processes in one unit of stdio MCP servers, plugin servers included: auto (256) or a number (at least 8). L... | user only |
-| `limits.mcp.cpu_percent` | MCP servers: CPU (%) | number | Share of the whole machine's CPU one unit of stdio MCP servers, plugin servers included may use, 5 to 100; ... | user only |
-| `limits.hooks.memory_mb` | Hooks: memory (MiB) | text | Memory of one unit of command hooks: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it ... | user only |
-| `limits.hooks.processes` | Hooks: processes | text | Processes in one unit of command hooks: auto (64) or a number (at least 8). Linux counts tasks, threads inc... | user only |
-| `limits.hooks.cpu_percent` | Hooks: CPU (%) | number | Share of the whole machine's CPU one unit of command hooks may use, 5 to 100; 0 is no cap. Not enforced on ... | user only |
-| `limits.browser.memory_mb` | Browser: memory (MiB) | text | Memory of one unit of the browser an agent drives: auto (4 GiB) or a number of MiB (at least 64). A unit th... | user only |
-| `limits.browser.processes` | Browser: processes | text | Processes in one unit of the browser an agent drives: auto (512) or a number (at least 8). Linux counts tas... | user only |
-| `limits.browser.cpu_percent` | Browser: CPU (%) | number | Share of the whole machine's CPU one unit of the browser an agent drives may use, 5 to 100; 0 is no cap. No... | user only |
-| `limits.internal.memory_mb` | Daemon tools: memory (MiB) | text | Memory of one unit of git, gh, probes and the updater: auto (2 GiB) or a number of MiB (at least 64). A uni... | user only |
-| `limits.internal.processes` | Daemon tools: processes | text | Processes in one unit of git, gh, probes and the updater: auto (128) or a number (at least 8). Linux counts... | user only |
-| `limits.internal.cpu_percent` | Daemon tools: CPU (%) | number | Share of the whole machine's CPU one unit of git, gh, probes and the updater may use, 5 to 100; 0 is no cap... | user only |
+| `limits.commands.memory_mb` | Commands: memory (MiB) | text | Memory of one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs): auto (25% of RAM, between 2 and 16 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started. | user only |
+| `limits.commands.processes` | Commands: processes | text | Processes in one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs): auto (1024) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this. | user only |
+| `limits.commands.cpu_percent` | Commands: CPU (%) | number | Share of the whole machine's CPU one unit of an agent's commands (foreground, background, scheduled, environment runtimes, installs) may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup. | user only |
+| `limits.mcp.memory_mb` | MCP servers: memory (MiB) | text | Memory of one unit of stdio MCP servers, plugin servers included: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started. | user only |
+| `limits.mcp.processes` | MCP servers: processes | text | Processes in one unit of stdio MCP servers, plugin servers included: auto (256) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this. | user only |
+| `limits.mcp.cpu_percent` | MCP servers: CPU (%) | number | Share of the whole machine's CPU one unit of stdio MCP servers, plugin servers included may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup. | user only |
+| `limits.hooks.memory_mb` | Hooks: memory (MiB) | text | Memory of one unit of command hooks: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started. | user only |
+| `limits.hooks.processes` | Hooks: processes | text | Processes in one unit of command hooks: auto (64) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this. | user only |
+| `limits.hooks.cpu_percent` | Hooks: CPU (%) | number | Share of the whole machine's CPU one unit of command hooks may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup. | user only |
+| `limits.browser.memory_mb` | Browser: memory (MiB) | text | Memory of one unit of the browser an agent drives: auto (4 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started. | user only |
+| `limits.browser.processes` | Browser: processes | text | Processes in one unit of the browser an agent drives: auto (512) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this. | user only |
+| `limits.browser.cpu_percent` | Browser: CPU (%) | number | Share of the whole machine's CPU one unit of the browser an agent drives may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup. | user only |
+| `limits.internal.memory_mb` | Daemon tools: memory (MiB) | text | Memory of one unit of git, gh, probes and the updater: auto (2 GiB) or a number of MiB (at least 64). A unit that reaches it is stopped whole, with everything it started. | user only |
+| `limits.internal.processes` | Daemon tools: processes | text | Processes in one unit of git, gh, probes and the updater: auto (128) or a number (at least 8). Linux counts tasks, threads included, so its cap is a multiple of this. | user only |
+| `limits.internal.cpu_percent` | Daemon tools: CPU (%) | number | Share of the whole machine's CPU one unit of git, gh, probes and the updater may use, 5 to 100; 0 is no cap. Not enforced on macOS or on Linux without a delegated cgroup. | user only |
 | `limits.models.mode` | Model caps | select | enforce, warn, off | user only |
 | `limits.models.margin_mb` | Model cap margin (MiB) | number | Memory added to a local model's cap above the residency planner's estimate. | user only |
-| `limits.session.memory_mb` | Session: memory (MiB) | text | Memory of every capped unit of one session together: auto (half of RAM, at most 48 GiB) or a number of MiB.... | user only |
+| `limits.session.memory_mb` | Session: memory (MiB) | text | Memory of every capped unit of one session together: auto (half of RAM, at most 48 GiB) or a number of MiB. The unit using most is stopped when it is passed. | user only |
 | `limits.session.processes` | Session: processes | text | Processes of every capped unit of one session together: auto (4096) or a number. | user only |
-| `limits.total.memory_mb` | Total: memory (MiB) | text | Memory of every capped unit of every session together: auto (75% of RAM less the watchdog's reserve) or a n... | user only |
+| `limits.total.memory_mb` | Total: memory (MiB) | text | Memory of every capped unit of every session together: auto (75% of RAM less the watchdog's reserve) or a number of MiB. | user only |
 | `limits.total.processes` | Total: processes | text | Processes of every capped unit together: auto (8192) or a number. | user only |
-| `limits.watchdog.enabled` | Low-memory watchdog | toggle | Stop Imperium's own processes, lowest value first, before the machine runs out of memory, whatever is using... | user only |
+| `limits.watchdog.enabled` | Low-memory watchdog | toggle | Stop Imperium's own processes, lowest value first, before the machine runs out of memory, whatever is using it. It never touches a program Imperium did not start. | user only |
 | `limits.watchdog.reserve_mb` | Watchdog reserve (MiB) | text | Free memory the watchdog keeps: auto (8% of RAM, at least 2 GiB) or a number of MiB. | user only |
 
 Success criteria
@@ -55,7 +55,7 @@ Success criteria
 
 Edge and error branches
 | Step | Condition (SRP) | Expected result and recovery |
-| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-06: it should revert) |
+| 2 | Invalid value (text in a number row, out-of-range, bad path or secret name) | The number row ignores non-numbers and reverts; the daemon refuses other invalid values and a danger notice shows its message; the row keeps the typed text until reload (suspected S-02: it should revert) |
 | 2 | Empty text/number | Sends null: default returns |
 | 2 | Environment variable or project file sets the key | Badge "set by an environment variable" / "set by the project" / "set in the model configuration"; after editing a notice "<key> is set by an environment variable, a project file, or the model configuration, which wins." |
 | 2 | Daemon not connected | Pane shows "Connect to imperium-core to change these settings." and rows are disabled |
