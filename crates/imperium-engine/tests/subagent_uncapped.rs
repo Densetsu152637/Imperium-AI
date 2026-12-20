@@ -307,15 +307,17 @@ async fn start_with(spawn: Value, setup: Setup) -> Run {
     let permissions = Permissions::new(SharedRules::default(), SharedRules::default())
         .with_mode(PermissionMode::Default);
     let workspace = Workspace::new(&root).unwrap().with_permissions(permissions);
-    let mut extensions = imperium_extensions::Extensions::default();
-    extensions.hooks = imperium_extensions::Hooks::new(
-        setup
-            .hooks
-            .into_iter()
-            .map(|hook| hook.into_hook("user").unwrap())
-            .collect(),
-    );
-    let resolver = Arc::new(Registry::default());
+    let extensions = imperium_extensions::Extensions {
+        hooks: imperium_extensions::Hooks::new(
+            setup
+                .hooks
+                .into_iter()
+                .map(|hook| hook.into_hook("user").unwrap())
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let resolver = Arc::new(Registry);
     let session_model = ResolvedModel {
         spec: "fake:m".into(),
         endpoint: Endpoint {
