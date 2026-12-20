@@ -173,7 +173,7 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
         .iter()
         .any(|(dialect, analysis)| *dialect == running() && !analysis.parseable)
     {
-        fallback_words(line, scope, depth)?;
+        fallback_words(line, scope, depth, running())?;
     }
     for (dialect, analysis) in readings {
         if !analysis.parseable {
@@ -220,20 +220,27 @@ fn screen_line(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
 
 /// The words of a line the running shell's reader gave up on (`^` escapes and quotes removed,
 /// split at spaces and shell punctuation): each is checked as if it began a command, as a path
-/// and as a written path, and for a variable.
-fn fallback_words(line: &str, scope: &Scope, depth: usize) -> Result<(), Stop> {
-    programs::named_anywhere(line)?;
+/// and as a written path, and for a variable. `shell` is the shell that runs the line.
+///
+/// Variables are looked for first, in the running shell's syntax (`$` where `sh` runs, `%` and
+/// `!` where `cmd` does): a word the shell rewrites is not read, so no program is named from it
+/// (`${VAR:-/etc}/x` is not a program `x`). Every system thus stops the same line the same way.
+fn fallback_words(line: &str, scope: &Scope, depth: usize, shell: Dialect) -> Result<(), Stop> {
     let flat = value(line, Dialect::Cmd);
-    let cmd_runs = running() == Dialect::Cmd;
+    let cmd_runs = shell == Dialect::Cmd;
     let words: Vec<String> = flat
         .split(|c: char| c.is_whitespace() || "'()&|;<>`".contains(c))
         .filter(|word| !word.is_empty())
         .map(str::to_string)
         .collect();
+    if words
+        .iter()
+        .any(|word| forms::unknown_variable(word, !cmd_runs, cmd_runs))
+    {
+        return Err(Stop::Unreadable);
+    }
+    programs::named_anywhere(line)?;
     for (at, word) in words.iter().enumerate() {
-        if forms::unknown_variable(word, false, cmd_runs) {
-            return Err(Stop::Unreadable);
-        }
         words::check_word(word, scope)?;
         words::check_write_target(word, scope)?;
         // Quotes are gone here: every wildcard is taken as one a program may expand.

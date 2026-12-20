@@ -589,3 +589,34 @@ fn tilde_ansi_c_quoting_and_variable_defaults_are_not_read_as_plain_words() {
     assert!(forms::unknown_variable("$'..'", true, false));
     assert!(forms::unknown_variable(r#""'"$X"#, true, false));
 }
+
+#[test]
+fn a_line_the_posix_reader_gives_up_on_is_read_for_variables_before_programs() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let scope = scope(&work, root.path());
+    // Where `sh` runs a line its reader gave up on, a `$` word is rewritten by the shell: it
+    // names no program (the last folder of `${VAR:-/etc}/passwd` is not the `passwd` tool), and
+    // the line is not read, on every system the screen runs on.
+    for line in ["cat ${VAR:-/etc}/passwd", "cat $X/passwd", "ls ${A}"] {
+        assert!(
+            matches!(
+                fallback_words(line, &scope, 0, Dialect::Posix),
+                Err(Stop::Unreadable)
+            ),
+            "{line}: {:?}",
+            fallback_words(line, &scope, 0, Dialect::Posix)
+        );
+    }
+    // Where `cmd` runs it, `$` is literal and `%NAME%` is the variable.
+    assert!(matches!(
+        fallback_words("type %SECRET%\\x", &scope, 0, Dialect::Cmd),
+        Err(Stop::Unreadable)
+    ));
+    // A listed program is still stopped when no variable hides it.
+    assert!(matches!(
+        fallback_words("x ( passwd )", &scope, 0, Dialect::Posix),
+        Err(Stop::System)
+    ));
+}
