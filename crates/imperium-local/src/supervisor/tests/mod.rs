@@ -6,6 +6,7 @@ mod backends;
 mod claims;
 mod drafting;
 mod loading;
+mod moe_sizing;
 mod queue;
 mod residency;
 

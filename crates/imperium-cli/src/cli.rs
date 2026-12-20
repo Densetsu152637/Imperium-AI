@@ -139,7 +139,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: CloudCommand,
     },
-    /// Remote hosts over SSH.
+    /// Remote hosts: over SSH, or a server's TLS listener.
     Remote {
         #[command(subcommand)]
         command: RemoteCommand,
