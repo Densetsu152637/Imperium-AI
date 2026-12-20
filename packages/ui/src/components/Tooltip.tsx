@@ -2,14 +2,25 @@
 // for 400 ms, and at once when the element takes keyboard focus; it goes on leaving, on a press and on
 // Escape (which does not stop the key, so an open dialog still sees it). A scroll anywhere (a
 // preview keeping its source in step, a lazy image settling) moves it with its element, and hides it
-// only once the element has left the window, so a scroll the user did not make cannot take it away. It is `role="tooltip"`, linked
+// only once the element has left the window or been scrolled out of a panel or pane that clips it,
+// so a scroll the user did not make cannot take it away and a hidden element keeps no tooltip. It is `role="tooltip"`, linked
 // with aria-describedby while it shows, and positioned by shared/floating.ts. Hovering the tooltip
 // itself keeps it open. The element is the only child: the wrapper adds no box to the layout.
 
 import { cloneElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-import { placeTooltip } from "../floating.ts";
+import { anchorVisible, placeTooltip, type Clip } from "../floating.ts";
+
+/** The boxes of the ancestors that clip `element` (overflow other than visible), nearest first. */
+function clippingAncestors(element: Element): Clip[] {
+  const clips: Clip[] = [];
+  for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+    const style = getComputedStyle(parent);
+    if (/auto|scroll|hidden|clip/.test(`${style.overflowX} ${style.overflowY}`)) clips.push(parent.getBoundingClientRect());
+  }
+  return clips;
+}
 
 /** How long the pointer rests on an element before its tooltip shows. */
 const HOVER_DELAY_MS = 400;
@@ -64,7 +75,7 @@ export function Tooltip({
     if (!target || !box) return true;
     const rect = target.getBoundingClientRect();
     const viewport = { width: window.innerWidth, height: window.innerHeight };
-    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= viewport.height || rect.left >= viewport.width) return false;
+    if (!anchorVisible(rect, clippingAncestors(target), viewport)) return false;
     const placed = placeTooltip(rect, box.getBoundingClientRect(), viewport);
     setPosition((current) => (current && current.left === placed.left && current.top === placed.top ? current : { left: placed.left, top: placed.top }));
     return true;

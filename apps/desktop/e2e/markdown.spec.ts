@@ -291,3 +291,24 @@ test("Markdown preview: of 60 images at most 50 load, lazily, and the source scr
 
   await captureMatrix(page, testInfo, "markdown-preview");
 });
+
+test("a tooltip leaves with its element when the element is scrolled out of its pane, not only out of the window", async ({ page, daemon }) => {
+  seed(daemon);
+  await openApp(page);
+  const files = await openFiles(page);
+  await quickOpen(page, files, "guide", /guide\.md/);
+  const shown = preview(files, "guide.md");
+  await expect(shown.getByRole("heading", { name: "Guide", level: 1 })).toBeVisible();
+  // Keyboard focus shows the blocked link's tooltip at once; the pointer plays no part.
+  const link = shown.getByText("script link");
+  await page.keyboard.press("Shift");
+  await link.focus();
+  await expect(page.getByRole("tooltip")).toContainText("do not open");
+  // The pane scrolls the link out of its own box while the pane itself stays in the window.
+  await shown.evaluate((pane) => {
+    const target = pane.querySelector(".md-link-blocked")!;
+    pane.scrollTop += target.getBoundingClientRect().bottom - pane.getBoundingClientRect().top + 40;
+  });
+  await expect(shown).toBeInViewport();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+});
