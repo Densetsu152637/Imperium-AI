@@ -11,7 +11,7 @@ the harness itself exposes those.
 
 The harness is a client of the daemon, like `imperium chat`: it reads the endpoint file
 (`daemon.json` in the data folder, or a remote's with `--remote`), connects with the token in it over the local
-socket or loopback WebSocket, and calls the ordinary protocol methods
+socket, and calls the ordinary protocol methods
 ([02](02-architecture.md#protocol)). The session tools added no protocol methods; the
 [model tools](#model-tools) and the [session file tools](#environments-and-session-files) call
 methods protocol 0.101 added for them and for the desktop app (`models.hf_search`,
@@ -19,6 +19,16 @@ methods protocol 0.101 added for them and for the desktop app (`models.hf_search
 `2025-03-26`, `2024-11-05`; `initialize`, `ping`, `tools/list`, `tools/call`), written by hand in
 `imperium-cli` (`crates/imperium-cli/src/mcp_serve.rs`); only protocol messages go to standard
 output.
+
+**Transport.** When the endpoint names a local socket (a Windows named pipe or a Unix socket,
+`daemon.socket`, on by default), the harness connects and reconnects only over it
+(`Route::Socket` in `imperium-client`), never falling back to loopback TCP as other commands
+do: choosing a session's Ratio profile and answering permission requests are taken only from a
+process of the user's own on that socket, and on TCP the daemon refuses them (`-32005`). A pipe
+whose instances are all busy (a daemon that is starting, with several clients connecting at
+once) is waited for up to 30 seconds. An endpoint with no socket (`daemon.socket = false`) is
+reached at its loopback URL, where those calls are refused. The daemon's gate itself is
+unchanged: a forwarded or remote client is still refused.
 
 What it does not do:
 
@@ -50,7 +60,7 @@ requests are read from the session's event history (`session.subscribe`), and a 
 | ---- | ------------ |
 | `list_environments` | The environments (id, name, folders, runtime). |
 | `list_sessions` | Sessions with status, model and environment; filter by `environment`, `include_archived`. |
-| `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `harness`) and, with `prompt`, sends the first message. `harness` is the loop the root agent runs: `native`, a harness profile (`consul`) or a Ratio package that `harness.offered` lists ([selecting a harness](03-agent-engine.md#ratio-harness-selection-implemented)); a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and a Ratio harness needs `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders and a `cursor`. With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
+| `start_session` | Creates a session (`environment` name or id, or `project_dir`; optional `model`, `subfolder`, `read_only`, `worktree`, `profile`) and, with `prompt`, sends the first message. `profile` (deprecated alias `harness`; giving both with different values is an error) is the Ratio profile, a Ratio execution script, the root agent runs: left out, `emperor`, a coordinator that spawns Aedile subagents itself, since an MCP client is most often an agent handing work to subagents. A `harness.select` of the user's other than `native` wins over that default, as the user's own stated preference. A `harness.select = "native"` does not: the daemon reports it the same as no setting, so the default still applies, and `profile: "native"` is the per-session opt-out. `native` runs the native loop; another profile such as `consul` (`aedile`, `apparitor` and `quaestor` have no turn entry, so they cannot be a root and are refused); or a Ratio package that `harness.offered` lists ([selecting a Ratio profile](03-agent-engine.md#ratio-harness-selection-implemented)). When the default `emperor` cannot run (`ratio.enabled` off, no `emperor` profile, the connection not on the local socket) the session starts in the native loop and the result's `note` says why. A profile named explicitly fails loudly instead: a file, a package outside `harness.offered` and a name that is neither a profile nor a package are refused with invalid params (`-32602`) that lists the profiles, before any session is made, and the daemon refuses a Ratio profile without `ratio.enabled` in the user's configuration. Returns `session_id`, the model, the folders, `profile` (what the session runs, `native` included), `note` when the default fell back, and a `cursor`. With `wait_timeout_s` it also waits and returns the turn as `turn`. The runtime is the environment's. |
 | `send_message` | Sends `text` to a session: it starts a turn when idle and queues otherwise (`steer` joins the running turn). Returns a `cursor`; `wait_timeout_s` waits as above. |
 | `wait_for_turn` | Waits (`timeout_s`, default 60, at most 600) for the turn that began at `since`, or the latest turn. Returns an `outcome`: `completed`, `failed`, `stopped`, `permission_required`, `questions_asked`, or `timeout` (still running: call again). It also returns `assistant_text`, the `tool_log` of the window, `pending_permissions`, `pending_questions`, token `usage` and a `cursor` (see below). |
 | `get_session` | Status, pending permission requests and questions, and the latest turn's outcome. |
@@ -297,6 +307,13 @@ naming the secret, `max_bytes`, two downloads asked for at once starting one, th
 confirm, the default model refused, and a removal deleting only the confirmed repository's
 files. The session file tools are tested on a session one connection started: listing,
 reading, `max_bytes`, paths that leave the folder, and another connection refused.
+`crates/imperium-cli/tests/mcp_harness_default.rs` covers the default Ratio profile (`emperor`
+when Ratio is on, the native loop with a note when it is off), `native` and `emperor` named
+explicitly, profiles without a turn entry refused, a named profile failing with Ratio off, and the `harness` alias.
+`crates/imperium-cli/tests/mcp_transport.rs`, which never treats a caller as the user, covers
+the transport: the harness connects over the local socket, an unreachable socket is an error on
+that route rather than a fallback to TCP, and a client on loopback TCP is still refused a
+profile while its default falls back to native.
 
 ## Exposing Imperium's own tools (implemented)
 
