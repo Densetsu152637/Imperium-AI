@@ -1029,3 +1029,73 @@ async fn a_full_model_id_in_a_file_still_routes_by_name_when_it_exists() {
     .await;
     assert_eq!(outcome.started_on[0], "claude-sonnet-x:model", "{outcome:?}");
 }
+
+#[tokio::test]
+async fn a_files_tier_routes_to_that_tier_and_wins_over_its_model() {
+    let rows = [
+        ("small", imperium_config::Tier::Basic, ""),
+        ("mid", imperium_config::Tier::Standard, ""),
+    ];
+    // `tier` alone.
+    let alone = agent_file("alone", "Alone.", "tier: specialist\n", "Alone.");
+    let outcome = delegate_pair(
+        spawn("alone"),
+        spawn("alone"),
+        &[("alone.md", &alone)],
+        &rows,
+    )
+    .await;
+    assert_eq!(outcome.started_on[0], "mid:model", "{outcome:?}");
+    // `tier` and `model`: the tier wins (the model would have named the basic row).
+    let both = agent_file("both", "Both.", "tier: Specialist\nmodel: small\n", "Both.");
+    let outcome = delegate_pair(spawn("both"), spawn("both"), &[("both.md", &both)], &rows).await;
+    assert_eq!(outcome.started_on[0], "mid:model", "{outcome:?}");
+    // Economy with a model of another tier: still the tier's.
+    let cheap = agent_file("cheap", "Cheap.", "tier: economy\nmodel: opus\n", "Cheap.");
+    let outcome = delegate_pair(
+        spawn("cheap"),
+        spawn("cheap"),
+        &[("cheap.md", &cheap)],
+        &[("small", imperium_config::Tier::Basic, "")],
+    )
+    .await;
+    assert_eq!(outcome.started_on[0], "small:model", "{outcome:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_tier_is_told_and_the_files_model_is_used() {
+    let file = agent_file("odd", "Odd.", "tier: gold\nmodel: small\n", "Odd.");
+    let outcome = delegate_pair(
+        spawn("odd"),
+        spawn("odd"),
+        &[("odd.md", &file)],
+        &[
+            ("small", imperium_config::Tier::Basic, ""),
+            ("mid", imperium_config::Tier::Standard, ""),
+        ],
+    )
+    .await;
+    assert_eq!(outcome.started_on[0], "small:model", "{outcome:?}");
+    assert!(
+        outcome.notices.iter().any(|n| n.contains("\"gold\"")),
+        "{:?}",
+        outcome.notices
+    );
+}
+
+#[tokio::test]
+async fn a_model_named_in_the_call_overrides_a_files_tier() {
+    let file = agent_file("steady", "Steady.", "tier: frontier\nmodel: sonnet\n", "S.");
+    let call = Some((
+        "spawn_agent",
+        json!({"brief": "look at note.txt", "agent": "steady", "model": "small"}),
+    ));
+    let outcome = delegate_pair(
+        call,
+        spawn_with(None, None),
+        &[("steady.md", &file)],
+        &[("small", imperium_config::Tier::Basic, "")],
+    )
+    .await;
+    assert_eq!(outcome.started_on[0], "small:model", "{outcome:?}");
+}

@@ -630,6 +630,27 @@ mod tests {
     }
 
     #[test]
+    fn a_tier_is_read_beside_the_model() {
+        let agent =
+            parse_ok("---
+name: a
+description: d
+tier: economy
+model: haiku
+---
+x");
+        assert_eq!(agent.tier.as_deref(), Some("economy"));
+        assert_eq!(agent.model.as_deref(), Some("haiku"));
+        let none = parse_ok("---
+name: a
+description: d
+tier:  
+---
+x");
+        assert_eq!(none.tier, None);
+    }
+
+    #[test]
     fn tools_are_a_comma_list_a_block_list_or_an_inline_list() {
         let comma = parse_ok("---\nname: a\ndescription: d\ntools: Read, Grep ,Bash\n---\nx");
         assert_eq!(comma.tools, list(&["Read", "Grep", "Bash"]));
