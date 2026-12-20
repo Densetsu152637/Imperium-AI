@@ -3843,6 +3843,9 @@ Options:
       --rollback
           Roll the machine-wide llama.cpp back to this (older) release for every user of the computer, after an administrator prompt. Without it, a release older than the machine-wide build in use is installed for you only
 
+      --tag <TAG>
+          Install this llama.cpp release instead of the latest: a build such as `b12900` or a version such as `v1.2.0` (read as the build it publishes). Old and new tags both work
+
   -h, --help
           Print help
 
@@ -3857,6 +3860,9 @@ Options:
 
       --yes
           Approve the download without asking
+
+      --tag <TAG>
+          Update to this llama.cpp release instead of the latest: a build such as `b12900` or a version such as `v1.2.0` (read as the build it publishes). It may be older than the build in use
 
   -h, --help
           Print help

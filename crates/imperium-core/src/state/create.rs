@@ -1490,6 +1490,12 @@ impl DaemonState {
             let layout = self.worktree_layout_for(Some(&env.id), &id);
             let (used, made) = crate::worktrees::create(&folders, branch.trim(), &layout)
                 .map_err(CreateError::Worktree)?;
+            if options.worktree_required && made.is_empty() {
+                return Err(CreateError::Worktree(format!(
+                    "a worktree was asked for but no folder of the environment is in a git repository ({}), so there is nothing to make one of",
+                    folders.join(", ")
+                )));
+            }
             folders = used;
             options.worktrees = made;
             options.id = Some(id);

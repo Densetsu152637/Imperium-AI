@@ -91,6 +91,8 @@ impl Agent {
                     ok: false,
                     paused: false,
                     report: format!("the subagent crashed: {error}"),
+                    unfinished: false,
+                    transcript: String::new(),
                     budget_stopped: false,
                 },
             });
@@ -174,6 +176,7 @@ impl Agent {
             text,
             ok: false,
             paused: true,
+            unfinished: false,
             cost_usd: self.turn_cost.total(self.cost(&usage)),
             usage,
         }

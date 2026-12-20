@@ -158,6 +158,10 @@ pub struct HostConfig {
     pub info: SessionFacts,
     /// The agent's latest plan (`session.plan`).
     pub plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
+    /// What goes before the turn's message when `context.append_turn` or `context.append_task`
+    /// appends it (RATIO-CTX-GATE): the load manifest, recalled memories and attached files, as a
+    /// native turn's message has them. Empty for a host no agent built.
+    pub(crate) preamble: crate::turn_message::TurnPreamble,
 }
 
 /// What `session.info` answers about the session the harness runs in.
@@ -200,6 +204,7 @@ impl HostConfig {
             tool_specs: Vec::new(),
             info: SessionFacts::default(),
             plan: None,
+            preamble: crate::turn_message::TurnPreamble::default(),
         }
     }
 }
@@ -246,6 +251,7 @@ pub struct RatioHost {
     tool_specs: Vec<imperium_api::ToolSpec>,
     info: SessionFacts,
     plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
+    preamble: crate::turn_message::TurnPreamble,
 }
 
 impl std::fmt::Debug for RatioHost {
@@ -376,6 +382,7 @@ impl RatioHost {
             tool_specs: config.tool_specs,
             info: config.info,
             plan: config.plan,
+            preamble: config.preamble,
         })
     }
 

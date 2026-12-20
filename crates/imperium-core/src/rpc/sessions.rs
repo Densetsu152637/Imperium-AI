@@ -751,6 +751,7 @@ impl Connection {
         let options = || SessionOptions {
             may_wait_for_model: true,
             worktree: params.worktree.unwrap_or(per_session),
+            worktree_required: params.worktree == Some(true),
             worktree_branch: params.worktree_branch.clone(),
             subfolder: params.subfolder.clone(),
             read_only: params.read_only.unwrap_or(false),

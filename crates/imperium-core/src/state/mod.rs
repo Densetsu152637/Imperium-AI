@@ -130,6 +130,10 @@ pub struct SessionOptions {
     /// Start on git worktrees (environment sessions only), on `worktree_branch` or
     /// `imperium/<session id>`.
     pub worktree: bool,
+    /// The caller asked for a worktree by name (`worktree: true`), so a session that would end
+    /// up on none (no folder in a git repository) is refused rather than started on the shared
+    /// folders. (`worktrees.mode = "off"` still shares them, with a warning.) A per-session default is not required.
+    pub worktree_required: bool,
     pub worktree_branch: Option<String>,
     /// Worktrees a resumed session was started on.
     pub worktrees: Vec<SessionWorktree>,
