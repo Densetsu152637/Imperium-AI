@@ -42,6 +42,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         3,
         TEST_FIXTURE,
     ),
+    (
+        "crates/imperium-core/src/autofix/review/parent_folder_tests.rs",
+        2,
+        TEST_FIXTURE,
+    ),
     ("crates/imperium-core/src/checkpoints.rs", 1, BUILDS),
     ("crates/imperium-core/src/cloud/mod.rs", 4, ONE_SHOT),
     ("crates/imperium-core/src/extension_install.rs", 1, BUILDS),
@@ -53,9 +58,19 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     ("crates/imperium-core/src/plugin_records.rs", 1, ONE_SHOT),
     (
+        "crates/imperium-core/src/pr_monitor/checkouts/tests.rs",
+        3,
+        TEST_FIXTURE,
+    ),
+    (
         "crates/imperium-core/src/pr_monitor/tests.rs",
         1,
         TEST_FIXTURE,
+    ),
+    (
+        "crates/imperium-core/src/rpc/caller_key_tests.rs",
+        2,
+        TEST_PROCESS,
     ),
     ("crates/imperium-core/src/review.rs", 3, BUILDS),
     ("crates/imperium-core/src/safe_git.rs", 2, BUILDS),
@@ -92,6 +107,12 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("crates/imperium-local/src/vllm_env.rs", 2, MODELS),
     ("crates/imperium-local/src/wsl.rs", 3, MODELS),
     ("crates/imperium-mcp/src/servers/spawn.rs", 2, BUILDS),
+    // `cmd /c mklink /J` makes the real junction the auto-mode screen's tests check against.
+    (
+        "crates/imperium-policy/src/auto_scope/tests.rs",
+        1,
+        TEST_PROCESS,
+    ),
     ("crates/imperium-pty/src/launch.rs", 2, TERMINAL),
     ("crates/imperium-pty/src/supervisor.rs", 3, TERMINAL),
     ("crates/imperium-pty/src/terminate.rs", 1, TERMINAL),

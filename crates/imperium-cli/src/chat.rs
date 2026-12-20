@@ -83,6 +83,9 @@ pub fn run(
                 subfolder,
                 read_only: read_only.then_some(true),
                 harness: None,
+                caller_key: None,
+                temporary_environment: None,
+                release_on_idle: None,
             })
             .await?;
         let mut session_id = session.session_id.clone();
@@ -304,6 +307,7 @@ impl Chat {
                         session_id: session_id.to_string(),
                         request_id,
                         decision: permission_answer(&line),
+                        caller_key: None,
                     })
                     .await?;
                 self.prompt();

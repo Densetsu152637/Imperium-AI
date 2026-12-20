@@ -111,14 +111,16 @@ check "verdict: a job list without detect allows no early pass" "linux wait;wind
   "$(EXPECTED="$no_detect" verdict in_progress)"
 
 # The early pass holds only while no CI job other than the aggregates needs a job besides
-# `detect`, including the jobs of a called workflow (presence-e2e.yml).
+# `detect` (or `detect` and the fast-fail `lint` job, which itself needs only detect: a job behind it
+# exists only once lint has finished, so "every expected job exists" still means nothing is left to
+# come), including the jobs of a called workflow (presence-e2e.yml).
 # needs_beyond_detect <workflow...>: jobs that need more than `detect`, except the aggregates the
 # verdict leaves out (the `CI gate*` jobs, keys gate and gate-any-os, and stable-markers*).
 needs_beyond_detect() {
   awk '
     /^jobs:/ { in_jobs = 1; next }
     in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { key = $1; sub(/:$/, "", key) }
-    in_jobs && /^    needs:/ && $0 !~ /needs:[[:space:]]*detect[[:space:]]*$/ && key != "gate" && key != "gate-any-os" && key !~ /^stable-markers/ {
+    in_jobs && /^    needs:/ && $0 !~ /needs:[[:space:]]*detect[[:space:]]*$/ && $0 !~ /needs:[[:space:]]*\[detect, lint\][[:space:]]*$/ && key != "gate" && key != "gate-any-os" && key !~ /^stable-markers/ {
       print FILENAME ": " key
     }
   ' "$@"

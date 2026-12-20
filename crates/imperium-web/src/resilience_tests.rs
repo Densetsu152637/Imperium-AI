@@ -417,7 +417,15 @@ async fn web_search_without_a_provider_says_how_to_set_one_up() {
         "{message}"
     );
     assert!(
-        message.contains("ask the user to set one up in Settings, Web"),
+        message.contains("web_search cannot work: do not retry it"),
+        "{message}"
+    );
+    assert!(
+        message.contains("Use web_fetch on a URL you know"),
+        "{message}"
+    );
+    assert!(
+        message.contains("ask the user to set a provider up in Settings, Web"),
         "{message}"
     );
     assert!(message.contains("SearXNG"), "{message}");

@@ -204,13 +204,12 @@ impl PrMonitor {
             Self::track(&mut inner, &repo, number, saved.clone(), confirmed);
         }
         if record["auto_fix"].as_bool().unwrap_or(false) {
-            self.review.enroll_if_missing(
-                state,
-                &repo,
-                number,
-                session.id(),
-                session.project_dir(),
-            );
+            // The checkout the pull request's repository is in, not the session's own folder
+            // (which may be a parent of many repositories).
+            if let Ok(project) = super::url::work_folder_now(session, &repo, None) {
+                self.review
+                    .enroll_if_missing(state, &repo, number, session.id(), &project);
+            }
         }
         match saved {
             Some(status) => apply_overlay(session, &status),

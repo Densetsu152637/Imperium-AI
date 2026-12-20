@@ -148,7 +148,7 @@ button.task-open:hover {
 /* A session without a model: says what to do before its messages can run. */
 .needs-model {
   padding: var(--sp-2) var(--sp-3);
-  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-strong) 30%, transparent);
   border-radius: var(--radius-sm);
   background: var(--accent-soft);
   font-size: var(--fs-md);

@@ -215,10 +215,18 @@ impl Agent {
             })
             .collect();
         // A named agent's file narrows what it is offered, never widens it.
-        match self.named.as_ref().and_then(|named| named.tools.as_deref()) {
+        let (tools, groups) = match self.named.as_ref().and_then(|named| named.tools.as_deref()) {
             Some(allowed) => narrow_tools(tools, groups, allowed),
             None => (tools, groups),
-        }
+        };
+        // A bare-tool deny rule (`Bash`, `WebFetch`, `mcp__github`) takes the tool off the list,
+        // from the next call on; a call to it is refused by the rule all the same.
+        let permissions = self.workspace.permissions();
+        tools
+            .into_iter()
+            .zip(groups)
+            .filter(|(tool, _)| !permissions.removes_tool(&tool.name))
+            .unzip()
     }
 
     /// Why a call to `name` is refused when this agent runs as a named agent whose file lists
@@ -373,19 +381,110 @@ impl Agent {
         }
     }
 
+    /// Arms the context gate for a manifest's `required` references: only those this agent has
+    /// not loaded yet hold its next write or command. A reference it read in an earlier turn is
+    /// still in its conversation (a compaction keeps loaded context), so it is not asked for
+    /// again. The one place that sets the gate; every path that resolves a manifest calls it.
+    pub(super) fn arm_gate<'a>(&self, required: impl Iterator<Item = &'a str>) {
+        *lock(&self.unloaded) = still_unloaded(required, &lock(&self.loaded));
+    }
+
+    /// For a turn whose conversation holds only `history` (a Ratio turn; see
+    /// `Serving::Inline`): what this agent counts as loaded becomes what that
+    /// conversation holds, so [`Self::arm_gate`] judges the window the model sees, not what an
+    /// earlier turn read (RATIO-CTX-GATE). Each required reference is read now; its block is
+    /// returned to go in the message unless `history` already holds that exact text, and either
+    /// way it is in view: what `history` holds counts as loaded now, and what is placed counts
+    /// once the harness appends the message ([`Self::note_turn_appended`]), so an entry that
+    /// never appends it stays held. One that cannot be read stays unloaded, so the gate holds
+    /// and names it.
+    pub(super) fn serve_inline<'a>(
+        &self,
+        required: impl Iterator<Item = &'a str>,
+        history: &[String],
+    ) -> Vec<String> {
+        let Some(index) = self.shared.context.as_ref() else {
+            return Vec::new();
+        };
+        let mut loaded = std::collections::HashSet::new();
+        let mut blocks = Vec::new();
+        let mut placed = Vec::new();
+        for reference in required {
+            let Ok(text) = index.load_as(&self.role, reference) else {
+                continue;
+            };
+            let block = self.defang_incoming(loaded_block(reference, &text));
+            if history.iter().any(|message| message.contains(&block)) {
+                loaded.insert(reference.to_owned());
+            } else if !blocks.contains(&block) {
+                blocks.push(block);
+                placed.push(reference.to_owned());
+            }
+        }
+        *lock(&self.loaded) = loaded;
+        *lock(&self.inline_pending) = placed;
+        blocks
+    }
+
+    /// The harness appended the turn's message: what [`Self::serve_inline`] placed in it is in
+    /// view, and counts as loaded as a `context_load` would.
+    pub(super) fn note_turn_appended(&self) {
+        let placed = std::mem::take(&mut *lock(&self.inline_pending));
+        if placed.is_empty() {
+            return;
+        }
+        lock(&self.unloaded).retain(|reference| !placed.contains(reference));
+        lock(&self.loaded).extend(placed.iter().cloned());
+        self.emit(SessionEvent::ContextLoaded { references: placed });
+    }
+
     /// Under `required-before-action`, the message refusing a write or command while required
     /// context is unloaded.
     pub(super) fn missing_context(&self) -> Option<String> {
         if self.shared.enforce != Enforce::RequiredBeforeAction {
             return None;
         }
-        let unloaded = lock(&self.unloaded);
-        (!unloaded.is_empty()).then(|| {
-            format!(
-                "error: load the required context first with context_load: {}",
-                unloaded.join(", ")
-            )
-        })
+        let unloaded = lock(&self.unloaded).clone();
+        if unloaded.is_empty() {
+            return None;
+        }
+        let mut message = format!(
+            "error: workflow gate (writes and commands are held until the required context is loaded): load the required context first by calling context_load once with all of these references, then repeat this call: {}",
+            unloaded.join(", ")
+        );
+        let unloadable = self.unloadable(&unloaded);
+        if !unloadable.is_empty() {
+            message.push_str(&format!(
+                "\nThese required references cannot be loaded, so the gate stays closed until the workflow is fixed: {}. The workflow names files its pack does not serve (a stale manifest): stop and tell the user, who can update the workflow pack or set workflow.enforce to \"warn\".",
+                unloadable.join("; ")
+            ));
+        }
+        let pending = lock(&self.inline_pending).clone();
+        if !pending.is_empty() {
+            message.push_str(&format!(
+                "\nThe turn's message already holds {}: a Ratio harness passes this gate by appending that message to the main conversation (context.append_turn or context.append_task) before it acts.",
+                pending.join(", ")
+            ));
+        }
+        Some(message)
+    }
+
+    /// Of `references`, those this agent's role cannot load now, each with the reason, such as
+    /// a file the pack's index names that is missing from it. The gate still holds for them
+    /// (it fails closed); the refusal names them so the stall is not silent.
+    fn unloadable(&self, references: &[String]) -> Vec<String> {
+        let Some(index) = self.shared.context.as_ref() else {
+            return Vec::new();
+        };
+        references
+            .iter()
+            .filter_map(|reference| {
+                index
+                    .load_as(&self.role, reference)
+                    .err()
+                    .map(|error| format!("{reference} ({error})"))
+            })
+            .collect()
     }
 
     pub(super) fn context_load(&self, arguments: &str) -> Result<String, String> {
@@ -406,15 +505,14 @@ impl Agent {
             // any other role.
             match index.load_as(&self.role, reference) {
                 Ok(text) => {
-                    out.push_str(&format!(
-                        "<loaded reference=\"{reference}\">\n{text}\n</loaded>\n"
-                    ));
+                    out.push_str(&loaded_block(reference, &text));
                     loaded.push(reference.clone());
                 }
                 Err(error) => out.push_str(&format!("could not load {reference}: {error}\n")),
             }
         }
         lock(&self.unloaded).retain(|reference| !loaded.contains(reference));
+        lock(&self.loaded).extend(loaded.iter().cloned());
         if !loaded.is_empty() {
             self.emit(SessionEvent::ContextLoaded { references: loaded });
         }
@@ -1107,6 +1205,9 @@ impl Agent {
                 arguments: call.arguments.clone(),
             },
         };
+        if call.turn_appended {
+            self.note_turn_appended();
+        }
         let verdict = self.scope_verdict(&call);
         *lock(&self.dispatch_gate) = Some(Arc::clone(&call.gate));
         // A subagent this call starts is never wider than the frame it was made in.
@@ -1139,7 +1240,7 @@ impl Agent {
                     approved = self.approve_with(&name, &question, None, false, false) => approved,
                 };
                 (!asked).then(|| {
-                    let text = "The user denied this action.".to_owned();
+                    let text = self.denial_text(Approval::Declined).to_owned();
                     denied(
                         DeniedBy::User,
                         self.tool_finished(&tool_call, &name, false, text, None),
@@ -1215,11 +1316,21 @@ impl Agent {
         self.tool_finished_as(call, tool, ok, false, output, started)
     }
 
-    /// A call whose approval was not given never ran. The model is told the same either way;
-    /// only a person's own decline is a rejection for escalation (`approval_declined`), never a
+    /// What the model is told when `approval` was not given, naming who refused: a person, the
+    /// headless host, or no one.
+    fn denial_text(&self, approval: Approval) -> &'static str {
+        match approval {
+            Approval::TimedOut => rejections::UNANSWERED,
+            _ if self.shared.headless => rejections::DENIED_HEADLESS,
+            _ => rejections::DENIED,
+        }
+    }
+
+    /// A call whose approval was not given never ran. The model is told who refused (see
+    /// [`Agent::denial_text`]); only a person's own decline is a rejection for escalation (`approval_declined`), never a
     /// program's approval time running out.
     fn denied_approval(&self, call: &ToolCall, tool: &str, approval: Approval) -> String {
-        let text = self.denied(DeniedBy::User, rejections::DENIED.into());
+        let text = self.denied(DeniedBy::User, self.denial_text(approval).into());
         self.tool_finished_as(
             call,
             tool,
@@ -2074,6 +2185,69 @@ fn stop_payload(
             .or_insert_with(|| id.to_string().into());
     }
     payload
+}
+
+/// The references of `required` that are not in `loaded`, in order and once each.
+/// A loaded reference as the model reads it, from `context_load` or served inline.
+fn loaded_block(reference: &str, text: &str) -> String {
+    format!("<loaded reference=\"{reference}\">\n{text}\n</loaded>\n")
+}
+
+pub(super) fn still_unloaded<'a>(
+    required: impl Iterator<Item = &'a str>,
+    loaded: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for reference in required {
+        if !loaded.contains(reference) && !out.iter().any(|seen| seen == reference) {
+            out.push(reference.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use std::collections::HashSet;
+
+    use super::still_unloaded;
+
+    fn loaded(references: &[&str]) -> HashSet<String> {
+        references.iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn a_fresh_session_gates_on_every_required_reference() {
+        let out = still_unloaded(["a", "b"].into_iter(), &loaded(&[]));
+        assert_eq!(out, ["a", "b"]);
+    }
+
+    #[test]
+    fn what_was_loaded_no_longer_gates() {
+        assert!(still_unloaded(["a", "b"].into_iter(), &loaded(&["a", "b"])).is_empty());
+    }
+
+    #[test]
+    fn a_partly_loaded_manifest_gates_on_the_rest() {
+        assert_eq!(
+            still_unloaded(["a", "b", "c"].into_iter(), &loaded(&["b"])),
+            ["a", "c"]
+        );
+    }
+
+    #[test]
+    fn a_new_required_reference_on_a_later_turn_still_gates() {
+        // Turn one loaded `a`; turn two's manifest adds `d`.
+        assert_eq!(
+            still_unloaded(["a", "d"].into_iter(), &loaded(&["a"])),
+            ["d"]
+        );
+    }
+
+    #[test]
+    fn a_reference_listed_twice_is_asked_for_once() {
+        assert_eq!(still_unloaded(["a", "a"].into_iter(), &loaded(&[])), ["a"]);
+    }
 }
 
 #[cfg(test)]

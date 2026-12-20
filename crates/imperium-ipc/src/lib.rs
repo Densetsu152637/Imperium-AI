@@ -33,13 +33,13 @@ pub use macos_presence::device_owner_check;
 pub use macos_sandbox::is_sandboxed;
 pub use presence::Presence;
 #[cfg(unix)]
-pub use unix::{Listener, Stream, connect, peer_pid};
+pub use unix::{Listener, Stream, connect, is_busy, peer_pid};
 #[cfg(windows)]
 pub use windows::confine;
 #[cfg(windows)]
 pub use windows::{
     ClientProcess, Elevated, Guard, Listener, Stream, client_process, connect, current_user_sid,
-    file_acl, harden_dll_search, hello_check, link_count, other_writer, peer_pid,
+    file_acl, harden_dll_search, hello_check, is_busy, link_count, other_writer, peer_pid,
     restrict_folder_to_administrators, restrict_folder_to_current_user, restrict_to_current_user,
     reveal, run_elevated,
 };

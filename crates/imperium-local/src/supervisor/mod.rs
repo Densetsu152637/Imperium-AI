@@ -67,6 +67,7 @@ use crate::calibration::{self, Calibration, Lane};
 use crate::context;
 use crate::elastic::PoolSample;
 use crate::hardware::Hardware;
+use crate::moe_fit;
 use crate::planner::{self, Budget, Footprint, Placement, prompt_cache_mb};
 use crate::residency::{Action, LoadAsk, Move, Reason, ResidencyPolicy, Standard};
 use crate::scan::{Format, LocalModel};

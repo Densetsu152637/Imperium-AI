@@ -22,7 +22,7 @@ export const environmentsPanel = ({ state, workspace }: PanelCtx): PanelSpec => 
         onClick={() => overlays.setEnvWindow({ id: null })}
         disabled={!client}
         label="New environment"
-        tooltip={client ? undefined : "New environment: not connected to imperium-core"}
+        tooltip={client ? undefined : "New environment: Imperium Core is not connected"}
       />
     ),
     body: (
@@ -30,6 +30,7 @@ export const environmentsPanel = ({ state, workspace }: PanelCtx): PanelSpec => 
         environments={envs.environments}
         selected={envs.envId}
         connected={!!client}
+        onNew={() => overlays.setEnvWindow({ id: null })}
         onSelect={(next) => {
           showEnvironment(next);
           store.setSelected(null);
@@ -57,7 +58,7 @@ export const sessionsPanel = ({ state, actions, workspace }: PanelCtx): PanelSpe
           onClick={newSessionView}
           disabled={!client}
           label="New session"
-          tooltip={client ? "New session: choose its options and write the first message in the middle panel" : "New session: not connected to imperium-core"}
+          tooltip={client ? "New session: choose its options and write the first message in the middle panel" : "New session: Imperium Core is not connected"}
         />
       </>
     ),
@@ -78,6 +79,8 @@ export const sessionsPanel = ({ state, actions, workspace }: PanelCtx): PanelSpe
         onShowAll={() => envs.setEnvView(false)}
         client={client}
         onOpenHit={openSearchHit}
+        connected={!!client}
+        onNew={newSessionView}
       />
     ),
   };

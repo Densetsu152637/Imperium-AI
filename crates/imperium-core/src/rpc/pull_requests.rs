@@ -22,6 +22,10 @@ impl Connection {
                     let prepared = bind_target(&state, &params);
                     async move {
                         let (session, repo, number) = prepared?;
+                        // The folders are searched for the repository on a blocking thread.
+                        crate::pr_monitor::check_repo_blocking(Arc::clone(&session), repo.clone())
+                            .await
+                            .map_err(refused)?;
                         let monitor = state.pr_monitor();
                         monitor.bind(&state, &session, &repo, number);
                         if let Some(status) = monitor.fresh_status(session.id()) {
@@ -216,6 +220,5 @@ fn bind_target(
         .session(&params.session_id)
         .ok_or_else(|| ErrorObject::new(codes::SESSION_NOT_FOUND, "no such session"))?;
     let (repo, number) = crate::pr_monitor::parse_pr_url(&params.url).map_err(refused)?;
-    crate::pr_monitor::check_repo(&session, &repo).map_err(refused)?;
     Ok((session, repo, number))
 }

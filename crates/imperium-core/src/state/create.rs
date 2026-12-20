@@ -12,7 +12,9 @@ impl DaemonState {
     /// The workspace for a session in `project_dir` (plus `folders`) under `runtime`, with the
     /// path grants and permission rules of `environment_id` and the global ones. A remote
     /// runtime gets only the environment's grants, since the global ones are paths on this
-    /// machine.
+    /// machine. `fixed_rules` and `repository_rules` are the environment configuration's ask and
+    /// deny rules, in the older shape and as the repository's lists.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn workspace(
         &self,
         project_dir: &str,
@@ -21,8 +23,10 @@ impl DaemonState {
         environment_id: Option<&str>,
         isolation: &IsolationSettings,
         fixed_rules: Vec<imperium_api::PermissionRule>,
+        repository_rules: imperium_policy::rules::RuleSet,
     ) -> Result<Workspace, CreateError> {
         let env = environment_id.and_then(|id| self.environments.get(id));
+        let settings = self.settings();
         let permissions = self
             .permissions
             .for_session(
@@ -30,7 +34,13 @@ impl DaemonState {
                     .map(|env| (env.id.as_str(), env.permissions.rules.as_slice())),
             )
             .with_fixed_rules(fixed_rules)
-            .with_subagent_push(self.settings().permissions.subagent_push);
+            .with_repository_rules(repository_rules)
+            .with_opt_ins(imperium_policy::permissions::OptIns {
+                read_only_commands: settings.permissions.read_only_commands,
+                check_redirect_targets: settings.permissions.check_redirect_targets,
+            })
+            .with_config_dir(&self.paths.config_dir().to_string_lossy())
+            .with_subagent_push(settings.permissions.subagent_push);
         let mut grants: Vec<imperium_api::PathGrant> = env
             .iter()
             .flat_map(|env| &env.permissions.grants)
@@ -500,6 +510,26 @@ impl DaemonState {
                 )),
             }
         }
+        // The repository's ask and deny lists (`.imperium/config.toml`, `.claude/settings.json`)
+        // apply from the first call; its allow rules wait for the trust step and are not given.
+        let repository = &env_config.repository_permissions;
+        let ask: Vec<String> = repository
+            .ask
+            .iter()
+            .map(|rule| rule.rule.clone())
+            .collect();
+        let deny: Vec<String> = repository
+            .deny
+            .iter()
+            .map(|rule| rule.rule.clone())
+            .collect();
+        let (repository_rules, skipped) =
+            imperium_policy::permissions::parse_lists(&[], &ask, &deny);
+        for line in skipped {
+            notices.push(format!(
+                "The repository's configuration has a permission rule that was ignored: {line}"
+            ));
+        }
         if !env_config.refused.is_empty() {
             notices.push(format!(
                 "The environment's own configuration was only partly applied (it can only \
@@ -518,6 +548,7 @@ impl DaemonState {
             options.environment_id.as_deref(),
             &settings.isolation,
             fixed_rules,
+            repository_rules,
         )?;
         // An evaluation session (a headless run) never starts a process on this machine, in any
         // permission mode and any tier: its commands run only in a throwaway sandbox, and none
@@ -1172,6 +1203,8 @@ impl DaemonState {
                     .map(|eval| eval.run.tool_edits())
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
+                // An evaluation answers every permission request with a deny (nobody is there).
+                headless: eval.is_some(),
                 ratio_harness,
                 // Escalation, bound only by the user's own config (nothing by default); an
                 // evaluation run is unbound.
@@ -1272,6 +1305,7 @@ impl DaemonState {
                 titles::watch(&me, id.clone(), session.subscribe());
             }
             crate::resources::watch_session(&me, id.clone(), session.subscribe());
+            me.watch_release(id.clone(), session.subscribe());
             crate::budgets::watch_session(
                 &me,
                 id.clone(),
@@ -1316,6 +1350,18 @@ impl DaemonState {
         model: Option<&str>,
         options: SessionOptions,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+        // For a temporary environment the lookup and the session's registration are one step
+        // against its sweep ([`Self::sweep_temporary_environment`]). The hold covers only this
+        // synchronous start, never a wait on a model.
+        let _temporary_guard = self
+            .environments
+            .get(environment_id)
+            .is_some_and(|env| env.temporary)
+            .then(|| {
+                self.temporary_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
         let env = self
             .environments
             .get(environment_id)
@@ -1444,6 +1490,12 @@ impl DaemonState {
             let layout = self.worktree_layout_for(Some(&env.id), &id);
             let (used, made) = crate::worktrees::create(&folders, branch.trim(), &layout)
                 .map_err(CreateError::Worktree)?;
+            if options.worktree_required && made.is_empty() {
+                return Err(CreateError::Worktree(format!(
+                    "a worktree was asked for but no folder of the environment is in a git repository ({}), so there is nothing to make one of",
+                    folders.join(", ")
+                )));
+            }
             folders = used;
             options.worktrees = made;
             options.id = Some(id);

@@ -25,6 +25,10 @@ pub(crate) enum RuntimeCommand {
         /// machine-wide build in use is installed for you only.
         #[arg(long)]
         rollback: bool,
+        /// Install this llama.cpp release instead of the latest: a build such as `b12900` or a
+        /// version such as `v1.2.0` (read as the build it publishes). Old and new tags both work.
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Update llama.cpp to its latest release: downloads it beside the build in use, verified
     /// against the release's SHA-256 digests, checks that it starts and sees the GPU, then
@@ -36,6 +40,11 @@ pub(crate) enum RuntimeCommand {
         /// Approve the download without asking.
         #[arg(long)]
         yes: bool,
+        /// Update to this llama.cpp release instead of the latest: a build such as `b12900` or
+        /// a version such as `v1.2.0` (read as the build it publishes). It may be older than
+        /// the build in use.
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Show whether llama-server runs and sees the GPU, and what to do when it does not; also
     /// whether a newer llama.cpp is available (looked for at most once a day).
@@ -115,8 +124,9 @@ pub(crate) fn run(command: RuntimeCommand) -> anyhow::Result<()> {
             pack,
             yes,
             rollback,
-        } => local::install_runtime(pack, yes, rollback),
-        RuntimeCommand::Update { yes } => local::update_runtime(yes),
+            tag,
+        } => local::install_runtime(pack, yes, rollback, tag),
+        RuntimeCommand::Update { yes, tag } => local::update_runtime(yes, tag),
         RuntimeCommand::Status => local::runtime_status(),
         RuntimeCommand::Candidates => local::runtime_candidates(),
         RuntimeCommand::Use { path, build } => local::use_server(path, build),

@@ -95,6 +95,7 @@ impl Session {
                 root_agent: options.root_agent,
                 tool_edits: options.tool_edits,
                 tool_watch: options.tool_watch,
+                headless: options.headless,
                 ratio_harness: options.ratio_harness,
                 escalation: options.escalation,
                 subagent_harnesses: options.subagent_harnesses,

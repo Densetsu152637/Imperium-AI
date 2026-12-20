@@ -11,8 +11,8 @@ use imperium_config::{
 };
 use imperium_protocol::methods::{
     CpuMoeLayers, CpuMoeMode, LocalLaunchEffective, LocalLaunchSettings, LocalModelConfig,
-    ModelConfigResult, ModelSetConfigParams, TableModelConfig, TableModelEffective,
-    TableModelSettings,
+    ModelConfigResult, ModelSetConfigParams, MoeContextPolicy, TableModelConfig,
+    TableModelEffective, TableModelSettings,
 };
 use toml::{Table, Value};
 
@@ -584,6 +584,12 @@ fn local_table(settings: &LocalLaunchSettings) -> Table {
             }),
     );
     put(
+        "moe_context_policy",
+        settings
+            .moe_context_policy
+            .map(|policy| Value::String(policy_from_wire(policy).to_string())),
+    );
+    put(
         "max_wait_s",
         settings
             .max_wait_s
@@ -641,6 +647,7 @@ fn to_local(settings: &LocalLaunchSettings) -> LocalModelSettings {
         flash_attn: settings.flash_attn.clone(),
         max_gpu_layers: settings.max_gpu_layers,
         cpu_moe_layers: settings.cpu_moe_layers.map(from_wire),
+        moe_context_policy: settings.moe_context_policy.map(policy_from_wire),
         max_wait_s: settings.max_wait_s,
         max_output_tokens: settings.max_output_tokens,
         extra_args: settings.extra_args.clone(),
@@ -666,6 +673,7 @@ fn from_local(settings: LocalModelSettings) -> LocalLaunchSettings {
         flash_attn: settings.flash_attn,
         max_gpu_layers: settings.max_gpu_layers,
         cpu_moe_layers: settings.cpu_moe_layers.map(to_wire),
+        moe_context_policy: settings.moe_context_policy.map(policy_to_wire),
         max_wait_s: settings.max_wait_s,
         max_output_tokens: settings.max_output_tokens,
         extra_args: settings.extra_args,
@@ -694,6 +702,20 @@ fn from_wire(layers: CpuMoeLayers) -> imperium_config::CpuMoeLayers {
     }
 }
 
+fn policy_from_wire(policy: MoeContextPolicy) -> imperium_config::MoeContextPolicy {
+    match policy {
+        MoeContextPolicy::Speed => imperium_config::MoeContextPolicy::Speed,
+        MoeContextPolicy::Context => imperium_config::MoeContextPolicy::Context,
+    }
+}
+
+fn policy_to_wire(policy: imperium_config::MoeContextPolicy) -> MoeContextPolicy {
+    match policy {
+        imperium_config::MoeContextPolicy::Speed => MoeContextPolicy::Speed,
+        imperium_config::MoeContextPolicy::Context => MoeContextPolicy::Context,
+    }
+}
+
 fn effective(launch: &ModelLaunch) -> LocalLaunchEffective {
     LocalLaunchEffective {
         // Unsized `auto` (the defaults) has no number of its own.
@@ -713,6 +735,7 @@ fn effective(launch: &ModelLaunch) -> LocalLaunchEffective {
         flash_attn: launch.flash_attn.clone(),
         max_gpu_layers: launch.max_gpu_layers,
         cpu_moe_layers: Some(to_wire(launch.cpu_moe_layers)),
+        moe_context_policy: Some(policy_to_wire(launch.moe_context_policy)),
         max_wait_s: launch.max_wait_s,
         max_output_tokens: launch.max_output_tokens,
         extra_args: launch.extra_args.clone(),
@@ -879,6 +902,7 @@ mod tests {
     fn launch(pool_tokens: u32, pool_max: u32, pool_fixed: bool) -> ModelLaunch {
         ModelLaunch {
             cpu_moe_layers: Default::default(),
+            moe_context_policy: Default::default(),
             context: 32_768,
             context_auto: false,
             pool_tokens,

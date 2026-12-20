@@ -1699,7 +1699,7 @@ every setting:
   one pane. A key keeps its name and registry section (its first segment); the window maps
   sections to panes, many to one (`SECTION_PANES` in `src/settings/sections.ts`, with per-key
   overrides), and the sidebar, each pane and search all go through that map: Agents (`agents`,
-  `harness`, `context`, `limits`), Personality, Models (`models`, `routing`, `runtime`,
+  `harness`, `ratio`, `context`, `limits`), Personality, Models (`models`, `routing`, `runtime`,
   `hardware`), Knowledge (`knowledge`, and `routing.knowledge_model`), Memory, Workflow, Web and
   browser, Media and voice (`media`, `voice`), Isolation, GitHub, Pets, Phone, Sessions
   (`sessions`, `resume`, `attachments`, `terminal`) and Worktrees. `daemon.*` shows under
@@ -1708,7 +1708,9 @@ every setting:
   a key's label, description, key and the label of the pane it shows in. The deprecated
   `sessions.worktree_dir` shows in no pane (Settings → Worktrees offers to move it; see
   [worktrees](14-projects-and-automation.md#worktrees)). *Personality* is a select of the personalities `personalities.list`
-  returns, by name, with the default marked, local ones labelled, and None.
+  returns, by name, with the default marked, local ones labelled, and None. *Default profile*
+  (`harness.select`) is a select of the Ratio profiles that can run a session, as the new-session
+  picker lists them.
   Changes go to the user config file through `config.set` and apply when the daemon restarts
   (the window offers the restart), except Personality, which applies to new sessions at once.
 - **Permissions** (under Agent and daemon): the global path grants and permission rules; see
@@ -2005,14 +2007,42 @@ session's options under it, in the same footer row an open session uses: the *En
 (the selected one, else the first, pinned ones leading), the *Model* (the model table and local
 models, as in the [session footer](#environments-and-sessions-implemented); it starts on
 `models.default`, read with `config.describe`, and offers *No model* when none is configured),
-and *Start in a new worktree* (it creates a new git worktree and branch for this session; `worktrees.mode` in Settings → Worktrees is the default for new sessions), shown only for a local environment with a folder inside a git
+the *Profile* (the Ratio profile the session runs, described below), and *Start in a new worktree* (it creates a new git worktree and branch for this session; `worktrees.mode` in Settings → Worktrees is the default for new sessions), shown only for a local environment with a folder inside a git
 repository (`environments.list` and `environments.changed` name those in `git`). Sending (Enter,
 or Ctrl+Enter, as set in Settings) creates the session with `session.create` (`environment_id`,
-`model`, `worktree`) and sends the message to it; the send button alone starts it without one.
+`model`, `worktree`, `harness`) and sends the message to it; the send button alone starts it without one.
 An environment with no folders, or none at all, disables sending with the reason beside the
 options, and a refused `session.create` shows the daemon's explanation above the box. A
 session started without a model keeps its message queued until one is picked
 ([worktrees](14-projects-and-automation.md#worktrees)).
+
+**Ratio profile picker (implemented, PROFILE-PICK).** The new-session footer's *Profile* select
+lists *Native* (Imperium's own agent loop, no Ratio profile) and every package `harnesses.list`
+reports with an `@turn` entry, `active` and no diagnostics, by name (*Consul*, *Emperor*, a user's
+own), each with its profile's description; `harness.offered` is not a filter, and Aedile,
+Apparitor and Quaestor (no `@turn`) never appear. Nothing is hard-coded: the list is the daemon's.
+It starts on `harness.select` (marked *Your default*; one that cannot run a session falls back to
+*Native* with a note saying so), and a pick is for that session only: the setting is not changed.
+Once the user picks, the session is created with `session.create` `harness` set to that profile.
+An untouched picker sends no `harness`: the daemon applies `harness.select` itself, so where it
+cannot run (an environment's file turned Ratio off, a profile that no longer resolves) the session
+still starts, on the native loop with the daemon's notice, instead of being refused. A profile other
+than native is the user's own choice, so the desktop sends that create on the app's own connection
+(`runtime_user_call`) and the webview subscribes afterwards. When the choice is refused because the
+connection is not the user's own on the local socket (the daemon's `-32005`, or the window is
+attached to another daemon), the session is created on *Native*, named explicitly, and a toast
+titled *<Profile> was not used* gives the daemon's words; it never runs another profile. Any other
+refusal shows the daemon's error above the message box and creates nothing. With `ratio.enabled`
+off (the user's own setting, which `harnesses.list` reports) the select stays in place, disabled,
+showing *Native*, with *Off in your settings: Settings → Agents → Ratio profiles.* and an *Open
+Settings* button (Settings on the Agents pane) beside it, and no `harness` is sent; a daemon without `harnesses.list` (before protocol 0.103) shows no
+select. The shown profile is in the text colour, as the model is: it decides how the session runs.
+An open session's footer shows *<Profile> profile* beside the model, read from
+`SessionSummary.harness` (so it survives reopening and restarts); the native loop shows nothing.
+Settings → Agents edits the two settings: *Ratio profiles* (`ratio.enabled`) and *Default profile*
+(`harness.select`, a select of the same list; *Native* removes the key). Both apply to new sessions
+at once. Code: `src/sessions/profiles.ts`, `src/sessions/createWithProfile.ts`,
+`src/panels/ProfileSelect.tsx`, `src/settings/DefaultProfileRow.tsx`.
 
 The Sessions panel lists every session across environments, one line each as in Claude's
 app: a status dot (working pulses, needs attention is red, paused or waiting for a model is a

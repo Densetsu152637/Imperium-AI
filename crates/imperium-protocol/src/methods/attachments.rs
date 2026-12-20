@@ -313,6 +313,13 @@ pub struct SessionRespondParams {
     #[ts(type = "number")]
     pub request_id: u64,
     pub decision: PermissionDecision,
+    /// The session's caller key (`SessionCreateResult.caller_key`): with it, the creator of the
+    /// session may allow its requests from any connection, loopback TCP included, as long as
+    /// the calling process is not one an agent ran and the request is not one only the user may
+    /// answer. Without it, allowing is the user's own call as before. Added in 0.109.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub caller_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

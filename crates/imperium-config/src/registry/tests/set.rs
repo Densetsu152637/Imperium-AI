@@ -197,3 +197,35 @@ fn an_environment_variable_overrides_the_user_file() {
     assert!(text.contains("port = 7000"), "{text}");
     assert_eq!(entry(&paths, "daemon.port", &[]).value, Json::from(7000));
 }
+
+/// PROFILE-PICK: the Settings window edits Ratio's switch and the default profile; both apply to
+/// new sessions at once (the daemon re-reads them on `config.set`).
+#[test]
+fn ratio_and_the_default_profile_are_settings_new_sessions_use_at_once() {
+    let (_home, paths) = home();
+    let enabled = entry(&paths, "ratio.enabled", &[]);
+    assert_eq!(
+        (enabled.value, enabled.def.kind),
+        (Json::Bool(true), SettingKind::Bool)
+    );
+    assert!(!enabled.def.restart);
+    let select = entry(&paths, "harness.select", &[]);
+    assert_eq!(
+        (select.value, select.def.kind),
+        (Json::Null, SettingKind::String)
+    );
+    assert!(!select.def.restart);
+
+    set_user_setting(&paths, "harness.select", &Json::from("emperor"), []).unwrap();
+    set_user_setting(&paths, "ratio.enabled", &Json::Bool(false), []).unwrap();
+    let text = std::fs::read_to_string(paths.user_config_file()).unwrap();
+    assert!(text.contains("[harness]\nselect = \"emperor\""), "{text}");
+    assert!(text.contains("[ratio]\nenabled = false"), "{text}");
+    let settings = load(&paths, None, owned(&[])).unwrap().settings().unwrap();
+    assert_eq!(settings.harness.select.as_deref(), Some("emperor"));
+    assert!(!settings.ratio.enabled);
+
+    // Reset: the key leaves the file and native applies again.
+    set_user_setting(&paths, "harness.select", &Json::Null, []).unwrap();
+    assert_eq!(entry(&paths, "harness.select", &[]).value, Json::Null);
+}

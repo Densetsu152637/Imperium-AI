@@ -127,7 +127,8 @@ impl RatioHost {
                 let id = self.main_arg(op)?;
                 self.once_per_turn(op)?;
                 let turn = arg(op, "turn").ok_or_else(|| invalid("`turn` is missing"))?;
-                self.append_main("user", turn_text(turn), turn.scan());
+                let (text, _) = self.preamble.message(turn_text(turn));
+                self.append_main("user", text, turn.scan());
                 debug_assert_eq!(id, MAIN_CONVERSATION);
                 Ok(Value::unit())
             }
@@ -139,11 +140,10 @@ impl RatioHost {
                     .field("brief")
                     .and_then(|b| b.as_text().map(str::to_owned))
                     .unwrap_or_default();
-                self.append_main(
-                    "user",
-                    imperium_api::framing::ratio::frame_task(&brief),
-                    task.scan(),
-                );
+                let (text, _) = self
+                    .preamble
+                    .message(imperium_api::framing::ratio::frame_task(&brief));
+                self.append_main("user", text, task.scan());
                 Ok(Value::unit())
             }
             "context.append_assistant" => {

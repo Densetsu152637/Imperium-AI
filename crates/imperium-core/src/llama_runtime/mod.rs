@@ -23,9 +23,9 @@ use imperium_local::hardware::Hardware;
 use imperium_local::process::RuntimeHooks;
 use imperium_local::runtime::{
     AutoInstall, GITHUB_API, Place, Resolved, SOURCE_CUSTOM, SOURCE_DETECTED, SOURCE_PACK,
-    auto_install, build_number, fetch_approved, fetch_latest, install_first_working_at,
-    installed_ref, llama_cpp_ref, pinned_build, ref_build, releases_root, remove_earlier_releases,
-    resolve, smoke_test, valid_ref,
+    auto_install, build_number, fetch_approved, fetch_exact, fetch_latest,
+    install_first_working_at, installed_ref, llama_cpp_ref, pinned_build, ref_build, releases_root,
+    remove_earlier_releases, resolve, smoke_test, valid_ref,
 };
 use imperium_local::runtime_check::{self, home_dir};
 use imperium_local::runtime_release::{

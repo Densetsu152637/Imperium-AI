@@ -213,9 +213,10 @@ pub(crate) async fn remove_folder(
     rescan(state).await
 }
 
-/// The spec a model is used by: a spec as given, a model-table id's spec, or a local model's
-/// `<runtime>:<id>`.
-pub(super) fn spec_of(state: &DaemonState, model: &str) -> Result<String, ErrorObject> {
+/// The spec a model is used by, checked: a model-table id's spec, or a spec (a bare local id
+/// is qualified, see `ModelSettings::qualify_default`) whose endpoint is configured and whose
+/// local model exists. `models.use` and `config.set models.default` both go through it.
+pub(crate) fn spec_of(state: &DaemonState, model: &str) -> Result<String, ErrorObject> {
     let model = model.trim();
     if model.is_empty() {
         return Err(invalid("name a model"));
@@ -225,19 +226,35 @@ pub(super) fn spec_of(state: &DaemonState, model: &str) -> Result<String, ErrorO
         return Ok(row.spec.clone());
     }
     let local = state.local_models();
-    if let Some(row) = local.models.iter().find(|row| row.id == model) {
-        return Ok(format!("{}:{}", row.runtime, row.id));
-    }
-    let Some((endpoint, name)) = model.split_once(':') else {
-        return Err(invalid(format!(
-            "no local model or model-table row is called {model:?}; see models.local"
-        )));
-    };
+    let rows: Vec<(String, String)> = local
+        .models
+        .iter()
+        .map(|row| (row.runtime.to_string(), row.id.to_string()))
+        .collect();
+    let pairs: Vec<(&str, &str)> = rows.iter().map(|(r, i)| (r.as_str(), i.as_str())).collect();
+    let spec = settings
+        .models
+        .qualify_default(model, Some(&pairs))
+        .map_err(invalid)?;
+    let (endpoint, name) = spec.split_once(':').unwrap_or_default();
     match endpoint {
         imperium_config::LLAMACPP_ENDPOINT | "vllm" => {
-            if !local.models.iter().any(|row| row.id == name) {
+            if !rows
+                .iter()
+                .any(|(runtime, id)| runtime == endpoint && id == name)
+            {
+                let ids: Vec<&str> = rows
+                    .iter()
+                    .filter(|(runtime, _)| runtime == endpoint)
+                    .map(|(_, id)| id.as_str())
+                    .collect();
+                let available = if ids.is_empty() {
+                    "none found".to_string()
+                } else {
+                    ids.join(", ")
+                };
                 return Err(invalid(format!(
-                    "no local model {name:?} in the model folders"
+                    "no {endpoint} model {name:?} in the model folders (available: {available})"
                 )));
             }
         }
@@ -248,7 +265,7 @@ pub(super) fn spec_of(state: &DaemonState, model: &str) -> Result<String, ErrorO
         }
         _ => {}
     }
-    Ok(model.to_string())
+    Ok(spec)
 }
 
 /// `models.use`.

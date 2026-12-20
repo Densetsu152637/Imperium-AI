@@ -10,8 +10,8 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use imperium_api::{PathGrant, PathMode, PermissionRule, RuleAction};
 use imperium_config::PermissionSettings;
 use imperium_policy::permissions::{
-    Permissions, RULES_NOT_APPLIED, SharedRules, home_dir, over_broad_rule, validate_grant,
-    validate_rule, validate_rule_shape,
+    Permissions, RULES_NOT_APPLIED, SharedLists, SharedRules, home_dir, over_broad_rule,
+    parse_lists, validate_grant, validate_rule, validate_rule_shape,
 };
 use imperium_policy::{AgentProfile, Allowlist, ProfileRules};
 use imperium_protocol::agents::{AgentPermissions, ToolAccess};
@@ -25,6 +25,8 @@ use crate::state::DaemonState;
 #[derive(Debug, Default)]
 pub struct PermissionStore {
     global_rules: SharedRules,
+    /// The user's `allow`, `ask` and `deny` lists, parsed.
+    global_lists: SharedLists,
     global_grants: RwLock<Vec<PathGrant>>,
     environments: Mutex<HashMap<String, SharedRules>>,
     /// Each persistent agent's profile, by agent id: the handle its sessions (and the sessions
@@ -36,6 +38,7 @@ impl PermissionStore {
     pub fn new(settings: &PermissionSettings) -> Self {
         PermissionStore {
             global_rules: SharedRules::new(settings.rules.clone()),
+            global_lists: SharedLists::new(user_lists(settings)),
             global_grants: RwLock::new(settings.grants.clone()),
             environments: Mutex::default(),
             agents: Mutex::default(),
@@ -77,8 +80,15 @@ impl PermissionStore {
             .clone()
     }
 
+    /// Applies the user's `allow`, `ask` and `deny` lists to running sessions (the settings
+    /// changed).
+    pub(crate) fn set_lists(&self, settings: &PermissionSettings) {
+        self.global_lists.set(user_lists(settings));
+    }
+
     fn set_global(&self, settings: &PermissionSettings) {
         self.global_rules.set(settings.rules.clone());
+        self.set_lists(settings);
         *self
             .global_grants
             .write()
@@ -99,6 +109,7 @@ impl PermissionStore {
             None => SharedRules::default(),
         };
         Permissions::new(self.global_rules.clone(), local)
+            .with_user_lists(self.global_lists.clone())
     }
 
     /// Applies an environment's saved rules to its running sessions.
@@ -111,6 +122,16 @@ impl PermissionStore {
             .or_default()
             .set(rules);
     }
+}
+
+/// The user's `allow`, `ask` and `deny` lists, parsed; an entry that cannot be used is logged
+/// and skipped (`needs_review` is never applied).
+fn user_lists(settings: &PermissionSettings) -> imperium_policy::rules::RuleSet {
+    let (rules, skipped) = parse_lists(&settings.allow, &settings.ask, &settings.deny);
+    for line in skipped {
+        tracing::warn!(rule = %line, "a permission rule in the user config is not applied");
+    }
+    rules
 }
 
 // ---- conversions between the wire and the tools' shapes ----
@@ -655,6 +676,30 @@ pub(crate) fn over_broad_rules_notice(
     ))
 }
 
+/// The one-time notice naming the places where an environment rule used to override a stricter
+/// global rule of equal specificity and now loses to it (deny, then ask, then allow, across every
+/// scope), or none. The call now asks or is refused, never the reverse.
+pub(crate) fn precedence_notice(
+    global: &[PermissionRule],
+    environments: &[imperium_protocol::methods::EnvironmentInfo],
+) -> Option<String> {
+    let mut found = Vec::new();
+    for env in environments {
+        let own: Vec<PermissionRule> = env.permissions.rules.iter().map(rule_from_wire).collect();
+        for line in imperium_policy::migrate::precedence_changes(global, &own) {
+            found.push(format!("{line} (environment {})", env.name));
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Permission rules are now decided as Claude Code decides them: deny, then ask, then \
+         allow, across every scope. These calls now ask or are refused where they used to run: {}",
+        found.join("; ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use imperium_api::PermissionMode;
@@ -863,6 +908,31 @@ mod tests {
             Some(held)
         );
         assert_eq!(store.known_agent("nobody"), None);
+    }
+
+    #[test]
+    fn the_users_rule_lists_apply_and_changes_reach_running_sessions() {
+        let store = PermissionStore::new(&PermissionSettings {
+            deny: vec!["Bash(make *)".into()],
+            ..PermissionSettings::default()
+        });
+        let session = store.for_session(None);
+        let target = imperium_policy::permissions::Target::Command("make all".into());
+        assert_eq!(
+            session.evaluate("run_command", &target),
+            Some(RuleAction::Deny)
+        );
+        assert!(!session.removes_tool("web_fetch"));
+        store.set_lists(&PermissionSettings {
+            allow: vec!["Bash(make *)".into()],
+            deny: vec!["WebFetch".into()],
+            ..PermissionSettings::default()
+        });
+        assert_eq!(
+            session.evaluate("run_command", &target),
+            Some(RuleAction::Allow)
+        );
+        assert!(session.removes_tool("web_fetch"));
     }
 
     #[test]

@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use imperium_cli::client::launch::{Launch, LeaseRequest, attach, find_daemon};
-use imperium_cli::client::{Client, ClientError, read_endpoint};
+use imperium_cli::client::launch::{Launch, LeaseRequest, attach_via, find_daemon};
+use imperium_cli::client::{Client, ClientError, Route, read_endpoint};
 use imperium_config::Paths;
 use imperium_protocol::methods::{LeaseKind, Peer};
 
@@ -62,7 +62,7 @@ fn daemon_launch(paths: &Paths) -> Option<Launch> {
 
 /// What this process is doing, for the daemon's list of who holds it open: the subcommand
 /// (never its arguments, which may hold a prompt).
-fn lease_label() -> String {
+pub(crate) fn lease_label() -> String {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--remote" {
@@ -88,6 +88,22 @@ pub(crate) async fn connect_existing() -> anyhow::Result<(Client, String)> {
 /// Connects as `kind`; with `start`, starts a daemon when none runs (a local one only: a
 /// `--remote` daemon is started with `imperium remote connect`).
 pub(crate) async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(Client, String)> {
+    connect_via(kind, start, Route::SocketFirst).await
+}
+
+/// How `mcp-serve` connects: as a tool, and only over the daemon's local socket when it has one,
+/// never falling back to loopback TCP, where the daemon refuses what the MCP server is for
+/// (selecting a session's harness, answering permission requests) as not the user's own.
+pub(crate) async fn connect_mcp(start: bool) -> anyhow::Result<(Client, String)> {
+    connect_via(LeaseKind::Tool, start, Route::Socket).await
+}
+
+/// [`connect_as`], reaching the daemon along `route`.
+async fn connect_via(
+    kind: LeaseKind,
+    start: bool,
+    route: Route,
+) -> anyhow::Result<(Client, String)> {
     let paths = Paths::from_env()?;
     let remote = REMOTE.get().and_then(Option::as_deref);
     let file = match remote {
@@ -98,6 +114,11 @@ pub(crate) async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(
     // descendant of the daemon: it takes no lease, which would keep the daemon up for as long
     // as the agent waits on it, and starts no daemon.
     let spawned_by_daemon = std::env::var_os(SPAWNED_MARK).is_some();
+    if let Some(name) = remote
+        && let Some(connected) = remote::connect_tls(&paths, name, kind, spawned_by_daemon).await?
+    {
+        return Ok(connected);
+    }
     let launch = if remote.is_none() && start && !spawned_by_daemon {
         daemon_launch(&paths)
     } else {
@@ -114,7 +135,7 @@ pub(crate) async fn connect_as(kind: LeaseKind, start: bool) -> anyhow::Result<(
         pid: remote.is_none().then(std::process::id),
     };
     let lease = (!spawned_by_daemon).then_some(lease);
-    match attach(&file, me, lease, launch.as_ref()).await {
+    match attach_via(&file, me, lease, launch.as_ref(), route).await {
         Ok((client, endpoint)) => Ok((client, endpoint.url)),
         Err(error @ ClientError::Connect(_)) => Err(anyhow::Error::new(error).context(format!(
             "imperium-core did not answer; it may have stopped without removing {}",

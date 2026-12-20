@@ -53,7 +53,7 @@
 /* The line a request named (openAt): an edge as well as a wash, so it shows without colour. */
 .files-viewer .files-target-line {
   background: var(--surface-active);
-  box-shadow: inset calc(3 * var(--px)) 0 0 var(--accent);
+  box-shadow: inset calc(3 * var(--px)) 0 0 var(--accent-strong);
 }
 
 /* A character drawn as a marker (bidirectional controls, zero-width and control characters). */
@@ -127,7 +127,7 @@
 }
 
 .files-viewer .cm-searchMatch.cm-searchMatch-selected {
-  outline-color: var(--accent);
+  outline-color: var(--accent-strong);
   outline-width: 2px;
 }
 

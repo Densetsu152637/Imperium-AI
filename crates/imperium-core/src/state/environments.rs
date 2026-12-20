@@ -78,6 +78,89 @@ impl DaemonState {
         false
     }
 
+    /// Whether a session that is not archived or deleted is in environment `environment_id`: a
+    /// running one, or one saved on disk that was not resumed (it still resumes when used).
+    fn environment_has_live_session(&self, environment_id: &str) -> bool {
+        let running = self.sessions().into_iter().any(|session| {
+            self.placement(session.id()).environment_id.as_deref() == Some(environment_id)
+        });
+        if running {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(self.paths.data_dir().join("sessions")) else {
+            // Unreadable: it is not known to be free, so it is kept.
+            return true;
+        };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".meta.json"))
+            {
+                return false;
+            }
+            // A record that cannot be read or parsed may name this environment: it counts as
+            // live, so an environment is never deleted under a session that may exist.
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .is_none_or(|meta| {
+                    meta["environment_id"].as_str() == Some(environment_id)
+                        && meta["archived"] != true
+                })
+        })
+    }
+
+    /// Deletes environment `environment_id` when it is temporary and no live session is in it
+    /// any more, after its last session was archived or deleted. Only the environment's record
+    /// goes: the folders and files it names, any worktree and any scratch folder are kept. True
+    /// when it was deleted. The check and the delete run under `temporary_lock`, which a session
+    /// started in a temporary environment holds from its environment lookup until it is
+    /// registered, so a session cannot start in an environment this deletes.
+    pub fn sweep_temporary_environment(&self, environment_id: &str) -> bool {
+        // Most environments are the user's: they are left without taking the lock a session
+        // start holds.
+        let is_temporary = || {
+            self.environments
+                .get(environment_id)
+                .is_some_and(|env| env.temporary)
+        };
+        if !is_temporary() {
+            return false;
+        }
+        let _guard = self
+            .temporary_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Again under the lock: it may have been kept, or deleted, since.
+        if !is_temporary() || self.environment_has_live_session(environment_id) {
+            return false;
+        }
+        match self.environments.delete_temporary(environment_id) {
+            Ok(true) => {
+                tracing::info!(environment = %environment_id, "removed a temporary environment whose sessions ended");
+                self.announce_environments();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(environment = %environment_id, %error, "could not remove a temporary environment");
+                false
+            }
+        }
+    }
+
+    /// At start: deletes the temporary environments no live session is in, which a daemon that
+    /// ended before its sessions did left behind. Returns how many went.
+    pub fn sweep_temporary_environments(&self) -> usize {
+        self.environments
+            .temporary_ids()
+            .into_iter()
+            .filter(|id| self.sweep_temporary_environment(id))
+            .count()
+    }
+
     /// Starts the agents of projects with `agent = true`, and the persistent agents of
     /// environments that have been given any.
     pub fn start_project_agents(self: &Arc<Self>) {

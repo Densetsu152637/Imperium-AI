@@ -17,8 +17,8 @@ use imperium_api::{LocalModels, LocalRequest};
 use imperium_config::{SetError, Settings};
 use imperium_local::hardware::{Hardware, probe};
 use imperium_local::runtime::{
-    AutoInstall, GITHUB_API, Resolved, build_number, fetch_approved, llama_cpp_ref, pack_for,
-    pinned_build, ref_build, resolve, smoke_test, valid_ref,
+    AutoInstall, GITHUB_API, Resolved, build_number, fetch_approved, fetch_exact, llama_cpp_ref,
+    pack_for, pinned_build, ref_build, resolve, smoke_test, valid_ref,
 };
 use imperium_local::runtime_check::{
     self, find_existing, find_unverified, has_cuda_backend, home_dir,

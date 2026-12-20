@@ -90,7 +90,7 @@ fn resolved_spellings(pattern: &str) -> Vec<String> {
 /// `folder` with its nearest existing ancestor below the root resolved, and the missing
 /// segments after it appended. `None` when only the root exists, when a missing segment is not
 /// a plain name (`..`), or when resolving fails.
-fn resolve_folder(folder: &Path) -> Option<std::path::PathBuf> {
+pub(crate) fn resolve_folder(folder: &Path) -> Option<std::path::PathBuf> {
     let mut existing = folder;
     let mut missing = Vec::new();
     while !existing.exists() {

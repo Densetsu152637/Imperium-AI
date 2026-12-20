@@ -16,7 +16,7 @@ Commands:
   api          The OpenAI-compatible API other tools use your models through
   phone        Paired phones
   cloud        Imperium Cloud: one key and one prepaid balance for hosted models (optional)
-  remote       Remote hosts over SSH
+  remote       Remote hosts: over SSH, or a server's TLS listener
   server       The server package: facts about this machine's server daemon
   daemon       The daemon itself
   limits       Resource caps on every process Imperium starts
@@ -1931,12 +1931,15 @@ Print this message or the help of the given subcommand(s)
 Usage: imperium cloud help help
 
 ===== imperium remote =====
-Remote hosts over SSH
+Remote hosts: over SSH, or a server's TLS listener
 
 Usage: imperium remote [OPTIONS] <COMMAND>
 
 Commands:
   connect  Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
+  add      Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+  list     List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+  remove   Forget a TLS remote and its stored token
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -1974,6 +1977,56 @@ Options:
   -h, --help
           Print help
 
+===== imperium remote add =====
+Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+
+Usage: imperium remote add [OPTIONS] <NAME> <URL>
+
+Arguments:
+  <NAME>
+          Name used with --remote: lower case letters, digits, - and _
+
+  <URL>
+          The listener's address, `wss://host:port` (`imperium server info` on the server prints it). There is no plain-text remote
+
+Options:
+      --pin <PIN>
+          The server certificate's pin, `sha256/<base64>`, as `imperium server info` prints it. Required for a self-signed certificate (the default one): the connection is then trusted only if the server's key matches. Without it, the certificate must be one this machine's certificate roots trust. A pin is never learned on first use
+
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium remote list =====
+List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+
+Usage: imperium remote list [OPTIONS]
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
+===== imperium remote remove =====
+Forget a TLS remote and its stored token
+
+Usage: imperium remote remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>
+          The remote's name
+
+Options:
+      --remote <REMOTE>
+          Talk to a remote daemon connected with `imperium remote connect`
+
+  -h, --help
+          Print help
+
 ===== imperium remote help =====
 Print this message or the help of the given subcommand(s)
 
@@ -1981,12 +2034,30 @@ Usage: imperium remote help [COMMAND]
 
 Commands:
   connect  Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
+  add      Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+  list     List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+  remove   Forget a TLS remote and its stored token
   help     Print this message or the help of the given subcommand(s)
 
 ===== imperium remote help connect =====
 Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
 
 Usage: imperium remote help connect
+
+===== imperium remote help add =====
+Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+
+Usage: imperium remote help add
+
+===== imperium remote help list =====
+List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+
+Usage: imperium remote help list
+
+===== imperium remote help remove =====
+Forget a TLS remote and its stored token
+
+Usage: imperium remote help remove
 
 ===== imperium remote help help =====
 Print this message or the help of the given subcommand(s)
@@ -3772,6 +3843,9 @@ Options:
       --rollback
           Roll the machine-wide llama.cpp back to this (older) release for every user of the computer, after an administrator prompt. Without it, a release older than the machine-wide build in use is installed for you only
 
+      --tag <TAG>
+          Install this llama.cpp release instead of the latest: a build such as `b12900` or a version such as `v1.2.0` (read as the build it publishes). Old and new tags both work
+
   -h, --help
           Print help
 
@@ -3786,6 +3860,9 @@ Options:
 
       --yes
           Approve the download without asking
+
+      --tag <TAG>
+          Update to this llama.cpp release instead of the latest: a build such as `b12900` or a version such as `v1.2.0` (read as the build it publishes). It may be older than the build in use
 
   -h, --help
           Print help
@@ -4500,7 +4577,7 @@ Commands:
   api          The OpenAI-compatible API other tools use your models through
   phone        Paired phones
   cloud        Imperium Cloud: one key and one prepaid balance for hosted models (optional)
-  remote       Remote hosts over SSH
+  remote       Remote hosts: over SSH, or a server's TLS listener
   server       The server package: facts about this machine's server daemon
   daemon       The daemon itself
   limits       Resource caps on every process Imperium starts
@@ -4972,17 +5049,35 @@ Show what Imperium Cloud charged
 Usage: imperium help cloud usage
 
 ===== imperium help remote =====
-Remote hosts over SSH
+Remote hosts: over SSH, or a server's TLS listener
 
 Usage: imperium help remote [COMMAND]
 
 Commands:
   connect  Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
+  add      Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+  list     List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+  remove   Forget a TLS remote and its stored token
 
 ===== imperium help remote connect =====
 Forward a host's imperium-core over SSH (starting it there if needed) until Ctrl+C
 
 Usage: imperium help remote connect
+
+===== imperium help remote add =====
+Record a server's TLS listener as a remote: `imperium --remote <name> ...` then connects to it directly. The remote token is read from standard input (or prompted for), never taken as an argument, and kept in this machine's secret store as `remote.<name>.token`
+
+Usage: imperium help remote add
+
+===== imperium help remote list =====
+List the recorded remotes: name, kind, address and what is trusted. Never shows a token
+
+Usage: imperium help remote list
+
+===== imperium help remote remove =====
+Forget a TLS remote and its stored token
+
+Usage: imperium help remote remove
 
 ===== imperium help server =====
 The server package: facts about this machine's server daemon
