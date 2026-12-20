@@ -80,10 +80,13 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
         value: value.clone(),
     };
     let through_daemon = block_on(async {
-        let Ok((mut client, _)) = connect().await else {
-            return Ok(None);
-        };
-        Ok(Some(client.call::<ConfigSet>(params).await?))
+        match connect().await {
+            Ok((mut client, _)) => Ok(Some(client.call::<ConfigSet>(params).await?)),
+            // Only a daemon that is not running leaves the file to this command; a daemon that
+            // answered and refused (or a failed handshake) changes nothing.
+            Err(error) if daemon_not_running(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     })?;
     let (shown, restart) = match through_daemon {
         Some(result) => (result.entry.value, result.restart),
@@ -91,7 +94,7 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
             bail!("the remote daemon did not answer, so nothing was changed")
         }
         None => {
-            refuse_offline_for_agents(key, imperium_local::caller::run_for_an_agent())?;
+            refuse_offline_for_agents(key, imperium_local::caller::may_be_run_for_an_agent())?;
             let paths = Paths::from_env()?;
             let value = &offline_default(&paths, key, value)?;
             let state = imperium_config::set_user_setting(&paths, key, value, std::env::vars())
@@ -116,12 +119,22 @@ fn apply(key: &str, value: Json) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuses the offline write for a command run for one of the daemon's agents (it, or a process
-/// it descends from, carries the daemon's spawned mark): without the daemon nobody judges the
+/// Whether `error` says no daemon is running (as opposed to one that answered and refused).
+fn daemon_not_running(error: &anyhow::Error) -> bool {
+    use imperium_cli::client::ClientError;
+    matches!(
+        error.downcast_ref::<ClientError>(),
+        Some(ClientError::Endpoint(_) | ClientError::Connect(_) | ClientError::Launch(_))
+    )
+}
+
+/// Refuses the offline write for a command that may be run for one of the daemon's agents (it,
+/// or a process it descends from, carries the daemon's spawned mark, or an ancestor is the daemon,
+/// or the walk could not tell): without the daemon nobody judges the
 /// change, and a setting can widen what agents may do, so the file is the user's to edit. Fails
 /// closed for every key: which settings widen access is the daemon's to know, not this command's.
-fn refuse_offline_for_agents(key: &str, run_for_an_agent: bool) -> anyhow::Result<()> {
-    if run_for_an_agent {
+fn refuse_offline_for_agents(key: &str, may_be_an_agent: bool) -> anyhow::Result<()> {
+    if may_be_an_agent {
         bail!(
             "{key} was not changed: the daemon did not answer, and this command runs for an \
              agent of the daemon, so it does not write config.toml itself; set it from your own \
@@ -211,6 +224,18 @@ mod tests {
             imperium_config::setting(key).unwrap(),
             values.iter().map(|value| value.to_string()).collect(),
         )
+    }
+
+    #[test]
+    fn only_a_daemon_that_is_not_running_leaves_the_file_to_the_command() {
+        use imperium_cli::client::ClientError;
+        let refused = anyhow::Error::new(ClientError::Protocol("odd".into()));
+        assert!(!daemon_not_running(&refused));
+        let rejected = anyhow::Error::new(ClientError::LocalSocket("no".into()));
+        assert!(!daemon_not_running(&rejected));
+        let stopped = anyhow::Error::new(ClientError::Launch("x".into())).context("stopped");
+        assert!(daemon_not_running(&stopped));
+        assert!(!daemon_not_running(&anyhow!("something else")));
     }
 
     #[test]

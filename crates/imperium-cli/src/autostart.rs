@@ -57,6 +57,10 @@ pub fn windows_command(daemon: &Path) -> anyhow::Result<String> {
         if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
             quoted.push(c);
         }
+        // `-FilePath` reads `[` and `]` as wildcards, so a backtick keeps them literal.
+        if matches!(c, '`' | '[' | ']') {
+            quoted.push('`');
+        }
         quoted.push(c);
     }
     Ok(format!(
@@ -278,6 +282,15 @@ mod tests {
             "{windows}"
         );
         assert!(windows.contains("-WindowStyle Hidden"));
+    }
+
+    #[test]
+    fn a_windows_path_with_wildcard_characters_names_only_itself() {
+        let command = windows_command(Path::new(r"C:\a[1]\b`c\imperium-core.exe")).unwrap();
+        assert!(
+            command.contains(r"-FilePath 'C:\a`[1`]\b``c\imperium-core.exe'"),
+            "{command}"
+        );
     }
 
     #[test]

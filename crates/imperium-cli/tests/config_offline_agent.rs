@@ -34,6 +34,12 @@ fn an_agent_run_config_set_writes_nothing_without_the_daemon() {
 
 #[test]
 fn the_users_own_config_set_still_writes_the_file_offline() {
+    // Run from under one of the daemon's agents, the binary sees the mark on an ancestor, which
+    // no child environment can clear: the user's case cannot be staged there.
+    if imperium_local::caller::may_be_run_for_an_agent() {
+        eprintln!("skipped: this test process runs under an agent or the daemon");
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     let output = config_set(home.path(), false);
     assert!(
