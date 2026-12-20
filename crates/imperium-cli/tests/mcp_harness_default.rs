@@ -133,3 +133,21 @@ async fn a_profile_without_a_turn_entry_cannot_be_a_root() {
         assert!(error.contains("no turn entry"), "{name}: {error}");
     }
 }
+
+#[tokio::test]
+async fn start_session_with_a_worktree_outside_git_fails_loudly_and_starts_nothing() {
+    let (mut mcp, _endpoint, _data) = mcp(true).await;
+    let project = tempfile::tempdir().unwrap();
+    let error = mcp
+        .refused(
+            "start_session",
+            json!({"project_dir": project.path(), "worktree": true}),
+        )
+        .await;
+    assert!(
+        error.contains("not in a git repository") || error.contains("git repository"),
+        "{error}"
+    );
+    let listed = mcp.ok("list_sessions", json!({})).await;
+    assert!(listed.to_string().contains("\"sessions\":[]"), "{listed}");
+}

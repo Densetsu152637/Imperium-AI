@@ -552,3 +552,32 @@ async fn a_write_access_subagent_works_in_its_environments_worktree_folder() {
         "none in the repository"
     );
 }
+
+#[tokio::test]
+async fn a_requested_worktree_in_a_folder_outside_git_is_refused_not_dropped() {
+    let home = tempfile::tempdir().unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), None);
+    let mut connection = connect(&state);
+    let env = call(
+        &mut connection,
+        "environments.create",
+        json!({"name": "Plain", "folders": [plain.path()]}),
+    );
+    let error = call_error(
+        &mut connection,
+        "session.create",
+        json!({"environment_id": env["id"], "worktree": true}),
+    );
+    assert!(
+        error.contains("no folder of the environment is in a git repository"),
+        "{error}"
+    );
+    // Without the request the session still starts, in the folder as it is.
+    let created = call(
+        &mut connection,
+        "session.create",
+        json!({"environment_id": env["id"]}),
+    );
+    assert!(created["worktrees"].as_array().unwrap().is_empty());
+}

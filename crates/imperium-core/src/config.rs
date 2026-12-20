@@ -71,6 +71,13 @@ pub(crate) fn set(
         tracing::info!(key = %params.key, "a client changed a local model's setting in the app file");
         return Ok(local_model_result(&params.key, &id, &setting, saved));
     }
+    let qualified;
+    let value = if let (true, Some(named)) = (params.key == "models.default", value.as_str()) {
+        qualified = qualify_default(state, named)?;
+        &qualified
+    } else {
+        value
+    };
     crate::onboarding::refuse_disabled_default(state, &params.key, value)?;
     let updated =
         imperium_config::set_user_setting(state.paths(), &params.key, value, std::env::vars())
@@ -93,6 +100,24 @@ pub(crate) fn set(
         overridden: updated.overridden(),
         entry: entry(&updated),
     })
+}
+
+/// `models.default` as it is stored: a model table id or a bare local model id becomes its
+/// `<endpoint>:<model>` spec, or is refused with the form that works.
+fn qualify_default(state: &DaemonState, named: &str) -> Result<serde_json::Value, ErrorObject> {
+    let listing = state.local_models();
+    let rows: Vec<(String, String)> = listing
+        .models
+        .iter()
+        .map(|row| (row.runtime.to_string(), row.id.to_string()))
+        .collect();
+    let rows: Vec<(&str, &str)> = rows.iter().map(|(r, i)| (r.as_str(), i.as_str())).collect();
+    state
+        .settings()
+        .models
+        .qualify_default(named, Some(&rows))
+        .map(serde_json::Value::String)
+        .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
 }
 
 /// What `config.set` reports for a local model's own setting: saved in the app file, in effect
