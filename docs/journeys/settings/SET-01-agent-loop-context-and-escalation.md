@@ -32,7 +32,7 @@ Settings in this journey
 | `agents.loop_window` | Loop window | number | How many recent calls the same-call check looks at. | user only |
 | `agents.resume_days` | Resume sessions (days) | number | Sessions active within this many days continue after the daemon restarts. | user or agent |
 | `escalation.profile` | Escalation profile | text | The harness profile (one of your own agent files, or a built-in one such as consul) that takes over a subagent task that keeps being rejected: it continues that task from where it stands, with the same conversation, tools, permission mode, budget and location, at most once per task. Empty (the default) binds nothing. Only you set it, in your own config.toml: an agent, a project file, the environment or the app settings file cannot, and changing it asks you every time. | user only |
-| `escalation.kinds` | Escalation counts | list, one per line | Which rejections count toward a takeover: approval_declined (you declined an approval), tool_failed (a tool did not run or returned an error) and critic_rejected (a critic the engine started for that task refused its result). Default: critic_rejected only. | user only |
+| `escalation.kinds` | Escalation counts | list, one per line | Which rejections count toward a takeover, one per line: approval_declined (you declined an approval), tool_failed (a tool did not run or returned an error), critic_rejected (a critic started for that task refused its result). Default: only a critic's rejection counts. | user only |
 | `escalation.threshold` | Escalation threshold | number | Counted rejections of one subagent task within one turn that start a takeover (1 to 10). Default 2. The count is per task, never across tasks. | user only |
 | `context.auto_compact_at` | Compact at | number (decimal) | Compact an agent's conversation mid-turn when the next model call would use this share of its model's context window (0.85 is 85%); 0 never does. Needs a known context window. | user or agent |
 
@@ -61,3 +61,4 @@ What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
 - 2026-12-20 UX-REWORK/settings-1: step 1: descriptions no longer end in the key (S-20) and rows that apply after a restart carry a "Needs restart" badge (F-03); step 2 notice is "Restart to apply" and Esc saves a typed value; step 4 button reads "Reset"; the config file row is "Config file". Rows now sit under sub-headings (S-19). Not walked.
+- 2026-12-20 UX-REWORK/settings-1 (copy): the quoted setting descriptions follow the plain-language rewrite in the registry (no raw keys, environment variables or method names; F-02).

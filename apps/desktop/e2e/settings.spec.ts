@@ -215,10 +215,12 @@ test("Reset app settings asks first, and Undo brings the settings back", async (
 test.describe("light theme", () => {
   test.use({ colorScheme: "light" });
 
-  test("the reworked panes pass axe", async ({ page, daemon, browserName }) => {
+  test("every Settings pane passes axe", async ({ page, daemon, browserName }) => {
     daemon.config = ENTRIES;
     const settings = await openSettings(page);
-    for (const name of ["Agents", "Permissions", "Budgets", "Data and storage"]) {
+    const names = await nav(settings).getByRole("button").evaluateAll((items) => items.map((item) => item.querySelector(".settings-nav-item-label")?.textContent ?? ""));
+    expect(names).toContain("Agents");
+    for (const name of names.filter(Boolean)) {
       await pane(settings, name).click();
       await expect(settings.getByRole("heading", { name, level: 2 })).toBeVisible();
       await expectAccessible(page, `settings light: ${name}`);
