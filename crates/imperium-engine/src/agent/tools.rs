@@ -381,6 +381,14 @@ impl Agent {
         }
     }
 
+    /// Arms the context gate for a manifest's `required` references: only those this agent has
+    /// not loaded yet hold its next write or command. A reference it read in an earlier turn is
+    /// still in its conversation (a compaction keeps loaded context), so it is not asked for
+    /// again. The one place that sets the gate; every path that resolves a manifest calls it.
+    pub(super) fn arm_gate<'a>(&self, required: impl Iterator<Item = &'a str>) {
+        *lock(&self.unloaded) = still_unloaded(required, &lock(&self.loaded));
+    }
+
     /// Under `required-before-action`, the message refusing a write or command while required
     /// context is unloaded.
     pub(super) fn missing_context(&self) -> Option<String> {
@@ -390,7 +398,7 @@ impl Agent {
         let unloaded = lock(&self.unloaded);
         (!unloaded.is_empty()).then(|| {
             format!(
-                "error: load the required context first with context_load: {}",
+                "error: workflow gate (writes and commands are held until the required context is loaded): load the required context first by calling context_load once with all of these references, then repeat this call: {}",
                 unloaded.join(", ")
             )
         })
@@ -423,6 +431,7 @@ impl Agent {
             }
         }
         lock(&self.unloaded).retain(|reference| !loaded.contains(reference));
+        lock(&self.loaded).extend(loaded.iter().cloned());
         if !loaded.is_empty() {
             self.emit(SessionEvent::ContextLoaded { references: loaded });
         }
@@ -1147,7 +1156,7 @@ impl Agent {
                     approved = self.approve_with(&name, &question, None, false, false) => approved,
                 };
                 (!asked).then(|| {
-                    let text = "The user denied this action.".to_owned();
+                    let text = self.denial_text(Approval::Declined).to_owned();
                     denied(
                         DeniedBy::User,
                         self.tool_finished(&tool_call, &name, false, text, None),
@@ -1223,11 +1232,21 @@ impl Agent {
         self.tool_finished_as(call, tool, ok, false, output, started)
     }
 
-    /// A call whose approval was not given never ran. The model is told the same either way;
-    /// only a person's own decline is a rejection for escalation (`approval_declined`), never a
+    /// What the model is told when `approval` was not given, naming who refused: a person, the
+    /// headless host, or no one.
+    fn denial_text(&self, approval: Approval) -> &'static str {
+        match approval {
+            Approval::TimedOut => rejections::UNANSWERED,
+            _ if self.shared.headless => rejections::DENIED_HEADLESS,
+            _ => rejections::DENIED,
+        }
+    }
+
+    /// A call whose approval was not given never ran. The model is told who refused (see
+    /// [`Agent::denial_text`]); only a person's own decline is a rejection for escalation (`approval_declined`), never a
     /// program's approval time running out.
     fn denied_approval(&self, call: &ToolCall, tool: &str, approval: Approval) -> String {
-        let text = self.denied(DeniedBy::User, rejections::DENIED.into());
+        let text = self.denied(DeniedBy::User, self.denial_text(approval).into());
         self.tool_finished_as(
             call,
             tool,
@@ -2082,6 +2101,64 @@ fn stop_payload(
             .or_insert_with(|| id.to_string().into());
     }
     payload
+}
+
+/// The references of `required` that are not in `loaded`, in order and once each.
+pub(super) fn still_unloaded<'a>(
+    required: impl Iterator<Item = &'a str>,
+    loaded: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for reference in required {
+        if !loaded.contains(reference) && !out.iter().any(|seen| seen == reference) {
+            out.push(reference.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use std::collections::HashSet;
+
+    use super::still_unloaded;
+
+    fn loaded(references: &[&str]) -> HashSet<String> {
+        references.iter().map(|r| r.to_string()).collect()
+    }
+
+    #[test]
+    fn a_fresh_session_gates_on_every_required_reference() {
+        let out = still_unloaded(["a", "b"].into_iter(), &loaded(&[]));
+        assert_eq!(out, ["a", "b"]);
+    }
+
+    #[test]
+    fn what_was_loaded_no_longer_gates() {
+        assert!(still_unloaded(["a", "b"].into_iter(), &loaded(&["a", "b"])).is_empty());
+    }
+
+    #[test]
+    fn a_partly_loaded_manifest_gates_on_the_rest() {
+        assert_eq!(
+            still_unloaded(["a", "b", "c"].into_iter(), &loaded(&["b"])),
+            ["a", "c"]
+        );
+    }
+
+    #[test]
+    fn a_new_required_reference_on_a_later_turn_still_gates() {
+        // Turn one loaded `a`; turn two's manifest adds `d`.
+        assert_eq!(
+            still_unloaded(["a", "d"].into_iter(), &loaded(&["a"])),
+            ["d"]
+        );
+    }
+
+    #[test]
+    fn a_reference_listed_twice_is_asked_for_once() {
+        assert_eq!(still_unloaded(["a", "a"].into_iter(), &loaded(&[])), ["a"]);
+    }
 }
 
 #[cfg(test)]
