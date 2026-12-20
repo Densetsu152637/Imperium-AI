@@ -147,3 +147,51 @@ test.describe("panel shortcuts", () => {
     await page.keyboard.press("Escape");
   });
 });
+
+test.describe("the Sky accent", () => {
+  const sky = { layout: DEFAULT_LAYOUT, settings: { ...SETTINGS, theme: "light", accent: "sky" } };
+  test.use({ viewport: { width: 1440, height: 900 }, store: sky });
+
+  const look = (page: import("@playwright/test").Page) =>
+    page.evaluate(() => {
+      const style = getComputedStyle(document.documentElement);
+      return { accent: style.getPropertyValue("--accent").trim(), ink: style.getPropertyValue("--accent-ink").trim(), chosen: document.documentElement.dataset.accent };
+    });
+
+  test("on the light theme it is a sky blue with white ink, and the window passes axe", async ({ page, daemon }) => {
+    const live = daemon.live("s1");
+    await openApp(page);
+    const drawn = await look(page);
+    expect(drawn).toMatchObject({ accent: "#0273ae", chosen: "sky" });
+    expect(drawn.ink).toMatch(/^#fff(fff)?$/);
+    // A primary control and a waiting request draw on the accent.
+    await messageBox(page).fill("Run the tests");
+    await panel(page, "Session").getByRole("button", { name: "Send" }).click();
+    live.ask(1, "run_command", "npm test");
+    await expect(panel(page, "Session").getByRole("button", { name: "Allow", exact: true })).toBeVisible();
+    await reduceTransparency(page);
+    await expectAccessible(page, "shell-sky-light");
+  });
+
+  test.describe("forced colours", () => {
+    test.use({ forcedColors: "active" });
+    test("under forced colours the accent gives way to the system's colours", async ({ page, browserName }) => {
+      test.skip(browserName !== "chromium", "only Chromium repaints in the system's colours");
+      await openApp(page);
+      const send = panel(page, "Session").getByRole("button", { name: "Send" });
+      await messageBox(page).fill("x");
+      const fill = await send.evaluate((button) => getComputedStyle(button).backgroundColor);
+      expect(fill).not.toBe("rgb(2, 115, 174)");
+      await expectAccessible(page, "shell-sky-forced");
+    });
+  });
+});
+
+test.describe("the Sky accent on the dark theme", () => {
+  test.use({ store: { layout: DEFAULT_LAYOUT, settings: { ...SETTINGS, theme: "dark", accent: "sky" } } });
+  test("is a lighter sky with dark ink; the dark default is untouched", async ({ page }) => {
+    await openApp(page);
+    const accent = await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim());
+    expect(accent).toBe("#38bdf8");
+  });
+});

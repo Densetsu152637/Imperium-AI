@@ -1,5 +1,5 @@
 // Contrast guards for packages/ui/src/styles/tokens.css (docs/07-desktop-ui.md, Theming): for both themes and
-// all thirteen accents, on every opaque surface and on the worst-case composite of every glass tier,
+// all fourteen accents, on every opaque surface and on the worst-case composite of every glass tier,
 // text meets 4.5:1 bare and under each layer a row can paint (the selected wash, hover, focus,
 // press, selected-hover, selected-press), accent ink meets 4.5:1 on the accent, and the focus ring
 // and control edges meet 3:1; status colours meet 4.5:1 bare and on their own soft fills. The glass worst cases follow where a tier may sit (glass.css):
@@ -198,7 +198,7 @@ const ACCENTS = (() => {
 test("tokens.css defines exactly the accents of settings.ts, each for both themes; white is the default", () => {
   const dark = new Set([...css.matchAll(/(?<!\])\[data-accent="([\w-]+)"\]\s*[{,]/g)].map((match) => match[1]));
   assert.deepEqual([...dark].sort(), [...ACCENTS].sort());
-  assert.equal(ACCENTS.length, 13);
+  assert.equal(ACCENTS.length, 14);
   for (const accent of ACCENTS) assert.ok(css.includes(`:root[data-theme="light"][data-accent="${accent}"]`), accent);
   // No data-accent on the root yet (before settings.ts runs): the white accent's values.
   for (const theme of ["dark", "light"]) {
