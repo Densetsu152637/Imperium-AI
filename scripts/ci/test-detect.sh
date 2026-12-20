@@ -357,6 +357,8 @@ expect "a core-only pull request skips python-cas" false "$(pr_output python_cas
 expect "a core-only pull request skips the web job" false "$(pr_output web "$before" pull_request experimental '[]')"
 expect "a core-only pull request into experimental skips Windows" false "$(pr_output windows "$before" pull_request experimental '[]')"
 expect "a core-only pull request into main runs Windows" true "$(pr_output windows "$before" pull_request main '[]')"
+expect "a core-only pull request into main keeps python-cas" true "$(pr_output python_cas "$before" pull_request main '[]')"
+expect "a core-only pull request into main keeps the web job" true "$(pr_output web "$before" pull_request main '[]')"
 expect "a core-only push keeps python-cas" true "$(pr_output python_cas "$before" push experimental '[]')"
 expect "a core-only push keeps the web job" true "$(pr_output web "$before" push experimental '[]')"
 expect "a core-only push keeps Windows" true "$(pr_output windows "$before" push experimental '[]')"

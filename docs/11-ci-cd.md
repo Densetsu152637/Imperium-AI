@@ -164,7 +164,7 @@ failure is reported in minutes and the long legs are skipped. It is the fast-fai
 (`ci/speed-merge-queue`) without its affected-crate detection, sccache, nextest or local-runner routing; the
 owner's PC takes no jobs.
 
-**Path filters on a pull request** (pushes, merge groups and tags run every job whose code exists):
+**Path filters on a pull request into `experimental`** (pushes, merge groups, pull requests into `main` and tags run every job whose code exists):
 `python-cas` runs only for `sidecars/cas/`, `scripts/check-python.sh`, `scripts/limited.sh`, `scripts/ci/detect.sh` and
 `ci.yml`; `web` and `web-e2e` only for `apps/desktop/`, `packages/`, `package.json`, `pnpm-lock.yaml`,
 `pnpm-workspace.yaml`, `scripts/check-web.sh`, `scripts/ci/detect.sh` and `ci.yml`, with Chromium **and** WebKit

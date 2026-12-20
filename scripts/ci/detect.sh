@@ -36,7 +36,8 @@ remote_proto_paths+='crates/imperium-remote-proto/|'
 remote_proto_paths+='scripts/ci/fuzz-remote-proto\.sh|scripts/ci/detect\.sh|\.github/workflows/ci\.yml'
 remote_proto_paths+=')'
 
-# Pull requests only (a push, a merge group and a tag run everything that exists):
+# Pull requests into experimental only (a push, a merge group, a pull request into main and a tag run
+# everything that exists):
 # - the CAS sidecar's checks (three OS legs of Python) run when the sidecar, the scripts it runs
 #   through, this script or the workflow change;
 # - the web job (lint, typecheck, unit tests and the end-to-end journeys in Chromium and WebKit) runs
@@ -114,13 +115,14 @@ if [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] &&
   fi
   if [ "${EVENT_NAME:-}" = pull_request ]; then
     names="$(git diff --name-only --no-renames "$base" HEAD)"
-    if [ "$python_cas_exists" = true ] && ! grep -qE "$python_cas_paths" <<< "$names"; then
-      python_cas=false
-    fi
-    if [ "$web_exists" = true ] && ! grep -qE "$web_paths" <<< "$names"; then
-      web=false
-    fi
+    # Only a pull request into experimental is filtered; one into main runs everything (full green).
     if [ "${BASE_REF:-}" = experimental ]; then
+      if [ "$python_cas_exists" = true ] && ! grep -qE "$python_cas_paths" <<< "$names"; then
+        python_cas=false
+      fi
+      if [ "$web_exists" = true ] && ! grep -qE "$web_paths" <<< "$names"; then
+        web=false
+      fi
       if grep -qE "$windows_paths" <<< "$names" || grep -q '"security"' <<< "${PR_LABELS:-}"; then
         windows=true
       else
