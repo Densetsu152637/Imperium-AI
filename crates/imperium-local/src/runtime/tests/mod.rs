@@ -38,6 +38,7 @@ pub(super) const NAMES: &[&str] = &[
 mod extract;
 mod install;
 mod select;
+mod tags;
 
 #[allow(unused_imports)]
-use self::{extract::*, install::*, select::*};
+use self::{extract::*, install::*, select::*, tags::*};

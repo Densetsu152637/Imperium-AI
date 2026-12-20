@@ -86,9 +86,9 @@ read again, so such a save never brings an old value back.
 | `runtime.set_server` `{path}` | `imperium runtime use [<path>]` | Sets (or with null clears) `runtime.llamacpp.custom_path`; models loaded from then on use it. Answered only to a process of the user's own on the local socket ([who may call it](#llamacpp-updates)) |
 | (CLI only) | `imperium runtime use --build <bNNNNN>` | Rolls back (or forward) to an installed llama.cpp build, such as the one kept before an update; nothing is downloaded |
 | (CLI only) | `imperium runtime vllm setup\|status\|remove` | The managed vLLM environment ([backends](#runtimes)); runs on this machine, not through the daemon |
-| `runtime.install` `{release}` | `imperium runtime install [--yes]` | Installs the llama.cpp release the user approved (`release`, such as `b12900`: the latest as `runtime.check_update` showed it, or the pinned one) for this machine in the background with `runtime.install_progress` notifications, falling back to the next build when one does not run ([runtimes](#runtimes)). It is refused when the latest has changed since the approval. The CLI shows the source, size and SHA-256 digests and asks first, installs exactly the release it showed, and when that has no build that runs here shows the pinned release and asks again. Answered only to a process of the user's own on the local socket; new loads use it unless a custom server is set |
+| `runtime.install` `{release, exact?}` | `imperium runtime install [--yes] [--tag <release>]` | Installs the llama.cpp release the user approved (`release`, such as `b12900`: the latest as `runtime.check_update` showed it, or the pinned one) for this machine in the background with `runtime.install_progress` notifications, falling back to the next build when one does not run ([runtimes](#runtimes)). It is refused when the latest has changed since the approval, unless `exact` (`--tag`) says the user chose that build. The CLI shows the source, size and SHA-256 digests and asks first, installs exactly the release it showed, and when that has no build that runs here shows the pinned release and asks again. Answered only to a process of the user's own on the local socket; new loads use it unless a custom server is set |
 | `runtime.check_update` `{force?}` | (`imperium runtime status` and `update`) | Looks for a newer llama.cpp release (`ggml-org/llama.cpp`'s latest, not the pinned one), at most once a day unless `force`, and says what updating would download, how much, and where it would go ([updates](#llamacpp-updates)); downloads nothing |
-| `runtime.update` `{release}` | `imperium runtime update [--yes]` | Installs the release the user approved (`release`: the latest as `runtime.check_update` showed it) beside the build in use, smoke-tests it, and switches to it with `runtime.install_progress` notifications; for a `custom_path` outside Imperium's folders it goes in a sibling folder instead ([updates](#llamacpp-updates)). Refused when the latest has changed since the approval. The call is the user's yes, and is answered only to a process of the user's own on the local socket |
+| `runtime.update` `{release, exact?}` | `imperium runtime update [--yes] [--tag <release>]` | Installs the release the user approved (`release`: the latest as `runtime.check_update` showed it) beside the build in use, smoke-tests it, and switches to it with `runtime.install_progress` notifications; for a `custom_path` outside Imperium's folders it goes in a sibling folder instead ([updates](#llamacpp-updates)). Refused when the latest has changed since the approval, unless `exact` (`--tag`) says the user chose that build, which may be older than the one in use. The call is the user's yes, and is answered only to a process of the user's own on the local socket |
 | `runtime.update_external` | — | Runs the package manager's upgrade of the `llama-server` in use (winget, scoop, Chocolatey, Homebrew; the llama.cpp package only) in the background with `runtime.update_progress` notifications; refused while a model is loaded from it ([updates](#llamacpp-updates)) |
 
 `models.default`, `models.folders`, and `runtime.llamacpp.custom_path` set with `config.set`
@@ -364,9 +364,28 @@ before it downloads:
   `github.com/.../releases/download` links have returned 504 for hours at a time). Only
   `https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/<id>` addresses are used
   (checked again for each asset just before it is fetched, whatever planned the install), and
-  a release tag must be a plain `b<digits>` build (it names a folder). Every asset is checked
+  an installed release is always a plain `b<digits>` build (it names a folder; see *Release tags* below). Every asset is checked
   against the SHA-256 `digest` GitHub publishes for it; an asset without one, or with a
   different hash, is refused and nothing is replaced.
+- **Release tags.** llama.cpp has named its releases in two ways, and Imperium reads both.
+  Build tags (`b12900`) carry the binaries. Stable releases are now semantic versions
+  (`v1.2.0`, optionally with a pre-release such as `-rc.1`), and a semver release carries no
+  binaries, only a tiny `nightly-tag.txt` asset whose text is the build tag the binaries are
+  published under (`v1.2.0` names `b13368`). So the latest release is read as the build it
+  names: the marker asset is fetched from an official address and checked against its SHA-256
+  like every other file, and the build's own release is read for the assets. Folders, the
+  active build, rollback, and the packs' asset names (`llama-<tag>-bin-win-cuda-13.5-x64.zip`
+  and the rest, which the new release names exactly as before) all use the build tag, so
+  builds installed before the change keep working. Ordering is by build number: `newer` is
+  true only when the release's build number exceeds the one in use, whichever tag form named
+  it; a semver release against a build tag is ordered by the build it names, two semver tags
+  by semantic-version precedence, and a release whose build cannot be found is neither
+  installed nor called newer. The running build is read from `llama-server --version` in
+  either form: `version: 12823 (3ab3851)` or `version: 1.1.0-dev (build 12823, commit
+  3ab385146)`. `--tag <release>` on `imperium runtime install` and `imperium runtime update`
+  takes either form (`b12900` or `v1.2.0`) to choose a release instead of the latest; the
+  pinned release (`runtimes/llama-cpp.env`) stays a build tag and the fallback when the latest
+  cannot be installed (not for a release chosen with `--tag`).
 - **Unpacking.** Each archive (`.zip` or `.tar.gz`) is unpacked into a staging folder, writing
   only regular files, folders and links beneath it. A zip entry with an absolute path, a `..`
   component, a drive prefix or a NUL is refused, as is a zip symlink or any non-regular zip

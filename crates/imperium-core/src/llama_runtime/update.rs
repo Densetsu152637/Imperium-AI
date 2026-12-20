@@ -223,6 +223,7 @@ pub(crate) fn describe(
 pub(crate) async fn update(
     state: Arc<DaemonState>,
     approved: String,
+    exact: bool,
 ) -> Result<RuntimeInstallJob, ErrorObject> {
     crate::onboarding::require_local_on(&state, "updating the llama.cpp runtime")?;
     if !valid_ref(&approved) {
@@ -252,7 +253,11 @@ pub(crate) async fn update(
     let updating = Arc::clone(&state);
     tokio::spawn(async move {
         let state = updating;
-        match run_update(&state, route, &hardware, &packs, &resolved, &approved).await {
+        match run_update(
+            &state, route, &hardware, &packs, &resolved, &approved, exact,
+        )
+        .await
+        {
             Ok(message) => crate::onboarding::finish_job(&state, true, message),
             Err(why) => {
                 tracing::warn!(%why, "llama.cpp was not updated");
@@ -271,6 +276,7 @@ pub(super) async fn run_update(
     packs: &[String],
     resolved: &Resolved,
     approved: &str,
+    exact: bool,
 ) -> Result<String, String> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
@@ -278,23 +284,36 @@ pub(super) async fn run_update(
         .unwrap_or_default();
     // Exactly the release the user was shown and approved; if the latest moved, nothing
     // is downloaded.
-    let release = fetch_approved(&http, GITHUB_API, approved)
-        .await
-        .map_err(|error| error.to_string())?;
+    let fetched = if exact {
+        fetch_exact(&http, GITHUB_API, approved).await
+    } else {
+        fetch_approved(&http, GITHUB_API, approved).await
+    };
+    let release = fetched.map_err(|error| error.to_string())?;
     let data_dir = state.data_dir().to_path_buf();
-    let _ = write_cache(
-        &data_dir,
-        &Checked {
-            checked_at: now_s(),
-            release: release.clone(),
-        },
-    );
+    if !exact {
+        // What was read is the latest: a release chosen by tag says nothing about it.
+        let _ = write_cache(
+            &data_dir,
+            &Checked {
+                checked_at: now_s(),
+                release: release.clone(),
+            },
+        );
+    }
     let current = current_build(state, resolved, hardware).await;
+    // A release chosen by tag may be an older one; only the build in use itself is refused.
+    let stale = if exact {
+        ref_build(&release.tag_name) == current
+    } else {
+        !newer(&release.tag_name, current)
+    };
     if let Some(build) = current
-        && !newer(&release.tag_name, current)
+        && stale
     {
         return Ok(format!(
-            "llama.cpp b{build} is already up to date (the latest release is {})",
+            "llama.cpp b{build} is already {} (the release is {})",
+            if exact { "installed" } else { "up to date" },
             release.tag_name
         ));
     }

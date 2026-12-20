@@ -85,10 +85,11 @@ export const test = base.extend<Fixtures & Options>({
       void terminals;
       void native;
       // `runtime_user_call` (the app's own connection) goes to the same fake daemon; an error
-      // answer is thrown, as the native command rejects with the daemon's message.
+      // answer is thrown with the text the native command rejects with (imperium-client's
+      // `imperium-core returned error <code>: <message>`), so the code reaches the app as it does there.
       await page.exposeFunction("__fakeUserCall", async (method: string, params: unknown) => {
         const answer = await daemon.dispatch(method, params);
-        if ("error" in answer) throw new Error(answer.error.message);
+        if ("error" in answer) throw new Error(`imperium-core returned error ${answer.error.code}: ${answer.error.message}`);
         return answer.result;
       });
       await page.addInitScript(installTauri, { connection: daemon.connection(), store: { layout: LAYOUT, settings: SETTINGS, ...store } });

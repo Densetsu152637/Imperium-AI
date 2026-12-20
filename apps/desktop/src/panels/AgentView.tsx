@@ -39,7 +39,8 @@ import { modelName, useModelNames } from "../models/modelNames";
 import { useNow } from "./AgentsPanel";
 import { Composer } from "./Composer";
 import { KnowledgeSection } from "./KnowledgeSection";
-import { EntryView, PlanView, QueueView } from "./SessionPanel";
+import { QueueView } from "./QueueView";
+import { EntryView, PlanView } from "./SessionEntries";
 
 type Props = {
   session: SessionState;

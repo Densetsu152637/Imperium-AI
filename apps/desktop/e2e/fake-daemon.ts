@@ -29,6 +29,7 @@ import type {
   ConfigEntry,
   EnvironmentCreateParams,
   HandshakeResult,
+  HarnessInfo,
   LocalModelListResult,
   ModelRow,
   PermissionsResult,
@@ -58,6 +59,8 @@ export const METHOD_NOT_FOUND = -32601;
 export const HANDSHAKE_REQUIRED = -32002;
 export const INTERNAL_ERROR = -32603;
 export const INVALID_PARAMS = -32602;
+/** Only a process of the user's own on the local socket may make this call. */
+export const FORBIDDEN = -32005;
 
 /**
  * The protocol version the fake daemon reports, read from the Rust crate's `PROTOCOL_VERSION`
@@ -132,8 +135,13 @@ export function fakeEnvironment(id: string, name: string, folder: string): Envir
     worktree_dir: null,
     builtin: false,
     plugins: { enabled: [], disabled: [], dismissed_suggestions: [], muted_suggestion_sources: [] },
+    temporary: false,
   };
 }
+
+/** What the daemon pins for a `session.create` `harness`: native, a qualified package, or a profile and the package it runs. */
+const pinned = (harness: string): HarnessInfo =>
+  harness === "native" ? { name: "native" } : harness.includes(":") ? { name: harness } : { name: `user:${harness}`, profile: harness };
 
 export type FakeDaemonOptions = {
   token?: string;
@@ -206,6 +214,11 @@ export class FakeDaemon {
   on(method: string, handler: Handler): this {
     this.handlers.set(method, handler);
     return this;
+  }
+
+  /** The answer registered for a method, so a test can wrap it (`on` with a handler that calls it). */
+  handler(method: string): Handler | undefined {
+    return this.handlers.get(method);
   }
 
   /** Sends a notification to every connected client. */
@@ -327,7 +340,7 @@ export class FakeDaemon {
     this.on("session.list", (): SessionListResult => ({ sessions: this.sessions }));
     // A new session in an environment: listed, announced (`session.created`) and answered.
     this.on("session.create", (params): SessionCreateResult => {
-      const { environment_id, model } = params as SessionCreateParams;
+      const { environment_id, model, harness } = params as SessionCreateParams;
       const environment = this.environments.find((env) => env.id === environment_id) ?? this.environments[0];
       const session: SessionSummary = {
         ...fakeSession(`s${this.sessions.length + 1}`, "", environment.folders[0]),
@@ -335,6 +348,8 @@ export class FakeDaemon {
         folders: environment.folders,
         model: model ?? null,
         created_at: Date.now(),
+        // The harness pinned at creation, as the daemon reports it: a profile runs its package.
+        ...(harness === undefined ? {} : { harness: pinned(harness) }),
       };
       this.sessions = [...this.sessions, session];
       this.notify("session.created", session);

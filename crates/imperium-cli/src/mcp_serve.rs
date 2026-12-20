@@ -69,6 +69,8 @@ const DEFAULT_WAIT_S: u64 = 60;
 const POLL: Duration = Duration::from_millis(500);
 /// How long a wait goes without reading when no event arrives, as a safety net.
 const SAFETY: Duration = Duration::from_secs(2);
+/// The most the cleanup at the end of input may take.
+const CLEANUP_LIMIT: Duration = Duration::from_secs(10);
 /// Characters of one tool output kept in a result.
 const OUTPUT_LIMIT: usize = 800;
 /// Characters of a pending request's summary, suggested rule, or a question's text, options
@@ -217,6 +219,9 @@ struct Link {
     policy: ReconnectPolicy,
     /// When the connection was last opened again, for each time inside the window.
     attached: Arc<Mutex<Vec<Instant>>>,
+    /// The sessions this server started, which a connection opened again claims back from the
+    /// daemon (see [`claim_sessions`]).
+    started: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Per session, the requests answered through the harness.
@@ -239,6 +244,7 @@ impl Hub {
             restarts: Arc::new(AtomicU64::new(0)),
             policy,
             attached: Arc::new(Mutex::new(Vec::new())),
+            started: Arc::new(Mutex::new(HashSet::new())),
         };
         let hub = Hub {
             calls,
@@ -251,7 +257,7 @@ impl Hub {
             progress_messages: Arc::new(AtomicBool::new(false)),
             options,
             download: Arc::new(Mutex::new(None)),
-            started: Arc::new(Mutex::new(HashSet::new())),
+            started: Arc::clone(&link.started),
             caller_keys: Arc::new(Mutex::new(HashMap::new())),
             server,
             env_models: Arc::new(Mutex::new(HashMap::new())),
@@ -446,7 +452,10 @@ fn repeatable(method: &str) -> bool {
 /// the window ends. `None` when it did not connect, or when the connection was already opened
 /// again [`ReconnectPolicy::max_attaches`] times inside the window.
 async fn reattach(reconnect: &Reconnect, link: &Link) -> Option<Client> {
-    let attached = reattach_inner(reconnect, link).await;
+    let mut attached = reattach_inner(reconnect, link).await;
+    if let Some(client) = &mut attached {
+        claim_sessions(client, link).await;
+    }
     let count = link.restarts.load(Ordering::SeqCst);
     match &attached {
         Some(_) => {
@@ -457,6 +466,47 @@ async fn reattach(reconnect: &Reconnect, link: &Link) -> Option<Client> {
         ),
     }
     attached
+}
+
+/// The daemon released the sessions of the connection that dropped once they were idle, after a
+/// short grace; a connection opened again takes them over before that, so a task survives a
+/// reconnection. Best effort: a session the daemon no longer runs is not claimed. Any other
+/// failure is logged and tried once more, since an unclaimed session is released with the
+/// connection that dropped.
+async fn claim_sessions(client: &mut Client, link: &Link) {
+    let ids: Vec<String> = link
+        .started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect();
+    for id in ids {
+        for attempt in 1..=2 {
+            let result = client
+                .call_value(
+                    "session.control",
+                    json!({"session_id": id, "action": "release_on_idle"}),
+                )
+                .await;
+            match result {
+                Ok(_) => break,
+                // The daemon no longer runs it (`INVALID_PARAMS`, "no running session") or
+                // does not know it: there is nothing to claim.
+                Err(ClientError::Rpc(error))
+                    if error.code == imperium_protocol::jsonrpc::codes::INVALID_PARAMS
+                        || error.code == imperium_protocol::jsonrpc::codes::SESSION_NOT_FOUND =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "imperium mcp-serve: could not claim session {id} again                          (attempt {attempt} of 2): {error}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 async fn reattach_inner(reconnect: &Reconnect, link: &Link) -> Option<Client> {
@@ -756,6 +806,8 @@ where
     if let Some(bridge) = &hub.bridge {
         bridge.close(&hub).await;
     }
+    // The client has gone: a task it never ended is ended for it.
+    end_abandoned_tasks(&hub).await;
     drop(out);
     let _ = writer.await;
     pump.abort();
@@ -830,7 +882,10 @@ fn initialize(params: &Value, bridge: Option<&Bridge>) -> Value {
         "capabilities": {"tools": {}},
         "serverInfo": {"name": "imperium", "version": env!("CARGO_PKG_VERSION")},
         "instructions": "Drives the running Imperium daemon. Start a session in an environment \
-            with start_session, follow it with wait_for_turn (a timeout is not a failure: call \
+            with start_session (an environment it makes for a project_dir, or that \
+            create_environment makes, is temporary: call end_session when the task is \
+            finished and the daemon deletes it, only its record and never the folders, with the \
+            last session in it; the user's own environments stay), follow it with wait_for_turn (a timeout is not a failure: call \
             again with the returned cursor), read what it did with get_tool_log and \
             get_transcript, and answer its permission requests yourself with respond_permission, \
             vetting each one against your own rules as you would a subagent's: nothing is \
@@ -881,6 +936,7 @@ async fn run_tool(
         "respond_permission" => respond_permission(hub, args).await,
         "answer_questions" => answer_questions(hub, args).await,
         "stop_session" => stop_session(hub, args).await,
+        "end_session" => end_session(hub, args).await,
         other => {
             if let Some(result) = models::run(hub, other, args).await {
                 return result;
@@ -985,7 +1041,12 @@ async fn list_environments(hub: &Hub) -> Result<Value, String> {
         .as_array()
         .map(|all| {
             all.iter()
-                .map(|env| pick(env, &["id", "name", "folders", "builtin", "runtime"]))
+                .map(|env| {
+                    pick(
+                        env,
+                        &["id", "name", "folders", "builtin", "runtime", "temporary"],
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1060,6 +1121,9 @@ async fn start_session(
         }
         (None, Some(dir)) => {
             params.insert("project_dir".into(), json!(dir));
+            // An environment made for the folder lasts only as long as the agent's task; one
+            // that already has the folder is the user's and stays.
+            params.insert("temporary_environment".into(), json!(true));
         }
         (None, None) => {}
     }
@@ -1078,6 +1142,10 @@ async fn start_session(
     // The right to allow this session's permission requests ourselves: the daemon gives it only
     // to a process of the user's own on its local socket, never to one an agent ran.
     params.insert("caller_key".into(), json!(true));
+    // Whatever becomes of this process, the daemon archives the session once it is idle and this
+    // connection is gone, if it is in a temporary environment (a session in the user's own
+    // environment is never touched).
+    params.insert("release_on_idle".into(), json!(true));
     let profile::Created {
         reply: created,
         profile,
@@ -1665,6 +1733,106 @@ async fn answer_questions(hub: &Hub, args: &Value) -> Result<Value, String> {
     Ok(json!({"session_id": session_id, "request_id": request_id, "answered": answers.len()}))
 }
 
+/// Ends a task: archives a session this connection started, and the daemon deletes the
+/// temporary environment it was in when no other session is left in it.
+async fn end_session(hub: &Hub, args: &Value) -> Result<Value, String> {
+    let session_id = required(args, "session_id")?;
+    let started = hub
+        .started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(session_id);
+    if !started {
+        return Err(format!(
+            "session {session_id} was not started by this MCP connection; only the connection \
+             that started a session ends it"
+        ));
+    }
+    let listed = hub.call("session.list", json!({})).await?;
+    let environment = listed["sessions"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|session| session["session_id"].as_str() == Some(session_id))
+        })
+        .and_then(|session| session["environment_id"].as_str())
+        .map(str::to_string);
+    hub.call(
+        "session.control",
+        json!({"session_id": session_id, "action": "archive"}),
+    )
+    .await?;
+    let mut result = json!({"session_id": session_id, "ended": true});
+    if let Some(environment) = environment {
+        let after = hub.call("environments.list", json!({})).await?;
+        let kept = after["environments"].as_array().is_some_and(|all| {
+            all.iter()
+                .any(|env| env["id"].as_str() == Some(environment.as_str()))
+        });
+        result["environment_id"] = json!(environment);
+        result["environment_removed"] = json!(!kept);
+    }
+    Ok(result)
+}
+
+/// When the MCP client goes away (end of input) without having called `end_session`: archives
+/// the sessions this connection started in a temporary environment that are finished (idle,
+/// watching a pull request, or merged), so the daemon removes the environment's record with the
+/// last of them. A session that is working, waiting on a permission, a question or a usage
+/// limit (`needs_attention`, `paused`), or has failed is left: the user may answer it in the
+/// app. The daemon archives it once its turn is over, as it does for every session started with
+/// `release_on_idle`, whether or not this process got this far (Claude Code may kill it first),
+/// so nothing here waits. This pass is a fast path, not the release itself: the statuses it
+/// archives must stay a subset of the daemon's `finished()` in `imperium-core`'s
+/// `state/release.rs`, or it would archive what the daemon would have kept. Sessions in an environment the user made are never touched. Best
+/// effort: a daemon that cannot be reached leaves everything as it is.
+async fn end_abandoned_tasks(hub: &Hub) {
+    let ours: HashSet<String> = hub
+        .started
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if ours.is_empty() {
+        return;
+    }
+    let work = async {
+        let (Ok(sessions), Ok(environments)) = (
+            hub.call("session.list", json!({})).await,
+            hub.call("environments.list", json!({})).await,
+        ) else {
+            return;
+        };
+        let temporary: HashSet<&str> = environments["environments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|env| env["temporary"] == true)
+            .filter_map(|env| env["id"].as_str())
+            .collect();
+        for session in sessions["sessions"].as_array().into_iter().flatten() {
+            let Some(id) = session["session_id"].as_str() else {
+                continue;
+            };
+            let in_temporary = session["environment_id"]
+                .as_str()
+                .is_some_and(|env| temporary.contains(env));
+            let finished = matches!(
+                session["status"].as_str(),
+                Some("idle" | "watching" | "merged")
+            );
+            if ours.contains(id) && session["archived"] != true && in_temporary && finished {
+                let _ = hub
+                    .call(
+                        "session.control",
+                        json!({"session_id": id, "action": "archive"}),
+                    )
+                    .await;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(CLEANUP_LIMIT, work).await;
+}
+
 async fn stop_session(hub: &Hub, args: &Value) -> Result<Value, String> {
     let session_id = required(args, "session_id")?;
     hub.call(
@@ -1962,7 +2130,7 @@ fn tools() -> Vec<Value> {
             "Start an Imperium agent session in an environment (or a project folder) and optionally give it a first prompt. The agent runs under the daemon's own permission rules: anything it needs approval for waits for respond_permission.",
             json!({
                 "environment": {"type": "string", "description": "Environment name or id; where the agent works. Give this or project_dir; with neither, the Home environment."},
-                "project_dir": {"type": "string", "description": "Absolute folder to work in (its environment is made if needed)."},
+                "project_dir": {"type": "string", "description": "Absolute folder to work in. When no environment has it, a temporary one is made, deleted by end_session; an existing environment is used as it is and kept."},
                 "prompt": {"type": "string", "description": "The first message; the agent starts on it at once."},
                 "model": {"type": "string", "description": "A model table id or <endpoint>:<model>; the daemon's default when left out. The runtime is the environment's."},
                 "subfolder": {"type": "string", "description": "Narrow the session to this folder inside the environment."},
@@ -2044,6 +2212,12 @@ fn tools() -> Vec<Value> {
         tool(
             "stop_session",
             "Stop a session's work now (the session stays and can be messaged again).",
+            json!({"session_id": session}),
+            &["session_id"],
+        ),
+        tool(
+            "end_session",
+            "Finish a task: archive a session you started (its history stays, listed as archived). When it was the last session in a temporary environment (one start_session made for a project_dir, or create_environment made), the daemon deletes that environment's record; your folders and files are never touched. Call this when the agent has done its task.",
             json!({"session_id": session}),
             &["session_id"],
         ),
@@ -2421,6 +2595,7 @@ mod tests {
             restarts: Arc::new(AtomicU64::new(0)),
             policy,
             attached: Arc::new(Mutex::new(Vec::new())),
+            started: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 

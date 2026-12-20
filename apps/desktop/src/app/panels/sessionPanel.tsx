@@ -124,7 +124,7 @@ const openSessionBody = ({ state, actions }: PanelCtx, session: SessionState): R
 const newSessionBody = ({ state, actions, workspace }: PanelCtx): ReactNode => {
   const { client, envs } = state;
   const { modelTable, localModels } = state.data;
-  const { openLocalModels } = state.overlays;
+  const { openLocalModels, setSettingsRequest, setShowSettings } = state.overlays;
   return (
     <NewSessionPanel
       environments={envs.environments}
@@ -140,6 +140,10 @@ const newSessionBody = ({ state, actions, workspace }: PanelCtx): ReactNode => {
       onCreate={actions.createSession}
       onModelsChanged={workspace.refreshModels}
       onOpenLocalModels={openLocalModels}
+      onOpenAgentSettings={() => {
+        setSettingsRequest({ section: "config:agents" });
+        setShowSettings(true);
+      }}
     />
   );
 };

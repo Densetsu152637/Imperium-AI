@@ -205,6 +205,7 @@ impl DaemonState {
                 "pull_request",
                 // Dropped: the creator's caller key answers the session it was given for only.
                 super::caller_keys::META_FIELD,
+                super::release::META_FIELD,
                 // A branch's own branch point is recorded below, once it has worktrees.
                 "base",
             ] {
