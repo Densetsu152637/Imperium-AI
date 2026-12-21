@@ -875,7 +875,12 @@ fn claude_lane_is_withheld_from_every_role_and_import_path() {
             "AGENTS.md",
             "# Core\n\n- [Claude-only trigger](CLAUDE.md)\n- [Secret nested trigger](mixed.md#descendant)\n- [Shared trigger](mixed.md#shared)\n- [Skill trigger](skills/demo/SKILL.md)\n- [Hidden skill](skills/private/SKILL.md)\n",
         ),
-        ("IMPERIUM.md", "# Host\n@CLAUDE.md\n@mixed.md\n"),
+        (
+            "IMPERIUM.md",
+            "# Host\n@CLAUDE.md\n@mixed.md\n\
+             [Shared guide](${CLAUDE_PLUGIN_ROOT}/skills/demo/SKILL.md#shared)\n\
+             [Hidden guide](${CLAUDE_PLUGIN_ROOT}/skills/demo/SKILL.md#descendant)\n",
+        ),
         ("CLAUDE.md", "# Claude\n\nhidden host rules\n"),
         ("mixed.md", mixed),
         ("agents/demo.md", mixed),
@@ -920,6 +925,14 @@ fn claude_lane_is_withheld_from_every_role_and_import_path() {
         assert!(refs.contains(&"project:CLAUDE.md"), "{role}: {refs:?}");
         assert!(refs.contains(&"sample:mixed.md#shared"), "{role}: {refs:?}");
         assert!(refs.contains(&"skill:test:demo"), "{role}: {refs:?}");
+        let host = index.load_as(role, "sample:IMPERIUM.md").unwrap();
+        assert!(host.contains("[Shared guide](skill:test:demo#shared)"), "{host}");
+        assert!(
+            host.contains("[Hidden guide](skill:test:demo#descendant)"),
+            "{host}"
+        );
+        let shared = index.load_as(role, "skill:test:demo#shared").unwrap();
+        assert!(shared.contains("visible rules"), "{role}: {shared}");
         for reference in [
             "sample:CLAUDE.md",
             "sample:mixed.md#descendant",
