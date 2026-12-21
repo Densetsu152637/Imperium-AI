@@ -2368,6 +2368,35 @@ mod tests {
     }
 
     #[test]
+    fn voice_strength_applies_to_new_sessions_at_once() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let state = DaemonState::new(paths.clone(), settings, None);
+        let mut connection = Connection::new(Arc::clone(&state));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+
+        assert_eq!(
+            state.settings().policy.voice_strength,
+            imperium_config::VoiceStrength::On
+        );
+        let set = result(connection.handle_text(&request(
+            2,
+            ConfigSet::NAME,
+            json!({"key": "policy.voice_strength", "value": "off"}),
+        )));
+        assert_eq!(set["restart"], false);
+        assert_eq!(
+            state.settings().policy.voice_strength,
+            imperium_config::VoiceStrength::Off
+        );
+    }
+
+    #[test]
     fn settings_are_described_and_written_to_the_user_file() {
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::under(home.path());
