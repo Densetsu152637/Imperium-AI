@@ -649,6 +649,35 @@ fn stubs_are_served_as_their_skill_or_its_section() {
 }
 
 #[test]
+fn served_links_skip_code_and_resume_after_the_matching_fence() {
+    let pack = pack_dir();
+    let project = project();
+    let examples = concat!(
+        "````markdown\n",
+        "```\n",
+        "[Short fence](../guides/git-usage.md)\n",
+        "~~~~\n",
+        "[Mismatched fence](../guides/git-usage.md)\n",
+        "````\n",
+    );
+    let source = format!(
+        "Use `[label]` then [Guide](../guides/git-usage.md) ![Logo](logo.png).\n\
+         {examples}[After](../guides/git-usage.md)\n"
+    );
+    write(pack.path(), "workflows/example.md", &source);
+    let index = ContextIndex::new(vec![Pack::load(pack.path()).unwrap()], project.path());
+    let name = &index.packs()[0].name;
+    let served = index.load(&format!("{name}:workflows/example.md")).unwrap();
+    assert_eq!(
+        served,
+        format!(
+            "Use `[label]` then [Guide]({name}:guides/git-usage.md) ![Logo](logo.png).\n\
+             {examples}[After]({name}:guides/git-usage.md)\n"
+        )
+    );
+}
+
+#[test]
 fn plugin_root_placeholders_become_pack_references() {
     let project = project();
     // A loader that leaves the placeholder as written.
