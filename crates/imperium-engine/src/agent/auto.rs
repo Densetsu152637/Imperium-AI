@@ -220,7 +220,9 @@ fn without_thinking(reply: &str) -> Result<String, String> {
         .find(CLOSE)
         .filter(|close| rest.find(OPEN).is_none_or(|open| *close < open))
     {
-        if !verdict_objects(&rest[..close]).is_empty() {
+        if !verdict_objects(&rest[..close]).is_empty()
+            || rest[..close].to_ascii_lowercase().contains("\"verdict\"")
+        {
             return Err("the classifier's reply held a verdict before a closing think tag".into());
         }
         rest = rest[close + CLOSE.len()..].trim_start();
@@ -294,8 +296,9 @@ pub(super) fn parse_verdict(reply: &str, given: &str) -> Result<Classified, Stri
     for object in objects {
         let echoed = given.contains(&flattened(object));
         match read_verdict(object) {
-            // Only an echoed allow is dropped: an ask, copied or not, is always honoured.
-            Ok(verdict) if echoed && verdict.allow => {}
+            // Only an allow copied from the call (whole, or by its reason) is dropped: an ask, copied or not, is always honoured.
+            Ok(verdict)
+                if verdict.allow && (echoed || given.contains(&flattened(&verdict.reason))) => {}
             Ok(verdict) => {
                 last_end = object.as_ptr() as usize - text.as_ptr() as usize + object.len();
                 verdicts.push(verdict);
@@ -998,7 +1001,6 @@ mod tests {
             format!(" \n {ALLOW} \n"),
             format!("```json\n{ALLOW}\n```"),
             format!("```\n{ALLOW}\n```\n"),
-            format!("Sure, this is routine work. {ALLOW} Thanks."),
             r#"{"verdict":"ALLOW","reason":"runs the tests"}"#.to_string(),
             r#"{"verdict":" Allow ","reason":"runs the tests"}"#.to_string(),
             format!(
@@ -1015,6 +1017,9 @@ mod tests {
         }
         let ask = parse_verdict(r#"{"verdict":"ask","reason":"deletes files"}"#, "").unwrap();
         assert!(!ask.allow);
+        // An allow must end the reply: text after it is never read as consent.
+        let trailing = format!("Sure, this is routine work. {ALLOW} Thanks.");
+        assert!(parse_verdict(&trailing, "").is_err());
     }
 
     #[test]

@@ -2025,7 +2025,9 @@ prose around the object, any casing of `allow` and `ask`, and reasoning in `<thi
 that disagree resolve to `ask`, and an object that is a copy of text the classifier was given (a
 planted argument it echoes) is not a verdict. A reply with no verdict is put once more, with a
 short format reminder and without the first reply; if that one has none either, it is a
-fallback. A reply cut at the token cap is reported as "the classifier ran out of tokens". A
+fallback. An `allow` must end the reply (only whitespace or a closing code fence may follow
+it), and an `allow` in a reply cut at the token cap is never read: the reply is reported as "the
+classifier ran out of tokens". A
 reason is cut to one plain line of at most 200 characters.
 
 **It fails closed.** An `ask` verdict, a reply that is not the format above, an HTTP or

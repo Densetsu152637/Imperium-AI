@@ -1354,6 +1354,11 @@ async fn a_reply_that_stays_unreadable_asks_the_user_and_never_allows() {
             ))]),
             "ran out of tokens",
         ),
+        (
+            "a whole allow in a reply cut at the cap",
+            Classifier::Streams(vec![cut_content(planted2)]),
+            "ran out of tokens",
+        ),
     ];
     for (name, classifier, why) in cases {
         let arguments = json!({"path": "a.txt", "content": planted}).to_string();
