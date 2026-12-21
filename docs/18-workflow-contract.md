@@ -416,6 +416,8 @@ Relative Markdown links in pack instructions resolve from the source file, inclu
 files, skill files, and named agent definitions. Imperium renders them as `<pack>:<path>` or, for
 a path in a published skill, `skill:<name>[/<file>]`. Section anchors carry through. Relative
 links that leave the pack retain their target and carry a note.
+Links rooted with `${CLAUDE_PLUGIN_ROOT}/` also use skill references when the destination
+is in a pack skill.
 
 For a pack, the manifest lists the entry index and any Imperium host entry as required
 items. It lists all packs' entries before role files and task matches, so a context

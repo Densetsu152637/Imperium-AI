@@ -742,7 +742,7 @@ fn links_use_the_source_file_for_entries_imports_skills_roles_and_agents() {
         ),
         (
             "roles/import.md",
-            "[Skill](../skills/first/SKILL.md#overview)\n",
+            "[Skill](../skills/first/SKILL.md#overview)\n[Rooted](${CLAUDE_PLUGIN_ROOT}/skills/first/notes/example.md)\n",
         ),
         ("roles/AGENTS.leaf.md", "[Core](../AGENTS.md)\n"),
         ("agents/critic.md", "[Guide](../roles/import.md)\n"),
@@ -778,6 +778,10 @@ fn links_use_the_source_file_for_entries_imports_skills_roles_and_agents() {
     let entry = index.load("sample:AGENTS.md").unwrap();
     assert!(entry.contains("(sample:roles/AGENTS.leaf.md)"), "{entry}");
     assert!(entry.contains("(skill:test:first#overview)"), "{entry}");
+    assert!(
+        entry.contains("[Rooted](skill:test:first/notes/example.md)"),
+        "{entry}"
+    );
     let leaf = index
         .load_as("leaf", "sample:roles/AGENTS.leaf.md")
         .unwrap();
