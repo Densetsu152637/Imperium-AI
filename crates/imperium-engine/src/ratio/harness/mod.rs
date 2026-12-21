@@ -106,6 +106,12 @@ pub struct HarnessTurn {
     /// The labels the conversation holds after the turn: the reply's (its value's and the main
     /// conversation's), or the main conversation's when the turn raised.
     pub labels: ::ratio::Labels,
+}
+
+/// A harness turn and the state its agent needs at settlement.
+pub(crate) struct HarnessRun {
+    pub(crate) turn: HarnessTurn,
+    pub(crate) usage: Usage,
     /// Whether the entry appended the host-provided turn or task message.
     pub(crate) appended: bool,
 }
