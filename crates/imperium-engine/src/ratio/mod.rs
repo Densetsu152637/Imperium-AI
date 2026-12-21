@@ -37,6 +37,7 @@
 // The host this module is written for (Ratio chapter 10, "Versions").
 const _: () = assert!(::ratio::HOST_API_VERSION == 8);
 
+mod accounting;
 mod approvals;
 mod call;
 mod chat;
@@ -53,7 +54,7 @@ mod requests;
 mod store;
 mod turn;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -76,6 +77,7 @@ use crate::{BudgetGate, BudgetVerdict};
 /// The pinned Ratio library itself, for the daemon's registry (its sources and packages).
 pub use ::ratio as lang;
 
+pub(crate) use accounting::ContextAccounting;
 pub use approvals::{Answer, ApprovalDesk, ApprovalInfo};
 pub use conv::{ConvCall, ConvMessage, ConvView, Conversations, MAIN_CONVERSATION, chain};
 pub(crate) use gate::{AgentDispatch, DispatchJob};
@@ -134,6 +136,10 @@ pub struct HostConfig {
     pub system_default: String,
     /// What earlier turns left in the main conversation.
     pub history: Vec<ConvMessage>,
+    /// Categories recorded by the session, indexed into `history`.
+    pub(crate) history_spans: HashMap<usize, crate::breakdown::Spans>,
+    /// Session metadata for accounting for the tools actually offered to the model.
+    pub(crate) context_accounting: Option<ContextAccounting>,
     /// The package whose entry the session runs, and whether its source (`std`, `user`) may
     /// replace the main system prompt; any other source may only append to it.
     pub entry_package: String,
@@ -196,6 +202,8 @@ impl HostConfig {
             changes: None,
             system_default: String::new(),
             history: Vec::new(),
+            history_spans: HashMap::new(),
+            context_accounting: None,
             entry_package: String::new(),
             entry_may_replace: false,
             text: None,
@@ -252,6 +260,7 @@ pub struct RatioHost {
     calls: AtomicU64,
     redact_key: [u8; 32],
     tool_specs: Vec<imperium_api::ToolSpec>,
+    context_accounting: Option<ContextAccounting>,
     info: SessionFacts,
     plan: Option<Arc<Mutex<Option<imperium_protocol::session::Plan>>>>,
     preamble: crate::turn_message::TurnPreamble,
@@ -348,7 +357,7 @@ impl RatioHost {
 
     pub fn new(config: HostConfig) -> Arc<RatioHost> {
         let convs = Conversations::new(config.system_default.clone());
-        convs.seed_main(config.history.clone());
+        convs.seed_main_with_spans(config.history, config.history_spans);
         Arc::new(RatioHost {
             runtime: config.runtime,
             frames: FrameRecords::new(&config.root, config.scope.clone()),
@@ -383,6 +392,7 @@ impl RatioHost {
             calls: AtomicU64::new(0),
             redact_key: config.redact_key.unwrap_or_else(fresh_seed),
             tool_specs: config.tool_specs,
+            context_accounting: config.context_accounting,
             info: config.info,
             plan: config.plan,
             preamble: config.preamble,

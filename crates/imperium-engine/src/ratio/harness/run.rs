@@ -300,7 +300,9 @@ pub(crate) async fn run(
     config.harness_settings = harness.settings.clone();
     config.changes = side.changes.clone();
     config.system_default = side.system.clone();
-    config.history = side.history.clone();
+    config.history.clone_from(&side.history);
+    config.history_spans.clone_from(&side.history_spans);
+    config.context_accounting = Some(side.context_accounting.clone());
     // Only the packages Imperium ships and the user's own may replace the system prompt.
     config.entry_package = harness.program.name.clone();
     config.entry_may_replace = matches!(harness.source.as_str(), "std" | "user (shipped)" | "user");

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::Router;
+use axum::http::StatusCode;
 use axum::routing::post;
 use imperium_config::{Enforce, HarnessMode, HarnessSettings, RoutingSettings};
 use imperium_engine::ratio::{
@@ -18,7 +19,8 @@ use imperium_engine::ratio::{
 use imperium_engine::{ResolvedModel, Session, SessionConfig, SessionOptions};
 use imperium_models::Endpoint;
 use imperium_protocol::session::{
-    AgentEvent, Attachment, AttachmentKind, PermissionDecision, ROOT_AGENT, SendMode, SessionEvent,
+    AgentEvent, Attachment, AttachmentKind, ContextCategory, PermissionDecision, ROOT_AGENT,
+    SendMode, SessionEvent,
 };
 use imperium_tools::Workspace;
 use imperium_workflow::{ContextIndex, Pack};
@@ -87,6 +89,13 @@ type Bodies = Arc<Mutex<Vec<Value>>>;
 async fn serve(
     reply: impl Fn(&Value) -> String + Clone + Send + Sync + 'static,
 ) -> (String, Bodies) {
+    serve_status(StatusCode::OK, reply).await
+}
+
+async fn serve_status(
+    status: StatusCode,
+    reply: impl Fn(&Value) -> String + Clone + Send + Sync + 'static,
+) -> (String, Bodies) {
     let bodies: Bodies = Arc::default();
     let seen = Arc::clone(&bodies);
     let app = Router::new().route(
@@ -97,7 +106,7 @@ async fn serve(
             async move {
                 let answer = reply(&body);
                 lock(&seen).push(body);
-                ([("content-type", "text/event-stream")], answer)
+                (status, [("content-type", "text/event-stream")], answer)
             }
         }),
     );
@@ -309,11 +318,20 @@ impl Setup {
 struct Seen {
     finished: Vec<(bool, String)>,
     manifests: usize,
+    completed_calls: usize,
+    breakdowns: Vec<(Option<u64>, Vec<ContextCategory>)>,
     notices: Vec<String>,
+    failure: Option<String>,
 }
 
-/// Runs one turn, allowing every permission request.
+/// Waits for a successful turn, allowing every permission request.
 async fn turn(session: &Session, events: &mut broadcast::Receiver<AgentEvent>) -> Seen {
+    let seen = collect_turn(session, events).await;
+    assert!(seen.failure.is_none(), "the turn failed: {:?}", seen.failure);
+    seen
+}
+
+async fn collect_turn(session: &Session, events: &mut broadcast::Receiver<AgentEvent>) -> Seen {
     let mut seen = Seen::default();
     loop {
         let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
@@ -331,9 +349,18 @@ async fn turn(session: &Session, events: &mut broadcast::Receiver<AgentEvent>) -
             }
             SessionEvent::ToolFinished { ok, output, .. } => seen.finished.push((ok, output)),
             SessionEvent::ContextManifest { .. } => seen.manifests += 1,
+            SessionEvent::ModelCallCompleted { .. } => seen.completed_calls += 1,
+            SessionEvent::ContextBreakdown {
+                prompt_tokens,
+                categories,
+                ..
+            } => seen.breakdowns.push((prompt_tokens, categories)),
             SessionEvent::Notice { message } => seen.notices.push(message),
             SessionEvent::TurnCompleted { .. } => return seen,
-            SessionEvent::TurnFailed { message } => panic!("the turn failed: {message}"),
+            SessionEvent::TurnFailed { message } => {
+                seen.failure = Some(message);
+                return seen;
+            }
             _ => {}
         }
     }
@@ -434,15 +461,102 @@ async fn append_turn_matches_native() {
 }
 
 #[tokio::test]
-async fn a_ratio_turn_emits_the_context_manifest() {
+async fn a_ratio_turn_reports_the_manifest_in_the_model_calls_context_breakdown() {
     let setup = Setup::new();
-    let (url, _) = serve(|_| text("done")).await;
+    let (url, bodies) = serve(|_| {
+        sse(json!({
+            "choices": [{"delta": {"content": "done"}}],
+            "usage": {"prompt_tokens": 4096, "completion_tokens": 1}
+        }))
+    })
+    .await;
     let session = setup.session(&url, Some(harness(model_loop())));
     let mut events = session.subscribe();
     session.send("go".into()).unwrap();
     let seen = turn(&session, &mut events).await;
     session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    assert!(last_user(&bodies[0]).contains("AGENTS.md (required"));
     assert_eq!(seen.manifests, 1, "{seen:?}");
+    assert_eq!(seen.completed_calls, 1, "{seen:?}");
+    let [(prompt_tokens, categories)] = seen.breakdowns.as_slice() else {
+        panic!("expected one breakdown for the request: {seen:?}");
+    };
+    assert_eq!(*prompt_tokens, Some(4096));
+    assert!(
+        categories
+            .iter()
+            .any(|part| part.key == "manifest" && part.tokens > 0),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_rolled_back_manifest_does_not_count_in_a_ratio_model_call() {
+    let source = r#"meta { name: "ctx_rollback", version: "0.1.0", description: "Context rollback" }
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main }
+{
+  let conv = context.main()
+  let before = context.mark(conv)
+  context.append_turn(conv, turn)
+  context.rollback(conv, before)
+  context.notice(conv, "<context-manifest>ordinary harness text</context-manifest>")
+  let reply = model.chat(conv)
+  { text: reply.text, status: ReplyStatus.done }
+}
+"#;
+    let program = compile_one("ctx_rollback", source.to_owned());
+    let setup = Setup::new();
+    let (url, bodies) = serve(|_| text("done")).await;
+    let session = setup.session(&url, Some(harness(program)));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = turn(&session, &mut events).await;
+    session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(
+        last_user(&bodies[0]),
+        "<context-manifest>ordinary harness text</context-manifest>"
+    );
+    assert_eq!(seen.manifests, 1, "{seen:?}");
+    assert_eq!(seen.completed_calls, 1, "{seen:?}");
+    let [(prompt_tokens, categories)] = seen.breakdowns.as_slice() else {
+        panic!("expected one breakdown for the request: {seen:?}");
+    };
+    assert_eq!(*prompt_tokens, None);
+    assert!(
+        categories.iter().all(|part| part.key != "manifest"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_ratio_model_request_emits_no_context_breakdown() {
+    let setup = Setup::new();
+    let (url, bodies) = serve_status(StatusCode::BAD_REQUEST, |_| {
+        r#"{"error":{"message":"fixture refused request"}}"#.to_owned()
+    })
+    .await;
+    let session = setup.session(&url, Some(harness(model_loop())));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = collect_turn(&session, &mut events).await;
+    session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    assert!(last_user(&bodies[0]).contains("AGENTS.md (required"));
+    assert!(seen.failure.is_some(), "{seen:?}");
+    assert_eq!(seen.manifests, 1, "{seen:?}");
+    assert_eq!(seen.completed_calls, 0, "{seen:?}");
+    assert!(seen.breakdowns.is_empty(), "{seen:?}");
 }
 
 /// A write by a harness's own `tools.call_tool`, with the turn appended (`append`) or not, and

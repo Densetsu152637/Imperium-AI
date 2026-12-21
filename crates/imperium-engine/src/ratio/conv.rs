@@ -20,6 +20,8 @@ use ::ratio::frame::Context;
 use ::ratio::host::{ConvId, Digest, HostError};
 use ::ratio::{Labels, Value};
 
+use crate::breakdown::Spans;
+
 /// The handle `context.main()` answers: the agent's main conversation.
 pub const MAIN_CONVERSATION: i64 = 1;
 
@@ -115,6 +117,8 @@ struct Conversation {
     owner: Option<String>,
     system: String,
     messages: Vec<ConvMessage>,
+    /// Prompt categories supplied by the engine, indexed into `messages`.
+    spans: HashMap<usize, Spans>,
     /// `heads[k]` is the digest after message `k`.
     heads: Vec<Digest>,
     /// `labels[k]` is the union of the labels of messages `0..=k`.
@@ -129,6 +133,7 @@ impl Conversation {
             owner,
             system,
             messages: Vec::new(),
+            spans: HashMap::new(),
             heads: Vec::new(),
             labels: Vec::new(),
             floor: 0,
@@ -145,6 +150,7 @@ impl Conversation {
 
     fn truncate(&mut self, len: usize) {
         self.messages.truncate(len);
+        self.spans.retain(|index, _| *index < len);
         self.heads.truncate(len);
         self.labels.truncate(len);
     }
@@ -158,7 +164,21 @@ impl Conversation {
         for m in &self.messages[..upto] {
             copy.push(m.clone());
         }
+        copy.spans = self
+            .spans
+            .iter()
+            .filter(|(index, _)| **index < upto)
+            .map(|(&index, spans)| (index, spans.clone()))
+            .collect();
         copy
+    }
+
+    fn view(&self) -> ConvView {
+        ConvView {
+            system: self.system.clone(),
+            messages: self.messages.clone(),
+            labels: self.labels(),
+        }
     }
 }
 
@@ -302,12 +322,28 @@ impl Conversations {
 
     /// Seeds the main conversation with what earlier turns left (before the first turn).
     pub fn seed_main(&self, messages: impl IntoIterator<Item = ConvMessage>) {
+        self.seed_main_with_spans(messages, HashMap::new());
+    }
+
+    pub(super) fn seed_main_with_spans(
+        &self,
+        messages: impl IntoIterator<Item = ConvMessage>,
+        spans: HashMap<usize, Spans>,
+    ) {
         let mut table = self.table();
         if let Some(main) = table.convs.get_mut(&MAIN_CONVERSATION) {
+            let start = main.messages.len();
             for m in messages {
                 main.push(m);
             }
             main.floor = main.messages.len();
+            let added = main.floor - start;
+            main.spans.extend(
+                spans
+                    .into_iter()
+                    .filter(|(index, _)| *index < added)
+                    .map(|(index, spans)| (start + index, spans)),
+            );
         }
     }
 
@@ -482,6 +518,20 @@ impl Conversations {
         Ok(())
     }
 
+    /// Appends a turn's user message and its categories in the same conversation update.
+    pub(super) fn append_turn_message(
+        &self,
+        text: String,
+        labels: Labels,
+        spans: Spans,
+    ) -> Result<(), HostError> {
+        let mut table = self.table();
+        let main = Self::writable(&mut table, "", MAIN_CONVERSATION)?;
+        main.spans.insert(main.messages.len(), spans);
+        main.push(ConvMessage::new("user", text, labels));
+        Ok(())
+    }
+
     /// Appends a model's reply, with the tool calls it made. Whatever it says, it is labelled as
     /// the conversation is, plus the request's own labels: a model that read a secret produced
     /// it.
@@ -550,22 +600,25 @@ impl Conversations {
     pub fn view(&self, frame: &str, id: i64) -> Result<ConvView, HostError> {
         let mut table = self.table();
         let conv = Self::writable(&mut table, frame, id)?;
-        Ok(ConvView {
-            system: conv.system.clone(),
-            messages: conv.messages.clone(),
-            labels: conv.labels(),
-        })
+        Ok(conv.view())
+    }
+
+    /// A request snapshot with its matching engine-supplied prompt categories.
+    pub(super) fn view_with_spans(
+        &self,
+        frame: &str,
+        id: i64,
+    ) -> Result<(ConvView, HashMap<usize, Spans>), HostError> {
+        let mut table = self.table();
+        let conv = Self::writable(&mut table, frame, id)?;
+        Ok((conv.view(), conv.spans.clone()))
     }
 
     /// A read-only view for counting and digests (any frame).
     pub fn peek(&self, id: i64) -> Result<ConvView, HostError> {
         let table = self.table();
         let conv = table.convs.get(&id).ok_or_else(|| not_found(id))?;
-        Ok(ConvView {
-            system: conv.system.clone(),
-            messages: conv.messages.clone(),
-            labels: conv.labels(),
-        })
+        Ok(conv.view())
     }
 
     /// The head of the chained digest, in O(1).

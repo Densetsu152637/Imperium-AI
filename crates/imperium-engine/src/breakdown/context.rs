@@ -90,6 +90,28 @@ impl TokenCounter {
     }
 }
 
+/// Counts the request without contacting the model server. A provider total, if supplied,
+/// calibrates the estimates.
+pub(crate) fn estimated_breakdown(
+    model: &ResolvedModel,
+    usage: Option<Usage>,
+    reserved_output: Option<u32>,
+    request: &Request<'_>,
+) -> SessionEvent {
+    breakdown_event(
+        model,
+        usage,
+        reserved_output,
+        request,
+        &request.segments(),
+        Tokenized {
+            counts: None,
+            rendered_tools: None,
+            window: None,
+        },
+    )
+}
+
 fn breakdown_event(
     model: &ResolvedModel,
     usage: Option<Usage>,
@@ -171,7 +193,25 @@ fn breakdown_event(
             )
         }
     };
-    let categories = Category::ALL
+    SessionEvent::ContextBreakdown {
+        model: model.spec.clone(),
+        context_window: window.or(model.context_window),
+        method,
+        categories: context_categories(&totals, overhead_tokens),
+        prompt_tokens: reported.map(|usage| usage.prompt_tokens),
+        cached_tokens: usage.map_or(0, |usage| usage.cached_tokens),
+        configured_window: model.context_window,
+        reserved_output_tokens: reserved_output.map(u64::from),
+        // Only a local server allocates context ahead of use; its slot's window is it.
+        allocated_context: window.filter(|_| model.local),
+    }
+}
+
+fn context_categories(
+    totals: &[u64; Category::ALL.len()],
+    overhead_tokens: i64,
+) -> Vec<ContextCategory> {
+    Category::ALL
         .iter()
         .filter_map(|&category| {
             let tokens = if category == Category::Overhead {
@@ -185,17 +225,5 @@ fn breakdown_event(
                 tokens,
             })
         })
-        .collect();
-    SessionEvent::ContextBreakdown {
-        model: model.spec.clone(),
-        context_window: window.or(model.context_window),
-        method,
-        categories,
-        prompt_tokens: reported.map(|usage| usage.prompt_tokens),
-        cached_tokens: usage.map_or(0, |usage| usage.cached_tokens),
-        configured_window: model.context_window,
-        reserved_output_tokens: reserved_output.map(u64::from),
-        // Only a local server allocates context ahead of use; its slot's window is it.
-        allocated_context: window.filter(|_| model.local),
-    }
+        .collect()
 }

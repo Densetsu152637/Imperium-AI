@@ -1,6 +1,7 @@
 //! A turn run by a Ratio harness: the harness's `@turn` (or a subagent's `@task`) entry makes
 //! the turn's model calls through a host built from this agent's authority.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 
 use super::ratio_events::RatioEvents;
@@ -8,6 +9,12 @@ use super::*;
 
 /// What a profile's report says when its loop stopped at the step cap (`agents.max_steps`).
 const STEP_LIMIT_NOTE: &str = "stopped at the step limit";
+
+struct RatioHistory {
+    system: String,
+    messages: Vec<crate::ratio::ConvMessage>,
+    spans: HashMap<usize, crate::breakdown::Spans>,
+}
 
 impl Agent {
     /// One turn of the session's Ratio harness: the message goes to its `@turn` entry, which
@@ -64,8 +71,11 @@ impl Agent {
         // the conversation the harness is seeded with, and the required context goes in the
         // message itself.
         lock(&self.inline_pending).clear();
-        let history: Vec<String> = self.ratio_history().1.into_iter().map(|m| m.text).collect();
-        let serving = super::run::Serving::Inline { history: &history };
+        let history = self.ratio_history();
+        let prior_text: Vec<String> = history.messages.iter().map(|m| m.text.clone()).collect();
+        let serving = super::run::Serving::Inline {
+            history: &prior_text,
+        };
         let parts = self.turn_parts(&text, context, rendered.text, serving);
         let preamble = self.preamble(parts);
         let model = self.model.clone();
@@ -90,6 +100,7 @@ impl Agent {
             &turn_cancel,
             index,
             calls,
+            history,
             preamble.clone(),
         );
         side.safe_points = Some(Arc::clone(&watch) as Arc<dyn crate::ratio::SafePoints>);
@@ -144,33 +155,33 @@ impl Agent {
     /// The system prompt and the conversation so far as the harness reads them. What earlier
     /// turns left carries the labels the conversation holds: a secret an earlier turn read keeps
     /// the whole conversation from a hosted model.
-    fn ratio_history(&self) -> (String, Vec<crate::ratio::ConvMessage>) {
+    fn ratio_history(&self) -> RatioHistory {
         let system = match self.messages.first() {
             Some(ChatMessage::System { content }) => content.clone(),
             _ => String::new(),
         };
         let labels = ::ratio::Labels::from_bits(self.labelled);
-        let history = self
-            .messages
-            .iter()
-            .filter_map(|m| match m {
-                ChatMessage::User { content, .. } => Some(crate::ratio::ConvMessage::new(
-                    "user",
-                    content.clone(),
-                    labels,
-                )),
+        let mut messages = Vec::new();
+        let mut spans = HashMap::new();
+        for (index, message) in self.messages.iter().enumerate() {
+            let (role, content) = match message {
+                ChatMessage::User { content, .. } => ("user", content),
                 ChatMessage::Assistant {
                     content: Some(text),
                     tool_calls,
-                } if tool_calls.is_empty() => Some(crate::ratio::ConvMessage::new(
-                    "assistant",
-                    text.clone(),
-                    labels,
-                )),
-                _ => None,
-            })
-            .collect();
-        (system, history)
+                } if tool_calls.is_empty() => ("assistant", text),
+                _ => continue,
+            };
+            if let Some(parts) = self.spans.get(&index) {
+                spans.insert(messages.len(), parts.clone());
+            }
+            messages.push(crate::ratio::ConvMessage::new(role, content.clone(), labels));
+        }
+        RatioHistory {
+            system,
+            messages,
+            spans,
+        }
     }
 
     /// What the harness is given of this agent: its model and client, authority, tools,
@@ -185,13 +196,14 @@ impl Agent {
         cancel: &::ratio::CancelToken,
         index: usize,
         calls: tokio::sync::mpsc::UnboundedSender<crate::ratio::DispatchJob>,
+        history: RatioHistory,
         preamble: crate::turn_message::TurnPreamble,
     ) -> crate::ratio::AgentSide {
         let bridge = Arc::new(RatioEvents::new(Arc::clone(&self.shared), self.id.clone()));
         let shared = Arc::clone(&self.shared);
         let agent_id = self.id.clone();
-        let (system, history) = self.ratio_history();
-        let tools = self.tool_universe().0;
+        let (tools, tool_categories) = self.tool_universe();
+        let context_accounting = crate::ratio::ContextAccounting::new(&tools, tool_categories);
         let info = crate::ratio::SessionFacts {
             id: self.shared.session_id.clone(),
             title: String::new(),
@@ -238,8 +250,10 @@ impl Agent {
             info,
             plan: Some(Arc::clone(&self.plan)),
             dispatcher: Some(Arc::new(crate::ratio::AgentDispatch(calls))),
-            system,
-            history,
+            system: history.system,
+            history: history.messages,
+            history_spans: history.spans,
+            context_accounting,
             text: Some(Arc::clone(&bridge) as Arc<dyn crate::ratio::TextSink>),
             observer: Some(bridge as Arc<dyn crate::ratio::Observer>),
             runtime: tokio::runtime::Handle::current(),

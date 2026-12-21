@@ -31,6 +31,8 @@ use crate::session::lock;
 
 mod context;
 
+pub(crate) use context::estimated_breakdown;
+
 /// The longest a breakdown may spend asking the model's server before it falls back to
 /// calibrating, so a slow tokenizer cannot hold up the turn for long.
 const TOKENIZE_BUDGET: Duration = Duration::from_secs(5);

@@ -7,7 +7,7 @@
 //! resolve to through the run's aliases. Stage 3 gives it the agent's tools: its calls, and
 //! its model's, are dispatched through the agent's own path.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ::ratio::frame::{
@@ -138,6 +138,8 @@ pub(crate) struct AgentSide {
     pub(crate) system: String,
     /// The user and assistant messages earlier turns left in the conversation.
     pub(crate) history: Vec<ConvMessage>,
+    pub(crate) history_spans: HashMap<usize, crate::breakdown::Spans>,
+    pub(crate) context_accounting: super::ContextAccounting,
     /// The main conversation's reply text, as it streams, and the harness agents' calls.
     pub(crate) text: Option<Arc<dyn TextSink>>,
     pub(crate) observer: Option<Arc<dyn Observer>>,
