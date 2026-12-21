@@ -15,24 +15,25 @@ xcrun simctl list devices available | grep "$dev" | sed 's/^ */simulator: /'
 xcrun simctl boot "$dev" || true
 xcrun simctl bootstatus "$dev" -b
 xcrun simctl install "$dev" "$app" || exit 1
-xcrun simctl launch --console-pty --terminate-running-process "$dev" "$app_id" > "$out/ios-console.txt" 2>&1 &
-launcher=$!
+# --stdout/--stderr write the app's output to files without a terminal, so no background job is needed
+# (--console-pty needs a tty and left the console file holding only simctl's PID line).
+xcrun simctl launch --terminate-running-process \
+  --stdout="$out/ios-stdout.txt" --stderr="$out/ios-console.txt" "$dev" "$app_id" || exit 1
 ok=1
 for _ in $(seq 1 60); do
   sleep 2
-  if grep -q "$ready" "$out/ios-console.txt"; then
+  if grep -q "$ready" "$out/ios-console.txt" "$out/ios-stdout.txt" 2>/dev/null; then
     ok=0
     break
   fi
 done
 xcrun simctl io "$dev" screenshot "$out/screen.png" || true
-kill "$launcher" 2>/dev/null || true
 xcrun simctl terminate "$dev" "$app_id" 2>/dev/null || true
 xcrun simctl shutdown "$dev" || true
 if [[ $ok -eq 0 ]]; then
-  grep "$ready" "$out/ios-console.txt" | tail -1
+  grep -h "$ready" "$out/ios-console.txt" "$out/ios-stdout.txt" | tail -1
 else
   echo "the ready line never appeared; the end of the console:"
-  tail -60 "$out/ios-console.txt"
+  tail -60 "$out/ios-console.txt" "$out/ios-stdout.txt" 2>/dev/null
 fi
 exit $ok
