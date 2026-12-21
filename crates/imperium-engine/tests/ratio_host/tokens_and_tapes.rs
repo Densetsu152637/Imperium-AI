@@ -95,7 +95,7 @@ fn a_count_for_another_model_is_only_an_estimate() {
     assert_eq!(unknown.method, CountMethod::Estimated);
 }
 
-/// Ratio v0.7.0 reads tape versions 8 and 9 only: a version 3 tape is refused, with the versions named.
+/// Ratio reads tape versions 8, 9 and 10. A version 3 tape is refused, with the versions named.
 #[test]
 fn a_tape_of_an_older_version_is_refused() {
     let rt = runtime();
