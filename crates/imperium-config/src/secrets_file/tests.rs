@@ -3,7 +3,7 @@ use super::auto::{
     AutoSecrets, KEYCHAIN_PROBE, MigrationReport, Opener, SecretBackend, choose_backend,
     detect_backend, read_backend_record, write_backend_record,
 };
-use super::envelope::{KEY_LEN, decode};
+use super::envelope::KEY_LEN;
 use super::private_file::{MAX_PRIVATE_FILE_LEN, read_private_file};
 use super::{FileSecrets, KeySource, PASSPHRASE_FILE_ENV};
 use crate::paths::Paths;
@@ -14,7 +14,6 @@ use crate::secrets::Unguarded;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use zeroize::Zeroizing;
