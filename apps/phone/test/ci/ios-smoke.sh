@@ -8,6 +8,8 @@ out="$2"
 app_id=io.github.densetsu152637.imperium.phone
 ready=IMPERIUM_PHONE_READY
 mkdir -p "$out"
+# simctl resolves --stdout/--stderr paths inside the simulator service, so pass absolute paths.
+out=$(cd "$out" && pwd)
 dev=$(xcrun simctl list devices available -j \
   | jq -r '[.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | test("^iPhone"))] | last | .udid')
 [[ -n "$dev" && "$dev" != "null" ]] || { echo "no iPhone simulator"; xcrun simctl list devices available; exit 1; }
