@@ -4,7 +4,7 @@ Per-user, machine-specific paths the workflow resolves. Everything in this folde
 
 ## How it works
 
-- Each owner guide links the one file it needs and reads it only when its trigger applies. Agents never read this README.
+- Each owner guide links the one file it needs and reads it only when its trigger applies. Agents use the owner override contract below when routing fixes, dispatching writers or coordinating builds.
 - A missing file means the owner's default rule applies.
 - Agents never create or edit these files unless you ask.
 
@@ -12,9 +12,13 @@ Per-user, machine-specific paths the workflow resolves. Everything in this folde
 
 | File | Read by | Placeholders | Without the file |
 | --- | --- | --- | --- |
-| `worktrees.md` | [Worktrees](../guides/git-worktrees.md#parallel-work-and-worktrees), when creating a worktree | `<repository-name>` (basename of the repository's top-level directory), `<task-id>` | Task-ID-specific path outside every other checkout, or the host's managed-worktree path |
-| `plan.md` | [Agent pool](../workflows/manager-delegation.md#agent-pool), when setting the session cap | none | Telemetry-discovered plan, else cap 2 |
-Configured paths still follow the owner's other rules; for worktrees, the path must stay task-ID-specific and outside every other checkout. In the Claude Code desktop app, keep Settings → Claude Code → worktree location matching `worktrees.md`; agents report a mismatch rather than picking one.
+| `worktrees.md` | [Worktrees](../guides/git-worktrees.md#parallel-work-and-worktrees), when creating a worktree | `<repository-name>` (basename of the repository's top-level directory), `<branch>` (as-is, slashes included) | `<worktree root>/Git-Worktrees/<repository-name>/<branch>` outside every other checkout, or the host's managed-worktree path |
+| `plan.md` | [Agent pool](../skills/dispatch/pool.md), when setting the session cap | none | Default subagent peak of 8 |
+| `storage.md` | [Worktrees](../skills/worktrees/SKILL.md#parallel-work-and-worktrees) and [build output](../skills/ci-and-hardware/SKILL.md#build-output), when creating a worktree or building | `<repository-name>`, `<branch>` | Each missing line takes its default: worktrees at `worktrees.md`'s path, build output in the checkout, free-space floor 50 GB, build-cache cap 20 GB |
+
+| `local-models.md` | [Local models](../skills/dispatch/local-models.md), when a local model might serve an assignment; written by `doctrine:model-scout` only when you ask | none | No local tier: hosted tiers only |
+
+Configured paths still follow the owner's other rules; for worktrees, the path must end in `<repository-name>/<branch>` and stay outside every other checkout. In the Claude Code desktop app, keep Settings → Claude Code → worktree location matching `worktrees.md`; agents report a mismatch rather than picking one.
 
 ## Setup
 
@@ -23,39 +27,67 @@ Create the file in this folder with the path on its own line, for example `workt
 ```markdown
 # Worktree location
 
-`D:/Git-Worktrees/<repository-name>/<task-id>`
+`D:/Git-Worktrees/<repository-name>/<branch>`
 ```
 
 PowerShell:
 
 ```powershell
-Set-Content -Encoding utf8 local-paths/worktrees.md "# Worktree location`n`n``D:/Git-Worktrees/<repository-name>/<task-id>``"
+Set-Content -Encoding utf8 local-paths/worktrees.md "# Worktree location`n`n``D:/Git-Worktrees/<repository-name>/<branch>``"
 ```
 
 Bash:
 
 ```bash
-printf '# Worktree location\n\n`%s`\n' 'D:/Git-Worktrees/<repository-name>/<task-id>' > local-paths/worktrees.md
+printf '# Worktree location\n\n`%s`\n' 'D:/Git-Worktrees/<repository-name>/<branch>' > local-paths/worktrees.md
 ```
 
-Plan, for example `plan.md` (a tier from the agent pool table, or `Subagent cap: N`):
+Plan, for example `plan.md` (the subagent peak, as `Subagent peak: N`):
 
 ```markdown
 # Plan
 
-`Max 20x`
+`Subagent peak: 8`
 ```
 
 PowerShell:
 
 ```powershell
-Set-Content -Encoding utf8 local-paths/plan.md "# Plan`n`n``Max 20x``"
+Set-Content -Encoding utf8 local-paths/plan.md "# Plan`n`n``Subagent peak: 8``"
 ```
 
 Bash:
 
 ```bash
-printf '# Plan\n\n`%s`\n' 'Max 20x' > local-paths/plan.md
+printf '# Plan
+
+`%s`
+' 'Subagent peak: 8' > local-paths/plan.md
+```
+
+Storage tiers, for example `storage.md` (one item per line; the fast tier holds worktrees and build output, the bulk tier holds source checkouts and cold data such as model weights):
+
+```markdown
+# Storage
+
+Fast tier: `F:` (NVMe SSD)
+Bulk tier: `D:` (HDD)
+Worktrees: `F:/Git-Worktrees/<repository-name>/<branch>`
+Bulk worktrees: `D:/Git-Worktrees/<repository-name>/<branch>`
+Build root: `F:/Build-Targets`
+Free-space floor: `50 GB`
+Build-cache cap: `20 GB`
+```
+
+Local models, for example `local-models.md` (proposed by `doctrine:model-scout` after benchmarking; one item per line):
+
+```markdown
+# Local models
+
+Model: `qwen3-8b-instruct-q4_k_m`
+Runtime: `llama.cpp`
+Harness: `imperium mcp-serve`
+Eligible: extraction, summarizing supplied text, classification
 ```
 
 ## Adding a setting
@@ -64,3 +96,7 @@ printf '# Plan\n\n`%s`\n' 'Max 20x' > local-paths/plan.md
 - Link the exact file from the owning guide, at the point the setting is used, with its placeholders and fallback.
 - Add a row to the table above.
 - Never link this README from agent-facing owners.
+
+## Owner overrides
+
+See the [owner override settings](../guides/owner-overrides.md).

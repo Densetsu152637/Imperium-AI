@@ -286,9 +286,10 @@ impl ContextIndex {
             };
             let relative = slashed(inside);
             let text = std::fs::read_to_string(&file).ok();
-            if text
-                .as_deref()
-                .is_some_and(|text| lane::claude_file(text) || lane::redact(text) != text)
+            if pack.claude_entry(&relative)
+                || text
+                    .as_deref()
+                    .is_some_and(|text| lane::claude_file(text) || lane::redact(text) != text)
             {
                 return Some(format!(
                     "{} contains workflow instructions for the Claude lane only; use context_load to read the available sections",
@@ -561,6 +562,9 @@ impl ContextIndex {
             None => path.to_string(),
         };
         let path = path.as_str();
+        if pack.is_some_and(|pack| pack.claude_entry(path)) {
+            return Err(LoadError::ClaudeOnly(reference.into()));
+        }
         let judged = if anchor.is_empty() {
             path.to_string()
         } else {
@@ -781,7 +785,7 @@ fn slashed(path: &Path) -> String {
 }
 
 fn serve_instruction(pack: &Pack, role: &str, path: &str, text: &str) -> Result<String, String> {
-    if lane::claude_file(text) {
+    if pack.claude_entry(path) || lane::claude_file(text) {
         return Err(format!("it is {}", lane::CLAUDE_ONLY));
     }
     if role != ROOT

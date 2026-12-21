@@ -865,17 +865,14 @@ fn claude_lane_is_withheld_from_every_role_and_import_path() {
     for (file, contents) in [
         (
             "imperium-workflow.toml",
-            "iwc = '1.2'\nname = 'sample'\nskills_prefix = 'test'\n[hosts]\nimperium = 'IMPERIUM.md'\n",
+            "iwc = '1.2'\nname = 'sample'\nskills_prefix = 'test'\n[hosts]\nimperium = 'IMPERIUM.md'\nclaude-code = 'CLAUDE.md'\n",
         ),
         (
             "AGENTS.md",
             "# Core\n\n- [Claude-only trigger](CLAUDE.md)\n- [Secret nested trigger](mixed.md#descendant)\n- [Shared trigger](mixed.md#shared)\n- [Skill trigger](skills/demo/SKILL.md)\n- [Hidden skill](skills/private/SKILL.md)\n",
         ),
         ("IMPERIUM.md", "# Host\n@CLAUDE.md\n@mixed.md\n"),
-        (
-            "CLAUDE.md",
-            "# Claude\n\nRole: shared. Lane: claude. Load when: testing.\n\nhidden host rules\n",
-        ),
+        ("CLAUDE.md", "# Claude\n\nhidden host rules\n"),
         ("mixed.md", mixed),
         ("agents/demo.md", mixed),
         (
@@ -977,4 +974,39 @@ fn claude_lane_is_withheld_from_every_role_and_import_path() {
 fn slashed_absolute(path: &Path) -> String {
     let shown = imports::display_path(path).replace('\\', "/");
     shown.replace(' ', "\\ ")
+}
+
+#[test]
+fn the_bundled_doctrine_uses_the_imperium_entry_for_root_and_leaves() {
+    let project = tempfile::tempdir().unwrap();
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policy/imperium-doctrine");
+    let index = ContextIndex::new(vec![Pack::load(&bundled).unwrap()], project.path());
+    for role in ["root", "leaf", "critic"] {
+        let manifest = index.resolve(role, "dispatch a subagent");
+        let required: Vec<_> = manifest.required().collect();
+        let entrance = if role == "root" { "root" } else { "leaf" };
+        assert_eq!(
+            required[..3],
+            [
+                "imperium-doctrine:AGENTS.md",
+                "imperium-doctrine:IMPERIUM.md",
+                &format!("imperium-doctrine:workflows/AGENTS.{entrance}.md"),
+            ],
+        );
+        assert!(
+            manifest
+                .items
+                .iter()
+                .all(|item| !item.reference.ends_with(":CLAUDE.md"))
+        );
+        assert!(matches!(
+            index.load_as(role, "imperium-doctrine:CLAUDE.md"),
+            Err(LoadError::ClaudeOnly(_))
+        ));
+        assert!(
+            index
+                .withheld_file(role, &bundled.join("CLAUDE.md"))
+                .is_some()
+        );
+    }
 }

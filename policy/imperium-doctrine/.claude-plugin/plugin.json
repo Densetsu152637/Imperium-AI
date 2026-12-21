@@ -1,0 +1,66 @@
+{
+  "name": "doctrine",
+  "displayName": "Imperium Doctrine",
+  "version": "0.15.0",
+  "description": "Imperium Doctrine agent workflow for Claude Code: workflow skills, plugin agents with a leaf start hook, enforcement hooks (git guards, leaf-only push and spawn denial, root-only skill guard, root intake gate and per-prompt reminder, structured result gate, lesson capture), session-start workflow loading, root-only personality injection, and built-in workflow scripts for efficient agent swarms.",
+  "author": {
+    "name": "Nicholas Bisset"
+  },
+  "homepage": "https://github.com/Densetsu152637/Imperium-Doctrine",
+  "repository": "https://github.com/Densetsu152637/Imperium-Doctrine",
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": [
+    "workflow",
+    "agents",
+    "hooks",
+    "git-guard"
+  ],
+  "workflows": [
+    "./workflows/debug-failure.js",
+    "./workflows/fix-round.js",
+    "./workflows/capture-rule.js",
+    "./workflows/implement-node.js",
+    "./workflows/innovate.js",
+    "./workflows/plan-check.js",
+    "./workflows/land-chain.js",
+    "./workflows/inspect-media.js",
+    "./workflows/pr-backlog-sweep.js",
+    "./workflows/release-gates.js",
+    "./workflows/research.js",
+    "./workflows/review-changes.js",
+    "./workflows/review-fix.js",
+    "./workflows/roadmap-sync.js",
+    "./workflows/shepherd-local.js",
+    "./workflows/swarm-review.js",
+    "./workflows/swarm-roadmap.js",
+    "./workflows/triage-ci.js",
+    "./workflows/validate-queue.js",
+    "./workflows/digest-links.js",
+    "./workflows/memory-prune.js",
+    "./workflows/migrate.js",
+    "./workflows/upgrade-deps.js",
+    "./workflows/walk-journeys.js",
+    "./workflows/salvage-leaf.js"
+  ],
+  "userConfig": {
+    "personality": {
+      "type": "string",
+      "title": "Root personality",
+      "description": "Optional personality file name from personalities/ (for example luxion.md). Applied to the main session only. Leave empty for none.",
+      "default": ""
+    },
+    "workflowDir": {
+      "type": "string",
+      "title": "Workflow directory",
+      "description": "Optional absolute path of a local Imperium Doctrine checkout whose workflows/AGENTS.root.md and CLAUDE.md are loaded at session start, so edits apply without a plugin update. Leave empty to use the installed plugin.",
+      "default": ""
+    },
+    "trimChars": {
+      "type": "number",
+      "title": "Tool output trim threshold",
+      "description": "Bash and PowerShell output longer than this many characters is saved to a file and shown to the agent as its head and tail plus the file path. 0 turns trimming off.",
+      "default": 12000,
+      "min": 0
+    }
+  }
+}

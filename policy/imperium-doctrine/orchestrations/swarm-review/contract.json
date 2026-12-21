@@ -1,0 +1,141 @@
+{
+  "name": "swarm-review",
+  "source": "workflows/swarm-review.js",
+  "description": "A whole-repo or multi-repo review: a scout cuts partitions by reading budget, critics review each partition (auditors on security boundaries), two-lens verification, a completeness critic per repo, then a synthesis into PR-sized fix nodes; read-only.",
+  "tiers": [1, 2, 3],
+  "phases": ["Scout", "Review", "Verify", "Complete", "Synthesize"],
+  "roles": {
+    "explorer": { "profile": "doctrine:explorer", "phases": ["Scout"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Review", "Verify", "Complete"] },
+    "auditor": { "profile": "doctrine:auditor", "phases": ["Review"] },
+    "architect": { "profile": "doctrine:architect", "phases": ["Synthesize"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "repos": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "root": { "type": "string", "description": "absolute checkout path" },
+            "ref": { "type": "string" }
+          },
+          "required": ["name", "root"]
+        },
+        "description": "checkouts to review; a string entry is read as a root, named by its last path segment"
+      },
+      "partitions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "repo": { "type": "string" },
+            "root": { "type": "string" },
+            "scope": { "type": "string" },
+            "sec": { "type": "boolean" }
+          },
+          "required": ["id", "repo", "scope", "sec"]
+        },
+        "description": "optional; repos with none get a scout pass"
+      },
+      "budget": { "type": "integer", "description": "reading budget per reviewer in lines, default 6000" },
+      "rules": { "type": "string", "description": "extra review rules" },
+      "known": { "type": "array", "items": { "type": "string" }, "description": "in-flight defects to mark known" },
+      "report": { "type": "string", "description": "absolute path for the synthesizer's Markdown report" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" },
+      "noBuilds": { "type": "boolean", "description": "reviewers do not build, default true" }
+    },
+    "required": ["repos"]
+  },
+  "argsShorthand": "a string or a string array is read as repo roots",
+  "returns": {
+    "type": "object",
+    "properties": {
+      "coverage": {
+        "type": "object",
+        "properties": {
+          "partitions": { "type": "integer" },
+          "reviewed": { "type": "integer" },
+          "failed": { "type": "array", "items": { "type": "string" } },
+          "skipped": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["partitions", "reviewed", "failed", "skipped"]
+      },
+      "perPartition": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "repo": { "type": "string" },
+            "coverage": { "type": "string" },
+            "raw": { "type": "integer" },
+            "confirmed": { "type": "integer" }
+          },
+          "required": ["id", "repo", "coverage", "raw", "confirmed"]
+        }
+      },
+      "completeness": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "repo": { "type": "string" }, "confirmed": { "type": "integer" } },
+          "required": ["repo", "confirmed"]
+        }
+      },
+      "findings": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "repo": { "type": "string" },
+            "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+            "category": { "type": "string" },
+            "title": { "type": "string" },
+            "location": { "type": "string" },
+            "evidence": { "type": "string" },
+            "impact": { "type": "string" },
+            "fix": { "type": "string" },
+            "verify": { "type": "string" }
+          },
+          "required": ["id", "repo", "severity", "title", "location", "verify"]
+        }
+      },
+      "synthesis": {
+        "type": ["object", "null"],
+        "properties": {
+          "summary": { "type": "string" },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "title": { "type": "string" },
+                "repo": { "type": "string" },
+                "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+                "security": { "type": "boolean" },
+                "findings": { "type": "array", "items": { "type": "string" } },
+                "acceptance": { "type": "array", "items": { "type": "string" } }
+              },
+              "required": ["id", "title", "repo", "severity", "security", "findings", "acceptance"]
+            }
+          }
+        },
+        "required": ["summary", "nodes"]
+      }
+    },
+    "required": ["coverage", "perPartition", "completeness", "findings", "synthesis"]
+  },
+  "tierRules": {
+    "1": "At most 3 agents: two critics over the first two scopes (one per partition or repo; the rest are logged as not reviewed), findings unverified, and one synthesizer when there are findings. No scout, auditor, verifier or completeness pass.",
+    "2": "A scout per repo without given partitions; one critic per partition, and an auditor too on security boundaries; two verify lenses per partition with an arbiter on disagreement; one completeness critic per repo; one synthesizer.",
+    "3": "As tier 2, with a third verify lens where the majority decides, and the completeness critic repeated until a round confirms nothing new (at most 3 rounds per repo)."
+  },
+  "maxAgents": { "1": 3 },
+  "effects": { "writes": "report", "pushes": false, "merges": false, "opensPrs": false }
+}

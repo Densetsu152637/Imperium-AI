@@ -1,0 +1,17 @@
+{
+  "1": [
+    {"phase":"Classify","label":"classify:unit","profile":"doctrine:debugger","tier":1,"isolation":null,"schema":"f683c146f93a","promptHash":"1ec26aaab939c7d4"},
+    {"phase":"Fix","label":"fix:r1","profile":"doctrine:implementer","tier":1,"isolation":null,"schema":"78f8c95375d2","promptHash":"35fedb757985bdbb"},
+    {"phase":"Review","label":"critic:r1","profile":"doctrine:critic","tier":1,"isolation":null,"schema":"a8432dfbf865","promptHash":"fedc6202f1b665f1"}
+  ],
+  "2": [
+    {"phase":"Classify","label":"classify:unit","profile":"doctrine:debugger","tier":2,"isolation":null,"schema":"f683c146f93a","promptHash":"1ec26aaab939c7d4"},
+    {"phase":"Fix","label":"fix:r1","profile":"doctrine:implementer","tier":2,"isolation":null,"schema":"78f8c95375d2","promptHash":"35fedb757985bdbb"},
+    {"phase":"Review","label":"critic:r1","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"a8432dfbf865","promptHash":"fedc6202f1b665f1"}
+  ],
+  "3": [
+    {"phase":"Classify","label":"classify:unit","profile":"doctrine:debugger","tier":3,"isolation":null,"schema":"f683c146f93a","promptHash":"1ec26aaab939c7d4"},
+    {"phase":"Fix","label":"fix:r1","profile":"doctrine:implementer","tier":3,"isolation":null,"schema":"78f8c95375d2","promptHash":"35fedb757985bdbb"},
+    {"phase":"Review","label":"critic:r1","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"a8432dfbf865","promptHash":"fedc6202f1b665f1"}
+  ]
+}

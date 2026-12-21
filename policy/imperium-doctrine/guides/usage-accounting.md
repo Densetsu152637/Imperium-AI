@@ -1,7 +1,13 @@
 # Usage accounting
 
-Load for requested metrics, aggregation, or numeric budget enforcement under [root reporting](../workflows/AGENTS.root.md#root-manager-timing-and-token-report).
+Role: root. Lane: core. Load when: a link points here; invoke skill `doctrine:dispatch` instead.
 
-- Use actual exposed telemetry; state scope (prompt, goal, session or subtree), source and checkpoint. Never label goal usage as session usage.
-- Include tool/wait time without summing concurrent durations. Aggregate descendant records through immediate managers once each; do not add cumulative snapshots or recount cached/reasoning tokens.
-- Quotas, context capacity, word counts and estimates are not token usage. If telemetry is absent, say so once. Only the root reports overall totals; children give local metrics only when requested.
+Moved to skill `doctrine:dispatch` ([usage accounting](../skills/dispatch/usage.md)).
+
+## Root timing and token report
+
+Moved to skill `doctrine:dispatch` ([root timing and token report](../skills/dispatch/usage.md#root-timing-and-token-report)).
+
+## End-of-week cleanup
+
+Moved to skill `doctrine:dispatch` ([end-of-week cleanup](../skills/dispatch/usage.md#end-of-week-cleanup)).

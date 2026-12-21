@@ -1,0 +1,127 @@
+{
+  "name": "implement-node",
+  "source": "workflows/implement-node.js",
+  "description": "One plan node delivered by one implementer in its own worktree, then critic rounds (find, refute, fix) until convergence; the implementer pushes its own feature branch and opens a draft PR, and nothing marks it ready or merges.",
+  "tiers": [1, 2, 3],
+  "phases": ["Implement", "Review", "Fix", "Close"],
+  "roles": {
+    "implementer": { "profile": "doctrine:implementer", "phases": ["Implement", "Fix"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Review"] },
+    "verifier": { "profile": "doctrine:critic", "phases": ["Review"] },
+    "documenter": { "profile": "doctrine:documenter", "phases": ["Close"] },
+    "scout": { "profile": "doctrine:explorer", "phases": ["Close"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string", "description": "node id, e.g. DCT-SWARM/1" },
+      "brief": { "type": "string", "description": "the node's goal and scope" },
+      "acceptance": { "type": "array", "items": { "type": "string" }, "description": "boolean acceptance checks" },
+      "repo": { "type": "string", "description": "absolute path of the main checkout" },
+      "base": { "type": "string", "description": "base ref, default origin/main" },
+      "branch": { "type": "string", "description": "branch to create" },
+      "worktree": { "type": "string", "description": "absolute path of an existing worktree" },
+      "checks": { "type": "array", "items": { "type": "string" }, "description": "focused checks to run green before each commit" },
+      "noBuilds": { "type": "boolean", "description": "skip builds and heavy tests; rely on CI" },
+      "tier": { "type": "integer", "description": "intensity 1 to 3, default 2" },
+      "maxRounds": { "type": "integer", "description": "critic rounds" },
+      "agentBudget": { "type": "integer", "description": "cap on agents in total" },
+      "close": { "type": "boolean", "description": "after the loop, a documenter drafts the PR title and body and a scout lists lesson candidates" },
+      "model": { "type": "string", "description": "model for the implementer, fixer and documenter, default haiku" },
+      "criticModel": { "type": "string", "description": "model for the critic, default haiku" },
+      "improve": { "type": ["boolean", "string"], "description": "after convergence, at most 3 ranked improvements; \"force\" overrides the skip rules" },
+      "combined": { "type": "boolean", "description": "needs improve: the critic rounds return improvements in the same call" },
+      "diffKind": { "type": "string", "description": "implementation (default), mechanical, docs or policy; sets the improvement-pass skip rule" }
+    },
+    "required": ["id", "brief", "acceptance", "branch"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "id": { "type": "string" },
+      "status": { "type": "string", "enum": ["converged", "unconverged", "failed"] },
+      "branch": { "type": ["string", "null"] },
+      "worktree": { "type": ["string", "null"] },
+      "commit": { "type": ["string", "null"] },
+      "pr": { "type": ["string", "null"] },
+      "acceptance": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": { "check": { "type": "string" }, "pass": { "type": "boolean" } },
+          "required": ["check", "pass"]
+        }
+      },
+      "rounds": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "round": { "type": "integer" },
+            "raw": { "type": "integer" },
+            "confirmed": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string" },
+                  "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+                  "title": { "type": "string" },
+                  "location": { "type": "string" },
+                  "fix": { "type": "string" }
+                },
+                "required": ["id", "severity", "title", "location", "fix"]
+              }
+            }
+          },
+          "required": ["round", "raw", "confirmed"]
+        }
+      },
+      "open": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+            "title": { "type": "string" },
+            "location": { "type": "string" },
+            "evidence": { "type": "string" },
+            "fix": { "type": "string" }
+          },
+          "required": ["id", "severity", "title", "location", "evidence", "fix"]
+        }
+      },
+      "fixedUnreviewed": { "type": "boolean" },
+      "pushed": { "type": "boolean" },
+      "close": { "type": "object" },
+      "improvements": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "rank": { "type": "number" },
+            "title": { "type": "string" },
+            "benefit": { "type": "string" },
+            "cost": { "type": "string" },
+            "risk": { "type": "string" },
+            "change": { "type": "string" },
+            "location": { "type": "string" }
+          },
+          "required": ["rank", "title", "benefit", "cost", "risk", "change", "location"]
+        }
+      },
+      "outOfScope": { "type": "array", "items": { "type": "string" } },
+      "skipped": { "type": "string" },
+      "diffLines": { "type": ["integer", "null"] }
+    },
+    "required": ["id", "status", "rounds", "open", "pushed"]
+  },
+  "tierRules": {
+    "1": "One node: one implementer, one critic round, no separate verifier, and at most one fixer, within an agent budget of 3. A fix made by the last agent is reported with fixedUnreviewed true.",
+    "2": "One node: one implementer, then up to 3 critic rounds; each round with findings gets a refuting verifier and a fixer.",
+    "3": "As tier 2, with up to 5 critic rounds unless maxRounds is set."
+  },
+  "maxAgents": { "1": 3 },
+  "effects": { "writes": "worktree", "pushes": true, "merges": false, "opensPrs": true }
+}

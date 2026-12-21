@@ -1,0 +1,118 @@
+{
+  "name": "fix-round",
+  "source": "workflows/fix-round.js",
+  "description": "Doctrine CI fix round: classify a failing check as flake, infra or real, route a real failure or a merge conflict to one implementer, gate the fix diff with a critic until converged; returns the reviewed commit, never pushes, merges or reruns.",
+  "tiers": [1, 2, 3],
+  "phases": ["Classify", "Fix", "Review"],
+  "roles": {
+    "debugger": { "profile": "doctrine:debugger", "phases": ["Classify"] },
+    "critic": { "profile": "doctrine:critic", "phases": ["Classify", "Review"] },
+    "implementer": { "profile": "doctrine:implementer", "phases": ["Fix"] }
+  },
+  "args": {
+    "type": "object",
+    "properties": {
+      "repo": { "type": "string" },
+      "worktree": { "type": "string" },
+      "branch": { "type": "string" },
+      "pr": { "type": "string" },
+      "kind": { "type": "string" },
+      "check": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "os": { "type": "string" },
+          "log": { "type": "string" },
+          "logPath": { "type": "string" },
+          "url": { "type": "string" }
+        }
+      },
+      "base": { "type": "string" },
+      "head": { "type": "string" },
+      "register": { "type": "string" },
+      "known": { "type": "boolean" },
+      "securityBoundary": { "type": "boolean" },
+      "prior": { "type": "array", "items": { "type": "string" } },
+      "noBuilds": { "type": "boolean" },
+      "ceiling": { "type": "string" },
+      "tier": { "type": "number" },
+      "checks": { "type": "array", "items": { "type": "object" } },
+      "worktreeHead": { "type": "string" },
+      "preflight": { "type": "array", "items": { "type": "string" } },
+      "slotAssignment": { "type": "object" },
+      "maxRounds": { "type": "number" }
+    },
+    "required": ["repo", "branch", "check", "head"]
+  },
+  "returns": {
+    "type": "object",
+    "properties": {
+      "kind": { "type": "string", "enum": ["ci", "conflict"] },
+      "class": { "type": ["string", "null"] },
+      "status": { "type": "string", "enum": ["fixed", "unverified", "skipped-stale", "rerun-recommended", "unconverged", "failed"] },
+      "commit": { "type": ["string", "null"] },
+      "head": { "type": ["string", "null"] },
+      "worktree": { "type": ["string", "null"] },
+      "rounds": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "round": { "type": "integer" },
+            "confirmed": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": { "type": "string" },
+                  "severity": { "type": "string" },
+                  "title": { "type": "string" },
+                  "location": { "type": "string" },
+                  "fix": { "type": "string" }
+                },
+                "required": ["id", "severity", "title", "location", "fix"]
+              }
+            }
+          },
+          "required": ["round", "confirmed"]
+        }
+      },
+      "open": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "id": { "type": "string" },
+            "severity": { "type": "string" },
+            "title": { "type": "string" },
+            "location": { "type": "string" },
+            "evidence": { "type": "string" },
+            "fix": { "type": "string" }
+          },
+          "required": ["id", "severity", "title", "location", "fix"]
+        }
+      },
+      "rerun": { "type": "array", "items": { "type": "string" } },
+      "ciMustCover": { "type": "array", "items": { "type": "string" } },
+      "registerEntry": {
+        "type": ["object", "null"],
+        "properties": {
+          "signature": { "type": "string" },
+          "cause": { "type": "string" },
+          "check": { "type": "string" },
+          "os": { "type": ["string", "null"] }
+        },
+        "required": ["signature", "cause", "check"]
+      },
+      "pushed": { "type": "boolean" }
+    },
+    "required": ["kind", "class", "status", "commit", "head", "worktree", "rounds", "open", "rerun", "registerEntry", "ciMustCover", "pushed"]
+  },
+  "tierRules": {
+    "1": "One debugger classifies the check, one implementer fixes it and one critic reviews the fix, in one round with no refuting critic: 3 agents for one unit.",
+    "2": "As tier 1 with up to three fix and review rounds, and a flake or infra call checked by a refuting critic.",
+    "3": "As tier 2 with up to five fix and review rounds."
+  },
+  "maxAgents": { "1": 3 },
+  "effects": { "writes": "worktree", "pushes": false, "merges": false, "opensPrs": false }
+}

@@ -1,0 +1,113 @@
+{
+  "args": {
+    "id": "EX-NODE/1",
+    "brief": "Add a worked example of the trace harness to the example module.",
+    "acceptance": ["the example check passes", "the example module has no unused export"],
+    "branch": "node/example-1",
+    "base": "origin/main",
+    "checks": ["the example focused check"],
+    "noBuilds": true
+  },
+  "agents": {
+    "implement:EX-NODE/1": {
+      "worktree": "/example/worktrees/example-1",
+      "branch": "node/example-1",
+      "commit": "aaaaaaa",
+      "pr": "https://example.invalid/pull/1",
+      "summary": "Adds the example module and its check.",
+      "acceptance": [
+        { "check": "the example check passes", "pass": true },
+        { "check": "the example module has no unused export", "pass": true }
+      ]
+    },
+    "critic:EX-NODE/1:r1": {
+      "findings": [
+        {
+          "id": "R1-1",
+          "severity": "medium",
+          "title": "The example check does not assert the output",
+          "location": "example/check.mjs:12",
+          "evidence": "The check only asserts that the call does not throw.",
+          "fix": "Assert the returned value equals the expected string."
+        }
+      ]
+    },
+    "verify:EX-NODE/1:r1": {
+      "verdicts": [{ "id": "R1-1", "real": true, "reason": "The assertion is missing at the cited line." }]
+    },
+    "fix:EX-NODE/1:r1": {
+      "worktree": "/example/worktrees/example-1",
+      "branch": "node/example-1",
+      "commit": "bbbbbbb",
+      "pr": "https://example.invalid/pull/1",
+      "summary": "Asserts the returned value.",
+      "acceptance": [
+        { "check": "the example check passes", "pass": true },
+        { "check": "the example module has no unused export", "pass": true }
+      ]
+    },
+    "critic:EX-NODE/1:r2": {
+      "findings": [
+        {
+          "id": "R2-1",
+          "severity": "low",
+          "title": "The fix leaves the example comment stale",
+          "location": "example/check.mjs:3",
+          "evidence": "The comment still describes the old return value.",
+          "fix": "Update the comment to match the assertion."
+        }
+      ]
+    },
+    "verify:EX-NODE/1:r2": {
+      "verdicts": [{ "id": "R2-1", "real": true, "reason": "The comment is stale at the cited line." }]
+    },
+    "fix:EX-NODE/1:r2": {
+      "worktree": "/example/worktrees/example-1",
+      "branch": "node/example-1",
+      "commit": "ccccccc",
+      "pr": "https://example.invalid/pull/1",
+      "summary": "Updates the comment.",
+      "acceptance": [
+        { "check": "the example check passes", "pass": true },
+        { "check": "the example module has no unused export", "pass": true }
+      ]
+    },
+    "critic:EX-NODE/1:r3": {
+      "findings": [
+        {
+          "id": "R3-1",
+          "severity": "medium",
+          "title": "The example module exports a helper nothing imports",
+          "location": "example/module.mjs:20",
+          "evidence": "The helper is exported but has no importer.",
+          "fix": "Remove the export or keep it internal."
+        }
+      ]
+    },
+    "verify:EX-NODE/1:r3": {
+      "verdicts": [{ "id": "R3-1", "real": true, "reason": "The export is unused at the cited line." }]
+    },
+    "fix:EX-NODE/1:r3": {
+      "worktree": "/example/worktrees/example-1",
+      "branch": "node/example-1",
+      "commit": "ddddddd",
+      "pr": "https://example.invalid/pull/1",
+      "summary": "Makes the helper internal.",
+      "acceptance": [
+        { "check": "the example check passes", "pass": true },
+        { "check": "the example module has no unused export", "pass": true }
+      ]
+    },
+    "critic:EX-NODE/1:r4": {
+      "findings": []
+    }
+  },
+  "workflows": {},
+  "failures": {
+    "implementer-failed": {
+      "tier": 2,
+      "agents": { "implement:EX-NODE/1": null },
+      "expect": { "labels": ["implement:EX-NODE/1"], "return": { "id": "EX-NODE/1", "status": "failed", "branch": "node/example-1", "commit": null, "rounds": [], "open": [], "pushed": false } }
+    }
+  }
+}

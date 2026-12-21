@@ -1,0 +1,31 @@
+{
+  "1": [
+    {"phase":"Implement","label":"implement:EX-NODE/1","profile":"doctrine:implementer","tier":1,"isolation":"worktree","schema":"40f4a101453d","promptHash":"f6c476bd93ccf7ff"},
+    {"phase":"Review","label":"critic:EX-NODE/1:r1","profile":"doctrine:critic","tier":1,"isolation":null,"schema":"a8432dfbf865","promptHash":"8eca70d75afd44c4"},
+    {"phase":"Fix","label":"fix:EX-NODE/1:r1","profile":"doctrine:implementer","tier":1,"isolation":null,"schema":"40f4a101453d","promptHash":"6e38867fd6831865"}
+  ],
+  "2": [
+    {"phase":"Implement","label":"implement:EX-NODE/1","profile":"doctrine:implementer","tier":2,"isolation":"worktree","schema":"40f4a101453d","promptHash":"f6c476bd93ccf7ff"},
+    {"phase":"Review","label":"critic:EX-NODE/1:r1","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"a8432dfbf865","promptHash":"8eca70d75afd44c4"},
+    {"phase":"Review","label":"verify:EX-NODE/1:r1","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"04df0de187d9","promptHash":"fd3dc682712bbc51"},
+    {"phase":"Fix","label":"fix:EX-NODE/1:r1","profile":"doctrine:implementer","tier":2,"isolation":null,"schema":"40f4a101453d","promptHash":"6e38867fd6831865"},
+    {"phase":"Review","label":"critic:EX-NODE/1:r2","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"a8432dfbf865","promptHash":"89a8d35f1655285d"},
+    {"phase":"Review","label":"verify:EX-NODE/1:r2","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"04df0de187d9","promptHash":"c3657812466b98d0"},
+    {"phase":"Fix","label":"fix:EX-NODE/1:r2","profile":"doctrine:implementer","tier":2,"isolation":null,"schema":"40f4a101453d","promptHash":"43ec36e9b1aa5252"},
+    {"phase":"Review","label":"critic:EX-NODE/1:r3","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"a8432dfbf865","promptHash":"f2dc7d63c1c74d60"},
+    {"phase":"Review","label":"verify:EX-NODE/1:r3","profile":"doctrine:critic","tier":2,"isolation":null,"schema":"04df0de187d9","promptHash":"c05f885f333c0a89"}
+  ],
+  "3": [
+    {"phase":"Implement","label":"implement:EX-NODE/1","profile":"doctrine:implementer","tier":3,"isolation":"worktree","schema":"40f4a101453d","promptHash":"f6c476bd93ccf7ff"},
+    {"phase":"Review","label":"critic:EX-NODE/1:r1","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"a8432dfbf865","promptHash":"8eca70d75afd44c4"},
+    {"phase":"Review","label":"verify:EX-NODE/1:r1","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"04df0de187d9","promptHash":"fd3dc682712bbc51"},
+    {"phase":"Fix","label":"fix:EX-NODE/1:r1","profile":"doctrine:implementer","tier":3,"isolation":null,"schema":"40f4a101453d","promptHash":"6e38867fd6831865"},
+    {"phase":"Review","label":"critic:EX-NODE/1:r2","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"a8432dfbf865","promptHash":"89a8d35f1655285d"},
+    {"phase":"Review","label":"verify:EX-NODE/1:r2","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"04df0de187d9","promptHash":"c3657812466b98d0"},
+    {"phase":"Fix","label":"fix:EX-NODE/1:r2","profile":"doctrine:implementer","tier":3,"isolation":null,"schema":"40f4a101453d","promptHash":"43ec36e9b1aa5252"},
+    {"phase":"Review","label":"critic:EX-NODE/1:r3","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"a8432dfbf865","promptHash":"f2dc7d63c1c74d60"},
+    {"phase":"Review","label":"verify:EX-NODE/1:r3","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"04df0de187d9","promptHash":"c05f885f333c0a89"},
+    {"phase":"Fix","label":"fix:EX-NODE/1:r3","profile":"doctrine:implementer","tier":3,"isolation":null,"schema":"40f4a101453d","promptHash":"88685bb619524e02"},
+    {"phase":"Review","label":"critic:EX-NODE/1:r4","profile":"doctrine:critic","tier":3,"isolation":null,"schema":"a8432dfbf865","promptHash":"42ee85cc227ca080"}
+  ]
+}

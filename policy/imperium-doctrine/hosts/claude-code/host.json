@@ -1,0 +1,100 @@
+{
+  "id": "claude-code",
+  "name": "Claude Code",
+  "doc": "hosts/claude-code.md",
+  "lane": "claude",
+  "status": "verified live",
+  "entry": {
+    "file": "CLAUDE.md",
+    "mode": "plugin"
+  },
+  "laneLabel": "Claude",
+  "tokens": [
+    {
+      "text": "subagent_type"
+    },
+    {
+      "text": "SendMessage"
+    },
+    {
+      "text": "SubagentHandback"
+    },
+    {
+      "text": "TaskStop"
+    },
+    {
+      "text": "mcp__"
+    },
+    {
+      "text": "hardware_lock"
+    },
+    {
+      "text": "/hwlock"
+    },
+    {
+      "text": "Skill tool",
+      "ignoreCase": true
+    },
+    {
+      "text": "plugin hook",
+      "ignoreCase": true
+    },
+    {
+      "text": "${CLAUDE_PLUGIN_ROOT}"
+    },
+    {
+      "text": "spawn_agent"
+    },
+    {
+      "text": "context_load"
+    },
+    {
+      "text": "respond_permission"
+    },
+    {
+      "text": "wait_for_turn"
+    }
+  ],
+  "skills": {
+    "roots": [
+      "skills"
+    ],
+    "status": "verified live"
+  },
+  "agents": {
+    "format": "markdown-frontmatter",
+    "dir": "agents",
+    "status": "verified live"
+  },
+  "hooks": {
+    "mode": "native",
+    "status": "verified live"
+  },
+  "guards": {
+    "git-guard": "hook",
+    "leaf-guard": "hook",
+    "result-gate": "hook",
+    "intake-gate": "hook",
+    "skill-guard": "hook",
+    "output-trim": "hook",
+    "prompt-reminder": "hook",
+    "lesson-capture": "hook"
+  },
+  "package": {
+    "manifest": ".claude-plugin/plugin.json",
+    "include": [],
+    "exclude": [],
+    "installerPlaced": []
+  },
+  "tiers": {
+    "mode": "claude-map",
+    "map": {
+      "economy": "haiku",
+      "specialist": "sonnet",
+      "frontier": "opus"
+    }
+  },
+  "persona": {
+    "optIn": false
+  }
+}
