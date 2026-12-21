@@ -9,9 +9,10 @@ export const OPEN_AFTER_DROP_MS = 400;
 /** Whether a double-click at `now` may open: not within `OPEN_AFTER_DROP_MS` of a drag's drop (`droppedAt`, 0 when none). */
 export const mayOpen = (droppedAt: number, now: number): boolean => droppedAt === 0 || now - droppedAt >= OPEN_AFTER_DROP_MS;
 
-/** Whether a key press opens the pet: plain Enter or shift-Enter, not a held key repeating (arrow keys move the pet; space pats it). */
-export const opensOnKey = (e: { key: string; altKey: boolean; ctrlKey: boolean; metaKey: boolean; repeat?: boolean }): boolean =>
-  e.key === "Enter" && !e.repeat && !e.altKey && !e.ctrlKey && !e.metaKey;
+/** What Enter does on a pet: "open" for a plain or shift press, "hold" for a held key repeating (nothing, but the
+ *  browser's click, a pat, must still be cancelled), null for every other key (arrows move the pet; space pats it). */
+export const enterKey = (e: { key: string; altKey: boolean; ctrlKey: boolean; metaKey: boolean; repeat?: boolean }): "open" | "hold" | null =>
+  e.key !== "Enter" || e.altKey || e.ctrlKey || e.metaKey ? null : e.repeat ? "hold" : "open";
 
 /** The slice of the mod context opening needs. */
 export type Selector = { sessions: { select(sessionId: string): Promise<boolean> } };

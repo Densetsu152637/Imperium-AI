@@ -7,7 +7,7 @@ import type { SessionSnapshot } from "@imperium/mod-sdk";
 
 import { Nursery } from "../src/nursery.ts";
 import type { Deps } from "../src/nursery.ts";
-import { OPEN_AFTER_DROP_MS, mayOpen, openSession, opensOnKey } from "../src/open.ts";
+import { OPEN_AFTER_DROP_MS, mayOpen, openSession, enterKey } from "../src/open.ts";
 import { allDrawn } from "../src/pet.ts";
 import { expect } from "./expect.ts";
 
@@ -66,11 +66,11 @@ test("a double-click right after a drop is the end of the drag, not an open", ()
 
 test("Enter opens; arrows, space and modified Enter do not", () => {
   const key = (k: string, mods: object = {}) => ({ key: k, altKey: false, ctrlKey: false, metaKey: false, ...mods });
-  expect(opensOnKey(key("Enter"))).toBe(true);
-  expect(opensOnKey(key("Enter", { ctrlKey: true }))).toBe(false);
-  expect(opensOnKey(key("ArrowLeft"))).toBe(false);
-  expect(opensOnKey(key(" "))).toBe(false);
-  expect(opensOnKey(key("Enter", { repeat: true }))).toBe(false);
+  expect(enterKey(key("Enter"))).toBe("open");
+  expect(enterKey(key("Enter", { ctrlKey: true }))).toBe(null);
+  expect(enterKey(key("ArrowLeft"))).toBe(null);
+  expect(enterKey(key(" "))).toBe(null);
+  expect(enterKey(key("Enter", { repeat: true }))).toBe("hold");
 });
 
 test("openSession asks the app to select the linked session and reports the answer", async () => {

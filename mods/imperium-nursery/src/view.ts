@@ -8,7 +8,7 @@ import type { Entry, Kind, Nursery } from "./nursery.ts";
 import { resolveAnimation } from "./pet.ts";
 import { follow, grab, inRoom, nudge } from "./drag.ts";
 import type { Drag } from "./drag.ts";
-import { mayOpen, opensOnKey } from "./open.ts";
+import { enterKey, mayOpen } from "./open.ts";
 import { angleTo } from "./play.ts";
 import { busyOf, busySubs } from "./route.ts";
 import { fitSize, frameAt } from "./render.ts";
@@ -307,10 +307,12 @@ export class Room {
     hit.addEventListener("keydown", (e) => {
       const cell = this.cells.get(key);
       if (!cell?.placed || e.altKey || e.ctrlKey || e.metaKey) return;
-      if (opensOnKey(e) && this.opts.onOpen) {
-        // Enter would also click the button (a pat); here it opens instead.
+      const enter = enterKey(e);
+      if (enter && this.opts.onOpen) {
+        // Enter would also click the button (a pat), on every repeat too; here it opens once instead.
         e.preventDefault();
-        return this.opts.onOpen(key);
+        if (enter === "open") this.opts.onOpen(key);
+        return;
       }
       const feet = nudge(e.key, cell.r, this.bounds(), e.shiftKey);
       if (!feet) return;
