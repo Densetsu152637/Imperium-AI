@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { API_SECTION, APP_SECTIONS, BUDGETS_SECTION, CONFIG_SECTIONS, PERMISSIONS_SECTION, SECTION_ICONS, SETTINGS_SECTIONS, TAIL_SECTIONS, paneEntries, paneOf, searchEntries } from "../src/settings/sections.ts";
+import { API_SECTION, APP_SECTIONS, BUDGETS_SECTION, CONFIG_SECTIONS, HIDDEN_KEYS, PERMISSIONS_SECTION, SECTION_ICONS, SETTINGS_SECTIONS, TAIL_SECTIONS, paneEntries, paneOf, searchEntries } from "../src/settings/sections.ts";
 
 const root = fileURLToPath(new URL("../../..", import.meta.url));
 
@@ -38,7 +38,7 @@ test("the registry fixture is the whole table", () => {
 test("every registry key shows in exactly one pane the sidebar has, and search finds it", () => {
   const entries = registry();
   for (const entry of entries) {
-    if (entry.key === "sessions.worktree_dir") continue;
+    if (HIDDEN_KEYS.has(entry.key)) continue;
     const pane = paneOf(entry);
     assert.ok(pane, `${entry.key} reaches no pane`);
     assert.ok(SIDEBAR.has(pane), `${entry.key} maps to ${pane}, which the sidebar does not have`);

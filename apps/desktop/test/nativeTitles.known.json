@@ -187,12 +187,8 @@
     "count": 1,
     "stage": "UIX/6"
   },
-  "apps/desktop/src/settings/ConfigRow.tsx": {
-    "count": 1,
-    "stage": "UIX/6"
-  },
   "apps/desktop/src/settings/FieldRow.tsx": {
-    "count": 2,
+    "count": 1,
     "stage": "UIX/6"
   },
   "apps/desktop/src/settings/PersonalityRow.tsx": {

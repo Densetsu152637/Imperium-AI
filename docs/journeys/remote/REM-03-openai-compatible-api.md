@@ -12,7 +12,7 @@ Steps
 | 2 | Turn on | Switch on | Rows appear: "Base URL" (code, with "Copy"), "API key" (button "Show token", button "Rotate"); a port is chosen for you from 11500 up and kept |
 | 3 | Copy and show | "Copy" -> "Copied"; "Show token" | Token shown in code with "Copy" and "Hide"; the clipboard holds it |
 | 4 | Prove it | `curl <base>/models -H "Authorization: Bearer <token>"` | JSON list includes the local model ids |
-| 5 | Change port | Field "API port" (1-65535), "Apply" | The API restarts on the new port; "Base URL" updates |
+| 5 | Change port | Field "API port" (1-65535), "Apply" | The API restarts on the new port; "Base URL" updates. A port (or address) typed and not applied counts as an unsaved draft: "API" shows "Unsaved" in the sidebar and closing Settings asks "Save changes?" (Save and close applies it) |
 | 6 | Hosted models | Section "Hosted models": switch "Serve <name>" | Off by default with the warning text about spending your keys; turning on exposes it |
 | 7 | Rotate | "Rotate" -> dialog "Rotate the API token?" ("Tools using the old token stop working until you give them the new one.") -> "Rotate token" | New token; the old one fails |
 | 8 | Allow network | Switch "Allow other computers" on | Row "Address" appears with field "API address" and Apply (e.g. 0.0.0.0); text warns it is plain HTTP and risky |
@@ -55,3 +55,4 @@ Variants
 What changed
 
 - 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked. Gap G-4 recorded (no UI for `max_concurrent`).
+- 2026-12-20 UX-REWORK/settings-1: step 5: an unapplied port or address is guarded like the other Settings drafts (S-06).
