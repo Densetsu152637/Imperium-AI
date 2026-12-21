@@ -423,6 +423,26 @@ git mv crates/imperium-limits/src/lib.rs docs/old-limits.md
 git commit -qm "move a security path"
 expect "moving a security path still requires full CI" true "$(train_output security "$before" release/0.2.545 node false)"
 
+for path in \
+  crates/imperium-policy/src/floor.rs crates/imperium-engine/src/agent/auto.rs \
+  crates/imperium-engine/src/ratio/gate.rs crates/imperium-engine/src/ratio/approvals.rs \
+  crates/imperium-core/src/rpc.rs crates/imperium-core/src/rpc/access.rs crates/imperium-core/src/server.rs \
+  crates/imperium-config/src/permissions.rs crates/imperium-config/src/secrets_file.rs \
+  crates/imperium-mcp/src/oauth/token.rs crates/imperium-extensions/src/hooks/run.rs \
+  crates/imperium-sandbox/src/new.rs crates/imperium-cli/src/commands/permissions.rs \
+  crates/imperium-api/src/permissions.rs crates/imperium-cloud-client/src/oauth.rs \
+  crates/imperium-phone-link/src/pairing.rs crates/imperium-web/src/browser/proxy/route.rs \
+  crates/imperium-new/src/lib.rs harnesses/emperor/guard.ratio scripts/limited.sh \
+  sidecars/cas/src/imperium_cas/guard.py deploy/server/entrypoint.sh runtimes/monty.env \
+  packages/client/src/transport.ts apps/desktop/src-tauri/src/mod_frames.rs \
+  apps/desktop/src/mods/ModFrame.tsx apps/desktop/src/settings/PermissionsSection.tsx \
+  apps/desktop/src/panels/ApprovalsPanel.tsx packs/lookup.lock packages/ui/src/components/ApprovalCard.tsx; do
+  change "$path" sensitive
+  expect "$path requires security checks" true "$(train_output security "$before" release/0.2.545 node false)"
+done
+change crates/imperium-pets/src/lib.rs ordinary
+expect "an ordinary crate edit stays light" true "$(train_output light "$before" release/0.2.545 node false)"
+
 train_base="$(git rev-parse HEAD)"
 printf '\nMerge train fixture.\n' >> docs/notes.md
 git commit -qam "merge train docs only"
