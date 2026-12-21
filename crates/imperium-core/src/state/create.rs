@@ -1035,7 +1035,8 @@ impl DaemonState {
                             // refused.
                             Err(error) if named.is_none() => {
                                 notices.push(format!(
-                                    "The default mode for this run is code, but its harness                                      {spec} cannot run, so it runs in chat mode: {error}"
+                                    "The default mode for this run is code, but its harness \
+                                     {spec} cannot run, so it runs in chat mode: {error}"
                                 ));
                                 None
                             }

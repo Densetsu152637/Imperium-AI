@@ -80,4 +80,3 @@ release_on_idle?: boolean,
  * agree. Added in 0.117.
  */
 mode?: SessionMode, };
-

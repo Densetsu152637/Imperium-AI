@@ -8,6 +8,7 @@ import { useEffect, useId, useState } from "react";
 import type { LocalModelRow, ModelRow, RuntimeInfo, SessionControlResult } from "@imperium/protocol";
 
 import { IconButton } from "../components/IconButton";
+import { Tooltip } from "../components/Tooltip";
 import { Select, type SelectOption } from "../components/Select";
 import { modelOptions } from "../models/modelOptions";
 import { effortHint, effortToSend } from "../sessions/effort";
@@ -232,8 +233,8 @@ export function SessionModeSelect({
       .catch((reason: unknown) => setError(message(reason)))
       .finally(() => setPending(null));
   };
-  return (
-    <span className={`session-mode-select${locked ? " unavailable" : ""}`} title={locked ?? undefined}>
+  const box = (
+    <span className={`session-mode-select${locked ? " unavailable" : ""}`}>
       <Select
         aria-label="Session mode"
         className="session-mode-select-button"
@@ -250,12 +251,13 @@ export function SessionModeSelect({
         </span>
       )}
       {error && (
-        <span className="model-status error" role="alert" title={error}>
+        <span className="model-status error" role="alert">
           {error}
         </span>
       )}
     </span>
   );
+  return locked ? <Tooltip text={locked} describe={false}>{box}</Tooltip> : box;
 }
 
 /** A permission mode, as `session.control` `set_permission_mode` takes it. */
