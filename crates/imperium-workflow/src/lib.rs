@@ -70,7 +70,7 @@ const MIN_TRIGGER_WORDS: usize = 2;
 
 impl LoadManifest {
     /// Keeps the required items within `budget` tokens, in the order they are listed (project
-    /// instructions, entry index, role files, then matches for the task). The first item that
+    /// instructions, entry indexes and host entries, role files, then matches for the task). The first item that
     /// would pass the budget, and every one after it, becomes a suggestion, so a session on a
     /// small model is never made to load more than fits and a tool call is never refused for
     /// context that cannot fit.
@@ -338,7 +338,12 @@ impl ContextIndex {
             );
         }
         for pack in &self.packs {
-            self.push_pack_files(&mut manifest, pack, role);
+            self.push_pack_entries(&mut manifest, pack);
+        }
+        for pack in &self.packs {
+            self.push_pack_role(&mut manifest, pack, role);
+        }
+        for pack in &self.packs {
             self.push_candidates(&mut manifest, pack, role, &wanted);
         }
         manifest.documentation = docs::pointers(&self.docs, request, &wanted, MAX_POINTERS);
@@ -376,24 +381,24 @@ impl ContextIndex {
         });
     }
 
-    /// Adds what `pack` always serves a `role`: its entry index, the CLAUDE.md beside it, and
-    /// the files of the role.
-    fn push_pack_files(&self, manifest: &mut LoadManifest, pack: &Pack, role: &str) {
+    fn push_pack_entries(&self, manifest: &mut LoadManifest, pack: &Pack) {
         self.push_item(
             manifest,
             format!("{}:{}", pack.name, pack.entry),
             "entry index".into(),
             true,
         );
-        // A pack that also ships a CLAUDE.md (usually importing the entry) serves it too.
-        if pack.entry != "CLAUDE.md" && pack.root.join("CLAUDE.md").is_file() {
+        if let Some(host) = &pack.host_entry {
             self.push_item(
                 manifest,
-                format!("{}:CLAUDE.md", pack.name),
-                "entry file".into(),
+                format!("{}:{host}", pack.name),
+                "host entry".into(),
                 true,
             );
         }
+    }
+
+    fn push_pack_role(&self, manifest: &mut LoadManifest, pack: &Pack, role: &str) {
         // A role the pack has no files for, other than the root, is a dispatched agent with
         // a profile (such as `critic`): it gets the leaf's files.
         let files = match pack.roles.get(role) {
@@ -542,7 +547,11 @@ impl ContextIndex {
                 return Err(LoadError::RootOnly(reference.into(), why));
             }
         }
-        if anchor.is_empty() && (entry == Some(path) || PROJECT_INSTRUCTIONS.contains(&path)) {
+        if anchor.is_empty()
+            && (entry == Some(path)
+                || pack.and_then(|pack| pack.host_entry.as_deref()) == Some(path)
+                || PROJECT_INSTRUCTIONS.contains(&path))
+        {
             // What the entry served already is not imported again by the file after it.
             let served = [entry.unwrap_or("AGENTS.md"), "AGENTS.md"]
                 .into_iter()

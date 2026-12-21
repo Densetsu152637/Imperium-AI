@@ -77,6 +77,8 @@ pub struct Pack {
     pub root: PathBuf,
     /// The entry index, always loaded.
     pub entry: String,
+    /// The Imperium host entry, when the pack specifies one or ships the legacy companion.
+    pub host_entry: Option<String>,
     /// Files every agent in a role must load.
     pub roles: BTreeMap<String, Vec<String>>,
     /// The files and sections the index offers beyond what each role must load.
@@ -109,6 +111,12 @@ struct Manifest {
     roles: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     skills_prefix: Option<String>,
+    hosts: Option<Hosts>,
+}
+
+#[derive(Deserialize)]
+struct Hosts {
+    imperium: Option<String>,
 }
 
 /// Why a folder is not a loadable pack.
@@ -186,10 +194,16 @@ impl Pack {
         let index = tree
             .read(&entry)
             .ok_or_else(|| PackError::NoEntry(root.display().to_string(), entry.clone()))?;
+        let host_entry = match manifest.hosts {
+            Some(hosts) => hosts.imperium,
+            None => tree.is_file("CLAUDE.md").then(|| "CLAUDE.md".into()),
+        }
+        .filter(|host| host != &entry);
         let mut pack = Pack {
             name: manifest.name.unwrap_or(default_name),
             root: root.to_path_buf(),
             entry: entry.clone(),
+            host_entry,
             roles: manifest.roles,
             candidates: Vec::new(),
             trusted: false,

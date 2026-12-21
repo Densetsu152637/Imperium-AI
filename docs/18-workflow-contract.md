@@ -138,6 +138,20 @@ behavior or incidents: Debugging" → intent `debugging`). Anchored links (`path
 only that section. Headings become sections. `imperium workflow inspect` shows the triggers it
 inferred so authors can confirm or add front matter.
 
+### IWC 1.2 host entries
+
+A pack may declare an Imperium-specific companion to its entry index.
+
+```toml
+iwc = "1.2"
+
+[hosts]
+imperium = "IMPERIUM.md"
+```
+
+A present `[hosts]` table with no `imperium` key omits the companion. Packs without
+`[hosts]` retain the `CLAUDE.md` convention.
+
 ### IWC 1.1: the Imperium Doctrine layout
 
 **Implemented (`imperium-workflow`).** IWC 1.1 adds, without changing anything 1.0 reads, the
@@ -403,8 +417,9 @@ files, skill files, and named agent definitions. Imperium renders them as `<pack
 a path in a published skill, `skill:<name>[/<file>]`. Section anchors carry through. Relative
 links that leave the pack retain their target and carry a note.
 
-For a pack, the entry index (`entry`, `AGENTS.md` by default) and a `CLAUDE.md` beside it are
-both required manifest items (`<pack>:CLAUDE.md`, "entry file"), and `context_load` returns each
+For a pack, the manifest lists the entry index and any Imperium host entry as required
+items. It lists all packs' entries before role files and task matches, so a context
+budget cut preserves the startup instructions first. `context_load` serves each entry
 with its imports.
 
 ### Audit

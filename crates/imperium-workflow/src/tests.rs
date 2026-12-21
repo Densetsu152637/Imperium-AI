@@ -802,3 +802,56 @@ fn links_use_the_source_file_for_entries_imports_skills_roles_and_agents() {
         .unwrap();
     assert_eq!(agent, "[Guide](sample:roles/import.md)");
 }
+
+#[test]
+fn an_explicit_host_entry_replaces_the_legacy_companion_and_precedes_role_files() {
+    let project = project();
+    let dir = pack_dir();
+    let root = dir.path();
+    write(root, "CLAUDE.md", "legacy instructions");
+    write(root, "IMPERIUM.md", "@AGENTS.md\n@adapter.md\nhost");
+    write(root, "adapter.md", "host adapter");
+    for (hosts, expected) in [
+        ("[hosts]\nimperium = 'IMPERIUM.md'\n", Some("IMPERIUM.md")),
+        ("[hosts]\nclaude = 'CLAUDE.md'\n", None),
+        ("[hosts]\n", None),
+        ("", Some("CLAUDE.md")),
+    ] {
+        write(
+            root,
+            "imperium-workflow.toml",
+            &format!("iwc = '1.2'\nname = 'hosted'\n{hosts}"),
+        );
+        let index = ContextIndex::new(vec![Pack::load(root).unwrap()], project.path());
+        let mut manifest = index.resolve("leaf", "");
+        let expected = expected.map(|file| format!("hosted:{file}"));
+        let refs: Vec<_> = manifest.required().collect();
+        let mut pack_refs = refs
+            .into_iter()
+            .filter(|reference| reference.starts_with("hosted:"));
+        assert_eq!(pack_refs.next(), Some("hosted:AGENTS.md"));
+        if let Some(host) = expected.as_deref() {
+            assert_eq!(pack_refs.next(), Some(host));
+        }
+        assert_eq!(pack_refs.next(), Some("hosted:workflows/AGENTS.leaf.md"));
+        assert_eq!(pack_refs.next(), None);
+        if expected.as_deref() == Some("hosted:IMPERIUM.md") {
+            let text = index.load_as("leaf", "hosted:IMPERIUM.md").unwrap();
+            assert!(text.contains("host adapter"), "{text}");
+            assert!(!text.contains("# Agent instructions"), "{text}");
+            let floor = manifest
+                .items
+                .iter()
+                .take_while(|item| item.reference != "hosted:workflows/AGENTS.leaf.md")
+                .map(|item| item.tokens)
+                .sum();
+            manifest.fit(floor);
+            assert!(
+                manifest
+                    .required()
+                    .any(|reference| reference == "hosted:IMPERIUM.md")
+            );
+            assert_eq!(manifest.demoted, ["hosted:workflows/AGENTS.leaf.md"]);
+        }
+    }
+}
