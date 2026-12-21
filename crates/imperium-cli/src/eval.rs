@@ -890,7 +890,12 @@ impl Task {
 }
 
 fn workflow_pack_dir(dir: &Path) -> anyhow::Result<String> {
-    let invalid_utf8 = || format!("the workflow pack path {} is not valid UTF-8", dir.display());
+    let invalid_utf8 = || {
+        format!(
+            "the workflow pack path {} is not valid UTF-8",
+            dir.display()
+        )
+    };
     let path = dir.to_str().with_context(invalid_utf8)?;
     if path.is_empty() {
         bail!("the workflow pack path is empty");
@@ -1238,7 +1243,10 @@ mod tests {
     fn relative_workflow_pack_paths_use_the_cli_working_directory() {
         let path = Path::new("workflow-packs").join("local");
         let expected = std::env::current_dir().unwrap().join(&path);
-        assert_eq!(workflow_pack_dir(&path).unwrap(), expected.to_str().unwrap());
+        assert_eq!(
+            workflow_pack_dir(&path).unwrap(),
+            expected.to_str().unwrap()
+        );
     }
 
     #[test]

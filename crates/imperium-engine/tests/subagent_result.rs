@@ -311,7 +311,10 @@ async fn an_explicitly_invalid_reference_ends_settlement() {
             .find(|(role, said)| role == "tool" && said.starts_with("## t1"))
             .expect("the report reached the root");
         assert!(report.contains(", failed)\nINVALID RESULT t1"), "{report}");
-        assert!(!report.contains("unverified, written by the subagent"), "{report}");
+        assert!(
+            !report.contains("unverified, written by the subagent"),
+            "{report}"
+        );
     }
 }
 

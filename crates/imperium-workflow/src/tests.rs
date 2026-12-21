@@ -31,24 +31,40 @@ fn pack_only_uses_the_selected_pack_and_never_reads_project_references() {
         "imperium-workflow.toml",
         "name = 'selected'\nskills_prefix = 'selected'\n",
     );
-    write(&root, "AGENTS.md", "# Selected\n@guide.md\n@../ambient.md\n");
+    write(
+        &root,
+        "AGENTS.md",
+        "# Selected\n@guide.md\n@../ambient.md\n",
+    );
     write(&root, "guide.md", "# Selected guide\n");
     write(&root, "skills/demo/SKILL.md", "# Selected skill\n");
     write(project.path(), "ambient.md", "# Ambient content\n");
-    write(project.path(), ".imperium/policy/extra.md", "# Extra policy\n");
+    write(
+        project.path(),
+        ".imperium/policy/extra.md",
+        "# Extra policy\n",
+    );
 
     let pack = Pack::load_local_checked(&root).unwrap();
     assert!(!pack.trusted);
-    let index = ContextIndex::pack_only(project.path(), pack.trusted())
-        .with_skills(Arc::new(|_, _| panic!("isolated skill used an external loader")));
+    let index =
+        ContextIndex::pack_only(project.path(), pack.trusted()).with_skills(Arc::new(|_, _| {
+            panic!("isolated skill used an external loader")
+        }));
     assert_eq!(index.project_dir(), project.path());
     assert_eq!(index.packs().len(), 1);
     assert!(!index.packs()[0].trusted);
     let manifest = index.resolve("root", "runtime packs");
     assert!(manifest.documentation.is_empty());
-    assert_eq!(manifest.required().collect::<Vec<_>>(), ["selected:AGENTS.md"]);
+    assert_eq!(
+        manifest.required().collect::<Vec<_>>(),
+        ["selected:AGENTS.md"]
+    );
     for reference in ["project:AGENTS.md", "project:ambient.md", "other:AGENTS.md"] {
-        assert!(matches!(index.load(reference), Err(LoadError::UnknownPack(_))));
+        assert!(matches!(
+            index.load(reference),
+            Err(LoadError::UnknownPack(_))
+        ));
     }
     assert!(matches!(
         index.load("selected:../ambient.md"),
@@ -57,7 +73,12 @@ fn pack_only_uses_the_selected_pack_and_never_reads_project_references() {
     let entry = index.load("selected:AGENTS.md").unwrap();
     assert!(entry.contains("Selected guide"));
     assert!(!entry.contains("Ambient content"));
-    assert!(index.load("skill:selected:demo").unwrap().contains("Selected skill"));
+    assert!(
+        index
+            .load("skill:selected:demo")
+            .unwrap()
+            .contains("Selected skill")
+    );
 }
 
 #[test]
@@ -67,15 +88,24 @@ fn checked_pack_rejects_an_escaping_entry_and_an_unreadable_manifest() {
     write(&root, "AGENTS.md", "# Local entry\n");
     write(project.path(), "outside.md", "# Outside entry\n");
     write(&root, "imperium-workflow.toml", "entry = '../outside.md'\n");
-    assert!(matches!(Pack::load_local_checked(&root), Err(PackError::NoEntry(..))));
+    assert!(matches!(
+        Pack::load_local_checked(&root),
+        Err(PackError::NoEntry(..))
+    ));
     assert_eq!(Pack::load(&root).unwrap().entry, "../outside.md");
 
     std::fs::write(root.join("imperium-workflow.toml"), [0xff]).unwrap();
-    assert!(matches!(Pack::load_local_checked(&root), Err(PackError::Manifest(..))));
+    assert!(matches!(
+        Pack::load_local_checked(&root),
+        Err(PackError::Manifest(..))
+    ));
     assert_eq!(Pack::load(&root).unwrap().entry, "AGENTS.md");
 
     write(&root, "imperium-workflow.toml", "entry =");
-    assert!(matches!(Pack::load_local_checked(&root), Err(PackError::Manifest(..))));
+    assert!(matches!(
+        Pack::load_local_checked(&root),
+        Err(PackError::Manifest(..))
+    ));
 }
 
 #[cfg(unix)]
@@ -85,17 +115,29 @@ fn checked_pack_excludes_linked_content_and_rejects_linked_agents() {
 
     let project = project();
     let root = project.path().join("selected");
-    write(&root, "AGENTS.md", "# Local entry\n- [External guide](guide.md)\n");
+    write(
+        &root,
+        "AGENTS.md",
+        "# Local entry\n- [External guide](guide.md)\n",
+    );
     write(&root, "skills/local/SKILL.md", "# Local skill\n");
     write(project.path(), "outside.md", "# Outside guide\n");
-    write(project.path(), "outside-skills/SKILL.md", "# Outside skill\n");
+    write(
+        project.path(),
+        "outside-skills/SKILL.md",
+        "# Outside skill\n",
+    );
     symlink(project.path().join("outside.md"), root.join("guide.md")).unwrap();
     symlink(
         project.path().join("outside-skills"),
         root.join("skills/outside"),
     )
     .unwrap();
-    symlink(project.path().join("outside.md"), root.join("skills/local/extra.md")).unwrap();
+    symlink(
+        project.path().join("outside.md"),
+        root.join("skills/local/extra.md"),
+    )
+    .unwrap();
 
     let pack = Pack::load_local_checked(&root).unwrap();
     assert!(pack.candidates.is_empty());
@@ -103,15 +145,31 @@ fn checked_pack_excludes_linked_content_and_rejects_linked_agents() {
     assert!(pack.skills[0].files.is_empty());
 
     let index = ContextIndex::pack_only(project.path(), pack);
-    assert!(matches!(index.load("selected:guide.md"), Err(LoadError::Outside(_))));
-    assert!(matches!(index.load("skill:local/extra.md"), Err(LoadError::Outside(_))));
+    assert!(matches!(
+        index.load("selected:guide.md"),
+        Err(LoadError::Outside(_))
+    ));
+    assert!(matches!(
+        index.load("skill:local/extra.md"),
+        Err(LoadError::Outside(_))
+    ));
 
     symlink(project.path(), root.join("agents")).unwrap();
-    assert!(matches!(Pack::load_local_checked(&root), Err(PackError::Manifest(..))));
+    assert!(matches!(
+        Pack::load_local_checked(&root),
+        Err(PackError::Manifest(..))
+    ));
     std::fs::remove_file(root.join("agents")).unwrap();
     std::fs::create_dir(root.join("agents")).unwrap();
-    symlink(project.path().join("outside.md"), root.join("agents/linked.md")).unwrap();
-    assert!(matches!(Pack::load_local_checked(&root), Err(PackError::Manifest(..))));
+    symlink(
+        project.path().join("outside.md"),
+        root.join("agents/linked.md"),
+    )
+    .unwrap();
+    assert!(matches!(
+        Pack::load_local_checked(&root),
+        Err(PackError::Manifest(..))
+    ));
 }
 
 #[test]

@@ -17,14 +17,18 @@ impl ScopedFolder<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(scoped_error(&agents, error)),
             Ok(metadata) if linked(&metadata) || !metadata.is_dir() => {
-                return Err(scoped_error(&agents, "agents must be an ordinary directory"));
+                return Err(scoped_error(
+                    &agents,
+                    "agents must be an ordinary directory",
+                ));
             }
             Ok(_) => {}
         }
 
         let mut pending = vec![agents];
         while let Some(directory) = pending.pop() {
-            let entries = fs::read_dir(&directory).map_err(|error| scoped_error(&directory, error))?;
+            let entries =
+                fs::read_dir(&directory).map_err(|error| scoped_error(&directory, error))?;
             for entry in entries {
                 let entry = entry.map_err(|error| scoped_error(&directory, error))?;
                 let path = entry.path();

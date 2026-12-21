@@ -37,9 +37,8 @@ fn validate_path(name: &str, path: &str, tree: &dyn Tree) -> Result<String, Stri
     if name.trim().is_empty() {
         return Err("ratio.packages contains an empty package name".into());
     }
-    let invalid = || {
-        format!("ratio.packages entry {name:?} must name a pack-relative .ratio file: {path:?}")
-    };
+    let invalid =
+        || format!("ratio.packages entry {name:?} must name a pack-relative .ratio file: {path:?}");
     if path.contains('#') || path.starts_with('\\') || path.starts_with("${CLAUDE_PLUGIN_ROOT}/") {
         return Err(invalid());
     }
