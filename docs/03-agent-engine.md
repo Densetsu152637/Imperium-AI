@@ -1041,7 +1041,7 @@ count:
 - the same call (tool name and arguments, keys sorted and whitespace ignored) with the same
   result (compared by hash) that many times one right after the other, within the last
   `agents.loop_window` (12) calls;
-- a cycle of 2 to 4 calls, calls and results alike, that came round that many times with
+- a cycle of 2 to 8 calls, calls and results alike, that came round that many times with
   nothing between;
 - the same reply text in that many rounds in a row, none of which brought a result not seen before.
 
@@ -1053,9 +1053,9 @@ value (a timestamp, an elapsed time) is a new result each time, so such a loop i
 naming what repeated and telling it to change approach or finish, and shows the user a `notice`
 event. The counting starts again, and a second detection in the same turn ends it, unless
 `agents.loop_window` calls that did not repeat came in between (then the next is a first
-detection again): `turn_failed`
+detection again; only calls not seen lately count toward that, so a cycle that goes on after the warning is stopped): `turn_failed`
 with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
-attention and `wait_for_turn` reports it. Evaluation runs do not use the guard. The protocol has
+attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Evaluation runs do not use the guard. The protocol has
 no new field or value.
 
 ## Context management

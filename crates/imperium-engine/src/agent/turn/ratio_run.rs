@@ -77,21 +77,38 @@ impl Agent {
         // The program's tool calls come back here and run through this agent's own path,
         // between the harness's steps.
         let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let side = self.ratio_side(
+        let (turn_cancel, forward) = turn_token(&cancel);
+        let watch = Arc::new(RatioLoopWatch::new(
+            self.shared.loop_guard,
+            turn_cancel.clone(),
+        ));
+        let mut side = self.ratio_side(
             harness,
             sub,
             &text,
             &model,
-            &cancel,
+            &turn_cancel,
             index,
             calls,
             preamble.clone(),
         );
+        side.safe_points = Some(Arc::clone(&watch) as Arc<dyn crate::ratio::SafePoints>);
         let (turn, usage) = self
-            .drive_ratio(harness, side, &text, index, &mut jobs)
+            .drive_ratio(harness, side, &text, index, &mut jobs, &watch)
             .await;
+        forward.abort();
+        // A turn the loop guard ended says so, and was not cancelled by anyone.
+        let stopped = watch.stopped();
         let cancelled = cancel.is_cancelled();
-        self.settle_ratio(harness, sub, preamble.message(text), turn, usage, cancelled)
+        self.settle_ratio(
+            harness,
+            sub,
+            preamble.message(text),
+            turn,
+            usage,
+            cancelled,
+            stopped,
+        )
     }
 
     /// The checks before a harness turn runs, each ending it as a failed turn: a cancellation
@@ -242,6 +259,8 @@ impl Agent {
                 self.workspace.clone(),
             ))),
             preamble,
+            // Set by the turn, which owns the loop watch.
+            safe_points: None,
         }
     }
 
@@ -268,6 +287,7 @@ impl Agent {
         text: &str,
         index: usize,
         jobs: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ratio::DispatchJob>,
+        watch: &RatioLoopWatch,
     ) -> (crate::ratio::HarnessTurn, Usage) {
         let turn =
             crate::ratio::run_harness_turn(harness, side, text, i64::try_from(index).unwrap_or(0));
@@ -275,7 +295,7 @@ impl Agent {
         loop {
             tokio::select! {
                 done = &mut turn => break done,
-                Some(job) = jobs.recv() => self.serve_dispatch(job).await,
+                Some(job) = jobs.recv() => self.serve_dispatch(job, watch).await,
             }
         }
     }
@@ -283,6 +303,7 @@ impl Agent {
     /// Takes the harness's finished turn into the conversation and ends the turn: its notices,
     /// the message (`message`, as built for a native turn, with its parts' spans) and the reply
     /// (or the failure), and the labels it left on the conversation.
+    #[allow(clippy::too_many_arguments)]
     fn settle_ratio(
         &mut self,
         harness: &crate::ratio::Harness,
@@ -291,6 +312,7 @@ impl Agent {
         turn: crate::ratio::HarnessTurn,
         usage: Usage,
         cancelled: bool,
+        stopped: Option<String>,
     ) -> TurnOutcome {
         self.cancelled |= cancelled;
         for message in turn.notices {
@@ -346,6 +368,10 @@ impl Agent {
             Err((kind, message)) => {
                 if labelled {
                     self.emit_labelled();
+                }
+                if let Some(message) = stopped {
+                    // Ended by the loop guard, as the native loop ends a looping turn.
+                    return self.fail_unfinished(message, usage);
                 }
                 let message = if cancelled {
                     format!("Cancelled while the harness {} ran.", harness.program.name)
