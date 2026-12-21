@@ -890,19 +890,24 @@ impl Task {
 }
 
 fn workflow_pack_dir(dir: &Path) -> anyhow::Result<String> {
+    let invalid_utf8 = || format!("the workflow pack path {} is not valid UTF-8", dir.display());
+    let path = dir.to_str().with_context(invalid_utf8)?;
+    if path.is_empty() {
+        bail!("the workflow pack path is empty");
+    }
+
+    // An absolute path is in the daemon's filesystem, regardless of the CLI's host OS.
+    let has_drive_root = matches!(
+        path.as_bytes(),
+        [b'A'..=b'Z' | b'a'..=b'z', b':', b'/' | b'\\', ..]
+    );
+    if dir.is_absolute() || path.starts_with('/') || path.starts_with(r"\\") || has_drive_root {
+        return Ok(path.to_owned());
+    }
+
     let absolute = std::path::absolute(dir)
         .with_context(|| format!("the workflow pack folder {}", dir.display()))?;
-    let name = absolute.display();
-    let metadata = absolute
-        .metadata()
-        .with_context(|| format!("the workflow pack folder {name}"))?;
-    if !metadata.is_dir() {
-        bail!("the workflow pack path {name} is not a folder");
-    }
-    Ok(absolute
-        .to_str()
-        .with_context(|| format!("the workflow pack path {name} is not valid UTF-8"))?
-        .to_owned())
+    Ok(absolute.to_str().with_context(invalid_utf8)?.to_owned())
 }
 
 /// `--plugin-dir` folders as absolute paths; each must be a folder.
@@ -1215,6 +1220,50 @@ fn engine_json() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_absolute_workflow_pack_paths_are_forwarded_verbatim() {
+        for path in [
+            "/daemon-only/./workflow-pack",
+            r"C:\daemon-only\..\workflow-pack",
+            "d:/daemon-only/workflow-pack",
+            r"\\?\D:\daemon-only\workflow-pack",
+            r"\\host\share\workflow-pack",
+        ] {
+            assert_eq!(workflow_pack_dir(Path::new(path)).unwrap(), path);
+        }
+    }
+
+    #[test]
+    fn relative_workflow_pack_paths_use_the_cli_working_directory() {
+        let path = Path::new("workflow-packs").join("local");
+        let expected = std::env::current_dir().unwrap().join(&path);
+        assert_eq!(workflow_pack_dir(&path).unwrap(), expected.to_str().unwrap());
+    }
+
+    #[test]
+    fn empty_workflow_pack_paths_are_rejected() {
+        let error = workflow_pack_dir(Path::new("")).unwrap_err();
+        assert!(error.to_string().contains("empty"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn non_utf8_workflow_pack_paths_are_rejected() {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt;
+            std::ffi::OsStr::from_bytes(b"/daemon-only/\xff").to_owned()
+        };
+        #[cfg(windows)]
+        let path = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800])
+        };
+
+        let error = workflow_pack_dir(Path::new(&path)).unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"));
+    }
 
     #[test]
     fn the_model_comes_from_the_url_fragment_or_the_flag() {
