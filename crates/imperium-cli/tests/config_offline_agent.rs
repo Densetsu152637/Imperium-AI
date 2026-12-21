@@ -47,6 +47,16 @@ fn the_users_own_config_set_follows_the_verdict_of_its_tree() {
         eprintln!("skipped: this test process runs under an agent");
         return;
     }
+    // Unix hands an orphan to PID 1, so an unmarked tree reaches the top here: Unknown would mean
+    // the walk refuses every user offline, which the match below must not absorb.
+    #[cfg(not(windows))]
+    assert_eq!(
+        verdict,
+        Verdict::User,
+        "the walk must reach the top of an unmarked tree here"
+    );
+    // On Windows Unknown is expected until the daemon marks agents' commands with Job objects
+    // (follow-up node: positive agent identification on Windows).
     let home = tempfile::tempdir().unwrap();
     let output = config_set(home.path(), false);
     let stderr = String::from_utf8_lossy(&output.stderr);

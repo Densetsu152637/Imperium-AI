@@ -163,14 +163,14 @@ mod tests {
     fn table(rows: &[(usize, Option<usize>, u64, bool, bool)]) -> impl Fn(Pid) -> Option<Entry> {
         let rows = rows.to_vec();
         move |pid| {
-            rows.iter()
-                .find(|row| Pid::from(row.0) == pid)
-                .map(|&(_, parent, started, marked, daemon)| Entry {
+            rows.iter().find(|row| Pid::from(row.0) == pid).map(
+                |&(_, parent, started, marked, daemon)| Entry {
                     marked,
                     daemon,
                     parent: parent.map(Pid::from),
                     started,
-                })
+                },
+            )
         }
     }
 
