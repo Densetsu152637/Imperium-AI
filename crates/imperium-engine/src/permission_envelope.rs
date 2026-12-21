@@ -73,11 +73,18 @@ pub(crate) struct BoundEnvelope {
 }
 
 impl BoundEnvelope {
-    pub(crate) fn new(spec: PermissionEnvelope, workspace: &Workspace) -> Option<Self> {
+    pub(crate) fn new(
+        spec: PermissionEnvelope,
+        workspace: &Workspace,
+        approved_root: Option<&Path>,
+    ) -> Option<Self> {
         if workspace.runtime().is_some() || validate_permission_envelope(&spec).is_err() {
             return None;
         }
         let root = workspace.root().canonicalize().ok()?;
+        if approved_root.is_some_and(|approved| approved != root.as_path()) {
+            return None;
+        }
         let paths = spec
             .paths
             .iter()
@@ -197,6 +204,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_envelope_binds_only_to_the_frozen_root_when_supplied() {
+        let approved = tempfile::tempdir().unwrap();
+        let approved_root = approved.path().canonicalize().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let other_workspace = Workspace::new(other.path()).unwrap();
+        let approved_workspace = Workspace::new(approved.path()).unwrap();
+        let spec = PermissionEnvelope {
+            paths: vec!["report.md".into()],
+            commands: Vec::new(),
+            git_actions: Vec::new(),
+            expires_at_ms: imperium_api::time::unix_ms() + 60_000,
+        };
+
+        assert!(BoundEnvelope::new(spec.clone(), &other_workspace, Some(&approved_root)).is_none());
+        assert!(BoundEnvelope::new(spec, &approved_workspace, Some(&approved_root)).is_some());
+    }
+
+    #[test]
     fn expiration_is_checked_again_when_a_tool_asks() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = Workspace::new(directory.path()).unwrap();
@@ -208,6 +233,7 @@ mod tests {
                 expires_at_ms: imperium_api::time::unix_ms() + 60_000,
             },
             &workspace,
+            None,
         )
         .unwrap();
         let path = "report.md";

@@ -151,6 +151,8 @@ pub struct SessionOptions {
     pub report_inbox: Option<Arc<dyn crate::ReportInbox>>,
     /// A local creator's scoped approval, held in memory for this session.
     pub permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
+    /// The canonical workspace root frozen when the host authorized the envelope.
+    pub permission_envelope_root: Option<std::path::PathBuf>,
     /// Runs this agent file as the root agent instead of the standard one.
     pub root_agent: Option<imperium_extensions::AgentDef>,
     /// A harness variant's edits of the root agent's tools (drops, renames, descriptions and
