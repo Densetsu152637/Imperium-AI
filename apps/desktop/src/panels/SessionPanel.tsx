@@ -27,7 +27,7 @@ import { ProjectIcon, projectName, type ProjectIcons } from "../environments/pro
 import { entryForEvent } from "../sessions/sessionSearch";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
 
-import { Badge, ToolGroup } from "@imperium/ui";
+import { Badge, Notice, ToolGroup } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
 
 import { Switch } from "../components/Switch";
