@@ -87,8 +87,7 @@ impl BoundEnvelope {
             }
             (
                 Invocation::RunCommand {
-                    background: false,
-                    ..
+                    background: false, ..
                 },
                 Target::Command(command),
             ) => {

@@ -1846,9 +1846,7 @@ impl Agent {
                     .shared
                     .permission_envelope
                     .as_ref()
-                    .is_some_and(|envelope| {
-                        envelope.permits(&self.workspace, &invocation, &target)
-                    })
+                    .is_some_and(|envelope| envelope.permits(&self.workspace, &invocation, &target))
             {
                 self.emit(SessionEvent::Notice {
                     message: format!(

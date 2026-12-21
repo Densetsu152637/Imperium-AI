@@ -496,9 +496,11 @@ pub(super) fn verify_envelope_journal(home: &std::path::Path, id: &str, envelope
         .join(format!("{id}.jsonl"));
     let approval = format!("Permission envelope {envelope_id} approved write_file");
     assert!(
-        imperium_engine::journal_events(&journal).iter().any(|event| {
-            matches!(&event.event, SessionEvent::Notice { message } if message == &approval)
-        }),
+        imperium_engine::journal_events(&journal)
+            .iter()
+            .any(|event| {
+                matches!(&event.event, SessionEvent::Notice { message } if message == &approval)
+            }),
         "missing approval in the session journal: {approval}"
     );
 }
@@ -539,7 +541,12 @@ async fn a_permission_envelope_requires_a_trusted_creator_and_stays_with_one_ses
 
     let separate = create(&mut creator, folder.path());
     let separate_id = separate["session_id"].as_str().unwrap();
-    assert!(!state.session(separate_id).unwrap().has_permission_envelope());
+    assert!(
+        !state
+            .session(separate_id)
+            .unwrap()
+            .has_permission_envelope()
+    );
     let branch = state
         .branch(&SessionBranchParams {
             session_id: id.into(),

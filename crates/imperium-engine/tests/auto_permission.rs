@@ -1258,7 +1258,14 @@ async fn an_envelope_only_approves_a_matching_session_call_and_keeps_normal_refu
             });
         }
         let envelope = owned.then(|| PermissionEnvelope {
-            paths: vec![if path == ".env" { ".env" } else { "allowed.txt" }.into()],
+            paths: vec![
+                if path == ".env" {
+                    ".env"
+                } else {
+                    "allowed.txt"
+                }
+                .into(),
+            ],
             commands: Vec::new(),
             git_actions: Vec::new(),
             expires_at_ms: if expiry {
@@ -1419,11 +1426,15 @@ async fn a_bridged_call_still_needs_approval_for_an_enveloped_path() {
     let request_id = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             match events.recv().await.unwrap().event {
-                SessionEvent::PermissionRequested { request_id, tool, .. } => {
+                SessionEvent::PermissionRequested {
+                    request_id, tool, ..
+                } => {
                     assert_eq!(tool, "write_file");
                     break request_id;
                 }
-                SessionEvent::ToolFinished { tool: Some(tool), .. } if tool == "write_file" => {
+                SessionEvent::ToolFinished {
+                    tool: Some(tool), ..
+                } if tool == "write_file" => {
                     panic!("bridged write finished without a permission request");
                 }
                 _ => {}
@@ -1432,7 +1443,9 @@ async fn a_bridged_call_still_needs_approval_for_an_enveloped_path() {
     })
     .await
     .expect("a bridged permission request");
-    session.respond(request_id, PermissionDecision::Deny).unwrap();
+    session
+        .respond(request_id, PermissionDecision::Deny)
+        .unwrap();
     let result = session.tool_result(&call_id, Duration::from_secs(20)).await;
     assert!(matches!(result, imperium_engine::bridge::BridgeWait::Done(result) if !result.ok));
     assert!(!dir.path().join("bridged.txt").exists());

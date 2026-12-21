@@ -256,7 +256,11 @@ mod tests {
                 .prepare_permission_envelope(project_dir, approval())
                 .is_err()
         );
-        assert!(state.claim_permission_envelope(project_dir, &ids[0]).is_ok());
+        assert!(
+            state
+                .claim_permission_envelope(project_dir, &ids[0])
+                .is_ok()
+        );
         assert!(
             state
                 .prepare_permission_envelope(project_dir, approval())

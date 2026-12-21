@@ -290,7 +290,12 @@ async fn referenced_approval_matches_and_is_logged_while_unlisted_work_still_pro
     let ordinary = result(&ordinary).expect("ordinary create still works");
     assert!(ordinary["permission_envelope_id"].is_null());
     let ordinary_id = ordinary["session_id"].as_str().unwrap();
-    assert!(!state.session(ordinary_id).unwrap().has_permission_envelope());
+    assert!(
+        !state
+            .session(ordinary_id)
+            .unwrap()
+            .has_permission_envelope()
+    );
 
     model.abort();
     let _ = model.await;

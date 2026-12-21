@@ -11,8 +11,9 @@ impl Connection {
         c: &mut Dispatch<'_>,
     ) -> Result<Value, ErrorObject> {
         self.user_only("prepare a session permission envelope")?;
-        let params = decode::<SessionPrepareEnvelope>(c.params.take())
-            .map_err(|_| invalid_params("invalid parameters for preparing a permission envelope"))?;
+        let params = decode::<SessionPrepareEnvelope>(c.params.take()).map_err(|_| {
+            invalid_params("invalid parameters for preparing a permission envelope")
+        })?;
         let approval_id = self
             .state
             .prepare_permission_envelope(&params.project_dir, params.permission_envelope)
@@ -85,7 +86,9 @@ impl Connection {
             permission_envelope_root: envelope_root,
             ..SessionOptions::default()
         };
-        let (session, events) = self.launch_session(&params, options).map_err(create_error)?;
+        let (session, events) = self
+            .launch_session(&params, options)
+            .map_err(create_error)?;
         let permission_envelope_id = session
             .has_permission_envelope()
             .then(|| format!("{}:envelope", session.id()));

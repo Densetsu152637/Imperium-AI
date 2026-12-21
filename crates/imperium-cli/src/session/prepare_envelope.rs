@@ -69,7 +69,10 @@ fn require_interactive(input_terminal: bool, review_terminal: bool) -> anyhow::R
 }
 
 fn canonical_project_dir(path: &Path) -> anyhow::Result<String> {
-    ensure!(path.is_absolute(), "--project-dir requires an absolute path");
+    ensure!(
+        path.is_absolute(),
+        "--project-dir requires an absolute path"
+    );
     let canonical = path
         .canonicalize()
         .map_err(|_| anyhow::anyhow!("could not resolve --project-dir"))?;
