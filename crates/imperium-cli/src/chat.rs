@@ -2111,6 +2111,7 @@ mod tests {
             folders: Vec::new(),
             worktrees: Vec::new(),
             warnings: Vec::new(),
+            caller_key: None,
         }
     }
 
