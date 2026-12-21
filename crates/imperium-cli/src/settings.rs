@@ -2,8 +2,9 @@
 //! registry (the same table the desktop Settings window uses). With a daemon running the change
 //! goes through it, so settings it applies at once (such as `policy.personality`) take effect
 //! for new sessions; otherwise the user's `config.toml` is written directly. A command run for
-//! one of the daemon's agents never writes the file itself: the daemon judges such a caller's
-//! change, and with no daemon to ask nothing is written ([`refuse_offline_for_agents`]).
+//! one of the daemon's agents, or one that cannot tell whether it is (usual on Windows), never
+//! writes the file itself: the daemon judges such a caller's change, and with no daemon to ask
+//! nothing is written ([`refuse_offline_for_agents`]).
 
 use anyhow::{Context, anyhow, bail};
 use imperium_config::{Paths, SettingDef, SettingKind};
@@ -150,7 +151,7 @@ fn refuse_offline_for_agents(key: &str, verdict: Verdict) -> anyhow::Result<()> 
         Verdict::Unknown => bail!(
             "{key} was not changed: the daemon did not answer, and this command cannot tell \
              whether it runs for an agent; start imperium-core (or use the app's Settings) to \
-             change settings"
+             change settings, or, if it cannot start, edit config.toml by hand"
         ),
     }
     Ok(())
@@ -249,6 +250,7 @@ mod tests {
             .to_string();
         assert!(agent.contains("runs for an agent"), "{agent}");
         assert!(unknown.contains("cannot tell"), "{unknown}");
+        assert!(unknown.contains("edit config.toml by hand"), "{unknown}");
         assert!(
             !agent.contains("  ") && !unknown.contains("  "),
             "{agent} / {unknown}"
