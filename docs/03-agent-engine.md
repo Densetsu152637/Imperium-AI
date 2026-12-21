@@ -2098,7 +2098,9 @@ makes the run folder when it makes the session: it checks `--workspace` (refused
 holds the home or temporary folder, or is, holds or lies in `~/.ssh`, a cloud credential folder,
 `<config>`, `<data>` or the sandbox root), copies it without following links and without the
 floor's secret files, and starts the session in the caller's environment (its deny rules and
-the floor still apply; its path grants do not) with the copy as its only folder. Commands
+the floor still apply; its path grants do not) with the copy as its only folder. A deny or ask
+rule that names a path of the workspace (in any scope) applies to the same path of the copy; an
+allow rule does not carry over. Commands
 (`run_command`, background ones, from the root and every subagent) run under the workspace's
 `Sandbox::Throwaway` tier, confined to the copy; a command that passes the deny rules and the
 floor runs without asking, and anything else that would ask is denied. When the root's turn
