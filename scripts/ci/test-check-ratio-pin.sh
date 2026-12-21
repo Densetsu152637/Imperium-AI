@@ -22,7 +22,7 @@ BR=main
 export RATIO_EXPERIMENTAL_CONTAINS=1
 tagname="v0.7.0"
 
-# A tree with the files the check reads, as the repository has them (rev pins).
+# A tree with the files the check reads, in the rev form of the repository's pin.
 freshrev() {
   rm -rf "$work/t"
   mkdir -p "$work/t/harnesses/driver" "$work/t/crates/imperium-engine"
@@ -30,6 +30,9 @@ freshrev() {
   cp "$source_root/harnesses/RATIO_REV" "$work/t/harnesses/"
   cp "$source_root/harnesses/driver/Cargo.toml" "$work/t/harnesses/driver/"
   cp "$source_root/crates/imperium-engine/Cargo.toml" "$work/t/crates/imperium-engine/"
+  # The repository pins the release tag; the rev cases need the rev form of the same pin.
+  sed -i.bak -E "s/tag = \"$tagname\"/rev = \"$rev\"/" "$work/t/crates/imperium-engine/Cargo.toml"
+  sed -i.bak "s/?tag=$tagname#/?rev=$rev#/" "$work/t/Cargo.lock"
 }
 
 # The same tree in the release-tag form: `tag = "v0.7.0"` and a lock from that tag.
