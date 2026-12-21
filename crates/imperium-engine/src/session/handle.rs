@@ -66,7 +66,11 @@ impl Session {
             .permission_envelope
             .filter(|_| !config.resume)
             .and_then(|envelope| {
-                crate::permission_envelope::BoundEnvelope::new(envelope, &workspace)
+                crate::permission_envelope::BoundEnvelope::new(
+                    envelope,
+                    &workspace,
+                    options.permission_envelope_root.as_deref(),
+                )
             });
         let envelope_expiry = permission_envelope
             .as_ref()
