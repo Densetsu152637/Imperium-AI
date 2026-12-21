@@ -431,16 +431,6 @@ async fn a_headless_run_defaults_to_chat_in_home_and_code_in_a_custom_environmen
     .unwrap();
     let custom = environment["id"].as_str().unwrap().to_owned();
 
-    // No environment (what `imperium run` sends): Home, chat; the broken harness is not touched.
-    let created = rpc(
-        &mut cli,
-        "session.eval_create",
-        json!({"project_dir": project.path().to_string_lossy(), "options": eval_options(json!({}))}),
-    )
-    .await
-    .expect("a Home run starts in chat");
-    assert!(created["session_id"].is_string());
-
     // A custom environment: code is the default, so the broken harness is tried, and the
     // unnamed default falls back to chat rather than failing the run.
     let created = rpc(
@@ -461,4 +451,49 @@ async fn a_headless_run_defaults_to_chat_in_home_and_code_in_a_custom_environmen
     .await
     .expect_err("a named mode that cannot run is refused");
     assert!(refused.contains("no-such-harness"), "{refused}");
+
+    // With a code harness that resolves, which mode ran shows in the result: `std:default` for
+    // code, no harness for chat.
+    let home = tempfile::tempdir().unwrap();
+    let loose = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), RATIO_ON);
+    let mut cli = connect_cli(&state);
+    let environment = rpc(
+        &mut cli,
+        "environments.create",
+        json!({"name": "Repo", "folders": [project.path().display().to_string()]}),
+    )
+    .await
+    .unwrap();
+    let custom = environment["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        eval_harness(&mut cli, json!({"environment_id": custom})).await,
+        json!("std:default")
+    );
+    // No environment (what `imperium run` sends) is Home, chat: for a folder of no environment
+    // and for one that an environment already has.
+    for folder in [loose.path(), project.path()] {
+        assert_eq!(
+            eval_harness(&mut cli, json!({"project_dir": folder.to_string_lossy()})).await,
+            Value::Null,
+            "{}",
+            folder.display()
+        );
+    }
+}
+
+/// The harness an evaluation session started with `params` reports: null for the native loop.
+async fn eval_harness(connection: &mut Connection, mut params: Value) -> Value {
+    params["options"] = eval_options(json!({}));
+    let created = rpc(connection, "session.eval_create", params)
+        .await
+        .expect("the run starts");
+    let result = rpc(
+        connection,
+        "session.eval_result",
+        json!({"session_id": created["session_id"]}),
+    )
+    .await
+    .expect("the run has a result");
+    result["harness"]["name"].clone()
 }

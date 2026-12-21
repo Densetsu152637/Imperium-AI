@@ -1007,10 +1007,11 @@ impl DaemonState {
                 // so the preview prints what the entry sees.
                 None => {
                     // No `--harness`: the run's mode decides, as for an interactive session
-                    // (`--mode`, else the environment's default). A preview shows the native
-                    // prompt unless it names a harness.
+                    // (`--mode`, else chat for a run that named no environment, else the
+                    // environment's default). A preview shows the native prompt unless it names
+                    // a harness.
                     let named = eval.mode;
-                    let mode = named.unwrap_or_else(|| {
+                    let mode = named.or(options.mode).unwrap_or_else(|| {
                         Self::default_mode(
                             options.environment_id.as_deref(),
                             settings.ratio.enabled,

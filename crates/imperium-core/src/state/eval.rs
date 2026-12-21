@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use imperium_protocol::methods::PromptPreview;
+use imperium_protocol::methods::{PromptPreview, SessionMode};
 
 use super::*;
 use crate::eval::{EvalRun, PREVIEW_MESSAGE, Prepared};
@@ -60,6 +60,9 @@ impl DaemonState {
         let options = || SessionOptions {
             permission_mode: Some(prepared.permission_mode),
             effort: prepared.effort,
+            // A run that names no environment counts as Home, so chat, even though its folder
+            // is given an environment below. `--mode` still wins over this.
+            mode: environment_id.is_none().then_some(SessionMode::Chat),
             eval: Some(EvalSetup(Arc::clone(&prepared))),
             ..SessionOptions::default()
         };

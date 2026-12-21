@@ -28,7 +28,7 @@ const FIRST_IDLE_CHECK_AFTER: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The archived sessions whose worktrees are to be removed (`worktrees.cleanup = "on-archive"`),
-/// done one at a time by a single worker thread that runs only while there is code.
+/// done one at a time by a single worker thread that runs only while there is work.
 #[derive(Debug, Default)]
 pub(super) struct Cleanups {
     /// Waiting for the worker.
@@ -735,7 +735,7 @@ impl DaemonState {
     }
 }
 
-/// Runs `code`, which blocks for a while, without holding a runtime worker thread still (the
+/// Runs `work`, which blocks for a while, without holding a runtime worker thread still (the
 /// archive and delete paths are called from async code as well as from plain threads).
 pub(super) fn run_blocking<R>(work: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current() {

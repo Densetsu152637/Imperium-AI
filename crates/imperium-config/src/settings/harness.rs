@@ -120,8 +120,8 @@ pub struct HarnessSettings {
     /// `meta.setting(key)`, by its qualified name (`user:consul`); from the user's own
     /// configuration only.
     pub settings: BTreeMap<String, BTreeMap<String, String>>,
-    /// The harness new sessions run: `native` (or unset), a harness profile, a package name or
-    /// the absolute path of a `.ratio` file. Needs `ratio.enabled`; the user's own to set.
+    /// The harness code mode runs (`std:default` when unset or `native`): a harness profile, a
+    /// package name or the absolute path of a `.ratio` file. Needs `ratio.enabled`; the user's own to set.
     pub select: Option<String>,
     /// The packages a model may name (patterns such as `std:*`), the user's own to set.
     pub offered: Vec<String>,
