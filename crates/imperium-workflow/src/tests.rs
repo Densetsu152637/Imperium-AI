@@ -1065,6 +1065,9 @@ fn nested_pack_owns_its_files_through_every_reference() {
     write(&inner, "CLAUDE.md", "# Hidden host\n\n## Details\nsecret rules\n");
     write(&inner, "guide.md", "# Inner guide\n");
     write(&inner, "private.md", "# Private\n\nRole: root\n");
+    let definition = "[Guide](../guide.md)";
+    let agent = inner.join("agents/profile.md");
+    write(&inner, "agents/profile.md", definition);
 
     let outer = Pack::load(&outer).unwrap();
     let inner = Pack::load(&inner).unwrap();
@@ -1073,6 +1076,17 @@ fn nested_pack_owns_its_files_through_every_reference() {
         vec![inner.clone(), outer.clone()],
     ] {
         let index = ContextIndex::new(packs, project.path());
+        assert_eq!(
+            index.serve_pack_agent(&agent, definition).unwrap(),
+            "[Guide](inner:guide.md)"
+        );
+        let withheld = index
+            .serve_pack_agent(&inner.root.join("CLAUDE.md"), "# Hidden host")
+            .unwrap_err();
+        assert!(withheld.contains(lane::CLAUDE_ONLY), "{withheld}");
+        let unowned = index.serve_pack_agent(&project.path().join("AGENTS.md"), definition);
+        assert!(unowned.is_err());
+
         for role in ["root", "leaf", "critic"] {
             for prefix in ["inner:", "outer:nested/", "project:outer/nested/"] {
                 for host in ["CLAUDE.md", "CLAUDE.md#details"] {
@@ -1111,6 +1125,11 @@ fn nested_pack_owns_its_files_through_every_reference() {
         vec![conflicting, inner, outer],
     ] {
         let index = ContextIndex::new(packs, project.path());
+        let ambiguous = index.serve_pack_agent(&agent, definition).unwrap_err();
+        assert!(
+            ambiguous.contains("has ambiguous workflow pack ownership"),
+            "{ambiguous}"
+        );
         for reference in [
             "inner:IMPERIUM.md",
             "conflicting:IMPERIUM.md",
