@@ -26,7 +26,10 @@ pub fn validate_permission_envelope(envelope: &PermissionEnvelope) -> Result<(),
         return Err("a permission envelope needs at least one path or command".into());
     }
     if envelope.paths.iter().any(|path| !valid_path(path)) {
-        return Err("envelope paths must be relative to the working folder and contain no glob or parent segments".into());
+        return Err(
+            "envelope paths must be relative to the working folder and contain no glob or parent segments"
+                .into(),
+        );
     }
     if envelope.commands.iter().any(|line| {
         line.trim().is_empty() || line.len() > MAX_LINE_BYTES || line.chars().any(char::is_control)
@@ -129,7 +132,8 @@ impl BoundEnvelope {
             }
             (
                 Invocation::RunCommand {
-                    background: false, ..
+                    background: false,
+                    ..
                 },
                 Target::Command(command),
             ) => {
@@ -187,7 +191,6 @@ impl BoundEnvelope {
         true
     }
 }
-
 
 #[cfg(test)]
 mod tests {
