@@ -7,18 +7,20 @@ use std::fs;
 use std::path::Path;
 
 const HOST_REFERENCE: &str = "lane-fixture:IMPERIUM.md";
+const ROOT_TASK: &str = "Delegate the paired lane checks.";
 const NATIVE_BRIEF: &str = "Native lane acceptance.";
 const AEDILE_BRIEF: &str = "Aedile lane acceptance.";
 
 fn write_pack(pack: &Path) {
     let manifest = "iwc = '1.2'\nname = 'lane-fixture'\nskills_prefix = 'doctrine'\n\
         [hosts]\nimperium = 'IMPERIUM.md'\nclaude-code = 'CLAUDE.md'\n\
-        [roles]\nleaf = ['workflows/AGENTS.leaf.md']\n";
+        [roles]\nroot = ['workflows/AGENTS.root.md']\nleaf = ['workflows/AGENTS.leaf.md']\n";
     for (path, text) in [
         ("imperium-workflow.toml", manifest),
         ("AGENTS.md", "# Shared workflow\n\nCore lane sentinel."),
         ("IMPERIUM.md", "Imperium lane sentinel."),
         ("CLAUDE.md", "Claude-only lane sentinel."),
+        ("workflows/AGENTS.root.md", "Root lane sentinel."),
         ("workflows/AGENTS.leaf.md", "Leaf lane sentinel."),
         (
             "agents/validator.md",
@@ -71,10 +73,11 @@ fn load_required(prompt: &str) -> String {
 fn scripted_reply(body: &Value) -> String {
     let prompt = last_user(body);
     let stage = tool_results(body);
-    if prompt.contains(AEDILE_BRIEF) || body.to_string().contains("You are Aedile") {
+    let role = request_role(body);
+    if role == "aedile" {
         return handback("t2");
     }
-    if prompt.contains(NATIVE_BRIEF) {
+    if role == "native" {
         return if stage == 0 {
             load_required(prompt)
         } else {
@@ -133,6 +136,61 @@ fn assert_journal(journal: &Path) {
     );
 }
 
+fn request_role(body: &Value) -> &str {
+    // Task text identifies the recipient independently of the installed context.
+    // Tool results and assistant tool arguments can legitimately mention another task.
+    let user_text = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>();
+    let roles = [
+        ("root", ROOT_TASK),
+        ("native", NATIVE_BRIEF),
+        ("aedile", AEDILE_BRIEF),
+    ]
+    .into_iter()
+    .filter_map(|(role, marker)| {
+        user_text
+            .iter()
+            .any(|text| text.contains(marker))
+            .then_some(role)
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(roles.len(), 1, "ambiguous or missing request role: {body}");
+    roles[0]
+}
+
+fn assert_lane_prompts(requests: &[Value]) {
+    let mut prompts = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    for request in requests {
+        prompts
+            .entry(request_role(request))
+            .or_default()
+            .push(request.to_string());
+    }
+    let sentinels: [(&str, &[&str]); 7] = [
+        ("Core lane sentinel.", &["root", "native", "aedile"]),
+        ("Imperium lane sentinel.", &["root", "native", "aedile"]),
+        ("Root lane sentinel.", &["root"]),
+        ("Leaf lane sentinel.", &["native", "aedile"]),
+        ("Native lane profile sentinel.", &["native"]),
+        ("You are Aedile", &["aedile"]),
+        ("Claude-only lane sentinel.", &[]),
+    ];
+    for role in ["root", "native", "aedile"] {
+        let requests = prompts
+            .get(role)
+            .unwrap_or_else(|| panic!("no model requests for {role}"));
+        for (sentinel, expected_roles) in sentinels {
+            let found = requests.iter().any(|prompt| prompt.contains(sentinel));
+            assert_eq!(found, expected_roles.contains(&role), "{role}: {sentinel}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn explicit_workflow_pack_runs_native_and_aedile_leaves() {
     let daemon = Daemon::start(
@@ -147,7 +205,7 @@ async fn explicit_workflow_pack_runs_native_and_aedile_leaves() {
     let (url, seen) = endpoint_with(|_, body| scripted_reply(body)).await;
     let outcome = daemon
         .run(&run_args(
-            "Delegate the paired lane checks.",
+            ROOT_TASK,
             workspace.path(),
             &url,
             &[
@@ -171,22 +229,5 @@ async fn explicit_workflow_pack_runs_native_and_aedile_leaves() {
     assert_journal(&journal);
     let requests = seen.lock().unwrap();
     assert!(last_user(&requests[0]).contains(HOST_REFERENCE));
-    let prompts = requests.iter().map(Value::to_string).collect::<Vec<_>>();
-    for sentinel in [
-        "Core lane sentinel.",
-        "Imperium lane sentinel.",
-        "Leaf lane sentinel.",
-        "Native lane profile sentinel.",
-        "You are Aedile",
-    ] {
-        assert!(
-            prompts.iter().any(|prompt| prompt.contains(sentinel)),
-            "{sentinel}"
-        );
-    }
-    assert!(
-        prompts
-            .iter()
-            .all(|prompt| !prompt.contains("Claude-only lane sentinel."))
-    );
+    assert_lane_prompts(&requests);
 }
