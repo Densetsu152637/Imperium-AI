@@ -1,6 +1,6 @@
 //! Per-session, explicit approvals evaluated after the normal permission judgement.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use imperium_policy::auto_scope::{self, Folders, Scope};
 use imperium_policy::permissions::Target;
@@ -8,61 +8,9 @@ use imperium_policy::rules::{Dialect, analyse};
 use imperium_protocol::methods::PermissionEnvelope;
 use imperium_tools::{Invocation, Sandbox, Workspace};
 
-const MAX_ENTRIES: usize = 64;
-const MAX_LINE_BYTES: usize = 4096;
-const GIT_ACTIONS: &[&str] = &["add", "commit", "diff", "log", "show", "status"];
-
 /// Rejects an expired or malformed permission envelope before a session is created.
 pub fn validate_permission_envelope(envelope: &PermissionEnvelope) -> Result<(), String> {
-    if envelope.expires_at_ms <= imperium_api::time::unix_ms() {
-        return Err("the permission envelope has expired".into());
-    }
-    if envelope.paths.len() + envelope.commands.len() + envelope.git_actions.len() > MAX_ENTRIES {
-        return Err(
-            "a permission envelope can name at most 64 paths, commands and git actions".into(),
-        );
-    }
-    if envelope.paths.is_empty() && envelope.commands.is_empty() {
-        return Err("a permission envelope needs at least one path or command".into());
-    }
-    if envelope.paths.iter().any(|path| !valid_path(path)) {
-        return Err(
-            "envelope paths must be relative to the working folder and contain no glob or parent segments"
-                .into(),
-        );
-    }
-    if envelope.commands.iter().any(|line| {
-        line.trim().is_empty() || line.len() > MAX_LINE_BYTES || line.chars().any(char::is_control)
-    }) {
-        return Err(
-            "envelope commands must be non-empty single lines of at most 4096 bytes".into(),
-        );
-    }
-    if envelope
-        .git_actions
-        .iter()
-        .any(|git| !GIT_ACTIONS.contains(&git.as_str()))
-    {
-        return Err(format!(
-            "git actions in an envelope must be one of {}",
-            GIT_ACTIONS.join(", ")
-        ));
-    }
-    Ok(())
-}
-
-fn valid_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path
-            .chars()
-            .any(|c| c.is_control() || "\\:*?\"<>|".contains(c))
-        && path
-            .trim_end_matches('/')
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-        && Path::new(path)
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
+    envelope.validate(imperium_api::time::unix_ms())
 }
 
 #[derive(Debug)]
