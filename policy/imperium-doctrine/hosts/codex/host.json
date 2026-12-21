@@ -33,6 +33,9 @@
     "intake-gate": "command",
     "skill-guard": "command",
     "output-trim": "text",
+    "context-hint": "hook",
+    "context-output": "hook",
+    "context-restore": "hook",
     "prompt-reminder": "text",
     "lesson-capture": "text"
   },

@@ -19,8 +19,17 @@ import { portableText } from './portable-text.mjs';
 export { knownPaths, resolveLink, rewriteLinks } from './links.mjs';
 
 export const LOCK_NAME = 'generated.lock';
-/** Files with no lane tag that every package still carries (the persona files are opt-in at the host, not absent). */
-const RUNTIME = ['LICENSE', 'personalities'];
+/** Shared runtime paths that every package carries, including scripts whose default lane is Claude. */
+const RUNTIME = [
+  'LICENSE',
+  'personalities',
+  'scripts/context.mjs',
+  'scripts/context',
+  'scripts/hooks/context-hint.mjs',
+  'scripts/hooks/context-output.mjs',
+  'scripts/hooks/context-restore.mjs',
+  'scripts/pursue/result.mjs',
+];
 
 export const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 const under = (list, p) => list.some((e) => p === e || p.startsWith(`${e}/`));

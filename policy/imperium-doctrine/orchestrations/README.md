@@ -1,6 +1,6 @@
 # Orchestrations
 
-Host-neutral contracts and golden traces for the built-in workflows in [`workflows/`](../workflows). Each library script is the Claude Code adapter; an orchestration describes the same workflow in data, so a second host can be checked against the same expected behaviour. The check runs in Doctrine CI (`docs.yml`): `node scripts/workflow-trace.mjs` and `node --test tests/orchestrations`.
+The [`workflows/`](../workflows) scripts are Claude Code adapters. Host-neutral contracts and golden traces let maintainers check other hosts against the same behaviour. Doctrine CI (`docs.yml`) runs `node scripts/workflow-trace.mjs` and `node --test tests/orchestrations`.
 
 ## Layout
 
@@ -20,12 +20,12 @@ orchestrations/
 
 - `name`, `source` (`workflows/<name>.js`), `description` (one line).
 - `tiers`: the intensity tiers checked (a subset of 1, 2, 3).
-- `phases`: the script's `meta.phases` titles, in order. Checked against the script, and each must be entered by the script (a `phase('<title>')` call, or an agent call with a `phase: '<title>'` option); a phase the script enters that the contract does not list is a problem too.
-- `roles`: each role to a Doctrine profile (`doctrine:<name>`, with an `agents/<name>.md` file) and the phases it runs in. A child workflow is not a role. The header names no roles, so it is not compared with them. The check covers roles in three places: the profile's `agents/` file and the role's phases are checked against the contract (`contractProblems`); every agent call's `agentType` must be a role of the contract, and an agent call placed in a phase must sit in a phase its role lists (`traceProblems`). In a script that declares phases, an agent call with no phase is a problem, so it cannot escape the phase check.
-- `args` and `returns`: object schemas in the orchestration subset (below). `args` mirrors the script's header comment: the test checks the argument names, each argument's type family (string, number, boolean, array or object; `integer` reads as number, and a `[string]` header column needs string items), whether it is required (the header text says "optional" or "default" for an optional one; the contract's `required` list must be exactly the others), and the top-level keys of `returns` (read as a shape, not as words in prose), against it. The header must list every top-level return key, early-return keys included.
-- `tierRules`: one line per tier, stating the pattern the tier runs. These are descriptive: the check does not compare them with the script header or the trace. Only the tier-1 agent count that a header states is compared, through `maxAgents` below.
-- `maxAgents`: a cap on the agent calls a tier may make. The test pins the tier 1 cap of every contract by name in `TIER1_CAPS` in [the contract tests](../tests/orchestrations/contracts.mjs). Every tier-1 agent count a header states, in any wording ("tier 1 is 2 agents", "caps the whole run at 3 agents", "at most 3 agents"), must equal the contract's cap, and the test fails when one differs. The header parser reads three wordings: "tier 1 ... N agents", "tier 1 default N" (implement-node's agent budget) and a lens panel "tier 1: N" ... "plus one judge" (innovate: N lenses and the judge).
-- `childBudget`: for each child workflow the script calls, the input field that gives one child run its agent allowance (for example `"implement-node": "agentBudget"`). In pr-backlog-sweep, the child input `tier` selects tier 1 of triage-ci, which allows exactly one agent. For a capped tier the check runs each resolved child call: the child's own script under the child's own fixture, given the tier and allowance the parent passed (also `kind` and `maxRounds` for `fix-round`, since conflicts skip classification), and counts the agent calls it actually makes. Those observed agents are added to the agent calls the script makes directly, so a child that spends more than its allowance, or a parent that gives it more than the cap's remainder, is reported. A child with no entry, an input field that is not a positive count, a run that stops, a missing fixture or child calls of its own is a problem. A test checks each tier-1 allowance against the child contract's own tier-1 cap.
+- `phases` lists `meta.phases` titles in order. The script must enter every listed phase and no others, using `phase('<title>')` or an agent's `phase: '<title>'` option.
+- `roles` maps roles to Doctrine profiles (`doctrine:<name>`) and phases. `contractProblems` checks the `agents/<name>.md` file and declared phases. `traceProblems` requires every `agentType` to match a role and each call's phase to belong to that role. Calls need a phase whenever the script declares phases. Child workflows are excluded. The header has no roles to compare.
+- `args` and `returns` use the object schema subset below. Tests compare argument names and type families (string, number, boolean, array, object) with the script header. `integer` counts as number and `[string]` requires string items. `required` lists exactly the arguments whose header lacks "optional" or "default". The header's return shape must match all top-level keys, including early returns. Prose does not count.
+- `tierRules` describes each tier in one line. Tests compare only header tier-1 agent counts with `maxAgents`, leaving these descriptions unchecked.
+- `maxAgents` caps calls per tier. [The contract tests](../tests/orchestrations/contracts.mjs) pin each tier-1 cap by name in `TIER1_CAPS`. Every header count must match. The parser recognises "tier 1 ... N agents" (including caps and upper bounds), "tier 1 default N" (implement-node) and "tier 1: N ... plus one judge" (innovate's N lenses and judge).
+- `childBudget` maps each child to its allowance field, e.g. `"implement-node": "agentBudget"`. In pr-backlog-sweep, `tier` selects triage-ci's one-agent tier 1. At capped tiers the check runs each resolved child with its own script and fixture, using the parent's tier and allowance, plus `kind` and `maxRounds` for `fix-round` because conflicts skip classification. Actual child calls count toward the parent's cap alongside direct calls. Tests flag overspending, allowances beyond the remaining budget or child's tier-1 cap, missing entries or fixtures, nonpositive or invalid allowances, stopped runs and grandchildren.
 - `effects` describes direct actions. `writes` is `none`, `report` or `worktree`. Only implement-node declares `pushes` and `opensPrs` for its feature branch and draft PR. This also applies when capture-rule or review-fix calls it as a child. Every workflow sets `merges` to `false`.
 
 ### The schema subset
@@ -37,14 +37,14 @@ Schemas use object (with `properties` and `required`), array (with `items`), str
 `fixture.json` holds:
 
 - `args`: the arguments under test. The harness adds `tier` for each tier the contract lists.
-- `agents`: the canned result for each agent label, as the script builds it (for example `critic:<id>:r1`). A result is checked against the schema the script passes, so a fixture that breaks a schema fails the test. A `null` entry is an agent that returned no result (it failed): the script gets `null`, and no schema applies.
-- `workflows`: the canned result for each child workflow name. A `null` entry is a name the host does not register: the call throws, as a live host would, which exercises the script's fallback.
+- `agents` maps script labels such as `critic:<id>:r1` to results. Each result must satisfy the script's schema. An explicit `null` simulates agent failure, passes through unchanged and skips schema validation.
+- `workflows` maps child workflow names to results. An explicit `null` simulates an unregistered name, throwing to exercise fallback.
 
-A label the fixture does not hold returns `null` and is reported as missing, and the check fails. Fixtures are complete for every tier, so a missing label means the fixture or the script changed.
+Every tier needs complete fixtures. A missing label returns `null` and fails the check.
 
-- `failures`: optional early-return cases, keyed by name. Each has `tier`, `agents` (merged over the agents above; a failing agent is `null`), optional `args` and `workflows` overrides, and `expect`: the `labels` the run must reach in order and the `return` fields it must produce. The test runs each case and checks that the return still conforms to `returns`, so a failure path is held to the same schema as a happy path. Failure cases are not golden-traced; their labels are pinned in `expect`. Every orchestration has at least one, and the in-script failure branches (a failed reviewer, scout, classifier, researcher, lens, judge or synthesizer) each have a case, so their result shapes are run, not assumed.
+- Optional `failures` holds named early returns. Each case sets `tier`, overrides `agents` (`null` for failure), optionally overrides `args` and `workflows`, and pins ordered `labels` and `return` fields in `expect`. Tests enforce `returns` on these cases without golden traces. Every orchestration has a case. Separate cases cover failed reviewers, scouts, classifiers, researchers, lenses, judges and synthesizers.
 
-A script that throws stops its own run. The check reports the error and the labels the run reached (and any gaps), and carries on to the next orchestration.
+If a script throws, the check reports the error, reached labels and gaps, then continues with the next orchestration.
 
 ## Trust boundary
 
@@ -115,3 +115,22 @@ Model parameters in the portable runner use `economy`, `specialist` or `frontier
 For isolated calls set `DOCTRINE_WORKTREE_ROOT` to the absolute storage root outside the checkout. Start in the intended project with the agreed remote tracking ref already fetched (default `origin/main`). Each writing workflow uses its own branch below `Git-Worktrees/<repository>/feat/`. In `migrate`, each numbered writer gets an independent tree. Its matching validator runs there. The residual and integration reviewers receive all partition snapshots, including paths, tracked diffs and untracked names. Uncommitted edits prevent a verified migration until root commits and verifies them. A clean no-op requires no commit. Other concurrent isolated writers require separate child workflows. The runner removes only a clean tree still at its original commit. It leaves branches intact and reports state, tracked diff and untracked names under `worktrees`. Codex leaves edits for root to inspect and commit. If you provide an existing checkout in workflow arguments, you manage its isolation and cleanup yourself.
 
 Maintainers regenerate the Claude fallback after mapping changes with `node scripts/workflows/tiers.mjs --write` and verify it with `node scripts/workflows/tiers.mjs --check`. Compare the per-call model baseline and backend tests with `node --test tests/xhost/workflow-tiers tests/xhost/workflows`.
+
+## Ratio packages
+
+The Doctrine pack lists eight Ratio adapters under `[ratio.packages]`. Each has a task entry that accepts a JSON argument object and returns the workflow report as JSON. The adapters import `std:workflow` and delegate to typed Doctrine agents. The writer adapters report local worktree changes and have a critic-convergence obligation on any future `agents.merge` call.
+
+For development, use a Ratio executable built with `std:workflow` and `agents.delegate_as`. From the Doctrine checkout, a representative local check is:
+
+```sh
+ratio check orchestrations/migrate ratio/wf_support
+ratio test orchestrations/migrate --with ratio/wf_support
+```
+
+These packages are experimental pending the Ratio release and Imperium pack loader. The Ratio tests exercise workflow decisions with injected fake agents. Claude Code's fixtures and golden traces continue to check the JavaScript adapters.
+
+To reuse a successful Claude Innovate ideator fixture in a Ratio replay, move each idea's `test` field to `experiment` before decoding the typed reply. Ratio reserves `test` as a keyword. Keep absent or failed replies as failures. The Ratio adapter uses the original `test` key when serializing ideas into the judge brief.
+
+The Ratio adapters return structured results for the core tier flows. They accept JSON objects and use the caller's host permissions. Implementers report local commits and keep publication with the caller. The roadmap scheduler recomputes readiness at each bounded wave and forwards the repository key to its child. Live writer reservation and child package lookup still require verification in Imperium.
+
+The adapters currently omit the JavaScript improvement and close passes, optional research and review report files, and the research record export. Exact trace parity, including prompt hashes and parallel branch ordering, remains open. A release gate needs a pinned Ratio release and a fake host that can answer typed agent calls and record their requests.

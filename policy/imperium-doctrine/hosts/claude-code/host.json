@@ -74,6 +74,8 @@
     "intake-gate": "hook",
     "skill-guard": "hook",
     "output-trim": "hook",
+    "context-hint": "hook",
+    "context-output": "hook",
     "prompt-reminder": "hook",
     "lesson-capture": "hook"
   },

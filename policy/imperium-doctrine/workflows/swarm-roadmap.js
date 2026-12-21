@@ -24,7 +24,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  * args (object; a string is read as the plan path):
  *   plan        string     absolute path of the plan document with the node table (optional when `nodes` is given)
  *   nodes       [{ id, title, repo, root, status, deps, gated, acceptance, brief }]   optional: skip the Plan read
- *   repoKeys    { name: stable owner/repository identifier } optional when the owner caps writers
+ *   repoKeys    { name: stable owner/repository identifier }   optional map for writer-cap enforcement
  *   repos       { name: absolute checkout path }    optional map from the table's repo names to checkouts
  *   writers     { name: n, default: n }             optional writers per repo (Doctrine default 1 each; the owner may set more)
  *   maxWriters  number     optional writers at once across repos (Doctrine pool default 4)

@@ -31,6 +31,7 @@ Every command takes `--plan <dir>`. An edit either changes the plan or changes n
 
 | Command | Does |
 | ------- | ---- |
+| `revision` | Print the SHA-256 fingerprint of the plan and all nodes as 64 lowercase hexadecimal characters. |
 | `init --title <t>` | Start a plan in the folder. |
 | `add <ID> --title <t> [--group g --kind k --size s --depends A,B --repo r --path p --accept text --security --reason r --notes n]` | Add a node. `--repo`, `--path` and `--accept` repeat. A new group is created on first use. |
 | `set <ID> <field> <value>... [--pr o/r#N --issue o/r#N --accept text --check n --uncheck n --note text]` | Set `title`, `group`, `kind`, `status`, `size`, `security`, `security-reason`, `blocked-reason`, `notes`, `repos` or `paths`; link a PR or issue; add, tick or untick acceptance items (numbered from 1); append a note. `in-progress` and `in progress` both work. |
@@ -46,9 +47,22 @@ Every command takes `--plan <dir>`. An edit either changes the plan or changes n
 | `render [--out <dir>]` | Write `plan.md` (overview counts, a node table per group, the Mermaid graph, node bodies), `plan.mmd` and `plan.dot` to `<plan>/render` by default. Deterministic: no clock, sorted IDs, marked "generated, do not edit". |
 | `import-md <plan.md> [--source-ref <ref> --alias-map <file>]` | Import a [plan template](../skills/implementation-planning/plan-template.md) or an ecosystem roadmap. Creates the plan if the folder has none. Refuses duplicate IDs, unknown statuses and invalid results before writing plan data. |
 
+## Guarding an edit
+
+The lock lasts for one command. Without `--if-revision`, the last writer wins when two edits set the same field. To protect a decision based on a previous read, use the same plan folder throughout these steps.
+
+1. Capture `revision` **before** reading the nodes or gates that inform the decision. With `revision --json`, take the string from the `revision` field.
+2. Pass `--if-revision <revision>` with that same value to **every read** that informs the decision. Supported reads are `show`, `gate show`, `list`, `ready`, `oversplit` and `render`.
+3. Pass the same flag and value to the edit. This works with `add`, `set`, `dep`, `merge`, `split`, `move-to-issue`, `gate add`, `gate open`, `gate close` and `import-md` into an existing plan.
+
+Each guarded command compares the whole plan under the lock before returning data, rendering files or applying an edit. If the plan changes from A to B and back to A, a check at write time alone would miss a decision based on B. Guarding the read rejects B before you can use it.
+
+On `stale revision` (exit 1), discard the decision, capture a fresh revision and repeat the reads before reconsidering the edit. A guarded import cannot create a plan. Using the flag with `init`, `revision` or `check`, or supplying a malformed or repeated revision, is a usage error (exit 2).
+
 ## Safety
 
-- A command that writes holds `.plan.lock` in the plan folder. A second writer waits a few seconds before reporting a busy plan. The owner releases the lock on completion or normal exit. A waiting writer can recover a lock older than 30 seconds when the original process has exited. If a command is killed during recovery, remove an abandoned `.plan.lock.reap` only after confirming no plan command is running. Reads take no lock.
+- Reads, writes and `render` take the same exclusive `.plan.lock` in the plan folder. Even readers need permission to create the lock. A command waits up to five seconds by default. Set `DOCTRINE_PLAN_LOCK_WAIT_MS` to a finite, non-negative number of milliseconds to change the wait. The lock coordinates commands in one folder only. Separate clones have independent locks.
+- The owner releases the lock on completion or normal exit. A waiting command can recover a lock older than 30 seconds when the original process has exited. If a command is killed during recovery, remove an abandoned `.plan.lock.reap` only after confirming no plan command is running.
 - Every file is written to a temp file and renamed. A command that changes several files (a merge touches at least three) stages them all first and restores the originals if any step fails, so a failure leaves the plan as it was.
 - Windows and POSIX paths both work: a backslash in `--path` is stored as `/`.
 - Rendered output is a view. Never edit it; run `render` again after changing the plan. Commit the data (and, if the project wants a readable copy, the render output) with the change that caused it.

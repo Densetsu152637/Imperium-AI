@@ -1,9 +1,10 @@
-// Plan directory I/O: layout, stable serialisation, the writer lock, all-or-nothing commits and loading.
+// Plan directory I/O: layout, stable serialisation, the plan lock, all-or-nothing commits and loading.
 //   <plan>/plan.json                 the plan document
 //   <plan>/nodes/<id-slug>.json      one file per node, so parallel PRs rarely conflict
-//   <plan>/.plan.lock                the writer lock (present only while a command writes)
+//   <plan>/.plan.lock                serialises readers and writers, including render
 // Every function returns a Result and none throws. A write goes to a temp file and is renamed; a command that changes
 // several files stages all of them first and restores the originals if a later step fails.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { attempt, err, ok } from './result.mjs';
@@ -34,6 +35,11 @@ export function sortKeys(v) {
 }
 /** The text of a plan file: sorted keys, two-space indent, LF, trailing newline. */
 export const stringify = (v) => `${JSON.stringify(sortKeys(v), null, 2)}\n`;
+
+/** Return a SHA-256 hex fingerprint of all loaded plan data. The loader orders nodes by filename. */
+export function planRevision({ plan, nodes }) {
+  return createHash('sha256').update(stringify({ plan, nodes: [...nodes.values()] })).digest('hex');
+}
 
 function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -83,6 +89,7 @@ function reclaimStaleLock(lock) {
 export function withLock(dir, fn, opts = {}) {
   const lock = planPaths(dir).lock;
   const waitMs = opts.lockWaitMs ?? LOCK_WAIT_MS;
+  if (!Number.isFinite(waitMs) || waitMs < 0) return err('lock wait must be a finite non-negative number');
   const token = `${process.pid}-${Math.random().toString(36).slice(2)}\n`;
   if (!fs.existsSync(dir)) return err(`no plan directory ${dir}`);
   const got = attempt(() => {

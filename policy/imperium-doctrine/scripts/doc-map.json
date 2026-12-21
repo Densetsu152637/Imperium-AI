@@ -2,6 +2,7 @@
   "description": "Where each guide, workflow and profile lives: kind skill (a new skill), merge (a section or supporting file of another skill), agent (agents/<name>.md), stub (already moved; the stub keeps the old path), reference (stays a file reached through an index or an entrance, including the host adapters index and compatibility anchors), split (a shared part moved out of a root skill) or role-line (a skill's Role line and description prefix). Target: doctrine:<name>[/<supporting file>][#<section heading>]. A change flips its entries to done in the same commit; scripts/check-docs.mjs validates done entries and, with --release, fails on planned ones.",
   "entries": [
     { "path": "guides/README.md", "kind": "reference", "target": null, "status": "done" },
+    { "path": "guides/context-output.md", "kind": "reference", "target": null, "status": "done" },
     { "path": "guides/owner-overrides.md", "kind": "reference", "target": null, "status": "done" },
     { "path": "guides/build-output.md", "kind": "merge", "target": "doctrine:ci-and-hardware#Build output", "status": "done" },
     { "path": "guides/coding-standards.md", "kind": "skill", "target": "doctrine:coding", "status": "done" },
