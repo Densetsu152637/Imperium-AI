@@ -8,7 +8,7 @@ updates.
 
 | Workflow            | Trigger                                              | Purpose                                       |
 | ------------------- | ---------------------------------------------------- | --------------------------------------------- |
-| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main`, `experimental` and `train/**`, merge queue | Required checks; `CI gate`, `CI gate (experimental)` or `CI gate (release train)`, depending on the base branch |
+| `ci.yml`            | Pull requests (drafts run detect, lint and docs only), pushes to `main`, `experimental` and `train/**`, merge queue | Required checks; `CI gate`, `CI gate (experimental)`, `CI gate (release train)` or `CI gate (staging)`, depending on the event |
 | `build.yml`         | Called by release workflows and `bundle-check.yml` only | Builds desktop bundles and CLI archives (all OSes, or the ones its `os` input names; `arch: x64` limits it to the x86-64 bundles) |
 | `release.yml`       | Tags `v*` (for example `v0.4.0`, `v0.5.0-beta.1`)    | Main-channel GitHub Release                   |
 | `experimental.yml`  | CI finishing a push to `experimental` (`workflow_run`; docs-only commits build nothing), manual run on it | Experimental-channel GitHub pre-release, each OS built and published on its own after CI passed it; per-OS result report |
@@ -44,9 +44,10 @@ commit on `experimental` is a pull request merged after its gate passed. No fini
 none, one still running, or only cancelled ones. Pushes to `experimental` do not cancel a running
 CI (`cancel-in-progress` is false), but a queued run is cancelled when a newer push supersedes it,
 and a gate that was only cancelled never reached a verdict, so the pull request's gate decides.
-Only `CI gate` and `CI gate (experimental)` count. `CI gate (release train)` covers node checks and
-cannot establish that a commit passed the integration suite. A gate with any run not yet completed counts as pending (no verdict). A gate that failed or
-timed out (even beside a passed one), a pull request gate that was cancelled or still runs, no single matching pull request and any API error give
+Only `CI gate` and `CI gate (experimental)` count. `CI gate (release train)` covers node checks.
+`CI gate (staging)` applies only to temporary merge-train pushes. A gate with any run not yet
+completed counts as pending. A failed or timed-out gate (even beside a passed one), a cancelled or
+pending pull request gate, no single matching pull request and any API error give
 `base_green=false`. The job reads these with the default token and `checks: read` and
 `pull-requests: read`. Only `docs_only=true` with `base_green=true` sets `code=false`; any other
 docs-only change runs the full checks. Before this rule docs-only changes always skipped; the
@@ -97,6 +98,7 @@ into `experimental` only some of them gate (below); on every other event all of 
 | ----- | ------------------ | ---------------------------------------- |
 | Pull request into `experimental` | skipped | runs |
 | Pull request into `release/<version>` | runs as `CI gate (release train)` | skipped |
+| Push to `train/**` | runs as `CI gate (staging)` with every applicable job and OS leg | skipped |
 | Everything else (pull request into `main`, push, merge queue) | runs: needs every job, every leg (`scripts/ci/gate.sh`) | skipped |
 
 The names differ on purpose. Branch protection on `main` requires `CI gate`; GitHub counts a skipped
@@ -121,8 +123,8 @@ minutes) is not a leg of that family but a required job that must succeed. `scri
 ### Temporary merge-train pushes
 
 Doctrine pushes the combined commit to a temporary `train/**` branch. Every push runs
-`CI gate` with the applicable jobs across all hosted OS legs, including Rust lint and the presence
-suite. Even a docs-only diff runs the full suite. The workflow uses read-only repository
+`CI gate (staging)` with the applicable jobs across all hosted OS legs, including Rust lint and the
+presence suite. Even a docs-only diff runs the full suite. The workflow uses read-only repository
 permissions and suppresses diagnostic artifact uploads for these pushes. Publishing and
 stability markers still run on their existing events.
 
@@ -459,8 +461,9 @@ below) after its single-architecture build.
 **macOS experimental builds are paused and macOS ships from main.**
 
 **CI per OS.** The `ci-verdict` job reads, per OS (`scripts/ci/ci-os-status.sh <sha> <os>`,
-read-only, `actions: read`), the `CI` workflow run of the same push (finished already when `workflow_run`
-started this run; a manual run waits up to 60 minutes) and applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
+read-only, `actions: read`), the triggering `CI` run of the push to `experimental`. Manual runs
+are available on the `experimental` branch and wait up to 60 minutes for its push CI at the same
+commit. The job applies `scripts/ci/ci-os-verdict.sh`, **the canonical per-OS CI rule**:
 
 - A job belongs to the OS its name names (`windows`, `macos`, `ubuntu` or `linux`, as in
   `rust (windows-latest)` or `presence-e2e / presence e2e (linux)`). A job naming no OS (`docs`,

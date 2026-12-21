@@ -15,8 +15,8 @@ trap 'rm -rf "$repo" "$stub"' EXIT
 # first), so base-green.sh's filters and its pagination are what is tested. The merge base is
 # 1111..., the pull request that produced it has head 4444.... STUB_OWN and STUB_PR are the
 # `CI gate` runs of each (space-separated status:conclusion, or none); a failed `github live check`
-# sits beside them and must be filtered out by the check_name the script asks for. STUB_PULLS is the
-# pull requests listed for the merge base (space-separated state:merge_commit_sha:base_ref:head,
+# sits beside them. STUB_STAGING adds a same-SHA staging gate to test exact gate names.
+# STUB_PULLS is the pull requests listed for the merge base (state:merge_commit_sha:base_ref:head,
 # with state merged or open). STUB_ERROR makes every call fail.
 command -v jq > /dev/null || {
   echo "test-detect.sh needs jq" >&2
@@ -48,6 +48,10 @@ check_runs() {
   local spec="$1" run
   if [[ "$path" != *"check_name=CI%20gate"* ]]; then
     pages+=('{"total_count":1,"check_runs":[{"name":"github live check","status":"completed","conclusion":"failure"}]}')
+  fi
+  if [ -n "${STUB_STAGING:-}" ]; then
+    pages+=("$(jq -cn --arg c "$STUB_STAGING" \
+      '{total_count: 1, check_runs: [{name: "CI gate (staging)", status: "completed", conclusion: $c}]}')")
   fi
   [ "$spec" = none ] && spec=''
   for run in $spec; do
@@ -274,6 +278,10 @@ changes "a text file at the top" true pull_request notes.txt
 # finished gate of its own) the pull request merged as that commit passed its gate.
 STUB_OWN=completed:success STUB_PULLS='' changes "docs only on a base whose own gate passed" false pull_request docs/a.md
 STUB_OWN=completed:failure changes "docs only on a base whose own gate failed" true pull_request docs/a.md
+
+STUB_STAGING=success STUB_PULLS='' changes "staging success cannot make an experimental base green" true pull_request docs/a.md
+STUB_STAGING=success STUB_PULLS='' BASE_REF=main changes "staging success cannot make a main base green" true pull_request docs/a.md
+STUB_STAGING=failure STUB_OWN=completed:success STUB_PULLS='' changes "staging failure cannot override an experimental gate" false pull_request docs/a.md
 STUB_OWN="completed:success completed:failure" changes "docs only on a base with a passed and a failed gate" true pull_request docs/a.md
 STUB_OWN=completed:timed_out changes "docs only on a base whose own gate timed out" true pull_request docs/a.md
 changes "docs only on a base whose pull request passed its gate" false pull_request docs/a.md
