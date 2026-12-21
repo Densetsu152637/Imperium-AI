@@ -436,7 +436,8 @@ subagent's brief requests a structured result, it receives the inbox path and ma
 a one-line pointer to `<task-id>.r<N>.md` in that folder. The host checks the named file's
 `doctrine-result/1` block against the task, status, and counts before carrying its result.
 The same validated verdicts feed critic escalation. A session can still receive an inline
-result when the leaf cannot use an inbox.
+result when the leaf cannot use an inbox. An `INVALID RESULT` hand-back ends result
+collection for that attempt and records the task as failed.
 
 ### Audit
 

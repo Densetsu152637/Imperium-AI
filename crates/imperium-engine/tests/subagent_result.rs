@@ -96,7 +96,13 @@ fn answer(body: &Value) -> String {
             "good doctrine-result/1" => block("ready for review"),
             "fixed doctrine-result/1" if asked => block("blocked"),
             "fixed doctrine-result/1" => block("accepted"),
-            "bad plain" | "erroring doctrine-result/1" => block("accepted"),
+            "invalid doctrine-ref/1" => "INVALID RESULT t1".to_string(),
+            "invalid after repair doctrine-ref/1" if asked => {
+                format!("INVALID RESULT t1\n\n{}", block("ready for review"))
+            }
+            "invalid after repair doctrine-ref/1" | "bad plain" | "erroring doctrine-result/1" => {
+                block("accepted")
+            }
             _ => "Done, no block.".to_string(),
         });
     }
@@ -271,7 +277,8 @@ async fn a_valid_block_is_carried_parsed_beside_the_report() {
 #[tokio::test]
 async fn an_invalid_block_is_asked_for_again() {
     let (fake, events) = delegate("fixed doctrine-result/1").await;
-    let (_, result) = finished(&events);
+    let (ok, result) = finished(&events);
+    assert!(ok);
     assert_eq!(
         result.expect("the corrected result").status,
         ResultStatus::Blocked
@@ -285,6 +292,27 @@ async fn an_invalid_block_is_asked_for_again() {
         .collect();
     assert_eq!(asks.len(), 1);
     assert!(last_message(&asks[0]).1.contains("`status`"));
+}
+
+#[tokio::test]
+async fn an_explicitly_invalid_reference_ends_settlement() {
+    for (brief, calls) in [
+        ("invalid doctrine-ref/1", 1),
+        ("invalid after repair doctrine-ref/1", 2),
+    ] {
+        let (fake, events) = delegate(brief).await;
+        assert_eq!(finished(&events), (false, None), "{brief}");
+        assert_eq!(fake.subagent_calls(), calls, "{brief}");
+        let (_, report) = fake
+            .requests()
+            .iter()
+            .filter(|body| !is_subagent(body))
+            .map(last_message)
+            .find(|(role, said)| role == "tool" && said.starts_with("## t1"))
+            .expect("the report reached the root");
+        assert!(report.contains(", failed)\nINVALID RESULT t1"), "{report}");
+        assert!(!report.contains("unverified, written by the subagent"), "{report}");
+    }
 }
 
 #[tokio::test]
