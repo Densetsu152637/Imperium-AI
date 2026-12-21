@@ -131,6 +131,30 @@ impl ModelError {
         from_json.or_else(from_text).filter(|limit| *limit > 0)
     }
 
+    /// The prompt size, in tokens, the server counted when it refused the prompt as larger than
+    /// its context; `None` for any other error or a body without it.
+    pub fn refused_prompt_tokens(&self) -> Option<u64> {
+        let ModelError::Status { body, .. } = self else {
+            return None;
+        };
+        if !self.is_prompt_too_large() {
+            return None;
+        }
+        let from_json = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|json| {
+                let error = json.get("error").unwrap_or(&json);
+                error.get("n_prompt_tokens")?.as_u64()
+            });
+        // A plain-text refusal: "request (24065 tokens) exceeds ...".
+        let from_text = || {
+            let tail = body.split("request (").nth(1)?;
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        };
+        from_json.or_else(from_text).filter(|tokens| *tokens > 0)
+    }
+
     /// What the gateway charged for a call that failed anyway (a charged `409`, a stream that
     /// failed after it began), which usage and budgets still count.
     pub fn charged(&self) -> Option<Charged> {

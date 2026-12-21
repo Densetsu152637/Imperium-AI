@@ -74,6 +74,9 @@ struct Script {
     summaries: AtomicUsize,
     answered: AtomicUsize,
     seen: Mutex<Vec<usize>>,
+    /// When set, a request holding this text is refused once, whatever its length: the server
+    /// counts far more tokens in it than the engine estimates.
+    dense: Option<&'static str>,
 }
 
 impl ChatClient for Script {
@@ -86,10 +89,12 @@ impl ChatClient for Script {
             let text = serde_json::to_string(request.messages).unwrap_or_default();
             let summarising = text.contains("You summarise");
             self.seen.lock().unwrap().push(text.len());
+            let dense = self.dense.is_some_and(|marker| text.contains(marker))
+                && self.refusals.load(Ordering::SeqCst) == 0;
             let reply = if summarising {
                 self.summaries.fetch_add(1, Ordering::SeqCst);
                 "Summary: the user pasted long notes."
-            } else if text.len() > REFUSED_ABOVE_CHARS {
+            } else if dense || text.len() > REFUSED_ABOVE_CHARS {
                 self.refusals.fetch_add(1, Ordering::SeqCst);
                 return Err(ModelError::Status {
                     status: 400,
@@ -298,4 +303,39 @@ async fn a_capped_request_refused_as_too_large_compacts_without_an_uncapped_rese
         )),
         "no uncapped resend: {seen:?}"
     );
+}
+
+#[tokio::test]
+async fn a_refused_prompt_the_engine_underestimated_still_compacts_and_is_sent_again() {
+    let runtime = Arc::new(Runtime::default());
+    let script = Arc::new(Script {
+        dense: Some("DENSE"),
+        ..Script::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&runtime, &script, dir.path());
+    let mut events = session.subscribe();
+
+    // One turn, well under the compaction trigger by the engine's own count.
+    run_turn(
+        &session,
+        &mut events,
+        format!("0 {}", "word ".repeat(WORDS_PER_TURN)),
+    )
+    .await;
+    // A short message the engine estimates at next to nothing, and the server at 25491 tokens
+    // with what came before it.
+    let seen = run_turn(&session, &mut events, "DENSE".into()).await;
+
+    assert!(
+        matches!(seen.last(), Some(SessionEvent::TurnCompleted { .. })),
+        "the turn recovers: {seen:?}"
+    );
+    assert_eq!(script.refusals.load(Ordering::SeqCst), 1, "refused once");
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, SessionEvent::ContextCompacted { .. })),
+        "then compacted: {seen:?}"
+    );
+    assert_eq!(script.answered.load(Ordering::SeqCst), 2, "then sent again");
 }

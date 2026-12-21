@@ -276,8 +276,8 @@ impl Agent {
     }
 
     /// Answers a local server's context-overflow refusal: takes the `n_ctx` it reported as this
-    /// model's window (when it is smaller than what was planned), then compacts or trims the
-    /// conversation against it. True when the conversation got smaller, so the call is worth
+    /// model's window (when it is smaller than what was planned) and the prompt size it counted
+    /// as the conversation's, then compacts or trims the conversation against them. True when the conversation got smaller, so the call is worth
     /// sending again.
     async fn shrink_to_server(&mut self, run: &TurnRun, error: &ModelError) -> bool {
         if let Some(limit) = error.context_limit() {
@@ -293,6 +293,11 @@ impl Agent {
                     self.planned_for(&self.model),
                 ));
             }
+        }
+        // The server counted the refused prompt: size the conversation by that, not by the
+        // estimate, which may be too low to make compaction or trimming act.
+        if let Some(prompt) = error.refused_prompt_tokens() {
+            self.last_reported = Some((self.messages.len(), prompt));
         }
         let before = self.context_tokens(&run.tool_texts);
         // The refusal is new information: compaction may be tried again.

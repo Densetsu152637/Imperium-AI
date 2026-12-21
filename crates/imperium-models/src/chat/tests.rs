@@ -28,6 +28,20 @@ fn llama_cpp_context_overflow_is_told_from_other_refusals() {
         Some(13_056)
     );
     assert!(status(400, prompt).is_prompt_too_large());
+    assert_eq!(status(400, prompt).refused_prompt_tokens(), Some(25_491));
+    assert_eq!(
+        status(
+            400,
+            "request (24065 tokens) exceeds the available context size (13056 tokens)"
+        )
+        .refused_prompt_tokens(),
+        Some(24_065)
+    );
+    assert_eq!(
+        status(400, "Context size has been exceeded.").refused_prompt_tokens(),
+        None
+    );
+    assert_eq!(status(400, "invalid request").refused_prompt_tokens(), None);
     assert!(!status(400, "Context size has been exceeded.").is_prompt_too_large());
     assert_eq!(
         status(400, "Context size has been exceeded.").context_limit(),
