@@ -33,7 +33,10 @@ pub(crate) fn authority<'a>(
     cost_cap: Option<u64>,
     token_cap: Option<u64>,
 ) -> Scope {
-    let mut scope = Scope::session();
+    let mut scope = Scope {
+        commitments: Default::default(),
+        ..Scope::session()
+    };
     // An unknown mode name falls to the strictest.
     scope.mode = Mode::named(mode.as_str()).unwrap_or(Mode::Plan);
     let mut tools: Vec<&str> = match tools {

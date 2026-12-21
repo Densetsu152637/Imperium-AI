@@ -342,6 +342,7 @@ impl Prepared {
             // No constrained decoding or log probabilities yet.
             structured: Structured::None,
             logprobs: false,
+            thinking_cap: false,
         };
         let subagent_replay = replay
             .clone()

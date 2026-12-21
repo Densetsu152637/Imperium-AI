@@ -142,6 +142,7 @@ fn card(structured: Structured, logprobs: bool, local: bool) -> Card {
         local,
         structured,
         logprobs,
+        thinking_cap: false,
     }
 }
 
@@ -264,6 +265,8 @@ fn chat_request() -> RatioChat {
         attempt: 0,
         secret: false,
         tools: None,
+        thinking_cap: None,
+        ratio_tools: Vec::new(),
     }
 }
 
