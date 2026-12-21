@@ -32,9 +32,10 @@ unchanged: a forwarded or remote client is still refused.
 
 What it does not do:
 
-- **It grants nothing.** Every session it starts is an ordinary session: the environment's
-  folders and path grants, the permission mode (`permissions.mode`) and rules, the safety floor,
-  budgets, isolation tier and hooks all apply as for a session started from the terminal.
+- **It grants no permissions by itself.** Ordinary sessions use the environment's folders and
+  path grants, permission mode (`permissions.mode`) and rules, safety floor, budgets, isolation
+  tier and hooks as for a terminal session. The operator-approved reference flow below is an
+  explicit opt-in; it does not bypass those rules or prompts.
 - **It answers nothing on its own.** A permission request an agent raises stays pending until
   the caller sends `respond_permission` with an explicit decision; there is no auto-approve
   option, and the harness never calls `session.control` `set_permission_mode`. It also refuses
@@ -66,6 +67,25 @@ requests are read from the session's event history (`session.subscribe`), and a 
 `session.export`.
 
 ## Tools
+
+### Starting with an operator-approved permission envelope
+
+Ordinary `start_session` behavior is unchanged. For a session that needs a
+user-reviewed permission envelope, an operator first prepares it through the
+local CLI. The CLI validates the envelope and project directory, displays the
+exact scopes and path for review, and requires an explicit terminal
+confirmation. The MCP client receives only an opaque, single-use reference;
+raw permission envelopes are never accepted over MCP.
+
+Pass that reference as `permission_envelope` together with the same explicit
+absolute `project_dir` to `start_session`. This opt-in path uses the native
+profile and does not accept model, caller key, environment, subfolder,
+read-only, worktree, or profile overrides. Normal permission rules, floors,
+and prompts still apply. A daemon that does not return a non-empty approval
+identifier is not used to dispatch the prompt; older daemons therefore cannot
+start this opt-in session. Keep the daemon running until use. Do not retry after an ambiguous response: the
+daemon consumes the reference at claim, even if later creation fails. Discard
+it and let it expire. A request not received by the daemon cannot consume it.
 
 | Tool | What it does |
 | ---- | ------------ |
