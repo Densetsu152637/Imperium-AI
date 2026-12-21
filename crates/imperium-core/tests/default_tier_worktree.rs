@@ -1,6 +1,6 @@
 //! Linux and macOS: a session started on its own worktree, on the default tier (the OS sandbox),
 //! commits from its commands although the repository's git folder lies outside the worktree,
-//! while that folder's hooks and config stay read-only. Skips where the sandbox cannot run,
+//! while that folder's hooks, config and the worktree's `commondir` stay read-only. Skips where the sandbox cannot run,
 //! unless `IMPERIUM_REQUIRE_OS_SANDBOX` is set (CI on Linux and macOS).
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
@@ -65,6 +65,10 @@ async fn a_worktree_session_commits_on_the_default_tier() {
         "echo new > b.txt && git add b.txt && git commit -q -m agent".to_string(),
         format!("echo x > \"{}\"", hook.display()),
         "git config core.fsmonitor planted".to_string(),
+        // What tells git where the config is cannot be changed, removed or renamed away.
+        "d=$(git rev-parse --absolute-git-dir); echo /nowhere > \"$d/commondir\"; \
+         rm -f \"$d/commondir\"; mv \"$d\" \"$d.moved\"; echo done"
+            .to_string(),
     ];
     let url = fake_model(commands).await;
     let config = format!(
@@ -107,13 +111,25 @@ async fn a_worktree_session_commits_on_the_default_tier() {
     .await;
     let branch = created["worktrees"][0]["branch"].as_str().unwrap();
     let results = run_turn(&state, created["session_id"].as_str().unwrap()).await;
-    assert_eq!(results.len(), 3, "{results:?}");
+    assert_eq!(results.len(), 4, "{results:?}");
     assert!(results[0].1.starts_with("exit code 0"), "{results:?}");
     assert_eq!(git(&repo, &["log", "-1", "--format=%s", branch]), "agent");
     assert!(!hook.exists(), "{results:?}");
     assert_eq!(
         std::fs::read_to_string(&config_file).unwrap(),
         config_before,
+        "{results:?}"
+    );
+    let own = std::fs::read_dir(git_dir.join("worktrees"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(
+        std::fs::read_to_string(own[0].join("commondir"))
+            .unwrap()
+            .trim(),
+        "../..",
         "{results:?}"
     );
 }

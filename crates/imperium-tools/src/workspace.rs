@@ -117,12 +117,19 @@ impl GrantedPath {
 
 /// What git needs outside a session's own worktree: the repository's common git folder, which a
 /// command in the OS tier reads, and the folders inside it that a commit writes. `hooks`, `config`
-/// and the other worktrees' folders are never among them, so a confined command cannot leave
-/// code there for git to run unconfined. The daemon fills it from its own record of the worktree.
+/// and the other worktrees' folders are never among them. The daemon fills it from its own record
+/// of the worktree.
+///
+/// The worktree's own folder is writable, but the files in it that tell git where its repository,
+/// worktree and config are (`read_only`) must not be: bubblewrap and Seatbelt keep them read-only.
+/// Landlock cannot keep a file inside a writable folder read-only, so there only the daemon's
+/// own check, before it runs git in or removes the worktree, stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeGit {
     pub common: PathBuf,
     pub writable: Vec<PathBuf>,
+    /// Files inside `writable` folders that stay read-only.
+    pub read_only: Vec<PathBuf>,
 }
 
 /// A remote workspace's runtime and folders (POSIX paths inside it, the root first).

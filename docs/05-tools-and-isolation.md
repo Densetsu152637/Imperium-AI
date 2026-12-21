@@ -2508,6 +2508,13 @@ A session started on its own worktrees also writes, in each repository's git fol
 `config` and everything else there stay read-only (so `git config` and deleting a packed ref
 fail), and the folder is found from the daemon's record, never from the worktree's `.git` file.
 Its commands can therefore move any branch of that repository.
+In the worktree's own folder, `commondir`, `gitdir` and `config.worktree` (the daemon makes an
+empty one where there is none) stay read-only, since they tell git where its repository and config
+are; before the daemon runs git in such a worktree or removes it, it also checks that `commondir`
+still names the repository, and refuses otherwise. **Limit:** Landlock only allows, so it cannot
+keep a file inside a writable folder read-only: with `isolation.os_backend = "landlock"` a command
+can change those files, only the daemon's own checks stand, and `git` run by hand in or on that
+worktree reads whatever they name.
 `isolation.network` keeps its default (`true`). With `isolation.os_backend = "landlock"` the same
 probe decides the default; the backend then runs commands as described above.
 

@@ -584,17 +584,30 @@ impl Sandbox {
                     .iter()
                     .map(|git| git.common.as_path())
                     .collect();
-                // A writable grant inside (or around) a read-only folder must not reopen it.
+                // A writable grant inside (or around) a read-only folder must not reopen it, and
+                // what tells git where a worktree's config is stays read-only in its own folder.
                 let protected: Vec<&Path> = if read_only {
                     roots.to_vec()
                 } else {
-                    Vec::new()
+                    worktree_git
+                        .iter()
+                        .flat_map(|git| git.read_only.iter().map(PathBuf::as_path))
+                        // A worktree removed since has nothing left to bind.
+                        .filter(|path| path.is_file())
+                        .collect()
                 };
+                // The folders holding those files, which must not be renamed away and replaced.
+                let pinned: Vec<&Path> = protected
+                    .iter()
+                    .filter(|path| path.is_file())
+                    .filter_map(|path| path.parent())
+                    .collect();
                 os_command(
                     root,
                     &writable,
                     &readable,
                     &protected,
+                    &pinned,
                     command,
                     *network,
                     gh_masks(session_gh),
@@ -937,11 +950,14 @@ fn displayed(roots: &[&Path]) -> Vec<String> {
 /// never in `protected`, even where a writable path covers it. The `readable` folders are bound
 /// read-only before the writable ones, so they stay visible under the private /tmp.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     cwd: &Path,
     writable: &[&Path],
     readable: &[&Path],
     protected: &[&Path],
+    // A writable folder bound onto itself is a mount point, which cannot be renamed.
+    _pinned: &[&Path],
     command: &str,
     network: bool,
     extra_hidden: Vec<Mask>,
@@ -1070,12 +1086,14 @@ fn bwrap_args(
 }
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     cwd: &Path,
     writable: &[&Path],
     // Seatbelt allows every read but the hidden paths'.
     _readable: &[&Path],
     protected: &[&Path],
+    pinned: &[&Path],
     command: &str,
     network: bool,
     extra_hidden: Vec<Mask>,
@@ -1087,24 +1105,35 @@ fn os_command(
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
     let guards = relevant_guards(current_guards(), &writable);
-    process
-        .args([
-            "-p",
-            &seatbelt_profile(
-                &shown(&writable),
-                &displayed(protected),
-                &guards,
-                &hidden,
-                &HIDDEN
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .loopback_ports,
-                network,
-            ),
-        ])
-        .args(["sh", "-c", command]);
+    let mut profile = seatbelt_profile(
+        &shown(&writable),
+        &displayed(protected),
+        &guards,
+        &hidden,
+        &HIDDEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .loopback_ports,
+        network,
+    );
+    profile.push_str(&seatbelt_pins(&shown(&writable_names(pinned))));
+    process.args(["-p", &profile]).args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
+}
+
+/// Seatbelt rules that keep each of `folders` itself from being removed or renamed, while what
+/// is inside stays as the rules before say: a rule by path does not follow a renamed folder, so
+/// another folder moved to its place would bring its own files.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seatbelt_pins(folders: &[String]) -> String {
+    folders
+        .iter()
+        .map(|folder| {
+            let quoted = folder.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("(deny file-write* (literal \"{quoted}\"))")
+        })
+        .collect()
 }
 
 /// A Seatbelt profile allowing everything but writes outside the `writable` paths and
@@ -1214,11 +1243,13 @@ const TERMINAL_DEVICES: &str = concat!(
 );
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
 fn os_command(
     _cwd: &Path,
     _writable: &[&Path],
     _readable: &[&Path],
     _protected: &[&Path],
+    _pinned: &[&Path],
     _command: &str,
     _network: bool,
     _extra_hidden: Vec<Mask>,
@@ -1841,6 +1872,15 @@ mod tests {
             args.contains(&format!("--bind {resolved} {resolved}")),
             "{args}"
         );
+    }
+
+    #[test]
+    fn seatbelt_pins_deny_the_folder_itself_and_not_what_is_inside() {
+        assert_eq!(
+            seatbelt_pins(&["/r/.git/worktrees/a".into()]),
+            "(deny file-write* (literal \"/r/.git/worktrees/a\"))"
+        );
+        assert_eq!(seatbelt_pins(&[]), "");
     }
 
     #[test]
