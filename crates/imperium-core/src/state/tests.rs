@@ -498,5 +498,14 @@ fn tls_keys_and_transcripts_are_hidden_from_sandboxed_commands() {
     for name in ["sessions", "index", "attachments", "logs"] {
         assert!(paths.data_dir().join(name).is_dir(), "{name}");
     }
-    imperium_tools::forget_daemon_paths(private);
+    // A session's own folders in these stay readable to its commands.
+    let owned = super::protect::session_owned_parents(&paths);
+    for folder in &owned {
+        assert!(
+            imperium_tools::is_reopenable_registered(folder),
+            "{}",
+            folder.display()
+        );
+    }
+    imperium_tools::forget_daemon_paths(private.into_iter().chain(owned));
 }

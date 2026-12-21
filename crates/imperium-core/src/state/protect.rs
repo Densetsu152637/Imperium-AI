@@ -124,6 +124,12 @@ pub(super) fn daemon_private_paths(paths: &Paths) -> Vec<PathBuf> {
     private
 }
 
+/// The hidden folders that hold a folder per session, which that session is granted: the
+/// attachments, and the transcripts, beside which its saved tool results are kept.
+pub(super) fn session_owned_parents(paths: &Paths) -> [PathBuf; 2] {
+    ["attachments", "sessions"].map(|name| paths.data_dir().join(name))
+}
+
 fn transcript_paths(paths: &Paths) -> Vec<PathBuf> {
     ["sessions", "index", "attachments", "logs"]
         .map(|name| paths.data_dir().join(name))
@@ -158,6 +164,9 @@ pub(super) fn hide_credentials_from_os_tier(paths: &Paths, settings: &Settings) 
     }
     hidden.extend(daemon_private_paths(paths));
     imperium_tools::hide_from_os_sandbox(hidden);
+    // A session is granted its own attachments and saved tool results, which its commands read
+    // too; every other session's stay hidden.
+    imperium_tools::reopen_read_grants_under(session_owned_parents(paths));
     // The endpoint file exists while the daemon runs: while it is missing (a folder around it was
     // renamed away), no command runs in the OS or container tier.
     imperium_tools::require_present([paths.daemon_endpoint_file()]);

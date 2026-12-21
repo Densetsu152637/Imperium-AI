@@ -2538,6 +2538,14 @@ folder (or a workspace inside it, the default) neither reopens them nor loses it
 paths that exist when a command starts are masked, and each is also masked under its resolved
 name. The daemon registers them when it starts (`imperium_tools::hide_from_os_sandbox`).
 
+One exception keeps a session's own files usable. The attachments and saved tool results sit in
+hidden folders (`<data>/attachments`, `<data>/sessions`), and each session is granted its own
+folder there read-only. In the OS and container tiers that folder is brought back after the masks,
+read-only, while every other session's files and the transcripts stay hidden. Only a read-only
+grant on a folder directly inside one of these two is reopened
+(`imperium_tools::reopen_read_grants_under`), including one you configure yourself; no grant
+reopens credentials or TLS keys.
+
 Whether a writable grant around the data folder can reopen a hidden file differs by OS:
 
 - **Linux:** a mount point cannot be renamed, replaced or linked out of, and the masks are

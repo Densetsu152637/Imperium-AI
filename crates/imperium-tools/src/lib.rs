@@ -39,10 +39,10 @@ pub use processes::{Finished, Processes};
 pub use runtime::{ProcessRunner, ProcessSpec, Remote, RunOutput, Runner};
 pub use sandbox::{
     Sandbox, guard_from_commands, guard_from_commands_if_made, hide_from_os_sandbox,
-    hide_loopback_port, leave_writable_in_guards, require_present,
+    hide_loopback_port, leave_writable_in_guards, reopen_read_grants_under, require_present,
 };
 #[cfg(feature = "test-support")]
-pub use sandbox::{forget_daemon_paths, is_daemon_path_registered};
+pub use sandbox::{forget_daemon_paths, is_daemon_path_registered, is_reopenable_registered};
 pub use search::{GrepQuery, Scope};
 pub use workspace::{
     GrantedPath, NO_HOST_PROCESSES_REASON, Workspace, is_link, no_host_processes_message,

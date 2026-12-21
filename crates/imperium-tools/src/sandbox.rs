@@ -35,6 +35,9 @@ struct Hidden {
     /// The guarded folders and required files (the daemon's endpoint file): while any is
     /// missing, every command in the OS and container tiers is refused (see [`missing_among`]).
     present: Vec<PathBuf>,
+    /// Hidden folders in which a session's own folder, granted read-only, stays readable (see
+    /// [`reopen_read_grants_under`]).
+    reopenable: Vec<PathBuf>,
     loopback_ports: Vec<u16>,
 }
 
@@ -43,6 +46,7 @@ static HIDDEN: Mutex<Hidden> = Mutex::new(Hidden {
     guarded: Vec::new(),
     open: Vec::new(),
     present: Vec::new(),
+    reopenable: Vec::new(),
     loopback_ports: Vec::new(),
 });
 
@@ -207,6 +211,85 @@ pub fn hide_from_os_sandbox(paths: impl IntoIterator<Item = PathBuf>) {
     }
 }
 
+/// Registers hidden folders that hold one folder per session (the attachments, and the saved
+/// tool results beside the transcripts). A read-only grant on a folder directly inside one stays
+/// readable to commands: the session's own files, while its neighbours stay hidden. No other
+/// grant reopens a hidden path.
+pub fn reopen_read_grants_under(paths: impl IntoIterator<Item = PathBuf>) {
+    let mut hidden = HIDDEN.lock().unwrap_or_else(PoisonError::into_inner);
+    for path in paths {
+        if !hidden.reopenable.contains(&path) {
+            hidden.reopenable.push(path);
+        }
+    }
+}
+
+/// Whether `path` was registered with [`reopen_read_grants_under`]. For tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn is_reopenable_registered(path: &Path) -> bool {
+    let hidden = HIDDEN.lock().unwrap_or_else(PoisonError::into_inner);
+    hidden.reopenable.iter().any(|known| known == path)
+}
+
+/// The grants that stay readable inside a hidden folder: read-only, and a folder directly
+/// inside one registered with [`reopen_read_grants_under`], both resolved, so a link cannot
+/// stand in for either.
+fn reopened_grants(grants: &[GrantedPath]) -> Vec<PathBuf> {
+    let folders: Vec<PathBuf> = HIDDEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reopenable
+        .iter()
+        .filter_map(|folder| std::fs::canonicalize(folder).ok())
+        .collect();
+    grants
+        .iter()
+        .filter(|grant| !grant.writable && grant.path.is_dir())
+        .filter(|grant| {
+            std::fs::canonicalize(&grant.path).is_ok_and(|resolved| {
+                resolved == grant.path
+                    && resolved
+                        .parent()
+                        .is_some_and(|parent| folders.iter().any(|folder| folder == parent))
+            })
+        })
+        .map(|grant| grant.path.clone())
+        .collect()
+}
+
+/// The bubblewrap arguments that bring `reopened` back, read-only. They go after the masks.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn bwrap_reopen(reopened: &[PathBuf]) -> Vec<String> {
+    reopened
+        .iter()
+        .map(|path| path.display().to_string())
+        .flat_map(|path| ["--ro-bind".to_string(), path.clone(), path])
+        .collect()
+}
+
+/// The Seatbelt rules that let `reopened` be read. They go after the denials, since the last
+/// matching rule wins; writing stays denied.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn seatbelt_reopen(reopened: &[PathBuf]) -> String {
+    let quoted = |path: &Path| {
+        path.display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    };
+    reopened
+        .iter()
+        .map(|path| {
+            let folder = path.parent().map(quoted).unwrap_or_default();
+            format!(
+                "(allow file-read-metadata (literal \"{folder}\"))\
+                 (allow file-read* (subpath \"{}\"))",
+                quoted(path)
+            )
+        })
+        .collect()
+}
+
 /// Forgets everything registered for `paths` (guarded, hidden, open, required). For tests that
 /// register folders in a process-wide list and then delete them; the daemon never needs it, so it
 /// exists only in tests and behind the `test-support` feature.
@@ -218,6 +301,7 @@ pub fn forget_daemon_paths(paths: impl IntoIterator<Item = PathBuf>) {
         hidden.guarded.retain(|known| *known != path);
         hidden.open.retain(|known| *known != path);
         hidden.present.retain(|known| *known != path);
+        hidden.reopenable.retain(|known| *known != path);
     }
 }
 
@@ -623,6 +707,7 @@ impl Sandbox {
                     command,
                     *network,
                     gh_masks(session_gh),
+                    &reopened_grants(grants),
                 )
                 .map(|process| (mark_as_spawned(process), None))
             }
@@ -822,11 +907,13 @@ fn container_args(
         read_only,
         &current_guards(),
         &hidden_masks(),
+        &reopened_grants(grants),
     )
 }
 
 /// Like [`container_args`], keeping the daemon out of the container. A mounted folder or grant
-/// that is, or is inside, a hidden path is replaced by an empty tmpfs; one that is a guarded
+/// that is, or is inside, a hidden path is replaced by an empty tmpfs (unless it is one of the
+/// `reopened` grants, mounted read-only); one that is a guarded
 /// folder, or inside one but not under an open folder (the workspaces root), is mounted
 /// read-only. Every guarded folder and hidden path that a mount contains is covered at its path
 /// in the container, by an empty tmpfs or (a file) `/dev/null` mounted read-only, unless
@@ -843,6 +930,7 @@ fn container_args_guarding(
     read_only: bool,
     guards: &Guards,
     hidden: &[Mask],
+    reopened: &[PathBuf],
 ) -> Vec<String> {
     // (source, source as written, target in the container, read-only)
     let mut planned: Vec<(PathBuf, String, String, bool)> = Vec::new();
@@ -891,7 +979,7 @@ fn container_args_guarding(
             let path = Path::new(&mask.path);
             source.as_path() == path || (mask.dir && source.starts_with(path))
         });
-        if hides_all {
+        if hides_all && !reopened.contains(source) {
             args.extend(["--tmpfs".into(), target.clone()]);
             continue;
         }
@@ -1075,6 +1163,7 @@ fn os_command(
     command: &str,
     network: bool,
     extra_hidden: Vec<Mask>,
+    reopened: &[PathBuf],
 ) -> Result<Command, ToolError> {
     let bwrap = trusted_program(&BWRAP_PATHS).ok_or_else(|| {
         ToolError::Io(format!(
@@ -1098,6 +1187,7 @@ fn os_command(
             &cwd.display().to_string(),
             network,
         ))
+        .args(bwrap_reopen(reopened))
         .args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
@@ -1199,6 +1289,7 @@ fn os_command(
     command: &str,
     network: bool,
     extra_hidden: Vec<Mask>,
+    reopened: &[PathBuf],
 ) -> Result<Command, ToolError> {
     let sandbox_exec = trusted_program(&SANDBOX_EXEC_PATHS).ok_or_else(|| {
         ToolError::Io(
@@ -1212,22 +1303,19 @@ fn os_command(
     hidden.extend(extra_hidden);
     let writable = writable_names(writable);
     let guards = relevant_guards(current_guards(), &writable);
-    process
-        .args([
-            "-p",
-            &seatbelt_profile(
-                &shown(&writable),
-                &displayed(protected),
-                &guards,
-                &hidden,
-                &HIDDEN
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .loopback_ports,
-                network,
-            ),
-        ])
-        .args(["sh", "-c", command]);
+    let mut profile = seatbelt_profile(
+        &shown(&writable),
+        &displayed(protected),
+        &guards,
+        &hidden,
+        &HIDDEN
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .loopback_ports,
+        network,
+    );
+    profile.push_str(&seatbelt_reopen(reopened));
+    process.args(["-p", &profile]).args(["sh", "-c", command]);
     process.current_dir(cwd);
     Ok(process)
 }
@@ -1389,6 +1477,7 @@ fn os_command(
     _command: &str,
     _network: bool,
     _extra_hidden: Vec<Mask>,
+    _reopened: &[PathBuf],
 ) -> Result<Command, ToolError> {
     Err(ToolError::Io(
         "the OS sandbox tier is not available on this platform yet; set isolation.tier = \
@@ -1583,6 +1672,7 @@ mod tests {
                 read_only,
                 &Guards::default(),
                 &[],
+                &[],
             )
             .join(" ")
         };
@@ -1610,6 +1700,7 @@ mod tests {
                 false,
                 guards,
                 hidden,
+                &[],
             )
             .join(" ")
         };
@@ -1649,6 +1740,7 @@ mod tests {
             false,
             &Guards::default(),
             &runtime,
+            &[],
         )
         .join(" ");
         assert!(!none.contains("/run/user"), "{none}");
@@ -2059,6 +2151,7 @@ mod tests {
             false,
             &home_guards(),
             hidden,
+            &[],
         )
         .join(" ")
     }
@@ -2125,6 +2218,76 @@ mod tests {
             args.contains(&format!("-v {workspace}:{workspace} -")),
             "{args}"
         );
+    }
+
+    #[test]
+    fn only_a_read_grant_on_a_sessions_own_folder_reopens_a_hidden_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let data_dir = std::fs::canonicalize(data.path()).unwrap();
+        let attachments = data_dir.join("attachments");
+        let own = attachments.join("1");
+        let deeper = own.join("deeper");
+        let written = attachments.join("2");
+        let tls = data_dir.join("tls");
+        for folder in [&deeper, &written, &tls] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(attachments.join("loose"), "x").unwrap();
+        reopen_read_grants_under([attachments.clone()]);
+        let grant = |path: &Path, writable| GrantedPath {
+            path: path.to_path_buf(),
+            writable,
+        };
+        let grants = [
+            grant(&own, false),
+            grant(&deeper, false),
+            grant(&written, true),
+            grant(&tls, false),
+            grant(&attachments, false),
+            grant(&data_dir, false),
+            grant(&attachments.join("loose"), false),
+        ];
+        let reopened = reopened_grants(&grants);
+        forget_daemon_paths([attachments]);
+        assert_eq!(reopened, std::slice::from_ref(&own));
+
+        let shown = own.display().to_string();
+        assert_eq!(
+            bwrap_reopen(&reopened),
+            ["--ro-bind".to_string(), shown.clone(), shown]
+        );
+        let rules = seatbelt_reopen(&["/data/attachments/1".into()]);
+        assert_eq!(
+            rules,
+            "(allow file-read-metadata (literal \"/data/attachments\"))\
+             (allow file-read* (subpath \"/data/attachments/1\"))"
+        );
+    }
+
+    #[test]
+    fn a_container_mounts_the_sessions_own_folder_read_only_though_its_parent_is_hidden() {
+        let hidden = [Mask::dir("/data/attachments")];
+        let grants = ["/data/attachments/1", "/data/attachments/2"].map(|path| GrantedPath {
+            path: path.into(),
+            writable: false,
+        });
+        let args = container_args_guarding(
+            &[Path::new("/p")],
+            &grants,
+            "img",
+            true,
+            "x",
+            false,
+            &Guards::default(),
+            &hidden,
+            &["/data/attachments/1".into()],
+        )
+        .join(" ");
+        assert!(
+            args.contains("-v /data/attachments/1:/data/attachments/1:ro"),
+            "{args}"
+        );
+        assert!(args.contains("--tmpfs /data/attachments/2"), "{args}");
     }
 
     #[test]
