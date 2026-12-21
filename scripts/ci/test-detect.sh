@@ -454,6 +454,8 @@ for path in \
   crates/imperium-extensions/src/lib.rs crates/imperium-client/src/lib.rs \
   crates/imperium-github/src/http.rs crates/imperium-local/src/caller.rs \
   crates/imperium-web/src/archive.rs crates/imperium-web/src/browser/tools.rs \
+  crates/imperium-config/src/cloud_endpoint.rs crates/imperium-api/src/cloud_host.rs \
+  crates/imperium-core/src/autofix/review/feedback.rs crates/imperium-core/src/autofix/targets.rs \
   .github/actions/setup/action.yml scripts/ci/gate.sh deny.toml runtimes/monty.env; do
   change "$path" sensitive
   expect "$path requires security checks" true "$(train_output security "$before" release/0.2.545 node false)"

@@ -44,6 +44,7 @@ if [[ "$train" == true || ( "${BASE_REF:-}" == experimental && "${HEAD_REF:-}" =
   sensitive+='|^crates/imperium-config/src/(layers|settings/(extensions|remote))\.rs$'
   sensitive+='|^crates/imperium-(extensions/src/lib|client/src/lib|github/src/http|local/src/caller)\.rs$'
   sensitive+='|^crates/imperium-web/src/(archive|browser/tools)\.rs$'
+  sensitive+='|^crates/imperium-(config/src/cloud_endpoint|api/src/cloud_host|core/src/autofix/(review/feedback|targets))\.rs$'
   # Source files named after what they guard, so that new ones are caught. Tests are left out.
   named='([Pp]ermission|[Pp]olic(y|ies)|[Aa]pproval|[Ss]andbox|[Cc]onfine|[Ss]ecret|[Cc]redential|[Tt]rust'
   named+='|[Oo][Aa]uth|[Pp]airing|Auth|Access|(Gate|Guard)([^a-z]|$)|[/_]token\.(rs|ts|py)$'
