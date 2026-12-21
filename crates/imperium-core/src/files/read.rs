@@ -5,13 +5,16 @@
 //! without a read that could wait for ever.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use base64::Engine;
 use cap_std::fs::{Dir, OpenOptions};
 use imperium_protocol::methods::{FileContent, FileImage, FileKind};
+use imperium_protocol::subagent_result::MAX_REPORT_BYTES;
 use sha2::{Digest, Sha256};
 
-use super::FilesError;
+use super::{FilesError, names};
+use crate::state::DaemonState;
 
 /// Most text bytes in one read.
 pub const MAX_TEXT: u64 = 1024 * 1024;
@@ -49,6 +52,10 @@ pub(super) fn read(
     offset: u64,
     length: u64,
 ) -> Result<FileContent, FilesError> {
+    page(open_for_read(dir, names)?, offset, length, Some(PAGED))
+}
+
+fn open_for_read(dir: &Dir, names: &[&str]) -> Result<cap_std::fs::File, FilesError> {
     if names.is_empty() {
         return Err(FilesError::NotAFile);
     }
@@ -62,10 +69,84 @@ pub(super) fn read(
         // file, and the file is checked below before anything is read.
         options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
     }
-    let file = dir
-        .open_with(&relative, &options)
-        .map_err(|error| open_error(dir, &relative, &error))?;
-    page(file, offset, length, Some(PAGED))
+    dir.open_with(&relative, &options)
+        .map_err(|error| open_error(dir, &relative, &error))
+}
+
+fn regular_metadata(file: &cap_std::fs::File) -> Result<cap_std::fs::Metadata, FilesError> {
+    let metadata = file.metadata().map_err(FilesError::Io)?;
+    if !metadata.is_file() {
+        return Err(FilesError::NotAFile);
+    }
+    Ok(metadata)
+}
+
+impl DaemonState {
+    /// Reads a report through the same session root guard as a paged file read.
+    pub(crate) async fn read_scratch_report(
+        &self,
+        session_id: &str,
+        root: u32,
+        name: &str,
+    ) -> Result<String, String> {
+        let files = self
+            .session_files(session_id)
+            .map_err(|error| error.to_string())?;
+        names::components(name).map_err(|error| error.to_string())?;
+        self.record_daemon_folders();
+        let service = Arc::clone(&self.files);
+        let work = {
+            let files = Arc::clone(&files);
+            let name = name.to_owned();
+            move || {
+                let names = names::components(&name)?;
+                service.with_root(&files, root, |dir| read_report(dir, &names))
+            }
+        };
+        let (result, rerecorded) = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| FilesError::Join(error.to_string()).to_string())?
+            .map_err(|error| error.to_string())?;
+        if rerecorded {
+            self.record_root_ids(&files.id, &files.records());
+        }
+        result.map_err(str::to_owned)
+    }
+}
+
+type ReportContent = Result<String, &'static str>;
+
+const REPORT_TOO_LARGE: &str = "the referenced result file exceeds 64 KiB";
+
+fn read_report(dir: &Dir, names: &[&str]) -> Result<ReportContent, FilesError> {
+    let mut file = open_for_read(dir, names)?;
+    if regular_metadata(&file)?.len() > MAX_REPORT_BYTES {
+        return Ok(Err(REPORT_TOO_LARGE));
+    }
+    read_report_body(&mut file)
+}
+
+fn read_report_body(file: &mut impl Read) -> Result<ReportContent, FilesError> {
+    let bytes = read_up_to(file, MAX_REPORT_BYTES as usize)?;
+    // The file can grow after its size is checked. Keep the overflow probe out of the buffer.
+    if bytes.len() as u64 == MAX_REPORT_BYTES {
+        match file.read_exact(&mut [0]) {
+            Ok(()) => return Ok(Err(REPORT_TOO_LARGE)),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(error) => return Err(FilesError::Io(error)),
+        }
+    }
+    if image_mime(&bytes).is_some() || bytes.contains(&0) {
+        return Ok(Err("the referenced result file is not text"));
+    }
+    Ok(String::from_utf8(bytes)
+        .map(|mut text| {
+            if text.starts_with('\u{feff}') {
+                text.replace_range(..3, "");
+            }
+            text
+        })
+        .map_err(|_| "the referenced result file must be valid UTF-8"))
 }
 
 /// A page of an open file. `refusal` says why a save of it would be refused; the reason of a file
@@ -76,10 +157,7 @@ fn page(
     length: u64,
     refusal: Option<&str>,
 ) -> Result<FileContent, FilesError> {
-    let metadata = file.metadata().map_err(FilesError::Io)?;
-    if !metadata.is_file() {
-        return Err(FilesError::NotAFile);
-    }
+    let metadata = regular_metadata(&file)?;
     let size = metadata.len();
     let modified_ms = modified_ms(&metadata);
     let file_id = super::open::identity_of(&metadata).ok();
@@ -585,6 +663,50 @@ mod tests {
         let mut exact = std::io::repeat(7).take(size - 100);
         let bytes = read_image(&mut exact, vec![1; 100]).unwrap().unwrap();
         assert_eq!(bytes.len() as u64, size);
+    }
+
+    #[test]
+    fn report_limit_is_inclusive_and_rejects_oversize_images() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = Dir::open_ambient_dir(scratch.path(), cap_std::ambient_authority()).unwrap();
+        let mut file = dir.create("report.md").unwrap();
+        io::copy(&mut io::repeat(b'x').take(MAX_REPORT_BYTES), &mut file).unwrap();
+        drop(file);
+        let report = read_report(&dir, &["report.md"]).unwrap().unwrap();
+        assert_eq!(report.len() as u64, MAX_REPORT_BYTES);
+        assert!(report.bytes().all(|byte| byte == b'x'));
+
+        dir.write("image.md", b"GIF89a").unwrap();
+        let mut options = OpenOptions::new();
+        options.write(true);
+        dir.open_with("image.md", &options)
+            .unwrap()
+            .set_len(MAX_REPORT_BYTES + 1)
+            .unwrap();
+        assert_eq!(
+            read_report(&dir, &["image.md"]).unwrap(),
+            Err(REPORT_TOO_LARGE)
+        );
+    }
+
+    #[test]
+    fn report_read_checks_for_growth_past_the_limit() {
+        let mut source = io::repeat(b'x').take(MAX_REPORT_BYTES + 2);
+        assert_eq!(
+            read_report_body(&mut source).unwrap(),
+            Err(REPORT_TOO_LARGE)
+        );
+        assert_eq!(source.limit(), 1);
+    }
+
+    #[test]
+    fn reports_require_utf8_text() {
+        let mut utf8 = b"\xef\xbb\xbfvalid".as_slice();
+        assert_eq!(read_report_body(&mut utf8).unwrap().unwrap(), "valid");
+        for invalid in [b"\xffbad".as_slice(), b"\xff\xfeh\0", b"binary\0", b"GIF89a"] {
+            let mut source = invalid;
+            assert!(read_report_body(&mut source).unwrap().is_err());
+        }
     }
 
     #[test]
