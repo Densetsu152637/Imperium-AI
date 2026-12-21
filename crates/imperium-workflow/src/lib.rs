@@ -159,6 +159,7 @@ pub type SkillLoader = Arc<dyn Fn(&str, Option<&str>) -> Result<String, String> 
 pub struct ContextIndex {
     packs: Vec<Pack>,
     project_dir: PathBuf,
+    pack_only: bool,
     instructions: Vec<String>,
     docs: Vec<DocChunk>,
     skills: Option<SkillLoader>,
@@ -169,6 +170,7 @@ impl std::fmt::Debug for ContextIndex {
         f.debug_struct("ContextIndex")
             .field("packs", &self.packs)
             .field("project_dir", &self.project_dir)
+            .field("pack_only", &self.pack_only)
             .field("instructions", &self.instructions)
             .field("docs", &self.docs)
             .field("skills", &self.skills.is_some())
@@ -221,15 +223,35 @@ impl ContextIndex {
             docs: docs::index(project_dir),
             packs,
             project_dir: project_dir.to_path_buf(),
+            pack_only: false,
             instructions,
+            skills: None,
+        }
+    }
+
+    /// Creates an evaluation index for one explicitly selected pack.
+    ///
+    /// Stores the project path for callers, without discovering its files or accepting project
+    /// references. Skill and import reads are confined to the selected pack.
+    pub fn pack_only(project: &Path, mut pack: Pack) -> Self {
+        pack.trusted = false;
+        Self {
+            packs: vec![pack],
+            project_dir: project.to_path_buf(),
+            pack_only: true,
+            instructions: Vec::new(),
+            docs: Vec::new(),
             skills: None,
         }
     }
 
     /// The index serving `skill:` references (and stubs that moved to a skill) through
     /// `loader`, the session's skill loader with the packs' `skills/` folders registered.
+    /// An isolated index always reads its own pack skills directly.
     pub fn with_skills(mut self, loader: SkillLoader) -> Self {
-        self.skills = Some(loader);
+        if !self.pack_only {
+            self.skills = Some(loader);
+        }
         self
     }
 
@@ -526,6 +548,9 @@ impl ContextIndex {
         let (source, rest) = reference
             .split_once(':')
             .ok_or_else(|| LoadError::BadReference(reference.into()))?;
+        if source == PROJECT && self.pack_only {
+            return Err(LoadError::UnknownPack(source.into()));
+        }
         if source == SKILL {
             return self.load_skill(role, reference, rest);
         }
@@ -585,6 +610,18 @@ impl ContextIndex {
                 return Err(LoadError::RootOnly(reference.into(), why));
             }
         }
+        let file = if self.pack_only {
+            let canonical = std::fs::canonicalize(file)
+                .map_err(|error| LoadError::Io(reference.into(), error))?;
+            let boundary = std::fs::canonicalize(root)
+                .map_err(|error| LoadError::Io(reference.into(), error))?;
+            if !canonical.starts_with(boundary) || !canonical.is_file() {
+                return Err(LoadError::Outside(reference.into()));
+            }
+            canonical
+        } else {
+            file
+        };
         if anchor.is_empty()
             && (entry == Some(path)
                 || pack.and_then(|pack| pack.host_entry.as_deref()) == Some(path)
@@ -629,12 +666,17 @@ impl ContextIndex {
             {
                 return Err(LoadError::RootOnly(reference.into(), why));
             }
-            if let Some(pack_text) = pack.and_then(|pack| pack.read_target(path))
+            if let Some(pack_text) = pack.and_then(|pack| self.read_pack_target(pack, path))
                 && lane::claude_file(&pack_text)
             {
                 return Err(LoadError::ClaudeOnly(reference.into()));
             }
-            let text = imports::expand(&file, &policy)
+            let expanded = if self.pack_only {
+                imports::expand_without_home(&file, &policy)
+            } else {
+                imports::expand(&file, &policy)
+            };
+            let text = expanded
                 .map(|expanded| expanded.text)
                 .map_err(|error| LoadError::Io(reference.into(), error))?;
             return Ok(text);
@@ -679,6 +721,14 @@ impl ContextIndex {
         })
     }
 
+    fn read_pack_target(&self, pack: &Pack, base: &str) -> Option<String> {
+        if self.pack_only {
+            pack.read_local_target(base)
+        } else {
+            pack.read_target(base)
+        }
+    }
+
     /// A `skill:` reference (`rest` is what follows `skill:`), served by the skill loader.
     fn load_skill(&self, role: &str, reference: &str, rest: &str) -> Result<String, LoadError> {
         let (base, anchor) = rest.split_once('#').unwrap_or((rest, ""));
@@ -700,7 +750,7 @@ impl ContextIndex {
             .find(|pack| pack.skill_named(name).is_some())
             .ok_or_else(|| LoadError::UnknownSkill(name.into()))?;
         let key = format!("{SKILL}:{base}");
-        let original = pack.read_target(&key);
+        let original = self.read_pack_target(pack, &key);
         if original
             .as_deref()
             .is_some_and(|text| lane::denied(text, anchor))
@@ -712,11 +762,15 @@ impl ContextIndex {
         {
             return Err(LoadError::RootOnly(reference.into(), why));
         }
-        let loader = self
-            .skills
-            .as_ref()
-            .ok_or_else(|| LoadError::NoSkills(reference.into()))?;
-        let text = loader(name, file).map_err(|error| LoadError::Skill(reference.into(), error))?;
+        let text = if self.pack_only {
+            original.ok_or_else(|| LoadError::Outside(reference.into()))?
+        } else {
+            let loader = self
+                .skills
+                .as_ref()
+                .ok_or_else(|| LoadError::NoSkills(reference.into()))?;
+            loader(name, file).map_err(|error| LoadError::Skill(reference.into(), error))?
+        };
         if lane::denied(&text, anchor) {
             return Err(LoadError::ClaudeOnly(reference.into()));
         }
@@ -752,7 +806,7 @@ impl ContextIndex {
             .iter()
             .find(|pack| pack.skill_named(name).is_some())?;
         let key = format!("{SKILL}:{base}");
-        let text = pack.read_target(&key)?;
+        let text = self.read_pack_target(pack, &key)?;
         let text = if anchor.is_empty() {
             text
         } else {
