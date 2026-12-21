@@ -14,14 +14,37 @@
    needs no rule per surface: tokens.css gives every --glass-* token its opaque partner, and the
    last rules here turn backdrop-filter off, so it computes to none. */
 
-/* The backdrop: a colour under a gradient, so a flat backdrop (--backdrop: none) is still --bg. */
-.app {
+/* The backdrop: a colour under a gradient, so a flat backdrop (--backdrop: none) is still --bg.
+   The preview in Settings → Appearance is the same backdrop in small. */
+.app,
+.glass-preview {
   background-color: var(--bg);
   background-image: var(--backdrop);
 }
 
+/* The desktop draws the gradients once into a picture and paints that instead, as an inline
+   background-image over this rule (apps/desktop src/app/backdrop): WebKit repaints every layer
+   of a gradient stack on the processor whenever a pane scrolls over it. The picture fills the
+   box as the gradients do, and is stretched for the moment a resize takes to settle. */
+.app {
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+}
+
+/* Native glass (data-native="on": the window itself is Acrylic, Mica or vibrancy): nothing opaque
+   is painted under the backdrop, whose ground is thinned by --backing-alpha (tokens.css), so the
+   blurred desktop shows through it, then through the lights and the panes. The ground is never
+   thinner than keeps text readable over a white or a black desktop. Reduced transparency never
+   has data-native="on". */
+:root[data-native="on"],
+:root[data-native="on"] body,
+:root[data-native="on"] .app {
+  background-color: transparent;
+}
+
 /* Tier 0, the reading surface: the session column. */
-.panel[data-panel="session"] {
+.panel[data-panel="session"],
+.glass-preview-reading {
   background: var(--glass-0);
 }
 
@@ -29,7 +52,8 @@
 .titlebar,
 .rail,
 .connection-banner,
-.app-panel .panel-window {
+.app-panel .panel-window,
+.glass-preview-pane {
   background-color: var(--glass-1);
 }
 
@@ -46,8 +70,10 @@
 .queue li,
 .permission,
 .questions,
+.approval-card,
 .session-drawer,
-.composer {
+.composer,
+.glass-preview-card {
   background-color: var(--glass-2);
 }
 
@@ -62,8 +88,9 @@
 .jump-latest,
 .layout-drag-ghost,
 .split-cell.away.sheet-cell,
-.failure-toasts-list > *,
-.failure-toasts > .download-tray,
+.info-tip,
+.toast-list > .toast,
+.toast-host > .download-tray,
 .first-use-tip,
 .tour-card {
   background-color: var(--glass-3);

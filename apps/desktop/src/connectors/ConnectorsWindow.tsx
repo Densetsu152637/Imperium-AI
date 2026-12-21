@@ -199,7 +199,7 @@ export function ConnectorsWindow({
 
   let body: ReactNode;
   if (!client) {
-    body = <EmptyState icon={Plug} title="Not connected" body="Connect to imperium-core to manage connectors." />;
+    body = <EmptyState icon={Plug} title="Not connected" body="Connect to Imperium Core to manage connectors." />;
   } else if (view.kind === "add") {
     body = (
       <AddForm
@@ -302,7 +302,7 @@ export function ConnectorsWindow({
       onKeyDown={onKeyDown}
       notice={
         <>
-          {restartNeeded && <Notice tone="info">Restart imperium-core for plugin changes to apply to new sessions.</Notice>}
+          {restartNeeded && <Notice tone="info">Restart Imperium Core for plugin changes to apply to new sessions.</Notice>}
           {error && (
             <Notice tone="danger" action={<IconButton icon={X} label="Dismiss" size="sm" onClick={() => setError(null)} />}>
               {error}

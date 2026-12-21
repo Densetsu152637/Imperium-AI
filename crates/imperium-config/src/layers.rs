@@ -197,16 +197,19 @@ impl Config {
         config
     }
 
-    /// Looks up a dotted key such as `daemon.port`.
+    /// Looks up a dotted key such as `daemon.port`, written as TOML writes one: a part may be
+    /// quoted, so a local model whose id holds a dot is
+    /// `runtime.llamacpp.models."Qwen3.5-9B-Q8_0".context`.
     pub fn explain(&self, key: &str) -> Option<Explained<'_>> {
-        let mut parts = key.split('.');
-        let mut value = self.merged.get(parts.next()?)?;
-        for part in parts {
+        let parts = key_parts(key)?;
+        let (first, rest) = parts.split_first()?;
+        let mut value = self.merged.get(first)?;
+        for part in rest {
             value = value.as_table()?.get(part)?;
         }
         Some(Explained {
             value,
-            source: self.origins.get(key),
+            source: self.origins.get(&parts.join(".")),
         })
     }
 
@@ -331,6 +334,27 @@ fn merge_into(
     }
 }
 
+/// The parts of a dotted TOML key (`a.b`, `a."b.c"`), unquoted; `None` when it does not read as
+/// one.
+pub fn key_parts(key: &str) -> Option<Vec<String>> {
+    let parsed = toml_edit::Key::parse(key).ok()?;
+    Some(parsed.iter().map(|part| part.get().to_owned()).collect())
+}
+
+/// A local model's own setting, `runtime.llamacpp.models."<id>".<setting>` (the id quoted or
+/// not), as the id and the setting. Such keys are not in the settings table: they are saved in
+/// the app file, as the model dialog saves them.
+pub fn local_model_key(key: &str) -> Option<(String, String)> {
+    match key_parts(key)?.as_slice() {
+        [runtime, llamacpp, models, id, setting]
+            if runtime == "runtime" && llamacpp == "llamacpp" && models == "models" =>
+        {
+            Some((id.clone(), setting.clone()))
+        }
+        _ => None,
+    }
+}
+
 fn is_at_or_below(key: &str, path: &str) -> bool {
     key == path
         || key
@@ -403,12 +427,41 @@ fn read_layers(
     }
     let env: Vec<(String, String)> = env.into_iter().collect();
     let spawned = env.iter().any(|(name, _)| name == SPAWNED_MARK);
-    let mut variables = Layer::from_env(env);
+    let mut variables = without_escalation_variables(Layer::from_env(env), warnings);
     if spawned {
         variables = without_user_only_variables(variables, warnings);
     }
     layers.extend(narrow_limits(&layers, variables, warnings));
     Ok(layers)
+}
+
+/// The `IMPERIUM_*` layers without the `escalation.*` keys, each one named in `warnings`: an
+/// environment variable cannot bind escalation, whoever started the process (a variable is
+/// inherited by anything the daemon starts, so it is not the user's own word).
+fn without_escalation_variables(variables: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
+    variables
+        .into_iter()
+        .filter(|layer| {
+            let Source::Environment(name) = &layer.source else {
+                return true;
+            };
+            let key = name
+                .strip_prefix(ENV_PREFIX)
+                .unwrap_or(name)
+                .split(ENV_SEPARATOR)
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .join(".");
+            if key != "escalation" && !key.starts_with("escalation.") {
+                return true;
+            }
+            warnings.push(format!(
+                "environment variable {name}: ignored {key}: escalation is bound only from your \
+                 own config.toml, never from the environment"
+            ));
+            false
+        })
+        .collect()
 }
 
 /// What every command the daemon starts for an agent carries in its environment (as
@@ -573,6 +626,11 @@ pub(crate) const USER_ONLY_SETTINGS: &[&str] = &[
     "secrets.directory",
     "github.token_source",
     "daemon.socket_dir",
+    // The escalation binding (a takeover of a task that keeps being rejected): only the user's own
+    // config.toml binds it, and not the environment either (`without_escalation_variables`).
+    "escalation.profile",
+    "escalation.kinds",
+    "escalation.threshold",
     // The whole table, so a key added to it later is covered too.
     "remote.tls",
 ];
@@ -722,6 +780,120 @@ mod tests {
         assert!(section.value.is_table());
         assert_eq!(section.source, None);
         assert!(config.explain("daemon.missing").is_none());
+    }
+
+    /// Escalation is bound only from the user's own `config.toml`: the app settings file, an
+    /// environment variable (the user's own shell included) and a project's files cannot bind it,
+    /// and each says so. Nothing is bound by default.
+    #[test]
+    fn escalation_is_bound_only_from_the_users_own_config_file() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let unbound = load(&paths, None, []).unwrap();
+        let settings = unbound.settings().unwrap();
+        assert!(!settings.escalation.bound());
+        assert_eq!(settings.escalation.kinds, ["critic_rejected"]);
+        assert_eq!(settings.escalation.threshold, 2);
+
+        let bound_elsewhere = "[escalation]
+profile = 'consul'
+kinds = ['tool_failed']
+threshold = 3
+";
+        std::fs::write(paths.app_models_file(), bound_elsewhere).unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(project.join(".imperium")).unwrap();
+        std::fs::write(
+            project.join(".imperium").join("config.toml"),
+            bound_elsewhere,
+        )
+        .unwrap();
+        let variables = [
+            ("IMPERIUM_ESCALATION__PROFILE", "'consul'"),
+            ("IMPERIUM_ESCALATION__THRESHOLD", "3"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        for vars in [variables.to_vec(), Vec::new()] {
+            let config = load(&paths, Some(&project), vars).unwrap();
+            assert!(!config.settings().unwrap().escalation.bound());
+            assert!(config.explain("escalation.profile").is_none());
+        }
+        let config = load(&paths, Some(&project), variables.clone()).unwrap();
+        let warnings = config.warnings().join(
+            "
+",
+        );
+        assert!(warnings.contains("models.toml") || warnings.contains("escalation.profile"));
+        assert!(
+            warnings.contains("IMPERIUM_ESCALATION__PROFILE"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("is not merged"), "{warnings}");
+        // An agent's process (the spawn mark) gets the same.
+        let mut marked = variables.to_vec();
+        marked.push(("IMPERIUM_SPAWNED_BY_DAEMON".into(), "1".into()));
+        let config = load(&paths, None, marked).unwrap();
+        assert!(!config.settings().unwrap().escalation.bound());
+
+        // The user's own file binds it.
+        std::fs::write(paths.user_config_file(), bound_elsewhere).unwrap();
+        let config = load(&paths, None, variables).unwrap();
+        let escalation = config.settings().unwrap().escalation;
+        assert_eq!(escalation.profile, "consul");
+        assert_eq!(escalation.kinds, ["tool_failed"]);
+        assert_eq!(escalation.threshold, 3);
+        // A kind that does not exist, or a threshold out of range, is refused.
+        for bad in [
+            "[escalation]
+kinds = ['everything']
+",
+            "[escalation]
+threshold = 0
+",
+            "[escalation]
+threshold = 11
+",
+            "[escalation]
+profile = 'consul'
+kinds = []
+",
+        ] {
+            std::fs::write(paths.user_config_file(), bad).unwrap();
+            assert!(load(&paths, None, []).unwrap().settings().is_err(), "{bad}");
+        }
+    }
+
+    /// A local model's own setting is explained by its key, the id quoted or not; the pilot's
+    /// `config explain runtime.llamacpp.models."<id>".context` was refused.
+    #[test]
+    fn a_per_model_key_is_explained_with_its_id_quoted_or_not() {
+        let app = Source::App("models.toml".into());
+        let config = Config::from_layers([layer(
+            app.clone(),
+            "[runtime.llamacpp.models.\"Qwen3.5-9B\"]
+context = 4096
+             [runtime.llamacpp.models.Coder]
+slots = 2",
+        )]);
+        let dotted = config
+            .explain(r#"runtime.llamacpp.models."Qwen3.5-9B".context"#)
+            .unwrap();
+        assert_eq!(dotted.value, &Value::Integer(4096));
+        assert_eq!(dotted.source, Some(&app));
+        for key in [
+            "runtime.llamacpp.models.Coder.slots",
+            r#"runtime.llamacpp.models."Coder".slots"#,
+        ] {
+            let plain = config.explain(key).unwrap();
+            assert_eq!(plain.value, &Value::Integer(2), "{key}");
+            assert_eq!(plain.source, Some(&app), "{key}");
+        }
+        assert!(
+            config
+                .explain("runtime.llamacpp.models.\"unclosed")
+                .is_none()
+        );
     }
 
     /// A process an agent's command started (it carries the spawn mark) takes no `IMPERIUM_*`
@@ -894,7 +1066,7 @@ mod tests {
             0.8
         );
         assert_eq!(endpoint.kind, "openai");
-        assert_eq!(settings.agents.max_steps, 50);
+        assert_eq!(settings.agents.max_steps, 0);
 
         let bad_secret = Config::from_layers([
             Layer::defaults(),
@@ -1219,6 +1391,94 @@ max_wait_s = 9",
         );
         assert!(settings.models.folders.is_empty());
         assert_eq!(settings.hardware.vram_mb, None);
+    }
+
+    #[test]
+    fn gpu_profile_switching_is_off_by_default_and_needs_both_profiles() {
+        let load = |toml: &str| {
+            Config::from_layers([
+                Layer::defaults(),
+                layer(Source::User("c.toml".into()), toml),
+            ])
+            .settings()
+            .unwrap()
+            .gpu
+        };
+        let defaults = Config::from_layers([Layer::defaults()])
+            .settings()
+            .unwrap()
+            .gpu;
+        assert!(!defaults.enabled && !defaults.switching());
+        assert_eq!(defaults.backend, crate::GpuBackend::Afterburner);
+        assert!(
+            defaults
+                .afterburner_path
+                .to_string_lossy()
+                .ends_with("MSIAfterburner.exe")
+        );
+        assert_eq!(
+            (defaults.compute_profile, defaults.restore_profile),
+            (None, None)
+        );
+
+        // Enabling alone does not switch: Imperium will not guess a profile number.
+        assert!(
+            !load(
+                "[gpu]
+enabled = true
+"
+            )
+            .switching()
+        );
+        assert!(
+            !load(
+                "[gpu]
+enabled = true
+compute_profile = 1
+"
+            )
+            .switching()
+        );
+        // An out-of-range number is a clear config error, not a silent no-op.
+        for bad in ["6", "0", "300", "-1"] {
+            let error = Config::from_layers([
+                Layer::defaults(),
+                layer(
+                    Source::User("c.toml".into()),
+                    &format!(
+                        "[gpu]
+enabled = true
+compute_profile = 1
+restore_profile = {bad}
+"
+                    ),
+                ),
+            ])
+            .settings()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("from 1 to 5"), "{bad}: {error}");
+        }
+        let on = load(
+            "[gpu]
+enabled = true
+compute_profile = 1
+restore_profile = 2
+max_clock_mhz = 2800
+",
+        );
+        assert!(on.switching());
+        assert_eq!(on.max_clock_mhz, Some(2800));
+        // Both profiles set but not enabled: still off.
+        assert!(
+            !load(
+                "[gpu]
+compute_profile = 1
+restore_profile = 2
+"
+            )
+            .switching()
+        );
     }
 
     #[test]

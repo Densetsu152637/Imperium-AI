@@ -1,0 +1,244 @@
+/* The new-session view: an intro, the first-message composer, and the session's options. */
+.new-session-view {
+  justify-content: center;
+  padding-bottom: 10vh;
+}
+
+.new-session-intro {
+  margin-bottom: var(--sp-4);
+}
+
+.new-session-intro h3 {
+  margin: 0 0 var(--sp-1);
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+}
+
+.new-session-intro p {
+  margin: 0;
+  overflow: hidden;
+  font-size: var(--fs-md);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.new-session-error {
+  margin-bottom: var(--sp-2);
+}
+
+.new-session-options {
+  margin-top: var(--sp-2);
+}
+
+.new-session-worktree {
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+.new-session-subfolder {
+  min-width: 9rem;
+  max-width: 14rem;
+  font-size: var(--fs-sm);
+}
+
+.conversation {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  padding: var(--sp-5) var(--session-gutter) var(--sp-6);
+  /* Room for the scrollbar on both sides keeps the column centred over the composer. */
+  scrollbar-gutter: stable both-edges;
+  /* Text fades out just above the composer, so it reads as floating. */
+  mask-image: linear-gradient(to bottom, currentcolor calc(100% - var(--sp-5)), transparent);
+}
+
+/* Every entry sits in the one reading column; the user's turn, below, aligns right inside it. */
+.conversation > * {
+  flex: none;
+  width: 100%;
+  max-width: var(--col-max);
+  margin-inline: auto;
+  animation: rise-in var(--dur-base) var(--ease-enter);
+}
+
+/* Jump to latest: floats over the bottom of a transcript the reader has scrolled up in. The
+   anchor has no height, so it sits on the conversation's bottom edge without moving the layout. */
+.jump-latest-anchor {
+  position: relative;
+  height: 0;
+  z-index: var(--z-raised);
+}
+
+.jump-latest {
+  position: absolute;
+  bottom: var(--sp-3);
+  /* Centred without a transform, which the rise-in animation owns. */
+  left: 0;
+  right: 0;
+  width: fit-content;
+  margin-inline: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-full);
+  background: var(--surface-raised);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  box-shadow: var(--elev-2);
+  animation: rise-in var(--dur-base) var(--ease-enter);
+}
+
+.jump-latest:hover,
+.jump-latest:focus-visible {
+  color: var(--text);
+  background: var(--surface-raised);
+  border-color: var(--border-strong);
+}
+
+.jump-latest-count {
+  min-width: 1.4em;
+  padding: 0 var(--sp-1);
+  border-radius: var(--radius-full);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.jump-latest-dot {
+  width: calc(7 * var(--px));
+  height: calc(7 * var(--px));
+  border-radius: var(--radius-full);
+  background: var(--accent-strong);
+}
+
+/* The user's turn: a soft bubble at the right edge of the reading column */
+.conversation > .message.user {
+  width: fit-content;
+  max-width: min(85%, calc(var(--col-max) * 0.85));
+  margin-left: auto;
+  margin-right: max(0px, calc((100% - var(--col-max)) / 2));
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface-active);
+  border-radius: var(--radius);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The assistant's turn: plain flowing text (a comparison's replies read the same way) */
+:is(.message.assistant, .compare-reply) > :first-child {
+  margin-top: 0;
+}
+
+:is(.message.assistant, .compare-reply) > :last-child {
+  margin-bottom: 0;
+}
+
+:is(.message.assistant, .compare-reply) p,
+:is(.message.assistant, .compare-reply) ul,
+:is(.message.assistant, .compare-reply) ol {
+  margin: 0 0 0.8em;
+}
+
+:is(.message.assistant, .compare-reply) ul,
+:is(.message.assistant, .compare-reply) ol {
+  padding-left: 1.5em;
+}
+
+:is(.message.assistant, .compare-reply) li + li {
+  margin-top: 0.25em;
+}
+
+:is(.message.assistant, .compare-reply) h1,
+:is(.message.assistant, .compare-reply) h2,
+:is(.message.assistant, .compare-reply) h3,
+:is(.message.assistant, .compare-reply) h4 {
+  margin: 1.4em 0 0.5em;
+  line-height: var(--lh-tight);
+  font-weight: var(--fw-semibold);
+}
+
+:is(.message.assistant, .compare-reply) h1 {
+  font-size: 1.4em;
+}
+
+:is(.message.assistant, .compare-reply) h2 {
+  font-size: 1.15em;
+}
+
+:is(.message.assistant, .compare-reply) h3,
+:is(.message.assistant, .compare-reply) h4 {
+  font-size: 1em;
+}
+
+:is(.message.assistant, .compare-reply) a {
+  color: var(--link);
+  text-underline-offset: 2px;
+}
+
+:is(.message.assistant, .compare-reply) blockquote {
+  margin: 0 0 0.8em;
+  padding-left: var(--sp-3);
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+:is(.message.assistant, .compare-reply) hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1.4em 0;
+}
+
+:is(.message.assistant, .compare-reply) :not(pre) > code {
+  padding: 0.1em 0.35em;
+  background: var(--surface-active);
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-code);
+}
+
+:is(.message.assistant, .compare-reply) pre {
+  margin: 0 0 0.8em;
+  padding: var(--sp-3) var(--sp-4);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: var(--fs-code);
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+  max-width: none;
+}
+
+/* A table scrolls inside itself, so a wide one never widens the column. */
+:is(.message.assistant, .compare-reply) table {
+  display: block;
+  max-width: 100%;
+  margin: 0 0 0.8em;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+}
+
+:is(.message.assistant, .compare-reply) td,
+:is(.message.assistant, .compare-reply) th {
+  padding: var(--sp-1) var(--sp-3);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+:is(.message.assistant, .compare-reply) th {
+  border-bottom-color: var(--border-strong);
+  color: var(--text-muted);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+}

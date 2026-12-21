@@ -31,10 +31,14 @@
   .settings-nav .settings-nav-item.active,
   .settings-nav .settings-nav-item.active:hover:not(:disabled),
   .chip[aria-pressed="true"],
+  .segmented-option.checked,
+  .segmented-option.checked:hover:not(:disabled),
   .layout-toggle[aria-pressed="true"],
   .layout-toggle[aria-pressed="true"]:hover:not(:disabled),
   .panel-pin[aria-pressed="true"],
   .budget-row[aria-pressed="true"],
+  .md-toggle[aria-pressed="true"],
+  .md-toggle[aria-pressed="true"]:hover:not(:disabled),
   button.tile-choice[aria-checked="true"],
   .compare-models label.on,
   .layout-window-zone.active {
@@ -252,5 +256,24 @@
     color: CanvasText;
     background: Canvas;
     border-color: CanvasText;
+  }
+
+  /* The segmented control's checked choice: filled with Highlight, like a switch that is on. */
+  .segmented-option.checked,
+  .segmented-option.checked:hover:not(:disabled) {
+    background: Highlight;
+    color: HighlightText;
+  }
+
+  /* A meter's fill: forced backgrounds would drop it, so it is drawn in the text colour. */
+  .ui-meter-track {
+    border-color: CanvasText;
+  }
+
+  .ui-meter-fill,
+  .ui-meter.tone-warn .ui-meter-fill,
+  .ui-meter.tone-danger .ui-meter-fill {
+    forced-color-adjust: none;
+    background: CanvasText;
   }
 }

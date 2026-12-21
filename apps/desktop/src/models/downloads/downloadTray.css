@@ -1,4 +1,4 @@
-/* The model downloads card at the foot of the corner stack (shell.css .failure-toasts): a raised
+/* The model downloads card at the foot of the corner stack (the ToastHost, primitives.css .toast-host): a raised
    card, one row a download, the failed ones in the danger colour. */
 
 .download-tray {

@@ -47,10 +47,37 @@ read_only?: boolean,
  */
 harness?: string, 
 /**
+ * Ask for the session's caller key (`SessionCreateResult.caller_key`): the right to allow
+ * this session's permission requests, and only this session's, from any later connection
+ * that presents it with `session.respond`. It is given only to a creating connection that
+ * is a process of the user's own on the local socket (the person check every grant passes),
+ * never on a server, to a paired device, over loopback TCP or to a process an agent ran;
+ * otherwise the session is created without one and a warning says why. Added in 0.109.
+ */
+caller_key?: boolean, 
+/**
+ * With `project_dir`: an environment made for the folder (none had it as its working
+ * directory) is temporary (`EnvironmentInfo.temporary`). An environment that already
+ * had the folder is used as it is and stays the user's. Added in 0.110.
+ */
+temporary_environment?: boolean, 
+/**
+ * The session is this connection's task: when the connection ends, the daemon archives
+ * the session once it has nothing left to do (idle, or its turn failed with nobody to
+ * answer; a session waiting on a permission, a question or a usage limit waits until its
+ * turn is over), after a short grace in which a client that connected again may claim it
+ * back with `session.control` `release_on_idle`. Only a session in a temporary
+ * environment is archived this way, which deletes the environment's record with the last
+ * of them; a session in the user's own environment is never touched. Survives the client
+ * being killed, which no end-of-input handling can. Added in 0.110.
+ */
+release_on_idle?: boolean, 
+/**
  * The session's mode: `chat` runs the native loop, `code` the harness `harness.select`
  * names (else `std:default`; needs `ratio.enabled`). Unset, the default of the
  * environment: chat in Home, code in any other environment when `ratio.enabled` allows,
  * else chat. A resumed session keeps its recorded mode. With `harness`, the two must
- * agree. Added in 0.115.
+ * agree. Added in 0.117.
  */
 mode?: SessionMode, };
+

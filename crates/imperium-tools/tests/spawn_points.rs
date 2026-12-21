@@ -92,6 +92,18 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
          hooks.rs) for a hook the user configured or approved; no tool call reaches it",
     ),
     (
+        "files/tests.rs",
+        ".output()",
+        1,
+        "test-only: the unit tests make a directory junction with `cmd /C mklink /J` on Windows (the module was split out of files.rs, so the scan counts it as production); no tool call reaches it",
+    ),
+    (
+        "files/tests.rs",
+        "Command::new(",
+        1,
+        "test-only: the unit tests make a directory junction with `cmd /C mklink /J` on Windows (the module was split out of files.rs, so the scan counts it as production); no tool call reaches it",
+    ),
+    (
         "runtime.rs",
         "Command::new(",
         1,
@@ -100,6 +112,21 @@ const SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
          reaches those only through remote_files, whose remote() checks the flag before the \
          runner is asked, and Processes::start_remote, which checks it before anything is \
          built; the daemon's own runtime checks also call it, and those belong to no workspace",
+    ),
+    (
+        "internal.rs",
+        "Command::new(",
+        1,
+        "output_in_unit (called by output_blocking), whose placeholder command is left behind \
+         when mem::replace moves the real one into run_capped: the placeholder is never started, \
+         no tool call reaches it, only the daemon's callers, which are not made for a workspace",
+    ),
+    (
+        "internal.rs",
+        ".output()",
+        1,
+        "the daemon's own helpers (git, gh, extension installs) when no cap unit is available: \
+            no tool call reaches it, only the daemon's callers, which are not made for a workspace",
     ),
     (
         "runtime.rs",
@@ -146,7 +173,7 @@ const SESSION_SPAWN_POINTS: &[(&str, &str, usize, &str)] = &[
         "the browser launch, and a probe in its nested Windows test module; an evaluation \
          session's web tools have no browser (`browser: None` in imperium-core's eval.rs)",
     ),
-    ("imperium-web/src/launch.rs", ".spawn()", 2, "as above"),
+    ("imperium-web/src/launch.rs", ".spawn()", 1, "as above"),
     (
         "imperium-web/src/launch.rs",
         "CreateProcess",

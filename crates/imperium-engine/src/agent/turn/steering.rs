@@ -1,0 +1,217 @@
+//! Safe points of a turn: steering messages, pausing, stopping and waiting for the machine.
+
+use super::*;
+
+impl Agent {
+    /// Adds the steering messages that arrived since the last model call to the conversation,
+    /// as user messages marked as steering. Called only between complete tool rounds, so tool
+    /// calls and their results stay together. For the root, the subagents it was running pause
+    /// for the message first; the first message carries their status, so the root decides
+    /// whether to resume, re-brief, or cancel them.
+    pub(in crate::agent) async fn take_steering(&mut self) {
+        // A message steered from a labelled conversation labels this agent.
+        self.labelled |= self.shared.labels_of(&self.id);
+        let steering = self.inbox.take_steering();
+        if steering.is_empty() {
+            return;
+        }
+        let stopped = if self.can_delegate {
+            self.collect_paused().await
+        } else {
+            Vec::new()
+        };
+        if self.can_delegate {
+            self.ensure_resident().await;
+        }
+        let paused: Vec<String> = stopped
+            .iter()
+            .filter(|report| report.paused)
+            .map(|report| report.task_id.clone())
+            .collect();
+        let status = self.stopped_status(&stopped);
+        for (index, message) in steering.into_iter().enumerate() {
+            let mut text = steering_text(&message.text);
+            let mut listed = Vec::new();
+            if index == 0 && !stopped.is_empty() {
+                text.push_str(&status);
+                listed = paused.clone();
+            }
+            self.note_user_request(&message.text);
+            let rendered = self.render_attachments(&message.attachments).await;
+            self.emit(SessionEvent::Steered {
+                id: message.id,
+                text: message.text,
+                paused: listed,
+                attachments: message.attachments,
+            });
+            let mut parts = Vec::new();
+            if !rendered.text.is_empty() {
+                parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
+            }
+            parts.push((Category::User, self.defang_incoming(text)));
+            let (content, spans) = join_parts(parts);
+            self.spans.insert(self.messages.len(), spans);
+            self.messages.push(ChatMessage::User {
+                content,
+                images: rendered.images,
+            });
+        }
+    }
+
+    /// Waits for the subagents this agent spawned or resumed to pause for a steering message
+    /// (each at its next safe point: an in-flight tool call finishes, an in-flight model
+    /// request is cancelled) and collects them. One that finished meanwhile is collected with
+    /// its report, so nothing is lost.
+    pub(in crate::agent) async fn collect_paused(&mut self) -> Vec<TaskReport> {
+        let mut ids: Vec<String> = self
+            .tasks
+            .keys()
+            .filter(|id| self.pausable_tasks.contains(*id))
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        ids.sort_by_key(|id| task_number(id));
+        // Asleep while they stop: the local runtime may swap this agent's model out meanwhile.
+        let _waiting = self
+            .local_models()
+            .map(|local| local.waiting(&self.model.model, &self.holder()));
+        let mut reports = Vec::new();
+        for id in ids {
+            self.pausable_tasks.remove(&id);
+            let Some(handle) = self.tasks.remove(&id) else {
+                continue;
+            };
+            reports.push(match handle.await {
+                Ok(report) => report,
+                Err(error) => TaskReport {
+                    task_id: id,
+                    model: String::new(),
+                    ok: false,
+                    paused: false,
+                    report: format!("the subagent crashed: {error}"),
+                    unfinished: false,
+                    transcript: String::new(),
+                    budget_stopped: false,
+                },
+            });
+        }
+        reports
+    }
+
+    /// Makes sure the agent is ready to work again after waiting (on subagents, or a stopped
+    /// session): when the local runtime saved its context and freed its cells meanwhile, its
+    /// model is loaded and its context restored now, as the user's work, ahead of idle
+    /// subagents, rather than at its next call. A hosted model keeps no state between calls.
+    pub(in crate::agent) async fn ensure_resident(&self) {
+        // A fork's slot is restored by its next call, at the session's own priority (a
+        // background session's fork does not jump the user's calls); resuming it here would
+        // be the user's.
+        if self.fork.is_some() {
+            return;
+        }
+        let Some(local) = self.local_models() else {
+            return;
+        };
+        let holder = self.holder();
+        if !local.suspended(&holder) {
+            return;
+        }
+        // The runtime loads the model if needed and restores the context into the slot this
+        // agent gets, reporting it as a resume, and leaves the slot this agent's.
+        if let Err(error) = local.resume(&self.model.model, &holder).await {
+            tracing::debug!(%holder, %error, "could not restore the agent's context ahead of its call");
+        }
+    }
+
+    /// While the user has the session stopped: waits here, at a safe point, holding no
+    /// local-model slot (asleep to the runtime, which may swap the model out and save the slot),
+    /// then takes the model back and goes on.
+    pub(in crate::agent) async fn hold_while_stopped(
+        &self,
+        attached: &mut Option<LocalPresence>,
+        holder: &str,
+    ) {
+        let mut stop = self.shared.controls.stop_signal();
+        if !*stop.borrow_and_update() {
+            return;
+        }
+        *attached = None;
+        let asleep = self
+            .local_models()
+            .map(|local| local.waiting(&self.model.model, holder));
+        // Stopped for who knows how long: its context is saved and its cells freed at once, so
+        // other sessions use the GPU meanwhile.
+        if let Some(local) = self.local_models() {
+            local.suspend(&self.model.model, holder).await;
+        }
+        let _ = stop.wait_for(|stopped| !*stopped).await;
+        drop(asleep);
+        *attached = self
+            .local_models()
+            .map(|local| local.attach(&self.model.model, holder));
+        // Resumed: its context comes back before it goes on.
+        self.ensure_resident().await;
+    }
+
+    /// Ends a turn early for a pause: the conversation is saved as it stands (every tool call
+    /// has its result), and the outcome says how far the turn got.
+    pub(in crate::agent) fn pause_turn(
+        &self,
+        usage: Usage,
+        calls: u32,
+        reply: &str,
+    ) -> TurnOutcome {
+        self.checkpoint();
+        let text = if reply.trim().is_empty() {
+            format!("Paused after {calls} model calls in its current turn, before it replied.")
+        } else {
+            format!(
+                "Paused after {calls} model calls in its current turn. Its latest words: {}",
+                truncate(reply, 600)
+            )
+        };
+        TurnOutcome {
+            text,
+            ok: false,
+            paused: true,
+            unfinished: false,
+            cost_usd: self.turn_cost.total(self.cost(&usage)),
+            usage,
+        }
+    }
+
+    /// For a background session: waits, before the next model call, while the machine is busy
+    /// or saturated. The call in flight has finished and the next one has not asked for a
+    /// slot, so the wait holds none and spends no tokens; it ends when the machine is quiet or
+    /// a person runs the session now. While it waits it is not attached to its model, so a
+    /// model the user asks for can swap that one out without waiting for this agent.
+    pub(in crate::agent) async fn yield_to_user(
+        &self,
+        attached: &mut Option<LocalPresence>,
+        holder: &str,
+    ) {
+        let Some(background) = &self.shared.background else {
+            return;
+        };
+        let run_now = self.shared.controls.run_now();
+        if run_now.released() || background.load.level() == Load::Quiet {
+            return;
+        }
+        self.emit(SessionEvent::Paused {
+            until_unix_ms: 0,
+            reason: format!(
+                "the machine is {}; waiting for it to be quiet",
+                background.load.level().label()
+            ),
+            cause: PauseCause::Load,
+        });
+        *attached = None;
+        crate::wait_for_quiet(&*background.load, run_now, None).await;
+        *attached = self
+            .local_models()
+            .map(|local| local.attach(&self.model.model, holder));
+        self.emit(SessionEvent::Resumed {});
+    }
+}

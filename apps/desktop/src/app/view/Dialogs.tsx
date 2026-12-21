@@ -1,0 +1,138 @@
+// The dialogs over the workspace: merging a branch, the tour and its tips, deleting a session,
+// the model picker, browser and configuration, and an environment's window.
+
+import { sessionTitle } from "@imperium/client";
+
+import { userCaller } from "../../daemon/userCall";
+import { environmentById } from "../../environments/byId";
+import { EnvironmentWindow } from "../../environments/EnvironmentWindow";
+import { ModelBrowser } from "../../models/browser/ModelBrowser";
+import { ModelConfigDialog } from "../../models/ModelConfigDialog";
+import { CloudModelPicker } from "../../panels/CloudModelPicker";
+import { DeleteSessionDialog } from "../../panels/DeleteSessionDialog";
+import { MergeDialog } from "../../sessions/MergeDialog";
+import { FirstUseTips } from "../../tour/FirstUseTips";
+import { Tour } from "../../tour/Tour";
+import type { AppModel } from "../useAppModel";
+
+/** What the dialogs take of the window. */
+export type DialogsProps = { app: Pick<AppModel, "state" | "link" | "workspace" | "actions" | "tour" | "approvalsWaiting"> };
+
+/** The merge dialog, the tour and its tips, and the delete confirmation. */
+export function SessionDialogs({ app }: DialogsProps) {
+  const { state, actions, approvalsWaiting } = app;
+  const { isDetached, client } = state;
+  const { sessions } = state.store;
+  const { settings, changeSettings } = state.settingsModel;
+  const { deleting, setDeleting } = state.overlays;
+  const { merging, setMerging, runMerge, eraseAsked } = actions;
+  const { touring, tourAuto, endTour } = app.tour;
+  return (
+    <>
+      {merging && sessions[merging.branch] && (
+        <MergeDialog
+          key={merging.branch}
+          branchTitle={sessionTitle(sessions[merging.branch])}
+          result={merging.result}
+          error={merging.error}
+          busy={merging.busy}
+          onMerge={runMerge}
+          onClose={() => setMerging(null)}
+        />
+      )}
+      {/* Tips point at features in use, so none shows over a window whose daemon is away (F-13). */}
+      {!touring && !isDetached && client && <FirstUseTips settings={settings} changeSettings={changeSettings} />}
+      {touring && <Tour hold={approvalsWaiting && tourAuto} onEnd={endTour} />}
+      {deleting && sessions[deleting] && (
+        <DeleteSessionDialog
+          key={deleting}
+          title={sessionTitle(sessions[deleting])}
+          archived={!!sessions[deleting].summary.archived}
+          onConfirm={eraseAsked}
+          onClose={() => setDeleting(null)}
+        />
+      )}
+    </>
+  );
+}
+
+/** The Imperium Cloud model picker, the model browser and the model configuration dialog. */
+export function ModelDialogs({ app }: DialogsProps) {
+  const { client } = app.state;
+  const { cloudCall } = app.link;
+  const { localModels, setLocalModels } = app.state.data;
+  const { refreshModels, refreshModelTable } = app.workspace;
+  const { cloudPicker, setCloudPicker, showModelBrowser, setShowModelBrowser, modelDialog, setModelDialog, setLocalPageOpen, openLocalModels } = app.state.overlays;
+  return (
+    <>
+      {cloudPicker && cloudCall && (
+        <CloudModelPicker
+          call={cloudCall}
+          callAsUser={(method, params) => userCaller.call(method, params ?? {})}
+          onClose={() => setCloudPicker(false)}
+          onAdded={refreshModels}
+        />
+      )}
+      {showModelBrowser && (
+        <ModelBrowser
+          client={client}
+          listing={localModels}
+          onClose={() => setShowModelBrowser(false)}
+          onLocalChanged={refreshModels}
+          onOpenLocalModels={() => {
+            setShowModelBrowser(false);
+            openLocalModels();
+          }}
+        />
+      )}
+      {modelDialog && (
+        <ModelConfigDialog
+          client={client}
+          target={modelDialog}
+          onClose={() => setModelDialog(null)}
+          onSaved={refreshModels}
+          listing={localModels}
+          onRefreshLocal={refreshModels}
+          onListing={(next) => {
+            setLocalModels(next);
+            // The model table shows local rows as off or on with the switches.
+            refreshModelTable();
+          }}
+          onOpenBrowser={() => {
+            setModelDialog(null);
+            setShowModelBrowser(true);
+          }}
+          onLocalPage={setLocalPageOpen}
+        />
+      )}
+    </>
+  );
+}
+
+/** The window that makes or edits an environment, while one is asked for and still exists. */
+export function EnvironmentDialog({ app }: DialogsProps) {
+  const { client } = app.state;
+  const { environments, setEnvironments, setEnvId } = app.state.envs;
+  const { envWindow, setEnvWindow } = app.state.overlays;
+  const { replaceEnvironment, showEnvironment } = app.workspace;
+  if (!envWindow || !(envWindow.id === null || environments.some((env) => env.id === envWindow.id))) return null;
+  return (
+    <EnvironmentWindow
+      key={envWindow.id ?? "new"}
+      environment={environmentById(environments, envWindow.id)}
+      client={client}
+      confirmDelete={envWindow.confirmDelete}
+      onSaved={(env) => {
+        const isNew = !environments.some((e) => e.id === env.id);
+        replaceEnvironment(env);
+        if (isNew) showEnvironment(env.id);
+      }}
+      onDeleted={(id) => {
+        setEnvironments((all) => all.filter((env) => env.id !== id));
+        setEnvId((current) => (current === id ? null : current));
+      }}
+      onClose={() => setEnvWindow(null)}
+      onOpenSession={app.actions.selectSession}
+    />
+  );
+}

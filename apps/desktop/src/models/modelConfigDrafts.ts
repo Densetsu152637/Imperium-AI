@@ -11,7 +11,9 @@ import type {
 } from "@imperium/protocol";
 import { checkDraft } from "./draftSettings.ts";
 
+/** The capability tiers a table model can be placed in, weakest first. */
 export const TIERS = ["basic", "standard", "strong", "frontier"] as const;
+/** The flash-attention choices: let the runtime decide, force on, force off. */
 export const FLASH = ["auto", "on", "off"] as const;
 const FULL_PRECISION_V = ["f16", "bf16", "f32"];
 
@@ -37,6 +39,7 @@ export type LocalDraft = {
   draft_gpu_layers: string;
 };
 
+/** A table (cloud) model's settings as the form edits them: strings for text and number fields. */
 export type TableDraft = {
   alias: string;
   card: string;
@@ -50,6 +53,7 @@ export type TableDraft = {
 
 const num = (value: number | null): string => (value === null ? "" : String(value));
 
+/** The form draft for a local model's saved launch settings; unset values become empty strings. */
 export function localDraft(saved: LocalLaunchSettings): LocalDraft {
   return {
     alias: saved.alias ?? "",
@@ -72,6 +76,7 @@ export function localDraft(saved: LocalLaunchSettings): LocalDraft {
   };
 }
 
+/** The form draft for a table model's saved settings; unset values become empty strings. */
 export function tableDraft(saved: TableModelSettings): TableDraft {
   return {
     alias: saved.alias ?? "",
@@ -85,6 +90,7 @@ export function tableDraft(saved: TableModelSettings): TableDraft {
   };
 }
 
+/** A local model draft with nothing set, the baseline for "unchanged". */
 export const EMPTY_LOCAL: LocalDraft = localDraft({
   alias: null,
   card: null,
@@ -105,6 +111,7 @@ export const EMPTY_LOCAL: LocalDraft = localDraft({
   draft_gpu_layers: null,
 });
 
+/** A table model draft with nothing set, the baseline for "unchanged". */
 export const EMPTY_TABLE: TableDraft = tableDraft({
   alias: null,
   card: null,
@@ -216,6 +223,7 @@ export function localSettings(draft: LocalDraft, config: LocalModelConfig): Loca
   return settings;
 }
 
+/** The settings a table model draft saves; throws an `Error` with the reason when a field is invalid. */
 export function tableSettings(draft: TableDraft): TableModelSettings {
   const input = price(draft.input_usd_per_mtok, "Input price");
   const output = price(draft.output_usd_per_mtok, "Output price");
@@ -236,6 +244,7 @@ export function tableSettings(draft: TableDraft): TableModelSettings {
   };
 }
 
+/** Whether two plain values hold the same data (compared as JSON). */
 export const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 /** Normalises settings the way the form round-trips them, so "unchanged" compares equal. */
@@ -245,6 +254,7 @@ export const normLocal = (s: LocalLaunchSettings): LocalLaunchSettings => ({
   cpu_moe_layers: s.cpu_moe_layers ?? undefined,
   extra_args: s.extra_args && s.extra_args.length > 0 ? s.extra_args : null,
 });
+/** Normalises table settings the way the form round-trips them, so "unchanged" compares equal. */
 export const normTable = (s: TableModelSettings): TableModelSettings => ({
   ...s,
   tags: s.tags && s.tags.length > 0 ? s.tags : null,

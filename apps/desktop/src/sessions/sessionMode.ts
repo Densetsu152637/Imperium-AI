@@ -1,5 +1,5 @@
 // A session's mode (roadmap node MODE): chat runs the native loop, code runs a Ratio harness.
-// The daemon reports it per session (`SessionSummary.mode`, protocol 0.115); an older daemon
+// The daemon reports it per session (`SessionSummary.mode`, protocol 0.117); an older daemon
 // reports only the harness, from which it follows. Run its tests with `pnpm test`.
 
 import type { SessionMode } from "@imperium/protocol";

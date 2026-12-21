@@ -1,0 +1,52 @@
+# MOD-02: Local models: switch, folders, rescan, use, test, unload, remove
+
+Persona: user managing GGUF files and what is loaded in memory.
+Goal: turn local models on, add and remove model folders, see each model's fit, make one the default, test it, free its memory, and delete its files.
+Entry state: local models off; a folder with 2 GGUF files (one with a vision projector) and one broken file.
+Preconditions: F-DEV; a working llama.cpp runtime (MOD-03) for Test/Unload; otherwise rows show a problem.
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Open Local models | Titlebar "Local models" | Dialog on the Local models page: card "Local models" with switch "Enabled: local models" (off), runtime card "llama.cpp runtime", section "Model folders", model table |
+| 2 | Turn on | Switch "Enabled: local models" | Text "On. Each model below has its own switch too; a model runs only when both are on."; while off the house models list ("House models") shows "off" badges |
+| 3 | Add a folder | "Add folder" in "Model folders" | Native picker (browser preview: text prompt); folder listed as code with "Stop scanning <folder>" (tooltip "Stop scanning this folder (its files stay)"); models appear |
+| 4 | Rescan | "Rescan" (tooltip "Scan the model folders and the download folder again. Turns nothing on.") | "Scanning..." then rows refresh; files left out show in a details group "Left out N item(s) that are not usable chat models" with reasons |
+| 5 | Read the table | Table columns Model, Quant, Size, Context, On this machine, (Actions) | Badges: "vision", "default", "loaded", off reasons; the "On this machine" column explains fit ("needs 6.2 GiB") |
+| 6 | Make it the default | Row "Use" (tooltip "Use for new sessions: <description>") | "default" badge moves; Settings -> Models "Default model" shows it; new sessions start on it |
+| 7 | Per-model switch | Switch "Enabled: <name>" | Off: Use disabled with "Off: <reason>"; the model disappears from pickers (SES-05) |
+| 8 | Test | "Test" (tooltip "Load it and send one short prompt") | "Testing..." then a pass/fail line with timing or the error |
+| 9 | Unload | "Unload" (tooltip "Stop its server and free the memory it holds") | "loaded" badge clears; memory (Resources panel) drops. Disabled while an agent is mid-turn on it |
+| 10 | Settings | "Settings for <name>" (tooltip "Context, slots, GPU layers...") | The model configuration dialog on that model (MOD-04) |
+| 11 | Remove | "Remove <name>" (tooltip "Delete the downloaded files") | Confirm group "Confirm removing <name>": question text, "Delete files", "Cancel" |
+
+Success criteria
+
+- Switch states, folders and the default persist after restart; removed files are gone from disk; unloaded models free VRAM/RAM.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 2 | Daemon refuses (user-only key in browser preview) | Notice: userCaller needs the desktop app (see README suspected issue S-01) |
+| 3 | Folder missing/unreadable | Notice and the folder is not added |
+| 4 | Corrupt GGUF | Row shows a problem message and is unusable |
+| 6 | Model off or problem | Use disabled with the reason as title |
+| 8 | No runtime | Test fails with "no llama.cpp runtime" and points at the runtime card |
+| 9 | In use | Unload disabled, title "An agent is mid-turn on it, so it stays loaded" in Resources |
+| 11 | Model is the default | Removal asks to choose another default first (dialog "This is your default model for new sessions. Choose the one to use instead:" with select "New default model", option "choose a model...") or "No other model is on to take over." |
+| 11 | Files shared with another app (LM Studio cache) | Warning in the confirm text (record) |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 2 | Space toggles; | "Enabled: local models, on" | n/a | stays |
+| 5 | Table uses real table roles with headers | Cell values read with headers; badges have text | badge text 4.5:1 | row actions reachable |
+| 11 | Confirm group focus trap not needed; Esc cancels | group named "Confirm removing <name>" | danger button 4.5:1 | initial focus on Cancel (verify) |
+
+Variants
+
+- Table at 560px scrolls horizontally inside a labelled scroll container (check keyboard reachability); light/dark.
+
+What changed
+
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: an off, unusable or hidden model row reads in muted text at full opacity, its state in the "off" badge or problem line, so it passes 4.5:1 on light themes (F-05); row actions wrap inside the dialog (F-08).
+- 2026-12-20 UX-REWORK/shell-1/fix-r1: F-08 is partly done: row actions wrap inside the dialog, but the footer still offers Close, Apply and Save side by side (open for shell-2).

@@ -183,9 +183,9 @@ mod tests {
             "/x/ncm-server",
             "--yes",
         ];
-        assert!(crate::Cli::try_parse_from(with_yes).is_err());
+        assert!(crate::cli::Cli::try_parse_from(with_yes).is_err());
         let plain = ["imperium", "runtime", "ncm", "use", "/x/ncm-server"];
-        assert!(crate::Cli::try_parse_from(plain).is_ok());
+        assert!(crate::cli::Cli::try_parse_from(plain).is_ok());
     }
 
     #[test]
@@ -211,6 +211,7 @@ mod tests {
             worktree_dir: worktree_dir.map(str::to_string),
             plugins: Default::default(),
             builtin: false,
+            temporary: false,
         }
     }
 

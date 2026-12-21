@@ -140,7 +140,7 @@ function AgentRow({
           <span className={`status-dot task-${status}`} role="img" aria-label={status} />
           <span className="name">{task.title}</span>
           {note && (
-            <Badge tone="accent" className="knowledge" title={note.title}>
+            <Badge tone="accent" className="knowledge" title={note.title} focusable={false}>
               {note.badge}
             </Badge>
           )}

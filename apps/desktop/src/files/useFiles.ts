@@ -6,8 +6,9 @@
 // stays, and is read again when the connection returns.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { DaemonClient, SessionState } from "@imperium/client";
-import type { FileRoot, FilesRootsResult, SessionFile, SessionFilesResult } from "@imperium/protocol";
+import type { FileRoot, FilesListResult, FilesRootsResult, SessionFile, SessionFilesResult } from "@imperium/protocol";
 
 import {
   absolutePath,
@@ -18,7 +19,10 @@ import {
   splitPath,
   type FileView,
 } from "./content.ts";
+import { withAttachedDaemon } from "../daemon/userCall";
 import { hasOpenRequest, takeOpenRequest, onOpenRequest } from "./openAt.ts";
+import { nodeKey } from "./tree.ts";
+import { useTree, type TreeModel } from "./treeState.ts";
 import type { ViewerApi, ViewerTarget } from "./viewer.tsx";
 
 /** The file a session has open, and where to bring the view. */
@@ -45,10 +49,15 @@ export type FilesModel = {
   /** Reading the open file again failed; the last content stays on screen. */
   refreshError: string | null;
   refreshing: boolean;
-  /** What the last copy did, said once: `Copied the path.` or a failure. */
+  /** What the last copy or reveal did, said once: `Copied the path.` or a failure. */
   copied: { ok: boolean; text: string } | null;
   /** The editor's target for a line request. */
   viewerTarget: ViewerTarget | null;
+  /** The folders of the session, and the key of the file on screen in them. */
+  tree: TreeModel;
+  openKey: string | null;
+  /** Opens a file from the tree; `focusViewer` moves the keyboard to the viewer once it shows the file. */
+  openFromTree(root: number, path: string, focusViewer: boolean): void;
   /** Quick open over the session's files. */
   search(query: string, limit: number): Promise<SessionFilesResult>;
   /** Opens a quick-open match; the text of the problem when it cannot be opened. */
@@ -57,6 +66,12 @@ export type FilesModel = {
   refresh(): void;
   retry(): void;
   copy(kind: CopyKind): void;
+  /** Whether *Reveal in folder* can run: only in the desktop app, through its own `reveal_file`. */
+  canReveal: boolean;
+  /** Shows the open file selected in the system file manager. */
+  reveal(): void;
+  /** Reads the open file and the listed folders again. */
+  refreshAll(): void;
   setViewerApi(api: ViewerApi | null): void;
   find(): void;
   goToLine(): void;
@@ -85,6 +100,8 @@ export function useFiles({ session, client, active }: { session: SessionState | 
   const keys = useRef(0);
   const sequence = useRef(0);
   const viewer = useRef<ViewerApi | null>(null);
+  /** The keyboard moves to the viewer when it next shows a file (Enter in the tree). */
+  const focusViewer = useRef(false);
   /** The file each session had open, by session id: the panel follows the open session. */
   const remembered = useRef(new Map<string, Target>());
   /** What is on screen: which file, and its etag. */
@@ -207,6 +224,42 @@ export function useFiles({ session, client, active }: { session: SessionState | 
     if (edits.slice(before.count).some((edit) => namesFile(edit.path, root, current.path))) refresh();
   }, [edits, sessionId, roots, refresh]);
 
+  const edited = useMemo(() => edits.map((edit) => edit.path), [edits]);
+  const list = useMemo(
+    () =>
+      client && sessionId
+        ? (root: number, path: string, showIgnored: boolean) =>
+            client.call<FilesListResult>("files.list", { session_id: sessionId, root, path, ...(showIgnored ? { show_ignored: true } : {}) })
+        : null,
+    [client, sessionId],
+  );
+  const tree = useTree({ sessionId, roots, list, active, edited });
+
+  const openFromTree = useCallback(
+    (root: number, path: string, focus: boolean) => {
+      const current = targetRef.current;
+      const same = current !== null && current.root === root && current.path === path && shownRef.current.kind === "file";
+      if (same) {
+        if (focus) viewer.current?.focus();
+        return;
+      }
+      focusViewer.current = focus;
+      open(root, path);
+    },
+    [open],
+  );
+
+  // Enter in the tree: once the file asked for is on screen, the keyboard moves to its text. A file
+  // with no text view, or a read that failed, drops the request.
+  useEffect(() => {
+    if (!focusViewer.current || shown.kind === "none" || shown.kind === "loading") return;
+    const screen = onScreen.current;
+    const wanted = targetRef.current;
+    if (shown.kind === "file" && !(screen && wanted && screen.root === wanted.root && screen.path === wanted.path)) return;
+    focusViewer.current = false;
+    if (shown.kind === "file" && shown.view.kind === "text") viewer.current?.focus();
+  }, [shown]);
+
   const search = useCallback(
     (query: string, limit: number): Promise<SessionFilesResult> => {
       if (!client || !sessionId) return Promise.reject(new Error("The daemon is not connected."));
@@ -246,6 +299,16 @@ export function useFiles({ session, client, active }: { session: SessionState | 
     },
     [file],
   );
+  const canReveal = isTauri();
+  const reveal = useCallback(() => {
+    if (!file || !sessionId || !canReveal) return;
+    // The app checks the path against the session's folders itself (src-tauri/src/reveal.rs).
+    withAttachedDaemon(invoke)("reveal_file", { sessionId, root: file.root.index, path: file.path }).then(
+      () => setCopied(null),
+      (failure: unknown) => setCopied({ ok: false, text: `Could not reveal the file: ${failureText(failure)}` }),
+    );
+  }, [file, sessionId, canReveal]);
+
   // What a copy said is gone after a few seconds.
   useEffect(() => {
     if (!copied) return;
@@ -270,12 +333,21 @@ export function useFiles({ session, client, active }: { session: SessionState | 
     refreshing,
     copied,
     viewerTarget,
+    tree,
+    openKey: target ? nodeKey(target.root, target.path) : null,
+    openFromTree,
     search,
     choose,
     open,
     refresh,
     retry: refresh,
     copy,
+    canReveal,
+    reveal,
+    refreshAll: useCallback(() => {
+      refresh();
+      tree.relist();
+    }, [refresh, tree.relist]),
     setViewerApi: useCallback((api: ViewerApi | null) => void (viewer.current = api), []),
     find: useCallback(() => viewer.current?.find(), []),
     goToLine: useCallback(() => viewer.current?.goToLine(), []),

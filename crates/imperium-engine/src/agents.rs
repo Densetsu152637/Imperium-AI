@@ -215,6 +215,7 @@ fn new_record(id: &str, parent: Option<String>, role: &str, task: &str, model: &
             last_report: None,
             updated_at_ms: unix_ms(),
             knowledge: None,
+            harness: None,
         },
         conversation: Vec::new(),
         kind: AgentKind::Ordinary,
@@ -492,6 +493,23 @@ impl AgentStore {
             record.named = Some(named);
             self.write(record);
         }
+    }
+
+    /// Records the Ratio harness package subagent `id` runs, for its summary.
+    pub(crate) fn set_harness(&self, id: &str, harness: &str) {
+        let mut state = lock(&self.state);
+        if let Some(record) = state.records.get_mut(id) {
+            record.summary.harness = Some(harness.to_owned());
+            self.write(record);
+        }
+    }
+
+    /// The Ratio harness package subagent `id` was started with, if any.
+    pub(crate) fn harness(&self, id: &str) -> Option<String> {
+        lock(&self.state)
+            .records
+            .get(id)
+            .and_then(|record| record.summary.harness.clone())
     }
 
     /// The named agent `id` runs as, if any.

@@ -26,6 +26,7 @@ mod permissions;
 mod registry;
 mod secret_owners;
 mod secrets;
+mod secrets_bounded;
 mod secrets_dir;
 mod secrets_file;
 mod settings;
@@ -44,7 +45,8 @@ pub use environment::{
     RepositoryPermissions, RepositoryRule, SuggestedMarketplace, SuggestedPlugin,
 };
 pub use layers::{
-    Config, ConfigError, Explained, Layer, Source, load, load_layers, replace_app_layer,
+    Config, ConfigError, Explained, Layer, Source, key_parts, load, load_layers, local_model_key,
+    replace_app_layer,
 };
 pub use limits::{
     Cap, ClassCaps, ClassLimits, Effective, EnvironmentLimits, GroupCaps, GroupLimits, LimitMode,
@@ -55,8 +57,8 @@ pub use limits::{
 pub use local_models::{
     CACHE_TYPES, CPU_LANE_MAX_WAIT_S, CPU_LANE_SLOTS, ContextLimit, CpuMoeLayers, DEFAULT_SLOTS,
     DraftLaunch, INITIAL_POOL_TOKENS, LaneRow, LocalModelSettings, MAX_ALIAS_CHARS, MAX_CARD_CHARS,
-    MAX_SLOTS, ModelLaunch, NO_CONTEXT_LIMIT, TableOverride, check_alias, check_card, check_launch,
-    check_local_model,
+    MAX_SLOTS, ModelLaunch, MoeContextPolicy, NO_CONTEXT_LIMIT, TableOverride, check_alias,
+    check_card, check_launch, check_local_model,
 };
 pub use marketplaces::{
     remove_marketplace, save_marketplace, set_marketplace_enabled, valid_marketplace_name,
@@ -64,7 +66,7 @@ pub use marketplaces::{
 pub use mcp_servers::{
     MAX_SERVER_NAME, remove_mcp_server, save_mcp_server, set_mcp_server_enabled, valid_server_name,
 };
-pub use paths::{Paths, PathsError, SOCKET_DIR_ENDPOINT, SOCKET_FILE};
+pub use paths::{Paths, PathsError, SOCKET_DIR_ENDPOINT, SOCKET_FILE, system_machine_dir};
 pub use permissions::{
     AutoPermissionSettings, PermissionSettings, save_permission_lists, save_permissions,
 };
@@ -81,16 +83,19 @@ pub use secrets::{
     CloudSecret, CloudSecrets, KeychainSecrets, MemorySecrets, SecretError, SecretName,
     SecretStore, UnavailableSecrets, Unguarded, delete_secret, load_secret, store_secret,
 };
+pub use secrets_bounded::{BoundedSecrets, KEYCHAIN_CALL_TIMEOUT, KEYCHAIN_RETRY_AFTER};
 pub use secrets_dir::{DirectorySecrets, MAX_SECRET_FILE_BYTES};
 pub use secrets_file::{
     AutoSecrets, FileSecrets, KeySource, MigrationReport, PASSPHRASE_FILE_ENV, SecretBackend,
     directory_backend_recorded, forget_directory_backend, record_directory_backend,
 };
 pub use settings::CONTAINER_TIER_ON_SERVER;
+pub use settings::{AFTERBURNER_DEFAULT_PATH, GPU_PROFILE_SLOTS, GpuBackend, GpuSettings};
 pub use settings::{
     ActionSettings, AgentSettings, ApiSettings, AttachmentSettings, AutofixSettings, Capability,
-    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, EffectiveWorktreeLocation,
-    EndpointSettings, Enforce, ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings,
+    CatalogEntry, ConditionSettings, ContextSettings, DaemonSettings, ESCALATION_KINDS,
+    ESCALATION_MAX_THRESHOLD, EffectiveWorktreeLocation, EndpointSettings, Enforce,
+    EscalationSettings, ExtensionSettings, GithubSettings, GithubWatch, HardwareSettings,
     HarnessMode, HarnessSettings, HookSettings, ImageSettings, InitiativeSettings,
     IsolationSettings, KnowledgeSettings, LLAMACPP_ENDPOINT, LOCAL_ENDPOINTS, ListModelsScope,
     LlamaCppSettings, LoadSettings, LocalModelsSettings, LocalWhisperSettings, Location,

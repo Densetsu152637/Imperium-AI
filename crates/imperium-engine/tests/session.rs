@@ -123,6 +123,7 @@ fn config(endpoint: Endpoint, dir: &std::path::Path, workspace: Workspace) -> Se
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

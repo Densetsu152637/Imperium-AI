@@ -7,6 +7,7 @@ import type {
   EnvironmentInfo,
   ContextCategory,
   PauseCause,
+  PermissionDecision,
   PermissionRule,
   Plan,
   QueuedMessage,
@@ -29,6 +30,12 @@ export { taskTitle };
 
 export const ROOT = "root";
 
+/** How a denied tool call's output begins (imperium-engine `agent/rejections.rs` DENIED). */
+const DENIED_OUTPUT = "The user denied this action.";
+
+/** What became of a permission request: the user's decision, or withdrawn by the agent. */
+export type PermissionOutcome = PermissionDecision | "withdrawn";
+
 /** A transcript entry; `event` is the index of the history event that started it, which
  * session search hits point at (see sessionSearch.ts). */
 export type Entry = EntryBody & { event?: number };
@@ -50,6 +57,12 @@ type EntryBody =
       /** The rule "Always allow" adds, when the daemon suggests one. */
       suggestedRule?: PermissionRule;
       answered: boolean;
+      /**
+       * How it was answered, when known: the user's decision in this window, `allow` once its
+       * tool started, or `withdrawn` (with `withdrawnReason`) when the agent took it back.
+       */
+      decision?: PermissionOutcome;
+      withdrawnReason?: string;
     }
   | { kind: "questions"; requestId: number; questions: Question[]; answered: boolean }
   | { kind: "task"; taskId: string; title: string; brief: string; model: string }
@@ -248,7 +261,7 @@ export function sessionTitle(session: SessionState): string {
 /** Applies one event to a transcript; returns a new array (inputs are never mutated). `tasks`
  * names subagents in the lines that mention them. */
 function applyToEntries(
-  entries: Entry[],
+  incoming: Entry[],
   { event }: AgentEvent,
   tasks: Record<string, TaskState> = {},
   options: SessionOptions = {},
@@ -256,7 +269,7 @@ function applyToEntries(
   const shown = options.modelName ?? ((model: string) => model);
   // A thinking block still open when its turn ends, fails or pauses, or the next one starts, never got
   // its `thinking_finished` (the daemon died): it is closed with what its own timestamps say.
-  if (["turn_started", "turn_completed", "turn_failed", "paused"].includes(event.type)) entries = closeThinking(entries);
+  const entries = ["turn_started", "turn_completed", "turn_failed", "paused"].includes(event.type) ? closeThinking(incoming) : incoming;
   const next = [...entries];
   const last = next.at(-1);
   switch (event.type) {
@@ -447,10 +460,24 @@ export function applyEvent(
   const { agent_id: agentId, event } = agentEvent;
   let entries = state.entries;
 
-  // A request is answered once its agent moves on to running or finishing a tool.
+  // A request is answered once its agent moves on to running or finishing a tool. A tool that
+  // starts was allowed (not whether once or for the session); one that finishes, unstarted, with
+  // the engine's denial (imperium-engine `agent/rejections.rs` DENIED) was denied. Both come back
+  // from the session's history, so the decision still reads right after a reload.
   if (event.type === "tool_started" || event.type === "tool_finished") {
+    const inferred: PermissionOutcome | undefined =
+      event.type === "tool_started" ? "allow" : !event.ok && event.output.startsWith(DENIED_OUTPUT) ? "deny" : undefined;
     entries = entries.map((entry) =>
-      entry.kind === "permission" && entry.agentId === agentId && !entry.answered ? { ...entry, answered: true } : entry,
+      entry.kind === "permission" && entry.agentId === agentId && !entry.answered
+        ? { ...entry, answered: true, ...(inferred && !entry.decision ? { decision: inferred } : {}) }
+        : entry,
+    );
+  }
+  if (event.type === "permission_withdrawn") {
+    entries = entries.map((entry) =>
+      entry.kind === "permission" && entry.requestId === event.request_id && !entry.answered
+        ? { ...entry, answered: true, decision: "withdrawn" as const, withdrawnReason: event.reason }
+        : entry,
     );
   }
   if (event.type === "permission_requested") {
@@ -657,13 +684,30 @@ export function describeUse(breakdown: ContextBreakdown): string {
   return breakdown.contextWindow ? `${used} / ${formatTokens(breakdown.contextWindow)} tokens` : `${used} tokens`;
 }
 
-export function markAnswered(state: SessionState, requestId: number): SessionState {
+/** Marks a permission request answered, with the user's `decision` when this window made it. */
+export function markAnswered(state: SessionState, requestId: number, decision?: PermissionDecision): SessionState {
   return {
     ...state,
     entries: state.entries.map((entry) =>
-      entry.kind === "permission" && entry.requestId === requestId ? { ...entry, answered: true } : entry,
+      entry.kind === "permission" && entry.requestId === requestId ? { ...entry, answered: true, ...(decision ? { decision } : {}) } : entry,
     ),
   };
+}
+
+/** The words an answered permission request shows for its outcome ("Answered" when it is not known). */
+export function describeOutcome(entry: { decision?: PermissionOutcome; withdrawnReason?: string }): string {
+  switch (entry.decision) {
+    case "allow":
+      return "Allowed";
+    case "allow_for_session":
+      return "Allowed for this session";
+    case "deny":
+      return "Denied";
+    case "withdrawn":
+      return entry.withdrawnReason ? `Withdrawn: ${entry.withdrawnReason}` : "Withdrawn";
+    default:
+      return "Answered";
+  }
 }
 
 export function markQuestionsAnswered(state: SessionState, requestId: number): SessionState {

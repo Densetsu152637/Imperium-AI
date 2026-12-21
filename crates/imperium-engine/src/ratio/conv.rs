@@ -23,12 +23,24 @@ use ::ratio::{Labels, Value};
 /// The handle `context.main()` answers: the agent's main conversation.
 pub const MAIN_CONVERSATION: i64 = 1;
 
-/// One message of a conversation.
+/// A tool call a model made in an assistant message: its id, the tool and the arguments as JSON
+/// text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// One message of a conversation. An assistant message may carry the tool calls its model made
+/// (`calls`); a `tool` message answers one of them (`answers`, the call's id).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConvMessage {
     pub role: &'static str,
     pub text: String,
     pub labels: Labels,
+    pub calls: Vec<ConvCall>,
+    pub answers: Option<String>,
 }
 
 impl ConvMessage {
@@ -37,18 +49,53 @@ impl ConvMessage {
             role,
             text: text.into(),
             labels,
+            calls: Vec::new(),
+            answers: None,
+        }
+    }
+
+    /// A `tool` message: the result of the call `id`.
+    pub fn result(id: &str, text: impl Into<String>, labels: Labels) -> ConvMessage {
+        ConvMessage {
+            answers: Some(id.to_owned()),
+            ..ConvMessage::new("tool", text, labels)
         }
     }
 }
 
-/// The digest of one message, with its labels.
+/// The digest of one message, with its labels, its calls and the call it answers. Only a
+/// message with calls or an answer adds to the text digested, so a plain message's digest is
+/// unchanged.
 fn message_digest(m: &ConvMessage) -> Digest {
-    ::ratio::tape::value_digest(&Value::text(&format!(
-        "{}\n{:08x}\n{}",
-        m.role,
-        m.labels.bits(),
-        m.text
-    )))
+    let mut text = format!("{}\n{:08x}\n{}", m.role, m.labels.bits(), m.text);
+    for c in &m.calls {
+        // Lengths first, so no id, name or arguments can pass for another split.
+        text.push_str(&format!(
+            "\n\u{1f}call {}:{}:{}:{}{}{}",
+            c.id.len(),
+            c.name.len(),
+            c.arguments.len(),
+            c.id,
+            c.name,
+            c.arguments
+        ));
+    }
+    if let Some(id) = &m.answers {
+        text.push_str(&format!("\n\u{1f}answers {}:{id}", id.len()));
+    }
+    ::ratio::tape::value_digest(&Value::text(&text))
+}
+
+/// The calls models made in `messages` that no later `tool` message answers, in order.
+fn pending_in(messages: &[ConvMessage]) -> Vec<ConvCall> {
+    let mut pending: Vec<ConvCall> = Vec::new();
+    for m in messages {
+        if let Some(id) = &m.answers {
+            pending.retain(|c| &c.id != id);
+        }
+        pending.extend(m.calls.iter().cloned());
+    }
+    pending
 }
 
 fn link(prev: &Digest, message: &Digest) -> Digest {
@@ -435,8 +482,9 @@ impl Conversations {
         Ok(())
     }
 
-    /// Appends a model's reply. Whatever it says, it is labelled as the conversation is, plus
-    /// the request's own labels: a model that read a secret produced it.
+    /// Appends a model's reply, with the tool calls it made. Whatever it says, it is labelled as
+    /// the conversation is, plus the request's own labels: a model that read a secret produced
+    /// it.
     ///
     /// # Errors
     ///
@@ -446,13 +494,52 @@ impl Conversations {
         frame: &str,
         id: i64,
         text: String,
+        calls: Vec<ConvCall>,
         request: Labels,
     ) -> Result<Labels, HostError> {
         let mut table = self.table();
         let conv = Self::writable(&mut table, frame, id)?;
         let labels = conv.labels() | request;
-        conv.push(ConvMessage::new("assistant", text, labels));
+        conv.push(ConvMessage {
+            calls,
+            ..ConvMessage::new("assistant", text, labels)
+        });
         Ok(labels)
+    }
+
+    /// The tool calls on the conversation that no `tool` message answers yet, in order.
+    ///
+    /// # Errors
+    ///
+    /// An unknown conversation.
+    pub fn pending_calls(&self, id: i64) -> Result<Vec<ConvCall>, HostError> {
+        let table = self.table();
+        let conv = table.convs.get(&id).ok_or_else(|| not_found(id))?;
+        Ok(pending_in(&conv.messages))
+    }
+
+    /// Appends the result of the pending call `call_id`, as a `tool` message.
+    ///
+    /// # Errors
+    ///
+    /// Another frame's conversation, or a call that is not pending on it.
+    pub fn answer_call(
+        &self,
+        frame: &str,
+        id: i64,
+        call_id: &str,
+        text: String,
+        labels: Labels,
+    ) -> Result<(), HostError> {
+        let mut table = self.table();
+        let conv = Self::writable(&mut table, frame, id)?;
+        if !pending_in(&conv.messages).iter().any(|c| c.id == call_id) {
+            return Err(invalid(format!(
+                "the tool call `{call_id}` is not pending on conversation {id}"
+            )));
+        }
+        conv.push(ConvMessage::result(call_id, text, labels));
+        Ok(())
     }
 
     /// What a request on the conversation sends.

@@ -74,6 +74,7 @@ impl RootProfile {
             skills: Vec::new(),
             namespace: None,
             model: None,
+            tier: None,
             prompt: self.prompt.clone(),
             harness: None,
             harness_settings: BTreeMap::new(),
@@ -177,8 +178,55 @@ impl DaemonState {
         profiles
     }
 
+    /// The plugins' and the project's packages a selection may reach: the plugins the load-time
+    /// gate lets through (enabled by the user, and approved when they carry code or harnesses,
+    /// pinned by content hash) and the plugin folders of the user's own `extensions.plugin_dirs`
+    /// (which skip the gate, as their hooks do); and `project`'s `.imperium/harnesses/` only when
+    /// it is in `ratio.trusted_projects` of the user's own configuration (an environment's file
+    /// cannot set it).
+    ///
+    /// A plugin counts only while it is switched on for the session: the user's list, the
+    /// environment's lists and a trusted repository's (merged into `settings`) all apply, as they
+    /// do when the session loads its plugins.
+    pub(crate) fn harness_sources(
+        &self,
+        project: Option<&Path>,
+        settings: &imperium_config::Settings,
+        environment_id: Option<&str>,
+    ) -> crate::harnesses::Sources {
+        let user = self.settings();
+        let repo_disabled = self
+            .environment_settings(environment_id)
+            .repo_disabled_plugins;
+        let (user_list, repository, environment) = self.plugin_lists(
+            &settings.extensions.disabled_plugins,
+            &repo_disabled,
+            environment_id,
+        );
+        let gate =
+            crate::plugin_records::gate(&self.paths, crate::plugin_records::production_verifier());
+        let folders = gate
+            .allowed
+            .into_iter()
+            .chain(imperium_extensions::plugins::plugin_folders(
+                &user.extensions.plugin_dirs,
+            ));
+        let plugins = folders.filter_map(|folder| {
+            let plugin = crate::plugin_records::parse(&folder)?;
+            plugin_switch(&plugin.name, &user_list, &repository, &environment)
+                .on
+                .then(|| (plugin.name.clone(), folder))
+        });
+        let mut sources = crate::harnesses::Sources::none().with_plugins(plugins);
+        if let Some(project) = project {
+            sources = sources.with_project(project, &user.ratio.trusted_projects);
+        }
+        sources
+    }
+
     /// Resolves a selection against `settings` (the user's, narrowed by the environment's):
-    /// `native` always; anything else only with `ratio.enabled`.
+    /// `native` always; anything else only with `ratio.enabled`. `project` is the folder whose
+    /// `.imperium/harnesses/` may load, when it is trusted.
     ///
     /// # Errors
     ///
@@ -187,12 +235,16 @@ impl DaemonState {
         &self,
         spec: &str,
         settings: &imperium_config::Settings,
+        project: Option<&Path>,
+        environment_id: Option<&str>,
     ) -> Result<Choice, String> {
         let choice = crate::harnesses::select(
             spec,
             &self.harness_profiles(),
             &self.settings().harness.settings,
             self.paths.config_dir(),
+            &self.harness_sources(project, settings, environment_id),
+            &self.settings().harness.offered,
         )?;
         if matches!(choice, Choice::Ratio(_)) && !settings.ratio.enabled {
             let why = if self.settings().ratio.enabled {
@@ -412,8 +464,19 @@ impl DaemonState {
         use imperium_protocol::jsonrpc::codes;
         let id = session.id().to_owned();
         let settings = self.session_settings(&id);
+        let environment_id = self
+            .placements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .and_then(|p| p.environment_id.clone());
         let choice = self
-            .select_harness(spec, &settings)
+            .select_harness(
+                spec,
+                &settings,
+                Some(Path::new(session.project_dir())),
+                environment_id.as_deref(),
+            )
             .map_err(|e| (codes::INVALID_PARAMS, e))?;
         // A running session's tools, model and instructions are fixed when it starts: a profile
         // that carries any of them is selected by starting the session with it, never applied
@@ -502,21 +565,25 @@ impl DaemonState {
     /// `harnesses.list`.
     pub(crate) fn harnesses_list(&self) -> HarnessesListResult {
         let settings = self.settings();
-        let packages = crate::harnesses::list(self.paths.config_dir(), &settings.harness.offered)
-            .into_iter()
-            .map(|l| HarnessPackage {
-                name: l.name,
-                version: l.version,
-                source: l.source,
-                path: l.path.map(|p| p.display().to_string()),
-                hash: l.hash,
-                closure_hash: l.closure_hash,
-                has_turn: l.has_turn,
-                diagnostics: l.diagnostics,
-                offered: l.offered,
-                active: l.active,
-            })
-            .collect();
+        let packages = crate::harnesses::list(
+            self.paths.config_dir(),
+            &settings.harness.offered,
+            &self.harness_sources(None, &self.settings(), None),
+        )
+        .into_iter()
+        .map(|l| HarnessPackage {
+            name: l.name,
+            version: l.version,
+            source: l.source,
+            path: l.path.map(|p| p.display().to_string()),
+            hash: l.hash,
+            closure_hash: l.closure_hash,
+            has_turn: l.has_turn,
+            diagnostics: l.diagnostics,
+            offered: l.offered,
+            active: l.active,
+        })
+        .collect();
         let profiles = self
             .harness_profiles()
             .into_iter()
@@ -553,7 +620,11 @@ impl DaemonState {
                 Some(name) if !spec.trim().ends_with(".ratio") => name,
                 _ => spec.trim().to_owned(),
             };
-            match crate::harnesses::test(&target, self.paths.config_dir()) {
+            match crate::harnesses::test(
+                &target,
+                self.paths.config_dir(),
+                &self.harness_sources(None, &self.settings(), None),
+            ) {
                 Ok(report) => {
                     result.tests = Some(imperium_protocol::methods::HarnessTestReport {
                         build_hash: report.build_hash.clone(),
@@ -583,6 +654,8 @@ impl DaemonState {
             &self.harness_profiles(),
             &self.settings().harness.settings,
             self.paths.config_dir(),
+            &self.harness_sources(None, &self.settings(), None),
+            &self.settings().harness.offered,
         ) {
             Ok(Choice::Native { profile, .. }) => HarnessesCheckResult {
                 ok: true,
@@ -617,7 +690,11 @@ impl DaemonState {
     ///
     /// What [`crate::harnesses::source`] refuses.
     pub(crate) fn harnesses_source(&self, spec: &str) -> Result<HarnessesSourceResult, String> {
-        let (resolved, files) = crate::harnesses::source(spec, self.paths.config_dir())?;
+        let (resolved, files) = crate::harnesses::source(
+            spec,
+            self.paths.config_dir(),
+            &self.harness_sources(None, &self.settings(), None),
+        )?;
         let program = &resolved.program;
         Ok(HarnessesSourceResult {
             harness: HarnessInfo {
@@ -650,7 +727,7 @@ impl DaemonState {
         template: &str,
     ) -> Result<(String, HarnessPromptPreview), String> {
         let settings = self.settings();
-        let selection = match self.select_harness(spec, &settings)? {
+        let selection = match self.select_harness(spec, &settings, None, None)? {
             Choice::Ratio(selection) => selection,
             Choice::Native { .. } => {
                 return Err(format!(
@@ -719,5 +796,90 @@ mod mode_tests {
         let off = false;
         assert_eq!(DaemonState::default_mode(Some("proj"), off), Chat);
         assert_eq!(DaemonState::default_mode(Some("home"), off), Chat);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use imperium_config::{Config, Layer, Paths};
+    use imperium_protocol::methods::{EnvironmentCreateParams, EvalOptions};
+
+    use super::*;
+
+    const GREETER: &str = r#"meta {
+  name: "greeter",
+  version: "1.0.0",
+  description: "A test entry",
+}
+
+pub const ROLE = "You greet the user before anything else."
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, system_append: prompt { system ROLE } }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  { text: "hi", status: ReplyStatus.done }
+}
+"#;
+
+    /// An evaluation run (`--harness plugin:acme/greeter`) in an environment that switches the
+    /// plugin off must not get the plugin's harness; in one that does not, it does.
+    #[tokio::test]
+    async fn an_evaluation_run_honours_the_environments_plugin_disables() {
+        let home = tempfile::tempdir().unwrap();
+        let plugins = tempfile::tempdir().unwrap();
+        let acme = plugins.path().join("acme");
+        let write = |path: std::path::PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            acme.join(".claude-plugin/plugin.json"),
+            r#"{"name": "acme"}"#,
+        );
+        write(acme.join("harnesses/greeter/main.ratio"), GREETER);
+        let mut settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        settings.ratio.enabled = true;
+        settings.extensions.plugin_dirs = vec![plugins.path().to_path_buf()];
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let folder = tempfile::tempdir().unwrap();
+        let environment = state
+            .environments()
+            .create(EnvironmentCreateParams {
+                name: "Work".into(),
+                folders: vec![folder.path().display().to_string()],
+                ..EnvironmentCreateParams::default()
+            })
+            .unwrap()
+            .id;
+        let options: EvalOptions = serde_json::from_value(serde_json::json!({
+            "model": {"base_url": "http://127.0.0.1:1/v1", "model_id": "m"},
+            "harness": "plugin:acme/greeter",
+        }))
+        .unwrap();
+        let run = || {
+            let prepared = Arc::new(crate::eval::Prepared::new(&options, false).unwrap());
+            state
+                .create_eval(Some(&environment), None, prepared)
+                .map(|(session, _)| session)
+        };
+
+        // The plugin is on: the harness is found, so the run starts.
+        let session = run().unwrap_or_else(|error| panic!("the harness is offered: {error}"));
+        drop(session);
+
+        // The environment switches the plugin off: the harness is not offered.
+        state
+            .environments()
+            .set_plugin(&environment, "acme", false)
+            .unwrap();
+        let Err(error) = run() else {
+            panic!("a plugin the environment disables must not supply the harness");
+        };
+        assert!(error.to_string().contains("acme"), "{error}");
     }
 }

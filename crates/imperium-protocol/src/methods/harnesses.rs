@@ -68,7 +68,7 @@ impl HarnessInfo {
 /// `set_mode` and `SessionSummary.mode`.
 pub const SESSION_MODE_PROTOCOL: ProtocolVersion = ProtocolVersion {
     major: 0,
-    minor: 115,
+    minor: 117,
 };
 
 /// Whether a daemon speaking `protocol` has session modes.

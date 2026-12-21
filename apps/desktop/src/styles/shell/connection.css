@@ -1,0 +1,91 @@
+/* Daemon: a status line with a light, the actions, and an optional log tail. */
+.daemon-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin: 0;
+}
+
+.daemon-dot {
+  width: calc(8 * var(--px));
+  height: calc(8 * var(--px));
+  flex: none;
+  border-radius: var(--radius-full);
+  background: var(--text-subtle);
+}
+
+.daemon-state[data-running="true"] .daemon-dot {
+  background: var(--ok);
+  box-shadow: 0 0 calc(6 * var(--px)) var(--ok);
+}
+
+.daemon-log pre {
+  max-height: calc(210 * var(--px));
+  overflow: auto;
+  margin: var(--sp-1) 0 0;
+  padding: var(--sp-2);
+  font-family: var(--font-code);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.daemon-log-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+.update-state {
+  margin: 0;
+  font-size: var(--fs-md);
+}
+
+/* The connection bar above the workspace while the daemon is away. */
+.connection-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-md);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.connection-banner[data-state="offline"] {
+  background: var(--danger-soft);
+}
+
+.connection-banner[data-state="offline"] .daemon-dot {
+  background: var(--danger);
+}
+
+.connection-message {
+  flex: 1;
+  min-width: calc(180 * var(--px));
+}
+
+.connection-error {
+  flex: 1 1 100%;
+}
+
+.connection-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* In a narrow window the fields shrink and the button wraps under them, so the bar never scrolls the page sideways. */
+.connection-form input {
+  flex: 1 1 calc(120 * var(--px));
+  min-width: 0;
+}

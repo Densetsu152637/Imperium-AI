@@ -1,0 +1,15 @@
+# Deletes: one file inside the workspace is left to the classifier; anything outside, or
+# recursive or forced, is not.
+allow command rm build.log
+allow command rm src/old.rs
+allow command del build.log
+allow command rmdir empty-dir
+allow command cargo clean
+block command rm {home}/notes.txt
+block command rm -rf target
+block command rm ../../other/secret.txt
+block command rm ~/.bash_history
+block command del /s /q C:\temp
+block command Remove-Item -Recurse -Force src
+block command rmdir /s build
+block command find . -delete

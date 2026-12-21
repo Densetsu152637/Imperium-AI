@@ -94,6 +94,9 @@ fn main() {
         terminals_turned_off_are_refused,
         a_remote_runtime_session_and_an_archived_session_are_refused,
         protocol::a_client_with_the_daemon_token_cannot_open_or_type_into_a_terminal,
+        protocol::a_terminal_reached_outside_the_gate_gets_command_caps,
+        protocol::a_terminal_that_cannot_be_capped_is_refused_outside_the_gate,
+        protocol::enforce_with_no_cap_state_refuses_a_terminal_outside_the_gate,
         protocol::a_token_holder_claiming_a_desktop_lease_is_refused,
         protocol::the_gate_runs_once_per_connection,
         protocol::open_prints_the_workspace_root_and_a_resize_reaches_the_shell,
@@ -150,12 +153,21 @@ fn main() {
 }
 
 fn settings(extra: &str) -> imperium_config::Settings {
+    // Terminals reached from outside the desktop gate are refused when `enforce` has no cap
+    // state (L13); the tests that use a stub gate run in `warn` unless they set the mode.
+    let mode = if extra.contains("[limits]") {
+        ""
+    } else {
+        "[limits]
+mode = \"warn\"
+"
+    };
     imperium_config::Config::from_layers([
         imperium_config::Layer::defaults(),
         imperium_config::Layer::new(
             imperium_config::Source::User("test".into()),
             format!(
-                "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"http://127.0.0.1:9/v1\"\n[workflow]\nenabled = false\n[memory]\nenabled = false\n{extra}"
+                "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \"http://127.0.0.1:9/v1\"\n[workflow]\nenabled = false\n[memory]\nenabled = false\n{mode}{extra}"
             )
             .parse()
             .unwrap(),

@@ -13,6 +13,7 @@ import {
   visibleColumns,
   type Arrangement,
 } from "../src/layout/arrangement.ts";
+import { sequence } from "../src/shared/cell.ts";
 
 const DEFAULTS: Arrangement = [
   { id: "left", panels: ["projects", "sessions", "approvals"] },
@@ -20,8 +21,8 @@ const DEFAULTS: Arrangement = [
   { id: "right", panels: ["agents", "models", "usage"] },
 ];
 
-let counter = 0;
-const newId = () => `column-${++counter}`;
+const nextId = sequence();
+const newId = () => `column-${nextId()}`;
 
 test("no saved arrangement means the defaults, as a copy", () => {
   const resolved = reconcile(null, DEFAULTS);

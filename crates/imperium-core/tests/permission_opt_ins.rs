@@ -1,0 +1,116 @@
+//! The opt-in permission settings (`permissions.read_only_commands`,
+//! `permissions.check_redirect_targets`, `permissions.accept_edits_commands`): off by default,
+//! and `user_only`, so only the user's own process turns one on.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use imperium_core::{Connection, DaemonState};
+use imperium_protocol::jsonrpc::{ErrorObject, Outcome, Response};
+use serde_json::{Value, json};
+
+const KEYS: [&str; 3] = [
+    "permissions.read_only_commands",
+    "permissions.check_redirect_targets",
+    "permissions.accept_edits_commands",
+];
+
+fn daemon(home: &Path) -> Arc<DaemonState> {
+    let config = "[models]\ndefault = \"fake:m\"\n[endpoints.fake]\nbase_url = \
+                  \"http://127.0.0.1:9/v1\"\n[workflow]\nenabled = false\n[memory]\nenabled = false\n";
+    let settings = imperium_config::Config::from_layers([
+        imperium_config::Layer::defaults(),
+        imperium_config::Layer::new(
+            imperium_config::Source::User("test".into()),
+            config.parse().unwrap(),
+        ),
+    ])
+    .settings()
+    .unwrap();
+    DaemonState::new(imperium_config::Paths::under(home), settings, None)
+}
+
+fn try_call(
+    connection: &mut Connection,
+    method: &str,
+    params: Value,
+) -> Result<Value, ErrorObject> {
+    let frame = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+    let Some(Response { outcome, .. }) = connection.handle_text(&frame.to_string()).response else {
+        panic!("no reply to {method}");
+    };
+    match outcome {
+        Outcome::Result(value) => Ok(value),
+        Outcome::Error(error) => Err(error),
+    }
+}
+
+fn handshake(mut connection: Connection) -> Connection {
+    try_call(
+        &mut connection,
+        "system.handshake",
+        json!({"client": {"name": "test", "version": "0"}, "protocol": {"major": 0, "minor": 2}}),
+    )
+    .unwrap();
+    connection
+}
+
+#[test]
+fn the_opt_in_settings_are_off_and_only_the_user_turns_them_on() {
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path());
+    let permissions = &state.settings().permissions;
+    assert!(!permissions.read_only_commands);
+    assert!(!permissions.check_redirect_targets);
+    assert!(!permissions.accept_edits_commands);
+    assert_eq!(
+        imperium_config::PermissionSettings::default(),
+        imperium_config::PermissionSettings {
+            read_only_commands: false,
+            check_redirect_targets: false,
+            accept_edits_commands: false,
+            ..imperium_config::PermissionSettings::default()
+        }
+    );
+
+    // A token holder that is not the user's own process (the MCP bridge, a harness client, an
+    // agent's command) is refused as `user_only`, and nothing is written.
+    let mut stranger = handshake(Connection::new(Arc::clone(&state)));
+    for key in KEYS {
+        for value in [json!(true), Value::Null] {
+            let refused = try_call(
+                &mut stranger,
+                "config.set",
+                json!({"key": key, "value": value}),
+            )
+            .unwrap_err();
+            assert_eq!(refused.code, -32013, "{key}: {}", refused.message);
+        }
+    }
+    assert!(
+        !imperium_config::Paths::under(home.path())
+            .user_config_file()
+            .exists(),
+        "nothing was written"
+    );
+
+    // The user's own window turns each on.
+    let mut user = handshake(Connection::new(Arc::clone(&state)).as_desktop_app_for_tests());
+    for key in KEYS {
+        try_call(&mut user, "config.set", json!({"key": key, "value": true}))
+            .unwrap_or_else(|error| panic!("{key}: {}", error.message));
+    }
+    // Saved to the user's file, which the daemon reads back when it reloads its settings.
+    let saved =
+        std::fs::read_to_string(imperium_config::Paths::under(home.path()).user_config_file())
+            .unwrap();
+    let saved: toml::Table = saved.parse().unwrap();
+    for key in KEYS {
+        let name = key.strip_prefix("permissions.").unwrap();
+        assert_eq!(
+            saved["permissions"][name].as_bool(),
+            Some(true),
+            "{key}: {saved}"
+        );
+    }
+}

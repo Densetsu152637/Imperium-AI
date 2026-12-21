@@ -23,6 +23,7 @@
 
 #![warn(unreachable_pub)]
 
+mod adopted;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 pub mod cli;
@@ -57,6 +58,8 @@ use std::{
     },
     time::Duration,
 };
+
+pub use adopted::{Adopted, AdoptedHandle};
 
 use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
@@ -265,6 +268,9 @@ pub struct Limits {
     /// The caps of the total (`total`) and each session (`session:<id>`), for
     /// [`Limits::not_enforced_groups`].
     groups: Mutex<std::collections::BTreeMap<String, Caps>>,
+    /// The adopted units (terminals), which no session job or cgroup holds: the daemon counts
+    /// them itself ([`Limits::adopted_session_memory`]).
+    adopted: Mutex<Vec<std::sync::Weak<adopted::Inner>>>,
 }
 
 impl fmt::Debug for Limits {
@@ -288,6 +294,7 @@ impl Limits {
                 "total".to_owned(),
                 total,
             )])),
+            adopted: Mutex::new(Vec::new()),
         })
     }
 
@@ -403,6 +410,58 @@ impl Limits {
 }
 
 impl Limits {
+    /// Adopts a process another mechanism started (a terminal's shell on ConPTY, or its Linux
+    /// supervisor), as soon as possible after its spawn, into a unit of `spec`'s class. A
+    /// `terminal` unit with no caps gives the stop and the usage reading only (S2).
+    ///
+    /// Descendants the process started before the call are moved in on Linux; on Windows they
+    /// stay outside the job, which is why the terminal still walks its tree when it ends.
+    ///
+    /// # Errors
+    /// `refused_start`: the process could not be placed in the unit. The caller ends it.
+    pub fn adopt(&self, spec: UnitSpec, pid: u32) -> Result<Adopted, LimitError> {
+        let (class, session, label, caps) = (
+            spec.class,
+            spec.session.clone(),
+            spec.label.clone(),
+            spec.caps,
+        );
+        let os = self.inner.adopt(spec, pid)?;
+        let inner = adopted::Inner::new(pid, class, session, label, caps, os);
+        let mut list = self
+            .adopted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        list.retain(|unit| unit.strong_count() > 0);
+        list.push(Arc::downgrade(&inner));
+        Ok(Adopted { inner })
+    }
+
+    /// The adopted units of `session` that have caps (a terminal switched to `command` caps by
+    /// L13). Gated terminals are never listed: the session aggregate and the watchdog do not
+    /// count them.
+    #[must_use]
+    pub fn adopted_capped(&self, session: &str) -> Vec<AdoptedHandle> {
+        self.adopted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|unit| unit.is_capped() && unit.session() == Some(session))
+            .map(AdoptedHandle)
+            .collect()
+    }
+
+    /// The memory of the session's capped adopted units, which the OS does not add to the
+    /// session's job or cgroup: the daemon adds it to [`Limits::session_memory`].
+    #[must_use]
+    pub fn adopted_session_memory(&self, session: &str) -> u64 {
+        self.adopted_capped(session)
+            .iter()
+            .map(|unit| unit.usage().memory_bytes)
+            .sum()
+    }
+
     /// Like [`Limits::command`], for a command built elsewhere (a sandbox's or a container
     /// runtime's), which keeps its program, arguments, environment, working folder and (off
     /// Linux) its pre-exec hooks and raw arguments.

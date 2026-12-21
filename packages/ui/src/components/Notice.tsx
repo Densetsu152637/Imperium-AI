@@ -12,6 +12,7 @@ export function Notice({
   tone = "info",
   title,
   action,
+  announce = true,
   className,
   children,
 }: {
@@ -19,12 +20,14 @@ export function Notice({
   title?: ReactNode;
   /** At most one: a button or link. */
   action?: ReactNode;
+  /** Off where a live region around it announces it (ToastHost): the notice then has no role. */
+  announce?: boolean;
   className?: string;
   children?: ReactNode;
 }) {
   const Icon = ICONS[tone];
   return (
-    <div className={`notice-box tone-${tone}${className ? ` ${className}` : ""}`} role={tone === "danger" ? "alert" : "status"}>
+    <div className={`notice-box tone-${tone}${className ? ` ${className}` : ""}`} role={announce ? (tone === "danger" ? "alert" : "status") : undefined}>
       <Icon className="notice-icon" aria-hidden="true" />
       <div className="notice-text">
         {title && <p className="notice-title">{title}</p>}

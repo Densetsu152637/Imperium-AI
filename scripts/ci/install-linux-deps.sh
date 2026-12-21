@@ -33,6 +33,23 @@ use_fallback_mirrors() {
   echo "switched apt to fallback mirrors" >&2
 }
 
+# The hosted image carries a packages.microsoft.com source whose Release file is no longer signed,
+# which fails every `apt-get update` with a 403. Nothing here installs from it, so drop it.
+drop_microsoft_sources() {
+  local f
+  for f in /etc/apt/sources.list.d/*; do
+    [ -f "$f" ] || continue
+    if grep -q 'packages\.microsoft\.com' "$f" 2>/dev/null; then
+      sudo rm -f "$f"
+      echo "removed stale apt source $f" >&2
+    fi
+  done
+  if [ -f /etc/apt/sources.list ] && grep -q 'packages\.microsoft\.com' /etc/apt/sources.list; then
+    sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list
+  fi
+}
+drop_microsoft_sources
+
 for attempt in 1 2 3; do
   if [ "$attempt" -gt 1 ]; then
     use_fallback_mirrors

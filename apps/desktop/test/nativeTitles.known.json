@@ -1,0 +1,242 @@
+{
+  "apps/desktop/src/components/AttachmentChips.tsx": {
+    "count": 2,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/components/BudgetsEditor.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/components/CommentList.tsx": {
+    "count": 1,
+    "stage": "UIX/8"
+  },
+  "apps/desktop/src/components/JumpToLatest.tsx": {
+    "count": 1,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/components/MentionPicker.tsx": {
+    "count": 1,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/components/ModelName.tsx": {
+    "count": 1,
+    "stage": "UIX/8"
+  },
+  "apps/desktop/src/components/PermissionsEditor.tsx": {
+    "count": 4,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/components/ShortcutsSection.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/components/SlashPicker.tsx": {
+    "count": 1,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/connectors/InstalledView.tsx": {
+    "count": 5,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/layout/Columns.tsx": {
+    "count": 1,
+    "stage": "UIX/3"
+  },
+  "apps/desktop/src/models/ConfigParts.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/ModelConfigDialog.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/browser/BrowserPanes.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/browser/DownloadOptions.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/browser/ModelCard.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/browser/RepoTitle.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/downloads/DownloadTray.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/local/LocalOverview.tsx": {
+    "count": 8,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/models/local/RuntimeCard.tsx": {
+    "count": 3,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/panels/AgentInitiative.tsx": {
+    "count": 3,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/AgentView.tsx": {
+    "count": 6,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/AgentsPanel.tsx": {
+    "count": 1,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/BrowserPanel.tsx": {
+    "count": 2,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/ComparePanel.tsx": {
+    "count": 7,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/ContextBreakdown.tsx": {
+    "count": 3,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/EnvironmentConfigSection.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/panels/EnvironmentRuntimeFields.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/panels/KnowledgeSection.tsx": {
+    "count": 4,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/ModelSelect.tsx": {
+    "count": 4,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/ModelSetup.tsx": {
+    "count": 2,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/ModelsPanel.tsx": {
+    "count": 1,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/NavigationPanels.tsx": {
+    "count": 2,
+    "stage": "UIX/3"
+  },
+  "apps/desktop/src/panels/NewSessionPanel.tsx": {
+    "count": 4,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/PullRequestCard.tsx": {
+    "count": 2,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/ResourcesPanel.tsx": {
+    "count": 10,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/QueueView.tsx": {
+    "count": 3,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/ResumeControls.tsx": {
+    "count": 1,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/SessionEntries.tsx": {
+    "count": 2,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/SessionPanel.tsx": {
+    "count": 10,
+    "stage": "UIX/4"
+  },
+  "apps/desktop/src/panels/SessionRow.tsx": {
+    "count": 1,
+    "stage": "UIX/3"
+  },
+  "apps/desktop/src/panels/TelemetryPanel.tsx": {
+    "count": 1,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/UsagePanel.tsx": {
+    "count": 2,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/WorktreesPanel.tsx": {
+    "count": 2,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/plugins/MarketplacesView.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/plugins/SuggestionsView.tsx": {
+    "count": 2,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/settings/AgentChangesSection.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/settings/FieldRow.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/settings/PersonalityRow.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/settings/WorkspacesRootRow.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/settings/WorktreeLocationNotice.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/shared/UpdateControl.tsx": {
+    "count": 3,
+    "stage": "UIX/3"
+  },
+  "apps/desktop/src/panels/review/ReviewFiles.tsx": {
+    "count": 3,
+    "stage": "UIX/5"
+  },
+  "apps/desktop/src/panels/EnvironmentAgents.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/panels/agents/AgentList.tsx": {
+    "count": 3,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/DangerSection.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/FoldersSection.tsx": {
+    "count": 2,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/GeneralSection.tsx": {
+    "count": 2,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/MemorySection.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  },
+  "apps/desktop/src/environments/window/WindowChrome.tsx": {
+    "count": 1,
+    "stage": "UIX/6"
+  }
+}

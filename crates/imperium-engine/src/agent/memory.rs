@@ -597,13 +597,27 @@ impl LessonAsk {
             };
             let stopped = *self.stop.borrow();
             // The wait is over, however it ended, so the session no longer needs attention for it.
-            self.emitter.resolve_asking(&self.agent_id);
+            // The end is an event, not a direct call, so a history replayed on resume closes the
+            // request the same way and does not leave the session asking.
+            self.emitter.emit(
+                &self.agent_id,
+                SessionEvent::PermissionWithdrawn {
+                    request_id,
+                    reason: if stopped {
+                        "the session ended before the lesson was answered".into()
+                    } else {
+                        "the lesson proposal was answered".into()
+                    },
+                },
+            );
             if stopped {
                 return;
             }
             let allowed = matches!(
                 decision,
-                Some(PermissionDecision::Allow | PermissionDecision::AllowForSession)
+                Some(crate::session::Reply::Decided(
+                    PermissionDecision::Allow | PermissionDecision::AllowForSession
+                ))
             );
             if !allowed || self.shared.strong_count() == 0 {
                 continue;

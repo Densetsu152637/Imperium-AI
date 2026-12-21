@@ -154,6 +154,7 @@ fn start_in(
         instructions: None,
         personality: None,
         max_steps: 6,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

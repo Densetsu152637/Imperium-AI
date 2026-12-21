@@ -218,6 +218,7 @@ fn start(url: &str, dir: &std::path::Path, tools: Vec<Arc<dyn ToolProvider>>) ->
         instructions: None,
         personality: None,
         max_steps: 20,
+        loop_guard: Default::default(),
         auto_compact: false,
         auto_compact_at: None,
         attended: true,

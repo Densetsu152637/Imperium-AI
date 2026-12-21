@@ -1,0 +1,176 @@
+//! Supervisor tests and the fakes they share.
+
+use super::*;
+
+mod backends;
+mod claims;
+mod drafting;
+mod loading;
+mod moe_sizing;
+mod queue;
+mod residency;
+
+use crate::backend::{LlamaCpp, Vllm};
+use crate::gguf::GgufInfo;
+use crate::hardware::Gpu;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct FakeLauncher {
+    launches: AtomicUsize,
+    running: Arc<AtomicUsize>,
+    /// The runtime id and arguments of each launch.
+    launched: Mutex<Vec<(String, Vec<String>)>>,
+    /// A server given a draft model refuses to start (an incompatible draft).
+    refuse_drafts: std::sync::atomic::AtomicBool,
+    /// Every start fails.
+    fail_all: std::sync::atomic::AtomicBool,
+    /// The next this many starts fail (a transient failure).
+    fail_first: AtomicUsize,
+    /// Every start runs out of time.
+    time_out: std::sync::atomic::AtomicBool,
+    /// The server starts but reports that it does not speculate.
+    no_speculation: std::sync::atomic::AtomicBool,
+}
+
+struct FakeServer {
+    url: String,
+    running: Arc<AtomicUsize>,
+    speculating: Option<bool>,
+}
+
+impl Server for FakeServer {
+    fn base_url(&self) -> &str {
+        &self.url
+    }
+
+    fn speculating(&self) -> SpeculatingFuture<'_> {
+        let answer = self.speculating;
+        Box::pin(async move { answer })
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Launcher for FakeLauncher {
+    fn launch<'a>(&'a self, spec: &'a LaunchSpec) -> LaunchFuture<'a> {
+        Box::pin(async move {
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            lock(&self.launched).push((spec.backend.id().to_string(), spec.args()));
+            if self.time_out.load(Ordering::SeqCst) {
+                return Err(LaunchError::timed_out(
+                    "the model did not load within 600 s".to_string(),
+                ));
+            }
+            if self.fail_all.load(Ordering::SeqCst) {
+                return Err(LaunchError::from("the server refused to start"));
+            }
+            let transient =
+                self.fail_first
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    });
+            if transient.is_ok() {
+                return Err(LaunchError::from("the server exited while starting"));
+            }
+            if spec.draft.is_some() && self.refuse_drafts.load(Ordering::SeqCst) {
+                return Err(LaunchError::from("draft vocabulary does not match"));
+            }
+            self.running.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(Box::new(FakeServer {
+                url: format!("http://fake/{}/v1", spec.model_id),
+                running: Arc::clone(&self.running),
+                speculating: (spec.draft.is_some() && self.no_speculation.load(Ordering::SeqCst))
+                    .then_some(false),
+            }) as Box<dyn Server>)
+        })
+    }
+}
+
+/// A model of `gib` GiB of weights with 32 layers and a small KV cache.
+pub(super) fn model(id: &str, gib: u64) -> LocalModel {
+    LocalModel {
+        id: id.into(),
+        path: PathBuf::from(format!("{id}.gguf")),
+        parts: 1,
+        size_bytes: gib * GIB,
+        info: GgufInfo {
+            block_count: Some(32),
+            embedding_length: Some(4096),
+            head_count: Some(32),
+            head_count_kv: Some(8),
+            ..GgufInfo::default()
+        },
+        mmproj: None,
+        repo: None,
+        format: Format::Gguf,
+    }
+}
+
+fn settings() -> LlamaCppSettings {
+    LlamaCppSettings {
+        backend: "auto".into(),
+        custom_path: None,
+        find_existing: true,
+        auto_install: false,
+        update_external: "off".into(),
+        check_updates: false,
+        prefer_user_build: false,
+        idle_unload_s: 900,
+        context: 4096.into(),
+        parallel: 2,
+        cache_type: "f16".into(),
+        slots: Some(2),
+        pool_tokens: None,
+        initial_pool: imperium_config::ContextLimit::Tokens(imperium_config::INITIAL_POOL_TOKENS),
+        flash_attn: "auto".into(),
+        max_output_tokens: 8192,
+        models: Default::default(),
+        ram_headroom_mb: 0,
+        cache_ram_mb: 0,
+        swap_cache_mb: 0,
+        min_residency_s: 30,
+        max_swaps_per_min: 6,
+        swap_gain: 2.0,
+        gpu_rebalance: true,
+        max_wait_s: 600,
+        extra_args: Vec::new(),
+    }
+}
+
+/// 10 GiB of VRAM, no spare system memory.
+fn hardware() -> Hardware {
+    Hardware {
+        gpus: vec![Gpu {
+            name: "test".into(),
+            vendor: "nvidia".into(),
+            vram_total_bytes: 10 * GIB,
+            vram_free_bytes: 10 * GIB,
+            driver: None,
+        }],
+        ram_total_bytes: 0,
+        ram_available_bytes: 0,
+        cpu_cores: 8,
+        unified_memory: false,
+        overridden: true,
+        vram_overridden: false,
+    }
+}
+
+/// Room for one 6 GiB model at a time.
+fn supervisor(launcher: Arc<FakeLauncher>) -> Arc<Supervisor> {
+    Supervisor::start(
+        vec![model("a", 6), model("b", 6), model("huge", 40)],
+        settings(),
+        Runtimes::default(),
+        &hardware(),
+        launcher,
+    )
+}

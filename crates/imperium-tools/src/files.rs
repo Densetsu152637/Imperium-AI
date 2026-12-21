@@ -1,5 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use crate::edit_match::replace_matches;
+use crate::file_locks::{self, FileGuard, hooks};
 use crate::{ToolError, Workspace, remote_files};
 
 /// Largest text returned to the model from one read, in characters (the line numbers and
@@ -197,6 +199,32 @@ fn readable_text(bytes: Vec<u8>, shown: &str) -> Result<(String, Option<&'static
     })
 }
 
+/// How often a tool starts again when the file it holds the lock of turned out to be another.
+const LOCK_ATTEMPTS: usize = 3;
+
+/// Resolves `path` for writing and takes the lock of the file it names.
+///
+/// The key comes from a first open; the lock is taken after the permission check, any approval
+/// and the hooks (the engine's dispatch runs those first, so a waiting approval holds no lock);
+/// and the path is resolved again under the lock. When that names another file (a link was
+/// swapped, a folder renamed) the lock is let go and the tool starts again with the right key.
+async fn lock_target(workspace: &Workspace, path: &str) -> Result<(PathBuf, FileGuard), ToolError> {
+    let io_error = |error: std::io::Error| ToolError::Io(format!("{path}: {error}"));
+    for _ in 0..LOCK_ATTEMPTS {
+        let full = workspace.resolve_writable(path)?;
+        let key = file_locks::key_for(&full).map_err(io_error)?;
+        hooks::park("before_lock", &full).await;
+        let guard = file_locks::lock(&key).await;
+        let again = workspace.resolve_writable(path)?;
+        if file_locks::key_for(&again).map_err(io_error)? == key {
+            return Ok((again, guard));
+        }
+    }
+    Err(ToolError::Io(format!(
+        "{path}: the file keeps changing its place; try again"
+    )))
+}
+
 pub(crate) async fn write_file(
     workspace: &Workspace,
     path: &str,
@@ -206,7 +234,7 @@ pub(crate) async fn write_file(
         let shown = remote_files::write(workspace, path, content.as_bytes()).await?;
         return Ok(format!("wrote {} bytes to {shown}", content.len()));
     }
-    let full = workspace.resolve_writable(path)?;
+    let (full, _lock) = lock_target(workspace, path).await?;
     if let Some(parent) = full.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -238,7 +266,7 @@ pub(crate) async fn edit_file(
         let shown = remote_files::write(workspace, path, replaced.as_bytes()).await?;
         return Ok(edited(&shown, count, replace_all));
     }
-    let full = workspace.resolve_writable(path)?;
+    let (full, _lock) = lock_target(workspace, path).await?;
     let text = read_text(&full, path).await?;
     let (replaced, count) = replace_matches(&text, old, new, path, replace_all)?;
     tokio::fs::write(&full, replaced)
@@ -253,28 +281,6 @@ fn edited(shown: &str, count: usize, replace_all: bool) -> String {
         format!("edited {shown} ({count} replacements)")
     } else {
         format!("edited {shown}")
-    }
-}
-
-/// `text` with `old` replaced, and how many times. Without `replace_all` the one occurrence of
-/// `old` is replaced and none or several is an error; with it every occurrence is replaced and
-/// only none is an error.
-fn replace_matches(
-    text: &str,
-    old: &str,
-    new: &str,
-    path: &str,
-    replace_all: bool,
-) -> Result<(String, usize), ToolError> {
-    match text.matches(old).count() {
-        0 => Err(ToolError::Invalid(format!(
-            "old_string not found in {path}"
-        ))),
-        1 => Ok((text.replacen(old, new, 1), 1)),
-        n if replace_all => Ok((text.replace(old, new), n)),
-        n => Err(ToolError::Invalid(format!(
-            "old_string occurs {n} times in {path}; include more context so it is unique, or set replace_all to change every occurrence"
-        ))),
     }
 }
 
@@ -340,490 +346,4 @@ async fn read_text(full: &Path, shown: &str) -> Result<String, ToolError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn utf16_files_with_a_byte_order_mark_are_read_as_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend(
-            "one\r\ntwo \u{e9}\r\n"
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes),
-        );
-        std::fs::write(dir.path().join("log.txt"), bytes).unwrap();
-        let read = read_file(&workspace, "log.txt", None, None).await.unwrap();
-        assert_eq!(read, "     1\tone\n     2\ttwo \u{e9}\n");
-        // BOM-less UTF-16 is valid UTF-8 full of NULs: binary, not garbage.
-        let bomless: Vec<u8> = "hello\n"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        std::fs::write(dir.path().join("nobom.txt"), bomless).unwrap();
-        assert!(matches!(
-            read_file(&workspace, "nobom.txt", None, None).await,
-            Err(ToolError::Invalid(_))
-        ));
-        std::fs::write(dir.path().join("bin.dat"), [0xFFu8, 0x00, 0x80]).unwrap();
-        assert!(matches!(
-            read_file(&workspace, "bin.dat", None, None).await,
-            Err(ToolError::Invalid(_))
-        ));
-
-        // Big endian, and an odd byte count that is said to be dropped.
-        let mut big = vec![0xFE, 0xFF];
-        big.extend("hi\n".encode_utf16().flat_map(u16::to_be_bytes));
-        std::fs::write(dir.path().join("be.txt"), &big).unwrap();
-        let read = read_file(&workspace, "be.txt", None, None).await.unwrap();
-        assert_eq!(read, "     1\thi\n");
-        big.push(0x41);
-        std::fs::write(dir.path().join("odd.txt"), &big).unwrap();
-        let read = read_file(&workspace, "odd.txt", None, None).await.unwrap();
-        assert!(
-            read.starts_with("[note: the file ends in a lone byte"),
-            "{read}"
-        );
-        assert!(read.contains("     1\thi\n"), "{read}");
-    }
-
-    #[tokio::test]
-    async fn a_latin1_file_reads_lossily_with_a_note_and_a_folder_points_to_list_dir() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("old.txt"), b"caf\xE9\n").unwrap();
-        let read = read_file(&workspace, "old.txt", None, None).await.unwrap();
-        assert!(
-            read.starts_with("[note: the file is not valid UTF-8"),
-            "{read}"
-        );
-        assert!(read.contains("Do not rewrite the file"), "{read}");
-        assert!(read.contains("caf\u{fffd}"), "{read}");
-
-        std::fs::create_dir(dir.path().join("src")).unwrap();
-        let Err(ToolError::Invalid(message)) = read_file(&workspace, "src", None, None).await
-        else {
-            panic!("a directory is not a file");
-        };
-        assert!(
-            message.contains("is a directory; use list_dir"),
-            "{message}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_long_line_or_a_long_file_is_cut_at_the_character_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        // One minified line far past the budget: its start is shown, cut by characters.
-        std::fs::write(dir.path().join("min.js"), "\u{e9}".repeat(300_000)).unwrap();
-        let read = read_file(&workspace, "min.js", None, None).await.unwrap();
-        assert!(read.starts_with("     1\t\u{e9}"));
-        assert!(read.contains("[truncated:"));
-        assert!(read.chars().count() < MAX_READ_CHARS + 300);
-        // Many long lines stop at the budget too (a limit above the default line cap).
-        let lines = "y".repeat(99) + "\n";
-        std::fs::write(dir.path().join("many.txt"), lines.repeat(2000)).unwrap();
-        let read = read_file(&workspace, "many.txt", None, Some(2000))
-            .await
-            .unwrap();
-        assert!(read.contains("[lines 1-"), "{read}");
-        assert!(
-            read.contains("-character read budget; use offset="),
-            "{read}"
-        );
-        assert!(read.chars().count() < MAX_READ_CHARS + 200);
-        let small = read_file(&workspace, "many.txt", Some(1), Some(2))
-            .await
-            .unwrap();
-        assert!(!small.contains("[truncated:"));
-    }
-
-    #[test]
-    fn a_hosted_model_with_an_unknown_window_reads_the_full_budget() {
-        // Unknown window (a local model): the small default.
-        assert_eq!(read_budget(None, None), DEFAULT_READ_BUDGET);
-        // Unknown window on a hosted model: the engine passes the assumed hosted window.
-        assert_eq!(
-            read_budget(None, Some(HOSTED_UNKNOWN_WINDOW_TOKENS)),
-            MAX_READ_CHARS
-        );
-    }
-
-    #[tokio::test]
-    async fn a_read_with_the_hosted_window_is_not_cut_at_the_local_default() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        let lines = "z".repeat(99)
-            + "
-";
-        std::fs::write(dir.path().join("big.txt"), lines.repeat(900)).unwrap();
-        let local = read_file_in(&workspace, "big.txt", None, None, None)
-            .await
-            .unwrap();
-        assert!(local.contains("32000-character read budget"), "{local}");
-        let hosted = read_file_in(
-            &workspace,
-            "big.txt",
-            None,
-            None,
-            Some(HOSTED_UNKNOWN_WINDOW_TOKENS),
-        )
-        .await
-        .unwrap();
-        assert!(!hosted.contains("read budget"), "{hosted}");
-        assert!(hosted.contains("   900	"), "{hosted}");
-    }
-
-    #[tokio::test]
-    async fn write_read_edit_and_list_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-
-        write_file(&workspace, "src/lib.rs", "fn a() {}\nfn b() {}\n")
-            .await
-            .unwrap();
-        let read = read_file(&workspace, "src/lib.rs", Some(2), Some(1))
-            .await
-            .unwrap();
-        assert_eq!(read, "     2\tfn b() {}\n");
-
-        edit_file(&workspace, "src/lib.rs", "fn b", "fn c", false)
-            .await
-            .unwrap();
-        let text = std::fs::read_to_string(dir.path().join("src/lib.rs")).unwrap();
-        assert_eq!(text, "fn a() {}\nfn c() {}\n");
-
-        assert_eq!(list_dir(&workspace, ".", None).await.unwrap(), "src/");
-        assert_eq!(list_dir(&workspace, "src", None).await.unwrap(), "lib.rs");
-    }
-
-    #[tokio::test]
-    async fn tools_use_every_folder_of_the_environment_and_nothing_else() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(second.path().join("notes.txt"), "from the second folder\n").unwrap();
-        std::fs::write(outside.path().join("secret.txt"), "no").unwrap();
-        let workspace = Workspace::new(first.path())
-            .unwrap()
-            .with_folders([second.path()])
-            .unwrap();
-
-        let notes = second
-            .path()
-            .join("notes.txt")
-            .to_string_lossy()
-            .to_string();
-        let read = read_file(&workspace, &notes, None, None).await.unwrap();
-        assert!(read.contains("from the second folder"), "{read}");
-        let written = second.path().join("out.txt").to_string_lossy().to_string();
-        write_file(&workspace, &written, "made").await.unwrap();
-        assert_eq!(
-            std::fs::read_to_string(second.path().join("out.txt")).unwrap(),
-            "made"
-        );
-
-        let secret = outside
-            .path()
-            .join("secret.txt")
-            .to_string_lossy()
-            .to_string();
-        assert!(matches!(
-            read_file(&workspace, &secret, None, None).await,
-            Err(ToolError::OutsideWorkspace(_))
-        ));
-        let planted = outside.path().join("new.txt").to_string_lossy().to_string();
-        assert!(matches!(
-            write_file(&workspace, &planted, "x").await,
-            Err(ToolError::OutsideWorkspace(_))
-        ));
-        assert!(!outside.path().join("new.txt").exists());
-    }
-
-    #[tokio::test]
-    async fn read_only_grants_refuse_writes_and_edits() {
-        use imperium_api::{PathGrant, PathMode};
-        let project = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let toolchain = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(toolchain.path().join("rustc.txt"), "1.89\n").unwrap();
-        std::fs::create_dir(project.path().join("vendor")).unwrap();
-        std::fs::write(project.path().join("vendor").join("lib.rs"), "old\n").unwrap();
-        let grant = |path: &std::path::Path, mode| PathGrant {
-            path: path.to_string_lossy().to_string(),
-            mode,
-        };
-        let workspace = Workspace::new(project.path()).unwrap().with_grants(&[
-            grant(cache.path(), PathMode::ReadWrite),
-            grant(toolchain.path(), PathMode::Read),
-            // A read-only grant inside a folder makes that part read-only.
-            grant(&project.path().join("vendor"), PathMode::Read),
-            grant(&outside.path().join("missing"), PathMode::Read),
-        ]);
-        assert_eq!(workspace.grants().len(), 3, "a missing path is skipped");
-
-        let file = |dir: &std::path::Path, name: &str| dir.join(name).to_string_lossy().to_string();
-        let read = read_file(&workspace, &file(toolchain.path(), "rustc.txt"), None, None)
-            .await
-            .unwrap();
-        assert!(read.contains("1.89"));
-        assert!(
-            list_dir(&workspace, &toolchain.path().to_string_lossy(), None)
-                .await
-                .is_ok()
-        );
-        assert!(matches!(
-            write_file(&workspace, &file(toolchain.path(), "rustc.txt"), "x").await,
-            Err(ToolError::ReadOnly(_))
-        ));
-        assert!(matches!(
-            write_file(&workspace, &file(toolchain.path(), "new/file.txt"), "x").await,
-            Err(ToolError::ReadOnly(_))
-        ));
-        assert!(matches!(
-            edit_file(
-                &workspace,
-                &file(toolchain.path(), "rustc.txt"),
-                "1.89",
-                "2",
-                false
-            )
-            .await,
-            Err(ToolError::ReadOnly(_))
-        ));
-        assert_eq!(
-            std::fs::read_to_string(toolchain.path().join("rustc.txt")).unwrap(),
-            "1.89\n"
-        );
-        assert!(matches!(
-            edit_file(&workspace, "vendor/lib.rs", "old", "new", false).await,
-            Err(ToolError::ReadOnly(_))
-        ));
-        assert!(
-            read_file(&workspace, "vendor/lib.rs", None, None)
-                .await
-                .is_ok()
-        );
-        write_file(&workspace, "src/main.rs", "fn main() {}")
-            .await
-            .unwrap();
-
-        write_file(&workspace, &file(cache.path(), "registry/index"), "x")
-            .await
-            .unwrap();
-        assert!(cache.path().join("registry").join("index").exists());
-        assert!(matches!(
-            read_file(&workspace, &file(outside.path(), "x"), None, None).await,
-            Err(ToolError::OutsideWorkspace(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn edits_must_match_exactly_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        write_file(&workspace, "a.txt", "x x").await.unwrap();
-        assert!(matches!(
-            edit_file(&workspace, "a.txt", "x", "y", false).await,
-            Err(ToolError::Invalid(message)) if message.contains("2 times")
-        ));
-        assert!(matches!(
-            edit_file(&workspace, "a.txt", "z", "y", false).await,
-            Err(ToolError::Invalid(_))
-        ));
-        // Refused edits change nothing.
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
-            "x x"
-        );
-        // A unique match is replaced, as before.
-        write_file(&workspace, "b.txt", "x z").await.unwrap();
-        edit_file(&workspace, "b.txt", "x", "y", false)
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
-            "y z"
-        );
-    }
-
-    #[tokio::test]
-    async fn replace_all_changes_every_occurrence_and_still_refuses_no_match() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        write_file(&workspace, "a.txt", "x x\nx").await.unwrap();
-        let result = edit_file(&workspace, "a.txt", "x", "y", true)
-            .await
-            .unwrap();
-        assert!(result.contains("(3 replacements)"), "{result}");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
-            "y y\ny"
-        );
-        // No match is still an error with replace_all, and changes nothing.
-        assert!(matches!(
-            edit_file(&workspace, "a.txt", "z", "w", true).await,
-            Err(ToolError::Invalid(message)) if message.contains("not found")
-        ));
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
-            "y y\ny"
-        );
-        // The default error points at replace_all.
-        write_file(&workspace, "c.txt", "p p").await.unwrap();
-        let Err(ToolError::Invalid(message)) =
-            edit_file(&workspace, "c.txt", "p", "r", false).await
-        else {
-            panic!("two matches without replace_all");
-        };
-        assert!(message.contains("replace_all"), "{message}");
-    }
-
-    fn numbered(count: usize) -> String {
-        (1..=count).map(|n| format!("row {n}\n")).collect()
-    }
-
-    /// A window big enough that the character budget is the 100,000-character ceiling.
-    const BIG_WINDOW: Option<u64> = Some(1_000_000);
-
-    #[tokio::test]
-    async fn a_read_without_a_limit_stops_at_the_default_line_cap_with_a_note() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("big.txt"), numbered(5000)).unwrap();
-        let read = read_file_in(&workspace, "big.txt", None, None, BIG_WINDOW)
-            .await
-            .unwrap();
-        assert!(read.contains("  2000\trow 2000\n"), "{read}");
-        assert!(!read.contains("row 2001"), "{read}");
-        assert!(
-            read.contains("[lines 1-2000 of 5000; use offset=2001 to read more]"),
-            "{read}"
-        );
-        // Following the note reads the next page, and the last page has no note.
-        let next = read_file_in(&workspace, "big.txt", Some(2001), None, BIG_WINDOW)
-            .await
-            .unwrap();
-        assert!(next.starts_with("  2001\trow 2001\n"), "{next}");
-        assert!(next.contains("[lines 2001-4000 of 5000; use offset=4001 to read more]"));
-        let last = read_file_in(&workspace, "big.txt", Some(4001), None, BIG_WINDOW)
-            .await
-            .unwrap();
-        assert!(last.contains("  5000\trow 5000\n"), "{last}");
-        assert!(!last.contains("[lines"), "{last}");
-    }
-
-    #[tokio::test]
-    async fn the_character_budget_follows_the_window_and_stops_on_a_whole_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        // 400 lines of 400 characters; each numbered line is 408 characters.
-        let line = "x".repeat(400);
-        std::fs::write(dir.path().join("wide.txt"), format!("{line}\n").repeat(400)).unwrap();
-        // A small window gets the 8,000-character floor: 19 whole lines fit, the 20th does not.
-        let small = read_file_in(&workspace, "wide.txt", None, None, Some(8_000))
-            .await
-            .unwrap();
-        assert!(small.contains("    19\t"), "{small}");
-        assert!(!small.contains("    20\t"), "{small}");
-        assert!(
-            small.ends_with(
-                "[lines 1-19 of 400; stopped at the 8000-character read budget; use offset=20 to read more]\n"
-            ),
-            "{small}"
-        );
-        // Without a known window the budget is 32,000 characters: 78 lines.
-        let unknown = read_file_in(&workspace, "wide.txt", None, None, None)
-            .await
-            .unwrap();
-        assert!(
-            unknown.contains("[lines 1-78 of 400; stopped at the 32000-character read budget; use offset=79 to read more]"),
-            "{unknown}"
-        );
-        // A window of 160,000 tokens gives 80,000 characters.
-        let large = read_file_in(&workspace, "wide.txt", None, None, Some(160_000))
-            .await
-            .unwrap();
-        assert!(large.contains("; stopped at the 80000-character read budget; use offset="));
-        // An explicit limit keeps the ceiling whatever the window.
-        let limited = read_file_in(&workspace, "wide.txt", None, Some(400), Some(8_000))
-            .await
-            .unwrap();
-        assert!(limited.contains("stopped at the 100000-character read budget"));
-        // The next offset the note gives continues exactly where the read stopped.
-        let next = read_file_in(&workspace, "wide.txt", Some(20), None, Some(8_000))
-            .await
-            .unwrap();
-        assert!(next.starts_with("    20\t"), "{next}");
-    }
-
-    #[tokio::test]
-    async fn one_line_past_the_budget_points_to_grep() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("min.js"), "z".repeat(50_000) + "\nnext\n").unwrap();
-        let read = read_file_in(&workspace, "min.js", None, None, Some(8_000))
-            .await
-            .unwrap();
-        assert!(read.starts_with("     1\tzzz"), "{read}");
-        assert!(
-            read.ends_with(
-                "[truncated: line 1 is longer than the 8000-character read budget; use grep to find the part you need]\n"
-            ),
-            "{read}"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_explicit_limit_and_offset_read_that_range_with_a_note_when_more_remains() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        std::fs::write(dir.path().join("f.txt"), numbered(40)).unwrap();
-        let read = read_file(&workspace, "f.txt", Some(10), Some(5))
-            .await
-            .unwrap();
-        assert!(read.starts_with("    10\trow 10\n"), "{read}");
-        assert!(read.contains("    14\trow 14\n"), "{read}");
-        assert!(!read.contains("row 15"), "{read}");
-        assert!(read.contains("[lines 10-14 of 40; use offset=15 to read more]"));
-        // A range that reaches the end, and a whole small file, carry no note.
-        let tail = read_file(&workspace, "f.txt", Some(38), Some(10))
-            .await
-            .unwrap();
-        assert!(!tail.contains("[lines"), "{tail}");
-        let whole = read_file(&workspace, "f.txt", None, None).await.unwrap();
-        assert_eq!(whole, numbered_lines(40));
-        // Past the end says how long the file is.
-        let past = read_file(&workspace, "f.txt", Some(99), None)
-            .await
-            .unwrap();
-        assert_eq!(past, "[no lines in that range; the file has 40]");
-    }
-
-    fn numbered_lines(count: usize) -> String {
-        (1..=count).map(|n| format!("{n:>6}\trow {n}\n")).collect()
-    }
-
-    #[tokio::test]
-    async fn list_dir_pages_a_long_folder_and_leaves_a_short_one_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(dir.path()).unwrap();
-        for n in 0..620 {
-            std::fs::write(dir.path().join(format!("f{n:04}.txt")), "").unwrap();
-        }
-        let first = list_dir(&workspace, ".", None).await.unwrap();
-        assert!(first.starts_with("f0000.txt\n"), "{first}");
-        assert!(first.contains("f0499.txt\n"), "{first}");
-        assert!(!first.contains("f0500.txt"), "{first}");
-        assert!(first.ends_with("[entries 1-500 of 620; use offset=500 to see more]"));
-        let second = list_dir(&workspace, ".", Some(500)).await.unwrap();
-        assert!(second.starts_with("f0500.txt\n"), "{second}");
-        assert!(second.contains("f0619.txt"), "{second}");
-        assert!(!second.contains("use offset"), "{second}");
-        let past = list_dir(&workspace, ".", Some(900)).await.unwrap();
-        assert_eq!(past, "[no entries past offset 900 (620 in all)]");
-    }
-}
+mod tests;

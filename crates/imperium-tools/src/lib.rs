@@ -6,8 +6,11 @@
 
 mod caps;
 pub mod confine;
+mod edit_match;
 mod exec;
+pub mod file_locks;
 mod files;
+pub mod internal;
 mod invocation;
 mod mentions;
 mod processes;
@@ -21,9 +24,10 @@ mod workspace;
 mod writer_trees;
 
 pub use caps::{
-    CapClass, CapScope, CapSource, CappedOutput, LimitNotice, Plan, RunSpec,
-    flush_container_removals, group_key as cap_group_key, groups_changed as cap_groups_changed,
-    install as install_cap_source, run_capped,
+    CapClass, CapScope, CapSource, CappedOutput, EndWatch, Ended, LimitNotice, Plan, RunSpec,
+    SpawnIo, Started, Supervised, flush_container_removals, group_key as cap_group_key,
+    groups_changed as cap_groups_changed, install as install_cap_source, run_capped,
+    start_supervised,
 };
 pub use exec::{SPAWNED_MARK, program, shell};
 pub use files::HOSTED_UNKNOWN_WINDOW_TOKENS;

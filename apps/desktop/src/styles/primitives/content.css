@@ -1,0 +1,263 @@
+/* ---- Tabs ---- */
+.tabs-list {
+  display: flex;
+  align-items: stretch;
+  gap: var(--sp-1);
+  border-bottom: 1px solid var(--border);
+}
+
+.tabs-list.vertical {
+  flex-direction: column;
+  border-bottom: none;
+  border-right: 1px solid var(--border);
+}
+
+.tabs-list .tabs-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--control-h);
+  padding: 0 var(--sp-3);
+  margin-bottom: -1px;
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  color: var(--text-muted);
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+}
+
+.tabs-list.vertical .tabs-tab {
+  margin: 0 -1px 0 0;
+  border-bottom: none;
+  border-right: 2px solid transparent;
+  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
+}
+
+.tabs-list .tabs-tab:hover:not(:disabled, .active) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.tabs-list .tabs-tab.active {
+  color: var(--text);
+  border-bottom-color: var(--accent-strong);
+}
+
+.tabs-list.vertical .tabs-tab.active {
+  border-right-color: var(--accent-strong);
+}
+
+.tabs-badge {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+
+/* ---- Empty and loading states ---- */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-6);
+  text-align: center;
+}
+
+.empty-state-icon {
+  width: var(--icon-lg);
+  height: var(--icon-lg);
+  color: var(--text-subtle);
+}
+
+.empty-state-title {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: var(--fw-medium);
+  color: var(--text);
+}
+
+.empty-state-body {
+  margin: 0;
+  max-width: calc(360 * var(--px));
+  font-size: var(--fs-sm);
+  line-height: var(--lh-ui);
+  color: var(--text-muted);
+}
+
+.empty-state-action {
+  margin-top: var(--sp-2);
+}
+
+.loading-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  padding: var(--sp-6);
+  font-size: var(--fs-md);
+  color: var(--text-muted);
+}
+
+.loading-state.inline {
+  justify-content: flex-start;
+  padding: var(--sp-2) 0;
+  font-size: var(--fs-sm);
+}
+
+.loading-state > .lucide {
+  width: var(--icon);
+  height: var(--icon);
+}
+
+/* ---- Notice, and the old error paragraph on the same look ---- */
+.notice-box {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-sunken);
+  font-size: var(--fs-md);
+  line-height: var(--lh-ui);
+}
+
+.notice-icon {
+  flex: none;
+  width: var(--icon);
+  height: var(--icon);
+  margin-top: calc(1 * var(--px));
+}
+
+.notice-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.notice-title {
+  margin: 0;
+  font-weight: var(--fw-semibold);
+}
+
+.notice-body {
+  color: var(--text-muted);
+}
+
+.notice-title + .notice-body {
+  margin-top: calc(2 * var(--px));
+}
+
+.notice-action {
+  flex: none;
+  align-self: center;
+}
+
+.notice-box.tone-info {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-strong) 30%, transparent);
+}
+
+.notice-box.tone-info .notice-icon {
+  color: var(--accent-text);
+}
+
+.notice-box.tone-ok {
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+}
+
+.notice-box.tone-ok .notice-icon {
+  color: var(--ok);
+}
+
+.notice-box.tone-warn {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 30%, transparent);
+}
+
+.notice-box.tone-warn .notice-icon {
+  color: var(--warn);
+}
+
+.notice-box.tone-danger {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+}
+
+.notice-box.tone-danger .notice-icon {
+  color: var(--danger);
+}
+
+/* The error paragraph (session.css owns its width and margin) takes the danger notice's colours. */
+.error {
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--danger);
+  font-size: var(--fs-md);
+  line-height: var(--lh-ui);
+}
+
+/* ---- Kbd ---- */
+.kbd-chord {
+  display: inline-flex;
+  gap: calc(3 * var(--px));
+}
+
+.kbd {
+  display: inline-block;
+  min-width: calc(18 * var(--px));
+  padding: calc(1 * var(--px)) calc(5 * var(--px));
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-tight);
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* ---- Table: header, row hover, numeric columns, and a compact variant ---- */
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.table th,
+.table td {
+  padding: var(--sp-2) var(--sp-3);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.table th {
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-weight: var(--fw-medium);
+  white-space: nowrap;
+}
+
+.table td {
+  border-bottom: 1px solid var(--border);
+}
+
+.table tbody tr:hover {
+  background: var(--surface-hover);
+}
+
+.table .num,
+.table th.num,
+.table td.num {
+  text-align: right;
+}
+
+.table.compact th,
+.table.compact td {
+  padding: var(--sp-1) var(--sp-2);
+}

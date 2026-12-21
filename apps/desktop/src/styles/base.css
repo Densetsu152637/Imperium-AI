@@ -31,7 +31,10 @@ textarea {
   color: inherit;
 }
 
-/* Buttons: flat, a hairline edge; .primary fills with the accent, .ghost is bare. */
+/* Buttons: a hairline edge; .primary fills with the accent, .ghost is bare. The button variants
+   are pills (docs/22, Spacing, shape and size); a bare <button> that a component restyles keeps
+   its own shape. State layers: hover --state-hover, keyboard focus --state-focus, press
+   --state-press on the bare variants; a raised button lightens its own surface. */
 button {
   font: inherit;
   color: inherit;
@@ -56,9 +59,20 @@ button:active:not(:disabled) {
   background: var(--surface-active);
 }
 
-button:disabled {
+/* aria-disabled: off but still focusable, so its reason can be read (the narrow window's Edit layout). */
+button:disabled,
+button[aria-disabled="true"] {
   opacity: var(--opacity-disabled);
   cursor: default;
+}
+
+button:not([class]),
+button.primary,
+button.ghost,
+button.danger,
+button.small,
+button.icon-only {
+  border-radius: var(--radius-full);
 }
 
 button.primary {
@@ -82,8 +96,17 @@ button.ghost {
 
 button.ghost:hover:not(:disabled),
 button.ghost[aria-expanded="true"] {
-  background: var(--surface-hover);
+  background: var(--state-hover);
   color: var(--text);
+}
+
+button.ghost:focus-visible {
+  background: var(--state-focus);
+  color: var(--text);
+}
+
+button.ghost:active:not(:disabled) {
+  background: var(--state-press);
 }
 
 /* A link reads --link, not the accent: a white accent cannot say "link" by hue. */
@@ -111,7 +134,7 @@ textarea:focus-visible {
 input[type="checkbox"],
 input[type="radio"],
 input[type="range"] {
-  accent-color: var(--accent);
+  accent-color: var(--accent-strong);
 }
 
 /* A slider's track is 16 px; its row is the target, so it is as tall as the smallest control. */
@@ -165,6 +188,22 @@ button.danger:hover:not(:disabled) {
   }
 }
 
+/* A change of view (another session, a dialog's page, a tab, a folded panel, a dialog or sheet
+   going away) is a view transition started by viewTransition (@imperium/ui, motion.ts): the old
+   picture of the page fades into the new one. Only opacity moves, and the two fades take the
+   same time, so what did not change does not flicker. The pictures never take the pointer: a
+   click during the fade lands on the new view. */
+::view-transition {
+  pointer-events: none;
+}
+
+::view-transition-group(root),
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--dur-base);
+  animation-timing-function: var(--ease-standard);
+}
+
 /* Reduced motion, from the operating system or Settings → Appearance → Reduce motion (the
    .reduce-motion class on the root): nothing animates or transitions and nothing scrolls smoothly.
    Elements settle in their final state at once: every keyframe here only animates *from* a resting
@@ -178,6 +217,12 @@ button.danger:hover:not(:disabled) {
     animation: none !important;
     transition: none !important;
   }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
 }
 
 .reduce-motion *,
@@ -186,6 +231,12 @@ button.danger:hover:not(:disabled) {
   scroll-behavior: auto !important;
   animation: none !important;
   transition: none !important;
+}
+
+.reduce-motion::view-transition-group(*),
+.reduce-motion::view-transition-old(*),
+.reduce-motion::view-transition-new(*) {
+  animation: none !important;
 }
 
 @keyframes fade-in {

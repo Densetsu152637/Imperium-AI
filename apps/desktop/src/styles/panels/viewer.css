@@ -1,0 +1,176 @@
+/* The viewer: CodeMirror's own rules are overridden here, from the app's tokens, so both themes and
+   the code scale follow. The doubled class beats the editor's theme without !important. */
+.files-viewer {
+  flex: 1;
+  min-height: calc(160 * var(--px));
+  overflow: hidden;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.files-viewer .cm-editor.cm-editor {
+  height: 100%;
+  color: var(--text);
+  background: transparent;
+  font-family: var(--font-code);
+  font-size: var(--fs-code);
+}
+
+.files-viewer .cm-editor.cm-editor.cm-focused {
+  outline: none;
+}
+
+.files-viewer .cm-editor.cm-editor:has(.cm-content:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.files-viewer .cm-scroller.cm-scroller {
+  font-family: inherit;
+  line-height: var(--lh-prose);
+}
+
+.files-viewer .cm-gutters.cm-gutters {
+  color: var(--text-muted);
+  background: var(--surface-sunken);
+  border-inline-end: 1px solid var(--border);
+}
+
+.files-viewer .cm-content.cm-content {
+  caret-color: transparent;
+}
+
+.files-viewer .cm-line.cm-line {
+  padding-inline: var(--sp-2);
+}
+
+.files-viewer .cm-selectionBackground.cm-selectionBackground,
+.files-viewer .cm-content ::selection {
+  background: var(--accent-soft);
+}
+
+/* The line a request named (openAt): an edge as well as a wash, so it shows without colour. */
+.files-viewer .files-target-line {
+  background: var(--surface-active);
+  box-shadow: inset calc(3 * var(--px)) 0 0 var(--accent-strong);
+}
+
+/* A character drawn as a marker (bidirectional controls, zero-width and control characters). */
+.files-viewer .files-marker {
+  display: inline-block;
+  padding-inline: var(--sp-1);
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn);
+  border-radius: var(--radius-xs);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-tight);
+}
+
+/* Search and go to line: the editor's panel, drawn as the app's own controls. */
+.files-viewer .cm-panels.cm-panels {
+  color: var(--text);
+  background: var(--surface-raised);
+  border-color: var(--border-strong);
+}
+
+.files-viewer .cm-panel.cm-search,
+.files-viewer .cm-panel.cm-gotoLine {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-1) var(--sp-2);
+  padding: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+.files-viewer .cm-panel.cm-search br {
+  display: none;
+}
+
+.files-viewer .cm-panel .cm-textfield.cm-textfield {
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-2);
+  color: var(--text);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-sm);
+}
+
+.files-viewer .cm-panel .cm-button.cm-button {
+  min-height: var(--control-h-sm);
+  padding: 0 var(--sp-2);
+  color: var(--text);
+  background: var(--surface-raised-hover);
+  background-image: none;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-sm);
+}
+
+.files-viewer .cm-panel.cm-search label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.files-viewer .cm-panel.cm-search [name="close"] {
+  color: var(--text-muted);
+  background: transparent;
+}
+
+.files-viewer .cm-searchMatch.cm-searchMatch {
+  background: var(--warn-soft);
+  outline: 1px solid var(--warn);
+}
+
+.files-viewer .cm-searchMatch.cm-searchMatch-selected {
+  outline-color: var(--accent-strong);
+  outline-width: 2px;
+}
+
+/* Syntax: classes from @lezer/highlight's class highlighter, in the app's text tokens. A token
+   differs from plain text by more than hue where it matters (comments are italic). */
+.files-viewer .tok-keyword,
+.files-viewer .tok-operator,
+.files-viewer .tok-meta,
+.files-viewer .tok-link {
+  color: var(--accent-text);
+}
+
+.files-viewer .tok-keyword {
+  font-weight: var(--fw-semibold);
+}
+
+.files-viewer .tok-string,
+.files-viewer .tok-string2,
+.files-viewer .tok-literal,
+.files-viewer .tok-inserted,
+.files-viewer .tok-number,
+.files-viewer .tok-atom,
+.files-viewer .tok-bool,
+.files-viewer .tok-deleted {
+  color: var(--warn);
+}
+
+.files-viewer .tok-comment,
+.files-viewer .tok-punctuation {
+  color: var(--text-muted);
+}
+
+.files-viewer .tok-comment {
+  font-style: italic;
+}
+
+.files-viewer .tok-typeName,
+.files-viewer .tok-className,
+.files-viewer .tok-heading,
+.files-viewer .tok-strong {
+  font-weight: var(--fw-semibold);
+}
+
+.files-viewer .tok-emphasis {
+  font-style: italic;
+}

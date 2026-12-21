@@ -1,5 +1,6 @@
 //! Running a package's `@turn` entry for one turn on a [`RatioHost`]: the turn as Ratio's `Turn` value, the entry started once at the session's path, the
 //! evaluation with the host, and the `Reply` (or the raised error) and notices it ended with.
+//! A subagent's harness starts its `@task` entry instead, with the brief as Ratio's `TaskInput`.
 
 use std::sync::Arc;
 
@@ -20,11 +21,36 @@ pub struct TurnInput {
     pub resumed: bool,
 }
 
-/// The entry's `Reply`.
+/// A subagent's task, as a `@task` entry takes it (Ratio's `TaskInput`): the brief its delegator
+/// wrote, the task's title, the agent file it runs as, and whether it is a follow-up.
+///
+/// Ratio v0.7.0 has no way for a host to build an enum value, so `access` is left out of the
+/// record: a program that reads it reads `none`. A subagent's write authority is its frame's
+/// and its folders', never this field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskStart {
+    pub brief: String,
+    pub title: String,
+    /// The agent file's name (`TaskInput.profile.name`), when the subagent runs as one.
+    pub profile: Option<String>,
+    pub follow_up: bool,
+    /// The labels the brief carries (a brief written from a labelled conversation).
+    pub labels: Labels,
+}
+
+/// What an entry is started with: a turn for `@turn`, a task for `@task`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryInput {
+    Turn(TurnInput),
+    Task(TaskStart),
+}
+
+/// The entry's `Reply` (a `@task` entry's `Report`, read as one).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     pub text: String,
-    /// `done`, `step_limit`, `question` or `stopped`.
+    /// `done`, `step_limit`, `question` or `stopped`; a `Report` is `done` when `ok`, `failed`
+    /// when not, and `question` when it asks one.
     pub status: String,
     /// The returned value's labels and the main conversation's at the end of the turn: the
     /// reply is stored with them, so a later turn never sends what depends on a secret to a
@@ -63,6 +89,21 @@ pub struct TurnExtras {
     /// The agent's persistent store (`Evaluation::with_store`).
     pub store: Option<Arc<SessionStore>>,
     pub tape: Option<TapeMode>,
+}
+
+fn task_value(task: &TaskStart) -> Result<Value, String> {
+    let mut fields = vec![
+        ("brief", Value::text(&task.brief).with_labels(task.labels)),
+        ("title", Value::text(&task.title)),
+        ("follow_up", Value::bool(task.follow_up)),
+    ];
+    if let Some(name) = &task.profile {
+        fields.push((
+            "profile",
+            Value::record(vec![("name", Value::text(name))]).map_err(|e| format!("{e:?}"))?,
+        ));
+    }
+    Value::record(fields).map_err(|e| format!("{e:?}"))
 }
 
 fn turn_value(input: &TurnInput) -> Result<Value, String> {
@@ -109,9 +150,45 @@ pub async fn run_turn_with(
     cancel: CancelToken,
     extras: TurnExtras,
 ) -> Result<TurnOutcome, String> {
-    let (entry, origin) = program
-        .turn_entry()
-        .ok_or_else(|| format!("{} has no `@turn` entry", program.name))?;
+    run_entry(
+        host,
+        program,
+        &EntryInput::Turn(input.clone()),
+        limits,
+        cancel,
+        extras,
+    )
+    .await
+}
+
+/// Runs `program`'s `@turn` entry with a turn, or its `@task` entry with a task, as
+/// [`run_turn_with`] does.
+///
+/// # Errors
+///
+/// As [`run_turn_with`]; a task for a package without a `@task` entry does not start.
+pub async fn run_entry(
+    host: &Arc<RatioHost>,
+    program: &Program,
+    input: &EntryInput,
+    limits: Limits,
+    cancel: CancelToken,
+    extras: TurnExtras,
+) -> Result<TurnOutcome, String> {
+    let ((entry, origin), value) = match input {
+        EntryInput::Turn(turn) => (
+            program
+                .turn_entry()
+                .ok_or_else(|| format!("{} has no `@turn` entry", program.name))?,
+            turn_value(turn)?,
+        ),
+        EntryInput::Task(task) => (
+            program
+                .task_entry()
+                .ok_or_else(|| format!("{} has no `@task` entry", program.name))?,
+            task_value(task)?,
+        ),
+    };
     host.load(&program.prepared);
     host.new_turn();
     host.start_entry(origin);
@@ -145,7 +222,7 @@ pub async fn run_turn_with(
     let mut evaluation = ::ratio::evaluate_with(
         Arc::clone(&program.prepared),
         entry,
-        vec![turn_value(input)?],
+        vec![value],
         limits,
         cancel,
         &session,
@@ -170,10 +247,15 @@ pub async fn run_turn_with(
             let json = ::ratio::interp::to_json_text(&program.prepared, v);
             let parsed: serde_json::Value = serde_json::from_str(&json)
                 .map_err(|e| format!("{}: the reply is not JSON: {e}", program.name))?;
-            Ok(Reply {
-                text: parsed["text"].as_str().unwrap_or_default().to_owned(),
-                status: parsed["status"].as_str().unwrap_or("done").to_owned(),
-                labels: v.scan() | host.main_labels(),
+            let text = parsed["text"].as_str().unwrap_or_default().to_owned();
+            let labels = v.scan() | host.main_labels();
+            Ok(match input {
+                EntryInput::Turn(_) => Reply {
+                    text,
+                    status: parsed["status"].as_str().unwrap_or("done").to_owned(),
+                    labels,
+                },
+                EntryInput::Task(_) => report(&parsed, text, labels),
             })
         }
         Outcome::Raised(e) => Err((e.kind(&program.prepared), e.message().unwrap_or_default())),
@@ -184,4 +266,26 @@ pub async fn run_turn_with(
         steps: finished.steps,
         tape: recorded,
     })
+}
+
+/// A `@task` entry's `Report` (`{ text, ok, question? }`) as a reply: a question it asks
+/// follows its text.
+fn report(parsed: &serde_json::Value, text: String, labels: Labels) -> Reply {
+    let ok = parsed["ok"].as_bool().unwrap_or(false);
+    match parsed["question"].as_str().filter(|q| !q.trim().is_empty()) {
+        Some(question) => Reply {
+            text: if text.trim().is_empty() {
+                question.to_owned()
+            } else {
+                format!("{text}\n\nQuestion: {question}")
+            },
+            status: "question".to_owned(),
+            labels,
+        },
+        None => Reply {
+            text,
+            status: if ok { "done" } else { "failed" }.to_owned(),
+            labels,
+        },
+    }
 }

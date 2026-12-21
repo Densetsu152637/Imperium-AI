@@ -19,7 +19,7 @@ use crate::chat::{
 };
 use crate::imperium::ImperiumClient;
 use crate::llamacpp;
-use crate::seam::{Enforced, RequestSeam, SeamCompletion, SeamSupport};
+use crate::seam::{Enforced, RequestSeam, SamplingFields, SeamCompletion, SeamSupport};
 
 /// A streamed completion: its text, tool calls, and the usage the provider reported.
 pub type ChatFuture<'a> = Pin<Box<dyn Future<Output = Result<Completion, ModelError>> + Send + 'a>>;
@@ -152,10 +152,13 @@ impl OpenAiCompatible {
 impl OpenAiCompatible {
     /// What this endpoint takes of the seam, by who serves it: OpenAI and OpenRouter take a
     /// strict `json_schema` response format and log probabilities; any other endpoint is sent
-    /// neither (its reply is validated by the caller), and has no raw completions route.
+    /// neither (its reply is validated by the caller), and has no raw completions route. Every
+    /// endpoint takes `top_p`, `seed` and `frequency_penalty`; `top_k` and `min_p` go only to
+    /// OpenRouter, since OpenAI refuses fields it does not know.
     fn support(&self) -> SeamSupport {
         let on = |domain: &str| crate::chat::on_host(&self.endpoint.base_url, domain);
         let known = on("openai.com") || on("openrouter.ai");
+        let extended = on("openrouter.ai");
         SeamSupport {
             schema: known.then_some(Enforced::Native),
             logprobs: known,
@@ -163,6 +166,11 @@ impl OpenAiCompatible {
             // Any OpenAI-compatible endpoint takes a temperature (a reasoning model is sent
             // none, by its id).
             temperature: true,
+            sampling: SamplingFields {
+                top_k: extended,
+                min_p: extended,
+                ..SamplingFields::ALL
+            },
         }
     }
 
@@ -257,6 +265,8 @@ impl ChatClient for LlamaCpp {
             logprobs: true,
             raw: true,
             temperature: true,
+            // llama.cpp takes every sampling field.
+            sampling: SamplingFields::ALL,
         }
     }
 

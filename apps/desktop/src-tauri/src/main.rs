@@ -12,17 +12,92 @@ mod browser_takeover;
 mod daemon;
 mod mod_frames;
 mod plugin_approval;
+mod reveal;
 mod runtime_call;
 mod session_erase;
 mod store;
 mod terminal;
 mod update;
+mod window_glass;
 
 use tauri::Manager;
 
-/// Colours the window's native background to the saved theme (the system's under "system"),
-/// matching `--bg` in packages/ui styles/tokens.css. The configuration's dark colour covers the gap before this runs.
-fn paint_background(window: &tauri::WebviewWindow) {
+/// The palettes of apps/desktop/src/settings/palettes.ts, each theme's default first
+/// (test/boot.test.ts holds the two files together).
+const DARK_PALETTES: [&str; 4] = ["navy", "aubergine", "teal", "ember"];
+const LIGHT_PALETTES: [&str; 3] = ["lilac", "peach", "mint"];
+
+/// A saved palette as one of the names this version knows, else `None` (the theme's default).
+/// The settings file is free text, so nothing from it goes further than this match.
+fn known_palette(names: &[&'static str], saved: Option<&str>) -> Option<&'static str> {
+    names.iter().copied().find(|name| saved == Some(*name))
+}
+
+/// What the settings say the first paint should wear, for `seed_script`.
+#[derive(Default)]
+struct FirstPaint {
+    theme: Option<&'static str>,
+    dark: Option<&'static str>,
+    light: Option<&'static str>,
+    window: Option<f64>,
+    glass: Option<f64>,
+}
+
+/// The script run in the webview before the page's own: it hands the saved theme, palettes and
+/// transparency sliders to boot.js (public/boot.js, which reads these local-storage keys), so a
+/// webview with nothing remembered (a first launch after an upgrade, cleared data, a copied
+/// config folder) still paints the first frame as saved. The theme and palettes are written
+/// every time; a slider only where nothing is remembered, because the page remembers the value
+/// in effect, which the operating system's reduced-transparency setting may have made 0.
+/// Only known names and plain numbers are written into the script.
+fn seed_script(saved: &FirstPaint) -> String {
+    let always = [
+        ("imperium.theme", saved.theme),
+        ("imperium.palette.dark", saved.dark),
+        ("imperium.palette.light", saved.light),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some(format!("s.setItem(\"{key}\",\"{}\");", value?)));
+    let if_absent = [
+        ("imperium.glass", saved.glass),
+        ("imperium.window", saved.window),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| {
+        let fraction = value.filter(|number| number.is_finite())?.clamp(0.0, 1.0);
+        Some(format!(
+            "if(s.getItem(\"{key}\")===null)s.setItem(\"{key}\",\"{fraction:.3}\");"
+        ))
+    });
+    let writes: String = always.chain(if_absent).collect();
+    format!("try{{if(window.top===window){{var s=localStorage;{writes}}}}}catch(e){{}}")
+}
+
+/// `--bg` of a theme's palette (packages/ui styles/tokens.css; test/boot.test.ts holds this to
+/// apps/desktop/src/settings/palettes.ts). A palette this version does not know, or none, is the
+/// theme's default.
+fn background(light: bool, palette: Option<&str>) -> tauri::window::Color {
+    use tauri::window::Color;
+    match (light, palette) {
+        (true, Some("peach")) => Color(0xf8, 0xed, 0xe4, 0xff),
+        (true, Some("mint")) => Color(0xe9, 0xf6, 0xf0, 0xff),
+        (true, _) => Color(0xf1, 0xed, 0xfa, 0xff),
+        (false, Some("aubergine")) => Color(0x0a, 0x05, 0x14, 0xff),
+        (false, Some("teal")) => Color(0x03, 0x0c, 0x0d, 0xff),
+        (false, Some("ember")) => Color(0x0e, 0x08, 0x06, 0xff),
+        (false, _) => Color(0x04, 0x08, 0x13, 0xff),
+    }
+}
+
+/// Makes the window solid: colours its native background to the saved theme (the system's under
+/// "system") and that theme's saved palette, matching `--bg` in packages/ui styles/tokens.css, and
+/// gives the webview the same opaque colour. Every window opens this way, while it is still
+/// hidden, so the first frame shown is never white and never bare glass; the main window becomes
+/// native glass afterwards, when the interface asks (`window_glass`), and comes back here
+/// whenever the effect is turned off. The configuration gives the window no colour of its own:
+/// the shell repaints a transparent window's surface with that build-time colour on every
+/// redraw, where no later change reaches it, and it would tint the glass.
+pub(crate) fn paint_background(window: &tauri::WebviewWindow) {
     let light = match store::saved_theme() {
         Some("light") => true,
         Some("dark") => false,
@@ -30,12 +105,66 @@ fn paint_background(window: &tauri::WebviewWindow) {
             .theme()
             .is_ok_and(|theme| theme == tauri::Theme::Light),
     };
-    let color = if light {
-        tauri::window::Color(0xed, 0xf1, 0xf8, 0xff)
-    } else {
-        tauri::window::Color(0x07, 0x0d, 0x1c, 0xff)
-    };
-    let _ = window.set_background_color(Some(color));
+    let palette = store::saved_palette(if light { "lightPalette" } else { "darkPalette" });
+    let _ = window.set_background_color(Some(background(light, palette.as_deref())));
+}
+
+/// What the saved settings say the first paint should wear. Palettes are mapped to the names
+/// this version knows before they go anywhere.
+fn saved_first_paint() -> FirstPaint {
+    FirstPaint {
+        theme: store::saved_theme(),
+        dark: known_palette(
+            &DARK_PALETTES,
+            store::saved_palette("darkPalette").as_deref(),
+        ),
+        light: known_palette(
+            &LIGHT_PALETTES,
+            store::saved_palette("lightPalette").as_deref(),
+        ),
+        window: store::saved_fraction("windowTransparency"),
+        glass: store::saved_fraction("glassTransparency"),
+    }
+}
+
+/// Opens the configured windows. They are made here rather than from the configuration, so the
+/// login run never shows one.
+fn open_windows(app: &tauri::App) -> tauri::Result<()> {
+    for window in &app.config().app.windows {
+        // Built hidden and shown once its native background matches the theme, so
+        // the system's white never shows before the interface paints.
+        let mut builder =
+            tauri::WebviewWindowBuilder::from_config(app.handle(), window)?.visible(false);
+        // With nothing remembered in the webview (first launch after an upgrade,
+        // cleared data) the saved look is handed to boot.js before the first paint.
+        builder = builder.initialization_script(seed_script(&saved_first_paint()));
+        let built = builder.build()?;
+        paint_background(&built);
+        built.show()?;
+        // Once, after the first show: the OS then gives the window keyboard focus, so
+        // shortcuts (Ctrl+,) work without a click first. Best effort.
+        let _ = built.set_focus();
+    }
+    Ok(())
+}
+
+/// A window's events: closing detaches it from its terminals, and closing the main window quits.
+fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    // A window that closes detaches from its terminals.
+    if matches!(event, tauri::WindowEvent::Destroyed) {
+        terminal::window_closed(window.app_handle(), window.label());
+    }
+    // Closing the main window quits the app, taking any detached panel windows with it
+    // (they are not docked, so they reopen at the next start). Exiting here runs the
+    // `RunEvent::Exit` handling below.
+    if window.label() == "main"
+        && matches!(
+            event,
+            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+        )
+    {
+        window.app_handle().exit(0);
+    }
 }
 
 /// The app's configuration, capabilities and assets. The one place `generate_context!` is
@@ -76,49 +205,13 @@ fn main() {
             mod_frames::serve(context.app_handle(), request)
         })
         .setup(move |app| {
-            // The window is made here rather than from the configuration, so the login run
-            // never shows one.
             if !background {
-                for window in &app.config().app.windows {
-                    // Built hidden and shown once its native background matches the theme, so
-                    // the system's white never shows before the interface paints.
-                    let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), window)?
-                        .visible(false);
-                    // With no remembered theme in the webview (first launch after an upgrade,
-                    // cleared data) the saved one is handed to boot.js before the first paint.
-                    if let Some(theme) = store::saved_theme() {
-                        builder = builder.initialization_script(format!(
-                            "try{{if(window.top===window)localStorage.setItem(\"imperium.theme\",\"{theme}\")}}catch(e){{}}"
-                        ));
-                    }
-                    let built = builder.build()?;
-                    paint_background(&built);
-                    built.show()?;
-                    // Once, after the first show: the OS then gives the window keyboard focus, so
-                    // shortcuts (Ctrl+,) work without a click first. Best effort.
-                    let _ = built.set_focus();
-                }
+                open_windows(app)?;
             }
             update::setup(app.handle());
             Ok(())
         })
-        .on_window_event(|window, event| {
-            // A window that closes detaches from its terminals.
-            if matches!(event, tauri::WindowEvent::Destroyed) {
-                terminal::window_closed(window.app_handle(), window.label());
-            }
-            // Closing the main window quits the app, taking any detached panel windows with it
-            // (they are not docked, so they reopen at the next start). Exiting here runs the
-            // `RunEvent::Exit` handling below.
-            if window.label() == "main"
-                && matches!(
-                    event,
-                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-                )
-            {
-                window.app_handle().exit(0);
-            }
-        })
+        .on_window_event(on_window_event)
         .invoke_handler(tauri::generate_handler![
             browser::open_external,
             daemon::daemon_endpoint,
@@ -153,6 +246,8 @@ fn main() {
             terminal::terminal_close,
             terminal::terminal_list,
             mod_frames::mod_load_trusted,
+            reveal::reveal_file,
+            window_glass::window_glass,
         ])
         .build(context())
         .expect("the Imperium window could not start")
@@ -166,4 +261,70 @@ fn main() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_palette_is_a_known_name_or_nothing() {
+        assert_eq!(known_palette(&DARK_PALETTES, Some("ember")), Some("ember"));
+        assert_eq!(known_palette(&LIGHT_PALETTES, Some("peach")), Some("peach"));
+        // Another theme's palette, a later version's, markup, or none: the default.
+        for odd in [
+            Some("peach"),
+            Some("sunset"),
+            Some("\");alert(1);//"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(known_palette(&DARK_PALETTES, odd), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn the_seed_script_writes_the_saved_look_for_boot_js() {
+        let script = seed_script(&FirstPaint {
+            theme: Some("light"),
+            dark: Some("ember"),
+            light: Some("peach"),
+            window: Some(0.5),
+            glass: Some(2.0),
+        });
+        assert_eq!(
+            script,
+            concat!(
+                "try{if(window.top===window){var s=localStorage;",
+                "s.setItem(\"imperium.theme\",\"light\");",
+                "s.setItem(\"imperium.palette.dark\",\"ember\");",
+                "s.setItem(\"imperium.palette.light\",\"peach\");",
+                "if(s.getItem(\"imperium.glass\")===null)s.setItem(\"imperium.glass\",\"1.000\");",
+                "if(s.getItem(\"imperium.window\")===null)s.setItem(\"imperium.window\",\"0.500\");",
+                "}}catch(e){}"
+            )
+        );
+    }
+
+    #[test]
+    fn the_seed_script_leaves_out_what_was_never_saved() {
+        // An older settings document: only the theme.
+        let script = seed_script(&FirstPaint {
+            theme: Some("dark"),
+            ..FirstPaint::default()
+        });
+        assert_eq!(
+            script,
+            "try{if(window.top===window){var s=localStorage;s.setItem(\"imperium.theme\",\"dark\");}}catch(e){}"
+        );
+        // No settings at all, and a number that is not one.
+        let empty = seed_script(&FirstPaint {
+            glass: Some(f64::NAN),
+            ..FirstPaint::default()
+        });
+        assert_eq!(
+            empty,
+            "try{if(window.top===window){var s=localStorage;}}catch(e){}"
+        );
+    }
 }

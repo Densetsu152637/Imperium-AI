@@ -1,0 +1,56 @@
+# FIL-01: The Files panel: tree, quick open, viewer, find, go to line, header menu and every state
+
+Persona: developer reading what an agent touched; mouse first, then keyboard only.
+Goal: browse the open session's folders, open a file by tree or by name, read it with search and go-to-line, copy its path, and understand each empty or failing state.
+Entry state: a session open in an environment with a git folder containing text, Markdown, an image, a binary file, an ignored folder (for example `node_modules`) and a file over the size limit. Files panel is closed by default.
+Preconditions: F-DEV. Browser preview works for everything except "Reveal in folder" (desktop app only).
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Open the panel | Ctrl+Shift+F, or Settings -> Panels -> "Files", or Ctrl+K "Open Files" | Panel "Files": a search box (aria "Find a file", placeholder "Find a file by name, or name:line"), a tree "Folders of the session" and a viewer area; with nothing open the viewer says "No file open - Pick a file in the tree, or find one by name, to read it here." |
+| 2 | Walk the tree | Click a folder row or press Right/Enter on it | Folder expands, listed a folder at a time ("loading" row then entries); roots are the session's folders, the first marked as the working directory; Left collapses; Up/Down move; rows are `treeitem`s with level and position |
+| 3 | Open a file | Click a file, or Enter on it | File opens in the viewer (line numbers, syntax colours, read-only, aria "Contents of <name>"); Enter from the keyboard also moves focus into the viewer; the row is selected |
+| 4 | Back to the tree | Press Esc in the viewer | Focus returns to the tree's current row |
+| 5 | Quick open | Type "main" in "Find a file" | Listbox "Matching files" with matches (and "Keep typing to narrow the list" when truncated); Up/Down move (wrapping), Enter opens, Esc clears the list (a second Esc clears the text); "No files match this search." when none |
+| 6 | Open at a line | Type "main.rs:42" and Enter | The file opens scrolled to line 42, which is marked |
+| 7 | Find in file | Header menu (the panel's options button) -> "Find in file" | CodeMirror search bar in the viewer; next/previous match, case and whole-word options; Esc closes it |
+| 8 | Go to line | Menu -> "Go to line" | Small prompt for a line number; Enter jumps and marks the line; an out-of-range number goes to the last line |
+| 9 | Other menu items | Menu -> "Refresh"; "Show ignored files" / "Hide ignored files"; "Copy path"; "Copy relative path"; "Reveal in folder" | Refresh re-lists the tree and re-reads the open file; ignored folders appear or disappear; paths go to the clipboard (confirm with a paste); Reveal opens the file manager (desktop app only) |
+| 10 | Markdown | Open a `.md` file | Source and rendered preview side by side; remote images are not loaded ("Remote image not loaded: <name> (<host>)" with "Open in browser"); a link asks first (dialog "Open this address?" with Address, Host and Link text, "Open in browser" and Cancel); unsafe HTML is sanitised |
+| 11 | Image | Open a `.png` | Image shown; one over the limit shows "Image too large to show" with a note and the size |
+| 12 | Binary | Open a binary file | "Binary file" with the reason and size; no viewer |
+| 13 | File changed on disk | Edit the open file outside the app, use "Refresh" | New content shown; if the file vanished, "Could not read the file again" with "Try again" |
+| 14 | Comment on a selection | Select text in the viewer or in a Markdown preview | "Comment on selection" popover (textarea "Comment", placeholder "Comment on this..."); saving adds a comment above the session composer (SES-02 step 9) |
+
+Success criteria
+
+- Every file kind is shown or explained; keyboard-only flow tree -> viewer -> tree works; the open file and expanded folders survive a panel move or reload of the window (record what is restored).
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 1 | No session open | "No session open - The Files panel reads the folders of the open session." with a "New session" button |
+| 1 | Daemon away | Warn notice "Offline" with "Try again" after reconnect |
+| 2 | Folder cannot be read (permission, deleted) | A status row with the error; click or Enter retries |
+| 2 | Session with no folders (Home) | Tree empty state naming that Home has no folders (record wording) |
+| 3 | File read fails | "Could not read <name>" with "Try again" (only while connected) |
+| 3 | Huge text file | Truncation note or refusal (record) |
+| 5 | Folder roots over many results | List truncated with the hint |
+| 6 | Line beyond end | Clamped to the last line |
+| 9 | Menu items disabled | "Find in file" and "Go to line" need an open text file ("Open a text file to search it."); copy items need an open file; "Reveal in folder": "Only in the desktop app."; "Refresh": "The daemon is away." |
+| any | Session remote (SSH, container) | Paths are runtime paths; Reveal unavailable |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 2-4 | Roving focus in the tree (one tab stop), arrows, Enter, Esc as above | `tree`/`treeitem` roles with level, set size, position, expanded and selected state | selected row not colour only | the viewer content is focusable (`tabindex=0`, `aria-readonly`) and labelled "Contents of <name>" |
+| 5 | Combobox pattern: `aria-expanded`, `aria-activedescendant` | "Find a file" combobox; matches announced as options | highlight 3:1 beyond colour | stays in the input |
+| 7-8 | Menu and search bar fully keyboard operable | search field labelled | match highlight visible without colour (outline) | Esc returns to the viewer |
+| 11-12 | States are empty-state blocks with titles | title and body read | icon decorative | n/a |
+
+Variants
+
+- Panel docked, detached and in a narrow sheet (560px); light/dark and forced colours (syntax colours may be lost: text must stay legible); code text 50%-300%; wrap code on and off; e2e `files.spec.ts`, `comments.spec.ts`, `markdown.spec.ts` cover parts of this.
+
+What changed
+
+- 2026-12-20 UX-JOURNEYS/map-fix-r1: journey added (the critic found the Files panel had none).

@@ -20,7 +20,8 @@ semver = "1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
-tauri = { version = "2", features = [] }
+# macos-private-api: a transparent window on macOS, which vibrancy shows through (window_glass.rs).
+tauri = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-autostart = "2.5.1"
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "=2.4.0"

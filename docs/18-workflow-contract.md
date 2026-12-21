@@ -241,7 +241,14 @@ workflow, so it does not depend on the agent's own model.
 1. **Mandatory:** the entry index, the role's files, the safety floor, and project instruction
    files (`AGENTS.md`, `CLAUDE.md`, `.imperium/policy/`).
 2. **Triggered:** every file or section whose triggers match the inputs, plus its
-   `depends_on` closure. Required.
+   `depends_on` closure. Required. **As implemented**, a trigger is matched against the request
+   by its words. A row the request names outright (at least two of the row's words, or all of
+   a one-word label) is *required*, so "load the matching owner before editing" holds for
+   it. A row sharing a single word is *suggested* (`"required": false`, reason
+   `matches: <label>`): one shared word is not a trigger, and a local agent was made to load
+   about twenty files before its first edit when every match was required. The
+   `required-before-action` gate holds a first edit for the entry, role and instruction
+   files and the rows the task names.
 3. **Suggested:** hybrid search (full-text plus embeddings over section chunks) for the
    request, excluding items already chosen, up to `suggested_tokens`. Optional.
 4. **Ordering:** by priority (host, user, project, workflow, lessons), then dependency order.
@@ -285,12 +292,53 @@ workflow, so it does not depend on the agent's own model.
   publication guide before the push), or a hook event. Only new items are served.
 - **Gate (configurable):** with `workflow.enforce = "required-before-action"`, write and
   execute tools are held until the agent has loaded every required item; the agent is told
-  which items are missing. `"warn"` only records the gap; `"off"` disables the check.
+  which items are missing, with the rule ("workflow gate") and the next step (call
+  `context_load` once with all of them, then repeat the call). Only items the agent has not
+  loaded yet gate it: a manifest on a later turn does not ask again for a reference the agent
+  loaded earlier, and a compaction keeps loaded context verbatim, so it does not re-arm the gate
+  either (a resumed session starts with nothing loaded). One function sets the gate,
+  `Agent::arm_gate` in the engine, which every path that resolves a manifest calls. A turn a
+  Ratio harness drives (the `emperor` profile's root, a Ratio-profile subagent) is gated the
+  same way, judged against the conversation the harness actually reads. Its message is built
+  by the native turn's builder, and the required items' text is placed in it after the
+  manifest (inline): a harness's main conversation is seeded each turn from the user messages
+  and replies only, so an earlier `context_load` result is not in it, and a harness frame may be
+  unable to call `context_load` at all (Apparitor's `Tools:` line, a frame narrower than the
+  session). An item already held word for word by an earlier message of that conversation is
+  not placed again. The gate is armed before the harness runs; placed items count as loaded
+  only once the entry appends the turn (`context.append_turn` or `context.append_task`), so an
+  entry that never appends it stays held, and its refusal says so. A required item that cannot be loaded (a file the pack names but no longer
+  has) keeps the gate closed, and the refusal names it with the reason and the fix (update the
+  pack, or set `workflow.enforce` to `"warn"`). `"warn"` only records the gap; `"off"`
+  disables the check.
+- **Fit to the model's window:** the required items are cut to a share of the session model's
+  context window (25%; the table's window, or the one a local model's launch settings plan).
+  Items are kept in listed order: project instructions, the pack's entry files, the role's files,
+  then matches for the task. The first item past the budget and every one after it become
+  suggestions: still listed with their sizes in the manifest, which says they were left out
+  to fit, and the session reports a notice. The gate therefore never waits on context that cannot
+  fit; a small model loads what fits and the rest on demand.
+- **Stale entries:** a reference that does not load (a pack index or role file naming a file the
+  pack no longer has) is left out of the manifest and named under "Skipped" in it, with a notice,
+  so no required item points at a missing file. The bundled pack is a pinned snapshot
+  (`policy/imperium-doctrine/PINNED`), re-synced by hand with a Doctrine commit; its index can
+  trail the current Doctrine, which is why a stale entry is skipped, not an error. A pack listed
+  in `workflow.packs` (a clone of Doctrine) replaces it and is current as of that clone.
 - **Compaction:** instruction files are workflow context and are never summarised. The
   [exploration files](#instruction-files-met-while-exploring) are carried over verbatim into
   the compacted conversation (the summary's message holds them after the summary), once per
   path; the compactor also keeps them out of the text it asks a model to summarise, and they
   do not count as user turns when a manual compaction keeps the last turns.
+- **When a summary cannot be had:** a failed compaction does not leave the conversation to
+  overflow. Old tool results of any tool, oldest first, are replaced by stubs naming the call
+  (the calls, the system prompt, the first brief, pinned workflow context and the recent turns
+  stay) until the conversation is estimated at 80% of the compaction trigger, with a notice. The
+  reported prompt size is lowered by what was freed rather than discarded, so the next estimate
+  is not inflated.
+- **Oversize refusal:** past 90% of a model's known window the same trimming runs down to 80%
+  before each request. A request still estimated over the window is never sent: the turn fails
+  with the reason (start a new session or use a larger window) and the model receives no
+  request.
 
 ### Instruction files met while exploring
 

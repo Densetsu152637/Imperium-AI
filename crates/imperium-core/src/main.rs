@@ -30,8 +30,20 @@ fn main() -> anyhow::Result<()> {
         println!("imperium-core {}", imperium_core::BUILD_VERSION);
         return Ok(());
     }
+    // The CAS server's launcher (`imperium-core confine --profile cas -- ...`): the daemon starts
+    // itself so on Windows to put the server in its AppContainer. It runs before anything of the
+    // daemon starts and never returns.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "confine")
+    {
+        std::process::exit(imperium_tools::confine::run_launcher(
+            std::env::args_os().skip(2),
+        ));
+    }
     imperium_core::run_pty_supervisor_if_asked();
     imperium_core::run_limit_if_asked();
+    imperium_core::run_runtime_promote_if_asked();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("IMPERIUM_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
@@ -190,6 +202,15 @@ async fn run() -> anyhow::Result<()> {
     // Before any session loads plugins: records what is installed so nothing that runs today stops.
     daemon.migrate_plugins();
     let resumed = daemon.resume_sessions();
+    // Temporary environments (made for an MCP agent's task) whose sessions ended while the
+    // daemon was down.
+    let swept = daemon.sweep_temporary_environments();
+    if swept > 0 {
+        tracing::info!(
+            environments = swept,
+            "removed temporary environments left behind"
+        );
+    }
     if resumed > 0 {
         tracing::info!(
             sessions = resumed,
@@ -248,6 +269,8 @@ async fn run() -> anyhow::Result<()> {
         );
     }
     daemon.start_lifetime(idle_grace);
+    // A hand edit of models.toml applies without a restart, as a save from the app does.
+    imperium_core::watch_models_file(daemon.clone());
     let ipc_server = ipc.map(|listener| {
         tokio::spawn(imperium_core::serve_ipc(
             listener,

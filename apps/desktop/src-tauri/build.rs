@@ -42,6 +42,8 @@ fn main() {
             "terminal_close",
             "terminal_list",
             "mod_load_trusted",
+            "reveal_file",
+            "window_glass",
         ]),
     ))
     .expect("the Imperium window's build configuration is invalid");

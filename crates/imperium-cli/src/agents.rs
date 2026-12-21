@@ -4,7 +4,7 @@
 
 use imperium_protocol::methods::{McpList, McpListParams};
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// Longest description shown in the list.
 const DESCRIPTION_CHARS: usize = 100;

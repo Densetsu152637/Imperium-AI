@@ -1,57 +1,226 @@
 name: Experimental
 
+# Each OS (Linux, Windows, macOS) builds and publishes on its own: its bundles go into the
+# version's pre-release once CI's jobs for that OS passed on the same commit, without waiting for
+# the other OSes (docs/11-ci-cd.md, "Release channels").
+#
+# It starts when CI has FINISHED a push to experimental (workflow_run), so nothing polls: the old
+# design built every commit in parallel with CI and held three runners for up to 170 minutes to wait
+# for the verdict, and most of those builds never published. Now one short job reads CI's verdict per
+# OS, only the OSes that passed are built, and a final report names, per OS, what CI, the build and
+# the publish did and fails the run when a build or a publish failed. The cost is that a build starts
+# when CI ends, about one build time (15 to 20 minutes) later than before.
+#
+# workflow_run runs the workflow file of the default branch (experimental), at the branch tip, so
+# every job here checks out CI's commit (`workflow_run.head_sha`) explicitly.
 on:
-  push:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
     branches: [experimental]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer commit replaces one that is still waiting (queued); a build in progress finishes.
 concurrency:
   group: experimental
   cancel-in-progress: false
 
 jobs:
   prepare:
+    # A push's CI run that finished (not one cancelled in the queue), from this repository. A manual
+    # run builds the branch tip, and waits for its CI to decide.
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' || (
+      github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.conclusion != 'cancelled'
+      && github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       version: ${{ steps.prepare.outputs.version }}
       sha: ${{ steps.prepare.outputs.sha }}
+      docs_only: ${{ steps.prepare.outputs.docs_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          # The parent too: a commit that changed Markdown under docs/ only builds nothing.
+          fetch-depth: 2
+      # The publish scripts' matrix, CI verdict, feed merge and pruning, on fixtures; the version and
+      # documentation-only rule; the per-OS report.
+      - name: Test the publish scripts
+        run: |
+          bash scripts/ci/test-experimental-publish.sh
+          bash scripts/ci/test-experimental-prepare.sh
+          bash scripts/ci/test-experimental-report.sh
       - id: prepare
         run: bash scripts/ci/experimental-prepare.sh
 
-  build:
+  # One job reads CI's verdict for each OS on the commit (its own jobs and the OS-neutral ones). For a
+  # run started by CI finishing, CI has decided, so each answer is immediate; a manual run waits.
+  ci-verdict:
     needs: prepare
+    if: needs.prepare.outputs.docs_only != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      linux: ${{ steps.linux.outputs.passed }}
+      windows: ${{ steps.windows.outputs.passed }}
+      macos: ${{ steps.macos.outputs.passed }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      CI_WAIT_MINUTES: ${{ github.event_name == 'workflow_run' && '2' || '60' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+      - id: linux
+        run: bash scripts/ci/ci-os-status.sh "$SHA" linux
+      - id: windows
+        run: bash scripts/ci/ci-os-status.sh "$SHA" windows
+      # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only. Set the repository variable MACOS_EXPERIMENTAL_BUILDS=true to turn them back on.
+      - id: macos
+        if: ${{ vars.MACOS_EXPERIMENTAL_BUILDS == 'true' }}
+        run: bash scripts/ci/ci-os-status.sh "$SHA" macos
+
+  build-linux:
+    needs: [prepare, ci-verdict]
+    if: needs.ci-verdict.outputs.linux == 'true'
     uses: ./.github/workflows/build.yml
     with:
       channel: experimental
       version: ${{ needs.prepare.outputs.version }}
       commit: ${{ needs.prepare.outputs.sha }}
+      os: linux
     secrets: inherit
 
-  publish:
-    needs: [prepare, build]
+  build-windows:
+    needs: [prepare, ci-verdict]
+    if: needs.ci-verdict.outputs.windows == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      channel: experimental
+      version: ${{ needs.prepare.outputs.version }}
+      commit: ${{ needs.prepare.outputs.sha }}
+      os: windows
+    secrets: inherit
+
+  # Apple silicon only: a universal build compiles everything twice and was the slowest bundle.
+  # Intel Macs on the experimental channel stay on their last experimental build.
+  build-macos:
+    needs: [prepare, ci-verdict]
+    # macOS experimental builds paused (owner, 2026-12-16): macOS ships from main only. Set the repository variable MACOS_EXPERIMENTAL_BUILDS=true to turn them back on.
+    if: ${{ vars.MACOS_EXPERIMENTAL_BUILDS == 'true' && needs.ci-verdict.outputs.macos == 'true' }}
+    uses: ./.github/workflows/build.yml
+    with:
+      channel: experimental
+      version: ${{ needs.prepare.outputs.version }}
+      commit: ${{ needs.prepare.outputs.sha }}
+      os: macos
+      macos_target: arm64
+    secrets: inherit
+
+  publish-linux:
+    needs: [prepare, build-linux]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: imperium-*
+          pattern: imperium-experimental-linux-*
           path: dist
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.prepare.outputs.version }}
           SHA: ${{ needs.prepare.outputs.sha }}
-        run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA"
+        run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA" linux
+
+  publish-windows:
+    needs: [prepare, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: imperium-experimental-windows-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA" windows
+
+  publish-macos:
+    needs: [prepare, build-macos]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: imperium-experimental-macos-*
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: bash scripts/ci/publish-experimental.sh "$VERSION" "$SHA" macos
+
+  # The per-OS result, always: what CI, the build and the publish did for each OS on this commit. It
+  # fails when a build or a publish failed (a release build that breaks after the merge), naming the
+  # stage, OS and commit; an OS CI did not pass is shown but not failed here (CI's own run is red).
+  report:
+    name: Experimental result
+    needs: [prepare, ci-verdict, build-linux, build-windows, build-macos, publish-linux, publish-windows, publish-macos]
+    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.docs_only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare.outputs.sha }}
+          sparse-checkout: scripts/ci
+      - env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CI_LINUX: ${{ needs.ci-verdict.outputs.linux }}
+          CI_WINDOWS: ${{ needs.ci-verdict.outputs.windows }}
+          CI_MACOS: ${{ needs.ci-verdict.outputs.macos }}
+          BUILD_LINUX: ${{ needs.build-linux.result }}
+          BUILD_WINDOWS: ${{ needs.build-windows.result }}
+          BUILD_MACOS: ${{ needs.build-macos.result }}
+          PUBLISH_LINUX: ${{ needs.publish-linux.result }}
+          PUBLISH_WINDOWS: ${{ needs.publish-windows.result }}
+          PUBLISH_MACOS: ${{ needs.publish-macos.result }}
+          PAUSED_MACOS: ${{ vars.MACOS_EXPERIMENTAL_BUILDS != 'true' }}
+        run: bash scripts/ci/experimental-report.sh

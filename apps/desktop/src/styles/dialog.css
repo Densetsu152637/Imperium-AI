@@ -63,6 +63,16 @@
   text-overflow: ellipsis;
 }
 
+/* An item's explanation, drawn under its label (never a native title): it wraps, the label does not. */
+.row-menu-hint {
+  display: block;
+  padding-bottom: var(--sp-1);
+  white-space: normal;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-tight);
+}
+
 .row-menu-reason {
   flex: none;
   color: var(--text-muted);
@@ -192,7 +202,7 @@
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
   box-shadow: var(--elev-3);
-  animation: rise-in var(--dur-slow) var(--ease-standard);
+  animation: rise-in var(--dur-slow) var(--ease-enter);
 }
 
 /* The window takes focus from script when it has nothing focusable to give it to; a ring round the whole dialog would say nothing. */
@@ -355,10 +365,23 @@
   border-color: transparent;
 }
 
-.settings-nav .settings-nav-item.active,
-.settings-nav .settings-nav-item.active:hover:not(:disabled) {
+/* The selected item: the wash, a 2 px accent bar and medium weight, never colour alone (docs/22,
+   Colour and tokens). Under the pointer, on press and with keyboard focus the selected layers
+   replace the wash; a state layer is never stacked on it. */
+.settings-nav .settings-nav-item.active {
   background: var(--accent-soft);
   border-color: transparent;
+  box-shadow: inset 2px 0 0 var(--accent-strong);
+  font-weight: var(--fw-medium);
+}
+
+.settings-nav .settings-nav-item.active:hover:not(:disabled),
+.settings-nav .settings-nav-item.active:focus-visible {
+  background: var(--selected-hover);
+}
+
+.settings-nav .settings-nav-item.active:active:not(:disabled) {
+  background: var(--selected-press);
 }
 
 .settings-nav .settings-nav-item.active > .lucide {
@@ -408,6 +431,44 @@
 
 .settings-search input {
   font-size: var(--fs-md);
+}
+
+/* ---- Confirm dialog: one question, its message and two verbs; as tall as its content ---- */
+.settings-window.confirm-dialog {
+  width: min(calc(440 * var(--px)), 100%);
+  height: auto;
+  max-height: 100%;
+}
+
+.confirm-dialog-body {
+  color: var(--text-muted);
+  font-size: var(--fs-md);
+  overflow-wrap: anywhere;
+}
+
+/* ---- Info tip: the note an InfoTip button opens, floating beside it ---- */
+.info-tip {
+  position: fixed;
+  z-index: var(--z-popover);
+  max-width: calc(300 * var(--px));
+  padding: var(--sp-2) var(--sp-3);
+  background: var(--surface-overlay);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--elev-2);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-ui);
+  animation: fade-in var(--dur-fast) var(--ease-enter);
+}
+
+.info-tip:focus {
+  outline: none;
+}
+
+.info-tip:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 /* ---- Narrow: the navigation stacks above the body, and under 600 px the dialog is a full-screen sheet ---- */

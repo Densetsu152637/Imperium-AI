@@ -99,7 +99,7 @@ pub(super) fn may_count(kind: ApprovalKind) -> Result<(), String> {
 /// The per-machine Program Files folder from `SHGetKnownFolderPath(FOLDERID_ProgramFiles)`,
 /// canonical; never the `ProgramFiles` variable, which the caller's environment controls.
 fn program_files() -> Option<PathBuf> {
-    dirs_sys::known_folder(windows_sys::Win32::UI::Shell::FOLDERID_ProgramFiles)?
+    imperium_pty::known_folder::program_files_dir()?
         .canonicalize()
         .ok()
 }

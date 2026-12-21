@@ -47,7 +47,9 @@ impl Method for SessionAgents {
 
 /// `session.agent_cancel`: ends a paused (or otherwise finished) subagent without resuming it.
 /// It emits `task_finished` (not ok, reported as cancelled) and is no longer listed as paused;
-/// its conversation is kept, so it can still be resumed later. Fails while it is running.
+/// its conversation is kept, so it can still be resumed later. Fails while it is running, except
+/// for a subagent on a Ratio harness (0.107): its running turn is cancelled, and it emits
+/// `task_finished` (not ok, reported as cancelled) when it stops.
 #[derive(Debug)]
 pub struct SessionAgentCancel;
 
@@ -449,7 +451,7 @@ pub struct SessionSummary {
     #[ts(optional)]
     pub harness: Option<super::HarnessInfo>,
     /// The session's mode: `chat` (the native loop) or `code` (a Ratio harness). Absent from
-    /// daemons before 0.115; a client then derives it from `harness`.
+    /// daemons before 0.117; a client then derives it from `harness`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub mode: Option<super::SessionMode>,

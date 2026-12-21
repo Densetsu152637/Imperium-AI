@@ -11,6 +11,8 @@
 import { X } from "lucide-react";
 import { useEffect, useRef, type RefObject } from "react";
 
+import { viewTransition } from "@imperium/ui";
+
 import { IconButton } from "../components/IconButton";
 import { MODAL_SELECTOR } from "../tour/tourSteps";
 
@@ -28,7 +30,7 @@ export function SheetBar({ label, heading, onClose }: { label: string; heading: 
   return (
     <div className="sheet-bar">
       <span className="sheet-heading">{heading}</span>
-      <IconButton icon={X} size="sm" className="sheet-close" label={`Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={onClose} />
+      <IconButton icon={X} size="sm" className="sheet-close" label={`Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={() => viewTransition(onClose)} />
     </div>
   );
 }
@@ -36,7 +38,7 @@ export function SheetBar({ label, heading, onClose }: { label: string; heading: 
 /** The dimmed workspace behind a sheet; a click on it closes the sheet. */
 export function SheetScrim({ onClose }: { onClose: () => void }) {
   // A click, not a press: the press would move focus to the page after the sheet had given it back.
-  return <div className="sheet-scrim" onClick={onClose} aria-hidden="true" />;
+  return <div className="sheet-scrim" onClick={() => viewTransition(onClose)} aria-hidden="true" />;
 }
 
 /**
@@ -80,7 +82,8 @@ export function useSheet(open: boolean, onClose: () => void, returnFocus?: RefOb
       // A dialog above the sheet (Settings, opened from a panel's menu) closes first.
       if (document.querySelector(MODAL_SELECTOR)) return;
       event.preventDefault();
-      close.current();
+      // The same way out as the close button and the scrim: the sheet fades.
+      viewTransition(close.current);
     };
     window.addEventListener("keydown", onKey);
     return () => {

@@ -28,20 +28,33 @@ pub(super) fn components(path: &str) -> Result<Vec<&str>, FilesError> {
             "" | "." => {}
             ".." => return refuse("leaves the root with .."),
             _ => {
-                // Windows drops trailing dots and spaces from a name, so `nul.` is `nul` and
-                // `.. ` or `...` could stand for something else than they say.
-                let trimmed = name.trim_end_matches(['.', ' ']);
-                if trimmed.is_empty() {
-                    return refuse("holds a name made only of dots and spaces");
-                }
-                if is_device(trimmed) {
-                    return refuse("names a Windows device");
+                if let Some(why) = name_problem(name) {
+                    return refuse(why);
                 }
                 names.push(name);
             }
         }
     }
     Ok(names)
+}
+
+/// Why one name (not `.` or `..`) is refused, if it is. Windows drops trailing dots and spaces
+/// from a name, so `nul.` is `nul`, `.. ` or `...` could stand for `..`, and `a.` is not the name
+/// it says: a name made only of dots and spaces is refused everywhere, one ending in a dot or space
+/// on Windows only, and a device name everywhere. `files.locate` checks every name of a path with this too.
+pub(super) fn name_problem(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return Some("holds a name made only of dots and spaces");
+    }
+    // Only Windows rewrites such a name; elsewhere `a.` and `a ` are names like any other.
+    if cfg!(windows) && trimmed.len() != name.len() {
+        return Some("holds a name that ends in a dot or a space");
+    }
+    if is_device(trimmed) {
+        return Some("names a Windows device");
+    }
+    None
 }
 
 /// Whether `name` (without trailing dots and spaces) is one of Windows' reserved device names,
@@ -113,5 +126,24 @@ mod tests {
         ] {
             assert!(components(path).is_err(), "{path:?} should be refused");
         }
+    }
+
+    /// Only Windows rewrites a name that ends in a dot or a space.
+    #[cfg(windows)]
+    #[test]
+    fn a_trailing_dot_or_space_is_refused_on_windows() {
+        for path in ["a.", "a /b", "dir./x"] {
+            assert!(components(path).is_err(), "{path:?} should be refused");
+        }
+    }
+
+    /// Elsewhere such a name is a name like any other; only dots and spaces alone are refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_trailing_dot_or_space_is_a_name_elsewhere() {
+        assert_eq!(components("a.").unwrap(), ["a."]);
+        assert_eq!(components("a /b").unwrap(), ["a ", "b"]);
+        assert_eq!(components("dir./x").unwrap(), ["dir.", "x"]);
+        assert!(components("...").is_err() && components("a/.. ").is_err());
     }
 }

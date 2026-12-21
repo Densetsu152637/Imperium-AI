@@ -64,4 +64,4 @@ last_report: string | null,
 /**
  * When its state last changed, in milliseconds since the Unix epoch.
  */
-updated_at_ms: number, knowledge?: KnowledgeCard, };
+updated_at_ms: number, knowledge?: KnowledgeCard, harness?: string, };

@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
-use imperium_cloud_api::account::{
+use imperium_cloud_client::account::{
     Balance, Limits, MAX_USAGE_WINDOW_DAYS, NoticeList, Revoked, Tier, UsageGroupBy, UsageQuery,
     UsageReport, UsageRow, day_number, is_date,
 };
-use imperium_cloud_api::error::{ErrorBody, ErrorCode};
+use imperium_cloud_client::error::{ErrorBody, ErrorCode};
 
 use crate::util::{api_error, json_response};
 use crate::world::{Shared, authenticate, unauthorized};

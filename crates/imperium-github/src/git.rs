@@ -2,6 +2,7 @@
 //! configuration apply. Nothing here force-pushes, rewrites published history, or touches the
 //! user's own checkout beyond adding a worktree.
 
+use imperium_tools::CapClass;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -147,9 +148,9 @@ fn command(dir: &Path, no_hooks: &Path, overrides: &[(String, String)]) -> tokio
 async fn drivers(dir: &Path, no_hooks: &Path) -> Result<Vec<(String, String)>, String> {
     let refused = "the repository's filter, diff and merge drivers could not be listed, so git \
                    was not run";
-    let output = command(dir, no_hooks, &[])
-        .args(DRIVER_LISTING)
-        .output()
+    let mut listing = command(dir, no_hooks, &[]);
+    listing.args(DRIVER_LISTING);
+    let output = imperium_tools::internal::output(CapClass::Internal, listing, "git")
         .await
         .map_err(|error| format!("could not run git: {error}"))?;
     match output.status.code() {
@@ -185,10 +186,9 @@ async fn run(
 ) -> Result<std::process::Output, String> {
     let no_hooks = no_hooks()?;
     let overrides = drivers(dir, no_hooks).await?;
-    command(dir, no_hooks, &overrides)
-        .envs(env.iter().copied())
-        .args(args)
-        .output()
+    let mut command = command(dir, no_hooks, &overrides);
+    command.envs(env.iter().copied()).args(args);
+    imperium_tools::internal::output(CapClass::Internal, command, "git")
         .await
         .map_err(|error| format!("could not run git: {error}"))
 }

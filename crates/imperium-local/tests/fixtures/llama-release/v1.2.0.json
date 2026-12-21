@@ -1,0 +1,14 @@
+{
+ "tag_name": "v1.2.0",
+ "name": "v1.2.0",
+ "prerelease": false,
+ "published_at": "2026-12-16T10:52:54Z",
+ "assets": [
+  {
+   "name": "nightly-tag.txt",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/890012677",
+   "size": 7,
+   "digest": "sha256:751931f6bc040682f10b60f0878e94fb5b0d5d2f410098e70b830c18191aa755"
+  }
+ ]
+}

@@ -1,11 +1,11 @@
 // The main session panel: the title and status at the top, then the conversation, the composer,
-// and under it a footer with the model selector at the left and the context meter at the right.
+// and under it a footer with the model selector (and the Ratio profile it runs, if any) at the left and the context meter at the right.
 // The meter opens the context breakdown, session totals, and outputs above the composer; the
 // options button opens Markdown rendering and the usage-limit policy there. Beside the meter, a
 // small budget mark shows when a budget over the session (its environment, endpoint, or model, or
 // all usage) has passed an alert threshold.
 
-import { Bot, CornerDownRight, Gauge, GitBranch, GitCompare, Paperclip, Pencil, Play, ShieldCheck, ShieldPlus, SlidersHorizontal, Square, Trash, X } from "lucide-react";
+import { Bot, Gauge, GitBranch, GitCompare, Play, SlidersHorizontal, Square, X } from "lucide-react";
 import { useEffect, useId, useMemo, useState } from "react";
 
 import type {
@@ -16,9 +16,6 @@ import type {
   ModelRow,
   PermissionDecision,
   PermissionRule,
-  Plan,
-  Question,
-  QueuedMessage,
   ResumePolicy,
   RuntimeInfo,
   RuntimeInstallJob,
@@ -29,11 +26,10 @@ import type {
 import { ProjectIcon, projectName, type ProjectIcons } from "../environments/projectIcons";
 import { entryForEvent } from "../sessions/sessionSearch";
 import { describeUsage, formatShare, indicator, modelSpec } from "../models/budgets";
-import { describeRule } from "../components/PermissionsEditor";
-import { Badge, Markdown, Notice, ThinkingBlock, ToolCall, ToolGroup } from "@imperium/ui";
+
+import { Badge, ToolGroup } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
-import { Menu } from "../components/Menu";
-import { Select } from "../components/Select";
+
 import { Switch } from "../components/Switch";
 import { JumpToLatest } from "../components/JumpToLatest";
 import { useFollowScroll } from "../sessions/useFollowScroll";
@@ -58,11 +54,11 @@ import {
   describeWait,
   type Residency,
 } from "@imperium/client";
-import { SentAttachments } from "../components/AttachmentChips";
+
 import { reasoningAvailable } from "../sessions/effort";
 import { sessionModeOf, type SessionMode } from "../sessions/sessionMode";
 import { Composer } from "./Composer";
-import { COMMENT_TARGET, CommentLayer, useSessionComments } from "./CommentLayer";
+import { CommentLayer, useSessionComments } from "./CommentLayer";
 import { comments as commentStore } from "../sessions/comments";
 import { CompareForm } from "./ComparePanel";
 import { ContextBreakdownView } from "./ContextBreakdown";
@@ -81,10 +77,14 @@ import { formatShortcut } from "../commands/registry";
 import { useSettings } from "../settings/settings";
 import { bindingFor, isCapturing, triggers } from "../settings/shortcuts";
 import { canStop, isStopped } from "../sessions/stop";
-import { editStillValid, queueActions, queueLabel, steeredLabel, type QueueChange } from "../sessions/queue";
-import { ModelName } from "../components/ModelName";
+import { type QueueChange } from "../sessions/queue";
+
 import { startedByNote } from "../sessions/agents";
 import { branchNote } from "../sessions/branches";
+import { activeProfile } from "../sessions/profiles";
+import { QueueView } from "./QueueView";
+import { ResumeControls, describePolicy } from "./ResumeControls";
+import { EntryView, PlanView } from "./SessionEntries";
 
 type Props = {
   session: SessionState;
@@ -246,6 +246,8 @@ export function SessionPanel({
   const sum = totals(session.calls);
   const outputs = session.entries.filter((entry): entry is Extract<Entry, { kind: "tool" }> => entry.kind === "tool");
   const archived = session.summary.archived;
+  // The Ratio profile pinned when the session was created (the daemon's summary), none for the native loop.
+  const profileName = activeProfile(session.summary.harness);
   const toggle = (next: Exclude<Drawer, null>) => setDrawer((open) => (open === next ? null : next));
   const stopped = isStopped(session);
   const runningTasks = Object.values(session.tasks).filter((task) => task.status === "running").length;
@@ -531,6 +533,11 @@ export function SessionPanel({
           onOpenLocalModels={onOpenLocalModels}
           onSwitch={onSetModel}
         />
+        {profileName && (
+          <Badge className="session-profile" title="The Ratio profile this session runs, chosen when it was started. A new session can run another.">
+            {`${profileName} profile`}
+          </Badge>
+        )}
         {onSetSessionMode && (
           <SessionModeSelect
             key={`session-mode-${session.summary.session_id}`}
@@ -697,227 +704,6 @@ function BudgetMark({
   );
 }
 
-/** A batch of questions from the agent; each starts at its recommended answer. */
-function QuestionsView({
-  entry,
-  onAnswer,
-}: {
-  entry: Extract<Entry, { kind: "questions" }>;
-  onAnswer: Props["onAnswer"];
-}) {
-  const [answers, setAnswers] = useState<string[]>(() => entry.questions.map((question: Question) => question.recommended));
-  const inputId = `question-${entry.requestId}`;
-  const setAnswer = (index: number, value: string) =>
-    setAnswers((all) => all.map((answer, at) => (at === index ? value : answer)));
-  return (
-    <form
-      className="questions"
-      aria-label="Questions from the agent"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!entry.answered) onAnswer(entry.requestId, answers);
-      }}
-    >
-      {entry.questions.map((question: Question, index: number) => (
-        <div key={index} className="question">
-          <label htmlFor={`${inputId}-${index}`}>{question.question}</label>
-          {question.options.length > 0 && (
-            <span className="buttons">
-              {question.options.map((option) => (
-                <button
-                  type="button"
-                  key={option}
-                  className={answers[index] === option ? "primary" : ""}
-                  disabled={entry.answered}
-                  onClick={() => setAnswer(index, option)}
-                >
-                  {option}
-                </button>
-              ))}
-            </span>
-          )}
-          <input
-            className="field"
-            id={`${inputId}-${index}`}
-            value={answers[index] ?? ""}
-            disabled={entry.answered}
-            onChange={(event) => setAnswer(index, event.target.value)}
-          />
-          <span className="muted">Suggested: {question.recommended}</span>
-        </div>
-      ))}
-      {entry.answered ? (
-        <span className="muted">Answered</span>
-      ) : (
-        <button type="submit" className="primary">
-          Send answers
-        </button>
-      )}
-    </form>
-  );
-}
-
-/** One transcript entry; the session panel and a subagent's view (AgentView) both draw with it. */
-export function EntryView({
-  entry,
-  rendered,
-  onRespond,
-  onAlwaysAllow,
-  onAnswer,
-  onOpenAgent,
-  agentName = (id) => id,
-  onBranch,
-  capped = false,
-}: {
-  entry: Entry;
-  rendered: boolean;
-  /** The session is capped (review wake): an approval covers one call and cannot be kept for the session. */
-  capped?: boolean;
-  onRespond: Props["onRespond"];
-  onAlwaysAllow?: Props["onAlwaysAllow"];
-  onAnswer: Props["onAnswer"];
-  onOpenAgent?: (agentId: string) => void;
-  /** A subagent's title by id, for lines that mention one. */
-  agentName?: (agentId: string) => string;
-  /** Branches the conversation from this message (hover action); not offered without it. */
-  onBranch?: (eventIndex: number) => void;
-}) {
-  const branch = (title: string) =>
-    onBranch &&
-    entry.event !== undefined && (
-      <IconButton
-        icon={GitBranch}
-        label="Branch from here"
-        tooltip={title}
-        size="sm"
-        className="message-action"
-        onClick={() => onBranch(entry.event!)}
-      />
-    );
-  switch (entry.kind) {
-    case "user":
-      return (
-        <div className="message user prose">
-          {branch("Branch from here: continue a copy of the conversation as it was before this message, with the message ready to edit")}
-          {entry.attachments && <SentAttachments attachments={entry.attachments} />}
-          {entry.text}
-        </div>
-      );
-    case "steer":
-      return (
-        <div className="message user steer prose" title="Steered: joined the running turn here">
-          <span className="steer-label">{steeredLabel(entry.paused)}</span>
-          {entry.attachments && <SentAttachments attachments={entry.attachments} />}
-          {entry.text}
-        </div>
-      );
-    case "assistant":
-      return (
-        <div className="message assistant prose" {...{ [COMMENT_TARGET]: "" }}>
-          {branch("Branch from here: continue a copy of the conversation up to this reply")}
-          {rendered ? <Markdown>{entry.text}</Markdown> : <pre>{entry.text}</pre>}
-        </div>
-      );
-    case "thinking":
-      return <ThinkingBlock entry={entry} />;
-    case "tool":
-      return <ToolCall entry={entry} />;
-    case "task":
-      return (
-        <div className="task-line" title={`${entry.taskId}\n${entry.brief}`}>
-          →{" "}
-          {onOpenAgent ? (
-            <button type="button" className="link task-open" onClick={() => onOpenAgent(entry.taskId)}>
-              {entry.title}
-            </button>
-          ) : (
-            <strong>{entry.title}</strong>
-          )}{" "}
-          <span className="muted">
-            {entry.taskId} · <ModelName name={entry.model} />
-          </span>
-        </div>
-      );
-    case "permission":
-      return (
-        <div className="permission" role="group" aria-label="Permission request">
-          <span>
-            {entry.agentId !== "root" && (
-              <Badge tone="accent" title={entry.agentId}>
-                {agentName(entry.agentId)}
-              </Badge>
-            )}{" "}
-            Allow{" "}
-            <strong>{entry.summary}</strong>?
-          </span>
-          {entry.answered ? (
-            <span className="muted">Answered</span>
-          ) : (
-            <span className="buttons">
-              <button className="primary small" onClick={() => onRespond(entry.requestId, "allow")}>
-                Allow
-              </button>
-              <button className="ghost danger small" onClick={() => onRespond(entry.requestId, "deny")}>
-                Deny
-              </button>
-              <Menu
-                label="More ways to allow"
-                items={[
-                  ...(capped
-                    ? []
-                    : [
-                        entry.tool === "run_command"
-                          ? {
-                              // A command allowed for the session is that exact command line only.
-                              label: "Always this command, this session",
-                              icon: ShieldCheck,
-                              title: "Runs this exact command line again without asking for the rest of the session; any other command still asks.",
-                              onSelect: () => onRespond(entry.requestId, "allow_for_session"),
-                            }
-                          : { label: "Always this session", icon: ShieldCheck, onSelect: () => onRespond(entry.requestId, "allow_for_session") },
-                      ]),
-                  ...(entry.suggestedRule && onAlwaysAllow
-                    ? [
-                        {
-                          label: `Always allow ${entry.suggestedRule.pattern ?? "this tool"}`,
-                          icon: ShieldPlus,
-                          title: `Adds an allow rule to this environment's permissions (Settings → Permissions for global rules): ${describeRule(entry.suggestedRule)}`,
-                          onSelect: () => entry.suggestedRule && onAlwaysAllow(entry.requestId, entry.suggestedRule),
-                        },
-                      ]
-                    : []),
-                ]}
-              />
-            </span>
-          )}
-        </div>
-      );
-    case "questions":
-      return <QuestionsView entry={entry} onAnswer={onAnswer} />;
-    case "turn":
-      return (
-        <p className="turn-summary">
-          {formatCount(entry.usage.prompt_tokens)} in ({formatCount(entry.usage.cached_tokens)} cached) ·{" "}
-          {formatCount(entry.usage.completion_tokens)} out · {formatCost(entry.costUsd)} · {entry.steps} model calls
-        </p>
-      );
-    case "error":
-      return (
-        <Notice tone="danger" title="Turn failed" className="entry-notice">
-          {entry.message}
-        </Notice>
-      );
-    case "notice":
-      return (
-        <Notice tone="info" className="entry-notice">
-          {entry.message}
-        </Notice>
-      );
-    case "suggestion":
-      return null;
-  }
-}
-
 /** The composer's placeholder: what Enter does now, and how to steer while a turn runs. */
 function composerHint(enterSends: boolean, busy: boolean): string {
   const key = enterSends ? "Enter" : "Ctrl+Enter";
@@ -925,257 +711,4 @@ function composerHint(enterSends: boolean, busy: boolean): string {
   return busy
     ? `${key} queues for after this turn · Steer a queued message to send it now (or Ctrl+Shift+Enter)`
     : `Message the agent (${key} to send, ${newline} for a new line)`;
-}
-
-/**
- * Messages waiting for the agent, above the composer. A queued one can be edited, steered into
- * the running turn, or removed until it is delivered; one that is steering waits for the
- * agent's next safe point and can only be removed.
- */
-export function QueueView({
-  queue,
-  busy,
-  onChange,
-}: {
-  queue: QueuedMessage[];
-  busy: boolean;
-  onChange: Props["onChangeQueued"];
-}) {
-  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
-  // Another window (or the agent) may steer, deliver, or remove the message being edited.
-  useEffect(() => {
-    if (editing && !editStillValid(queue, editing.id)) setEditing(null);
-  }, [queue, editing]);
-  const save = () => {
-    if (!editing) return;
-    const text = editing.text.trim();
-    if (text) onChange(editing.id, { kind: "edit", text });
-    setEditing(null);
-  };
-  return (
-    <ol className="queue" aria-label="Queued messages">
-      {queue.map((message) => {
-        const actions = queueActions(message, busy);
-        const isEditing = editing?.id === message.id;
-        return (
-          <li key={message.id} className={message.steer ? "steer" : undefined}>
-            <span className="queue-kind">{queueLabel(message)}</span>
-            {isEditing ? (
-              <input
-                className="field"
-                aria-label="Edit queued message"
-                autoFocus
-                value={editing.text}
-                onChange={(event) => setEditing({ id: message.id, text: event.target.value })}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") save();
-                  if (event.key === "Escape") setEditing(null);
-                }}
-                onBlur={save}
-              />
-            ) : (
-              <span className="queue-text" title={message.text}>
-                {(message.attachments?.length ?? 0) > 0 && (
-                  <span
-                    className="queue-attachments muted"
-                    title={message.attachments?.map((attachment) => attachment.name).join("\n")}
-                  >
-                    <Paperclip aria-hidden="true" /> {message.attachments?.length}{" "}
-                  </span>
-                )}
-                {message.text}
-              </span>
-            )}
-            <span className="buttons">
-              {actions.includes("edit") && !isEditing && (
-                <IconButton
-                  icon={Pencil}
-                  label="Edit queued message"
-                  size="sm"
-                  className="row-tool"
-                  onClick={() => setEditing({ id: message.id, text: message.text })}
-                />
-              )}
-              <IconButton
-                icon={Trash}
-                label="Remove queued message"
-                variant="danger"
-                size="sm"
-                className="row-tool"
-                onClick={() => onChange(message.id, { kind: "remove" })}
-              />
-              {actions.includes("steer") && (
-                <button
-                  type="button"
-                  className="ghost small steer"
-                  onClick={() => onChange(message.id, { kind: "steer" })}
-                  aria-label="Steer the running turn with this message"
-                  title="Steer: the agent reads it after its current step, instead of after the turn"
-                >
-                  <CornerDownRight aria-hidden="true" /> Steer
-                </button>
-              )}
-            </span>
-          </li>
-        );
-      })}
-    </ol>
-  );
-}
-
-const RESUME_MODES: Record<ResumePolicy["mode"], string> = {
-  wait_for_reset: "Wait for the provider's reset",
-  at_time: "Resume at a set time",
-  retry_every: "Retry every N minutes",
-  stop: "Stop and tell me",
-};
-
-/** One line saying what the session does when usage runs out. */
-function describePolicy(policy: ResumePolicy): string {
-  switch (policy.mode) {
-    case "wait_for_reset":
-      return "wait for reset";
-    case "at_time":
-      return `resume at ${policy.at_time ?? "—"}`;
-    case "retry_every":
-      return `retry every ${policy.retry_every_minutes} min`;
-    case "stop":
-      return "stop";
-  }
-}
-
-/** What the session does when a provider says usage has run out; edited as a draft, then saved. */
-function ResumeControls({ policy, onSave }: { policy: ResumePolicy; onSave: Props["onSetResumePolicy"] }) {
-  const [draft, setDraft] = useState(policy);
-  const [saving, setSaving] = useState(false);
-  // A policy changed elsewhere (another window, the daemon) replaces an unedited draft.
-  const [saved, setSaved] = useState(policy);
-  if (policy !== saved) {
-    setSaved(policy);
-    setDraft(policy);
-  }
-  const dirty = JSON.stringify(draft) !== JSON.stringify(policy);
-  const valid = draft.mode !== "at_time" || /^\d{2}:\d{2}$/.test(draft.at_time ?? "");
-  const set = (change: Partial<ResumePolicy>) => setDraft((current) => ({ ...current, ...change }));
-  const retries = draft.mode !== "stop";
-
-  return (
-    <div className="usage-limits">
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (!dirty || !valid) return;
-          setSaving(true);
-          onSave(draft).finally(() => setSaving(false));
-        }}
-      >
-        <span className="usage-mode">
-          When usage runs out:
-          <Select
-            aria-label="When usage runs out"
-            value={draft.mode}
-            onChange={(mode) => set({ mode: mode as ResumePolicy["mode"] })}
-            options={Object.entries(RESUME_MODES).map(([mode, label]) => ({ value: mode, label }))}
-          />
-        </span>
-        {draft.mode === "at_time" && (
-          <label>
-            At
-            <input
-              className="field"
-              type="time"
-              required
-              value={draft.at_time ?? ""}
-              onChange={(event) => set({ at_time: event.target.value || null })}
-            />
-          </label>
-        )}
-        {retries && (
-          <label title={draft.mode === "retry_every" ? undefined : "How often to retry when no reset time is known"}>
-            {draft.mode === "retry_every" ? "Every" : "Retry every"}
-            <input
-              className="field"
-              type="number"
-              min={1}
-              max={1440}
-              value={draft.retry_every_minutes}
-              onChange={(event) => set({ retry_every_minutes: Math.max(1, Math.round(Number(event.target.value) || 1)) })}
-            />
-            min
-          </label>
-        )}
-        {retries && (
-          <label>
-            Give up after
-            <input
-              className="field"
-              type="number"
-              min={1}
-              max={168}
-              value={draft.max_wait_hours}
-              onChange={(event) => set({ max_wait_hours: Math.max(1, Math.round(Number(event.target.value) || 1)) })}
-            />
-            h
-          </label>
-        )}
-        <span className="usage-actions">
-          {dirty && (
-            <button type="button" onClick={() => setDraft(policy)}>
-              Revert
-            </button>
-          )}
-          <button type="submit" className="primary" disabled={!dirty || !valid || saving}>
-            {saving ? "Saving…" : "Save"}
-          </button>
-        </span>
-      </form>
-    </div>
-  );
-}
-
-const STEP_MARK: Record<Plan["steps"][number]["status"], string> = {
-  pending: "○",
-  in_progress: "▸",
-  done: "✓",
-  blocked: "!",
-  skipped: "–",
-};
-
-export function PlanView({ plan }: { plan: Plan }) {
-  const done = plan.steps.filter((step) => step.status === "done").length;
-  return (
-    <details className="plan" open>
-      <summary>
-        Plan{plan.goal ? `: ${plan.goal}` : ""}{" "}
-        <span className="muted">
-          {done}/{plan.steps.length}
-        </span>
-      </summary>
-      <ol>
-        {plan.steps.map((step, index) => (
-          <li key={index} className={`step ${step.status}`}>
-            <span className="mark">{STEP_MARK[step.status]}</span> {step.title}
-            {step.depends_on.length > 0 && <span className="muted"> · after {step.depends_on.join(", ")}</span>}
-            {step.owner && <span className="muted"> · {step.owner}</span>}
-            {step.acceptance && <div className="muted">Done when: {step.acceptance}</div>}
-          </li>
-        ))}
-      </ol>
-      {plan.assumptions.length > 0 && <PlanNotes title="Assumptions" items={plan.assumptions} />}
-      {plan.open_questions.length > 0 && <PlanNotes title="Open questions" items={plan.open_questions} />}
-    </details>
-  );
-}
-
-function PlanNotes({ title, items }: { title: string; items: string[] }) {
-  return (
-    <div className="muted">
-      {title}:
-      <ul>
-        {items.map((item, index) => (
-          <li key={index}>{item}</li>
-        ))}
-      </ul>
-    </div>
-  );
 }
