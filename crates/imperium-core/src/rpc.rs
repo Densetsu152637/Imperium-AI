@@ -149,6 +149,8 @@ pub use access::treat_every_caller_as_the_user_for_tests;
 pub(crate) use sessions::widening_permissions;
 mod config;
 mod connectors;
+#[cfg(test)]
+mod envelope_tests;
 mod environments;
 pub(crate) mod errors;
 mod files;
