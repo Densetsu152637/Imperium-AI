@@ -456,11 +456,23 @@ fn a_plugin_folder_that_cannot_be_made_does_not_block_commands() {
     std::fs::write(&file, "x").unwrap();
     let broken = file.join("plugins");
     super::protect::guard_plugin_dir(&broken);
+    // The registry is process-wide, so check this folder's own entry: a parallel test's dropped
+    // tempdir (its `config` folder) can legitimately make the command below refuse as missing.
+    let registered = imperium_tools::is_daemon_path_registered(&broken);
     let sandbox = imperium_tools::Sandbox::Os { network: false };
     let outcome = sandbox.command(&[home.path()], &[], "true");
-    imperium_tools::forget_daemon_paths([broken]);
+    imperium_tools::forget_daemon_paths([broken.clone()]);
+    assert!(
+        !registered,
+        "an unmade plugin folder was registered as guarded"
+    );
+    // Only a refusal naming this folder is a failure here.
     if let Err(error) = outcome {
-        assert!(!error.to_string().contains("is missing"), "{error}");
+        let message = error.to_string();
+        assert!(
+            !(message.contains("is missing") && message.contains(&broken.display().to_string())),
+            "{message}"
+        );
     }
 }
 

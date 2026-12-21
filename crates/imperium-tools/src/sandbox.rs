@@ -221,6 +221,22 @@ pub fn forget_daemon_paths(paths: impl IntoIterator<Item = PathBuf>) {
     }
 }
 
+/// Whether `path` is registered in any of the process-wide lists (guarded, hidden, open,
+/// required). For tests that must check their own registration without being misled by entries
+/// a parallel test left behind; exists only in tests and behind the `test-support` feature.
+#[cfg(any(test, feature = "test-support"))]
+pub fn is_daemon_path_registered(path: &Path) -> bool {
+    let hidden = HIDDEN.lock().unwrap_or_else(PoisonError::into_inner);
+    [
+        &hidden.paths,
+        &hidden.guarded,
+        &hidden.open,
+        &hidden.present,
+    ]
+    .iter()
+    .any(|list| list.iter().any(|known| known == path))
+}
+
 /// Registers a loopback TCP port the daemon listens on. Seatbelt (macOS) denies commands
 /// connections to it; bubblewrap on Linux cannot filter one port while the network is shared, so
 /// there the port stays reachable and the access token's unreadability is the protection.
