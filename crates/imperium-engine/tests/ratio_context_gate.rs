@@ -333,7 +333,11 @@ struct Seen {
 /// Waits for a successful turn, allowing every permission request.
 async fn turn(session: &Session, events: &mut broadcast::Receiver<AgentEvent>) -> Seen {
     let seen = collect_turn(session, events).await;
-    assert!(seen.failure.is_none(), "the turn failed: {:?}", seen.failure);
+    assert!(
+        seen.failure.is_none(),
+        "the turn failed: {:?}",
+        seen.failure
+    );
     seen
 }
 
@@ -521,7 +525,10 @@ async fn system_call(setting: &str) -> (String, Vec<ContextCategory>) {
     assert_eq!(system["role"], "system");
     assert_eq!(seen.breakdowns.len(), 1, "{seen:?}");
     (
-        system["content"].as_str().expect("the system prompt").into(),
+        system["content"]
+            .as_str()
+            .expect("the system prompt")
+            .into(),
         seen.breakdowns.into_iter().next().unwrap().1,
     )
 }

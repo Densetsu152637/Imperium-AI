@@ -179,7 +179,11 @@ impl Agent {
             if let Some(parts) = self.spans.get(&index) {
                 spans.insert(messages.len(), parts.clone());
             }
-            messages.push(crate::ratio::ConvMessage::new(role, content.clone(), labels));
+            messages.push(crate::ratio::ConvMessage::new(
+                role,
+                content.clone(),
+                labels,
+            ));
         }
         RatioHistory {
             system,
