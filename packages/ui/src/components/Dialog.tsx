@@ -9,9 +9,10 @@
 // so a `Field` or any other content starts at the same x as the title.
 
 import { X, type LucideIcon } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 
+import { viewTransition } from "../motion.ts";
 import { IconButton } from "./IconButton.tsx";
 import { Tooltip } from "./Tooltip.tsx";
 
@@ -24,21 +25,8 @@ function focusable(root: HTMLElement): HTMLElement[] {
   );
 }
 
-export function Dialog({
-  label,
-  title,
-  nav,
-  notice,
-  footer,
-  onClose,
-  onKeyDown,
-  bare = false,
-  role = "dialog",
-  describedBy,
-  closeLabel,
-  className,
-  children,
-}: {
+/** What a `Dialog` takes. */
+export type DialogProps = {
   /** The dialog's accessible name ("Settings", "Models"). */
   label: string;
   /** The heading over the content: usually the selected section. */
@@ -66,16 +54,17 @@ export function Dialog({
   /** Extra classes on the sheet, for its size. */
   className?: string;
   children: ReactNode;
-}) {
-  // Kept in refs so the window listener is added once and always calls the latest handlers.
-  const close = useRef(onClose);
-  const keys = useRef(onKeyDown);
-  close.current = onClose;
-  keys.current = onKeyDown;
-  const panel = useRef<HTMLDivElement>(null);
-  // Read while rendering, before anything in the dialog (an autofocused field) takes focus.
-  const [opener] = useState(() => (typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null));
+};
 
+/**
+ * Esc closes the topmost dialog, after the dialog's own keys have had the event (and may have
+ * prevented it). The listener is added once and always calls the latest handlers.
+ */
+function useDialogKeys(panel: RefObject<HTMLDivElement | null>, onKeyDown: ((event: KeyboardEvent) => void) | undefined, leave: () => void): void {
+  const close = useRef(leave);
+  const keys = useRef(onKeyDown);
+  close.current = leave;
+  keys.current = onKeyDown;
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       keys.current?.(event);
@@ -87,39 +76,67 @@ export function Dialog({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [panel]);
+}
 
-  // Focus moves in, and back to the opener when the dialog goes (unless that is gone too).
+/** Focus moves into the dialog, and back to what had it when the dialog goes (unless that is gone too). */
+function useFocusReturn(panel: RefObject<HTMLDivElement | null>): void {
+  // Read while rendering, before anything in the dialog (an autofocused field) takes focus.
+  const [opener] = useState(() => (typeof document !== "undefined" && document.activeElement instanceof HTMLElement ? document.activeElement : null));
   useEffect(() => {
     const root = panel.current;
     if (root && !root.contains(document.activeElement)) (focusable(root)[0] ?? root).focus();
     return () => {
       if (opener?.isConnected) opener.focus();
     };
-  }, [opener]);
+  }, [opener, panel]);
+}
 
-  const trapTab = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    const root = event.currentTarget;
-    // A popover rendered into the body (a Select's list) is not inside; it handles its own Tab.
-    if (event.key !== "Tab" || !root.contains(event.target as Node)) return;
-    const reachable = focusable(root);
-    if (reachable.length === 0) {
-      event.preventDefault();
-      return;
-    }
-    const first = reachable[0];
-    const last = reachable[reachable.length - 1];
-    if (event.shiftKey && (document.activeElement === first || document.activeElement === root)) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
+/** Keeps Tab inside the dialog: from its last control to its first, and back. */
+function trapTab(event: ReactKeyboardEvent<HTMLDivElement>): void {
+  const root = event.currentTarget;
+  // A popover rendered into the body (a Select's list) is not inside; it handles its own Tab.
+  if (event.key !== "Tab" || !root.contains(event.target as Node)) return;
+  const reachable = focusable(root);
+  if (reachable.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = reachable[0];
+  const last = reachable[reachable.length - 1];
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === root)) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+export function Dialog({
+  label,
+  title,
+  nav,
+  notice,
+  footer,
+  onClose,
+  onKeyDown,
+  bare = false,
+  role = "dialog",
+  describedBy,
+  closeLabel,
+  className,
+  children,
+}: DialogProps) {
+  // Esc, the close button and a click on the scrim leave through a view transition, so the dialog
+  // fades out without staying mounted (motion.ts).
+  const leave = () => viewTransition(onClose);
+  const panel = useRef<HTMLDivElement>(null);
+  useDialogKeys(panel, onKeyDown, leave);
+  useFocusReturn(panel);
 
   const sheet = (
-    <div className="settings-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <div className="settings-backdrop" onMouseDown={(event) => event.target === event.currentTarget && leave()}>
       <div
         ref={panel}
         className={`settings-window${nav && !bare ? "" : " no-nav"}${bare ? " bare" : ""}${className ? ` ${className}` : ""}`}
@@ -133,7 +150,7 @@ export function Dialog({
         {bare ? (
           <>
             {children}
-            <IconButton className="dialog-close-corner" icon={X} label={closeLabel ?? `Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={onClose} />
+            <IconButton className="dialog-close-corner" icon={X} label={closeLabel ?? `Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={leave} />
           </>
         ) : (
           <>
@@ -141,7 +158,7 @@ export function Dialog({
         <section className="settings-content">
           <header className="settings-content-header">
             <h2>{title}</h2>
-            <IconButton icon={X} label={closeLabel ?? `Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={onClose} />
+            <IconButton icon={X} label={closeLabel ?? `Close ${label.toLowerCase()}`} tooltip="Close (Esc)" onClick={leave} />
           </header>
           {notice}
           <div className="settings-rows dialog-body">{children}</div>
@@ -199,7 +216,7 @@ export function DialogNavItem({
     <button
       type="button"
       className={`settings-nav-item${active ? " active" : ""}${dimmed ? " dimmed" : ""}${badges ? " has-badges" : ""}`}
-      onClick={onClick}
+      onClick={() => viewTransition(onClick)}
       aria-current={active ? "page" : undefined}
     >
       <Icon aria-hidden="true" />

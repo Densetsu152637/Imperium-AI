@@ -5,7 +5,9 @@ use crate::Usage;
 /// Prices in US dollars per million tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct Pricing {
+    /// Price of a million prompt tokens, in US dollars.
     pub input_usd_per_mtok: f64,
+    /// Price of a million completion tokens, in US dollars.
     pub output_usd_per_mtok: f64,
     /// Price of prompt tokens served from the provider's cache; defaults to the input price.
     #[serde(default)]
@@ -13,6 +15,7 @@ pub struct Pricing {
 }
 
 impl Pricing {
+    /// What `usage` costs at these prices, in US dollars.
     pub fn cost_usd(&self, usage: &Usage) -> f64 {
         let cached = usage.cached_tokens.min(usage.prompt_tokens);
         let uncached = usage.prompt_tokens - cached;

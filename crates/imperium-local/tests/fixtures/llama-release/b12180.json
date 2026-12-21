@@ -1,0 +1,158 @@
+{
+ "tag_name": "b12180",
+ "name": "b12180",
+ "prerelease": true,
+ "published_at": "2026-11-06T23:18:52Z",
+ "assets": [
+  {
+   "name": "cudart-llama-b12180-bin-ubuntu-cuda-12.8-x64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718907139",
+   "size": 594374006,
+   "digest": "sha256:44a4ebc4606af9e49c4578354cc2923a6ca4159fca1abf1499971c7116c9ff38"
+  },
+  {
+   "name": "cudart-llama-b12180-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718908656",
+   "size": 559874468,
+   "digest": "sha256:6e5e25be5cc86b121e897a9fd1337f6fa5bde98251a7fa5c9b37023614648612"
+  },
+  {
+   "name": "cudart-llama-b12180-bin-ubuntu-cuda-13.5-x64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718909839",
+   "size": 444079154,
+   "digest": "sha256:0819f684e1a07cc6c051c6537167a4f6ff699e3713f51628c2ab996f91eb2b2f"
+  },
+  {
+   "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718910657",
+   "size": 391443627,
+   "digest": "sha256:8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+  },
+  {
+   "name": "cudart-llama-bin-win-cuda-13.5-arm64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718911260",
+   "size": 278821062,
+   "digest": "sha256:f89e7b2457f627d052dd99f42205ddfd01964454809754cdc649cffc74320dca"
+  },
+  {
+   "name": "cudart-llama-bin-win-cuda-13.5-x64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718911972",
+   "size": 426314199,
+   "digest": "sha256:c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba"
+  },
+  {
+   "name": "llama-b12180-bin-macos-arm64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718912981",
+   "size": 16698833,
+   "digest": "sha256:0883467d96aa2ec28b3992e06796de66623b037f4b5722da52c39ca53941ed5c"
+  },
+  {
+   "name": "llama-b12180-bin-macos-x64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718913033",
+   "size": 12437328,
+   "digest": "sha256:c87e617d394892f3eb40acda8f3884628a1958f6dc84b959e4ad1bc6adf19fb4"
+  },
+  {
+   "name": "llama-b12180-bin-ubuntu-arm64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718913156",
+   "size": 18732092,
+   "digest": "sha256:9f2823ee27ac1626bdfdecc45f28a25aedde14f78a9b6f0692f5c020b82a83d3"
+  },
+  {
+   "name": "llama-b12180-bin-ubuntu-cuda-12.8-x64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718913229",
+   "size": 188175328,
+   "digest": "sha256:ff71cbc205f6652a5c424ccf0286260fbe63c6c7b7cd877f18e24ec16327e7f8"
+  },
+  {
+   "name": "llama-b12180-bin-ubuntu-cuda-13.5-arm64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718913751",
+   "size": 164892245,
+   "digest": "sha256:91112b8f91f65522b044b0c43084ee4a0683b0a637cfd4312637c974c3cabf45"
+  },
+  {
+   "name": "llama-b12180-bin-ubuntu-cuda-13.5-x64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718914111",
+   "size": 169729185,
+   "digest": "sha256:632bc856eacb06994dec7dca65b6bd9d3944b434bd9398f9bc00300205104c55"
+  },
+  {
+   "name": "llama-b12180-bin-ubuntu-rocm-10.0-x64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718914673",
+   "size": 255526751,
+   "digest": "sha256:955f13c7800d9ab64109952c970da4ddfacbe911476fe3e7fc822dd4dce925a4"
+  },
+  {
+   "name": "llama-b12180-bin-ubuntu-vulkan-arm64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718916044",
+   "size": 29181978,
+   "digest": "sha256:b7573264e436b062a25938dd96599b827b2d187f94fd9a462a65295204555b80"
+  },
+  {
+   "name": "llama-b12180-bin-ubuntu-vulkan-x64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718916143",
+   "size": 35869599,
+   "digest": "sha256:8bd7cf590b657bee136e53332b9b832a0a93e59434dbbc22f62ac6dea385172e"
+  },
+  {
+   "name": "llama-b12180-bin-ubuntu-x64.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718916294",
+   "size": 23058665,
+   "digest": "sha256:a365e231e1348930f4c770c35d2108f26a0efa08fc77a49f5b11282afd2c0640"
+  },
+  {
+   "name": "llama-b12180-bin-win-cpu-arm64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718916473",
+   "size": 13226181,
+   "digest": "sha256:4485561323c149a44ce9753c49db93ead5ecbfdf097810219da8960f40cd869f"
+  },
+  {
+   "name": "llama-b12180-bin-win-cpu-x64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718916564",
+   "size": 24749382,
+   "digest": "sha256:b272cddf0e9c0692df0587b6f4cb8de4296e2d136b1b5b095ac0fe9807deeb20"
+  },
+  {
+   "name": "llama-b12180-bin-win-cuda-12.4-x64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718916762",
+   "size": 288727362,
+   "digest": "sha256:3c5308a2c2fe8388e20d51565a98dbc92c45037a39112f73e53571a29ea7fcae"
+  },
+  {
+   "name": "llama-b12180-bin-win-cuda-13.5-arm64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718917545",
+   "size": 158400753,
+   "digest": "sha256:86953cf12dd867676b387f2d319a2bfff918065163a5e48bda3a463c64f47d76"
+  },
+  {
+   "name": "llama-b12180-bin-win-cuda-13.5-x64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718917922",
+   "size": 170769166,
+   "digest": "sha256:acee6cea12c2c41011f877620777771fd5b44a49eb09c76b82f5520c9e8acfd1"
+  },
+  {
+   "name": "llama-b12180-bin-win-rocm-10.0-x64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718918744",
+   "size": 267324756,
+   "digest": "sha256:94fe926d8759b60a53fd5d5ef30fd22606609e31a47caf00bd024b219493541b"
+  },
+  {
+   "name": "llama-b12180-bin-win-vulkan-arm64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718919579",
+   "size": 25760332,
+   "digest": "sha256:587ac0369732f7518c524ae606e6cf48b0ddf3a5721c33402f9c78f93cfcdde7"
+  },
+  {
+   "name": "llama-b12180-bin-win-vulkan-x64.zip",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718919666",
+   "size": 37709774,
+   "digest": "sha256:7f22ed7e2dcd241c200844270d0c05d312fcd13971057e50fd7b0d3f279dcfd6"
+  },
+  {
+   "name": "llama-b12180-ui.tar.gz",
+   "url": "https://api.github.com/repos/ggml-org/llama.cpp/releases/assets/718919776",
+   "size": 3249996,
+   "digest": "sha256:7ac8b02c33f812bf8ad9b08c101ee487654e3c71de90386a45511d10837b72fb"
+  }
+ ]
+}

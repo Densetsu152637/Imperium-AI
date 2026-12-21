@@ -427,12 +427,41 @@ fn read_layers(
     }
     let env: Vec<(String, String)> = env.into_iter().collect();
     let spawned = env.iter().any(|(name, _)| name == SPAWNED_MARK);
-    let mut variables = Layer::from_env(env);
+    let mut variables = without_escalation_variables(Layer::from_env(env), warnings);
     if spawned {
         variables = without_user_only_variables(variables, warnings);
     }
     layers.extend(narrow_limits(&layers, variables, warnings));
     Ok(layers)
+}
+
+/// The `IMPERIUM_*` layers without the `escalation.*` keys, each one named in `warnings`: an
+/// environment variable cannot bind escalation, whoever started the process (a variable is
+/// inherited by anything the daemon starts, so it is not the user's own word).
+fn without_escalation_variables(variables: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
+    variables
+        .into_iter()
+        .filter(|layer| {
+            let Source::Environment(name) = &layer.source else {
+                return true;
+            };
+            let key = name
+                .strip_prefix(ENV_PREFIX)
+                .unwrap_or(name)
+                .split(ENV_SEPARATOR)
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .join(".");
+            if key != "escalation" && !key.starts_with("escalation.") {
+                return true;
+            }
+            warnings.push(format!(
+                "environment variable {name}: ignored {key}: escalation is bound only from your \
+                 own config.toml, never from the environment"
+            ));
+            false
+        })
+        .collect()
 }
 
 /// What every command the daemon starts for an agent carries in its environment (as
@@ -597,6 +626,11 @@ pub(crate) const USER_ONLY_SETTINGS: &[&str] = &[
     "secrets.directory",
     "github.token_source",
     "daemon.socket_dir",
+    // The escalation binding (a takeover of a task that keeps being rejected): only the user's own
+    // config.toml binds it, and not the environment either (`without_escalation_variables`).
+    "escalation.profile",
+    "escalation.kinds",
+    "escalation.threshold",
     // The whole table, so a key added to it later is covered too.
     "remote.tls",
 ];
@@ -746,6 +780,88 @@ mod tests {
         assert!(section.value.is_table());
         assert_eq!(section.source, None);
         assert!(config.explain("daemon.missing").is_none());
+    }
+
+    /// Escalation is bound only from the user's own `config.toml`: the app settings file, an
+    /// environment variable (the user's own shell included) and a project's files cannot bind it,
+    /// and each says so. Nothing is bound by default.
+    #[test]
+    fn escalation_is_bound_only_from_the_users_own_config_file() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let unbound = load(&paths, None, []).unwrap();
+        let settings = unbound.settings().unwrap();
+        assert!(!settings.escalation.bound());
+        assert_eq!(settings.escalation.kinds, ["critic_rejected"]);
+        assert_eq!(settings.escalation.threshold, 2);
+
+        let bound_elsewhere = "[escalation]
+profile = 'consul'
+kinds = ['tool_failed']
+threshold = 3
+";
+        std::fs::write(paths.app_models_file(), bound_elsewhere).unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(project.join(".imperium")).unwrap();
+        std::fs::write(
+            project.join(".imperium").join("config.toml"),
+            bound_elsewhere,
+        )
+        .unwrap();
+        let variables = [
+            ("IMPERIUM_ESCALATION__PROFILE", "'consul'"),
+            ("IMPERIUM_ESCALATION__THRESHOLD", "3"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        for vars in [variables.to_vec(), Vec::new()] {
+            let config = load(&paths, Some(&project), vars).unwrap();
+            assert!(!config.settings().unwrap().escalation.bound());
+            assert!(config.explain("escalation.profile").is_none());
+        }
+        let config = load(&paths, Some(&project), variables.clone()).unwrap();
+        let warnings = config.warnings().join(
+            "
+",
+        );
+        assert!(warnings.contains("models.toml") || warnings.contains("escalation.profile"));
+        assert!(
+            warnings.contains("IMPERIUM_ESCALATION__PROFILE"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("is not merged"), "{warnings}");
+        // An agent's process (the spawn mark) gets the same.
+        let mut marked = variables.to_vec();
+        marked.push(("IMPERIUM_SPAWNED_BY_DAEMON".into(), "1".into()));
+        let config = load(&paths, None, marked).unwrap();
+        assert!(!config.settings().unwrap().escalation.bound());
+
+        // The user's own file binds it.
+        std::fs::write(paths.user_config_file(), bound_elsewhere).unwrap();
+        let config = load(&paths, None, variables).unwrap();
+        let escalation = config.settings().unwrap().escalation;
+        assert_eq!(escalation.profile, "consul");
+        assert_eq!(escalation.kinds, ["tool_failed"]);
+        assert_eq!(escalation.threshold, 3);
+        // A kind that does not exist, or a threshold out of range, is refused.
+        for bad in [
+            "[escalation]
+kinds = ['everything']
+",
+            "[escalation]
+threshold = 0
+",
+            "[escalation]
+threshold = 11
+",
+            "[escalation]
+profile = 'consul'
+kinds = []
+",
+        ] {
+            std::fs::write(paths.user_config_file(), bad).unwrap();
+            assert!(load(&paths, None, []).unwrap().settings().is_err(), "{bad}");
+        }
     }
 
     /// A local model's own setting is explained by its key, the id quoted or not; the pilot's

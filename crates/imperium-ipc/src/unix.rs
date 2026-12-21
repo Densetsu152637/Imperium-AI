@@ -255,6 +255,12 @@ fn remove_stale(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether `error` from [`connect`] means the socket was busy: never on Unix, where a socket's
+/// backlog queues each client instead (kept so callers need no platform branch).
+pub fn is_busy(_error: &io::Error) -> bool {
+    false
+}
+
 /// Connects to a daemon's socket. `_expected_pid` is only used on Windows, where a named pipe
 /// could be created by another user; a Unix socket sits in a folder only this user can enter.
 pub async fn connect(address: &str, _expected_pid: Option<u32>) -> io::Result<Stream> {

@@ -8,13 +8,12 @@ use std::time::Instant;
 
 use imperium_api::{ChatMessage, ToolCall, ToolSpec, Usage};
 use imperium_api::{
-    Effort, Load, LocalRequest, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest,
-    ToolContext, ToolEvent, ToolGroup, ToolProvider, parse_arguments as parse,
-    truncate_chars as truncate,
+    Effort, Load, Priority, Sampler, SamplingFuture, SamplingReply, SamplingRequest, ToolContext,
+    ToolEvent, ToolGroup, ToolProvider, parse_arguments as parse, truncate_chars as truncate,
 };
 use imperium_api::{PermissionMode, PermissionRule, RuleAction};
 use imperium_config::{Location, Tier};
-use imperium_models::{ChatClient, ChatRequest, Endpoint, StreamDelta};
+use imperium_models::{ChatClient, ChatRequest, StreamDelta};
 use imperium_policy::permissions::{CallKind, Decision, Judgement, Refusal, Target, suggest};
 use imperium_policy::{SHELL_TOOLS, ToolSource};
 use imperium_protocol::patterns;
@@ -52,6 +51,7 @@ mod fork;
 mod memory;
 mod parallel;
 mod prompts;
+mod rejections;
 mod result;
 mod sampling;
 mod scoping;
@@ -60,6 +60,7 @@ mod specs;
 mod tools;
 mod turn;
 
+use crate::runtime::{DEFAULT_WINDOW_TOKENS, currency_of, millis, token_usage};
 pub(crate) use auto::AutoGuard;
 use auto::{AutoGate, builtin_input, provider_input};
 use catalog::*;
@@ -67,7 +68,7 @@ pub(crate) use catalog::{CALL_TOOL, TOOL_SEARCH, effective_call, first_sentence}
 #[cfg(test)]
 pub(crate) use catalog::{test_call, test_proxied};
 use delegation::*;
-pub(crate) use delegation::{cancel_subagent, resume_subagent};
+pub(crate) use delegation::{cancel_subagent, resume_subagent, resume_subagent_as};
 pub(crate) use fork::run_fork;
 use memory::*;
 use prompts::*;
@@ -79,7 +80,6 @@ pub(crate) use specs::{
 };
 pub(crate) use tools::shown;
 use tools::*;
-pub(crate) use turn::effective_window;
 use turn::*;
 
 use crate::agents::{AgentKind, Frozen, FrozenTool, NamedAgent, task_number};
@@ -95,7 +95,7 @@ use crate::queue::{Inbox, QueueError, steering_text};
 use crate::session::{SessionMemory, Shared, lock};
 use crate::spill;
 use crate::{ResolvedModel, TaskRequest, escalate, route, route_noted};
-use imperium_api::{LocalLease, LocalModels, LocalPresence};
+use imperium_api::{LocalModels, LocalPresence};
 
 /// Longest tool output or report shown in events (the model receives the full text).
 const EVENT_OUTPUT_CHARS: usize = 2_000;
@@ -113,8 +113,6 @@ const MAX_CHUNKS: usize = 64;
 const MAX_CHUNK_AGENTS: usize = 256;
 /// Share of a chunk model's window, in percent, that one chunk may take.
 const CHUNK_WINDOW_PERCENT: u64 = 60;
-/// The window assumed when none is known, in tokens.
-const DEFAULT_WINDOW_TOKENS: u64 = 32_768;
 /// How long `ask_user` waits for an answer before taking the recommendations.
 const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// Most options a `request_clarification` shows.
@@ -126,8 +124,6 @@ const MAX_AMBIGUITY_HINTS: usize = 2;
 const MAX_REWRITE_TOKENS: u32 = 2_000;
 const MAX_REWRITE_SECONDS: u64 = 120;
 const MAX_REWRITE_HISTORY_CHARS: usize = 20_000;
-/// How often a call waiting for a local model looks at why it waits.
-const WAIT_REASON_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 /// What a turn produced, for a parent awaiting a subagent.
 pub(crate) struct TurnOutcome {
     pub text: String,
@@ -135,6 +131,10 @@ pub(crate) struct TurnOutcome {
     /// The turn stopped early because the user steered the root agent; `text` says how far
     /// it got.
     pub paused: bool,
+    /// The turn stopped before the task was done, with its conversation intact and the model
+    /// at no fault: a step cap (`agents.max_steps`, when the user set one) or the loop guard.
+    /// The agent is continued, never replaced by a fresh one.
+    pub unfinished: bool,
     pub usage: Usage,
     pub cost_usd: Option<f64>,
 }
@@ -145,6 +145,12 @@ pub(crate) struct TaskReport {
     /// Paused for a steering message to the root: `report` is its progress so far.
     paused: bool,
     report: String,
+    /// It stopped before it was done and can be continued with `resume_agent`
+    /// ([`TurnOutcome::unfinished`]); `ok` is false.
+    unfinished: bool,
+    /// What it did so far (its tool calls and latest words), so a fresh agent started after a
+    /// hard failure does not begin from nothing. Empty when nothing ran.
+    transcript: String,
     /// It failed because the Imperium Cloud balance or a cap is used up (`402`): a budget stop,
     /// never a reason to retry the task on another, stronger paid route.
     budget_stopped: bool,
@@ -157,15 +163,27 @@ impl TaskReport {
             "paused"
         } else if self.ok {
             "finished"
+        } else if self.unfinished {
+            "unfinished"
         } else {
             "failed"
         };
-        format!(
+        let mut text = format!(
             "## {} ({}, {state})\n{}",
             self.task_id,
             self.model,
             clip(&self.report, cap)
-        )
+        );
+        if self.unfinished {
+            text.push_str(&format!(
+                "\n\n{id} stopped before it finished; nothing is lost: its conversation is kept. \
+                 Continue it with resume_agent (agent_id {id}, a follow-up saying what to do \
+                 next). Do not spawn_agent the same task again: a new agent starts from nothing \
+                 and repeats its work.",
+                id = self.task_id
+            ));
+        }
+        text
     }
 }
 
@@ -198,6 +216,13 @@ pub(crate) struct Agent {
     role: String,
     /// Required references from the latest manifest that are not loaded yet.
     unloaded: Mutex<Vec<String>>,
+    /// References this agent loaded with `context_load`. A later turn's manifest asks again only
+    /// for the ones not in here: a compaction keeps what was loaded verbatim (`compact::
+    /// pinned_context`), so what the agent has read stays read for the agent's life.
+    loaded: Mutex<HashSet<String>>,
+    /// Required references a Ratio turn placed in its message, counted as loaded once the
+    /// harness has appended that message (RATIO-CTX-GATE).
+    inline_pending: Mutex<Vec<String>>,
     /// The latest local call's exact prompt plus completion tokens, and the number of messages
     /// (its reply included) they cover; the next call's prompt estimate starts from it.
     last_call: Option<(u64, usize)>,
@@ -576,6 +601,8 @@ impl Agent {
             pause: None,
             role: "leaf".into(),
             unloaded: Mutex::new(Vec::new()),
+            loaded: Mutex::new(HashSet::new()),
+            inline_pending: Mutex::new(Vec::new()),
             last_call: None,
             last_reported: None,
             single_call: false,
@@ -874,7 +901,7 @@ impl Agent {
     }
     /// The local runtime, when this agent's model runs on it.
     fn local_models(&self) -> Option<&dyn LocalModels> {
-        self.shared.local.as_deref().filter(|_| self.model.local)
+        self.shared.runtime.local_for(&self.model)
     }
     /// Runs a tool call an outside caller sent through the MCP bridge (`imperium mcp-serve
     /// --tools`), between turns. It is dispatched exactly like a call the model makes: every
@@ -929,40 +956,43 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn a_streamed_window_is_shown_and_recorded() {
-        let (shown, recorded) =
-            generation_speed(40, Duration::from_secs(5), Some(Duration::from_secs(2)));
-        assert_eq!(shown, Some(20.0));
-        assert_eq!(recorded, Some(Duration::from_secs(2)));
-    }
-
-    #[test]
-    fn a_short_reply_is_shown_over_the_whole_call_but_not_recorded() {
-        let (shown, recorded) =
-            generation_speed(2, Duration::from_secs(10), Some(Duration::from_millis(50)));
-        assert_eq!(shown, Some(0.2));
-        assert_eq!(recorded, None);
-        let (shown, recorded) = generation_speed(30, Duration::from_secs(3), None);
-        assert_eq!(shown, Some(10.0));
-        assert_eq!(recorded, None);
-    }
-
-    #[test]
-    fn the_window_falls_back_to_the_reported_one_then_to_the_default() {
-        assert_eq!(effective_window(Some(8_000), false, Some(4_096)), 8_000);
-        assert_eq!(effective_window(Some(8_000), true, Some(4_096)), 4_096);
-        assert_eq!(effective_window(None, false, Some(16_384)), 16_384);
-        assert_eq!(effective_window(None, false, None), DEFAULT_WINDOW_TOKENS);
-        assert_eq!(effective_window(Some(8_000), true, None), 8_000);
-    }
 
     #[test]
     fn clipped_reports_say_so() {
         assert_eq!(clip("short", 10), "short");
         assert!(clip(&"x".repeat(50), 10).ends_with("truncated to fit the merge window]"));
+    }
+
+    #[test]
+    fn an_unfinished_report_tells_the_parent_to_resume_not_respawn() {
+        let report = |ok, unfinished| TaskReport {
+            task_id: "t4".into(),
+            model: "m".into(),
+            ok,
+            paused: false,
+            report: "stopped after 3 model calls".into(),
+            unfinished,
+            transcript: String::new(),
+            budget_stopped: false,
+        };
+        let text = report(false, true).render(1000);
+        assert!(text.contains("(m, unfinished)"), "{text}");
+        assert!(text.contains("resume_agent"), "{text}");
+        assert!(
+            text.contains("Do not spawn_agent the same task again"),
+            "{text}"
+        );
+        assert!(!needs_escalation_unless_unfinished(&report(false, true)));
+        let failed = report(false, false).render(1000);
+        assert!(
+            failed.contains("failed") && !failed.contains("resume_agent"),
+            "{failed}"
+        );
+    }
+
+    /// An unfinished report is continued by the engine, never sent to a fresh agent.
+    fn needs_escalation_unless_unfinished(report: &TaskReport) -> bool {
+        !report.unfinished && needs_escalation(report)
     }
 
     #[test]
@@ -973,6 +1003,8 @@ mod tests {
             ok,
             paused,
             report: text.into(),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
         assert!(needs_escalation(&report(false, false, "it broke")));

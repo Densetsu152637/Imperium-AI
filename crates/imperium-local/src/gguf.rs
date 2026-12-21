@@ -39,6 +39,10 @@ pub struct GgufInfo {
     pub rope_dimension_count: Option<u64>,
     /// The architecture has state-space (`ssm.*`) layers beside attention: a hybrid model.
     pub ssm: bool,
+    /// `full_attention_interval`: in a hybrid model with linear-attention or state-space layers
+    /// (Qwen3-Next, Qwen3.5), every n-th layer is full attention and holds a KV cache that
+    /// grows with the context; the others keep a small fixed state.
+    pub full_attention_interval: Option<u64>,
     /// Bytes of mixture-of-experts expert tensors (`blk.<n>.ffn_*_exps.*`) per layer, indexed
     /// by layer, in this file's tensor table; empty for a dense model, or when the table was
     /// not read (it ends early, or a tensor type is unknown). A split model's parts each list
@@ -86,8 +90,19 @@ pub struct About {
 }
 
 impl GgufInfo {
+    /// The layers that hold a KV cache growing with the context: every layer, or only every
+    /// `full_attention_interval`-th one in a hybrid model whose other layers are linear
+    /// attention. `None` when the header gives no layer count.
+    pub fn kv_layers(&self) -> Option<u64> {
+        let layers = self.block_count?;
+        Some(match self.full_attention_interval {
+            Some(interval) if interval > 0 => layers / interval,
+            _ => layers,
+        })
+    }
+
     /// Bytes of KV cache per token of context at the given cache element size, when the
-    /// header has what it takes: layers × KV heads × (key + value head size) × element bytes.
+    /// header has what it takes: KV layers × KV heads × (key + value head size) × element bytes.
     pub fn kv_bytes_per_token(&self, cache_element_bytes: f64) -> Option<u64> {
         self.kv_bytes_per_token_kv(cache_element_bytes, cache_element_bytes)
     }
@@ -95,7 +110,7 @@ impl GgufInfo {
     /// Like [`GgufInfo::kv_bytes_per_token`], with separate element sizes for the key and the
     /// value cache.
     pub fn kv_bytes_per_token_kv(&self, key_bytes: f64, value_bytes: f64) -> Option<u64> {
-        let layers = self.block_count?;
+        let layers = self.kv_layers()?;
         let heads = self.head_count?;
         let kv_heads = self.head_count_kv.unwrap_or(heads);
         let head_dim = self.embedding_length? / heads.max(1);
@@ -256,6 +271,7 @@ pub fn read(reader: &mut (impl Read + Seek)) -> Result<GgufInfo, GgufError> {
             continue;
         }
         let slot = match field {
+            "full_attention_interval" => &mut info.full_attention_interval,
             "attention.sliding_window" => &mut info.sliding_window,
             "attention.sliding_window_pattern" => &mut info.sliding_window_period,
             "attention.kv_lora_rank" => &mut info.kv_lora_rank,
@@ -809,6 +825,40 @@ mod tests {
         let info = read(&mut Cursor::new(period)).unwrap();
         assert_eq!(info.sliding_window_period, Some(4));
         assert!(!info.ssm);
+    }
+
+    #[test]
+    fn a_hybrid_model_counts_only_its_full_attention_layers() {
+        // Qwen3.5-9B: 32 layers, every 4th full attention, 4 KV heads of 256 + 256.
+        let hybrid = header(&[
+            ("general.architecture", V::Str("qwen35")),
+            ("qwen35.block_count", V::U32(32)),
+            ("qwen35.embedding_length", V::U32(4096)),
+            ("qwen35.attention.head_count", V::U32(16)),
+            ("qwen35.attention.head_count_kv", V::U32(4)),
+            ("qwen35.attention.key_length", V::U32(256)),
+            ("qwen35.attention.value_length", V::U32(256)),
+            ("qwen35.full_attention_interval", V::U32(4)),
+            ("qwen35.ssm.state_size", V::U32(128)),
+        ]);
+        let info = read(&mut Cursor::new(hybrid)).unwrap();
+        assert_eq!(info.full_attention_interval, Some(4));
+        assert_eq!(info.kv_layers(), Some(8));
+        // 8 layers x 4 heads x 512 x 2 bytes, not the 32 layers of a dense model.
+        assert_eq!(info.kv_bytes_per_token(2.0), Some(8 * 4 * 512 * 2));
+        let mut dense = info.clone();
+        dense.full_attention_interval = None;
+        assert_eq!(dense.kv_bytes_per_token(2.0), Some(32 * 4 * 512 * 2));
+    }
+
+    #[test]
+    fn the_cache_type_scales_the_estimate() {
+        let info = read(&mut Cursor::new(llama("Test 8B"))).unwrap();
+        let f16 = info.kv_bytes_per_token(2.0).unwrap();
+        let q8 = info.kv_bytes_per_token(1.0).unwrap();
+        assert_eq!(f16, 2 * q8);
+        // Separate key and value types add up.
+        assert_eq!(info.kv_bytes_per_token_kv(2.0, 1.0), Some(f16 / 2 * 3 / 2));
     }
 
     #[test]

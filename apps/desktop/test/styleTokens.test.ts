@@ -8,11 +8,14 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { tokenFiles } from "./tokensSource.ts";
 
 const srcDir = fileURLToPath(new URL("../src", import.meta.url));
 // The shared package holds the tokens and the command palette's rules: the guards cover it too.
 const uiSrcDir = fileURLToPath(new URL("../../../packages/ui/src", import.meta.url));
-const tokensFile = join(uiSrcDir, "styles", "tokens.css");
+/** The token files: tokens.css and the parts it imports (styles/tokens/). Only they may spell values out. */
+const TOKEN_FILES = new Set(tokenFiles());
+const isTokenFile = (file: string): boolean => TOKEN_FILES.has(file);
 
 function files(dir: string, ext: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
@@ -94,7 +97,7 @@ test("the counter reads colours, sizes, weights, radii, shadows, durations and z
 const ZERO = Object.fromEntries(CATEGORIES.map((category) => [category, 0])) as Counts;
 
 test("every stylesheet except tokens.css reads its colours, sizes, weights, radii, shadows, durations and layers from tokens", () => {
-  const sheets = all(".css").filter((file) => file !== tokensFile);
+  const sheets = all(".css").filter((file) => !isTokenFile(file));
   assert.ok(sheets.length > 1, "no stylesheets found");
   const problems: string[] = [];
   for (const file of sheets) {
@@ -108,7 +111,7 @@ test("every stylesheet except tokens.css reads its colours, sizes, weights, radi
 
 test("custom properties are set on the root only in tokens.css", () => {
   const problems: string[] = [];
-  for (const file of all(".css").filter((file) => file !== tokensFile)) {
+  for (const file of all(".css").filter((file) => !isTokenFile(file))) {
     const css = readFileSync(file, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
     for (const rule of css.matchAll(/(?:^|[}\s{])((?::root|html)[^{,]*(?:,[^{]*)?)\{([^{}]*)\}/g)) {
       const names = [...rule[2].matchAll(/(--[\w-]+)\s*:/g)].map((match) => match[1]);
@@ -137,7 +140,7 @@ test("the old graphite background is nowhere, and the old cyan only as the cyan 
     if (text.includes("#0b0c0e") || text.includes("0x0b, 0x0c, 0x0e")) problems.push(`${rel(file)}: the old background`);
     const cyan = text.split("#1fb2c8").length - 1;
     // Cyan stays a choice: its fill in the token file, and its swatch in the accent table.
-    const allowed = file === tokensFile || file === join(srcDir, "settings", "settings.ts") ? 1 : 0;
+    const allowed = isTokenFile(file) || file === join(srcDir, "settings", "settings.ts") ? 1 : 0;
     if (cyan > allowed) problems.push(`${rel(file)}: ${cyan} use(s) of the old cyan, ${allowed} allowed`);
   }
   assert.deepEqual(problems, []);
@@ -148,7 +151,7 @@ test("the old graphite background is nowhere, and the old cyan only as the cyan 
 // ---- custom properties that are read must be defined ---------------------------------------------
 
 /** Set from TypeScript, not CSS: the style attribute of a row (`--branch-depth`, `--swatch`), a meter's fill (`--meter-fill`, `Meter`) and the root element (`--font-prose`). */
-const SET_FROM_TSX = ["--branch-depth", "--swatch", "--meter-fill", "--font-prose"];
+const SET_FROM_TSX = ["--branch-depth", "--swatch", "--swatch-fill", "--slider-safe", "--meter-fill", "--font-prose"];
 /** Read but never defined, with a fallback that is not a token: it resolves to transparent today. The stage that defines it removes the entry. */
 const KNOWN_UNDEFINED: string[] = [];
 

@@ -325,11 +325,31 @@ fn supervise(args: impl IntoIterator<Item = OsString>) -> Result<i32, Failure> {
     set_child_subreaper(Some(me))
         .map_err(|error| failure(EXIT_SETUP, format!("could not become a subreaper: {error}")))?;
 
-    // Signals: caught and discarded, never `SIG_IGN`. An ignored disposition is inherited across
-    // `exec`, and a shell that starts with `SIGINT` ignored keeps it ignored for every command,
-    // so Ctrl+C would stop working; a handler resets to the default on `exec`. No signal mask is
-    // changed (a blocked mask is inherited too), which is why there is no `signalfd`. The
-    // handlers are in place before the shell starts, so no `SIGCHLD` is missed.
+    let (end, wake) = catch_signals()?;
+    let hooks = &config.hooks;
+    let pidfd = watch_daemon(&config)?;
+    let child = start_shell(&config)?;
+    let shell = pid_of(i32::try_from(child.id()).unwrap_or(0))
+        .ok_or_else(|| failure(EXIT_SETUP, "the shell has no pid"))?;
+
+    hand_over_terminal(shell, hooks);
+
+    let mut status = None;
+    wait_for_end(&pidfd, &wake, &end, shell, &mut status);
+    kill_all(me, shell, &mut status, hooks);
+    hooks.linger();
+    Ok(status.unwrap_or(128 + 9))
+}
+
+/// Catches the signals the supervisor handles. Returns the flag set by the signals that end the
+/// terminal, and the read end of the pipe that wakes the wait.
+///
+/// Signals: caught and discarded, never `SIG_IGN`. An ignored disposition is inherited across
+/// `exec`, and a shell that starts with `SIGINT` ignored keeps it ignored for every command,
+/// so Ctrl+C would stop working; a handler resets to the default on `exec`. No signal mask is
+/// changed (a blocked mask is inherited too), which is why there is no `signalfd`. The
+/// handlers are in place before the shell starts, so no `SIGCHLD` is missed.
+fn catch_signals() -> Result<(Arc<AtomicBool>, UnixStream), Failure> {
     let discarded = Arc::new(AtomicBool::new(false));
     let end = Arc::new(AtomicBool::new(false));
     let (wake, wake_write) =
@@ -349,13 +369,15 @@ fn supervise(args: impl IntoIterator<Item = OsString>) -> Result<i32, Failure> {
         catch(pipe::register(signal, writer))?;
     }
     catch(pipe::register(SIGCHLD, wake_write))?;
+    Ok((end, wake))
+}
 
-    // The daemon's death: its pidfd turns readable. Opened first, then the start time is read,
-    // so a pid reused before the open shows as a different start time.
-    let hooks = &config.hooks;
+/// The daemon's death: its pidfd turns readable. Opened first, then the start time is read,
+/// so a pid reused before the open shows as a different start time.
+fn watch_daemon(config: &Config) -> Result<OwnedFd, Failure> {
     let daemon_pid = pid_of(i32::try_from(config.daemon_pid).unwrap_or(0))
         .ok_or_else(|| usage("bad daemon pid"))?;
-    let pidfd = match hooks.pidfd_open(daemon_pid) {
+    let pidfd = match config.hooks.pidfd_open(daemon_pid) {
         Ok(fd) => fd,
         Err(Errno::SRCH) => return Err(failure(EXIT_DAEMON_GONE, "the daemon is already gone")),
         Err(error) => {
@@ -377,8 +399,12 @@ fn supervise(args: impl IntoIterator<Item = OsString>) -> Result<i32, Failure> {
             ));
         }
     }
+    Ok(pidfd)
+}
 
-    let child = Command::new(&config.program)
+/// Starts the shell in a process group of its own.
+fn start_shell(config: &Config) -> Result<std::process::Child, Failure> {
+    Command::new(&config.program)
         .args(&config.args)
         .process_group(0)
         .spawn()
@@ -392,17 +418,22 @@ fn supervise(args: impl IntoIterator<Item = OsString>) -> Result<i32, Failure> {
                 code,
                 format!("could not start {:?}: {error}", config.program),
             )
-        })?;
-    let shell = pid_of(i32::try_from(child.id()).unwrap_or(0))
-        .ok_or_else(|| failure(EXIT_SETUP, "the shell has no pid"))?;
+        })
+}
 
-    hand_over_terminal(shell, hooks);
-
-    let mut status = None;
+/// Waits until the daemon dies, a terminating signal arrives, or the shell exits (`status` is
+/// then set).
+fn wait_for_end(
+    pidfd: &OwnedFd,
+    wake: &UnixStream,
+    end: &AtomicBool,
+    shell: Pid,
+    status: &mut Option<i32>,
+) {
     loop {
         let mut fds = [
-            PollFd::new(&pidfd, PollFlags::IN),
-            PollFd::new(&wake, PollFlags::IN),
+            PollFd::new(pidfd, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
         ];
         // A timeout as well as the self-pipe: a wake-up that goes missing then costs 200 ms, not
         // the terminal's end.
@@ -420,16 +451,13 @@ fn supervise(args: impl IntoIterator<Item = OsString>) -> Result<i32, Failure> {
         }
         let daemon_gone = !fds[0].revents().is_empty();
         if !fds[1].revents().is_empty() {
-            drain(&wake);
+            drain(wake);
         }
-        reap(shell, &mut status);
+        reap(shell, status);
         if daemon_gone || end.load(Ordering::SeqCst) || status.is_some() {
             break;
         }
     }
-    kill_all(me, shell, &mut status, hooks);
-    hooks.linger();
-    Ok(status.unwrap_or(128 + 9))
 }
 
 /// Makes the shell's process group the terminal's foreground group, then continues it.

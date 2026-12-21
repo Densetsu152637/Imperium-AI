@@ -75,6 +75,11 @@ pub struct EnvironmentCreateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub worktree_dir: Option<String>,
+    /// Makes a temporary environment (`EnvironmentInfo.temporary`), deleted by the daemon when
+    /// its last session ends. Added in 0.110.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub temporary: Option<bool>,
 }
 
 /// `environments.update`: rename an environment, change its icon, its runtime, or turn its
@@ -134,6 +139,11 @@ pub struct EnvironmentUpdateParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub worktree_dir: Option<String>,
+    /// `false` keeps a temporary environment for good (`EnvironmentInfo.temporary`); `true` is
+    /// refused, so no environment of the user's can be made deletable. Added in 0.110.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub temporary: Option<bool>,
 }
 
 /// `environments.test_runtime`: checks that an environment's runtime can be reached: Docker is

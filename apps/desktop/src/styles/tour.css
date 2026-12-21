@@ -72,7 +72,7 @@
 }
 
 .tour-dot.current {
-  background: var(--accent);
+  background: var(--accent-strong);
   opacity: 1;
 }
 

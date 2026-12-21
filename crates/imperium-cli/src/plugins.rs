@@ -23,7 +23,7 @@ use imperium_protocol::methods::{
     PluginsUpdate, PluginsUpdateParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 /// The longest secret value the daemon takes (64 KiB).
 const MAX_SECRET_BYTES: usize = 64 * 1024;
@@ -1597,7 +1597,7 @@ mod tests {
     fn an_offer_that_starts_with_a_dash_stays_one_word_after_the_double_dash() {
         use clap::Parser;
 
-        use crate::Command;
+        use crate::cli::Command;
 
         let mut result = offers();
         result.marketplaces[0].source = "--remote=x\u{200b}".into();
@@ -1618,7 +1618,7 @@ mod tests {
 
         // The command line parser reads each printed command as one word after `--`, never as
         // an option.
-        let parsed = crate::Cli::try_parse_from([
+        let parsed = crate::cli::Cli::try_parse_from([
             "imperium",
             "plugin",
             "marketplace",
@@ -1643,7 +1643,7 @@ mod tests {
             ("--remote=x", Some("-v"))
         );
         let parsed =
-            crate::Cli::try_parse_from(["imperium", "plugin", "install", "--", "-lint@acme"])
+            crate::cli::Cli::try_parse_from(["imperium", "plugin", "install", "--", "-lint@acme"])
                 .unwrap();
         let Command::Plugin {
             command: PluginCommand::Install { id, .. },
@@ -1676,7 +1676,7 @@ mod tests {
                 walk(sub, found);
             }
         }
-        let root = crate::Cli::command();
+        let root = crate::cli::Cli::command();
         let plugin = root
             .find_subcommand("plugin")
             .expect("the plugin command exists");

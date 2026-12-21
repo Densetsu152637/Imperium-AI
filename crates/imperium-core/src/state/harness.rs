@@ -74,6 +74,7 @@ impl RootProfile {
             skills: Vec::new(),
             namespace: None,
             model: None,
+            tier: None,
             prompt: self.prompt.clone(),
             harness: None,
             harness_settings: BTreeMap::new(),

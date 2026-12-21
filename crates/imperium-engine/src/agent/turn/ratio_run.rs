@@ -1,0 +1,492 @@
+//! A turn run by a Ratio harness: the harness's `@turn` (or a subagent's `@task`) entry makes
+//! the turn's model calls through a host built from this agent's authority.
+
+use std::ops::ControlFlow;
+
+use super::ratio_events::RatioEvents;
+use super::*;
+
+/// What a profile's report says when its loop stopped at the step cap (`agents.max_steps`).
+const STEP_LIMIT_NOTE: &str = "stopped at the step limit";
+
+impl Agent {
+    /// One turn of the session's Ratio harness: the message goes to its `@turn` entry, which
+    /// makes the turn's model calls through a [`crate::ratio::RatioHost`] built from this agent's
+    /// authority now (its model, permission mode, budgets and whether anyone attends). The
+    /// message and the entry's reply join the conversation, so it is saved as a native turn's is.
+    ///
+    /// A subagent's harness (`sub`) runs its `@task` entry with the message as the brief when
+    /// the package has one (its `@turn` entry otherwise), in a session scope narrowed to the
+    /// authority of whoever started it, and can be cancelled while it runs.
+    ///
+    /// The turn's message is built as a native turn's is (RATIO-CTX-GATE): the load manifest,
+    /// recalled memories (`context`) and attached files go before it, and the manifest arms the
+    /// context gate before the harness runs, whether or not its entry appends the turn.
+    pub(super) async fn run_ratio_turn(
+        &mut self,
+        harness: &crate::ratio::Harness,
+        sub: Option<&SubagentRatio>,
+        text: String,
+        attachments: Vec<Attachment>,
+        context: Option<String>,
+    ) -> TurnOutcome {
+        let shown = self.shown.take().unwrap_or_else(|| text.clone());
+        self.note_user_request(&text);
+        let rendered = self.render_attachments(&attachments).await;
+        self.emit(SessionEvent::TurnStarted {
+            text: shown,
+            attachments,
+        });
+        // A harness subagent's cancellation lasts its whole run, so one that came before this
+        // turn (or between its queued turns) stops it here. A turn outside such a run
+        // registers its own for as long as it lasts.
+        let cancel = self
+            .ratio_cancel
+            .clone()
+            .filter(|_| sub.is_some())
+            .unwrap_or_default();
+        let shared = Arc::clone(&self.shared);
+        let _cancel_entry = sub.filter(|_| self.ratio_cancel.is_none()).map(|sub| {
+            crate::ratio::CancelEntry::register(
+                &shared.ratio_cancels,
+                &self.id,
+                cancel.clone(),
+                Arc::clone(&sub.parent),
+            )
+        });
+        if let ControlFlow::Break(outcome) = self
+            .ratio_preflight(harness, sub, &cancel, !rendered.images.is_empty())
+            .await
+        {
+            return outcome;
+        }
+        // Before anything of the harness runs: the gate is armed here, not by its entry, against
+        // the conversation the harness is seeded with, and the required context goes in the
+        // message itself.
+        lock(&self.inline_pending).clear();
+        let history: Vec<String> = self.ratio_history().1.into_iter().map(|m| m.text).collect();
+        let serving = super::run::Serving::Inline { history: &history };
+        let parts = self.turn_parts(&text, context, rendered.text, serving);
+        let preamble = self.preamble(parts);
+        let model = self.model.clone();
+        let index = self
+            .messages
+            .iter()
+            .filter(|m| matches!(m, ChatMessage::User { .. }))
+            .count();
+        // The program's tool calls come back here and run through this agent's own path,
+        // between the harness's steps.
+        let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
+        let (turn_cancel, forward) = turn_token(&cancel);
+        let watch = Arc::new(RatioLoopWatch::new(
+            self.shared.loop_guard,
+            turn_cancel.clone(),
+        ));
+        let mut side = self.ratio_side(
+            harness,
+            sub,
+            &text,
+            &model,
+            &turn_cancel,
+            index,
+            calls,
+            preamble.clone(),
+        );
+        side.safe_points = Some(Arc::clone(&watch) as Arc<dyn crate::ratio::SafePoints>);
+        let (turn, usage) = self
+            .drive_ratio(harness, side, &text, index, &mut jobs, &watch)
+            .await;
+        forward.abort();
+        // A turn the loop guard ended says so, and was not cancelled by anyone.
+        let stopped = watch.stopped();
+        let cancelled = cancel.is_cancelled();
+        self.settle_ratio(
+            harness,
+            sub,
+            preamble.message(text),
+            turn,
+            usage,
+            cancelled,
+            stopped,
+        )
+    }
+
+    /// The checks before a harness turn runs, each ending it as a failed turn: a cancellation
+    /// that came first, a used-up budget. Notes what the harness is not given yet: images, which
+    /// its conversations do not carry (their descriptions and every file's text are given).
+    async fn ratio_preflight(
+        &mut self,
+        harness: &crate::ratio::Harness,
+        sub: Option<&SubagentRatio>,
+        cancel: &::ratio::CancelToken,
+        images: bool,
+    ) -> ControlFlow<TurnOutcome> {
+        if sub.is_some() && cancel.is_cancelled() {
+            self.cancelled = true;
+            return ControlFlow::Break(self.fail_turn(
+                format!("Cancelled before the harness {} ran.", harness.program.name),
+                Usage::default(),
+            ));
+        }
+        if images {
+            self.emit(SessionEvent::Notice {
+                message: "images attached to the message are not given to a Ratio harness yet; \
+                          it read the message's text and the other attached files"
+                    .into(),
+            });
+        }
+        if let Some(message) = self.budget_stop().await {
+            return ControlFlow::Break(self.fail_turn(message, Usage::default()));
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The system prompt and the conversation so far as the harness reads them. What earlier
+    /// turns left carries the labels the conversation holds: a secret an earlier turn read keeps
+    /// the whole conversation from a hosted model.
+    fn ratio_history(&self) -> (String, Vec<crate::ratio::ConvMessage>) {
+        let system = match self.messages.first() {
+            Some(ChatMessage::System { content }) => content.clone(),
+            _ => String::new(),
+        };
+        let labels = ::ratio::Labels::from_bits(self.labelled);
+        let history = self
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::User { content, .. } => Some(crate::ratio::ConvMessage::new(
+                    "user",
+                    content.clone(),
+                    labels,
+                )),
+                ChatMessage::Assistant {
+                    content: Some(text),
+                    tool_calls,
+                } if tool_calls.is_empty() => Some(crate::ratio::ConvMessage::new(
+                    "assistant",
+                    text.clone(),
+                    labels,
+                )),
+                _ => None,
+            })
+            .collect();
+        (system, history)
+    }
+
+    /// What the harness is given of this agent: its model and client, authority, tools,
+    /// conversation and the sinks for its events.
+    #[allow(clippy::too_many_arguments)]
+    fn ratio_side(
+        &self,
+        harness: &crate::ratio::Harness,
+        sub: Option<&SubagentRatio>,
+        text: &str,
+        model: &ResolvedModel,
+        cancel: &::ratio::CancelToken,
+        index: usize,
+        calls: tokio::sync::mpsc::UnboundedSender<crate::ratio::DispatchJob>,
+        preamble: crate::turn_message::TurnPreamble,
+    ) -> crate::ratio::AgentSide {
+        let bridge = Arc::new(RatioEvents::new(Arc::clone(&self.shared), self.id.clone()));
+        let shared = Arc::clone(&self.shared);
+        let agent_id = self.id.clone();
+        let (system, history) = self.ratio_history();
+        let tools = self.tool_universe().0;
+        let info = crate::ratio::SessionFacts {
+            id: self.shared.session_id.clone(),
+            title: String::new(),
+            environment: String::new(),
+            folders: self
+                .workspace
+                .roots()
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            model: model.spec.clone(),
+            turn_index: i64::try_from(index).unwrap_or(0),
+            // 0 is no cap (`agents.max_steps`), but a harness reads this as a count: Ratio's
+            // `model.loop` refuses 0 and `steps >= max_steps` would stop at once. No cap is the
+            // largest count, which a turn never reaches.
+            max_steps: match self.shared.max_steps {
+                0 => u32::MAX,
+                capped => capped,
+            },
+        };
+        let task = sub
+            .filter(|_| harness.program.has_task())
+            .map(|sub| crate::ratio::TaskStart {
+                brief: text.to_owned(),
+                title: sub.title.clone(),
+                profile: sub.profile.clone(),
+                follow_up: index > 0,
+                labels: ::ratio::Labels::from_bits(self.labelled),
+            });
+        crate::ratio::AgentSide {
+            agent: if sub.is_some() {
+                self.id.clone()
+            } else {
+                crate::ratio::HARNESS_ROOT.to_owned()
+            },
+            parent: sub.map(|sub| Arc::clone(&sub.parent)),
+            task,
+            cancel: cancel.clone(),
+            carve: sub.map(|sub| crate::ratio::TurnCarve {
+                carve: Arc::clone(&sub.carve),
+                frame: self.run_frame.clone(),
+            }),
+            tools,
+            info,
+            plan: Some(Arc::clone(&self.plan)),
+            dispatcher: Some(Arc::new(crate::ratio::AgentDispatch(calls))),
+            system,
+            history,
+            text: Some(Arc::clone(&bridge) as Arc<dyn crate::ratio::TextSink>),
+            observer: Some(bridge as Arc<dyn crate::ratio::Observer>),
+            runtime: tokio::runtime::Handle::current(),
+            spec: model.spec.clone(),
+            model: model.clone(),
+            model_runtime: Arc::clone(&self.shared.runtime),
+            holder: self.holder(),
+            priority: self.call_priority(),
+            emit: Arc::new(move |event| shared.emitter.emit(&agent_id, event)),
+            alias_models: self.alias_models(harness, model),
+            local: model.local,
+            mode: self.shared.workspace.permissions().mode(),
+            attended: self.shared.attended,
+            gate: self.shared.budget_gate.clone(),
+            changes: Some(Arc::new(crate::turn_changes::SessionChanges::new(
+                Arc::clone(&self.shared),
+                self.workspace.clone(),
+            ))),
+            preamble,
+            // Set by the turn, which owns the loop watch.
+            safe_points: None,
+        }
+    }
+
+    /// The models of the session's table that the harness's aliases name by id; see
+    /// [`alias_models`].
+    fn alias_models(
+        &self,
+        harness: &crate::ratio::Harness,
+        run: &ResolvedModel,
+    ) -> std::collections::BTreeMap<String, ResolvedModel> {
+        alias_models(
+            &self.shared.catalog,
+            &harness.aliases,
+            harness.headless,
+            run,
+        )
+    }
+
+    /// Runs the harness's turn, serving the tool calls its program sends back meanwhile.
+    async fn drive_ratio(
+        &mut self,
+        harness: &crate::ratio::Harness,
+        side: crate::ratio::AgentSide,
+        text: &str,
+        index: usize,
+        jobs: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ratio::DispatchJob>,
+        watch: &RatioLoopWatch,
+    ) -> (crate::ratio::HarnessTurn, Usage) {
+        let turn =
+            crate::ratio::run_harness_turn(harness, side, text, i64::try_from(index).unwrap_or(0));
+        let mut turn = std::pin::pin!(turn);
+        loop {
+            tokio::select! {
+                done = &mut turn => break done,
+                Some(job) = jobs.recv() => self.serve_dispatch(job, watch).await,
+            }
+        }
+    }
+
+    /// Takes the harness's finished turn into the conversation and ends the turn: its notices,
+    /// the message (`message`, as built for a native turn, with its parts' spans) and the reply
+    /// (or the failure), and the labels it left on the conversation.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_ratio(
+        &mut self,
+        harness: &crate::ratio::Harness,
+        sub: Option<&SubagentRatio>,
+        message: (String, crate::breakdown::Spans),
+        turn: crate::ratio::HarnessTurn,
+        usage: Usage,
+        cancelled: bool,
+        stopped: Option<String>,
+    ) -> TurnOutcome {
+        self.cancelled |= cancelled;
+        for message in turn.notices {
+            self.emit(SessionEvent::Notice { message });
+        }
+        let (content, spans) = message;
+        self.spans.insert(self.messages.len(), spans);
+        self.messages.push(ChatMessage::user(content));
+        let labelled = !turn.labels.is_empty();
+        if labelled {
+            self.labelled |= turn.labels.bits();
+        }
+        match turn.reply {
+            Ok(reply) => {
+                self.messages.push(ChatMessage::Assistant {
+                    content: Some(reply.text.clone()),
+                    tool_calls: Vec::new(),
+                });
+                if labelled {
+                    // Journalled, so a resumed session keeps the conversation labelled.
+                    self.emit_labelled();
+                }
+                self.emit(SessionEvent::TurnCompleted {
+                    usage: token_usage(&usage),
+                    cost_usd: self.cost(&usage),
+                    steps: 1,
+                });
+                // A subagent's report succeeded only when its harness said so (`Report.ok`, or
+                // a `done` reply); the root's turn completed whatever its status.
+                let ok = sub.is_none() || reply.status == "done";
+                // A profile that ran out of steps is unfinished, however it words its report:
+                // it said `step_limit` (Emperor), or it failed saying it "stopped at the step
+                // limit" (Aedile, Quaestor, Apparitor: their `model.loop` or count ended at the
+                // user's `agents.max_steps` and the report has `ok: false`). The parent
+                // continues it; it never reads "failed" and starts the same task over.
+                let unfinished = sub.is_some()
+                    && !cancelled
+                    && (reply.status == "step_limit"
+                        || (!ok && reply.text.to_lowercase().contains(STEP_LIMIT_NOTE)));
+                // A labelled reply stays whole in the conversation (a later turn on a local
+                // model reads it) but leaves the daemon only as its `k_redact` digest: its
+                // deltas were never streamed, and the turn's text is the placeholder.
+                let text = if reply.labels.is_empty() {
+                    reply.text
+                } else {
+                    crate::ratio::redacted(&harness.keys.redact(), &reply.text)
+                };
+                TurnOutcome {
+                    unfinished,
+                    ..self.outcome(text, ok, usage)
+                }
+            }
+            Err((kind, message)) => {
+                if labelled {
+                    self.emit_labelled();
+                }
+                if let Some(message) = stopped {
+                    // Ended by the loop guard, as the native loop ends a looping turn.
+                    return self.fail_unfinished(message, usage);
+                }
+                let message = if cancelled {
+                    format!("Cancelled while the harness {} ran.", harness.program.name)
+                } else {
+                    format!(
+                        "the harness {} raised `{kind}`: {message}",
+                        harness.program.name
+                    )
+                };
+                self.fail_turn(message, usage)
+            }
+        }
+    }
+
+    /// Says the conversation's labels changed, at its last message.
+    fn emit_labelled(&self) {
+        self.emit(SessionEvent::ConversationLabelled {
+            conversation: crate::ratio::MAIN_CONVERSATION as u64,
+            message: (self.messages.len() - 1) as u64,
+            labels: self.labelled,
+        });
+    }
+}
+
+/// The models of `catalog` that the harness's aliases name by id (a row's id or spec), resolved
+/// to their own endpoints. A headless run's aliases stay at the run's own endpoint, and so does
+/// an id that is no row of the table, or the run's own model.
+fn alias_models(
+    catalog: &[crate::CatalogModel],
+    aliases: &std::collections::BTreeMap<String, Option<String>>,
+    headless: bool,
+    run: &ResolvedModel,
+) -> std::collections::BTreeMap<String, ResolvedModel> {
+    if headless {
+        return Default::default();
+    }
+    aliases
+        .values()
+        .flatten()
+        .filter_map(|id| {
+            let row = catalog
+                .iter()
+                .find(|row| row.id == *id || row.model.spec == *id)?;
+            (row.model.spec != run.spec).then(|| (id.clone(), row.model.clone()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::CatalogModel;
+    use imperium_config::{Location, Tier};
+    use imperium_models::Endpoint;
+
+    fn model(spec: &str) -> ResolvedModel {
+        ResolvedModel {
+            spec: spec.into(),
+            endpoint: Endpoint {
+                base_url: format!("http://{spec}.invalid/v1"),
+                api_key: None,
+            },
+            model: spec.rsplit(':').next().unwrap().into(),
+            pricing: None,
+            local: false,
+            context_window: None,
+            kind: "openai".into(),
+            reasoning: None,
+        }
+    }
+
+    fn row(id: &str, spec: &str) -> CatalogModel {
+        CatalogModel {
+            id: id.into(),
+            model: model(spec),
+            tier: Tier::Standard,
+            location: Location::Cloud,
+            tags: Vec::new(),
+            named_only: false,
+            cpu_lane: false,
+        }
+    }
+
+    fn aliases() -> BTreeMap<String, Option<String>> {
+        BTreeMap::from([
+            ("princeps".into(), None),
+            ("big".into(), Some("big".into())),
+            ("by_spec".into(), Some("b:other".into())),
+            ("run".into(), Some("run".into())),
+            ("unknown".into(), Some("nowhere".into())),
+        ])
+    }
+
+    #[test]
+    fn an_alias_resolves_to_its_own_row_by_id_or_spec() {
+        let catalog = [row("big", "a:big"), row("other", "b:other")];
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"));
+        assert_eq!(resolved["big"].spec, "a:big");
+        assert_eq!(
+            resolved["b:other"].endpoint.base_url,
+            "http://b:other.invalid/v1"
+        );
+        assert!(
+            !resolved.contains_key("nowhere"),
+            "an unknown id stays pinned"
+        );
+    }
+
+    #[test]
+    fn the_runs_own_model_and_a_headless_run_stay_pinned() {
+        let catalog = [row("run", "r:run"), row("big", "a:big")];
+        let resolved = alias_models(&catalog, &aliases(), false, &model("r:run"));
+        assert!(!resolved.contains_key("run"));
+        assert!(alias_models(&catalog, &aliases(), true, &model("r:run")).is_empty());
+    }
+}

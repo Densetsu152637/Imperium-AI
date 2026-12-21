@@ -7,10 +7,13 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { availableMonitors } from "@tauri-apps/api/window";
 
-import { BOOT_BACKGROUND } from "./boot";
 import { insideTauri } from "../daemon/connection";
 import type { DetachedPanel } from "../layout/state";
-import { loadSettings, resolvedTheme } from "../settings/settings";
+import { paletteBackground, palettesOf } from "../settings/palettes";
+import { loadSettings, resolvedTheme, type AppSettings } from "../settings/settings";
+
+/** `--bg` of the theme and palette in effect: what a new window paints until its page loads. */
+const panelBackground = (settings: AppSettings): string => paletteBackground(resolvedTheme(settings.theme), palettesOf(settings));
 
 export type PanelWindowEvent =
   | { kind: "pinned"; id: string; pinned: boolean }
@@ -133,7 +136,7 @@ export async function openPanelWindow(
     height: bounds?.height ?? DEFAULT_SIZE.height,
     alwaysOnTop: saved?.pinned ?? false,
     // Never white while the panel loads: the webview paints the current theme's background.
-    backgroundColor: BOOT_BACKGROUND[resolvedTheme(loadSettings().theme)],
+    backgroundColor: panelBackground(loadSettings()),
   });
   void created.once("tauri://error", onFail);
 }

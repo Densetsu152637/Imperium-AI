@@ -6,7 +6,10 @@
 import { createContext, useContext } from "react";
 
 import { toggleMark, type ModelMark, type ModelMarks } from "../models/modelPrefs";
-import { rememberTheme } from "../shared/boot";
+import { rememberGlass, rememberPalettes, rememberTheme } from "../shared/boot";
+import { requestWindowGlass } from "../shared/windowGlass";
+import { DEFAULT_SLIDERS, fractionText, slidersInEffect, slidersOf, wantsNativeGlass, type Sliders } from "./glass";
+import { DEFAULT_PALETTES, palettesOf, type DarkPalette, type LightPalette } from "./palettes";
 import { migrateAccent, REDUCED_QUERIES, resolvedTransparency, SETTINGS_VERSION, type Transparency } from "./appearance";
 import { getDoc, setDoc, takeLegacy } from "../shared/store";
 import { sanitizeOverrides, type ShortcutOverrides } from "./shortcuts";
@@ -28,6 +31,7 @@ export type Accent =
   | "violet"
   | "indigo"
   | "blue"
+  | "sky"
   | "silver";
 /** Days between automatic update checks. */
 export type UpdateInterval = 1 | 7 | 28;
@@ -40,7 +44,13 @@ export type { Transparency } from "./appearance";
 export type AppSettings = {
   // Appearance
   theme: Theme;
+  /** The palette each theme wears (palettes.ts); both are kept, since "system" may show either. */
+  darkPalette: DarkPalette;
+  lightPalette: LightPalette;
   transparency: Transparency;
+  /** How much of the desktop shows through the window, and how thin the panes are: fractions, 0 solid (glass.ts). */
+  windowTransparency: number;
+  glassTransparency: number;
   uiScale: number;
   proseScale: number;
   codeScale: number;
@@ -94,7 +104,9 @@ export type DisplaySettings = AppSettings;
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "system",
+  ...DEFAULT_PALETTES,
   transparency: "system",
+  ...DEFAULT_SLIDERS,
   uiScale: 1,
   proseScale: 1,
   codeScale: 1,
@@ -160,7 +172,9 @@ export function loadSettings(): AppSettings {
   const merged = { ...DEFAULT_SETTINGS, ...saved };
   // A document from before shortcuts could be rebound has none; one with stale or clashing
   // bindings (an action removed, a default another action now holds) is cleaned.
-  return { ...merged, shortcuts: sanitizeOverrides(saved.shortcuts, reservedChords(merged)) };
+  // A document from before the palettes has none and gets the defaults; one naming a palette
+  // this version does not have (a downgrade) falls back to the default too.
+  return { ...merged, ...palettesOf(merged), ...slidersOf(merged), shortcuts: sanitizeOverrides(saved.shortcuts, reservedChords(merged)) };
 }
 
 /** The chords no action may take besides the fixed ones: the push-to-talk key. */
@@ -215,6 +229,7 @@ export const ACCENTS: Record<Accent, { label: string; base: string }> = {
   violet: { label: "Violet", base: "#9b7cf0" },
   indigo: { label: "Indigo", base: "#6f7bea" },
   blue: { label: "Blue", base: "#3d8fe0" },
+  sky: { label: "Sky", base: "#38bdf8" },
   silver: { label: "Silver", base: "#b9b3a7" },
 };
 
@@ -253,12 +268,72 @@ function applyTheme(theme: Theme): void {
 /** Stops following the operating system's transparency and contrast preferences. */
 const stopFollowingTransparency = cell<(() => void) | null>(null);
 
-/** Sets `data-transparency` on the root, which packages/ui styles/tokens.css keys the opaque glass tokens on. */
-function applyTransparency(transparency: Transparency): void {
+/** What the sliders are to show: the two fractions, and whether reduced transparency overrides them. */
+type GlassWanted = { sliders: Sliders; reduced: boolean };
+
+/**
+ * What this window knows about its glass, in one place: whether the shell last said the window
+ * is native glass (it starts from what boot.js remembered), what the shell was last asked for
+ * (so it is asked only when the answer could change), and what is wanted now. The shell answers
+ * later, and the answer is applied to what is wanted then, never to what was wanted when it was asked.
+ */
+const glass: { native: boolean; asked: boolean | null; wanted: GlassWanted | null } = {
+  native: typeof document !== "undefined" && document.documentElement.dataset.native === "on",
+  asked: null,
+  wanted: null,
+};
+
+/** A detached panel's window (`?panel=`): always solid, and it shares local storage with the main window. */
+const isPanelWindow = (): boolean => typeof window !== "undefined" && new URLSearchParams(window.location.search).has("panel");
+
+/**
+ * Writes the two sliders, as they are in effect, where tokens.css reads them: `--glass-t` and
+ * `--window-t` on the root's own style, and `data-native` while the window is native glass.
+ * The main window remembers them for its next first paint (boot.js); a panel's window does not,
+ * or it would overwrite the main window's keys with its own solid state.
+ */
+function paintGlass({ sliders, reduced }: GlassWanted): void {
+  const root = document.documentElement;
+  const native = glass.native && wantsNativeGlass(sliders, reduced);
+  const inEffect = slidersInEffect(sliders, reduced, native);
+  const glassText = fractionText(inEffect.glassTransparency);
+  const through = fractionText(inEffect.windowTransparency);
+  root.style.setProperty("--glass-t", glassText);
+  root.style.setProperty("--window-t", through);
+  root.dataset.native = native ? "on" : "off";
+  if (!isPanelWindow()) rememberGlass({ glass: glassText, window: through, native });
+}
+
+/**
+ * Shows the sliders: at once with what is known, and, when the window should become native glass
+ * or stop being it, again when the shell has answered. The page never thins its ground before
+ * the shell says the effect is on, so a window without it stays solid.
+ */
+function showGlass(sliders: Sliders, reduced: boolean): void {
+  const wanted = { sliders, reduced };
+  glass.wanted = wanted;
+  paintGlass(wanted);
+  const want = wantsNativeGlass(sliders, reduced);
+  if (glass.asked === want) return;
+  glass.asked = want;
+  void requestWindowGlass(want).then((on) => {
+    glass.native = on;
+    // Whatever is wanted by now: a slider moved while the shell was answering keeps its new value.
+    if (glass.wanted) paintGlass(glass.wanted);
+  });
+}
+
+/**
+ * Sets `data-transparency` on the root, which packages/ui styles/tokens.css keys the opaque glass
+ * tokens on, and shows the two transparency sliders; reduced transparency makes both solid.
+ */
+function applyTransparency(transparency: Transparency, sliders: Sliders): void {
   const root = document.documentElement;
   const matches = (query: string) => Boolean(window.matchMedia?.(query).matches);
   const apply = () => {
-    root.dataset.transparency = resolvedTransparency(transparency, matches);
+    const mode = resolvedTransparency(transparency, matches);
+    root.dataset.transparency = mode;
+    showGlass(sliders, mode === "reduced");
   };
   apply();
   stopFollowingTransparency.get()?.();
@@ -276,8 +351,13 @@ export function applySettings(settings: AppSettings): void {
   const root = document.documentElement;
   const style = root.style;
   applyTheme(settings.theme);
-  applyTransparency(settings.transparency);
+  applyTransparency(settings.transparency, slidersOf(settings));
   rememberTheme(settings.theme);
+  // Each theme's palette is a token set in tokens.css, keyed on these two attributes.
+  const palettes = palettesOf(settings);
+  root.dataset.dark = palettes.darkPalette;
+  root.dataset.light = palettes.lightPalette;
+  rememberPalettes(palettes);
   style.setProperty("--ui-scale", String(settings.uiScale));
   style.setProperty("--prose-scale", String(settings.proseScale));
   style.setProperty("--code-scale", String(settings.codeScale));

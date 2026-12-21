@@ -54,7 +54,7 @@ impl Approvals {
         summary: String,
         (text, session_id): (Option<String>, Option<String>),
         reply: Reply,
-    ) {
+    ) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let info = ApprovalInfo {
             id,
@@ -72,6 +72,7 @@ impl Approvals {
             },
         );
         daemon.announce(APPROVAL_REQUESTED, info);
+        id
     }
 
     /// Queues a request and announces it; the receiver yields the answer (`false` if the
@@ -85,6 +86,19 @@ impl Approvals {
         let (answer, receiver) = oneshot::channel();
         self.queue(daemon, kind, summary, (None, None), Reply::Plain(answer));
         receiver
+    }
+
+    /// Like [`Self::request`], also returning the request's id (the one `approvals.list` shows),
+    /// for a caller that tells someone else which request to answer.
+    pub fn request_with_id(
+        &self,
+        daemon: &DaemonState,
+        kind: &str,
+        summary: String,
+    ) -> (u64, oneshot::Receiver<bool>) {
+        let (answer, receiver) = oneshot::channel();
+        let id = self.queue(daemon, kind, summary, (None, None), Reply::Plain(answer));
+        (id, receiver)
     }
 
     /// Like [`Self::request`], for a request a session's call waits on: the card is tied to

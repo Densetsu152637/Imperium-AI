@@ -227,6 +227,10 @@ impl Connection {
                 if super::access::user_only_setting(&params.key) {
                     self.user_only(&format!("change {}", params.key))?;
                 }
+                // The opt-in permission settings are `user_only` settings first.
+                if super::access::opt_in_setting(&params.key) {
+                    self.user_only_setting_gate(&format!("change {}", params.key))?;
+                }
                 if super::access::widening_setting(&params.key) {
                     self.user_only_widening(false, &format!("change {}", params.key))?;
                 }
@@ -669,7 +673,9 @@ mod tests {
         };
         for def in imperium_config::SETTINGS {
             let key = def.key;
-            let asked_about = key.starts_with("limits.") || key.starts_with("hardware.");
+            let asked_about = key.starts_with("limits.")
+                || key.starts_with("hardware.")
+                || key.starts_with("escalation.");
             assert!(
                 user_only_class(key) || asked_about || AGENT_SETTABLE.contains(&key),
                 "{key} is in neither list: classify it in imperium-policy's settings.rs"

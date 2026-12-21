@@ -1,12 +1,17 @@
 // The settings the window shows as plain fields, by section.
 
+import { WINDOW_SAFE_LIMIT } from "./glass";
+import { DARK_PALETTES, LIGHT_PALETTES, paletteOptions } from "./palettes";
 import { ACCENTS, type AppSettings } from "./settings";
 
 type Control =
   | { type: "toggle" }
   | { type: "select"; options: { value: string; label: string }[] }
-  | { type: "swatches"; options: { value: string; label: string; color: string }[] }
-  | { type: "slider"; min: number; max: number; step: number; format: (value: number) => string };
+  // `color` rings the swatch; `fill`, when given, is the picture painted in it (a palette's glow) in place of the flat colour.
+  | { type: "swatches"; options: { value: string; label: string; color: string; fill?: string }[] }
+  // `preview`: the row also shows the small picture of the window (GlassPreview). `safeMax`: the
+  // slider goes on past this value, which is marked on its track, and `warning` shows while it is past it.
+  | { type: "slider"; min: number; max: number; step: number; format: (value: number) => string; preview?: boolean; safeMax?: number; warning?: string };
 
 export type Field = { key: keyof AppSettings; section: string; label: string; description: string; control: Control };
 
@@ -27,7 +32,7 @@ export const FIELDS: Field[] = [
     key: "autoStartDaemon",
     section: "daemon",
     label: "Start imperium-core with Imperium",
-    description: "Start the bundled daemon when the app opens and none is running.",
+    description: "Start the imperium-core that came with the app when the app opens and none is running.",
     control: { type: "toggle" },
   },
   // Appearance
@@ -35,14 +40,28 @@ export const FIELDS: Field[] = [
     key: "theme",
     section: "appearance",
     label: "Theme",
-    description: "Dark is Imperium Navy and Light is Imperium Ice; System follows the operating system.",
+    description: "System follows the operating system. Each theme has its own palette, chosen below.",
     control: { type: "select", options: choices([["system", "System"], ["light", "Light"], ["dark", "Dark"]]) },
+  },
+  {
+    key: "darkPalette",
+    section: "appearance",
+    label: "Dark palette",
+    description: "The backdrop's glow and the surfaces of the dark theme. Navy is the default.",
+    control: { type: "swatches", options: paletteOptions(DARK_PALETTES) },
+  },
+  {
+    key: "lightPalette",
+    section: "appearance",
+    label: "Light palette",
+    description: "The backdrop's glow and the surfaces of the light theme. Lilac is the default.",
+    control: { type: "swatches", options: paletteOptions(LIGHT_PALETTES) },
   },
   {
     key: "accent",
     section: "appearance",
     label: "Accent colour",
-    description: "Buttons, highlights, and the connection light. White is the default; an accent left on the old default, cyan, moved to it once, and cyan is still here.",
+    description: "Buttons, highlights, and the connection light. White is the default; on the light themes it draws as dark ink.",
     control: { type: "swatches", options: Object.entries(ACCENTS).map(([value, { label, base }]) => ({ value, label, color: base })) },
   },
   {
@@ -50,8 +69,30 @@ export const FIELDS: Field[] = [
     section: "appearance",
     label: "Transparency",
     description:
-      "Glass draws panes as translucent sheets over the backdrop; Reduced makes every surface opaque and turns blur off. System follows the operating system's reduced-transparency and contrast settings. High-contrast (forced) colours are always reduced.",
+      "Glass draws panes as translucent sheets over the backdrop; Reduced makes every surface opaque, the window solid and turns blur off, whatever the two sliders below say. System follows the operating system's reduced-transparency and contrast settings. High-contrast (forced) colours are always reduced.",
     control: { type: "select", options: choices([["system", "System"], ["glass", "Glass"], ["reduced", "Reduced"]]) },
+  },
+  {
+    key: "windowTransparency",
+    section: "appearance",
+    label: "Window transparency",
+    description: `How much of the desktop shows, blurred, through the window. At 0% the window is solid. Up to the mark at ${percent(WINDOW_SAFE_LIMIT)} every text keeps its contrast over any desktop; past it that is your choice. Needs Windows 11 or macOS; elsewhere the window stays solid.`,
+    control: {
+      type: "slider",
+      min: 0,
+      max: 1,
+      step: 0.05,
+      format: percent,
+      safeMax: WINDOW_SAFE_LIMIT,
+      warning: `Above ${percent(WINDOW_SAFE_LIMIT)}, some text may be hard to read over bright or busy desktops.`,
+    },
+  },
+  {
+    key: "glassTransparency",
+    section: "appearance",
+    label: "Glass transparency",
+    description: "How see-through the panes are over the backdrop. At 0% they are solid; 100% is the most that keeps text readable.",
+    control: { type: "slider", min: 0, max: 1, step: 0.05, format: percent, preview: true },
   },
   {
     key: "uiScale",
@@ -136,7 +177,7 @@ export const FIELDS: Field[] = [
     section: "chat",
     label: "Push-to-talk key",
     description:
-      "Hold it in a session to record, release to put the words in the message box (not sent); Esc cancels. The mic button does the same. Needs speech-to-text set up ([media.transcription]).",
+      "Hold it in a session to record, release to put the words in the message box (not sent); Esc cancels. The mic button does the same. Needs speech-to-text: Settings → Media and voice → Push-to-talk transcription.",
     control: {
       type: "select",
       options: choices([

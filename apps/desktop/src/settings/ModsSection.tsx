@@ -31,7 +31,7 @@ export function ModsSection({
   const faults = useSyncExternalStore(subscribeFaults, getFaults);
   const mainLoads = useSyncExternalStore(subscribeMainLoads, getMainLoads);
   const [installing, setInstalling] = useState(false);
-  if (!mods) return <EmptyState title="Connect to imperiumd to see the mods it found." />;
+  if (!mods) return <EmptyState title="Connect to imperium-core to see the mods it found." />;
   const toggle = (id: string, on: boolean) => onChange({ ...settings, enabledMods: { ...settings.enabledMods, [id]: on } });
   return (
     <>

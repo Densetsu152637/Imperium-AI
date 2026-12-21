@@ -26,3 +26,6 @@ export function canSend(ready: boolean, offline: boolean): boolean {
 export function restoreAfterFailure<T extends string | readonly unknown[]>(current: T, sent: T, sameSession: boolean): T {
   return sameSession && current.length === 0 ? sent : current;
 }
+
+/** The key that sends, as the placeholder and the Send tooltip both name it (Settings → Chat → Send with). */
+export const sendKeyLabel = (sendKey: "enter" | "mod-enter"): string => (sendKey === "enter" ? "Enter" : "Ctrl+Enter");

@@ -51,7 +51,7 @@ async fn create_environment(hub: &Hub, args: &Value) -> Result<Value, String> {
     let created = hub
         .call(
             "environments.create",
-            json!({"name": name, "folders": folders}),
+            json!({"name": name, "folders": folders, "temporary": true}),
         )
         .await?;
     let id = created["id"]
@@ -62,6 +62,7 @@ async fn create_environment(hub: &Hub, args: &Value) -> Result<Value, String> {
         "id": id,
         "name": created["name"],
         "folders": created["folders"],
+        "temporary": created["temporary"],
     });
     // Environments carry no model of their own: the harness remembers it and start_session
     // uses it for this environment when no model is given.
@@ -210,7 +211,7 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         tool(
             "create_environment",
-            "Create an Imperium environment: a named set of folders sessions work in.",
+            "Create a temporary Imperium environment for a task: a named set of folders sessions work in. It is deleted (its record only, never the folders) when the last session in it ends with end_session.",
             json!({
                 "name": {"type": "string"},
                 "folders": {"type": "array", "items": {"type": "string"}, "description": "Absolute folders that already exist."},

@@ -17,7 +17,7 @@ use imperium_protocol::methods::{
     SessionDelete, SessionDeleteParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 pub fn list() -> anyhow::Result<()> {
     block_on(async {
@@ -591,6 +591,7 @@ mod tests {
             worktree_dir: None,
             plugins: Default::default(),
             builtin: false,
+            temporary: false,
         }
     }
 

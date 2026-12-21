@@ -56,13 +56,13 @@
 .sheet-cell.sheet-left {
   left: 0;
   border-right: 1px solid var(--border-strong);
-  animation: sheet-in-left var(--dur-base) var(--ease-standard);
+  animation: sheet-in-left var(--dur-base) var(--ease-enter);
 }
 
 .sheet-cell.sheet-right {
   right: 0;
   border-left: 1px solid var(--border-strong);
-  animation: sheet-in-right var(--dur-base) var(--ease-standard);
+  animation: sheet-in-right var(--dur-base) var(--ease-enter);
 }
 
 .split-cell.away.sheet-cell.sheet-full {

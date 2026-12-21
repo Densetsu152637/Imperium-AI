@@ -3,6 +3,8 @@
 
 import { useState } from "react";
 
+import { viewTransition } from "@imperium/ui";
+
 import { askAgent, cancelAgent, changeAgentQueued, keepAgent, resumeAgent, sendToAgent, showAgent } from "./agentActions";
 import { alwaysAllow, answer, respond } from "./answers";
 import { branchFrom, compareModels, keepBranch, openMerge, runMerge } from "./branching";
@@ -58,7 +60,7 @@ const lifecycleActions = (ctx: SessionCtx) => ({
   selectSession: selectSession(ctx),
   openSearchHit: openSearchHit(ctx),
   /** Opens the new-session composer in the middle panel. */
-  newSessionView: () => ctx.setSelected(null),
+  newSessionView: () => viewTransition(() => ctx.setSelected(null)),
   branchFrom: branchFrom(ctx),
   compareModels: compareModels(ctx),
   keepBranch: keepBranch(ctx),

@@ -8,10 +8,12 @@ use std::time::Duration;
 use axum::routing::post;
 use axum::{Json, Router};
 use imperium_api::{
-    StartFuture, ToolCheck, ToolContext, ToolFuture, ToolProvider, ToolSpec, parse_arguments,
+    ContainedCall, PermissionMode, PermissionRule, RuleAction, StartFuture, ToolCheck, ToolContext,
+    ToolFuture, ToolProvider, ToolSpec, parse_arguments,
 };
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
+use imperium_policy::permissions::{Permissions, SharedRules};
 use imperium_protocol::session::{PermissionDecision, SessionEvent};
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
@@ -196,13 +198,9 @@ async fn a_custom_provider_is_offered_and_its_calls_need_approval() {
         }
     }
     assert_eq!(asked, ["add a note: first", "add a note: second"]);
-    assert_eq!(
-        finished,
-        [
-            (false, "The user denied this action.".to_string()),
-            (true, "noted".to_string())
-        ]
-    );
+    assert_eq!(finished.len(), 2);
+    assert!(!finished[0].0 && finished[0].1.starts_with("The user denied this action."));
+    assert_eq!(finished[1], (true, "noted".to_string()));
     assert_eq!(*notes.saved.lock().unwrap(), ["second"]);
 
     // The provider's tool comes after the agent's own tools and before delegation, and its
@@ -435,4 +433,197 @@ async fn a_root_only_provider_is_not_offered_to_subagents() {
     assert!(root_system.contains("Replies: lead with the result."));
     assert!(!sub_system.contains("Replies:"));
     assert!(sub_system.contains("lead with the result"));
+}
+
+/// A provider whose `batch` runs other tools inside it, as `browser_batch` does: `act` changes
+/// something, `look` only reads.
+#[derive(Debug, Default)]
+struct Batcher {
+    runs: Mutex<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+struct BatchArgs {
+    actions: Vec<String>,
+}
+
+impl ToolProvider for Batcher {
+    fn always_asks(&self, name: &str) -> bool {
+        name == "batch"
+    }
+
+    fn specs(&self) -> Vec<ToolSpec> {
+        vec![ToolSpec {
+            name: "batch".into(),
+            description: "Run tools in order.".into(),
+            parameters: json!({"type": "object", "properties": {"actions": {"type": "array"}}}),
+        }]
+    }
+
+    fn handles(&self, name: &str) -> bool {
+        name == "batch"
+    }
+
+    fn check(&self, _name: &str, arguments: &str) -> Result<ToolCheck, String> {
+        let args: BatchArgs = parse_arguments(arguments)?;
+        Ok(ToolCheck {
+            summary: format!("run {}", args.actions.join(", ")),
+            ask: true,
+            needs_context: false,
+            command: None,
+        })
+    }
+
+    fn contained_calls(&self, _name: &str, arguments: &str) -> Result<Vec<ContainedCall>, String> {
+        let args: BatchArgs = parse_arguments(arguments)?;
+        Ok(args
+            .actions
+            .into_iter()
+            .map(|name| ContainedCall {
+                ask: name != "look",
+                name,
+            })
+            .collect())
+    }
+
+    fn call<'a>(
+        &'a self,
+        _context: &'a ToolContext<'a>,
+        _name: &'a str,
+        arguments: &'a str,
+    ) -> ToolFuture<'a> {
+        Box::pin(async move {
+            self.runs.lock().unwrap().push(arguments.to_string());
+            Ok("ran".to_string())
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_deny_rule_reaches_inside_a_batch_and_a_batch_asks_every_time() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = [
+        tool_call("batch", json!({"actions": ["look", "act"]})),
+        tool_call("batch", json!({"actions": ["look"]})),
+        tool_call("batch", json!({"actions": ["look"]})),
+        sse(json!({"choices":[{"delta":{"content":"done"}}]})),
+    ];
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(_): Json<Value>| {
+            let index = calls.fetch_add(1, Ordering::SeqCst).min(bodies.len() - 1);
+            let body = bodies[index].clone();
+            async move { ([("content-type", "text/event-stream")], body) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let batcher = Arc::new(Batcher::default());
+    let dir = tempfile::tempdir().unwrap();
+    let deny = PermissionRule {
+        tool: "act".into(),
+        pattern: String::new(),
+        action: RuleAction::Deny,
+    };
+    let workspace = Workspace::new(dir.path())
+        .unwrap()
+        .with_permissions(Permissions::new(
+            SharedRules::new(vec![deny]),
+            SharedRules::default(),
+        ));
+    // Full mode: nothing asks but what is approved afresh every time.
+    workspace.permissions().set_mode(PermissionMode::Full);
+    let session = Session::spawn(SessionConfig {
+        id: "batch".into(),
+        workspace,
+        model: Some(ResolvedModel {
+            spec: "fake:model".into(),
+            endpoint: Endpoint {
+                base_url,
+                api_key: None,
+            },
+            model: "model".into(),
+            pricing: None,
+            local: false,
+            context_window: None,
+            kind: "openai".into(),
+            reasoning: None,
+        }),
+        catalog: Vec::new(),
+        routing: imperium_config::RoutingSettings::default(),
+        clients: Default::default(),
+        local: None,
+        tools: vec![Arc::clone(&batcher) as Arc<dyn ToolProvider>],
+        notices: Vec::new(),
+        extensions: Default::default(),
+        memory: None,
+        context: None,
+        enforce: imperium_config::Enforce::Warn,
+        pre_approved: Vec::new(),
+        launcher: None,
+        resume: false,
+        resume_policy: imperium_engine::default_resume_policy(),
+        instructions: None,
+        personality: None,
+        max_steps: 6,
+        background: None,
+        checkpoints: None,
+        budget_gate: None,
+        auto_compact: false,
+        auto_compact_at: None,
+        attended: true,
+        attachments: Default::default(),
+        auto_permissions: Default::default(),
+        harness: Default::default(),
+        loop_guard: Default::default(),
+        keep_agent_state: true,
+        effort: Default::default(),
+        knowledge: Default::default(),
+        journal_path: dir.path().join("journal.jsonl"),
+    })
+    .unwrap();
+    let mut events = session.subscribe();
+    session.send("run the batches".into()).unwrap();
+    let mut asked = Vec::new();
+    let mut finished = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event within 10 s")
+            .unwrap()
+            .event;
+        match event {
+            SessionEvent::PermissionRequested {
+                request_id,
+                summary,
+                ..
+            } => {
+                asked.push(summary);
+                // "Always this session": it must not cover the next batch.
+                session
+                    .respond(request_id, PermissionDecision::AllowForSession)
+                    .unwrap();
+            }
+            SessionEvent::ToolFinished { ok, output, .. } => finished.push((ok, output)),
+            SessionEvent::TurnCompleted { .. } => break,
+            SessionEvent::TurnFailed { message } => panic!("turn failed: {message}"),
+            _ => {}
+        }
+    }
+    // The batch with a denied action is refused before anyone is asked, naming the action,
+    // and nothing in it ran.
+    assert!(!finished[0].0, "{finished:?}");
+    assert!(
+        finished[0].1.contains("permission rule denies") && finished[0].1.contains("action 2, act"),
+        "{finished:?}"
+    );
+    // The other two asked, each afresh, even in full mode and after "Always this session".
+    assert_eq!(asked, ["run look", "run look"]);
+    assert_eq!(
+        finished[1..],
+        [(true, "ran".to_string()), (true, "ran".to_string())]
+    );
+    assert_eq!(batcher.runs.lock().unwrap().len(), 2);
 }

@@ -75,6 +75,11 @@
   display: none;
 }
 
+/* A panel the user just unfolded: its body fades in. The panels below move at once; nothing that moves is cross-faded. */
+.panel.unfolded > .panel-body {
+  animation: fade-in var(--dur-base) var(--ease-enter);
+}
+
 .rail .panel-header h2 {
   flex: 0 1 auto;
   min-width: calc(56 * var(--px));
@@ -150,7 +155,7 @@
   inset: 0;
   margin: auto;
   border-radius: calc(2 * var(--px));
-  background: var(--accent);
+  background: var(--accent-strong);
   opacity: 0;
   transition: opacity var(--dur-fast) var(--ease-standard);
 }
@@ -265,6 +270,13 @@ button.icon-only.panel-tool .lucide {
   min-height: 0;
   overflow: auto;
   padding: var(--sp-1) var(--sp-2) var(--sp-2);
+}
+
+/* A body that clips its content is a Tab stop (layout/scrollStop.ts); its ring sits inside its
+   edge, where the body's own overflow cannot clip it. */
+.panel-body:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: calc(-2 * var(--px));
 }
 
 /* The session is the canvas: no header bar, edge to edge. Its title stays for screen readers. */

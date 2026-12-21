@@ -1,0 +1,183 @@
+/* Light surfaces: data-theme is set from Settings → Appearance → Theme (settings.ts), which
+   follows the operating system until a theme is chosen. Light is not dark's blue turned pale: its
+   backdrop has its own colour family, lilac, with glows as strong as dark's, and its text, links,
+   borders and default accent are inks of that family. Every surface, and the worst composite of
+   every pane tint, stays pale enough for the status and accent colours (test/tokenContrast.test.ts). */
+:root[data-theme="light"] {
+  --bg: #f1edfa;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-sunken: #ede9f8;
+  --surface-overlay: #ffffff;
+  --code-bg: #f7f5fc;
+
+  --state-hover: rgb(48 30 110 / 0.06);
+  --state-focus: rgb(48 30 110 / 0.08);
+  --state-press: rgb(48 30 110 / 0.1);
+
+  --border: rgb(48 30 110 / 0.1);
+  --border-strong: rgb(48 30 110 / 0.18);
+  --border-control: #7a7299;
+  --scrollbar: rgb(48 30 110 / 0.22);
+
+  --text: #1c1433;
+  --text-muted: #463d63;
+  --text-subtle: #4e456b;
+  --link: #5a2fc2;
+
+  --danger: #a0221b;
+  --danger-soft: rgb(160 34 27 / 0.1);
+  --ok: #11613b;
+  --on-ok: #ffffff;
+  --on-danger: #ffffff;
+  --ok-soft: rgb(17 97 59 / 0.1);
+  --warn: #714d00;
+  --warn-soft: rgb(113 77 0 / 0.1);
+
+  --elev-1: 0 1px 2px rgb(48 30 110 / 0.08);
+  --elev-2: 0 8px 24px rgb(48 30 110 / 0.12), 0 1px 3px rgb(48 30 110 / 0.08);
+  --elev-3: 0 24px 64px rgb(48 30 110 / 0.2), 0 2px 8px rgb(48 30 110 / 0.08);
+  --scrim: rgb(48 30 110 / 0.45);
+
+  --backdrop-lo: #c4b2f6;
+  --backdrop-hi: #ffffff;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(196 178 255 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(226 180 246 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(204 190 255 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(226 180 246 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(196 178 255 / 0.6) 0%, transparent 70%),
+    radial-gradient(closest-side at 30% 62%, transparent 58%, rgb(196 178 255 / 0.3) 68%, transparent 80%),
+    radial-gradient(closest-side at 78% 44%, transparent 62%, rgb(226 180 246 / 0.26) 71%, transparent 82%),
+    linear-gradient(118deg, transparent 38%, rgb(226 180 246 / 0.3) 47%, transparent 56%),
+    linear-gradient(160deg, rgb(251 249 255 / var(--backing-alpha)) 0%, rgb(241 236 253 / var(--backing-alpha)) 100%);
+  --glass-0: rgb(255 255 255 / var(--glass-0-alpha));
+  --glass-1: rgb(255 255 255 / var(--glass-1-alpha));
+  --glass-2: rgb(255 255 255 / var(--glass-2-alpha));
+  --glass-3: rgb(255 255 255 / var(--glass-3-alpha));
+  --glass-0-alpha: max(calc(1 - var(--glass-t) * 0.55), var(--glass-floor));
+  --glass-1-alpha: max(calc(1 - var(--glass-t) * 0.57), var(--glass-floor));
+  --glass-2-alpha: max(calc(1 - var(--glass-t) * 0.46), var(--glass-floor));
+  --glass-3-alpha: calc(1 - var(--glass-t) * 0.1);
+  --glass-edge: rgb(255 255 255 / 0.9);
+  --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.9);
+
+  --wordmark: linear-gradient(180deg, #38248a 0%, #1c1433 100%);
+
+  --ctx-system: #2f6db3;
+  --ctx-system-2: #5a8fcf;
+  --ctx-system-3: #8db2e0;
+  --ctx-system-4: #1f528c;
+  --ctx-system-5: #143a66;
+  --ctx-tools: #7a4fb3;
+  --ctx-tools-2: #a888d6;
+  --ctx-summary: #1f7a6e;
+  --ctx-manifest: #b07f1f;
+  --ctx-memories: #8a5a14;
+  --ctx-attachments: #a3416a;
+  --ctx-overhead: #8a909a;
+
+  color-scheme: light;
+}
+
+/* Light, the other palettes: data-light="peach" or "mint" on the root (settings.ts sets it from
+   Settings → Appearance → Light palette; "lilac", above, is the default) replaces lilac's token
+   set, and nothing else changes. :where keeps these at the light theme's own specificity,
+   so reduced transparency (below) and the coloured accents still win over them. */
+:root[data-theme="light"]:where([data-light="peach"]) {
+  --bg: #f8ede4;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-sunken: #f5e8dd;
+  --surface-overlay: #ffffff;
+  --code-bg: #fcf5ef;
+
+  --state-hover: rgb(90 45 18 / 0.06);
+  --state-focus: rgb(90 45 18 / 0.08);
+  --state-press: rgb(90 45 18 / 0.1);
+
+  --border: rgb(90 45 18 / 0.1);
+  --border-strong: rgb(90 45 18 / 0.18);
+  --border-control: #8a7262;
+  --scrollbar: rgb(90 45 18 / 0.22);
+
+  --text: #2b170c;
+  --text-muted: #574032;
+  --text-subtle: #5d4739;
+  --link: #0b5c73;
+
+  --elev-1: 0 1px 2px rgb(90 45 18 / 0.08);
+  --elev-2: 0 8px 24px rgb(90 45 18 / 0.12), 0 1px 3px rgb(90 45 18 / 0.08);
+  --elev-3: 0 24px 64px rgb(90 45 18 / 0.2), 0 2px 8px rgb(90 45 18 / 0.08);
+  --scrim: rgb(90 45 18 / 0.45);
+
+  --backdrop-lo: #ffb282;
+  --backdrop-hi: #ffffff;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(255 184 134 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(255 178 176 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(255 208 130 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(255 178 176 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(255 184 134 / 0.6) 0%, transparent 70%),
+    radial-gradient(closest-side at 30% 62%, transparent 58%, rgb(255 184 134 / 0.3) 68%, transparent 80%),
+    radial-gradient(closest-side at 78% 44%, transparent 62%, rgb(255 178 176 / 0.26) 71%, transparent 82%),
+    linear-gradient(118deg, transparent 38%, rgb(255 178 176 / 0.3) 47%, transparent 56%),
+    linear-gradient(160deg, rgb(255 250 245 / var(--backing-alpha)) 0%, rgb(255 240 228 / var(--backing-alpha)) 100%);
+  --glass-0: rgb(255 255 255 / var(--glass-0-alpha));
+  --glass-1: rgb(255 255 255 / var(--glass-1-alpha));
+  --glass-2: rgb(255 255 255 / var(--glass-2-alpha));
+  --glass-3: rgb(255 255 255 / var(--glass-3-alpha));
+  --glass-edge: rgb(255 255 255 / 0.9);
+  --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.9);
+
+  --wordmark: linear-gradient(180deg, #5e2f16 0%, #2b170c 100%);
+}
+
+:root[data-theme="light"]:where([data-light="mint"]) {
+  --bg: #e9f6f0;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-sunken: #dff0e8;
+  --surface-overlay: #ffffff;
+  --code-bg: #f2faf6;
+
+  --state-hover: rgb(12 70 50 / 0.06);
+  --state-focus: rgb(12 70 50 / 0.08);
+  --state-press: rgb(12 70 50 / 0.1);
+
+  --border: rgb(12 70 50 / 0.1);
+  --border-strong: rgb(12 70 50 / 0.18);
+  --border-control: #5f8072;
+  --scrollbar: rgb(12 70 50 / 0.22);
+
+  --text: #0b241c;
+  --text-muted: #33504a;
+  --text-subtle: #3a554d;
+  --link: #0b5a7a;
+
+  --elev-1: 0 1px 2px rgb(12 70 50 / 0.08);
+  --elev-2: 0 8px 24px rgb(12 70 50 / 0.12), 0 1px 3px rgb(12 70 50 / 0.08);
+  --elev-3: 0 24px 64px rgb(12 70 50 / 0.2), 0 2px 8px rgb(12 70 50 / 0.08);
+  --scrim: rgb(12 70 50 / 0.45);
+
+  --backdrop-lo: #78d896;
+  --backdrop-hi: #ffffff;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(120 220 176 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(126 216 214 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(164 226 150 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(126 216 214 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(120 220 176 / 0.6) 0%, transparent 70%),
+    radial-gradient(closest-side at 30% 62%, transparent 58%, rgb(120 220 176 / 0.3) 68%, transparent 80%),
+    radial-gradient(closest-side at 78% 44%, transparent 62%, rgb(126 216 214 / 0.26) 71%, transparent 82%),
+    linear-gradient(118deg, transparent 38%, rgb(126 216 214 / 0.3) 47%, transparent 56%),
+    linear-gradient(160deg, rgb(246 252 249 / var(--backing-alpha)) 0%, rgb(232 247 239 / var(--backing-alpha)) 100%);
+  --glass-0: rgb(255 255 255 / var(--glass-0-alpha));
+  --glass-1: rgb(255 255 255 / var(--glass-1-alpha));
+  --glass-2: rgb(255 255 255 / var(--glass-2-alpha));
+  --glass-3: rgb(255 255 255 / var(--glass-3-alpha));
+  --glass-edge: rgb(255 255 255 / 0.9);
+  --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.9);
+
+  --wordmark: linear-gradient(180deg, #114c3b 0%, #0b241c 100%);
+}

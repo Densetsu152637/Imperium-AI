@@ -12,7 +12,7 @@
 }
 
 .composer-area.dragging .composer {
-  border-color: var(--accent);
+  border-color: var(--accent-strong);
   border-style: dashed;
 }
 
@@ -99,7 +99,7 @@
 
 /* Steering: a user message that joined a running turn, marked with an accent edge and label */
 .message.user.steer {
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 2px 0 0 var(--accent-strong);
 }
 
 .steer-label {
@@ -123,6 +123,8 @@
 }
 
 .queue li {
+  /* A queued message arrives as the transcript's entries do. */
+  animation: rise-in var(--dur-base) var(--ease-enter);
   display: flex;
   align-items: center;
   gap: var(--sp-2);
@@ -136,7 +138,7 @@
 }
 
 .queue li.steer {
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  border-color: color-mix(in srgb, var(--accent-strong) 45%, transparent);
 }
 
 .queue-kind {

@@ -52,11 +52,6 @@ export type Gap = { id: string; stage: string; what: string };
  * so the list cannot go stale.
  */
 export const KNOWN_GAPS = {
-  decisionShown: {
-    id: "J5-decision-shown",
-    stage: "UIX/4",
-    what: "an answered permission request says \"Answered\", not which decision was made",
-  },
   paletteFocus: {
     id: "J14-focus-after-palette",
     stage: "UIX/3",

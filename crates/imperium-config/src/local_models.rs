@@ -47,13 +47,18 @@ impl ContextLimit {
 
     /// Reads `auto` or a whole number of tokens.
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_setting(text, "context")
+    }
+
+    /// Reads `auto` or a whole number of tokens for the setting `name`, which the error names.
+    pub fn parse_setting(text: &str, name: &str) -> Result<Self, String> {
         let text = text.trim();
         if text.eq_ignore_ascii_case("auto") {
             return Ok(ContextLimit::Auto);
         }
         text.parse()
             .map(ContextLimit::Tokens)
-            .map_err(|_| format!("context must be \"auto\" or a number of tokens, not {text:?}"))
+            .map_err(|_| format!("{name} must be \"auto\" or a number of tokens, not {text:?}"))
     }
 }
 
@@ -110,6 +115,30 @@ impl<'de> Deserialize<'de> for ContextLimit {
         deserializer.deserialize_any(Visitor)
     }
 }
+/// What gives way when a mixture-of-experts model's KV pool and its experts compete for the
+/// GPU's memory (`moe_context_policy`). Every expert layer left in RAM is CPU work on each
+/// token, so a larger pool is paid for in speed. Dense models ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeContextPolicy {
+    /// The context ceiling stops where the next token of context would move another expert
+    /// layer to RAM, beyond the split at the working context: decode speed first.
+    Speed,
+    /// The ceiling grows as far as all layers stay on the GPU, spilling experts to RAM to make
+    /// room: context first. The default until a measured run shows `speed` better.
+    #[default]
+    Context,
+}
+
+impl std::fmt::Display for MoeContextPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MoeContextPolicy::Speed => "speed",
+            MoeContextPolicy::Context => "context",
+        })
+    }
+}
+
 /// How many layers of a mixture-of-experts model keep their expert tensors in system RAM
 /// (llama.cpp's `--n-cpu-moe`, counted from the first layer): `auto` (the default: the
 /// scheduler's planner keeps the fewest there that let the rest and the KV pool fit the GPU,
@@ -310,6 +339,9 @@ pub struct LocalModelSettings {
     pub max_gpu_layers: Option<u32>,
     /// Layers whose expert tensors stay in RAM (`--n-cpu-moe`); see [`CpuMoeLayers`].
     pub cpu_moe_layers: Option<CpuMoeLayers>,
+    /// `speed` or `context` (the default): what gives way for a mixture-of-experts model's
+    /// KV pool; see [`MoeContextPolicy`]. An explicit `context` or `pool_tokens` always wins.
+    pub moe_context_policy: Option<MoeContextPolicy>,
     pub max_wait_s: Option<u64>,
     /// Most tokens one reply may generate before it is retried without a cap; 0 = no cap.
     pub max_output_tokens: Option<u32>,
@@ -386,6 +418,10 @@ pub struct ModelLaunch {
     pub pool_tokens: u32,
     /// A setting fixes `pool_tokens`, so the pool never grows.
     pub pool_fixed: bool,
+    /// The pool no setting fixes starts at the context ceiling (`runtime.llamacpp.initial_pool`
+    /// is `auto`), which the supervisor sizes, so no agent's call restarts the model to grow it.
+    /// False when a setting fixes the pool or sets the start, which is then `pool_tokens`.
+    pub pool_start_auto: bool,
     /// Most tokens the pool may grow to when several agents fill it: what fits in memory beside
     /// the weights, at most every slot at the full context. From the settings alone it is
     /// `pool_tokens`; the supervisor sizes it.
@@ -401,6 +437,8 @@ pub struct ModelLaunch {
     pub max_gpu_layers: Option<u32>,
     /// Mixture-of-experts layers whose experts stay in RAM; the planner resolves `auto`.
     pub cpu_moe_layers: CpuMoeLayers,
+    /// What gives way for a mixture-of-experts model's pool; see [`MoeContextPolicy`].
+    pub moe_context_policy: MoeContextPolicy,
     pub max_wait_s: u64,
     pub max_output_tokens: u32,
     /// The global arguments, then the model's.
@@ -451,15 +489,22 @@ impl LlamaCppSettings {
                 .or(self.slots)
                 .unwrap_or_else(|| DEFAULT_SLOTS.max(self.parallel))
         };
-        // The pool starts small and grows on demand; a small fixed context times the calls
+        // `initial_pool = auto` starts the pool at its ceiling, which the supervisor sizes;
+        // `pool_tokens` then only stands for the start the fit search begins from. A number
+        // starts it there and lets it grow on demand; a small fixed context times the calls
         // that may share it is smaller still.
+        let start = self
+            .initial_pool
+            .tokens()
+            .unwrap_or(INITIAL_POOL_TOKENS)
+            .max(1);
         let (context, derived) = match limit {
-            ContextLimit::Auto => (NO_CONTEXT_LIMIT, INITIAL_POOL_TOKENS),
+            ContextLimit::Auto => (NO_CONTEXT_LIMIT, start),
             ContextLimit::Tokens(context) => (
                 context,
                 context
                     .saturating_mul(if on_lane { slots } else { self.parallel })
-                    .clamp(1, INITIAL_POOL_TOKENS),
+                    .clamp(1, start),
             ),
         };
         let fixed_pool = own.pool_tokens.or(self.pool_tokens);
@@ -481,6 +526,7 @@ impl LlamaCppSettings {
             context_auto: limit == ContextLimit::Auto,
             pool_tokens: fixed_pool.unwrap_or(derived),
             pool_fixed: fixed_pool.is_some(),
+            pool_start_auto: fixed_pool.is_none() && self.initial_pool == ContextLimit::Auto,
             pool_clamped: false,
             pool_max: fixed_pool.unwrap_or(derived),
             slots,
@@ -491,6 +537,7 @@ impl LlamaCppSettings {
             // The user's own flag in `extra_args` wins, and the scheduler then keeps it.
             cpu_moe_layers: user_cpu_moe(&extra_args)
                 .unwrap_or_else(|| own.cpu_moe_layers.unwrap_or_default()),
+            moe_context_policy: own.moe_context_policy.unwrap_or_default(),
             max_wait_s: own.max_wait_s.or(row.max_wait_s).unwrap_or(default_wait),
             max_output_tokens: own.max_output_tokens.unwrap_or(self.max_output_tokens),
             extra_args,
@@ -881,6 +928,32 @@ mod tests {
             (NO_CONTEXT_LIMIT, INITIAL_POOL_TOKENS, 16)
         );
         assert!(launch.context_auto && !launch.pool_fixed);
+        // The pool starts at the ceiling the supervisor sizes (`initial_pool = "auto"`); a
+        // number starts it there, a fixed pool overrides both.
+        assert!(launch.pool_start_auto);
+        let numeric = config(&[(
+            user(),
+            "[runtime.llamacpp]
+initial_pool = 32768
+",
+        )])
+        .settings()
+        .unwrap()
+        .launch_of("any");
+        assert_eq!(
+            (numeric.pool_tokens, numeric.pool_start_auto),
+            (32_768, false)
+        );
+        let pinned = config(&[(
+            user(),
+            "[runtime.llamacpp]
+pool_tokens = 65536
+",
+        )])
+        .settings()
+        .unwrap()
+        .launch_of("any");
+        assert!(pinned.pool_fixed && !pinned.pool_start_auto);
         assert_eq!(check_launch(&launch), Ok(()));
         assert_eq!(
             (launch.cache_type_k.as_str(), launch.flash_attn.as_str()),

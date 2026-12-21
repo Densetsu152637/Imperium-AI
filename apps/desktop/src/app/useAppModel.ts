@@ -11,6 +11,7 @@ import { useDaemonLink, type DaemonLink } from "./useDaemonLink";
 import { useAttention } from "./wiring/useAttention";
 import { useWorkspaceWiring } from "./wiring/useWorkspaceWiring";
 import { workspaceActions } from "./workspaceActions";
+import { requestSettingsClose } from "../settings/closeGuard";
 
 /** The window as its views take it. */
 export type AppModel = ReturnType<typeof useAppModel>;
@@ -46,7 +47,7 @@ const useAppTour = ({ settingsModel, isDetached, client, overlays }: AppState, a
     approvalsWaiting,
     changeSettings: settingsModel.changeSettings,
     closeWindows: () => {
-      overlays.setShowSettings(false);
+      requestSettingsClose(() => overlays.setShowSettings(false));
       overlays.setShowConnectors(false);
       overlays.setShowPlugins(false);
     },

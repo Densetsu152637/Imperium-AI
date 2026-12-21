@@ -1,0 +1,153 @@
+//! How a turn reaches its model: clients, local slots, budgets and the call's accounting.
+
+use super::*;
+use crate::runtime::{CallSpec, CallTicket};
+
+impl Agent {
+    /// Tokens the next call's prompt is expected to take, for a local model's reservation: the
+    /// last call's exact count plus the messages added since, or on the first call every
+    /// message and the tool specs; estimates carry a 1.25 margin, each message 8 tokens of chat
+    /// template and the whole prompt 64.
+    pub(in crate::agent) fn prompt_estimate(&self, tools: &[(Category, String)]) -> u32 {
+        let total = match self.last_call {
+            Some((exact, covered)) if covered <= self.messages.len() => {
+                exact as f64
+                    + self.messages[covered..]
+                        .iter()
+                        .map(crate::runtime::message_tokens)
+                        .sum::<f64>()
+            }
+            _ => crate::runtime::prompt_tokens(
+                &self.messages,
+                tools.iter().map(|(_, text)| text.as_str()),
+            ),
+        };
+        crate::runtime::whole(total)
+    }
+
+    /// The client for one model call, with the slot held on a local model until the call ends.
+    pub(in crate::agent) async fn client(
+        &self,
+        holder: &str,
+        prompt_tokens: u32,
+        uncapped: bool,
+    ) -> Result<CallTicket, String> {
+        self.client_for(&self.model, holder, Some(prompt_tokens), uncapped)
+            .await
+    }
+
+    /// A client for one call to `model`, with the slot held on a local model until the lease
+    /// is dropped. `prompt_tokens` is the call's estimated prompt; `None` reserves the whole
+    /// context (a summary or a measurement outside the turn loop). Waits for a slot when every
+    /// one is busy, and loads the model first if it is not loaded.
+    pub(in crate::agent) async fn client_for(
+        &self,
+        model: &ResolvedModel,
+        holder: &str,
+        prompt_tokens: Option<u32>,
+        uncapped: bool,
+    ) -> Result<CallTicket, String> {
+        let priority = self.call_priority();
+        self.shared
+            .runtime
+            .open(
+                CallSpec {
+                    model,
+                    holder,
+                    prompt_tokens,
+                    uncapped,
+                    priority,
+                    agent: &self.id,
+                },
+                &|event| self.emit(event),
+            )
+            .await
+            .map_err(String::from)
+    }
+
+    /// Where this agent's calls rank in a local model's queue. A session a person ran now, or
+    /// that waited out its deferral, ranks as the user's.
+    pub(in crate::agent) fn call_priority(&self) -> Priority {
+        if self.shared.background.is_some() && !self.shared.controls.run_now().released() {
+            Priority::Background
+        } else {
+            Priority::Interactive
+        }
+    }
+
+    /// Why the next call to this agent's model must not happen.
+    pub(in crate::agent) async fn budget_stop(&self) -> Option<String> {
+        self.budget_stop_for(&self.model.spec).await
+    }
+
+    /// Why a call to the model `spec` must not happen: a used-up budget that blocks, or one
+    /// that asks and the person declined. A budget that asks waits here for approval, once for
+    /// the rest of the session's window; agents running in parallel raise one prompt, not one
+    /// each (the check is repeated once the prompt lock is held).
+    pub(in crate::agent) async fn budget_stop_for(&self, spec: &str) -> Option<String> {
+        let gate = self.shared.budget_gate.as_ref()?;
+        let mut turn = None;
+        loop {
+            match gate.check(spec) {
+                crate::BudgetVerdict::Go => return None,
+                crate::BudgetVerdict::Blocked(message) => return Some(message),
+                crate::BudgetVerdict::Ask { message, key } => {
+                    if turn.is_none() {
+                        turn = Some(self.shared.budget_ask.lock().await);
+                        continue;
+                    }
+                    if !self
+                        .approve_with("budget", &message, None, false, true)
+                        .await
+                    {
+                        return Some(format!("{message} The call was not approved."));
+                    }
+                    gate.confirm(&key);
+                }
+            }
+        }
+    }
+
+    pub(in crate::agent) fn outcome(&self, text: String, ok: bool, usage: Usage) -> TurnOutcome {
+        TurnOutcome {
+            text,
+            ok,
+            paused: false,
+            unfinished: false,
+            cost_usd: self.cost(&usage),
+            usage,
+        }
+    }
+
+    /// Books what the gateway charged for a model call that failed anyway (a charged conflict, a
+    /// stream that failed after it began): a `ModelCallCompleted` with no tokens and the charged
+    /// cost, which budgets and the usage record count like any other call. A charge of unknown
+    /// amount is booked as a call of unknown cost, with a notice. Does nothing for a failure that
+    /// carried no charge.
+    pub(in crate::agent) fn book_failed_call(
+        &self,
+        error: &imperium_models::ModelError,
+        spec: &str,
+    ) {
+        for event in self.shared.runtime.failed(spec, error) {
+            self.emit(event);
+        }
+    }
+
+    pub(in crate::agent) fn cost(&self, usage: &Usage) -> Option<f64> {
+        usage.cost(self.model.pricing.as_ref())
+    }
+
+    /// The event for this agent's finished model call; see [`ModelRuntime::completed`].
+    pub(in crate::agent) fn call_telemetry(
+        &self,
+        usage: &Usage,
+        started: Instant,
+        first_token: Option<Instant>,
+        queue_wait: Option<std::time::Duration>,
+    ) -> SessionEvent {
+        self.shared
+            .runtime
+            .completed(&self.model, usage, started, first_token, queue_wait)
+    }
+}

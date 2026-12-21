@@ -28,11 +28,11 @@ Which limits hold where:
   requested here, because macOS does not enforce `RLIMIT_AS`: the front polls the footprint and
   kills the worker over the limit (`pool.py`, `limits_macos.py`). The wall clock is the front's.
 - **Windows:** nothing is applied here; both limits are only requested on the command line.
-  The broker (not built yet) applies them through the worker's Job Object.
+  The broker applies them through the worker's Job Object.
 
 **The worker must not be spawned in production without these limits:** on Unix only through
 `pool.PosixSpawner`, which always passes them and enforces the wall clock (and, on macOS, the
-memory poll); on Windows only through the broker (not built yet), never through `PosixSpawner`.
+memory poll); on Windows only through the broker, never through `PosixSpawner`.
 
 The front maps the exit status (`pool.py`): `MEMORY` and `CPU` (or the hard limit's `SIGKILL`)
 are `limit`, `REFUSED` is `refused`, and `FRAME`, `CRASHED` and anything else are `crashed`.

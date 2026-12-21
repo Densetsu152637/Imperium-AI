@@ -29,7 +29,8 @@ use imperium_protocol::session::{
 };
 use tokio::sync::mpsc;
 
-use crate::{block_on, connect, thinking};
+use crate::rpc::{block_on, connect};
+use crate::thinking;
 
 #[allow(clippy::too_many_arguments)]
 pub fn run(
@@ -82,6 +83,9 @@ pub fn run(
                 subfolder,
                 read_only: read_only.then_some(true),
                 harness: None,
+                caller_key: None,
+                temporary_environment: None,
+                release_on_idle: None,
             })
             .await?;
         let mut session_id = session.session_id.clone();
@@ -303,6 +307,7 @@ impl Chat {
                         session_id: session_id.to_string(),
                         request_id,
                         decision: permission_answer(&line),
+                        caller_key: None,
                     })
                     .await?;
                 self.prompt();
@@ -555,6 +560,7 @@ impl Chat {
                             client
                                 .call::<SessionSubscribe>(SessionSubscribeParams {
                                     session_id: forked.clone(),
+                                    after: None,
                                 })
                                 .await?;
                             self.prompt();
@@ -582,6 +588,7 @@ impl Chat {
                         client
                             .call::<SessionSubscribe>(SessionSubscribeParams {
                                 session_id: result.session_id.clone(),
+                                after: None,
                             })
                             .await?;
                         self.prompt();
@@ -667,6 +674,7 @@ impl Chat {
                         client
                             .call::<SessionSubscribe>(SessionSubscribeParams {
                                 session_id: result.kept.clone(),
+                                after: None,
                             })
                             .await?;
                         self.prompt();
@@ -1243,6 +1251,8 @@ impl Chat {
             SessionEvent::ModelChanged { .. }
             | SessionEvent::ContextCompacted { .. }
             | SessionEvent::QueueChanged { .. } => {}
+            // Escalation's ledger; a client view of it is a later node.
+            SessionEvent::AgentRejected { .. } => {}
         }
     }
 

@@ -23,6 +23,11 @@ pub(crate) const REPLY_RESERVE_PERCENT: u64 = 15;
 /// When compacting, the conversation aims to use at most this share of the budget, so it can
 /// keep going for a while before it is full again.
 pub(crate) const TARGET_PERCENT: u64 = 60;
+/// Tokens of reply a mid-turn compaction leaves room for on a local model whose runtime does not
+/// say what its replies are reserved: the local runtime's default reply cap
+/// (`runtime.llamacpp.max_output_tokens`, and what it assumes for an uncapped reply). A local
+/// model's own reserve replaces it; a hosted model leaves none.
+pub(crate) const REPLY_HEADROOM_TOKENS: u64 = 8_192;
 /// The lowest share of the window `context.auto_compact_at` may be: lower, compaction could
 /// not get the conversation under its own trigger.
 pub(crate) const MIN_TRIGGER: f64 = 0.5;
@@ -82,9 +87,14 @@ pub enum SwitchError {
 }
 
 /// The tokens at which a mid-turn compaction starts: `at` (kept between [`MIN_TRIGGER`] and 1)
-/// of `window`.
-pub(crate) fn trigger_tokens(window: u64, at: f64) -> u64 {
-    (window as f64 * at.clamp(MIN_TRIGGER, 1.0)) as u64
+/// of `window`, but early enough to leave `headroom` tokens for the reply (the model's reply
+/// reserve, else [`REPLY_HEADROOM_TOKENS`]), so a window that cannot grow (a local model's KV
+/// pool) still has room to answer at the trigger. Never below [`MIN_TRIGGER`] of the window,
+/// where compaction could not get under its own trigger.
+pub(crate) fn trigger_tokens(window: u64, at: f64, headroom: u64) -> u64 {
+    let share = (window as f64 * at.clamp(MIN_TRIGGER, 1.0)) as u64;
+    let floor = (window as f64 * MIN_TRIGGER) as u64;
+    share.min(window.saturating_sub(headroom)).max(floor)
 }
 
 /// Whether a mid-turn compaction can help: not when the system prompt, tools, and carried
@@ -556,6 +566,38 @@ pub(crate) fn stale_results(
     keep_turns: usize,
     ejected: &dyn Fn(&str) -> bool,
 ) -> Vec<StaleResult> {
+    clearable_results(messages, keep_turns, ejected, false)
+}
+
+/// The last resort when a summary cannot be had and the conversation will not fit: the oldest
+/// tool results of any tool (not only the repeatable ones), outside the last `keep_turns`
+/// turns, replaced by stubs until `need` tokens are freed or none is left. Deterministic; the
+/// system prompt, the first brief, the calls and the recent turns stay, and pinned workflow
+/// context is never stubbed. May free less than `need`.
+pub(crate) fn trim_results(
+    messages: &[ChatMessage],
+    keep_turns: usize,
+    need: u64,
+    ejected: &dyn Fn(&str) -> bool,
+) -> Vec<StaleResult> {
+    let mut freed = 0;
+    let mut out = Vec::new();
+    for result in clearable_results(messages, keep_turns, ejected, true) {
+        if freed >= need {
+            break;
+        }
+        freed += result.freed_tokens;
+        out.push(result);
+    }
+    out
+}
+
+fn clearable_results(
+    messages: &[ChatMessage],
+    keep_turns: usize,
+    ejected: &dyn Fn(&str) -> bool,
+    any_tool: bool,
+) -> Vec<StaleResult> {
     let starts: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -598,7 +640,12 @@ pub(crate) fn stale_results(
                 let Some((name, arguments)) = calls.get(tool_call_id.as_str()) else {
                     continue;
                 };
-                if !CLEARABLE_TOOLS.contains(&name.as_str())
+                let wanted = if any_tool {
+                    !PINNED_TOOLS.contains(&name.as_str())
+                } else {
+                    CLEARABLE_TOOLS.contains(&name.as_str())
+                };
+                if !wanted
                     || content.len() < MIN_CLEAR_CHARS
                     || content.starts_with("error")
                     || content.starts_with(CLEARED_PREFIX)
@@ -838,9 +885,30 @@ mod tests {
 
     #[test]
     fn the_trigger_is_kept_in_a_sane_range() {
-        assert_eq!(trigger_tokens(10_000, 0.85), 8_500);
-        assert_eq!(trigger_tokens(10_000, 0.1), 5_000);
-        assert_eq!(trigger_tokens(10_000, 7.0), 10_000);
+        assert_eq!(trigger_tokens(100_000, 0.85, REPLY_HEADROOM_TOKENS), 85_000);
+        assert_eq!(trigger_tokens(100_000, 0.1, REPLY_HEADROOM_TOKENS), 50_000);
+        assert_eq!(
+            trigger_tokens(100_000, 7.0, REPLY_HEADROOM_TOKENS),
+            100_000 - REPLY_HEADROOM_TOKENS
+        );
+    }
+
+    #[test]
+    fn the_trigger_leaves_room_for_a_reply() {
+        // 85% of 32k would leave under 5k for the reply: the trigger keeps a whole reply free.
+        assert_eq!(trigger_tokens(32_768, 0.85, REPLY_HEADROOM_TOKENS), 24_576);
+        // A large window keeps its share; a small one is not cut below half.
+        assert_eq!(
+            trigger_tokens(188_370, 0.85, REPLY_HEADROOM_TOKENS),
+            160_114
+        );
+        assert_eq!(trigger_tokens(10_000, 0.85, REPLY_HEADROOM_TOKENS), 5_000);
+        assert_eq!(trigger_tokens(4_096, 0.85, REPLY_HEADROOM_TOKENS), 2_048);
+        // A larger reply cap moves the trigger earlier, so the whole reply still fits.
+        assert_eq!(trigger_tokens(65_536, 0.85, 16_384), 49_152);
+        assert_eq!(trigger_tokens(65_536, 0.85, 1_000), 55_705);
+        // No headroom (a hosted model): the configured share.
+        assert_eq!(trigger_tokens(12_000, 0.85, 0), 10_200);
     }
 
     #[test]
@@ -1323,6 +1391,35 @@ b"
             .into_iter()
             .map(|stale| stale.index)
             .collect()
+    }
+
+    #[test]
+    fn the_fallback_trim_stubs_any_old_result_oldest_first_until_enough_is_freed() {
+        let messages = aged();
+        let indices = |need| -> Vec<usize> {
+            trim_results(&messages, 2, need, &|_| false)
+                .into_iter()
+                .map(|trimmed| trimmed.index)
+                .collect()
+        };
+        let everything = indices(u64::MAX);
+        // The command's output goes too, which the repeatable-only clearing keeps...
+        let command = messages
+            .iter()
+            .position(
+                |m| matches!(m, ChatMessage::Tool { tool_call_id, .. } if tool_call_id == "c1"),
+            )
+            .unwrap();
+        assert!(everything.contains(&command));
+        assert!(!cleared_indices(&messages, 2).contains(&command));
+        // ...but pinned context, errors and the recent turns stay, and the order is oldest first.
+        assert!(everything.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(everything.len(), 3, "{everything:?}");
+        // Only as much as is needed: the oldest result alone frees enough for a small need.
+        assert_eq!(indices(1), everything[..1]);
+        assert!(indices(0).is_empty());
+        // Nothing to trim when the only turn is the recent one.
+        assert!(trim_results(&messages[..3], 2, u64::MAX, &|_| false).is_empty());
     }
 
     #[test]

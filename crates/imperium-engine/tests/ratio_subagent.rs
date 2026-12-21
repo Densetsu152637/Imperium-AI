@@ -248,6 +248,7 @@ fn reader(harness: &str) -> imperium_extensions::AgentDef {
         tools: Some(vec!["read_file".into()]),
         no_tools: false,
         model: None,
+        tier: None,
         skills: Vec::new(),
         namespace: None,
         prompt: String::new(),
