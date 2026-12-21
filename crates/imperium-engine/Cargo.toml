@@ -24,9 +24,8 @@ imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 imperium-script = { version = "0.2.0", path = "../imperium-script" }
 imperium-tools = { version = "0.2.0", path = "../imperium-tools" }
 imperium-workflow = { version = "0.2.0", path = "../imperium-workflow" }
-# Ratio, the harness language, at the candidate commit in `harnesses/RATIO_REV`.
-# Use the GitHub release tag before landing on the release train.
-ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", rev = "0d6a12e40ef80c8404fdf5ec3dfb25c2476ac69e" }
+# Ratio, the harness language, at the release tag for `harnesses/RATIO_REV`.
+ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.8.0" }
 reqwest = "0.13.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -58,6 +57,6 @@ imperium-memory = { path = "../imperium-memory" }
 imperium-web = { path = "../imperium-web", features = ["test-support"] }
 imperium-workflow = { path = "../imperium-workflow" }
 # Ratio's host contract suite (`ratio::host_tests`), run against `RatioHost`.
-ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", rev = "0d6a12e40ef80c8404fdf5ec3dfb25c2476ac69e", features = ["host-tests"] }
+ratio-lang = { git = "https://github.com/Densetsu152637/Ratio", tag = "v0.8.0", features = ["host-tests"] }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "test-util"] }

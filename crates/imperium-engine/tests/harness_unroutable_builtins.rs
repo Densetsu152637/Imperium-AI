@@ -3,9 +3,9 @@
 //! Ratio v0.7.0 declared `context.safe_point` and `context.compact` as `@effect(model)`, but its
 //! guard routes a model effect only when the call carries a rendered model request, so a program
 //! that called either one failed with `Unsupported` ("reaches no host: the guard has no rule for
-//! it"); Emperor's closed-book guard hit it (#561). The pinned Ratio candidate (`0d6a12e`, including Ratio PR #72)
-//! routes both as plain host effects, so the list is empty. Add an entry to `UNROUTABLE` when a
-//! built-in is found that the pinned Ratio cannot route.
+//! it"); Emperor's closed-book guard hit it (#561). Ratio v0.8.0 includes the fix in Ratio PR #72:
+//! it routes both as plain host effects, so the list is empty. Add an entry to `UNROUTABLE`
+//! when the pinned Ratio cannot route a built-in.
 
 use std::path::{Path, PathBuf};
 
