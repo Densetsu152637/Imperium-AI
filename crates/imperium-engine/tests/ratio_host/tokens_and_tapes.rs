@@ -131,7 +131,7 @@ fn a_tape_of_an_older_version_is_refused() {
     ))
     .expect_err("the old tape is refused");
     assert!(refused.contains("the tape was refused"), "{refused}");
-    assert!(refused.contains("reads versions [8, 9, 10]"), "{refused}");
+    assert!(refused.contains("reads versions [8, 9]"), "{refused}");
 }
 
 /// RatioHost stage 4: a labelled value the host shows (an event's argument) leaves it only as

@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 
 RATIO="${RATIO:-ratio}"
 VERSION="0.7.0"
-DRAFT="0.48"
+DRAFT="0.47"
 
 version="$("$RATIO" --version)"
 echo "$version"

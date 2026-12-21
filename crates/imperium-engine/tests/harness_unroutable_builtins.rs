@@ -1,16 +1,15 @@
 //! The shipped harnesses call only built-ins Ratio's guard can route to a host.
 //!
-//! Ratio v0.7.0 declared `context.safe_point` and `context.compact` as `@effect(model)`, but its
+//! Ratio v0.7.0 declares `context.safe_point` and `context.compact` as `@effect(model)`, but its
 //! guard routes a model effect only when the call carries a rendered model request, so a program
-//! that called either one failed with `Unsupported` ("reaches no host: the guard has no rule for
-//! it"); Emperor's closed-book guard hit it (#561). The pinned Ratio (`5582a5d`, Ratio PR #72)
-//! routes both as plain host effects, so the list is empty. Add an entry to `UNROUTABLE` when a
-//! built-in is found that the pinned Ratio cannot route.
+//! that calls either one fails with `Unsupported` ("reaches no host: the guard has no rule for
+//! it"). Emperor called `context.safe_point` and every turn that armed its closed-book guard
+//! failed. Drop an entry from `UNROUTABLE` when a Ratio release routes it.
 
 use std::path::{Path, PathBuf};
 
 /// Built-ins a program cannot call under the pinned Ratio (`harnesses/RATIO_REV`).
-const UNROUTABLE: [&str; 0] = [];
+const UNROUTABLE: [&str; 2] = ["context.safe_point(", "context.compact("];
 
 /// Every `.ratio` source under `dir`, found recursively.
 fn ratio_sources(dir: &Path) -> Vec<PathBuf> {
@@ -32,12 +31,12 @@ fn ratio_sources(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The calls in `source` to a built-in in `UNROUTABLE`, as `line: text`, comments skipped.
-fn unroutable_calls(source: &str, unroutable: &[&str]) -> Vec<String> {
+fn unroutable_calls(source: &str) -> Vec<String> {
     source
         .lines()
         .enumerate()
         .filter(|(_, line)| !line.trim_start().starts_with("//"))
-        .filter(|(_, line)| unroutable.iter().any(|b| line.contains(b)))
+        .filter(|(_, line)| UNROUTABLE.iter().any(|b| line.contains(b)))
         .map(|(n, line)| format!("{}: {}", n + 1, line.trim()))
         .collect()
 }
@@ -51,7 +50,7 @@ fn no_shipped_harness_calls_a_builtin_ratios_guard_cannot_route() {
         .iter()
         .flat_map(|path| {
             let source = std::fs::read_to_string(path).unwrap_or_default();
-            unroutable_calls(&source, &UNROUTABLE)
+            unroutable_calls(&source)
                 .into_iter()
                 .map(|call| format!("{}:{call}", path.display()))
                 .collect::<Vec<_>>()
@@ -64,7 +63,7 @@ fn no_shipped_harness_calls_a_builtin_ratios_guard_cannot_route() {
 fn the_scan_finds_a_call_and_skips_a_comment() {
     let source = "// context.safe_point(conv)\nlet a = 1\n  context.safe_point(conv)\n";
     assert_eq!(
-        unroutable_calls(source, &["context.safe_point("]),
+        unroutable_calls(source),
         vec!["3: context.safe_point(conv)"]
     );
 }

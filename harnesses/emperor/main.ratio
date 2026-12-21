@@ -198,11 +198,11 @@ pub harness turn(turn: Turn) -> Reply
       break { text: with_risks("Stopped at the step limit.", risks), status: ReplyStatus.step_limit }
     }
     // E3: a reply the guard may replace is rolled back to `before` and the shown text appended.
-    // The safe point is taken first (Ratio routes `context.safe_point` as a plain host effect), so
-    // steering that waits when the call starts lands before `before` and stays out of a replaced
-    // reply; steering that arrives during the model call lands after it.
+    // `model.chat` on the main conversation takes the safe point itself, so steering that waits
+    // when the call starts lands after `before` and goes with a replaced reply. Ratio v0.7.0
+    // declares `context.safe_point` an `@effect(model)` its guard cannot route (`Unsupported`),
+    // so the harness cannot take it first; use it once Ratio routes it.
     let armed = guard_due(tool_free, guarded, not maybe.is_none(session.plan()))
-    context.safe_point(conv)
     let before = context.mark(conv)
     let reply = model.chat(conv)
     steps += 1
