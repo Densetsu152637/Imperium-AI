@@ -30,6 +30,7 @@ fn alias_card(model: &crate::ResolvedModel, runtime: &crate::runtime::ModelRunti
         },
         structured,
         logprobs,
+        thinking_cap: false,
         prices: model.pricing.as_ref().map(|p| ::ratio::frame::Prices {
             input: micros(p.input_usd_per_mtok),
             output: micros(p.output_usd_per_mtok),
