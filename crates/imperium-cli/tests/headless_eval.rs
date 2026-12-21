@@ -24,6 +24,9 @@ use imperium_protocol::methods::{
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
+#[path = "headless_eval/doctrine_lanes.rs"]
+mod doctrine_lanes;
+
 #[derive(Parser)]
 struct Wrap {
     #[command(flatten)]
