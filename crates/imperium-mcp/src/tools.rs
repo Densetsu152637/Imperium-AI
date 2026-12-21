@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use imperium_api::{
-    StartFuture, ToolCheck, ToolContext, ToolFuture, ToolGroup, ToolProvider, ToolSpec,
-    truncate_chars,
+    PromptFuture, PromptInfo, StartFuture, ToolCheck, ToolContext, ToolFuture, ToolGroup,
+    ToolProvider, ToolSpec, truncate_chars,
 };
 
 use crate::{McpServers, ServerSpec, TokenSource};
@@ -66,6 +66,23 @@ impl ToolProvider for McpTools {
                     )
                 })
                 .collect()
+        })
+    }
+
+    fn prompts(&self) -> Vec<PromptInfo> {
+        self.servers().map(McpServers::prompts).unwrap_or_default()
+    }
+
+    fn get_prompt<'a>(
+        &'a self,
+        command: &'a str,
+        arguments: Vec<(String, String)>,
+    ) -> PromptFuture<'a> {
+        Box::pin(async move {
+            match self.servers() {
+                Some(servers) => servers.get_prompt(command, arguments).await,
+                None => Err(format!("unknown MCP prompt {command}")),
+            }
         })
     }
 

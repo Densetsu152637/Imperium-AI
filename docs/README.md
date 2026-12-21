@@ -13,7 +13,7 @@ implemented behaviour and to mark anything still aspirational.
 | 05  | [Tools and isolation](05-tools-and-isolation.md)  | Tools, MCP, web, code execution, isolation tiers, SSH         |
 | 06  | [Extensibility](06-extensibility.md)              | Plugins, skills, hooks, UI mods, telemetry API, permissions   |
 | 07  | [Desktop interface](07-desktop-ui.md)             | Layout, scaling, ultrawide, theming                           |
-| 08  | [Agent policy](08-agent-policy.md)                | Agent-Custom-Workflow integration and overrides               |
+| 08  | [Agent policy](08-agent-policy.md)                | Imperium Doctrine integration and overrides                   |
 | 09  | [Media generation](09-media-generation.md)        | Image, video, and audio models                                |
 | 10  | [Configuration](10-configuration.md)              | Config layers, schema, secrets                                |
 | 11  | [CI/CD and releases](11-ci-cd.md)                 | Checks, release channels, bundles, runtime packs              |
@@ -25,6 +25,8 @@ implemented behaviour and to mark anything still aspirational.
 | 18  | [Workflow contract](18-workflow-contract.md)      | Public contract for custom workflows; context retrieval (RAG) |
 | 20  | [Claude harness](20-claude-harness.md)            | `imperium mcp-serve`: Claude Code drives sessions and tests agents |
 | 21  | [Knowledge agents](21-knowledge-agents.md)        | Subagents that keep loaded context and answer other agents' questions (stage 1 implemented) |
+| 22  | [UI design principles](22-ui-design-principles.md) | The rules every interface follows: tiers, tokens, states, accessibility, copy; the UI feature checklist and reviewer checks |
+| 23  | [Cloud API client](23-cloud-api-client.md) | The public wire crate `imperium-cloud-client`, where the private contract lives, and how the two stay in step |
 
 ## Conventions
 

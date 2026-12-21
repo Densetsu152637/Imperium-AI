@@ -47,13 +47,18 @@ impl ContextLimit {
 
     /// Reads `auto` or a whole number of tokens.
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_setting(text, "context")
+    }
+
+    /// Reads `auto` or a whole number of tokens for the setting `name`, which the error names.
+    pub fn parse_setting(text: &str, name: &str) -> Result<Self, String> {
         let text = text.trim();
         if text.eq_ignore_ascii_case("auto") {
             return Ok(ContextLimit::Auto);
         }
         text.parse()
             .map(ContextLimit::Tokens)
-            .map_err(|_| format!("context must be \"auto\" or a number of tokens, not {text:?}"))
+            .map_err(|_| format!("{name} must be \"auto\" or a number of tokens, not {text:?}"))
     }
 }
 
@@ -110,6 +115,144 @@ impl<'de> Deserialize<'de> for ContextLimit {
         deserializer.deserialize_any(Visitor)
     }
 }
+/// What gives way when a mixture-of-experts model's KV pool and its experts compete for the
+/// GPU's memory (`moe_context_policy`). Every expert layer left in RAM is CPU work on each
+/// token, so a larger pool is paid for in speed. Dense models ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoeContextPolicy {
+    /// The context ceiling stops where the next token of context would move another expert
+    /// layer to RAM, beyond the split at the working context: decode speed first.
+    Speed,
+    /// The ceiling grows as far as all layers stay on the GPU, spilling experts to RAM to make
+    /// room: context first. The default until a measured run shows `speed` better.
+    #[default]
+    Context,
+}
+
+impl std::fmt::Display for MoeContextPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            MoeContextPolicy::Speed => "speed",
+            MoeContextPolicy::Context => "context",
+        })
+    }
+}
+
+/// How many layers of a mixture-of-experts model keep their expert tensors in system RAM
+/// (llama.cpp's `--n-cpu-moe`, counted from the first layer): `auto` (the default: the
+/// scheduler's planner keeps the fewest there that let the rest and the KV pool fit the GPU,
+/// and moves them as the pool and free memory change), `off` (none), or a fixed number.
+/// Written as `"auto"`, `"off"` or an integer (0 is `off`). Dense models ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum CpuMoeLayers {
+    Off,
+    #[default]
+    Auto,
+    Layers(u32),
+}
+
+impl CpuMoeLayers {
+    /// Reads `off`, `auto` or a whole number of layers.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        if text.eq_ignore_ascii_case("off") {
+            return Ok(CpuMoeLayers::Off);
+        }
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(CpuMoeLayers::Auto);
+        }
+        text.parse::<u32>().map(CpuMoeLayers::from).map_err(|_| {
+            format!("cpu_moe_layers must be \"off\", \"auto\" or a number of layers, not {text:?}")
+        })
+    }
+}
+
+impl From<u32> for CpuMoeLayers {
+    fn from(layers: u32) -> Self {
+        if layers == 0 {
+            CpuMoeLayers::Off
+        } else {
+            CpuMoeLayers::Layers(layers)
+        }
+    }
+}
+
+impl std::fmt::Display for CpuMoeLayers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CpuMoeLayers::Off => f.write_str("off"),
+            CpuMoeLayers::Auto => f.write_str("auto"),
+            CpuMoeLayers::Layers(layers) => write!(f, "{layers}"),
+        }
+    }
+}
+
+impl Serialize for CpuMoeLayers {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            CpuMoeLayers::Off => serializer.serialize_str("off"),
+            CpuMoeLayers::Auto => serializer.serialize_str("auto"),
+            CpuMoeLayers::Layers(layers) => serializer.serialize_u32(*layers),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CpuMoeLayers {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = CpuMoeLayers;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("\"off\", \"auto\" or a number of layers")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<CpuMoeLayers, E> {
+                u32::try_from(value)
+                    .map(CpuMoeLayers::from)
+                    .map_err(|_| E::custom("cpu_moe_layers is too large"))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<CpuMoeLayers, E> {
+                u64::try_from(value)
+                    .map_err(|_| E::custom("cpu_moe_layers cannot be negative"))
+                    .and_then(|value| self.visit_u64(value))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<CpuMoeLayers, E> {
+                CpuMoeLayers::parse(value).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// The expert offload a model's `extra_args` set themselves, the last one counting:
+/// `--n-cpu-moe N` / `-ncmoe N` (also written `=N`) as that many layers, `--cpu-moe` / `-cmoe`
+/// as every layer. `None` when they set none, or the count does not read.
+pub(crate) fn user_cpu_moe(args: &[String]) -> Option<CpuMoeLayers> {
+    let mut found = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value.to_string())),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "--n-cpu-moe" | "-ncmoe" => {
+                let value = inline.or_else(|| args.next().cloned());
+                if let Some(layers) = value.and_then(|value| value.trim().parse::<u32>().ok()) {
+                    found = Some(CpuMoeLayers::from(layers));
+                }
+            }
+            "--cpu-moe" | "-cmoe" => found = Some(CpuMoeLayers::Layers(u32::MAX)),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// KV cache types `llama-server` accepts for `--cache-type-k` and `--cache-type-v`.
 pub const CACHE_TYPES: [&str; 9] = [
     "f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1",
@@ -194,6 +337,11 @@ pub struct LocalModelSettings {
     pub flash_attn: Option<String>,
     /// Cap on the GPU layers the planner places.
     pub max_gpu_layers: Option<u32>,
+    /// Layers whose expert tensors stay in RAM (`--n-cpu-moe`); see [`CpuMoeLayers`].
+    pub cpu_moe_layers: Option<CpuMoeLayers>,
+    /// `speed` or `context` (the default): what gives way for a mixture-of-experts model's
+    /// KV pool; see [`MoeContextPolicy`]. An explicit `context` or `pool_tokens` always wins.
+    pub moe_context_policy: Option<MoeContextPolicy>,
     pub max_wait_s: Option<u64>,
     /// Most tokens one reply may generate before it is retried without a cap; 0 = no cap.
     pub max_output_tokens: Option<u32>,
@@ -270,6 +418,10 @@ pub struct ModelLaunch {
     pub pool_tokens: u32,
     /// A setting fixes `pool_tokens`, so the pool never grows.
     pub pool_fixed: bool,
+    /// The pool no setting fixes starts at the context ceiling (`runtime.llamacpp.initial_pool`
+    /// is `auto`), which the supervisor sizes, so no agent's call restarts the model to grow it.
+    /// False when a setting fixes the pool or sets the start, which is then `pool_tokens`.
+    pub pool_start_auto: bool,
     /// Most tokens the pool may grow to when several agents fill it: what fits in memory beside
     /// the weights, at most every slot at the full context. From the settings alone it is
     /// `pool_tokens`; the supervisor sizes it.
@@ -283,6 +435,10 @@ pub struct ModelLaunch {
     pub cache_type_v: String,
     pub flash_attn: String,
     pub max_gpu_layers: Option<u32>,
+    /// Mixture-of-experts layers whose experts stay in RAM; the planner resolves `auto`.
+    pub cpu_moe_layers: CpuMoeLayers,
+    /// What gives way for a mixture-of-experts model's pool; see [`MoeContextPolicy`].
+    pub moe_context_policy: MoeContextPolicy,
     pub max_wait_s: u64,
     pub max_output_tokens: u32,
     /// The global arguments, then the model's.
@@ -333,15 +489,22 @@ impl LlamaCppSettings {
                 .or(self.slots)
                 .unwrap_or_else(|| DEFAULT_SLOTS.max(self.parallel))
         };
-        // The pool starts small and grows on demand; a small fixed context times the calls
+        // `initial_pool = auto` starts the pool at its ceiling, which the supervisor sizes;
+        // `pool_tokens` then only stands for the start the fit search begins from. A number
+        // starts it there and lets it grow on demand; a small fixed context times the calls
         // that may share it is smaller still.
+        let start = self
+            .initial_pool
+            .tokens()
+            .unwrap_or(INITIAL_POOL_TOKENS)
+            .max(1);
         let (context, derived) = match limit {
-            ContextLimit::Auto => (NO_CONTEXT_LIMIT, INITIAL_POOL_TOKENS),
+            ContextLimit::Auto => (NO_CONTEXT_LIMIT, start),
             ContextLimit::Tokens(context) => (
                 context,
                 context
                     .saturating_mul(if on_lane { slots } else { self.parallel })
-                    .clamp(1, INITIAL_POOL_TOKENS),
+                    .clamp(1, start),
             ),
         };
         let fixed_pool = own.pool_tokens.or(self.pool_tokens);
@@ -363,6 +526,7 @@ impl LlamaCppSettings {
             context_auto: limit == ContextLimit::Auto,
             pool_tokens: fixed_pool.unwrap_or(derived),
             pool_fixed: fixed_pool.is_some(),
+            pool_start_auto: fixed_pool.is_none() && self.initial_pool == ContextLimit::Auto,
             pool_clamped: false,
             pool_max: fixed_pool.unwrap_or(derived),
             slots,
@@ -370,6 +534,10 @@ impl LlamaCppSettings {
             cache_type_v: own.cache_type_v.unwrap_or_else(|| self.cache_type.clone()),
             flash_attn: own.flash_attn.unwrap_or_else(|| self.flash_attn.clone()),
             max_gpu_layers: own.max_gpu_layers,
+            // The user's own flag in `extra_args` wins, and the scheduler then keeps it.
+            cpu_moe_layers: user_cpu_moe(&extra_args)
+                .unwrap_or_else(|| own.cpu_moe_layers.unwrap_or_default()),
+            moe_context_policy: own.moe_context_policy.unwrap_or_default(),
             max_wait_s: own.max_wait_s.or(row.max_wait_s).unwrap_or(default_wait),
             max_output_tokens: own.max_output_tokens.unwrap_or(self.max_output_tokens),
             extra_args,
@@ -760,6 +928,32 @@ mod tests {
             (NO_CONTEXT_LIMIT, INITIAL_POOL_TOKENS, 16)
         );
         assert!(launch.context_auto && !launch.pool_fixed);
+        // The pool starts at the ceiling the supervisor sizes (`initial_pool = "auto"`); a
+        // number starts it there, a fixed pool overrides both.
+        assert!(launch.pool_start_auto);
+        let numeric = config(&[(
+            user(),
+            "[runtime.llamacpp]
+initial_pool = 32768
+",
+        )])
+        .settings()
+        .unwrap()
+        .launch_of("any");
+        assert_eq!(
+            (numeric.pool_tokens, numeric.pool_start_auto),
+            (32_768, false)
+        );
+        let pinned = config(&[(
+            user(),
+            "[runtime.llamacpp]
+pool_tokens = 65536
+",
+        )])
+        .settings()
+        .unwrap()
+        .launch_of("any");
+        assert!(pinned.pool_fixed && !pinned.pool_start_auto);
         assert_eq!(check_launch(&launch), Ok(()));
         assert_eq!(
             (launch.cache_type_k.as_str(), launch.flash_attn.as_str()),
@@ -1355,6 +1549,82 @@ enabled = false
         // Without the file there is nothing to report.
         std::fs::remove_file(paths.app_models_file()).unwrap();
         assert!(load(&paths, None, []).unwrap().warnings().is_empty());
+    }
+
+    #[test]
+    fn cpu_moe_layers_read_as_off_auto_or_a_number() {
+        let settings = config(&[(
+            user(),
+            r#"
+[runtime.llamacpp.models."A"]
+cpu_moe_layers = "auto"
+[runtime.llamacpp.models."B"]
+cpu_moe_layers = 24
+[runtime.llamacpp.models."C"]
+cpu_moe_layers = 0
+"#,
+        )])
+        .settings()
+        .unwrap();
+        assert_eq!(
+            settings.launch_of("A").cpu_moe_layers,
+            crate::CpuMoeLayers::Auto
+        );
+        assert_eq!(
+            settings.launch_of("B").cpu_moe_layers,
+            crate::CpuMoeLayers::Layers(24)
+        );
+        assert_eq!(
+            settings.launch_of("C").cpu_moe_layers,
+            crate::CpuMoeLayers::Off
+        );
+        assert_eq!(
+            settings.launch_of("D").cpu_moe_layers,
+            crate::CpuMoeLayers::Auto,
+            "the default"
+        );
+        // A change restarts a loaded model.
+        assert!(
+            settings
+                .launch_of("A")
+                .restarts_for(&settings.launch_of("B"))
+        );
+        assert_eq!(
+            crate::CpuMoeLayers::parse(" AUTO "),
+            Ok(crate::CpuMoeLayers::Auto)
+        );
+        assert!(crate::CpuMoeLayers::parse("some").is_err());
+        // The user's own flag in extra_args is the count used everywhere.
+        let own = config(&[(
+            user(),
+            r#"
+[runtime.llamacpp.models."E"]
+cpu_moe_layers = "auto"
+extra_args = ["--n-cpu-moe", "8"]
+[runtime.llamacpp.models."F"]
+extra_args = ["-cmoe"]
+[runtime.llamacpp.models."G"]
+extra_args = ["--n-cpu-moe=5", "--threads", "8"]
+"#,
+        )])
+        .settings()
+        .unwrap();
+        assert_eq!(
+            own.launch_of("E").cpu_moe_layers,
+            crate::CpuMoeLayers::Layers(8)
+        );
+        assert_eq!(
+            own.launch_of("F").cpu_moe_layers,
+            crate::CpuMoeLayers::Layers(u32::MAX)
+        );
+        assert_eq!(
+            own.launch_of("G").cpu_moe_layers,
+            crate::CpuMoeLayers::Layers(5)
+        );
+        assert_eq!(
+            super::user_cpu_moe(&["--n-cpu-moe".into(), "x".into()]),
+            None
+        );
     }
 
     #[test]

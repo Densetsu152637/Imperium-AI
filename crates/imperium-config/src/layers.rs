@@ -197,16 +197,19 @@ impl Config {
         config
     }
 
-    /// Looks up a dotted key such as `daemon.port`.
+    /// Looks up a dotted key such as `daemon.port`, written as TOML writes one: a part may be
+    /// quoted, so a local model whose id holds a dot is
+    /// `runtime.llamacpp.models."Qwen3.5-9B-Q8_0".context`.
     pub fn explain(&self, key: &str) -> Option<Explained<'_>> {
-        let mut parts = key.split('.');
-        let mut value = self.merged.get(parts.next()?)?;
-        for part in parts {
+        let parts = key_parts(key)?;
+        let (first, rest) = parts.split_first()?;
+        let mut value = self.merged.get(first)?;
+        for part in rest {
             value = value.as_table()?.get(part)?;
         }
         Some(Explained {
             value,
-            source: self.origins.get(key),
+            source: self.origins.get(&parts.join(".")),
         })
     }
 
@@ -248,6 +251,21 @@ impl Config {
             .collect();
         warnings.extend(settings.worktrees.drop_invalid());
         warnings
+    }
+
+    /// The warning for a `sessions.worktree_dir` that a non-default `worktrees.location`
+    /// supersedes (`WorktreeSettings::superseded_worktree_dir`). Kept apart from
+    /// [`Self::worktree_warnings`], which a write refuses to add to: setting
+    /// `worktrees.location` while the old key is still there is allowed, and only reported.
+    pub fn superseded_worktree_warnings(&self) -> Vec<String> {
+        let Ok(settings) = self.settings() else {
+            return Vec::new();
+        };
+        settings
+            .worktrees
+            .superseded_worktree_dir(&settings.sessions)
+            .into_iter()
+            .collect()
     }
 
     /// [`Self::settings`], except that a worktree setting that would be ignored with a warning
@@ -313,6 +331,27 @@ fn merge_into(
                 target.insert(key, incoming);
             }
         }
+    }
+}
+
+/// The parts of a dotted TOML key (`a.b`, `a."b.c"`), unquoted; `None` when it does not read as
+/// one.
+pub fn key_parts(key: &str) -> Option<Vec<String>> {
+    let parsed = toml_edit::Key::parse(key).ok()?;
+    Some(parsed.iter().map(|part| part.get().to_owned()).collect())
+}
+
+/// A local model's own setting, `runtime.llamacpp.models."<id>".<setting>` (the id quoted or
+/// not), as the id and the setting. Such keys are not in the settings table: they are saved in
+/// the app file, as the model dialog saves them.
+pub fn local_model_key(key: &str) -> Option<(String, String)> {
+    match key_parts(key)?.as_slice() {
+        [runtime, llamacpp, models, id, setting]
+            if runtime == "runtime" && llamacpp == "llamacpp" && models == "models" =>
+        {
+            Some((id.clone(), setting.clone()))
+        }
+        _ => None,
     }
 }
 
@@ -386,8 +425,84 @@ fn read_layers(
         }
         Err(error) => return Err(error),
     }
-    layers.extend(narrow_limits(&layers, Layer::from_env(env), warnings));
+    let env: Vec<(String, String)> = env.into_iter().collect();
+    let spawned = env.iter().any(|(name, _)| name == SPAWNED_MARK);
+    let mut variables = without_escalation_variables(Layer::from_env(env), warnings);
+    if spawned {
+        variables = without_user_only_variables(variables, warnings);
+    }
+    layers.extend(narrow_limits(&layers, variables, warnings));
     Ok(layers)
+}
+
+/// The `IMPERIUM_*` layers without the `escalation.*` keys, each one named in `warnings`: an
+/// environment variable cannot bind escalation, whoever started the process (a variable is
+/// inherited by anything the daemon starts, so it is not the user's own word).
+fn without_escalation_variables(variables: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
+    variables
+        .into_iter()
+        .filter(|layer| {
+            let Source::Environment(name) = &layer.source else {
+                return true;
+            };
+            let key = name
+                .strip_prefix(ENV_PREFIX)
+                .unwrap_or(name)
+                .split(ENV_SEPARATOR)
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .join(".");
+            if key != "escalation" && !key.starts_with("escalation.") {
+                return true;
+            }
+            warnings.push(format!(
+                "environment variable {name}: ignored {key}: escalation is bound only from your \
+                 own config.toml, never from the environment"
+            ));
+            false
+        })
+        .collect()
+}
+
+/// What every command the daemon starts for an agent carries in its environment (as
+/// `imperium-tools`' `SPAWNED_MARK`). A daemon started on demand by such a command inherits it,
+/// with whatever `IMPERIUM_*` variables the agent set.
+const SPAWNED_MARK: &str = "IMPERIUM_SPAWNED_BY_DAEMON";
+
+/// The `IMPERIUM_*` layers of a process that carries [`SPAWNED_MARK`] (a daemon or a CLI an
+/// agent's command started), without those that set a setting only the user changes
+/// (`imperium_policy::settings::user_only`), each one named in `warnings`: an agent could
+/// otherwise start the daemon with `IMPERIUM_PERMISSIONS__MODE=full` or
+/// `IMPERIUM_DAEMON__SERVER=true` and widen what it may do. `limits.*` and `hardware.ram_mb` stay,
+/// since [`narrow_limits`] lets a variable only lower them. Best effort: the mark is read from
+/// the environment, which an agent's command can unset first; no process ancestry is checked.
+fn without_user_only_variables(variables: Vec<Layer>, warnings: &mut Vec<String>) -> Vec<Layer> {
+    variables
+        .into_iter()
+        .filter(|layer| {
+            let Source::Environment(name) = &layer.source else {
+                return true;
+            };
+            let key = name
+                .strip_prefix(ENV_PREFIX)
+                .unwrap_or(name)
+                .split(ENV_SEPARATOR)
+                .map(str::to_ascii_lowercase)
+                .collect::<Vec<_>>()
+                .join(".");
+            let narrowed =
+                key == "limits" || key.starts_with("limits.") || key == "hardware.ram_mb";
+            if narrowed || !imperium_policy::settings::user_only(&key) {
+                return true;
+            }
+            warnings.push(format!(
+                "environment variable {name}: ignored {key}: this process was started by a \
+                 command an agent ran ({SPAWNED_MARK} is set), so a variable may not change a \
+                 setting only you change; set it in your config.toml or from your own terminal"
+            ));
+            false
+        })
+        .collect()
 }
 
 /// `IMPERIUM_LIMITS__*` variables may only lower a cap: an on-demand daemon can inherit the
@@ -457,6 +572,7 @@ pub fn load(
     let mut config = Config::from_layers(layers);
     warnings.extend(config.secret_reference_warnings());
     warnings.extend(config.worktree_warnings());
+    warnings.extend(config.superseded_worktree_warnings());
     config.warnings = warnings;
     Ok(config)
 }
@@ -501,13 +617,22 @@ pub(crate) const ENVIRONMENT_ONLY_SETTINGS: &[&str] = &["daemon.server"];
 /// Settings read only from the user's own `config.toml` and the environment, never from the app
 /// settings file (which the desktop app and `config.set` write, and an agent's command can reach)
 /// or a project's files (which are not layers at all): where secrets are kept, where the
-/// GitHub token comes from, and where the local socket's folder is (a socket in a folder an
-/// agent chose would put the daemon's endpoint file, and its token, where a command can read it).
+/// GitHub token comes from, where the local socket's folder is (a socket in a folder an
+/// agent chose would put the daemon's endpoint file, and its token, where a command can read it),
+/// and the remote TLS listener (an agent turning it on, or naming its token secret, would open
+/// the daemon to the network).
 pub(crate) const USER_ONLY_SETTINGS: &[&str] = &[
     "secrets.store",
     "secrets.directory",
     "github.token_source",
     "daemon.socket_dir",
+    // The escalation binding (a takeover of a task that keeps being rejected): only the user's own
+    // config.toml binds it, and not the environment either (`without_escalation_variables`).
+    "escalation.profile",
+    "escalation.kinds",
+    "escalation.threshold",
+    // The whole table, so a key added to it later is covered too.
+    "remote.tls",
 ];
 
 /// `layer` without the [`USER_ONLY_SETTINGS`], each one it held named in `warnings`.
@@ -657,6 +782,193 @@ mod tests {
         assert!(config.explain("daemon.missing").is_none());
     }
 
+    /// Escalation is bound only from the user's own `config.toml`: the app settings file, an
+    /// environment variable (the user's own shell included) and a project's files cannot bind it,
+    /// and each says so. Nothing is bound by default.
+    #[test]
+    fn escalation_is_bound_only_from_the_users_own_config_file() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let unbound = load(&paths, None, []).unwrap();
+        let settings = unbound.settings().unwrap();
+        assert!(!settings.escalation.bound());
+        assert_eq!(settings.escalation.kinds, ["critic_rejected"]);
+        assert_eq!(settings.escalation.threshold, 2);
+
+        let bound_elsewhere = "[escalation]
+profile = 'consul'
+kinds = ['tool_failed']
+threshold = 3
+";
+        std::fs::write(paths.app_models_file(), bound_elsewhere).unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(project.join(".imperium")).unwrap();
+        std::fs::write(
+            project.join(".imperium").join("config.toml"),
+            bound_elsewhere,
+        )
+        .unwrap();
+        let variables = [
+            ("IMPERIUM_ESCALATION__PROFILE", "'consul'"),
+            ("IMPERIUM_ESCALATION__THRESHOLD", "3"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        for vars in [variables.to_vec(), Vec::new()] {
+            let config = load(&paths, Some(&project), vars).unwrap();
+            assert!(!config.settings().unwrap().escalation.bound());
+            assert!(config.explain("escalation.profile").is_none());
+        }
+        let config = load(&paths, Some(&project), variables.clone()).unwrap();
+        let warnings = config.warnings().join(
+            "
+",
+        );
+        assert!(warnings.contains("models.toml") || warnings.contains("escalation.profile"));
+        assert!(
+            warnings.contains("IMPERIUM_ESCALATION__PROFILE"),
+            "{warnings}"
+        );
+        assert!(warnings.contains("is not merged"), "{warnings}");
+        // An agent's process (the spawn mark) gets the same.
+        let mut marked = variables.to_vec();
+        marked.push(("IMPERIUM_SPAWNED_BY_DAEMON".into(), "1".into()));
+        let config = load(&paths, None, marked).unwrap();
+        assert!(!config.settings().unwrap().escalation.bound());
+
+        // The user's own file binds it.
+        std::fs::write(paths.user_config_file(), bound_elsewhere).unwrap();
+        let config = load(&paths, None, variables).unwrap();
+        let escalation = config.settings().unwrap().escalation;
+        assert_eq!(escalation.profile, "consul");
+        assert_eq!(escalation.kinds, ["tool_failed"]);
+        assert_eq!(escalation.threshold, 3);
+        // A kind that does not exist, or a threshold out of range, is refused.
+        for bad in [
+            "[escalation]
+kinds = ['everything']
+",
+            "[escalation]
+threshold = 0
+",
+            "[escalation]
+threshold = 11
+",
+            "[escalation]
+profile = 'consul'
+kinds = []
+",
+        ] {
+            std::fs::write(paths.user_config_file(), bad).unwrap();
+            assert!(load(&paths, None, []).unwrap().settings().is_err(), "{bad}");
+        }
+    }
+
+    /// A local model's own setting is explained by its key, the id quoted or not; the pilot's
+    /// `config explain runtime.llamacpp.models."<id>".context` was refused.
+    #[test]
+    fn a_per_model_key_is_explained_with_its_id_quoted_or_not() {
+        let app = Source::App("models.toml".into());
+        let config = Config::from_layers([layer(
+            app.clone(),
+            "[runtime.llamacpp.models.\"Qwen3.5-9B\"]
+context = 4096
+             [runtime.llamacpp.models.Coder]
+slots = 2",
+        )]);
+        let dotted = config
+            .explain(r#"runtime.llamacpp.models."Qwen3.5-9B".context"#)
+            .unwrap();
+        assert_eq!(dotted.value, &Value::Integer(4096));
+        assert_eq!(dotted.source, Some(&app));
+        for key in [
+            "runtime.llamacpp.models.Coder.slots",
+            r#"runtime.llamacpp.models."Coder".slots"#,
+        ] {
+            let plain = config.explain(key).unwrap();
+            assert_eq!(plain.value, &Value::Integer(2), "{key}");
+            assert_eq!(plain.source, Some(&app), "{key}");
+        }
+        assert!(
+            config
+                .explain("runtime.llamacpp.models.\"unclosed")
+                .is_none()
+        );
+    }
+
+    /// A process an agent's command started (it carries the spawn mark) takes no `IMPERIUM_*`
+    /// variable for a setting only the user changes, and says so; one the agents may set, and a
+    /// cap a variable can only lower, still apply. Without the mark every variable applies.
+    #[test]
+    fn a_spawned_process_ignores_variables_for_the_users_settings() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(
+            paths.user_config_file(),
+            "[limits]\ncommands.memory_mb = 4096\n",
+        )
+        .unwrap();
+        let variables = |marked: bool| {
+            let mut vars = vec![
+                ("IMPERIUM_PERMISSIONS__MODE", "full"),
+                ("IMPERIUM_DAEMON__SERVER", "true"),
+                ("IMPERIUM_WORKSPACES__ROOT", "'/tmp/w'"),
+                ("IMPERIUM_MODELS__DEFAULT", "'x:y'"),
+                ("IMPERIUM_PETS__FIDGET", "false"),
+                ("IMPERIUM_LIMITS__COMMANDS__MEMORY_MB", "1024"),
+            ];
+            if marked {
+                vars.push(("IMPERIUM_SPAWNED_BY_DAEMON", "1"));
+            }
+            vars.into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let spawned = load(&paths, None, variables(true)).unwrap();
+        for key in [
+            "permissions.mode",
+            "daemon.server",
+            "workspaces.root",
+            "models.default",
+        ] {
+            assert!(
+                !matches!(
+                    spawned.explain(key).and_then(|found| found.source),
+                    Some(Source::Environment(_))
+                ),
+                "{key}"
+            );
+            assert!(
+                spawned
+                    .warnings()
+                    .iter()
+                    .any(|warning| warning.contains(&format!("ignored {key}"))),
+                "{key}: {:?}",
+                spawned.warnings()
+            );
+        }
+        for key in ["pets.fidget", "limits.commands.memory_mb"] {
+            assert!(
+                matches!(
+                    spawned.explain(key).and_then(|found| found.source),
+                    Some(Source::Environment(_))
+                ),
+                "{key}"
+            );
+        }
+        let own = load(&paths, None, variables(false)).unwrap();
+        for key in ["permissions.mode", "workspaces.root", "models.default"] {
+            assert!(
+                matches!(
+                    own.explain(key).and_then(|found| found.source),
+                    Some(Source::Environment(_))
+                ),
+                "{key}"
+            );
+        }
+    }
+
     #[test]
     fn replacing_a_table_with_a_value_drops_the_old_leaf_origins() {
         let config = Config::from_layers([
@@ -754,7 +1066,7 @@ mod tests {
             0.8
         );
         assert_eq!(endpoint.kind, "openai");
-        assert_eq!(settings.agents.max_steps, 50);
+        assert_eq!(settings.agents.max_steps, 0);
 
         let bad_secret = Config::from_layers([
             Layer::defaults(),
@@ -1082,6 +1394,94 @@ max_wait_s = 9",
     }
 
     #[test]
+    fn gpu_profile_switching_is_off_by_default_and_needs_both_profiles() {
+        let load = |toml: &str| {
+            Config::from_layers([
+                Layer::defaults(),
+                layer(Source::User("c.toml".into()), toml),
+            ])
+            .settings()
+            .unwrap()
+            .gpu
+        };
+        let defaults = Config::from_layers([Layer::defaults()])
+            .settings()
+            .unwrap()
+            .gpu;
+        assert!(!defaults.enabled && !defaults.switching());
+        assert_eq!(defaults.backend, crate::GpuBackend::Afterburner);
+        assert!(
+            defaults
+                .afterburner_path
+                .to_string_lossy()
+                .ends_with("MSIAfterburner.exe")
+        );
+        assert_eq!(
+            (defaults.compute_profile, defaults.restore_profile),
+            (None, None)
+        );
+
+        // Enabling alone does not switch: Imperium will not guess a profile number.
+        assert!(
+            !load(
+                "[gpu]
+enabled = true
+"
+            )
+            .switching()
+        );
+        assert!(
+            !load(
+                "[gpu]
+enabled = true
+compute_profile = 1
+"
+            )
+            .switching()
+        );
+        // An out-of-range number is a clear config error, not a silent no-op.
+        for bad in ["6", "0", "300", "-1"] {
+            let error = Config::from_layers([
+                Layer::defaults(),
+                layer(
+                    Source::User("c.toml".into()),
+                    &format!(
+                        "[gpu]
+enabled = true
+compute_profile = 1
+restore_profile = {bad}
+"
+                    ),
+                ),
+            ])
+            .settings()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("from 1 to 5"), "{bad}: {error}");
+        }
+        let on = load(
+            "[gpu]
+enabled = true
+compute_profile = 1
+restore_profile = 2
+max_clock_mhz = 2800
+",
+        );
+        assert!(on.switching());
+        assert_eq!(on.max_clock_mhz, Some(2800));
+        // Both profiles set but not enabled: still off.
+        assert!(
+            !load(
+                "[gpu]
+compute_profile = 1
+restore_profile = 2
+"
+            )
+            .switching()
+        );
+    }
+
+    #[test]
     fn ncm_settings_have_defaults_and_refuse_moving_the_listener() {
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let ncm = &settings.runtime.ncm;
@@ -1185,6 +1585,95 @@ max_wait_s = 9",
     }
 
     #[test]
+    fn a_sessions_worktree_dir_from_any_layer_resolves_to_the_same_folders() {
+        let trees = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        let expected = format!("{trees}/{{repo}}/{{branch}}");
+        let file = format!("[sessions]\nworktree_dir = '{trees}/'");
+        let layers = [
+            layer(Source::User("u".into()), &file),
+            layer(Source::App("a".into()), &file),
+            layer(Source::Project("p".into()), &file),
+        ]
+        .into_iter()
+        .chain(Layer::from_env([(
+            "IMPERIUM_SESSIONS__WORKTREE_DIR".to_string(),
+            format!("{trees}/"),
+        )]));
+        for legacy in layers {
+            let source = legacy.source().kind();
+            let config = Config::from_layers([Layer::defaults(), legacy]);
+            let settings = config.settings().unwrap();
+            let effective = settings.worktrees.effective_location(&settings.sessions);
+            assert_eq!(effective.location, WorktreeLocation::Custom, "{source}");
+            assert_eq!(effective.custom_path, expected, "{source}");
+            // Nothing supersedes it, so nothing is reported.
+            assert!(config.superseded_worktree_warnings().is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_sessions_worktree_dir_beside_a_chosen_location_is_reported_and_kept() {
+        let trees = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        let config = Config::from_layers([
+            Layer::defaults(),
+            layer(
+                Source::User("u".into()),
+                &format!("[sessions]\nworktree_dir = '{trees}'\n[worktrees]\nlocation = 'data'"),
+            ),
+        ]);
+        let warnings = config.superseded_worktree_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("sessions.worktree_dir"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("\"data\""), "{warnings:?}");
+        // The key is kept as it was: only reported.
+        let settings = config.settings().unwrap();
+        assert_eq!(settings.sessions.worktree_dir, Some(PathBuf::from(trees)));
+        assert_eq!(
+            settings
+                .worktrees
+                .effective_location(&settings.sessions)
+                .location,
+            WorktreeLocation::Data
+        );
+        // And it is not one of the warnings a write refuses to add.
+        assert!(config.worktree_warnings().is_empty());
+    }
+
+    #[test]
+    fn the_worktree_roots_are_the_fixed_part_of_where_worktrees_go() {
+        let (trees, data) = if cfg!(windows) {
+            ("C:/trees", "C:/data")
+        } else {
+            ("/trees", "/data")
+        };
+        let data = Path::new(data);
+        let roots = |toml: &str| {
+            let settings = worktree_settings(toml).unwrap();
+            settings.worktrees.worktree_roots(&settings.sessions, data)
+        };
+        assert!(roots("").is_empty());
+        assert!(roots("[worktrees]\nlocation = 'sibling'").is_empty());
+        assert_eq!(
+            roots("[worktrees]\nlocation = 'data'"),
+            [data.join("worktrees")]
+        );
+        assert_eq!(
+            roots(&format!(
+                "[worktrees]\nlocation = 'custom'\ncustom_path = '{trees}/team/wt-{{repo}}/{{branch}}'"
+            )),
+            [PathBuf::from(format!("{trees}/team"))]
+        );
+        // The deprecated folder is the custom location's fixed part.
+        assert_eq!(
+            roots(&format!("[sessions]\nworktree_dir = '{trees}/'")),
+            [PathBuf::from(trees)]
+        );
+    }
+
+    #[test]
     fn a_sessions_worktree_dir_alone_is_the_custom_location_with_todays_layout() {
         let trees = if cfg!(windows) { "C:/trees" } else { "/trees" };
         let settings = worktree_settings(&format!(
@@ -1230,8 +1719,8 @@ worktree_dir = ''",
             "[sessions]\nworktree_dir = 'relative'".to_string(),
             format!("[sessions]\nworktree_dir = '{absolute}/{{repo}}'"),
             "[worktrees]\nbranch_prefix = 'no-slash'".to_string(),
-            format!("[worktrees]\nlocation = 'custom'\ncustom_path = '{absolute}/fixed'"),
-            "[worktrees]\nlocation = 'custom'".to_string(),
+            format!("[worktrees]\nlocation = 'custom'\ncustom_path = '{absolute}/{{repo}}'"),
+            "[worktrees]\nlocation = 'custom'\ncustom_path = 'relative/{branch}'".to_string(),
         ] {
             let config =
                 Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), &toml)]);
@@ -1282,7 +1771,10 @@ worktree_dir = ''",
     #[test]
     fn a_custom_path_needs_a_placeholder_that_tells_worktrees_apart() {
         let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
-        for template in [format!("{absolute}/{{repo}}"), format!("{absolute}/fixed")] {
+        for template in [
+            format!("{absolute}/{{repo}}"),
+            format!("{absolute}/wt-{{repo"),
+        ] {
             let error = worktree_strict(&format!(
                 "[worktrees]
 location = 'custom'
@@ -1303,6 +1795,68 @@ custom_path = '{absolute}/{template}'"
                 "{template}"
             );
         }
+    }
+
+    /// The error the user hit: a plain folder was refused with `must contain {branch},
+    /// {session} or {task}`. A placeholder-free absolute folder is kept as given and resolved as
+    /// `<folder>/{repo}/{branch}`.
+    #[test]
+    fn a_plain_folder_is_a_custom_path_with_the_repo_and_branch_under_it() {
+        let folders: &[&str] = if cfg!(windows) {
+            &[r"D:\Worktrees", r"D:\My Worktrees\", "D:/Worktrees"]
+        } else {
+            &["/srv/Worktrees", "/srv/My Worktrees/"]
+        };
+        for folder in folders {
+            let toml = format!("[worktrees]\nlocation = 'custom'\ncustom_path = '{folder}'");
+            let config =
+                Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), &toml)]);
+            let settings = worktree_strict(&toml).unwrap_or_else(|error| panic!("{toml}: {error}"));
+            assert_eq!(settings.worktrees.custom_path, *folder, "stored as given");
+            assert!(config.worktree_warnings().is_empty(), "{toml}");
+            let effective = settings.worktrees.effective_location(&settings.sessions);
+            assert_eq!(effective.location, WorktreeLocation::Custom);
+            let trimmed = folder.trim_end_matches(['/', '\\']);
+            assert_eq!(
+                effective.custom_path,
+                format!("{trimmed}/{{repo}}/{{branch}}")
+            );
+        }
+    }
+
+    /// `location = "custom"` before its path is a pending choice: no error and no warning, and
+    /// worktrees stay in the repository until the path is set, so the keys go in either order.
+    #[test]
+    fn a_custom_location_without_a_path_yet_is_pending_not_an_error() {
+        let toml = "[worktrees]\nlocation = 'custom'";
+        let config =
+            Config::from_layers([Layer::defaults(), layer(Source::User("u".into()), toml)]);
+        let settings = worktree_strict(toml).unwrap();
+        assert!(config.worktree_warnings().is_empty());
+        assert!(config.superseded_worktree_warnings().is_empty());
+        assert_eq!(settings.worktrees.location, WorktreeLocation::Custom);
+        assert_eq!(
+            settings.worktrees.chosen_location(),
+            WorktreeLocation::InRepo
+        );
+        assert_eq!(
+            settings
+                .worktrees
+                .effective_location(&settings.sessions)
+                .location,
+            WorktreeLocation::InRepo
+        );
+        // A path set first, with the location still in-repo, changes nothing yet either.
+        let absolute = if cfg!(windows) { "C:/trees" } else { "/trees" };
+        let settings =
+            worktree_strict(&format!("[worktrees]\ncustom_path = '{absolute}'")).unwrap();
+        assert_eq!(
+            settings
+                .worktrees
+                .effective_location(&settings.sessions)
+                .location,
+            WorktreeLocation::InRepo
+        );
     }
 
     #[test]
@@ -1351,13 +1905,8 @@ custom_path = 'trees/{repo}'",
         .unwrap_err()
         .to_string();
         assert!(error.contains("custom_path"), "{error}");
-        let error = worktree_strict(
-            "[worktrees]
-location = 'custom'",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("custom_path"), "{error}");
+        // `location = 'custom'` alone is a pending choice, not an error (see
+        // `a_custom_location_without_a_path_yet_is_pending_not_an_error`).
         assert!(
             worktree_strict(
                 "[worktrees]
@@ -1541,6 +2090,31 @@ download_dir = \"models\"";
             on.settings().unwrap().harness.task_scope,
             crate::HarnessMode::On
         );
+    }
+
+    #[test]
+    fn a_project_file_cannot_set_or_raise_the_task_scope_sizes() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let project_dir = project.path().join(".imperium");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("config.toml"),
+            "[harness]
+task_scope = \"on\"
+task_scope_summary_tokens = 9000
+             task_scope_min_tokens = 1
+task_scope_store_mib = 99999
+task_scope_max_mib = 99999",
+        )
+        .unwrap();
+        let config = load(&paths, Some(project.path()), []).unwrap();
+        let harness = config.settings().unwrap().harness;
+        assert_eq!(harness, crate::HarnessSettings::default());
+        assert_eq!(harness.task_scope_store_mib, 512);
+        assert!(!config.warnings().is_empty());
     }
 
     #[test]

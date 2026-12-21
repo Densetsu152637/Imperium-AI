@@ -96,16 +96,34 @@ impl Agent {
     }
 
     /// Rebuilds the ids and scopes of a restored conversation. Scopes that were open are not
-    /// brought back; a plan step in progress gets a new scope starting here.
+    /// brought back; a plan step in progress gets a new scope starting here, with an id above
+    /// every id the book and this agent's store hold. The scopes the store holds as ejected are
+    /// the book's ejected ones, and the scope index is read back from the conversation's index
+    /// and summary blocks for those scopes only.
     pub(super) fn restore_scopes(&mut self) {
         let enabled = self.scopes.enabled();
         self.plan_ids = PlanIds::replay(&self.messages, self.plan_ids.max_id());
+        let (floor, ejected) = if enabled {
+            (
+                self.scopes.last_id().max(self.ejected_floor()),
+                self.scope_store().ejected_ids(),
+            )
+        } else {
+            (self.scopes.last_id(), Default::default())
+        };
+        let index = if enabled {
+            crate::scope_eject::index_from(&self.messages, &self.scope_agent(), &ejected)
+        } else {
+            Vec::new()
+        };
         self.scopes = ScopeBook::restore(
             enabled,
             scope::default_policies(),
             &self.plan_ids,
-            self.scopes.last_id(),
+            floor,
+            ejected,
             self.messages.len(),
         );
+        self.scopes.set_index(index);
     }
 }

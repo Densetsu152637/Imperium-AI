@@ -12,11 +12,14 @@ const SKIP: [&str; 5] = ["node_modules", "target", ".git", "dist", "build"];
 /// Files indexed at most, so huge trees stay cheap.
 const MAX_FILES: usize = 500;
 
+/// A section of a project's documentation, as the doc index keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocChunk {
     /// `project:<path>#<anchor>`.
     pub reference: String,
+    /// The first line of prose in the section, up to 160 characters.
     pub summary: String,
+    /// The words the section is matched on.
     pub terms: BTreeSet<String>,
     /// Paths, commands, and identifiers the section quotes in backticks.
     pub mentions: BTreeSet<String>,

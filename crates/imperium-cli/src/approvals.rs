@@ -5,7 +5,7 @@ use imperium_protocol::methods::{
     ApprovalList, ApprovalListParams, ApprovalRespond, ApprovalRespondParams,
 };
 
-use crate::{block_on, connect};
+use crate::rpc::{block_on, connect};
 
 pub fn list() -> anyhow::Result<()> {
     block_on(async {

@@ -1,0 +1,21 @@
+name: Fixture
+on: push
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+  rust:
+    needs: detect
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: not a job name
+        run: "true"
+  server:
+    name: "server image (${{ matrix.arch }})" # a comment
+    needs: detect
+  gate:
+    name: CI gate
+other:
+  notajob:

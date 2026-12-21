@@ -1,5 +1,5 @@
 // Which windows and modes lie over the workspace: Settings, Connectors, the model dialog, an
-// environment's window, and the panel editor. Two keys close or open them (App.tsx draws them).
+// environment's window, and the panel editor. Two keys close or open them (app/view/ draws them).
 
 import { useEffect, useState, type RefObject } from "react";
 

@@ -2,7 +2,9 @@
 // the app does: it sets `isTauri`, a minimal `__TAURI_INTERNALS__` (callbacks, events, and
 // `invoke`), so `invoke`, `listen` and `Channel` from `@tauri-apps/api` work unchanged. A few
 // commands are answered in the page; the `terminal_*` commands go to the test (`__fakeTerminal`),
-// which answers and pushes `Channel` messages back through `__deliver`.
+// which answers and pushes `Channel` messages back through `__deliver`, `runtime_user_call`
+// goes to the fake daemon (`__fakeUserCall`), and a command a test registered an answer for goes
+// to it (`__fakeNative`).
 //
 // This replaces the app's native IPC, so it checks no access rule: who may call what is the
 // native side's job and is tested there, never here.
@@ -31,10 +33,15 @@ export function installTauri(options: StandIn): void {
       case "daemon_endpoint":
         return options.connection;
       case "store_read": {
+        // What the app wrote wins over the seed, so a reload opens as it was left.
+        const written = sessionStorage.getItem(`__store.${String(args.name)}`);
+        if (written !== null) return written;
         const document = options.store[String(args.name)];
         return document === undefined ? null : JSON.stringify(document);
       }
       case "store_write":
+        // Kept for the tab's lifetime (a test's page), as the desktop app keeps its files.
+        sessionStorage.setItem(`__store.${String(args.name)}`, String(args.contents));
         return null;
       case "daemon_status":
         return {
@@ -77,11 +84,24 @@ export function installTauri(options: StandIn): void {
           call(handler, { event: args.event, id: 0, payload: args.payload });
         }
         return null;
+      case "runtime_user_call": {
+        // The app's own connection: the stand-in hands the call to the fake daemon unchanged.
+        const send = w.__fakeUserCall as (method: string, params: unknown) => Promise<unknown>;
+        return send(String(args.method), args.params);
+      }
       default:
         if (command.startsWith("terminal_")) {
           const send = w.__fakeTerminal as (command: string, args: unknown) => Promise<unknown>;
           return send(command, args);
         }
+        // A command a test answers itself (`native.on` in fixtures.ts): a picked folder, a deleted session.
+        {
+          const ask = w.__fakeNative as ((command: string, args: unknown) => Promise<{ handled: boolean; value?: unknown }>) | undefined;
+          const answer = ask ? await ask(command, args) : { handled: false };
+          if (answer.handled) return answer.value ?? null;
+        }
+        // A browser has no native window effect: the window stays solid unless a test says otherwise.
+        if (command === "window_glass") return false;
         unhandled.push(command);
         throw new Error(`the harness does not answer the command ${command}`);
     }

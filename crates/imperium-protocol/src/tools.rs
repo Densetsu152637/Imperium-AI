@@ -30,6 +30,9 @@ pub struct ToolDefinition {
     /// JSON Schema for the arguments object.
     pub parameters: Value,
     pub status: ToolStatus,
+    /// Whether the tool only looks (it changes nothing), so repeating it is not progress or
+    /// harm by itself; the loop guard counts such calls differently. Not in the export.
+    pub read_only: bool,
 }
 
 impl ToolDefinition {
@@ -74,7 +77,25 @@ pub fn all() -> Vec<ToolDefinition> {
         uninstall_extension(),
         tool_search(),
         call_tool(),
+        run_script(),
     ]
+}
+
+/// Whether the model-facing tool `name` (one of [`all`]) only looks and changes nothing. A tool
+/// that is not listed (a plugin's or an MCP server's, or a file tool) is not known to be, so
+/// `false`.
+pub fn is_read_only(name: &str) -> bool {
+    use std::sync::OnceLock;
+    static READ_ONLY: OnceLock<Vec<&'static str>> = OnceLock::new();
+    READ_ONLY
+        .get_or_init(|| {
+            all()
+                .into_iter()
+                .filter(|tool| tool.read_only)
+                .map(|tool| tool.name)
+                .collect()
+        })
+        .contains(&name)
 }
 
 /// Delegate an independent task to a subagent.
@@ -94,9 +115,13 @@ pub fn spawn_agent() -> ToolDefinition {
             "effort": {"type": "string", "enum": ["low", "medium", "high", "max"], "description": "How hard the subagent's model thinks, if it can reason. Default: the session's effort."},
             "knowledge": {"type": "string", "description": "A topic (up to 300 characters) that keeps this read-only subagent as a knowledge agent when its first turn finishes, so you and other subagents can ask it questions with ask_agent instead of reading what it read again. Use it for research whose results several later tasks will need, such as reading a module, a specification or a set of pages; it runs on Emperor when that model is installed. Not for writers or single_call subagents."},
             "access": {"type": "string", "enum": ["read", "write"], "description": "Set \"write\" for a subagent that will edit files while other writers run at the same time: it gets a git worktree of its own on its own branch (made from the project's last commit), its file tools and commands work there, and when it finishes its changes are committed on that branch and its report says whether the branch merges cleanly; merge it yourself. Outside a repository it shares your folders. Leave it out for a lone writer that should edit your folders directly, and for subagents that only read (they always share your folders). Default read."},
-            "agent": {"type": "string", "description": "The name of a named agent from the list in your instructions: the subagent works under that agent's own instructions, with the tools its file lists (never more than yours), and on its model unless you pass model. The brief is still what it is asked to do."}
+            "critiques": {"type": "string", "description": "With role \"critic\": the id of the subagent task this critic reviews. The engine, not the critic's words, ties the critic to that task: when the user has bound escalation, a critic whose structured result (doctrine-result/1) fails a goal counts as a rejection of that task. Leave it out for any other subagent."},
+            "agent": {"type": "string", "description": "The name of a named agent from the list in your instructions: the subagent works under that agent's own instructions, with the tools its file lists (never more than yours), and on its model unless you pass model. The brief is still what it is asked to do."},
+            "harness": {"type": "string", "description": "A Ratio harness package to run instead of the native loop, one harness.offered lists (e.g. std:default)."},
+            "budget": {"type": "object", "description": "With harness: spend cap {tokens, cost_usd, model_calls}."},
         }, "required": ["brief"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -104,11 +129,12 @@ pub fn spawn_agent() -> ToolDefinition {
 pub fn await_tasks() -> ToolDefinition {
     ToolDefinition {
         name: "await_tasks",
-        description: "Wait for subagents to finish and return their reports. Omit task_ids to wait for all running tasks. Uses no tokens while waiting.",
+        description: "Wait for subagents to finish and return their reports. Omit task_ids to wait for all running tasks. Uses no tokens while waiting. A report marked unfinished means the subagent stopped early with its conversation kept: continue it with resume_agent, do not spawn the same task again.",
         parameters: json!({"type": "object", "properties": {
             "task_ids": {"type": "array", "items": {"type": "string"}}
         }}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -122,6 +148,7 @@ pub fn steer_agent() -> ToolDefinition {
             "text": {"type": "string"}
         }, "required": ["agent_id", "text"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -135,6 +162,7 @@ pub fn queue_agent() -> ToolDefinition {
             "text": {"type": "string"}
         }, "required": ["agent_id", "text"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -145,6 +173,7 @@ pub fn list_agents() -> ToolDefinition {
         description: "List this session's subagents: status (running, idle, failed, interrupted, paused), model, turns, brief, and latest report. Finished subagents keep their conversation and can be given a follow-up with resume_agent.",
         parameters: json!({"type": "object", "properties": {}}),
         status: ToolStatus::Available,
+        read_only: true,
     }
 }
 
@@ -152,13 +181,14 @@ pub fn list_agents() -> ToolDefinition {
 pub fn resume_agent() -> ToolDefinition {
     ToolDefinition {
         name: "resume_agent",
-        description: "Give a finished or paused subagent a follow-up. It continues with its full earlier conversation (what it read, found, and did), so prefer it to spawn_agent for follow-ups on the same area; for a subagent paused by the user's steering, the text can re-brief it. Collect its report with await_tasks. With cancel: true (and no text), end a paused subagent instead of resuming it.",
+        description: "Give a finished, unfinished or paused subagent a follow-up. A subagent whose report says it is unfinished (stopped before it was done) is continued with this, never replaced by a new spawn_agent of the same task: a new agent starts from nothing. It continues with its full earlier conversation (what it read, found, and did), so prefer it to spawn_agent for follow-ups on the same area; for a subagent paused by the user's steering, the text can re-brief it. Collect its report with await_tasks. With cancel: true (and no text), end a paused subagent instead of resuming it.",
         parameters: json!({"type": "object", "properties": {
             "agent_id": {"type": "string", "description": "The subagent's task id, such as t1"},
             "text": {"type": "string", "description": "The follow-up; required unless cancelling"},
             "cancel": {"type": "boolean", "description": "End the paused subagent instead of resuming it"}
         }, "required": ["agent_id"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -171,6 +201,7 @@ pub fn list_knowledge_agents() -> ToolDefinition {
             "query": {"type": "string", "description": "What you need to know about, to order the agents by"}
         }}),
         status: ToolStatus::Available,
+        read_only: true,
     }
 }
 
@@ -185,6 +216,7 @@ pub fn ask_agent() -> ToolDefinition {
             "timeout_s": {"type": "integer", "description": "Seconds to wait for the answer; default 300, at most 600"}
         }, "required": ["agent", "question"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -199,6 +231,7 @@ pub fn keep_as_knowledge() -> ToolDefinition {
             "retire": {"type": "boolean", "description": "Stop keeping the agent as a knowledge agent instead"}
         }, "required": ["agent_id"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -221,6 +254,7 @@ pub fn suggest_local_model() -> ToolDefinition {
             "required": ["task", "needs"]
         }),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -242,6 +276,7 @@ pub fn update_plan() -> ToolDefinition {
             "open_questions": {"type": "array", "items": {"type": "string"}, "description": "Decisions that are the user's to make or cannot be researched"}
         }, "required": ["steps"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -255,6 +290,7 @@ pub fn web_search() -> ToolDefinition {
             "count": {"type": "integer", "description": "Results to return, up to 20"}
         }, "required": ["query"]}),
         status: ToolStatus::Available,
+        read_only: true,
     }
 }
 
@@ -269,6 +305,7 @@ pub fn web_fetch() -> ToolDefinition {
             "limit": {"type": "integer", "description": "Characters to return"}
         }, "required": ["url"]}),
         status: ToolStatus::Available,
+        read_only: true,
     }
 }
 
@@ -284,6 +321,7 @@ pub fn delegate_chunks() -> ToolDefinition {
             "reduce": {"type": "string", "description": "How to merge the chunk reports into one result"}
         }, "required": ["artefact_id", "chunk_tokens", "brief"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -300,6 +338,7 @@ pub fn ask_user() -> ToolDefinition {
             }, "required": ["question", "recommended"]}}
         }, "required": ["questions"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -315,6 +354,7 @@ pub fn request_clarification() -> ToolDefinition {
             "confidence": {"type": "number", "description": "Your confidence, from 0 to 1, in the best guess you could act on"}
         }, "required": ["missing_parameter", "options"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -335,6 +375,7 @@ pub fn update_state() -> ToolDefinition {
             "drop_constraints": {"type": "array", "items": {"type": "string"}, "description": "Constraints to remove, as written"}
         }}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -349,6 +390,7 @@ pub fn search_sessions() -> ToolDefinition {
             "limit": {"type": "integer", "description": "Most sessions to return (default 5, at most 20)"}
         }, "required": ["query"]}),
         status: ToolStatus::Available,
+        read_only: true,
     }
 }
 
@@ -363,6 +405,7 @@ pub fn list_models() -> ToolDefinition {
             "limit": {"type": "integer", "description": "Most models to list (default all, at most 50)"}
         }}),
         status: ToolStatus::Available,
+        read_only: true,
     }
 }
 
@@ -376,6 +419,7 @@ pub fn set_model_card() -> ToolDefinition {
             "card": {"type": ["string", "null"], "description": "The card, up to 4,000 characters, such as \"Good at: coding, refactoring, tests. Weak at: long documents.\"; null clears it"}
         }, "required": ["model", "card"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -391,6 +435,7 @@ pub fn install_extension() -> ToolDefinition {
             "path": {"type": "string", "description": "The folder inside the source that holds the extension, when it is not at the top, such as \"skills/pdf\""}
         }, "required": ["kind", "source"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -404,6 +449,7 @@ pub fn uninstall_extension() -> ToolDefinition {
             "name": {"type": "string", "description": "Its name: the skill's, plugin's, or mod's id"}
         }, "required": ["kind", "name"]}),
         status: ToolStatus::Available,
+        read_only: false,
     }
 }
 
@@ -419,6 +465,7 @@ pub fn tool_search() -> ToolDefinition {
             "names": {"type": "array", "items": {"type": "string"}, "description": "Exact tool names (or mcp__<server>__* for all of a server's tools) to get the parameters of"}
         }}),
         status: ToolStatus::Available,
+        read_only: true,
     }
 }
 
@@ -432,6 +479,21 @@ pub fn call_tool() -> ToolDefinition {
             "arguments": {"type": "object", "description": "The tool's arguments, as its parameters describe them"}
         }, "required": ["name", "arguments"]}),
         status: ToolStatus::Available,
+        read_only: false,
+    }
+}
+
+/// Run a short Python program in a sandbox whose functions are the agent's own tools (code mode;
+/// offered only with `harness.code_mode`).
+pub fn run_script() -> ToolDefinition {
+    ToolDefinition {
+        name: "run_script",
+        description: "Run a short Python program in a sandbox. Each of your tools is a Python function there: call it with keyword arguments named as in its parameters, and it returns the tool's text. Only what the program prints comes back to you, so use it to count, filter, compute or combine results instead of reading them all. The program has no files, network or modules except through your tools; json, re, math, statistics, csv and datetime are built in.",
+        parameters: json!({"type": "object", "properties": {
+            "code": {"type": "string", "description": "The Python program. Print what you need back; nothing else is returned."}
+        }, "required": ["code"]}),
+        status: ToolStatus::Available,
+        read_only: false,
     }
 }
 

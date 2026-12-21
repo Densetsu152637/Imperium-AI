@@ -9,7 +9,10 @@
 //! offered to agents as a tool.
 
 use imperium_protocol::methods::{
-    FileContent, FilesRead, FilesReadParams, FilesRoots, FilesRootsParams, FilesRootsResult,
+    FileContent, FilesBaseline, FilesBaselineParams, FilesBaselineResult, FilesList,
+    FilesListParams, FilesListResult, FilesLocate, FilesLocateParams, FilesLocateResult, FilesRead,
+    FilesReadParams, FilesRoots, FilesRootsParams, FilesRootsResult, FilesStat, FilesStatParams,
+    FilesStatResult,
 };
 
 use super::*;
@@ -33,6 +36,7 @@ fn files_error(error: FilesError) -> ErrorObject {
         | FilesError::Missing
         | FilesError::Outside
         | FilesError::NotAFile
+        | FilesError::TooMany(_)
         | FilesError::Open(_) => codes::INVALID_PARAMS,
     };
     ErrorObject::new(code, error.to_string())
@@ -64,6 +68,58 @@ impl Connection {
                     }
                 })
             }
+            FilesList::NAME => {
+                call_later::<FilesList, _>(c.params.take(), c.later, |params: FilesListParams| {
+                    let admitted = self.user_only_widening(false, GATE);
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        let listed: FilesListResult =
+                            state.files_list(params).await.map_err(files_error)?;
+                        Ok(listed)
+                    }
+                })
+            }
+            FilesLocate::NAME => call_later::<FilesLocate, _>(
+                c.params.take(),
+                c.later,
+                |params: FilesLocateParams| {
+                    let admitted = self.user_only_widening(false, GATE);
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        let located: FilesLocateResult =
+                            state.files_locate(params).await.map_err(files_error)?;
+                        Ok(located)
+                    }
+                },
+            ),
+            FilesStat::NAME => {
+                call_later::<FilesStat, _>(c.params.take(), c.later, |params: FilesStatParams| {
+                    let admitted = self.user_only_widening(false, GATE);
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        let stat: FilesStatResult =
+                            state.files_stat(params).await.map_err(files_error)?;
+                        Ok(stat)
+                    }
+                })
+            }
+            FilesBaseline::NAME => call_later::<FilesBaseline, _>(
+                c.params.take(),
+                c.later,
+                |params: FilesBaselineParams| {
+                    let admitted = self.user_only_widening(false, GATE);
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        admitted?;
+                        let found: FilesBaselineResult =
+                            state.files_baseline(params).await.map_err(files_error)?;
+                        Ok(found)
+                    }
+                },
+            ),
             _ => return None,
         })
     }

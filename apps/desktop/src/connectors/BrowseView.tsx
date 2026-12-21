@@ -2,10 +2,8 @@
 
 import { Check, Plus, SearchX } from "lucide-react";
 import type { CatalogServer } from "@imperium/protocol";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
-import { Notice } from "../components/Notice";
 import { ConnectorIcon } from "./connectorIcons";
 import { matches } from "./common";
 

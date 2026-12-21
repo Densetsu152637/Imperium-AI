@@ -2,12 +2,10 @@
 // as calls finish. The rows and their formatting live in telemetry.ts.
 
 import { Children, isValidElement, useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
 
 import type { ModelRow } from "@imperium/protocol";
 
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Markdown, type MarkdownComponents } from "@imperium/ui";
 import { useModelNames } from "../models/modelNames";
 import type { SessionState } from "@imperium/client";
 import { LINGER_MS, liveTelemetry, telemetryTable, withLingering, type Lingering, type TelemetryRow } from "../models/telemetry";
@@ -16,7 +14,7 @@ import { LINGER_MS, liveTelemetry, telemetryTable, withLingering, type Lingering
  * The shared table. A body row's first cell (the model, which may be cut short) carries its full
  * name on hover and, under 22 rem, the `in` and `out` figures its hidden columns would show.
  */
-const TABLE: Components = {
+const TABLE: MarkdownComponents = {
   table: ({ children }) => <table className="table compact">{children}</table>,
   tr: ({ children }) => {
     const cells = Children.toArray(children);
@@ -61,9 +59,9 @@ export function TelemetryPanel({ sessions, models }: { sessions: SessionState[];
   }
   return (
     <div className="telemetry">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={TABLE}>
+      <Markdown components={TABLE}>
         {telemetryTable(shown.rows)}
-      </ReactMarkdown>
+      </Markdown>
     </div>
   );
 }

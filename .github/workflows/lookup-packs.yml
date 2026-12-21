@@ -1,0 +1,75 @@
+name: Lookup packs
+
+# Builds the reference lookup packs from their real, pinned upstream artifacts
+# (scripts/ci/lookup-packs-verify.sh --real, documented in docs/11-ci-cd.md, "Lookup packs"): it
+# downloads each artifact over HTTPS, refuses one whose size or SHA-256 differs from its pin,
+# builds each pack twice, requires the two builds to be byte-identical and checks a few lookups.
+# It needs the network and the upstream hosts, so it does not gate merges: it runs weekly, by
+# hand, and on a pull request from this repository that changes the lock file, the builders or
+# this workflow. It never runs on a pull request from a fork.
+on:
+  schedule:
+    - cron: "17 5 * * 3"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/lookup-packs.yml"
+      - "packs/lookup.lock"
+      - "scripts/ci/lookup-packs-verify.sh"
+      - "tools/lookup-packs/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  real:
+    name: real packs
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    # Informational: an upstream host being down or a changed artifact is a prompt to look, not a
+    # broken merge (docs/11-ci-cd.md).
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and check the real packs
+        id: verify
+        shell: bash
+        run: |
+          set -o pipefail
+          bash scripts/ci/lookup-packs-verify.sh --real 2>&1 | tee verify.log
+      # The job is non-gating, so its result is made visible here: an error annotation and a
+      # summary on failure, and on success the build line of each pack (size, rows, licence
+      # file and its SHA-256).
+      - name: Summarise
+        if: always()
+        shell: bash
+        run: |
+          if [ "${{ steps.verify.outcome }}" = "success" ]; then
+            {
+              echo "### Lookup packs: real builds are reproducible"
+              echo
+              grep -E 'reproducible; ' verify.log | sed 's/^/- /' || true
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error title=Lookup packs::the real pack build or check failed (outcome: ${{ steps.verify.outcome }}); see the job summary and log"
+            {
+              echo "### Lookup packs: the real pack build or check FAILED"
+              echo
+              echo "Outcome: ${{ steps.verify.outcome }}. This job does not gate merges, but an upstream change, a missing licence text or a size or hash mismatch needs a look."
+              echo
+              echo '```'
+              tail -n 40 verify.log 2>/dev/null || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

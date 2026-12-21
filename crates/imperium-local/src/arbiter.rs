@@ -332,11 +332,14 @@ fn evict_fewest(
 /// Whether swapping models out to reach `gain` is worth it over `base`: the model does not fit
 /// otherwise, gets more of its layers on the GPU (a newcomer never runs on the CPU for want of
 /// what a model nobody uses holds), or gets more than `factor` times the GPU memory (with 1,
-/// any more at all).
+/// any more at all) unless `base` already has every layer on the GPU with experts in RAM.
 fn worth_swapping(gain: &Option<Placement>, base: &Option<Placement>, factor: f64) -> bool {
     match (gain, base) {
         (Some(_), None) => true,
         (Some(gain), Some(base)) if gain.gpu_layers > base.gpu_layers => true,
+        // Every layer on the GPU with some layers' experts in RAM is the cheaper move: no other
+        // model is swapped out just to bring those experts back.
+        (Some(_), Some(base)) if base.all_layers_on_gpu && base.cpu_moe_layers > 0 => false,
         (Some(gain), Some(base)) => (base.vram_bytes as f64) * factor < gain.vram_bytes as f64,
         (None, _) => false,
     }
@@ -367,6 +370,7 @@ mod tests {
     fn six_gib(budget: Budget) -> Option<Placement> {
         place(
             Footprint {
+                experts: crate::planner::Experts::default(),
                 weights_bytes: 5 * GIB,
                 kv_bytes: GIB / 2,
                 layers: Some(32),
@@ -407,6 +411,30 @@ mod tests {
             Decision::Load { evict, .. } => Some(evict.clone()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn experts_in_ram_are_cheaper_than_swapping_another_model_out() {
+        let placed = |vram_gib: u64, gpu_layers: u32, all: bool, moe: u32| {
+            Some(Placement {
+                gpu_layers,
+                all_layers_on_gpu: all,
+                vram_bytes: vram_gib * GIB,
+                ram_bytes: 0,
+                required_bytes: 0,
+                cpu_moe_layers: moe,
+            })
+        };
+        // Alone the model would take 9 GiB of the GPU; beside another, 3 GiB with 20 layers'
+        // experts in RAM: it stays beside it.
+        let alone = placed(9, u32::MAX, true, 0);
+        assert!(!worth_swapping(&alone, &placed(3, u32::MAX, true, 20), 2.0));
+        // A dense model with a third of the GPU memory still swaps for it, and a partial
+        // placement for more layers.
+        assert!(worth_swapping(&alone, &placed(3, u32::MAX, true, 0), 2.0));
+        assert!(worth_swapping(&alone, &placed(3, 10, false, 0), 2.0));
+        // Not placed at all beside the other model: swap.
+        assert!(worth_swapping(&alone, &None, 2.0));
     }
 
     #[test]
@@ -547,6 +575,7 @@ mod tests {
         let big = |budget: Budget| {
             place(
                 Footprint {
+                    experts: crate::planner::Experts::default(),
                     weights_bytes: 14 * GIB,
                     kv_bytes: GIB / 2,
                     layers: Some(32),
@@ -694,6 +723,7 @@ mod tests {
         let cpu = |budget| {
             place_on_cpu(
                 Footprint {
+                    experts: crate::planner::Experts::default(),
                     weights_bytes: 10 * GIB,
                     kv_bytes: GIB,
                     layers: Some(48),
@@ -762,6 +792,7 @@ mod tests {
             ..resident("first", Use::Free, 0)
         };
         let placement = Placement {
+            cpu_moe_layers: 0,
             gpu_layers: 0,
             all_layers_on_gpu: false,
             vram_bytes: 0,

@@ -9,7 +9,7 @@
 //! | --- | --- | --- |
 //! | `instructions` | add text to every session's instructions | |
 //! | `[policy]` | pick the personality | |
-//! | `[permissions]` | a stricter `mode`; `ask` and `deny` rules | a looser mode, `allow` rules, `grants` |
+//! | `[permissions]` | a stricter `mode`; `ask` and `deny` rules (the older `rules` and Claude Code's `ask` and `deny` lists) | a looser mode, `allow` rules (the `allow` list is read and held, never applied here), `grants`, `additionalDirectories` |
 //! | `[isolation]` | a stricter `tier`; `network = false` | a looser tier or network, the container image |
 //! | `[extensions]` | disable plugins; `plugin_dirs` once the folder is trusted | `eager`, `lazy` |
 //! | `[mcp.servers.<name>]` | add servers once the folder is trusted | without trust; `allow`, `secret_env`, `bearer_token`; `trusted_projects` |
@@ -20,6 +20,11 @@
 //! Everything else (hooks, schedules, projects, endpoints, models, runtimes, workflow packs) is
 //! ignored and reported: a repository's hooks would run commands on open, and the rest changes
 //! what the user set up. "Trusted" is the user's own `mcp.trusted_projects`, as for `.mcp.json`.
+//!
+//! The repository's `.claude/settings.json` (Claude Code's own file) is read the same way, for its
+//! `permissions.ask` and `permissions.deny` lists; its `permissions.allow` list is read and held;
+//! its `permissions.additionalDirectories`, `permissions.defaultMode` and `hooks` are ignored and
+//! listed. A file that is not valid adds nothing and is named. See [`RepositoryPermissions`].
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -71,6 +76,94 @@ fn read_repository_file(folder: &Path, file: &Path) -> Result<Option<String>, St
         return Err(format!("is larger than {} KiB", MAX_FILE_BYTES / 1024));
     }
     Ok(Some(text))
+}
+
+/// The repository file Claude Code writes its own project settings to, under the folder.
+const CLAUDE_SETTINGS_FILE: &str = ".claude/settings.json";
+/// At most this many rules of one list are read from one file, and each is at most this long.
+const MAX_LIST_RULES: usize = 500;
+const MAX_RULE_CHARS: usize = 500;
+
+/// One rule string a repository's file holds, with the file it is from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryRule {
+    /// The rule as written (`Bash(git push *)`), unchecked: `imperium-policy` parses it.
+    pub rule: String,
+    /// The file it is from.
+    pub file: PathBuf,
+}
+
+/// What a repository's files say about Claude Code style permission rules: `permissions.ask`,
+/// `permissions.deny` and `permissions.allow` in `.imperium/config.toml`,
+/// `.imperium/config.local.toml` and `.claude/settings.json`. Nothing here decides a call yet;
+/// it is what the migration report lists and what the later evaluation reads.
+///
+/// The rules are the repository's text: never run, and never given to a model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepositoryPermissions {
+    /// `ask` rules, which narrow what runs unasked.
+    pub ask: Vec<RepositoryRule>,
+    /// `deny` rules, which narrow what is allowed.
+    pub deny: Vec<RepositoryRule>,
+    /// `allow` rules, read and held: they apply only after the user trusts the repository for
+    /// exactly these rules, never from this read.
+    pub held_allow: Vec<RepositoryRule>,
+    /// What `.claude/settings.json` holds that is not used, one line each
+    /// (`additionalDirectories`, `defaultMode`, `hooks`).
+    pub ignored: Vec<String>,
+    /// Files that were not valid: they added nothing, so the ask and deny rules they meant to
+    /// add are not in force.
+    pub malformed: Vec<PathBuf>,
+}
+
+impl RepositoryPermissions {
+    /// Whether nothing was read, held, ignored or refused.
+    pub fn is_empty(&self) -> bool {
+        *self == RepositoryPermissions::default()
+    }
+}
+
+/// A rule list as read: trimmed short plain strings. `None` when one entry is empty, too long or
+/// holds a control character, or there are too many, so a list that cannot be read in full adds
+/// nothing.
+fn checked_rule_list(items: Vec<String>) -> Option<Vec<String>> {
+    if items.len() > MAX_LIST_RULES {
+        return None;
+    }
+    items
+        .iter()
+        .map(|item| item.trim())
+        .all(|rule| {
+            !rule.is_empty()
+                && rule.chars().count() <= MAX_RULE_CHARS
+                && !rule.chars().any(char::is_control)
+        })
+        .then(|| items.iter().map(|item| item.trim().to_string()).collect())
+}
+
+/// A TOML array of strings.
+fn toml_strings(value: Value) -> Option<Vec<String>> {
+    let Value::Array(items) = value else {
+        return None;
+    };
+    let strings: Option<Vec<String>> = items
+        .into_iter()
+        .map(|item| match item {
+            Value::String(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    checked_rule_list(strings?)
+}
+
+/// A JSON array of strings.
+fn json_strings(value: &serde_json::Value) -> Option<Vec<String>> {
+    let items = value.as_array()?;
+    let strings: Option<Vec<String>> = items
+        .iter()
+        .map(|item| item.as_str().map(str::to_string))
+        .collect();
+    checked_rule_list(strings?)
 }
 
 /// At most this many offers of each kind are read.
@@ -140,6 +233,7 @@ pub struct EnvironmentConfig {
     personality: Option<String>,
     permission_mode: Option<PermissionMode>,
     permission_rules: Vec<PermissionRule>,
+    repository_permissions: RepositoryPermissions,
     isolation_tier: Option<String>,
     isolation_network: Option<bool>,
     disabled_plugins: Vec<String>,
@@ -150,7 +244,8 @@ pub struct EnvironmentConfig {
     routing_prefer: Option<String>,
     routing_rules: Vec<RoutingRule>,
     budgets: Vec<Budget>,
-    ratio_enabled: Option<bool>,
+    /// The `[ratio]` table as written; narrowed key by key against the user's own (D15).
+    ratio: Option<Table>,
     /// The `[limits]` table as written; checked leaf by leaf against the user's caps.
     limits: Option<Table>,
     refused: Vec<String>,
@@ -165,6 +260,9 @@ pub struct EnvironmentSettings {
     pub instructions: Option<String>,
     /// `ask` and `deny` rules for the environment's sessions, beside the user's rules.
     pub permission_rules: Vec<PermissionRule>,
+    /// The Claude Code style rules the repository's files hold (`ask` and `deny` lists, `allow`
+    /// held for trust, what is ignored). Not used to decide a call yet.
+    pub repository_permissions: RepositoryPermissions,
     /// The environment's budgets (scope `environment`, target the environment's id), counted
     /// beside the user's.
     pub budgets: Vec<Budget>,
@@ -189,6 +287,7 @@ impl EnvironmentSettings {
             settings,
             instructions: None,
             permission_rules: Vec::new(),
+            repository_permissions: RepositoryPermissions::default(),
             budgets: Vec::new(),
             files: Vec::new(),
             applied: Vec::new(),
@@ -221,6 +320,7 @@ impl EnvironmentConfig {
                 Ok(Some(text)) => match text.parse::<Table>() {
                     Ok(mut table) => {
                         config.take_suggestions(&file, &mut table);
+                        config.take_permission_lists(&file, &mut table);
                         config.files.push(file);
                         merge_tables(&mut merged, table);
                     }
@@ -235,6 +335,7 @@ impl EnvironmentConfig {
                     .push(format!("{}: {reason}, so it was not read", file.display())),
             }
         }
+        config.read_claude_settings(&real_folder, folder);
         config.read(merged);
         config
     }
@@ -251,6 +352,14 @@ impl EnvironmentConfig {
         let mut out = EnvironmentSettings::unchanged(base.clone());
         out.files = self.files.clone();
         out.refused = self.refused.clone();
+        out.repository_permissions = self.repository_permissions.clone();
+        if !self.repository_permissions.held_allow.is_empty() {
+            out.refused.push(format!(
+                "permissions.allow: {} allow rule(s) are held, not applied: a repository's allow \
+                 rules apply only after you trust it for exactly those rules",
+                self.repository_permissions.held_allow.len()
+            ));
+        }
         let trusted = base.mcp.trusts(&self.folder);
         self.apply_instructions(&mut out);
         self.apply_policy(base, &mut out);
@@ -467,19 +576,111 @@ impl EnvironmentConfig {
         out.settings.routing.rules = rules;
     }
 
-    /// `ratio.enabled` may only be turned off: a repository
-    /// cannot choose to run harnesses the user has not enabled.
+    /// The `[ratio]` keys narrow the user's own and never widen them (RatioHost D15):
+    /// `enabled` may only be turned off, `trust` made stricter, each `limits` leaf lowered, and
+    /// `secret_paths` and `secret_commands` only added to; every other key is ignored with one
+    /// notice naming it.
     fn apply_ratio(&self, base: &Settings, out: &mut EnvironmentSettings) {
-        match self.ratio_enabled {
-            Some(false) if base.ratio.enabled => {
-                out.settings.ratio.enabled = false;
-                out.applied.push("ratio.enabled = false".into());
+        let Some(table) = &self.ratio else {
+            return;
+        };
+        let ratio = &mut out.settings.ratio;
+        for (key, value) in table {
+            match key.as_str() {
+                "enabled" => match value.as_bool() {
+                    Some(false) if base.ratio.enabled => {
+                        ratio.enabled = false;
+                        out.applied.push("ratio.enabled = false".into());
+                    }
+                    Some(true) if !base.ratio.enabled => out.refused.push(
+                        "ratio.enabled = true was ignored: only your own config turns Ratio \
+                         harnesses on"
+                            .into(),
+                    ),
+                    Some(_) => {}
+                    None => out
+                        .refused
+                        .push("ratio.enabled: expected true or false".into()),
+                },
+                "trust" => match value.as_str().and_then(crate::RatioTrust::parse) {
+                    Some(trust) if trust > base.ratio.trust => {
+                        ratio.trust = trust;
+                        out.applied
+                            .push(format!("ratio.trust = \"{}\"", trust.as_str()));
+                    }
+                    Some(trust) if trust < base.ratio.trust => out.refused.push(format!(
+                        "ratio.trust = \"{}\" was ignored: an environment can only make it \
+                         stricter than your own \"{}\"",
+                        trust.as_str(),
+                        base.ratio.trust.as_str()
+                    )),
+                    Some(_) => {}
+                    None => out
+                        .refused
+                        .push("ratio.trust: expected \"allow\", \"ask\" or \"deny\"".into()),
+                },
+                "limits" => {
+                    let Some(limits) = value.as_table() else {
+                        out.refused.push("ratio.limits: expected a table".into());
+                        continue;
+                    };
+                    let mut entries = ratio.limits.entries_mut();
+                    for (leaf, requested) in limits {
+                        let Some((_, current)) =
+                            entries.iter_mut().find(|(k, _)| *k == leaf.as_str())
+                        else {
+                            out.refused
+                                .push(format!("ratio.limits.{leaf}: not a Ratio limit"));
+                            continue;
+                        };
+                        match requested.as_integer().and_then(|v| u64::try_from(v).ok()) {
+                            Some(lower) if lower < **current => {
+                                **current = lower;
+                                out.applied.push(format!("ratio.limits.{leaf} = {lower}"));
+                            }
+                            Some(higher) if higher > **current => out.refused.push(format!(
+                                "ratio.limits.{leaf} = {higher} was ignored: an environment can \
+                                 only lower it (yours is {})",
+                                **current
+                            )),
+                            Some(_) => {}
+                            None => out
+                                .refused
+                                .push(format!("ratio.limits.{leaf}: expected a whole number")),
+                        }
+                    }
+                }
+                "secret_paths" | "secret_commands" => {
+                    let Some(entries) = value.as_array().and_then(|list| {
+                        list.iter()
+                            .map(|v| v.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    }) else {
+                        out.refused
+                            .push(format!("ratio.{key}: expected a list of text"));
+                        continue;
+                    };
+                    let list = if key == "secret_paths" {
+                        &mut ratio.secret_paths
+                    } else {
+                        &mut ratio.secret_commands
+                    };
+                    for entry in entries {
+                        if !list.contains(&entry) {
+                            out.applied.push(format!("ratio.{key} += {entry:?}"));
+                            list.push(entry);
+                        }
+                    }
+                }
+                "trusted_projects" | "authored" => out.refused.push(format!(
+                    "ratio.{key}: ignored; only your own config sets it"
+                )),
+                _ => out.refused.push(format!(
+                    "ratio.{key}: ignored; an environment can only turn ratio.enabled off, make \
+                     ratio.trust stricter, lower ratio.limits and add to ratio.secret_paths and \
+                     ratio.secret_commands"
+                )),
             }
-            Some(true) if !base.ratio.enabled => out.refused.push(
-                "ratio.enabled = true was ignored: only your own config turns Ratio harnesses on"
-                    .into(),
-            ),
-            _ => {}
         }
     }
 
@@ -540,17 +741,16 @@ impl EnvironmentConfig {
         if let Some(limits) = self.section(&mut table, "limits") {
             self.limits = Some(limits);
         }
-        if let Some(mut ratio) = self.section(&mut table, "ratio") {
-            if let Some(value) = ratio.remove("enabled") {
-                match value.as_bool() {
-                    Some(enabled) => self.ratio_enabled = Some(enabled),
-                    None => self.refuse("ratio.enabled: expected true or false"),
-                }
-            }
+        if let Some(ratio) = self.section(&mut table, "ratio") {
+            self.ratio = Some(ratio);
+        }
+        // `harness.select`, `harness.offered` and `harness.settings` would choose or configure
+        // the harness that runs the repository: one notice per key (D15).
+        if let Some(harness) = self.section(&mut table, "harness") {
             self.leftovers(
-                "ratio",
-                ratio,
-                "is your own config's to set; an environment can only turn ratio.enabled off",
+                "harness",
+                harness,
+                "ignored; harness settings come only from your own config",
             );
         }
         for key in table.keys() {
@@ -563,13 +763,14 @@ impl EnvironmentConfig {
                     "plugin marketplaces come only from your own config: a repository would \
                      choose what you browse and install from"
                 }
+                "escalation" => {
+                    "a repository cannot bind or change escalation (a takeover of a task that keeps \
+                     being rejected): only your own config.toml binds it"
+                }
                 "schedules" | "projects" => {
                     "schedules and project agents are attached to an environment from your own \
                      config"
                 }
-                // `harness.select`, `harness.offered` and `harness.settings` would choose or
-                // configure the harness that runs the repository.
-                "harness" => "harness settings come only from your own config",
                 _ => "is not an environment setting",
             };
             self.refuse(format!("{key}: {why}"));
@@ -594,6 +795,91 @@ impl EnvironmentConfig {
         }
         if let Some(value) = names {
             self.read_suggested_plugins(file, value);
+        }
+    }
+
+    /// Takes `allow`, `ask` and `deny` out of the file's `[permissions]` table, so the file each
+    /// rule is from is known and the shared and local files' lists add up instead of the later
+    /// file replacing the earlier. A list that cannot be read in full adds nothing and is named,
+    /// without a line of the file. The `allow` list is held, never applied.
+    fn take_permission_lists(&mut self, file: &Path, table: &mut Table) {
+        let Some(Value::Table(permissions)) = table.get_mut("permissions") else {
+            return;
+        };
+        for key in ["allow", "ask", "deny"] {
+            let Some(value) = permissions.remove(key) else {
+                continue;
+            };
+            match toml_strings(value) {
+                Some(rules) => self.add_repository_rules(key, file, rules),
+                None => {
+                    self.refuse(format!(
+                        "{}: permissions.{key} is not a list of short rules, so none of it was read",
+                        file.display()
+                    ));
+                    // The ask and deny rules it meant to add are not in force: the report names it.
+                    let malformed = &mut self.repository_permissions.malformed;
+                    if key != "allow" && !malformed.iter().any(|known| known == file) {
+                        malformed.push(file.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_repository_rules(&mut self, list: &str, file: &Path, rules: Vec<String>) {
+        let held = &mut self.repository_permissions;
+        let target = match list {
+            "allow" => &mut held.held_allow,
+            "ask" => &mut held.ask,
+            _ => &mut held.deny,
+        };
+        for rule in rules {
+            if !target
+                .iter()
+                .any(|known| known.rule == rule && known.file == file)
+            {
+                target.push(RepositoryRule {
+                    rule,
+                    file: file.to_path_buf(),
+                });
+            }
+        }
+    }
+
+    /// Reads `<folder>/.claude/settings.json` (Claude Code's project file) for its permission
+    /// lists. A file that cannot be read or is not valid adds nothing, and is named in
+    /// `refused` and in `repository_permissions.malformed`.
+    fn read_claude_settings(&mut self, real_folder: &Path, folder: &Path) {
+        let file = folder.join(CLAUDE_SETTINGS_FILE);
+        let parsed = match read_repository_file(real_folder, &file) {
+            Ok(None) => return,
+            Ok(Some(text)) => parse_claude_settings(&text).map_err(str::to_string),
+            Err(reason) => Err(reason),
+        };
+        match parsed {
+            Ok(read) => {
+                self.files.push(file.clone());
+                for (list, rules) in [
+                    ("allow", read.allow),
+                    ("ask", read.ask),
+                    ("deny", read.deny),
+                ] {
+                    self.add_repository_rules(list, &file, rules);
+                }
+                for line in read.ignored {
+                    self.repository_permissions
+                        .ignored
+                        .push(format!("{}: {line}", file.display()));
+                }
+            }
+            Err(reason) => {
+                self.refuse(format!(
+                    "{}: {reason}, so it adds nothing: its ask and deny rules are not in force",
+                    file.display()
+                ));
+                self.repository_permissions.malformed.push(file);
+            }
         }
     }
 
@@ -905,6 +1191,68 @@ fn tier_rank(tier: &str) -> u8 {
     }
 }
 
+/// What `.claude/settings.json` holds that this reads.
+#[derive(Debug, Default)]
+struct ClaudeSettings {
+    allow: Vec<String>,
+    ask: Vec<String>,
+    deny: Vec<String>,
+    /// Lines naming what is present and not used.
+    ignored: Vec<String>,
+}
+
+/// Reads Claude Code's project settings as data: `permissions.allow`, `ask` and `deny`, and a
+/// line for each of `additionalDirectories`, `defaultMode`, any other `permissions` key and
+/// `hooks`. All or nothing: a file that is not an object, or whose lists are not short rule
+/// strings, gives an error naming what was wrong and no rules.
+fn parse_claude_settings(text: &str) -> Result<ClaudeSettings, &'static str> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| "is not valid JSON")?;
+    let root = value.as_object().ok_or("is not a JSON object")?;
+    let mut read = ClaudeSettings::default();
+    if let Some(permissions) = root.get("permissions") {
+        let permissions = permissions
+            .as_object()
+            .ok_or("has a permissions value that is not an object")?;
+        for (key, value) in permissions {
+            let list =
+                || json_strings(value).ok_or("has a permissions list that is not short rules");
+            match key.as_str() {
+                "allow" => read.allow = list()?,
+                "ask" => read.ask = list()?,
+                "deny" => read.deny = list()?,
+                "additionalDirectories" => read.ignored.push(
+                    "permissions.additionalDirectories is ignored: folders come only from your own \
+                     config"
+                        .into(),
+                ),
+                "defaultMode" => read.ignored.push(
+                    "permissions.defaultMode is ignored: the starting mode comes only from your own \
+                     config"
+                        .into(),
+                ),
+                other => {
+                    let plain = !other.is_empty()
+                        && other.len() <= 64
+                        && other.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                    read.ignored.push(if plain {
+                        format!("permissions.{other} is not used")
+                    } else {
+                        "a permissions key with an unreadable name is not used".to_string()
+                    });
+                }
+            }
+        }
+    }
+    if root.contains_key("hooks") {
+        read.ignored.push(
+            "hooks is ignored: a repository's hooks would run commands on open, so hooks come only \
+             from your own config and installed plugins"
+                .into(),
+        );
+    }
+    Ok(read)
+}
+
 fn merge_tables(target: &mut Table, incoming: Table) {
     for (key, value) in incoming {
         match (target.get_mut(&key), value) {
@@ -998,7 +1346,11 @@ commands.memory_mb = 4096",
     #[test]
     fn an_environment_can_only_turn_ratio_off() {
         let on = project(&[("config.toml", "[ratio]\nenabled = true\ntrust = \"allow\"")]);
-        let out = applied(&on, "");
+        let out = applied(
+            &on,
+            "[ratio]
+enabled = false",
+        );
         assert!(!out.settings.ratio.enabled);
         assert!(
             out.refused
@@ -1007,7 +1359,13 @@ commands.memory_mb = 4096",
             "{:?}",
             out.refused
         );
-        assert!(out.refused.iter().any(|r| r.starts_with("ratio.trust:")));
+        assert!(
+            out.refused
+                .iter()
+                .any(|r| r.starts_with("ratio.trust = \"allow\" was ignored")),
+            "{:?}",
+            out.refused
+        );
         let off = project(&[("config.toml", "[ratio]\nenabled = false")]);
         let out = applied(&off, "[ratio]\nenabled = true");
         assert!(!out.settings.ratio.enabled);
@@ -1022,9 +1380,85 @@ commands.memory_mb = 4096",
         assert!(
             out.refused
                 .iter()
-                .any(|r| r.starts_with("harness: harness settings come only from your own")),
+                .any(|r| r.starts_with("harness.settings: ignored; harness settings come only")),
             "{:?}",
             out.refused
+        );
+    }
+
+    /// D15: an environment can make `ratio.trust` stricter but not looser, lower a limit but
+    /// not raise one, add to the secret lists but not remove an entry, and its `harness.select`,
+    /// `harness.offered`, `ratio.trusted_projects` and `ratio.authored` are ignored with a notice
+    /// naming each.
+    #[test]
+    fn an_environment_only_narrows_the_ratio_and_harness_keys() {
+        let user = "[ratio]
+enabled = true
+trust = \"ask\"
+secret_paths = [\"~/.ssh/*\"]
+                    secret_commands = [\"pass \"]
+[ratio.limits]
+steps = 1000
+depth = 4
+                    [harness]
+select = \"native\"
+offered = [\"std:*\"]";
+        let stricter = project(&[(
+            "config.toml",
+            "[ratio]
+trust = \"deny\"
+secret_paths = [\"secrets/*\"]
+             secret_commands = []
+trusted_projects = [\"/x\"]
+             authored = { enabled = true }
+log_level = \"debug\"
+             [ratio.limits]
+steps = 10
+depth = 9
+             [harness]
+select = \"user:consul\"
+offered = [\"user:*\"]",
+        )]);
+        let out = applied(&stricter, user);
+        let ratio = &out.settings.ratio;
+        assert!(ratio.enabled);
+        assert_eq!(ratio.trust, crate::RatioTrust::Deny);
+        assert_eq!(ratio.limits.steps, 10, "lowered");
+        assert_eq!(ratio.limits.depth, 4, "not raised");
+        assert_eq!(ratio.secret_paths, vec!["~/.ssh/*", "secrets/*"]);
+        assert_eq!(
+            ratio.secret_commands,
+            vec!["pass "],
+            "an empty list removes nothing"
+        );
+        assert!(ratio.trusted_projects.is_empty());
+        assert_eq!(out.settings.harness.select.as_deref(), Some("native"));
+        assert_eq!(out.settings.harness.offered, vec!["std:*"]);
+        for key in [
+            "ratio.limits.depth = 9 was ignored",
+            "ratio.trusted_projects: ignored",
+            "ratio.authored: ignored",
+            "ratio.log_level: ignored",
+            "harness.select: ignored",
+            "harness.offered: ignored",
+        ] {
+            assert!(
+                out.refused.iter().filter(|r| r.starts_with(key)).count() == 1,
+                "{key}: {:?}",
+                out.refused
+            );
+        }
+        let looser = project(&[(
+            "config.toml",
+            "[ratio]
+trust = \"allow\"",
+        )]);
+        let out = applied(&looser, user);
+        assert_eq!(out.settings.ratio.trust, crate::RatioTrust::Ask);
+        assert!(
+            out.refused
+                .iter()
+                .any(|r| r.starts_with("ratio.trust = \"allow\" was ignored"))
         );
     }
 
@@ -1231,6 +1665,159 @@ disabled_plugins = ["lint"]
         );
         let out = applied(&dir, &trusted);
         assert_eq!(out.settings.extensions.disabled_plugins, ["other", "lint"]);
+    }
+
+    fn rules_of(list: &[RepositoryRule]) -> Vec<&str> {
+        list.iter().map(|rule| rule.rule.as_str()).collect()
+    }
+
+    /// The `ask`, `deny` and `allow` lists of both `.imperium` files add up (the local file does
+    /// not replace the shared one); `allow` is held, never applied; folders stay refused.
+    #[test]
+    fn rule_lists_of_both_files_add_up_and_allow_is_held() {
+        let dir = project(&[
+            (
+                "config.toml",
+                "[permissions]\nask = [\"Bash(git push *)\"]\ndeny = [\"Read(./.env)\"]\nallow = [\"Bash(cargo test *)\"]\nadditionalDirectories = [\"/\"]",
+            ),
+            (
+                "config.local.toml",
+                "[permissions]\nask = [\"Bash(npm publish *)\"]\ndeny = [\"Bash(rm *)\"]",
+            ),
+        ]);
+        let out = applied(&dir, "");
+        let held = &out.repository_permissions;
+        assert_eq!(
+            rules_of(&held.ask),
+            ["Bash(git push *)", "Bash(npm publish *)"]
+        );
+        assert_eq!(rules_of(&held.deny), ["Read(./.env)", "Bash(rm *)"]);
+        assert_eq!(rules_of(&held.held_allow), ["Bash(cargo test *)"]);
+        assert!(held.held_allow[0].file.ends_with("config.toml"));
+        assert!(held.malformed.is_empty());
+        assert!(
+            out.refused
+                .iter()
+                .any(|line| line.starts_with("permissions.allow: 1 allow rule(s) are held")),
+            "{:?}",
+            out.refused
+        );
+        assert!(
+            out.refused
+                .iter()
+                .any(|line| line.starts_with("permissions.additionalDirectories:")),
+            "{:?}",
+            out.refused
+        );
+        // Nothing reached the user's settings or the older rule list.
+        assert!(out.permission_rules.is_empty());
+        assert!(out.settings.permissions.allow.is_empty());
+    }
+
+    #[test]
+    fn a_list_that_is_not_short_rules_adds_nothing_and_is_named() {
+        let long = "x".repeat(MAX_RULE_CHARS + 1);
+        let text = format!("[permissions]\ndeny = [\"Bash(rm *)\", \"{long}\"]\nask = [1]");
+        let dir = project(&[("config.toml", text.as_str())]);
+        let out = applied(&dir, "");
+        assert!(out.repository_permissions.deny.is_empty());
+        assert!(out.repository_permissions.ask.is_empty());
+        assert_eq!(
+            out.refused
+                .iter()
+                .filter(|line| line.contains("is not a list of short rules"))
+                .count(),
+            2,
+            "{:?}",
+            out.refused
+        );
+        assert!(out.refused.iter().all(|line| !line.contains(&long)));
+        // The file is named once among the files whose ask and deny rules are not in force.
+        assert_eq!(
+            out.repository_permissions.malformed.len(),
+            1,
+            "{:?}",
+            out.repository_permissions.malformed
+        );
+        assert!(out.repository_permissions.malformed[0].ends_with("config.toml"));
+    }
+
+    fn with_claude_settings(text: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".claude")).unwrap();
+        std::fs::write(dir.path().join(".claude").join("settings.json"), text).unwrap();
+        dir
+    }
+
+    /// A project's `.claude/settings.json` gives ask and deny rules; its allow rules are held;
+    /// folders, the starting mode and hooks are ignored and listed.
+    #[test]
+    fn claude_settings_give_ask_and_deny_and_hold_allow() {
+        let dir = with_claude_settings(
+            r#"{
+  "permissions": {
+    "ask": ["Bash(git push *)"],
+    "deny": ["Read(./.env)", "Bash(curl *)"],
+    "allow": ["Bash(npm test)"],
+    "additionalDirectories": ["/"],
+    "defaultMode": "bypassPermissions",
+    "disableBypassPermissionsMode": "disable"
+  },
+  "hooks": { "PreToolUse": [] },
+  "model": "x"
+}"#,
+        );
+        let out = applied(&dir, "");
+        let read = &out.repository_permissions;
+        assert_eq!(rules_of(&read.ask), ["Bash(git push *)"]);
+        assert_eq!(rules_of(&read.deny), ["Read(./.env)", "Bash(curl *)"]);
+        assert_eq!(rules_of(&read.held_allow), ["Bash(npm test)"]);
+        assert!(read.malformed.is_empty());
+        assert_eq!(read.ignored.len(), 4, "{:?}", read.ignored);
+        for part in [
+            "permissions.additionalDirectories is ignored",
+            "permissions.defaultMode is ignored",
+            "permissions.disableBypassPermissionsMode is not used",
+            "hooks is ignored",
+        ] {
+            assert!(
+                read.ignored.iter().any(|line| line.contains(part)),
+                "{part}: {:?}",
+                read.ignored
+            );
+        }
+        assert_eq!(out.files.len(), 1);
+        // The starting mode and the user's settings are untouched.
+        assert_eq!(out.settings.permissions.mode, PermissionMode::Default);
+        assert!(out.permission_rules.is_empty());
+    }
+
+    /// A `.claude/settings.json` that is not valid adds nothing, and is named in the report's
+    /// inputs and the banner's lines.
+    #[test]
+    fn malformed_claude_settings_add_nothing_and_are_named() {
+        for text in [
+            "{ not json",
+            "[]",
+            r#"{"permissions": []}"#,
+            r#"{"permissions": {"deny": "Bash(rm *)"}}"#,
+            r#"{"permissions": {"ask": ["Bash(git push *)"], "deny": [1]}}"#,
+        ] {
+            let dir = with_claude_settings(text);
+            let out = applied(&dir, "");
+            let read = &out.repository_permissions;
+            assert!(read.ask.is_empty() && read.deny.is_empty(), "{text}");
+            assert!(read.held_allow.is_empty(), "{text}");
+            assert_eq!(read.malformed.len(), 1, "{text}");
+            assert!(
+                out.refused
+                    .iter()
+                    .any(|line| line.contains("so it adds nothing")),
+                "{text}: {:?}",
+                out.refused
+            );
+            assert!(out.files.is_empty(), "{text}");
+        }
     }
 
     #[test]

@@ -1,0 +1,302 @@
+/* Columns and stacks. Columns meet at hairlines; dividers show an accent line while hovered. */
+.split {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+
+.split-row {
+  flex-direction: row;
+}
+
+.split-column {
+  flex-direction: column;
+}
+
+.split-cell {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Every column keeps its minimum width; what does not fit is folded away (layout/fold.ts). */
+.split-row > .split-cell[data-kind="sidebar"] {
+  min-width: var(--col-min-sidebar);
+}
+
+.split-row > .split-cell[data-kind="session"] {
+  min-width: var(--col-min-session);
+}
+
+.split-row > .split-cell[data-kind="side"] {
+  min-width: var(--col-min-side);
+}
+
+/* A folded column keeps its share of the saved proportions and draws nothing; a sheet shows its panels. */
+.split-cell.away {
+  display: none;
+}
+
+/* Below 600 px the session fills the window, whatever its minimum. */
+.app[data-narrow] .split-row > .split-cell {
+  min-width: 0;
+}
+
+/* One column of the workspace (Columns.tsx): a spanning panel, a stack, or (in the editor) an empty column. */
+.layout-column {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+
+.split-column > .split-cell + .split-cell {
+  border-top: 1px solid var(--border);
+}
+
+/* Folding a stacked panel: it shrinks to its header and the open ones grow into its room. */
+.split-column > .split-cell {
+  transition: flex-grow var(--dur-base) var(--ease-standard);
+}
+
+.split-column.dragging > .split-cell {
+  transition: none;
+}
+
+.split-column > .split-cell.collapsed {
+  flex: 0 0 auto;
+}
+
+.panel.collapsed > .panel-body {
+  display: none;
+}
+
+/* A panel the user just unfolded: its body fades in. The panels below move at once; nothing that moves is cross-faded. */
+.panel.unfolded > .panel-body {
+  animation: fade-in var(--dur-base) var(--ease-enter);
+}
+
+.rail .panel-header h2 {
+  flex: 0 1 auto;
+  min-width: calc(56 * var(--px));
+  margin-right: auto;
+}
+
+.rail .panel-header > button:not(.icon-only) {
+  white-space: nowrap;
+}
+
+/* A narrow rail keeps a header action's icon and drops its words (still its accessible name). */
+@container (max-width: 17rem) {
+  .rail .panel-header > button:not(.icon-only):has(> .lucide) {
+    gap: 0;
+    padding-inline: var(--sp-1);
+    font-size: 0em;
+  }
+
+  .rail .panel-header > button:not(.icon-only) > .lucide {
+    width: var(--icon-sm);
+    height: var(--icon-sm);
+  }
+}
+
+/* The chevron and title sit at the left, the panel's buttons at the right; the title keeps a
+   few letters however narrow the rail. */
+.rail .panel-header {
+  cursor: default;
+  user-select: none;
+}
+
+.panel-header .panel-fold {
+  margin-left: calc(-1 * var(--sp-1));
+}
+
+.panel-header .panel-fold .lucide {
+  transition: transform var(--dur-base) var(--ease-standard);
+}
+
+.panel.collapsed .panel-fold .lucide {
+  transform: rotate(-90deg);
+}
+
+/* The header's ⋯ menu (collapse all, detach, close, and the panel's secondary actions): it rests
+   at --opacity-rest, so it can be found without hovering, and is full when the header is hovered
+   or holds focus. Under a coarse pointer it is always full (docs/22, Layout and density). */
+.panel-header .panel-menu-button {
+  opacity: var(--opacity-rest);
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+.panel-header:hover .panel-menu-button,
+.panel-header:focus-within .panel-menu-button,
+.panel-header .panel-menu-button.open {
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .panel-header .panel-menu-button {
+    opacity: 1;
+  }
+}
+
+.divider {
+  position: absolute;
+  z-index: var(--z-divider);
+  touch-action: none;
+}
+
+.divider::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  border-radius: calc(2 * var(--px));
+  background: var(--accent-strong);
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-standard);
+}
+
+.divider-row {
+  top: 0;
+  bottom: 0;
+  right: calc(-4 * var(--px));
+  width: calc(8 * var(--px));
+  cursor: col-resize;
+}
+
+.divider-row::after {
+  width: calc(2 * var(--px));
+}
+
+.divider-column {
+  left: 0;
+  right: 0;
+  bottom: calc(-4 * var(--px));
+  height: calc(8 * var(--px));
+  cursor: row-resize;
+}
+
+.divider-column::after {
+  height: calc(2 * var(--px));
+}
+
+.divider:hover::after,
+.divider:active::after {
+  opacity: var(--opacity-rest);
+}
+
+/* Side rails: flat surfaces; panels are open sections rather than boxes. */
+.rail {
+  background: var(--surface);
+}
+
+.rail-left {
+  border-right: 1px solid var(--border);
+}
+
+.rail-right {
+  border-left: 1px solid var(--border);
+}
+
+/* Panels */
+.panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+  container-type: inline-size;
+}
+
+.panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-1);
+  flex: none;
+  height: var(--panel-header-h);
+  padding: 0 var(--sp-3);
+}
+
+.panel-header h2 {
+  margin: 0;
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.panel-header button {
+  flex: none;
+  font-size: var(--fs-sm);
+  background: transparent;
+  box-shadow: none;
+}
+
+.panel-header button:not(.icon-only) {
+  height: var(--control-h-sm);
+  padding: 0 var(--control-pad-sm);
+}
+
+.panel-header button:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+/* Header and toolbar tools (the primary action, the ⋯ menu, pin and dock): small squares. */
+.panel-header .icon-only,
+button.icon-only.panel-tool {
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  padding: 0;
+}
+
+.panel-header .icon-only .lucide,
+button.icon-only.panel-tool .lucide {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.panel-body {
+  position: relative; /* contains .visually-hidden labels so they cannot escape the panel */
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--sp-1) var(--sp-2) var(--sp-2);
+}
+
+/* A body that clips its content is a Tab stop (layout/scrollStop.ts); its ring sits inside its
+   edge, where the body's own overflow cannot clip it. */
+.panel-body:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: calc(-2 * var(--px));
+}
+
+/* The session is the canvas: no header bar, edge to edge. Its title stays for screen readers. */
+.panel[data-panel="session"] {
+  background: var(--bg);
+}
+
+.panel[data-panel="session"] > .panel-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+.panel[data-panel="session"] > .panel-header {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

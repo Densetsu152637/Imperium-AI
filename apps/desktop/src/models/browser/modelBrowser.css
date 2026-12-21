@@ -1,0 +1,499 @@
+/* Model browser: a large bare dialog (dialog.css) in two columns. The list column holds the search,
+   the filter row and the result cards; the detail pane holds the header with the
+   split Download control and its menu, the memory strip, and the model card, which scrolls on its
+   own. Colours come from the theme tokens: the fit lines use ok, accent, warn, muted and danger. */
+
+.settings-window.model-browser-window {
+  display: block;
+  width: min(90vw, 100%);
+  height: min(90vh, 100%);
+}
+
+.model-browser {
+  display: grid;
+  grid-template-columns: calc(380 * var(--px)) minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+}
+
+/* ---- The list column ---- */
+.model-browser-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+  padding: var(--sp-3);
+  border-right: 1px solid var(--border);
+  background: var(--surface-sunken);
+}
+
+.model-browser-search {
+  width: 100%;
+}
+
+.model-browser-filter-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--sp-1);
+}
+
+.model-browser-section {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  margin: var(--sp-2) 0 0;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+}
+
+.model-browser-section svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.model-browser-results {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-height: 0;
+  margin: 0;
+  padding: var(--sp-1);
+  overflow-y: auto;
+  list-style: none;
+  border-radius: var(--radius);
+}
+
+.model-browser-results:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* A compact card, two lines (about 48 px): the name with the Recommended star at the right, then
+   owner · parameters · downloads · likes · updated, muted and small. */
+.model-result {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: calc(2 * var(--px));
+  min-height: calc(48 * var(--px));
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.model-result:hover,
+.model-result.active {
+  background: var(--surface-hover);
+}
+
+.model-result.selected {
+  border-color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.model-browser-results:focus-visible .model-result.active {
+  border-color: var(--focus);
+}
+
+.model-result-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.model-result-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+}
+
+.model-result-lock {
+  flex: none;
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+  color: var(--warn);
+}
+
+.model-result-marker {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: calc(2 * var(--px));
+  padding: 0 var(--sp-1);
+  border-radius: var(--radius-xs);
+  background: var(--ok-soft);
+  color: var(--ok);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+
+.model-result-marker svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+.model-result-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  white-space: nowrap;
+}
+
+.model-result-meta > span {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: calc(2 * var(--px));
+}
+
+/* The owner gives way first when the line is too long. */
+.model-result-meta > .model-result-owner {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-result-meta > span + span::before {
+  margin-right: var(--sp-2);
+  content: "·";
+}
+
+.model-result-meta svg {
+  width: calc(12 * var(--px));
+  height: calc(12 * var(--px));
+}
+
+.model-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--fs-xs);
+}
+
+.model-browser-empty {
+  margin: 0;
+  padding: 0 var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+/* ---- The detail pane ---- */
+.model-browser-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+  min-height: 0;
+  padding: var(--sp-4) var(--sp-6) 0 var(--sp-5);
+  overflow: hidden;
+}
+
+.model-browser-repo {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-height: 0;
+}
+
+.model-browser-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  /* Room for the dialog's close button in the corner. */
+  padding-right: var(--sp-6);
+}
+
+.model-browser-title {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  min-width: 0;
+}
+
+.model-browser-title h2 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  line-height: var(--lh-tight);
+}
+
+.model-browser-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-1);
+}
+
+.model-browser-link svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+/* The split Download control and its menu. */
+.model-download-split {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: stretch;
+}
+
+.model-download-split.progress {
+  align-items: center;
+  gap: var(--sp-2);
+  width: calc(260 * var(--px));
+  max-width: 100%;
+}
+
+.model-download-split.progress progress {
+  flex: 1;
+}
+
+.model-download-main {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.model-download-main.done {
+  padding: 0 var(--sp-3);
+  color: var(--ok);
+}
+
+.model-download-done {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.model-download-quant {
+  font-family: var(--font-code);
+}
+
+.model-download-size {
+  opacity: var(--opacity-rest);
+}
+
+.model-download-chevron {
+  padding: 0 var(--sp-2);
+  border-left: 1px solid var(--border-strong);
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+}
+
+.model-download-menu {
+  position: absolute;
+  top: calc(100% + var(--sp-1));
+  right: 0;
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  width: calc(440 * var(--px));
+  max-width: 80vw;
+  max-height: calc(480 * var(--px));
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface-overlay);
+  box-shadow: var(--elev-2);
+}
+
+.model-download-menu [role="listbox"] {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: var(--sp-1);
+  overflow-y: auto;
+  list-style: none;
+}
+
+.model-download-menu [role="listbox"]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.model-quant {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: var(--fs-sm);
+}
+
+.model-quant.active {
+  background: var(--surface-hover);
+}
+
+.model-quant.chosen {
+  box-shadow: inset 3px 0 0 var(--accent-strong);
+}
+
+.model-quant-head {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.model-quant-name {
+  font-family: var(--font-code);
+  font-weight: var(--fw-semibold);
+}
+
+.model-quant-size {
+  margin-left: auto;
+  color: var(--text-muted);
+}
+
+.model-download-menu-strip {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border-top: 1px solid var(--border);
+}
+
+/* A quantisation's compatibility: a dot and words in the fit's colour. */
+.model-compat {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-xs);
+}
+
+.model-compat-dot {
+  width: calc(8 * var(--px));
+  height: calc(8 * var(--px));
+  border-radius: var(--radius-full);
+  background: currentColor;
+}
+
+.model-compat.tone-ok {
+  color: var(--ok);
+}
+
+.model-compat.tone-experts {
+  color: var(--accent-text);
+}
+
+.model-compat.tone-warn {
+  color: var(--warn);
+}
+
+.model-compat.tone-cpu {
+  color: var(--text-muted);
+}
+
+.model-compat.tone-danger {
+  color: var(--danger);
+}
+
+/* The memory strip and its controls. */
+.model-browser-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-4);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-raised);
+}
+
+.model-browser-memory {
+  margin: 0;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.model-browser-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
+.model-browser-context {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-sm);
+}
+
+.model-browser-context input[type="range"] {
+  width: calc(160 * var(--px));
+  accent-color: var(--accent-strong);
+}
+
+/* The model card fills the rest of the pane and scrolls on its own. */
+.model-browser-card {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-height: 0;
+  overflow-y: auto;
+  padding-bottom: var(--sp-5);
+}
+
+.model-browser-card-note {
+  margin: 0;
+  font-size: var(--fs-xs);
+}
+
+.model-card {
+  font-size: var(--fs-md);
+  line-height: var(--lh-prose);
+  overflow-wrap: anywhere;
+}
+
+.model-card pre {
+  overflow: auto;
+}
+
+.model-card table {
+  border-collapse: collapse;
+}
+
+.model-card th,
+.model-card td {
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--border);
+}
+
+/* Narrow windows: the list over the detail. */
+@media (max-width: 760px) {
+  .model-browser {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+  }
+
+  .model-browser-list {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+}

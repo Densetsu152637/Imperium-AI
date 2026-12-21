@@ -53,6 +53,10 @@ export type MemoryEstimate =
       layers: number | null;
       /** False when the planner could not place the model (too large for this machine now). */
       fits: boolean;
+      /** Mixture-of-experts models: the layers with experts; null for a dense model. */
+      expertLayers: number | null;
+      /** The layers whose experts stay in RAM (`--n-cpu-moe`), 0 for none. */
+      moeLayers: number;
     };
 
 const positive = (tokens: number | undefined): number | null => (tokens !== undefined && tokens > 0 ? tokens : null);
@@ -75,6 +79,8 @@ export function localEstimate(model: LocalModelConfig): MemoryEstimate {
     gpuLayers: model.gpu_layers,
     layers: model.layers,
     fits,
+    expertLayers: model.expert_layers ?? null,
+    moeLayers: model.cpu_moe_layers ?? 0,
   };
 }
 
@@ -100,6 +106,8 @@ export function summaryLine(estimate: MemoryEstimate): string {
   return parts.length > 0 ? parts.join(" + ") : approx(estimate.totalBytes);
 }
 
+const layersText = (count: number): string => `${count} layer${count === 1 ? "" : "s"}`;
+
 /** Where the model would run, in words. */
 export function placementText(estimate: Extract<MemoryEstimate, { kind: "local" }>): string {
   switch (estimate.placement) {
@@ -114,8 +122,10 @@ export function placementText(estimate: Extract<MemoryEstimate, { kind: "local" 
           : "Some layers on the GPU";
       return `${layers}, the rest on the CPU (slower)`;
     }
-    case "gpu":
-      return estimate.layers !== null ? `All ${estimate.layers} layers on the GPU` : "All layers on the GPU";
+    case "gpu": {
+      const all = estimate.layers !== null ? `All ${estimate.layers} layers on the GPU` : "All layers on the GPU";
+      return estimate.moeLayers > 0 ? `${all}, with the experts of the first ${layersText(estimate.moeLayers)} in RAM` : all;
+    }
   }
 }
 
@@ -149,7 +159,7 @@ export function poolHint(eff: Pick<LocalModelConfig["effective"], "pool_tokens">
 }
 
 /** The figure of an estimate row, as drawn: "≈ 5.3 GiB", "none", or "runs remotely". */
-export function estimateValue(estimate: MemoryEstimate, key: "vram" | "ram" | "total" | "weights" | "kv" | "placement"): string {
+export function estimateValue(estimate: MemoryEstimate, key: "vram" | "ram" | "total" | "weights" | "kv" | "experts" | "placement"): string {
   if (estimate.kind === "remote") return "runs remotely";
   switch (key) {
     case "vram":
@@ -162,6 +172,10 @@ export function estimateValue(estimate: MemoryEstimate, key: "vram" | "ram" | "t
       return estimate.weightsBytes > 0 ? approx(estimate.weightsBytes) : "unknown";
     case "kv":
       return approx(estimate.kvBytes);
+    case "experts":
+      if (estimate.expertLayers === null) return "none (a dense model)";
+      if (!estimate.fits) return "does not fit";
+      return estimate.moeLayers > 0 ? `the first ${layersText(estimate.moeLayers)} of ${estimate.expertLayers}` : "none: every expert on the GPU";
     case "placement":
       return placementText(estimate);
   }

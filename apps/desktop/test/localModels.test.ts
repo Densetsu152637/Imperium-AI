@@ -1,5 +1,5 @@
 // Local models are off by default and stay listed as off; the Rescan button asks the daemon to
-// scan again (src/models/localModels.ts, panels/LocalModelsPanel.tsx).
+// scan again (src/models/localModels.ts, models/local/LocalOverview.tsx).
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -112,8 +112,8 @@ test("first run suggests no house model while local models are off", () => {
   assert.equal(houseModelSuggestion(none, false).length, HOUSE_MODELS.length);
 });
 
-test("the panel lists models with a switch and a rescan button wired to the daemon call", () => {
-  const panel = readFileSync(new URL("../src/panels/LocalModelsPanel.tsx", import.meta.url), "utf8");
+test("the Local models page lists models with a switch and a rescan button wired to the daemon call", () => {
+  const panel = readFileSync(new URL("../src/models/local/LocalOverview.tsx", import.meta.url), "utf8");
   assert.match(panel, /runRescan\(/, "the Rescan button runs the daemon scan");
   assert.doesNotMatch(panel, /<button className="ghost small" onClick=\{onRefresh\}>/, "Rescan is not a plain re-read any more");
   assert.match(panel, /<Switch\s+checked=\{row\.own_enabled\}/, "each model has an Enabled switch");

@@ -1,0 +1,268 @@
+/* The tokens every theme shares, and dark's default palette (Navy): the user's scales, type,
+   spacing, sizes, radii, motion, opacity, layers, and the dark surfaces, state layers, text,
+   status colours, elevation, backdrop and glass. First of the files tokens.css imports. */
+
+/* The reading column's width. Registered as a length so it resolves once, on .session, and every
+   element in the column inherits the same pixels: a bare `90ch` would differ with each element's own
+   font size, and the transcript, tool rows, composer and footer would not share an edge. */
+@property --col-max {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 720px;
+}
+
+:root {
+  /* The user's scales */
+  --ui-scale: 1;
+  --prose-scale: 1;
+  --code-scale: 1;
+  --space-scale: 1;
+  --prose-max: 90ch;
+
+  --px: calc(1rem / 15); /* 1px at 100 %; html is calc(15px * var(--ui-scale)) */
+
+  /* Type: six sizes, three weights, three line heights */
+  --font-ui: "Inter Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-code: "Cascadia Code", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+  --fs-xs: calc(11 * var(--px)); /* badges, captions, keyboard hints */
+  --fs-sm: calc(12 * var(--px)); /* secondary text, meta, table cells */
+  --fs-md: calc(13 * var(--px)); /* controls, rows, labels: the UI default */
+  --fs-base: calc(15 * var(--px)); /* transcript prose (times --prose-scale) */
+  --fs-lg: calc(17 * var(--px)); /* section titles (panel header titles are --fs-md) */
+  --fs-xl: calc(22 * var(--px)); /* dialog titles, empty-state headings */
+  --fs-root: calc(15px * var(--ui-scale)); /* the root element: 1rem, so rem lengths follow the UI scale */
+  --fs-prose: calc(var(--fs-base) * var(--prose-scale)); /* transcript prose: the reading size times the user's prose scale */
+  --fs-code: calc(var(--fs-md) * var(--code-scale)); /* code: the UI size times the user's code scale */
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --lh-tight: 1.25;
+  --lh-ui: 1.4;
+  --lh-prose: 1.6;
+  --tracking-caps: 0.06em; /* small uppercase group labels */
+  --tracking-brand: 0.16em; /* the title-bar wordmark; with --tracking-caps, the only letter-spacings */
+  --stroke-bold: 2.25; /* an icon drawn heavier than Lucide's default, such as the send arrow */
+
+  /* Spacing: true 4px steps */
+  --sp-1: calc(4 * var(--px) * var(--space-scale));
+  --sp-2: calc(8 * var(--px) * var(--space-scale));
+  --sp-3: calc(12 * var(--px) * var(--space-scale));
+  --sp-4: calc(16 * var(--px) * var(--space-scale));
+  --sp-5: calc(24 * var(--px) * var(--space-scale));
+  --sp-6: calc(32 * var(--px) * var(--space-scale));
+  --sp-8: calc(48 * var(--px) * var(--space-scale));
+  --space: var(--sp-2);
+
+  /* Sizes: controls and rows share heights; every height has a 24px floor at any density, and a
+     44px one under a coarse pointer (the media rule after the themes) */
+  --size-floor: calc(24 * var(--px));
+  --touch-min: calc(44 * var(--px));
+  --control-h-sm: var(--size-floor);
+  --control-h: max(var(--size-floor), calc(32 * var(--px) * var(--space-scale)));
+  --control-h-lg: max(var(--size-floor), calc(40 * var(--px) * var(--space-scale)));
+  --row-h: var(--control-h);
+  --control-pad: calc(11 * var(--px));
+  --control-pad-sm: calc(8 * var(--px));
+  --icon-sm: calc(13 * var(--px));
+  --icon: calc(16 * var(--px));
+  --icon-lg: calc(19 * var(--px));
+  --panel-header-h: calc(var(--control-h) + var(--sp-2)); /* one height for every panel header; follows density like a control */
+  --dialog-gutter: var(--sp-5); /* the one left edge of a dialog: header, notice, body and footer */
+  --settings-control-w: calc(320 * var(--px)); /* a text field, select or text area in a Settings row */
+  --settings-number-w: calc(144 * var(--px));
+  --settings-swatch: calc(28 * var(--px));
+  --environment-control-w: calc(360 * var(--px)); /* a text field or select in the environment window */
+  --palette-w: calc(640 * var(--px));
+  --palette-top: 12vh;
+  --session-gutter-wide: var(--sp-4);
+  --session-gutter-narrow: var(--sp-3);
+  /* Minimum column widths (layout/fold.ts repeats them; test/fold.test.ts checks they agree) */
+  --col-min-sidebar: calc(220 * var(--px));
+  --col-min-session: calc(360 * var(--px));
+  --col-min-side: calc(280 * var(--px));
+  --sheet-w: calc(340 * var(--px)); /* a sheet: the sidebar or a side panel moved to the window's edge */
+  --pane-gap: calc(8 * var(--px)); /* the gutter between panes and round the window's edge, so glass reads as separate sheets */
+
+  /* Radii: scale with the UI scale, not with density */
+  --radius-xs: calc(6 * var(--px)); /* badges, keyboard keys, inline code */
+  --radius-sm: calc(8 * var(--px)); /* inputs, selects, menu items */
+  --radius: calc(12 * var(--px)); /* cards, rows, menus, popovers, message bubbles */
+  --radius-lg: calc(16 * var(--px)); /* dialogs, panes */
+  --radius-xl: calc(22 * var(--px)); /* the composer, sheets */
+  --radius-full: 999px; /* pills, switches, avatars */
+
+  /* Motion */
+  --dur-fast: 120ms; /* hover, press, colour */
+  --dur-base: 200ms; /* menus, popovers, sheets, folding a panel */
+  --dur-slow: 300ms; /* dialogs */
+  --dur-pulse: 1400ms; /* the breathing dots: working, connecting, recording */
+  --dur-spin: 1200ms; /* the wait line's spinner */
+  --dur-spin-fast: 900ms; /* the small .spin spinner */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-enter: cubic-bezier(0.05, 0.7, 0.1, 1); /* emphasized decelerate: dialogs and sheets arriving */
+
+  /* Opacity: the only values besides 0 and 1 */
+  --opacity-faint: 0.4; /* a hint that should barely show: a drag source, a placeholder mark */
+  --opacity-disabled: 0.5; /* a control that cannot be used */
+  --opacity-rest: 0.75; /* a secondary mark at rest, full on hover or focus */
+
+  /* Layers */
+  --z-raised: 1;
+  --z-sticky: 10;
+  --z-overlay: 1000;
+  --z-popover: 1100;
+  --z-tour: 2000;
+  /* Inside the workspace: dividers, then drop lines, then the editor's column edges; a sheet sits above its scrim (--z-sticky) */
+  --z-divider: 2;
+  --z-drop: 3;
+  --z-edge: 4;
+  --z-sheet: 11;
+  /* A first-use tip: above the workspace, below dialogs (--z-overlay) */
+  --z-tip: 999;
+
+  /* Surfaces (the Navy palette, dark's default): opaque, because mod frames, the native window, the loading screen
+     and every color-mix read them. The translucent tints are the glass tokens below. The navy is
+     kept deep (near-black with a blue cast) so the backdrop's lights are what reads as blue. */
+  --bg: #040813;
+  --surface: #081024;
+  --surface-raised: #0e1936;
+  --surface-sunken: #050a18;
+  --surface-overlay: #111d40; /* floating surfaces: one step lighter, so a shadow is not the only cue */
+  --surface-raised-hover: color-mix(in srgb, var(--surface-raised), var(--text) 7%); /* a raised control under the pointer */
+  --code-bg: #03060f; /* code blocks, diffs and terminals: opaque on every tier */
+
+  /* State layers: painted over a surface under the pointer, focus or press. The rule they are
+     defined for: a selected row paints --accent-soft (the wash), and --selected-hover or
+     --selected-press in place of it, so a state layer is never stacked on the wash. Today the
+     stylesheets read these through --surface-hover and --surface-active, and a selected row keeps
+     the wash under the pointer; --state-focus and the selected layers are applied with the
+     components and the rails (UI plan, UIX/2 and UIX/3). */
+  --state-hover: rgb(255 255 255 / 0.08);
+  --state-focus: rgb(255 255 255 / 0.1);
+  --state-press: rgb(255 255 255 / 0.12);
+  --surface-hover: var(--state-hover);
+  --surface-active: var(--state-press);
+
+  /* Borders */
+  --border: rgb(255 255 255 / 0.09);
+  --border-strong: rgb(255 255 255 / 0.16);
+  --border-control: #8b97b8; /* edges of inputs, selects, checkboxes, switches */
+  --scrollbar: rgb(255 255 255 / 0.2);
+
+  /* Text */
+  --text: #f1f4fa;
+  --text-muted: #c0c8dc;
+  --text-subtle: #b3bcd3;
+  --link: #8db0fb; /* a link: the white accent cannot say "link" by hue */
+
+  /* Status */
+  --danger: #ff8f85;
+  --danger-soft: rgb(255 143 133 / 0.14);
+  --ok: #5fd39a;
+  /* Ink on a filled status colour (a Merged badge, the recording microphone): never the accent's
+     ink, which is chosen for the accent's fill. */
+  --on-ok: #0a1433;
+  --on-danger: #0a1433;
+  --ok-soft: rgb(95 211 154 / 0.14);
+  --warn: #f0c264;
+  --warn-soft: rgb(240 194 100 / 0.14);
+
+  /* Elevation: one step lighter and more opaque per tier, with a shadow on the raised and floating ones */
+  --elev-1: 0 1px 2px rgb(2 6 20 / 0.3);
+  --elev-2: 0 8px 24px rgb(2 6 20 / 0.45), 0 1px 3px rgb(2 6 20 / 0.3);
+  --elev-3: 0 24px 64px rgb(2 6 20 / 0.6), 0 2px 8px rgb(2 6 20 / 0.3);
+  --scrim: rgb(2 5 14 / 0.6);
+
+  /* Glass (glass.css applies it): the app paints --backdrop once, and panes are tints over it.
+     No stop of the backdrop is brighter than --backdrop-hi or darker than --backdrop-lo, so every
+     tier has a worst case that test/tokenContrast.test.ts computes. Tiers 0 to 2 are plain tints;
+     only tier 3, which anything may scroll under, is near-opaque and blurred. Reduced
+     transparency (below) makes every one of these opaque. The lights are strong and the pane
+     tints thin enough that the backdrop is seen through the panes: a tint that composites to
+     its opaque partner everywhere is not glass. */
+  --backdrop-lo: #02040c;
+  --backdrop-hi: #132c7c;
+  --backdrop:
+    radial-gradient(55% 60% at 8% 0%, rgb(19 44 124 / 0.95) 0%, transparent 70%),
+    radial-gradient(50% 55% at 100% 100%, rgb(17 38 112 / 0.9) 0%, transparent 72%),
+    radial-gradient(38% 45% at 52% 30%, rgb(19 44 124 / 0.85) 0%, transparent 70%),
+    radial-gradient(34% 40% at 0% 100%, rgb(17 38 112 / 0.9) 0%, transparent 70%),
+    radial-gradient(30% 40% at 92% 12%, rgb(19 44 124 / 0.6) 0%, transparent 70%),
+    radial-gradient(closest-side at 30% 62%, transparent 58%, rgb(19 44 124 / 0.3) 68%, transparent 80%),
+    radial-gradient(closest-side at 78% 44%, transparent 62%, rgb(17 38 112 / 0.26) 71%, transparent 82%),
+    linear-gradient(118deg, transparent 38%, rgb(17 38 112 / 0.3) 47%, transparent 56%),
+    linear-gradient(160deg, rgb(4 8 23 / var(--backing-alpha)) 0%, rgb(2 4 12 / var(--backing-alpha)) 100%);
+  --glass-0: rgb(5 10 24 / var(--glass-0-alpha)); /* the reading surface: the session column, tables, diffs */
+  --glass-1: rgb(8 16 38 / var(--glass-1-alpha)); /* panes: the title bar, the rails, a panel's own window */
+  --glass-2: rgb(20 39 99 / var(--glass-2-alpha)); /* raised: cards, the queue, permission cards, the composer; sits on a pane, nothing scrolls under it */
+  --glass-3: rgb(8 15 36 / var(--glass-3-alpha)); /* floating: menus, popovers, dialogs, sheets, toasts, tooltips */
+  /* How see-through: two fractions the user sets (Settings → Appearance; settings/glass.ts).
+     --glass-t thins the panes over the backdrop: 0 is solid and 1 the most that keeps every text
+     readable, so its factors are each theme's clamp. --window-t, where the window has a native
+     effect (data-native="on"), is the share of the backdrop's ground given up to the desktop:
+     0 is solid and 1 is no ground at all. Up to 0.15 (WINDOW_SAFE_LIMIT) every text stays at
+     its contrast floor over any desktop; above it that is the user's choice (docs/22), and the
+     only thing kept is body text: --glass-floor then rises, so tiers 0 to 2 are never thinner
+     than keeps --text at 4.5:1 (and secondary text at 3:1) over a white or a black desktop. GLASS_LIMITS in glass.ts repeats
+     the numbers, and test/tokenContrast.test.ts proves both ranges. */
+  --glass-t: 0.8;
+  --window-t: 0.1;
+  --glass-floor: 0; /* the least opacity of tiers 0 to 2: 0 unless the window slider is past its safe limit */
+  --glass-0-alpha: max(calc(1 - var(--glass-t) * 0.6), var(--glass-floor));
+  --glass-1-alpha: max(calc(1 - var(--glass-t) * 0.64), var(--glass-floor));
+  --glass-2-alpha: max(calc(1 - var(--glass-t) * 0.5), var(--glass-floor));
+  --glass-3-alpha: calc(1 - var(--glass-t) * 0.1);
+  --backing-alpha: 1; /* the ground under the backdrop's lights: opaque unless the window is native glass */
+  --glass-blur-3: 36px;
+  --glass-edge: rgb(255 255 255 / 0.12);
+  --glass-shine: inset 0 1px 0 rgb(255 255 255 / 0.1);
+
+  /* The one chrome gradient, on the title-bar wordmark */
+  --wordmark: linear-gradient(180deg, #ffffff 0%, #b9c6e6 100%);
+
+  /* Context breakdown categories: a separate data-visualisation set, exempt from the one-accent rule */
+  --ctx-system: #4f8fd6;
+  --ctx-system-2: #79aae3;
+  --ctx-system-3: #a3c4ec;
+  --ctx-system-4: #4a84c8;
+  --ctx-system-5: #6c80c4;
+  --ctx-tools: #a77fd8;
+  --ctx-tools-2: #cbaaf0;
+  --ctx-summary: #5cc1b4;
+  --ctx-manifest: #e3b25a;
+  --ctx-memories: #c98d3f;
+  --ctx-attachments: #d9779b;
+  /* The accent where it stands alone on a surface (a checked control, a selected row's bar, a meter,
+     a status dot) and needs 3:1 against it: the accent itself, except where an accent's fill is too
+     light for that (light Sky), which sets a deeper one. */
+  --accent-strong: var(--accent);
+  /* What is drawn on --accent-strong (a switch's knob, a checkbox's tick): the accent's ink,
+     except where the strong accent differs from the fill (light Sky), which sets its own. */
+  --accent-strong-ink: var(--accent-ink);
+  --ctx-user: var(--accent-strong);
+  --ctx-assistant: var(--ok);
+  --ctx-results: var(--text-muted);
+  --ctx-overhead: #8b93a8;
+
+  /* Aliases: the names mods read (docs/06-extensibility.md), kept for good */
+  --panel: var(--surface);
+  --fg: var(--text);
+  --muted: var(--text-muted);
+
+  color-scheme: dark;
+}
+
+/* A finger needs a larger target than a mouse: controls and rows take the 44px floor. */
+@media (pointer: coarse) {
+  :root {
+    --control-h: max(var(--touch-min), calc(32 * var(--px) * var(--space-scale)));
+  }
+}
+
+/* A dialog is a full-screen sheet below 600 px (dialog.css), and its gutter tightens with it. */
+@media (max-width: 600px) {
+  :root {
+    --dialog-gutter: var(--sp-4);
+  }
+}

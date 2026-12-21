@@ -178,6 +178,7 @@ fn build(session_id: &str, title: &str, events: &[AgentEvent], subagents: bool) 
                 tool,
                 summary,
                 arguments,
+                ..
             } => agents.get_mut(agent_id).unwrap().entries.push(Entry::Tool {
                 call_id: call_id.clone(),
                 tool: tool.clone(),
@@ -720,7 +721,7 @@ pub(crate) fn render(
     };
     // A key in a transcript recorded before keys were masked, or split across pieces of text
     // the transcript joins, is masked here too.
-    let content = imperium_cloud_api::key::redact(&content).into_owned();
+    let content = imperium_cloud_client::key::redact(&content).into_owned();
     SessionExportResult {
         format,
         filename: filename(title, session_id, format),
@@ -787,6 +788,7 @@ mod tests {
                     tool: "spawn_agent".into(),
                     summary: "spawn".into(),
                     arguments: Some("{\"brief\":\"look\"}".into()),
+                    parent_call_id: None,
                 },
             ),
             at(
@@ -820,6 +822,7 @@ mod tests {
                     report: "found it".into(),
                     usage: TokenUsage::default(),
                     cost_usd: None,
+                    result: None,
                     at_ms: None,
                 },
             ),
@@ -861,6 +864,31 @@ mod tests {
         assert!(tool < sub && sub < done);
         assert!(text.contains("\"brief\":\"look\""));
         assert!(text.contains("found it"));
+    }
+
+    #[test]
+    fn an_export_never_carries_what_the_result_like_folders_hold() {
+        // The folders beside a journal that hold what the conversation once held (saved tool
+        // results, ejected scopes) are on one list, and an export, which is built from the
+        // journal's events alone, so it is safe by construction: it never reads these folders,
+        // and the check below guards that. `RESULT_LIKE_DIRS` is for future surfaces that copy a
+        // session's files (share, sync, the phone replay), which must consult the same list
+        // through `is_result_like`.
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("s1.jsonl");
+        let marker = "FOLDER-ONLY-SECRET";
+        for extension in imperium_engine::RESULT_LIKE_DIRS {
+            let folder = journal.with_extension(extension);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("1.json"), marker).unwrap();
+            assert!(imperium_engine::is_result_like(&folder), "{extension}");
+        }
+        assert!(imperium_engine::RESULT_LIKE_DIRS.contains(&"scopes"));
+        assert!(!imperium_engine::is_result_like(&journal));
+        for format in [ExportFormat::Markdown, ExportFormat::Json] {
+            let result = render("s1", "Fix the parser", &events(), format, true);
+            assert!(!result.content.contains(marker));
+        }
     }
 
     #[test]

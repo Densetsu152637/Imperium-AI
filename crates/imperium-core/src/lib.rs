@@ -3,6 +3,7 @@
 
 #![warn(unreachable_pub)]
 
+pub mod admission;
 mod app_identity;
 mod approvals;
 mod attachments;
@@ -15,12 +16,14 @@ pub use budgets::{CallGate, CallUsage};
 mod checkpoints;
 mod cloud;
 pub use cloud::{Cloud, OpenUrl, Redacting, SystemBrowser};
+mod agent_files;
 pub mod code_mode;
 mod config;
 mod config_changes;
 mod connectors;
 mod downloads;
 mod endpoint;
+mod environment_access;
 mod environments;
 mod eval;
 mod events;
@@ -38,6 +41,7 @@ mod load;
 mod local;
 mod marketplaces;
 mod mcp;
+mod merge;
 mod mod_install;
 mod model_config;
 mod mods;
@@ -53,10 +57,12 @@ mod plugin_suggestions;
 mod pr_monitor;
 mod project_agent;
 pub mod ratio_state;
+pub mod remote_tls;
 pub mod residency;
 mod resources;
 mod review;
 mod rpc;
+mod runtime_lock;
 mod runtimes;
 mod safe_git;
 mod scheduler;
@@ -65,6 +71,7 @@ mod skill_records;
 mod state;
 mod suggestions;
 pub mod terminal;
+pub mod tls_listener;
 mod token;
 mod voice;
 mod workspaces;
@@ -90,6 +97,9 @@ pub use github_token::{EnvToken, GhThenEnv, SecretToken, daemon_github};
 pub use initiative::{InitiativeBook, Outcome as InitiativeOutcome};
 pub use load::{LoadMonitor, ManualLoad, Sample, classify};
 pub use local::LocalRuntime;
+pub use model_config::{
+    reload_app_file as reload_models_file, watch_app_file as watch_models_file,
+};
 pub use openai::OpenAiApi;
 pub use pets::PetEngine;
 pub use phone::{Devices, MAX_PAIR_FAILURES};
@@ -129,6 +139,20 @@ pub fn run_pty_supervisor_if_asked() {
         {
             std::process::exit(imperium_pty::supervisor::run(args));
         }
+    }
+}
+
+/// The hidden `runtime-promote` subcommand: the elevated run of a machine-wide llama.cpp install
+/// (`imperium_local::runtime_shared::run_helper`), started by the daemon after the user approved
+/// the install and the administrator prompt. Call it first thing in `main`; it never returns when
+/// asked, and does nothing otherwise.
+pub fn run_runtime_promote_if_asked() {
+    let mut args = std::env::args_os().skip(1);
+    if args
+        .next()
+        .is_some_and(|argument| argument == imperium_local::runtime_shared::HELPER_ARG)
+    {
+        std::process::exit(imperium_local::runtime_shared::run_helper(args.collect()));
     }
 }
 

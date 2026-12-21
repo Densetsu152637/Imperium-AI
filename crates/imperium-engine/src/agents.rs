@@ -47,6 +47,27 @@ struct Record {
     /// instructions and its narrowed tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     named: Option<NamedAgent>,
+    /// The tool calls its `run_script` programs made, oldest first (at most
+    /// [`MAX_PROGRAM_CALLS`]). They are not in the conversation, which holds only the program's
+    /// own call, so what the agent read through a program is found here (knowledge cards).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    program_calls: Vec<ProgramCall>,
+}
+
+/// Most calls of programs kept per agent; the oldest go first.
+const MAX_PROGRAM_CALLS: usize = 500;
+
+/// One tool call a `run_script` program made.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ProgramCall {
+    /// The id of the program's own call (`run_script`) in the conversation.
+    pub parent: String,
+    /// The engine's name of the tool it ran.
+    pub tool: String,
+    /// The arguments it ran with (after any hook rewrote them).
+    pub arguments: serde_json::Value,
+    /// Whether it worked.
+    pub ok: bool,
 }
 
 /// A subagent started as a named agent: what its file gave it, as it was when it started.
@@ -194,12 +215,14 @@ fn new_record(id: &str, parent: Option<String>, role: &str, task: &str, model: &
             last_report: None,
             updated_at_ms: unix_ms(),
             knowledge: None,
+            harness: None,
         },
         conversation: Vec::new(),
         kind: AgentKind::Ordinary,
         frozen: None,
         turn_started_ms: 0,
         named: None,
+        program_calls: Vec::new(),
     }
 }
 
@@ -435,6 +458,26 @@ impl AgentStore {
         state.prefixes.insert(id.to_string(), prefix);
     }
 
+    /// Notes a tool call one of `id`'s programs made. Kept in memory and written with the
+    /// agent's record when it is next saved.
+    pub(crate) fn note_program_call(&self, id: &str, call: ProgramCall) {
+        let mut state = lock(&self.state);
+        if let Some(record) = state.records.get_mut(id) {
+            record.program_calls.push(call);
+            let over = record.program_calls.len().saturating_sub(MAX_PROGRAM_CALLS);
+            record.program_calls.drain(..over);
+        }
+    }
+
+    /// The tool calls `id`'s programs made, oldest first.
+    pub(crate) fn program_calls(&self, id: &str) -> Vec<ProgramCall> {
+        lock(&self.state)
+            .records
+            .get(id)
+            .map(|record| record.program_calls.clone())
+            .unwrap_or_default()
+    }
+
     /// When `id`'s latest turn started (0 when unknown).
     pub(crate) fn turn_started_ms(&self, id: &str) -> u64 {
         lock(&self.state)
@@ -450,6 +493,23 @@ impl AgentStore {
             record.named = Some(named);
             self.write(record);
         }
+    }
+
+    /// Records the Ratio harness package subagent `id` runs, for its summary.
+    pub(crate) fn set_harness(&self, id: &str, harness: &str) {
+        let mut state = lock(&self.state);
+        if let Some(record) = state.records.get_mut(id) {
+            record.summary.harness = Some(harness.to_owned());
+            self.write(record);
+        }
+    }
+
+    /// The Ratio harness package subagent `id` was started with, if any.
+    pub(crate) fn harness(&self, id: &str) -> Option<String> {
+        lock(&self.state)
+            .records
+            .get(id)
+            .and_then(|record| record.summary.harness.clone())
     }
 
     /// The named agent `id` runs as, if any.
@@ -770,6 +830,7 @@ mod tests {
                     report: "read".into(),
                     usage: TokenUsage::default(),
                     cost_usd: None,
+                    result: None,
                     at_ms: None,
                 },
             ),
@@ -788,6 +849,7 @@ mod tests {
                     tool: "read_file".into(),
                     summary: "read a.txt".into(),
                     arguments: None,
+                    parent_call_id: None,
                 },
             ),
             event(

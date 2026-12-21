@@ -3,15 +3,23 @@ name: Bundle check
 # Builds the desktop installers and the CLI packages for every platform without publishing anything,
 # so a change that breaks bundling (the toolchain, tauri.conf.json, the sidecar steps) fails on its
 # pull request instead of on the next push to experimental. No signing secrets are passed.
+#
+# On a pull request into experimental it builds the two x86-64 bundles (Linux and Windows): the
+# owner's merge rule of 2026-12-20 puts release builds after the merge, and the Experimental
+# workflow builds Linux and Windows, arm included, on each push (macOS ships from main only). A pull
+# request into main, and a manual run, build the full set. Draft pull requests build nothing.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/build.yml
       - .github/workflows/bundle-check.yml
       - scripts/ci/build-desktop.sh
+      - scripts/ci/build-matrix.sh
       - scripts/ci/package-cli.sh
       - scripts/ci/install-linux-deps.sh
       - scripts/ci/check-linux-packages.sh
+      - scripts/ci/check-nsis-hooks.sh
       - rust-toolchain.toml
       - Cargo.lock
       - apps/desktop/src-tauri/**
@@ -29,7 +37,11 @@ concurrency:
 
 jobs:
   build:
+    # A draft pull request builds nothing; marking it ready for review starts the check.
+    if: ${{ github.event.pull_request.draft != true }}
     uses: ./.github/workflows/build.yml
     with:
       channel: bundle-check
       version: 0.0.0-bundle-check
+      os: ${{ (github.event_name == 'workflow_dispatch' || github.base_ref == 'main') && 'all' || 'linux,windows' }}
+      arch: ${{ (github.event_name == 'workflow_dispatch' || github.base_ref == 'main') && 'all' || 'x64' }}

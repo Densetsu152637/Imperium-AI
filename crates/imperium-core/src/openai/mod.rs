@@ -12,7 +12,7 @@ mod chat;
 mod error;
 mod models;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -23,7 +23,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use imperium_config::{OpenAiApiSettings, SecretName, SecretStore, Settings};
+use imperium_config::{OpenAiApiSettings, SecretName, SecretStore};
 use imperium_protocol::jsonrpc::{ErrorObject, codes};
 use imperium_protocol::methods::{
     ApiModel, ApiSetParams, ApiStatus, ApiTokenParams, ApiTokenResult,
@@ -319,21 +319,7 @@ async fn apply(state: &Arc<DaemonState>) -> Result<Option<SocketAddr>, String> {
 
 /// The address to listen on: a loopback address, or any address when `allow_lan` is set.
 fn listen_ip(bind: &str, allow_lan: bool) -> Result<IpAddr, String> {
-    let bind = bind.trim();
-    let ip = if bind.eq_ignore_ascii_case("localhost") {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    } else {
-        bind.parse::<IpAddr>().map_err(|_| {
-            format!("api.openai_compatible.bind {bind:?} is not an IP address such as 127.0.0.1")
-        })?
-    };
-    if !ip.is_loopback() && !allow_lan {
-        return Err(format!(
-            "refusing to listen on {ip}: the API serves your models to anyone who has its \
-             token, so it stays on this computer unless api.openai_compatible.allow_lan is set"
-        ));
-    }
-    Ok(ip)
+    OpenAiApiSettings::listen_ip(bind, allow_lan)
 }
 
 /// Binds the port the user (or the first enable) chose. Right after our own server stopped,
@@ -507,7 +493,6 @@ pub(crate) async fn set(
 ) -> Result<ApiStatus, ErrorObject> {
     let current = state.settings();
     let now: &OpenAiApiSettings = &current.api.openai_compatible;
-    let allow_lan = params.allow_lan.unwrap_or(now.allow_lan);
     // Turning the network off puts an address that is not on this computer back on it; a
     // loopback address (such as ::1) the user chose stays.
     let bind = match (&params.bind, params.allow_lan) {
@@ -515,59 +500,55 @@ pub(crate) async fn set(
         (None, Some(false)) if listen_ip(&now.bind, false).is_err() => "127.0.0.1".to_string(),
         (None, _) => now.bind.clone(),
     };
-    listen_ip(&bind, allow_lan).map_err(invalid)?;
+    // Every call checks the address the server would listen on, whatever it changes (turning
+    // the server on included), with the check and message `config.set` gives the same values.
+    let allow_lan = params.allow_lan.unwrap_or(now.allow_lan);
+    OpenAiApiSettings::listen_ip(&bind, allow_lan).map_err(|message| {
+        invalid(
+            imperium_config::SetError::Rejected(imperium_config::ConfigError::Inconsistent(
+                message,
+            ))
+            .to_string(),
+        )
+    })?;
+    // The values are checked as `config.set` checks them (`bind` with `allow_lan`, `expose`
+    // against the model table), all together, and saved all or none.
+    let mut writes: Vec<(String, Value)> = Vec::new();
     if let Some(expose) = &params.expose {
-        check_expose(&current, expose)?;
-    }
-    let mut writes: Vec<(&str, Value)> = Vec::new();
-    if let Some(expose) = &params.expose {
-        writes.push(("expose", json!(expose)));
+        writes.push(("expose".into(), json!(expose)));
     }
     if let Some(allow_lan) = params.allow_lan {
-        writes.push(("allow_lan", json!(allow_lan)));
+        writes.push(("allow_lan".into(), json!(allow_lan)));
     }
     if params.bind.is_some() || bind != now.bind {
-        writes.push(("bind", json!(bind.trim())));
+        writes.push(("bind".into(), json!(bind.trim())));
     }
     if let Some(port) = params.port {
-        writes.push(("port", json!(port)));
+        writes.push(("port".into(), json!(port)));
     }
     if let Some(enabled) = params.enabled {
-        writes.push(("enabled", json!(enabled)));
+        writes.push(("enabled".into(), json!(enabled)));
     }
-    for (key, value) in writes {
-        imperium_config::set_user_setting(
-            state.paths(),
-            &format!("{KEY_PREFIX}{key}"),
-            &value,
-            std::env::vars(),
-        )
+    // Nothing to change: nothing is written.
+    if writes.is_empty() {
+        return Ok(status(&state));
+    }
+    let keys: Vec<String> = writes
+        .iter()
+        .map(|(key, _)| format!("{KEY_PREFIX}{key}"))
+        .collect();
+    let writes: Vec<(&str, Value)> = keys
+        .iter()
+        .map(String::as_str)
+        .zip(writes.into_iter().map(|(_, value)| value))
+        .collect();
+    imperium_config::set_user_settings(state.paths(), &writes, std::env::vars())
         .map_err(|error| invalid(error.to_string()))?;
-    }
     crate::onboarding::apply_saved(&state, |next, fresh| next.api.clone_from(&fresh.api))?;
     tracing::info!("a client changed the OpenAI-compatible API settings");
     // A server that cannot start is reported in the status, not as a failed request.
     let _ = reconcile(&state).await;
     Ok(status(&state))
-}
-
-/// Each exposed spec must be a hosted row of the model table: that is the opt-in being made.
-fn check_expose(settings: &Settings, expose: &[String]) -> Result<(), ErrorObject> {
-    for spec in expose {
-        let row = settings
-            .models
-            .catalog
-            .iter()
-            .find(|entry| &entry.spec == spec)
-            .ok_or_else(|| invalid(format!("{spec} is not a row of the model table")))?;
-        let (endpoint, _) = row.spec.split_once(':').unwrap_or((&row.spec, ""));
-        if models::is_local_endpoint(endpoint) {
-            return Err(invalid(format!(
-                "{spec} is a local model; local models are served without being listed"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// `api.token`.
@@ -597,11 +578,130 @@ pub(crate) fn is_api_setting(key: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn state_in(home: &std::path::Path, config: &str) -> Arc<DaemonState> {
+        let paths = imperium_config::Paths::under(home);
+        std::fs::create_dir_all(paths.config_dir()).unwrap();
+        std::fs::write(paths.user_config_file(), config).unwrap();
+        let settings = imperium_config::load(&paths, None, std::iter::empty())
+            .unwrap()
+            .settings()
+            .unwrap();
+        DaemonState::new(paths, settings, None)
+    }
+
+    /// `api.set` and `config.set` refuse the same `bind`, `allow_lan` and `expose` values with
+    /// the same message (through `config.set` the address check is new: it used to save an
+    /// address the server then refused to start on).
+    #[tokio::test]
+    async fn api_values_are_checked_the_same_through_both_routes() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state_in(
+            home.path(),
+            "[models]
+catalog = [{ id = \"m\", spec = \"llamacpp:m\", location = \"local\", tier = \"basic\" }]
+",
+        );
+        let cases: [(ApiSetParams, &str, Value); 3] = [
+            (
+                ApiSetParams {
+                    bind: Some("0.0.0.0".into()),
+                    ..ApiSetParams::default()
+                },
+                "api.openai_compatible.bind",
+                json!("0.0.0.0"),
+            ),
+            (
+                ApiSetParams {
+                    expose: Some(vec!["nowhere:x".into()]),
+                    ..ApiSetParams::default()
+                },
+                "api.openai_compatible.expose",
+                json!(["nowhere:x"]),
+            ),
+            (
+                ApiSetParams {
+                    expose: Some(vec!["llamacpp:m".into()]),
+                    ..ApiSetParams::default()
+                },
+                "api.openai_compatible.expose",
+                json!(["llamacpp:m"]),
+            ),
+        ];
+        for (params, key, value) in cases {
+            let through_method = set(Arc::clone(&state), params).await.unwrap_err();
+            let through_set = crate::config::set(
+                &state,
+                imperium_protocol::methods::ConfigSetParams {
+                    key: key.into(),
+                    value,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(through_method.message, through_set.message, "{key}");
+        }
+        let text = std::fs::read_to_string(state.paths().user_config_file()).unwrap();
+        assert!(!text.contains("openai_compatible"), "{text}");
+    }
+
+    /// Every `api.set` checks the address the server would listen on, as before the shared
+    /// validator; one that changes nothing writes nothing.
+    #[tokio::test]
+    async fn every_api_set_checks_the_address_and_an_empty_one_writes_nothing() {
+        // A saved address the server would refuse: turning it on is refused at once, not left
+        // to the status, and nothing is saved.
+        let home = tempfile::tempdir().unwrap();
+        let config = "[api.openai_compatible]\nbind = \"0.0.0.0\"\n";
+        let state = state_in(home.path(), config);
+        let refused = set(
+            Arc::clone(&state),
+            ApiSetParams {
+                enabled: Some(true),
+                ..ApiSetParams::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.message.contains("allow_lan"), "{}", refused.message);
+        let file = state.paths().user_config_file();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), config);
+
+        // An api.set that changes nothing writes nothing, and makes no file.
+        let home = tempfile::tempdir().unwrap();
+        let state = state_in(home.path(), "");
+        let file = state.paths().user_config_file();
+        std::fs::remove_file(&file).unwrap();
+        set(Arc::clone(&state), ApiSetParams::default())
+            .await
+            .unwrap();
+        assert!(!file.exists());
+    }
+
+    /// `api.set` writes all its keys or none: a refused address leaves the port it came with
+    /// unsaved too.
+    #[tokio::test]
+    async fn api_set_saves_all_or_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state_in(home.path(), "");
+        let refused = set(
+            Arc::clone(&state),
+            ApiSetParams {
+                port: Some(18_123),
+                bind: Some("192.168.1.20".into()),
+                ..ApiSetParams::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.message.contains("allow_lan"), "{}", refused.message);
+        let text = std::fs::read_to_string(state.paths().user_config_file()).unwrap();
+        assert!(!text.contains("18123"), "{text}");
+    }
+
     #[test]
     fn only_loopback_addresses_are_accepted_unless_the_lan_is_allowed() {
         assert_eq!(
             listen_ip("127.0.0.1", false),
-            Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            Ok(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
         );
         assert!(listen_ip("::1", false).is_ok());
         assert!(listen_ip("localhost", false).is_ok());

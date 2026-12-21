@@ -13,6 +13,7 @@ on:
       - "runtimes/searxng.env"
       - "runtimes/searxng/**"
       - "scripts/searxng-spike.sh"
+      - "scripts/searxng_spike_harness.py"
       - "scripts/searxng-pin.sh"
       - "crates/imperium-local/src/searxng_env.rs"
       - "crates/imperium-local/tests/searxng_live.rs"

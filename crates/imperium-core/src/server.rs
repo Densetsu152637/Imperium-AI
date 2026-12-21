@@ -25,7 +25,7 @@ struct ServerState {
 
 /// WebSocket subprotocol a browser client offers alongside its token, since browsers cannot
 /// set an `Authorization` header on WebSocket requests.
-const SUBPROTOCOL: &str = "imperium.v0";
+pub(crate) const SUBPROTOCOL: &str = "imperium.v0";
 const TOKEN_SUBPROTOCOL_PREFIX: &str = "imperium.token.";
 
 /// Serves JSON-RPC on `GET /rpc` (WebSocket upgrade) until `shutdown` resolves.
@@ -154,20 +154,7 @@ fn authorise(
     ws: WebSocketUpgrade,
     peer: PeerPid,
 ) -> HttpResponse {
-    let by_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| state.token.accepts_header(value));
-    let by_subprotocol = headers
-        .get(header::SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|offered| {
-            offered
-                .split(',')
-                .filter_map(|protocol| protocol.trim().strip_prefix(TOKEN_SUBPROTOCOL_PREFIX))
-                .any(|token| state.token.accepts_header(&format!("Bearer {token}")))
-        });
-    if !by_header && !by_subprotocol {
+    if !presents_token(&headers, &state.token) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let daemon = Arc::clone(&state.daemon);
@@ -181,6 +168,25 @@ fn authorise(
             announcements,
         )
     })
+}
+
+/// Whether an upgrade request carries `token`: as `Authorization: Bearer <token>` or, for browser
+/// clients, as the subprotocol `imperium.token.<token>`. Each comparison takes constant time.
+pub(crate) fn presents_token(headers: &HeaderMap, token: &AccessToken) -> bool {
+    let by_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| token.accepts_header(value));
+    let by_subprotocol = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|offered| {
+            offered
+                .split(',')
+                .filter_map(|protocol| protocol.trim().strip_prefix(TOKEN_SUBPROTOCOL_PREFIX))
+                .any(|presented| token.accepts_header(&format!("Bearer {presented}")))
+        });
+    by_header || by_subprotocol
 }
 
 /// Reads requests and writes responses, interleaving notifications from subscribed sessions
@@ -254,7 +260,7 @@ pub(crate) async fn run_connection(
         };
         let text = outgoing.expect("protocol messages serialise to JSON");
         // No Imperium key leaves the daemon in a frame, whatever put it in.
-        let text = match imperium_cloud_api::key::redact(&text) {
+        let text = match imperium_cloud_client::key::redact(&text) {
             std::borrow::Cow::Borrowed(_) => text,
             std::borrow::Cow::Owned(masked) => masked,
         };

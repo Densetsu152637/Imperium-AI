@@ -62,7 +62,8 @@ permissions: PermissionSet,
 project_worktrees: boolean, 
 /**
  * This environment's own folder for its sessions' git worktrees, as
- * `<folder>/<repo>/<branch>`. None: the global `sessions.worktree_dir` applies.
+ * `<folder>/<repo>/<branch>`, overriding `worktrees.*`. None: the global `worktrees.*`
+ * applies.
  */
 worktree_dir: string | null, 
 /**
@@ -74,4 +75,12 @@ builtin: boolean,
 /**
  * Which plugins this environment turns on or off, and its plugin suggestions' state.
  */
-plugins: EnvironmentPlugins, };
+plugins: EnvironmentPlugins, 
+/**
+ * Made for one agent task by the MCP harness (`session.create` `temporary_environment`, or
+ * `environments.create` `temporary`): the daemon deletes the record, and only the record,
+ * when its last session is archived or deleted, and at start when no session is left
+ * in it. The user's own environments are never temporary. Clients may hide or badge it.
+ * Added in 0.110.
+ */
+temporary: boolean, };

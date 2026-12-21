@@ -1,0 +1,256 @@
+//! Ratio harnesses (RatioHost stage 4): listing, checking and reading the packages a session can
+//! run, read-only. No method installs, edits or deletes a package: those are files the user
+//! manages under `<config>/harnesses/`. Selection is `session.create`'s `harness` and
+//! `session.control` `set_harness`. Added in protocol 0.103.
+
+use super::*;
+
+/// The first protocol whose daemon has `harnesses.*`, `session.create` `harness`,
+/// `session.control` `set_harness` and `SessionSummary.harness`.
+pub const HARNESS_SELECTION_PROTOCOL: ProtocolVersion = ProtocolVersion {
+    major: 0,
+    minor: 103,
+};
+
+/// Whether a daemon speaking `protocol` has the harness selection surface.
+pub fn selects_harnesses(protocol: ProtocolVersion) -> bool {
+    protocol.major == HARNESS_SELECTION_PROTOCOL.major
+        && protocol.minor >= HARNESS_SELECTION_PROTOCOL.minor
+}
+
+/// What a session's root agent runs: `{ name: "native" }`, or a pinned package.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessInfo {
+    /// `native`, or the package's qualified name (`user:consul`).
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
+    /// The package's IR hash (hexadecimal), pinned at selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hash: Option<String>,
+    /// The closure hash (the package with everything it imports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub closure_hash: Option<String>,
+    /// `std`, `user`, `user (shipped)` or `project`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source: Option<String>,
+    /// The harness profile the selection named, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub profile: Option<String>,
+}
+
+impl HarnessInfo {
+    /// The native loop.
+    pub fn native() -> HarnessInfo {
+        HarnessInfo {
+            name: "native".into(),
+            ..HarnessInfo::default()
+        }
+    }
+}
+
+/// `harnesses.list`: every package a name can reach and every harness profile.
+#[derive(Debug)]
+pub struct HarnessesList;
+
+impl Method for HarnessesList {
+    const NAME: &'static str = "harnesses.list";
+    type Params = HarnessesListParams;
+    type Result = HarnessesListResult;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesListParams {}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesListResult {
+    pub packages: Vec<HarnessPackage>,
+    pub profiles: Vec<HarnessProfile>,
+    /// `ratio.enabled` of the user's configuration: off, only `native` can be selected.
+    pub enabled: bool,
+    /// `harness.select`: what new sessions run (`native` when unset).
+    pub select: String,
+}
+
+/// One package `harnesses.list` shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessPackage {
+    /// The qualified name (`std:default`, `user:consul`).
+    pub name: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    /// `std`, `user` (the user's folder) or `user (shipped)`.
+    pub source: String,
+    /// The user's folder, for a package read from one.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub hash: Option<String>,
+    #[serde(default)]
+    pub closure_hash: Option<String>,
+    /// Whether it has a `@turn` entry, so it can be a session's harness.
+    pub has_turn: bool,
+    /// Why it does not compile; such a package cannot be selected.
+    #[serde(default)]
+    pub diagnostics: Option<String>,
+    /// Whether `harness.offered` lets a model name it.
+    pub offered: bool,
+    /// Whether it is the one its name runs: a shipped package the user's folder of the same
+    /// name replaces is listed with `active: false`.
+    pub active: bool,
+}
+
+/// One harness profile `harnesses.list` shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessProfile {
+    pub name: String,
+    pub description: String,
+    /// `native` or `ratio:<package>`.
+    pub harness: String,
+    /// `user`, `builtin`, `plugin:<name>` or `project`.
+    pub origin: String,
+    /// The keys of its `harness_settings` (never the values).
+    #[serde(default)]
+    pub settings: Vec<String>,
+}
+
+/// `harnesses.check`: compiles a package by name, profile or path and says what it is, or why
+/// it does not compile. Read-only; never runs anything.
+#[derive(Debug)]
+pub struct HarnessesCheck;
+
+impl Method for HarnessesCheck {
+    const NAME: &'static str = "harnesses.check";
+    type Params = HarnessesCheckParams;
+    type Result = HarnessesCheckResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesCheckParams {
+    /// A profile, a package (`consul`, `user:consul`) or the absolute path of a `.ratio` file.
+    pub harness: String,
+    /// Also run the package's `test` blocks against Ratio's testing host (scripted: no model,
+    /// tool or file is touched). The user's own call.
+    #[serde(default)]
+    pub test: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesCheckResult {
+    /// With `test`: the tests' results, or why they did not run (`tests_error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tests: Option<HarnessTestReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tests_error: Option<String>,
+    pub ok: bool,
+    /// What it resolved to, when it compiled.
+    #[serde(default)]
+    pub harness: Option<HarnessInfo>,
+    pub has_turn: bool,
+    /// The built-ins with effects it uses (imports included).
+    #[serde(default)]
+    pub effects: Vec<String>,
+    /// Why it did not resolve or compile.
+    #[serde(default)]
+    pub diagnostics: Option<String>,
+    /// Notices of the selection (a plugin profile's settings that were ignored).
+    #[serde(default)]
+    pub notices: Vec<String>,
+}
+
+/// `harnesses.source`: the source files of a package version, for the live harness view.
+/// Read-only.
+#[derive(Debug)]
+pub struct HarnessesSource;
+
+impl Method for HarnessesSource {
+    const NAME: &'static str = "harnesses.source";
+    type Params = HarnessesSourceParams;
+    type Result = HarnessesSourceResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesSourceParams {
+    /// A package (`std:default`, `user:consul`) or the absolute path of a `.ratio` file.
+    pub harness: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesSourceResult {
+    pub harness: HarnessInfo,
+    pub files: Vec<HarnessSourceFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessSourceFile {
+    /// The path in the package, `/`-separated.
+    pub path: String,
+    pub text: String,
+}
+
+/// `--print-prompt --harness`: what the harness's `@turn` entry sees and pins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessPromptPreview {
+    pub harness: HarnessInfo,
+    /// `replace` (the entry's `system`), `append` (its `system_append`) or `none`.
+    pub main_system: String,
+    /// The entry's own text: what replaces or follows the engine's assembled prompt.
+    #[serde(default)]
+    pub main_system_text: Option<String>,
+    /// The built-in prompt texts the package uses, as its IR's `prompts` lines
+    /// (`prompts "<builtin>" <sha256>`).
+    #[serde(default)]
+    pub prompts: Vec<String>,
+    /// The package's fixed texts: its text constants and fixed prompt sections.
+    #[serde(default)]
+    pub constants: Vec<HarnessConstant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessConstant {
+    /// `main.ratio::ROLE`, `main.ratio::greet.instruct[0]`.
+    pub name: String,
+    pub text: String,
+}
+
+/// A package's `test` blocks, run (`harnesses.check` with `test`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessTestReport {
+    /// The test build's hash.
+    pub build_hash: String,
+    pub passed: u32,
+    pub failed: u32,
+    pub tests: Vec<HarnessTestResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessTestResult {
+    pub name: String,
+    /// `passed`, `failed` or `error`.
+    pub outcome: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}

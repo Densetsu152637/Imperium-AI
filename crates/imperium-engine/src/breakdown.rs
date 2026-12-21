@@ -174,6 +174,8 @@ pub(crate) fn restored_spans(content: &str) -> Spans {
         (Category::Memories, "<session-state>", "</session-state>"),
         // A compaction carries the plan right after it.
         (Category::Memories, "<current-plan>", "</current-plan>"),
+        // And the index of the scopes ejected so far, after the plan.
+        (Category::Memories, "<scope-index>", "</scope-index>"),
         (
             Category::Memories,
             "<ambiguity-hints>",

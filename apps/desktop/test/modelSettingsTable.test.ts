@@ -59,7 +59,7 @@ test("the memory settings are in one group, and the switch comes first among the
   const memory = groupedSettings(LOCAL_GROUPS, LOCAL_SETTINGS).find((entry) => entry.group.id === "memory");
   assert.deepEqual(
     memory?.settings.map((setting) => setting.key),
-    ["context", "pool_tokens", "slots", "cache_type_k", "cache_type_v", "flash_attn", "max_gpu_layers"],
+    ["context", "pool_tokens", "slots", "cache_type_k", "cache_type_v", "flash_attn", "max_gpu_layers", "cpu_moe_layers"],
   );
   const identity = groupedSettings(LOCAL_GROUPS, LOCAL_SETTINGS)[0];
   assert.equal(identity.settings[0].key, "enabled");

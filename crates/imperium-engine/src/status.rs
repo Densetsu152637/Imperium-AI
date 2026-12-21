@@ -71,6 +71,9 @@ pub(crate) struct Controls {
     stop: watch::Sender<bool>,
     /// The id of the queued message whose turn the root agent is running, while it runs.
     turn_message: Mutex<Option<String>>,
+    /// Reports from the daemon for the root agent's next turn (see `Session::report`), already
+    /// framed, in the order they came.
+    reports: Mutex<Vec<String>>,
 }
 
 impl Controls {
@@ -83,7 +86,16 @@ impl Controls {
             run_now: RunNow::default(),
             stop: watch::Sender::new(false),
             turn_message: Mutex::new(None),
+            reports: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn push_report(&self, framed: String) {
+        lock(&self.reports).push(framed);
+    }
+
+    pub(crate) fn take_reports(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.reports))
     }
 
     /// The id of the message (as `send_message` returned it) whose turn the root agent is
@@ -150,6 +162,16 @@ impl Controls {
             }
             SessionEvent::PermissionRequested { .. } | SessionEvent::QuestionsAsked { .. } => {
                 *tracker.asking.entry(event.agent_id.clone()).or_default() += 1;
+            }
+            // A withdrawn request ends one wait without the agent moving on. Counting it here, not
+            // at the call site, keeps a history replayed on resume from leaving it asking.
+            SessionEvent::PermissionWithdrawn { .. } => {
+                if let Some(count) = tracker.asking.get_mut(&event.agent_id) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        tracker.asking.remove(&event.agent_id);
+                    }
+                }
             }
             // An agent moving on means its question was answered.
             SessionEvent::ToolStarted { .. } | SessionEvent::ToolFinished { .. } => {
@@ -373,6 +395,7 @@ mod tests {
                 tool: "w".into(),
                 summary: "s".into(),
                 arguments: None,
+                parent_call_id: None,
             },
         });
         assert_eq!(controls.status().0, SessionStatus::Working);
@@ -407,5 +430,27 @@ mod tests {
             message: "x".into(),
         }));
         assert_eq!(controls.status().0, SessionStatus::NeedsAttention);
+    }
+
+    #[test]
+    fn a_withdrawn_request_ends_its_wait_with_no_turn_completing() {
+        let controls = Controls::new(policy("stop"));
+        let event = |event| AgentEvent {
+            agent_id: "root".into(),
+            event,
+        };
+        controls.observe(&event(SessionEvent::PermissionRequested {
+            request_id: 1,
+            tool: "memory_lesson".into(),
+            summary: String::new(),
+            suggested_rule: None,
+            user_only: Some(true),
+        }));
+        assert!(controls.is_asking());
+        controls.observe(&event(SessionEvent::PermissionWithdrawn {
+            request_id: 1,
+            reason: "answered".into(),
+        }));
+        assert!(!controls.is_asking());
     }
 }

@@ -15,10 +15,14 @@ export type SessionControlParams = { session_id: string,
  * empty title lets the session be titled automatically again), `archive` (stop the session and keep its journal; announced with `session.updated`),
  * `unarchive` (resume an archived session), `stop` (halt the root and every subagent at
  * their next safe point; queued messages wait; kept across restarts; see `work_stopped`),
- * or `resume` (continue a stopped session; not to be confused with `resume_now`, which ends
- * a usage-limit wait).
+ * `resume` (continue a stopped session; not to be confused with `resume_now`, which ends
+ * a usage-limit wait), or `set_harness` (with `harness`: `native`, a profile, a package or
+ * a `.ratio` file; takes effect at the next turn, refused while a turn runs with `-32006`,
+ * the user's own call; added in 0.103), or `release_on_idle` (the calling connection takes
+ * the session over as its task, as `session.create` `release_on_idle` does: for a client
+ * that connected again; added in 0.110).
  */
-action: "set_resume_policy" | "resume_now" | "watch" | "unwatch" | "set_model" | "set_effort" | "set_permission_mode" | "compact" | "set_pinned" | "rename" | "archive" | "unarchive" | "stop" | "resume", resume_policy: ResumePolicy | null, repo: string | null, pull_request: number | null, 
+action: "set_resume_policy" | "resume_now" | "watch" | "unwatch" | "set_model" | "set_effort" | "set_permission_mode" | "compact" | "set_pinned" | "rename" | "archive" | "unarchive" | "stop" | "resume" | "set_harness" | "release_on_idle", resume_policy: ResumePolicy | null, repo: string | null, pull_request: number | null, 
 /**
  * For `set_model`: a model table id or an `<endpoint>:<model>` spec.
  */
@@ -38,4 +42,8 @@ pinned?: boolean,
 /**
  * For `rename`: the new title.
  */
-title?: string, };
+title?: string, 
+/**
+ * For `set_harness`: what the root agent runs from its next turn.
+ */
+harness?: string, };

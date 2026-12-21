@@ -1,5 +1,5 @@
 // The app's own commands for the palette: actions, sessions, environments, models, panels, and
-// settings sections. App.tsx registers them with its current state and the handlers it already
+// settings sections. The root (app/wiring/) registers them with its current state and the handlers it already
 // uses for the same things, so the palette adds no second way of doing anything.
 
 import {
@@ -16,6 +16,7 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Minimize2,
+  PackageSearch,
   PanelRightClose,
   PanelTop,
   Pin,
@@ -24,6 +25,7 @@ import {
   Puzzle,
   Route,
   Settings,
+  ShieldCheck,
   SunMoon,
   X,
   type LucideIcon,
@@ -47,6 +49,10 @@ export type AppCommandContext = {
   localModels: LocalModelRow[];
   /** Favourite and hidden models by spec: favourites are offered first, hidden ones not at all. */
   modelMarks: ModelMarks;
+  /** How many approvals wait for the user's answer. */
+  approvalsWaiting: number;
+  /** Goes to the first approval waiting, or says none is. */
+  goToApprovals: () => void;
   /** Panels that can be opened, closed, or detached, with where each is now. */
   panels: { id: string; title: string; state: "docked" | "closed" | "detached"; closable: boolean }[];
   /** Settings sections by id. */
@@ -68,6 +74,9 @@ export type AppCommandContext = {
   openConnectors: () => void;
   openPlugins: () => void;
   configureModels: () => void;
+  /** Opens the model dialog on its Local models page (what the Local models panel was). */
+  openLocalModels: () => void;
+  openModelBrowser: () => void;
   openPanel: (id: string) => void;
   closePanel: (id: string) => void;
   detachPanel: (id: string) => void;
@@ -80,7 +89,6 @@ export type AppCommandContext = {
 /** Icons for the panels that have an obvious one; the rest use a generic panel icon. */
 const PANEL_ICONS: Record<string, LucideIcon> = {
   usage: Gauge,
-  "local-models": Cpu,
   models: Boxes,
   sessions: MessageSquare,
   projects: FolderOpen,
@@ -171,7 +179,23 @@ export function appCommands(app: AppCommandContext): Command[] {
   add({ id: "settings.open", group: "actions", title: "Open Settings", keywords: ["preferences", "options"], icon: Settings, shortcutAction: "settings.toggle", run: () => app.openSettings() });
   add({ id: "connectors.open", group: "actions", title: "Open Connectors", keywords: ["mcp", "plugins", "skills", "servers"], icon: Plug, run: app.openConnectors });
   add({ id: "plugins.open", group: "actions", title: "Open Plugins", keywords: ["marketplace", "plugin", "extensions", "suggestions"], icon: Puzzle, run: app.openPlugins });
-  add({ id: "models.configure", group: "actions", title: "Configure models", keywords: ["local models", "model table", "endpoints"], icon: Boxes, run: app.configureModels });
+  add({ id: "models.configure", group: "actions", title: "Configure models", keywords: ["model table", "endpoints", "settings"], icon: Boxes, run: app.configureModels });
+  add({
+    id: "models.local",
+    group: "actions",
+    title: "Open Local models",
+    keywords: ["local models", "panel", "folders", "rescan", "runtime", "llama.cpp", "downloads", "unload", "remove"],
+    icon: Cpu,
+    run: app.openLocalModels,
+  });
+  add({
+    id: "models.browse",
+    group: "actions",
+    title: "Open model browser",
+    keywords: ["hugging face", "download", "search models", "find models", "gguf", "recommended"],
+    icon: PackageSearch,
+    run: app.openModelBrowser,
+  });
   add({
     id: "theme.toggle",
     group: "actions",
@@ -236,10 +260,22 @@ export function appCommands(app: AppCommandContext): Command[] {
   }
 
   // ---- Panels ----
+  // Approvals is a safety panel shown only while a request waits; going to it is always offered,
+  // so "approve" or "permission" finds it, and its shortcut belongs to this command.
+  add({
+    id: "approvals.go",
+    group: "panels",
+    title: "Go to approvals",
+    subtitle: app.approvalsWaiting > 0 ? `${app.approvalsWaiting} waiting for your answer` : "None waiting",
+    keywords: ["approvals", "approve", "permission", "requests", "allow", "deny", "panel"],
+    icon: ShieldCheck,
+    shortcutAction: "panel.approvals.focus",
+    run: app.goToApprovals,
+  });
   for (const panel of app.panels) {
     const icon = PANEL_ICONS[panel.id] ?? PanelTop;
     const keywords = ["panel", "show", "view"];
-    const shortcutAction = PANEL_SHORTCUTS[panel.id];
+    const shortcutAction = panel.id === "approvals" ? undefined : PANEL_SHORTCUTS[panel.id];
     if (panel.state === "closed") {
       add({ id: `panel.open:${panel.id}`, group: "panels", title: `Open ${panel.title}`, keywords, icon, shortcutAction, run: () => app.openPanel(panel.id) });
       continue;

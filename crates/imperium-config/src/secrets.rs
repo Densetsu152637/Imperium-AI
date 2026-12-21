@@ -346,6 +346,35 @@ impl SecretStore for KeychainSecrets {
     }
 }
 
+/// A store that fails every call as a keychain with no Secret Service does (headless Linux),
+/// for tests of what must keep working without one.
+#[derive(Debug, Default)]
+pub struct UnavailableSecrets;
+
+impl UnavailableSecrets {
+    fn error() -> SecretError {
+        SecretError::Keychain(keyring::Error::NoStorageAccess(Box::new(
+            std::io::Error::other("no Secret Service"),
+        )))
+    }
+}
+
+impl Sealed for UnavailableSecrets {}
+
+impl SecretStore for UnavailableSecrets {
+    fn load_raw(&self, _: &SecretName, _: &Unguarded) -> Result<Option<String>, SecretError> {
+        Err(Self::error())
+    }
+
+    fn store_raw(&self, _: &SecretName, _: &str, _: &Unguarded) -> Result<(), SecretError> {
+        Err(Self::error())
+    }
+
+    fn delete_raw(&self, _: &SecretName, _: &Unguarded) -> Result<bool, SecretError> {
+        Err(Self::error())
+    }
+}
+
 /// Secrets held in memory for the life of the process, for tests and headless runs.
 #[derive(Default)]
 pub struct MemorySecrets {

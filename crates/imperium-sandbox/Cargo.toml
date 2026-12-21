@@ -8,19 +8,35 @@ repository.workspace = true
 publish = false
 description = "The throwaway sandbox's core: run folders, the link-safe copy, the manifest, result extraction, the clean environment and the backend trait"
 
+[features]
+# The launcher binary the escape suite starts its Linux units through (as `imperium-limit` does
+# for the caps' tests). Enabled only by this crate's own dev-dependency below.
+test-support = []
+
+[[bin]]
+name = "sandbox_launcher"
+path = "src/bin/sandbox_launcher.rs"
+required-features = ["test-support"]
+
 [dependencies]
+# Marking inherited descriptors close-on-exec before the sandbox's launcher starts.
+imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
+imperium-limits = { version = "0.2.0", path = "../imperium-limits" }
 imperium-policy = { version = "0.2.0", path = "../imperium-policy" }
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.1"
 similar = "2.7.0"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "time", "sync", "io-util", "macros"] }
 
 [target.'cfg(unix)'.dependencies]
 # Directory-relative, link-refusing opens and renames, with no `unsafe` of our own.
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
 
 [dev-dependencies]
+imperium-sandbox = { path = ".", features = ["test-support"] }
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "time", "sync", "io-util", "macros"] }
 
 [lints]
 workspace = true

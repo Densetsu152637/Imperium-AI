@@ -9,11 +9,13 @@ pub(super) const ACCESS_SETTINGS: &[&str] = &["phone", "api"];
 /// The settings that widen what agents may do without asking: permission modes and the auto
 /// classifier, the isolation tier, the projects whose `.mcp.json` servers start, plugin folders
 /// and the plugins switched off, domains fetched without asking, and the GitHub auto-fix and
-/// auto-merge switches, the Ratio harness keys, and the worktree keys. A token holder that is
-/// not the user (an agent's command, a mod's page) changing one would widen its own work, so
-/// `config.set` of one passes [`Connection::user_only_widening`].
+/// auto-merge switches and the Ratio harness keys. A token holder that is not the user (an
+/// agent's command, a mod's page) changing one would widen its own work, so `config.set` of one
+/// passes [`Connection::user_only_widening`]. The worktree keys are the user's through
+/// imperium-policy's user-only class instead (`-32013`).
 ///
-/// Both lists are mirrored in the desktop app's `userOnlySettings.ts` and `runtime_call.rs`.
+/// Every key of both lists is user-only in imperium-policy, which the desktop app mirrors as
+/// `AGENT_SETTABLE` (the agents' keys; every other key is the user's).
 pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "permissions",
     "isolation",
@@ -36,13 +38,25 @@ pub(super) const WIDENING_SETTINGS: &[&str] = &[
     "limits",
     // The memory every `auto` cap is a share of: a larger value raises them all.
     "hardware.ram_mb",
-    // Where worktrees are made (a custom path can be anywhere the daemon may write), what they
-    // start from and when they are removed.
-    "worktrees",
-    // The deprecated spelling of `worktrees.location`'s folder: a migrated value is read as the
-    // same setting, so it is gated the same.
-    "sessions.worktree_dir",
+    // The binding of a takeover of a subagent task that keeps being rejected: whether it
+    // happens and which profile takes over is the user's own choice.
+    "escalation",
 ];
+
+/// The permission changes that are off until the user turns them on (the read-only command set,
+/// redirect targets, `accept_edits` commands): `user_only` settings, so `config.set` of one from
+/// anyone but the user's own process (the MCP bridge, a harness client, an agent's command) is
+/// refused with `USER_ONLY_SETTING` (`-32013`), before the older widening gate looks at it.
+pub(super) const OPT_IN_SETTINGS: &[&str] = &[
+    "permissions.read_only_commands",
+    "permissions.check_redirect_targets",
+    "permissions.accept_edits_commands",
+];
+
+/// Whether `key` is one of [`OPT_IN_SETTINGS`].
+pub(super) fn opt_in_setting(key: &str) -> bool {
+    OPT_IN_SETTINGS.contains(&key)
+}
 
 /// Whether `key` is one of `groups` or inside one. Setting keys are matched exactly by the
 /// registry, so a prefix test covers every spelling the daemon would write.
@@ -94,11 +108,21 @@ impl Connection {
         c: &mut Dispatch<'_>,
     ) -> Option<Result<Value, ErrorObject>> {
         Some(match c.method {
-            PhonePair::NAME => call::<PhonePair>(c.params.take(), |_: PhonePairParams| {
+            PhonePair::NAME => call::<PhonePair>(c.params.take(), |params: PhonePairParams| {
                 self.user_only("pair a phone")?;
+                if params.new_certificate == Some(true) {
+                    self.state
+                        .regenerate_phone_certificate()
+                        .map_err(|message| ErrorObject::new(codes::INTERNAL_ERROR, message))?;
+                }
                 Ok(PhonePairResult {
                     pairing: self.state.devices().new_code(),
                     url: self.state.phone_url(),
+                    fingerprint: self.state.phone_fingerprint(),
+                    spki_sha256: self
+                        .state
+                        .phone_spki_sha256()
+                        .map(|spki| crate::tls_listener::normalise_fingerprint(&spki)),
                 })
             }),
             PhoneDevices::NAME => call::<PhoneDevices>(c.params.take(), |_: PhoneDevicesParams| {
@@ -189,6 +213,93 @@ impl Connection {
         self.user_or_phone(phone_may, what)
     }
 
+    /// Whether this connection may be given the caller key of a session it creates
+    /// (`session.create` `caller_key`, see `crate::state::caller_keys`): never on a server, and
+    /// otherwise only when it passes the person check of [`Self::user_only`] (a process of the
+    /// user's own on the local socket, not a paired device, not loopback TCP, not one an agent
+    /// ran). `Err` says why not, for the creation's warning.
+    pub(super) fn caller_key_grantable(&self) -> Result<(), ErrorObject> {
+        if self.on_server() {
+            return Err(forbidden(
+                "no caller key is given on a daemon in server mode, where nobody makes grants",
+            ));
+        }
+        self.user_or_phone(false, "be given a session's caller key")
+    }
+
+    /// The gate of `session.respond` allowing request `request_id` of `session` (id
+    /// `session_id`) with caller key `key`, in place of [`Self::user_only_widening`].
+    ///
+    /// **On a server** nothing changes: the call is judged exactly as one without a key. Off one,
+    /// a paired device is refused, and so is a process an agent ran wherever the daemon can tell
+    /// (a local-socket peer that fails [`crate::peer::may_grant`] as not a person): a key it got
+    /// hold of answers nothing. Over loopback TCP the daemon cannot see the process, and the key
+    /// alone stands for the creator: it was minted only for a creating connection that passed the
+    /// person check, it is a 256-bit secret the creator never shows, and it answers only this
+    /// session. The key must be this session's, and the request one this session raised that is
+    /// not the user's alone (an extension write the daemon marked `user_only`, an MCP server's
+    /// sampling request, a bridged call's request): those stay the user's own call.
+    pub(super) fn caller_key_gate(
+        &self,
+        session: &Session,
+        session_id: &str,
+        request_id: u64,
+        key: &str,
+    ) -> Result<(), ErrorObject> {
+        const WHAT: &str = "allow a permission request";
+        if self.on_server() {
+            return self.user_only_widening(false, WHAT);
+        }
+        if self.allowed.is_some() {
+            return Err(forbidden(format!("a paired device cannot {WHAT}")));
+        }
+        if let Some((pid, accepted_at)) = self.peer
+            && crate::peer::may_grant(&self.state, pid, accepted_at)
+                == Err(crate::peer::Refused::NotAPerson)
+        {
+            return Err(forbidden(format!(
+                "only the process that created this session, or one of your own, may {WHAT}, \
+                 not one an agent ran (a command, a hook, an MCP server) or one over SSH, even \
+                 with the session's caller key: {USE_YOUR_OWN}"
+            )));
+        }
+        if !self.state.caller_key_matches(session_id, key) {
+            return Err(forbidden(format!(
+                "this caller key is not session {session_id}'s: a caller key answers only the \
+                 session it was given for, to the connection that created it; allowing any other \
+                 request is the user's own call: {USE_YOUR_OWN}"
+            )));
+        }
+        let (history, _) = session.subscribe_with_history();
+        let asked = history.iter().rev().find_map(|event| match &event.event {
+            imperium_protocol::session::SessionEvent::PermissionRequested {
+                request_id: id,
+                tool,
+                summary,
+                user_only,
+                ..
+            } if *id == request_id => Some((tool, summary, *user_only)),
+            _ => None,
+        });
+        let Some((tool, summary, user_only)) = asked else {
+            return Err(forbidden(format!(
+                "session {session_id} raised no permission request {request_id}, so its caller \
+                 key cannot allow it"
+            )));
+        };
+        if user_only == Some(true)
+            || tool == "mcp_sampling"
+            || summary.starts_with(imperium_engine::bridge::SUMMARY_PREFIX)
+        {
+            return Err(forbidden(format!(
+                "request {request_id} is one only the user may answer (an extension write, an \
+                 MCP server's sampling request or a bridged call), with or without a caller \
+                 key: {USE_YOUR_OWN}"
+            )));
+        }
+        Ok(())
+    }
+
     /// [`Self::user_only`], except that a paired phone is let in too when `phone_may` (it has
     /// already passed its scopes, which only the phone listener sets, after the device token: a
     /// loopback or local-socket client never has them, so it cannot pass as a phone).
@@ -229,71 +340,91 @@ impl Connection {
 mod tests {
     use super::*;
 
-    /// The quoted names in the first `[ ... ]` after `marker` in `source`.
+    /// The quoted words between `marker` (which ends with the list's opening `[`) and the next
+    /// `];` of `source`, skipping `//` comment lines.
     fn names_after(source: &str, marker: &str) -> Vec<String> {
         let from = source
             .find(marker)
-            .unwrap_or_else(|| panic!("{marker:?} is not in the source"));
-        let rest = &source[from..];
-        let open = rest.find('[').expect("a list follows");
-        let close = open + rest[open..].find(']').expect("the list ends");
-        rest[open + 1..close]
-            .split(',')
-            .map(|item| item.trim().trim_matches('"'))
-            .filter(|item| !item.is_empty() && !item.starts_with("//"))
+            .unwrap_or_else(|| panic!("{marker:?} is not in the source"))
+            + marker.len();
+        let body = &source[from..from + source[from..].find("];").expect("the list ends")];
+        body.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split('"').skip(1).step_by(2))
             .map(str::to_string)
             .collect()
     }
 
-    /// The setting lists in imperium-core, in the Tauri command that lets the user's own
-    /// window change them and in the app's `userOnlySettings.ts` agree: a key one of them
-    /// leaves out is refused by the daemon but cannot be saved from Settings, or the other
-    /// way round.
+    /// The daemon (imperium-policy's `AGENT_SETTABLE`), the Tauri command that lets the user's
+    /// own window change every other key and the app's `userOnlySettings.ts` name the same
+    /// settings as the agents': a key one of them leaves out is refused by the daemon but cannot
+    /// be saved from Settings, or the other way round. And no setting the older gates keep to
+    /// the user is one of them.
     #[test]
     fn the_user_only_setting_lists_agree_in_the_daemon_and_the_desktop_app() {
-        let mut expected: Vec<String> = ACCESS_SETTINGS
+        let expected: Vec<String> = imperium_policy::settings::AGENT_SETTABLE
             .iter()
-            .chain(WIDENING_SETTINGS)
-            // Decided by `is_terminal_setting` and `runtime_binary_key`, not by these lists.
-            .chain(&["terminal", "runtime"])
             .map(|name| (*name).to_string())
             .collect();
-        expected.sort();
+        assert!(!expected.is_empty());
         let tauri = include_str!("../../../../apps/desktop/src-tauri/src/runtime_call.rs");
         let typescript = include_str!("../../../../apps/desktop/src/settings/userOnlySettings.ts");
-        for (file, mut listed) in [
+        for (file, listed) in [
             (
                 "runtime_call.rs",
-                names_after(tauri, "fn user_only_setting"),
+                names_after(tauri, "const AGENT_SETTABLE: &[&str] = &["),
             ),
             (
                 "userOnlySettings.ts",
-                names_after(typescript, "export const USER_ONLY_SETTINGS"),
+                names_after(
+                    typescript,
+                    "export const AGENT_SETTABLE: readonly string[] = [",
+                ),
             ),
         ] {
-            listed.sort();
             assert_eq!(
                 listed, expected,
-                "{file} lists other settings than access.rs"
+                "{file} lists other settings than imperium-policy's AGENT_SETTABLE"
+            );
+        }
+        for group in ACCESS_SETTINGS
+            .iter()
+            .chain(WIDENING_SETTINGS)
+            .chain(&["terminal", "runtime"])
+        {
+            assert!(
+                !expected
+                    .iter()
+                    .any(|key| key == group || key.starts_with(&format!("{group}."))),
+                "{group} is kept to the user, so no agent setting is in it"
             );
         }
     }
 
+    /// The worktree keys and their deprecated folder are the user's: in imperium-policy's
+    /// user-only class (answered `-32013` to anyone but the user's own process), not the older
+    /// widening gate's (`-32005`).
     #[test]
-    fn the_worktree_keys_and_their_deprecated_folder_are_widening_settings() {
+    fn the_worktree_keys_and_their_deprecated_folder_are_the_users() {
+        use imperium_policy::settings::{user_only, user_only_class};
         for key in [
             "worktrees",
+            "worktrees.mode",
             "worktrees.location",
             "worktrees.custom_path",
+            "worktrees.branch_prefix",
             "worktrees.base",
             "worktrees.cleanup",
             "worktrees.keep_unmerged",
+            "worktrees.max_worktrees",
+            "worktrees.max_disk_gb",
             "sessions.worktree_dir",
         ] {
-            assert!(widening_setting(key), "{key}");
+            assert!(user_only_class(key) && user_only(key), "{key}");
+            assert!(!widening_setting(key), "{key}");
         }
         for key in ["sessions.auto_archive_after_days", "sessions", "worktreesx"] {
-            assert!(!widening_setting(key), "{key}");
+            assert!(!user_only_class(key), "{key}");
         }
     }
 }

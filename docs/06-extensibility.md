@@ -38,8 +38,10 @@ permissions, UI mod entry points, and router hints.
   [lazy skills and plugins](#lazy-skills-and-plugins-implemented).
 - **Slash commands:** Markdown templates in `<config>/commands/`, the project's
   `.imperium/commands/` and `.claude/commands/`, and plugins' `commands/` (also reachable as
-  `/<plugin>:<name>`; subfolders give `/<folder>:<name>`). A message starting with
-  `/<name> args` is replaced by the template with `$ARGUMENTS` and `$1`, `$2`, ... filled in.
+  `/<plugin>:<name>`; subfolders give `/<folder>:<name>`). A message the user typed starting
+  with `/<name> args` is replaced by the template with `$ARGUMENTS` and `$1`, `$2`, ... filled
+  in; text an agent or the daemon wrote is not
+  ([only the user's own message](#invoking-skills-and-their-tool-limits-implemented)).
 - **Plugins:** folders with `.claude-plugin/plugin.json` in `<config>/plugins/` or
   `extensions.plugin_dirs` contribute skills, commands, `hooks/hooks.json`, and `.mcp.json`
   servers (named `<plugin>_<server>`), with `${CLAUDE_PLUGIN_ROOT}` expanded. A plugin's
@@ -84,13 +86,13 @@ permissions, UI mod entry points, and router hints.
 - **The load-time gate (implemented).** At each session start the daemon checks every plugin
   folder under `<config>/plugins` and withholds the **whole plugin** (skills, commands and agents
   too) from the new session, whatever `extensions.disabled_plugins` says, when: the folder has
-  hooks or MCP servers and no record (`not installed by Imperium: approve to load`); the folder
+  hooks, MCP servers or Ratio harnesses (a non-empty `harnesses/` folder, or one that is a link) and no record (`not installed by Imperium: approve to load`); the folder
   name, recorded name and manifest name are not all equal (the folder name is compared only for
   plugins Imperium downloaded; a preexisting or user plugin, such as a clone, may sit in a folder
   of another name); the folder is, or holds, a symbolic
   link, junction or other reparse point; its content hash differs from the recorded one; or it
-  has hooks or servers and no approval the build honours whose hash and run summary digest
-  (`plugins::runs`) equal what is there now. An unrecorded folder with neither hooks nor servers
+  has hooks, servers or harnesses and no approval the build honours whose hash and run summary digest
+  (`plugins::runs`) equal what is there now. An unrecorded folder with no hooks, servers or harnesses
   loads, except one an agent installed (`origin = agent`): that is withheld, with or without code,
   unless it has an approval the build honours whose hash equals what is there now (`an agent
   installed it and you have not approved it`). The gate returns the folders it allows, and a session loads a folder under
@@ -243,7 +245,7 @@ unlike the entry's, and any link or junction in the source. It creates
 folder is never merged into or overwritten; on Windows the move's copy fallback still always runs,
 but only into the empty folder just claimed), moves the content into it, writes `.imperium-source.json` and the record (`origin = marketplace`,
 no approval) and journals a `config.changes` entry (`config.undo` removes the folder). It never
-approves: a plugin with hooks or servers is installed **withheld**, and the result's `withheld`
+approves: a plugin with hooks, servers or Ratio harnesses is installed **withheld**, and the result's `withheld`
 and `reason` (the gate's) say so and point at the desktop app, the only place an approval
 counts; a plugin with neither loads. A stray `approve` or `environment` is ignored and noted.
 
@@ -259,7 +261,7 @@ load"), and its hook and server counts; folders that hold no plugin are listed a
 does not matter), moves the folder to `<data>/config-trash/` and removes its record, and journals
 a `config.changes` entry holding the folder's content hash and the record. Its secrets are not
 touched (stage 5). An agent's `install_extension` of a plugin, from a git URL, a folder or `name@marketplace`, is recorded too (`origin = agent`,
-no approval, so one with hooks or servers stays withheld whatever the user turns on); the daemon
+no approval, so one with hooks, servers or harnesses stays withheld whatever the user turns on); the daemon
 runs the first-start migration first if it has not, and refuses the install if the record file
 cannot be written.
 
@@ -288,7 +290,7 @@ hash answers `up_to_date` and changes nothing. Otherwise the swap is: take the o
 the store; move the old folder to `<data>/config-trash/`; create the folder exclusively and fill
 it; write the new record with **no approval**. At no instant does an old record or approval meet
 new content, and between the last two steps the new content has no record, so the gate withholds
-its code. A failure puts the old folder and record back. Any plugin with hooks or servers is
+its code. A failure puts the old folder and record back. Any plugin with hooks, servers or harnesses is
 withheld after an update until approved afresh, even when only a skill changed.
 
 **Secrets (protocol 0.54; not a paired phone).** For a plugin installed from a marketplace or by an
@@ -454,7 +456,7 @@ never read as an option; nothing is run.
 `install <name@mp> [--env e] [--sha256 h] [--yes]`, `update <name> [--sha256 h] [--yes]`,
 `enable|disable <name> [--env e]`, `uninstall <name> [--delete-secrets]`, `list [--env e]` and
 `secret set|delete <name> <VAR>`. **There is no approving command**: a command line can be driven
-by an agent, so nothing it does counts as the user's approval; a plugin with hooks or servers
+by an agent, so nothing it does counts as the user's approval; a plugin with hooks, servers or harnesses
 is approved only by the desktop app's native dialog. `install` and `update` call
 `plugins.inspect` and print the trust prompt (the marketplace and plugin source with commits, the
 plugin's own unverified claims, every hook and server with the install folder expanded, the
@@ -487,20 +489,69 @@ name: code-reviewer
 description: Reviews a diff for bugs and missing tests. Use after a change is written.
 tools: Read, Grep           # or a YAML list; left out: the delegator's tools
 model: inherit              # or a model id or <endpoint>:<model>; left out: normal routing
+tier: economy              # or specialist, frontier; wins over model for routing
 ---
 You review code. Report only problems you can point to ...
 ```
 
+- **Harness profiles.** A file may also set `harness`: `native`, or `ratio:` and a package
+  (`ratio:user:consul`, `ratio:std:default`) or a `.ratio` file, which makes it a harness
+  profile `--harness <name>`, `session.create`'s `harness` and `set_harness` can name (RatioHost
+  stage 4). `harness_settings` is a table of short text values (identifier keys, each value at
+  most 4 KiB, a file over that is skipped when it loads) merged into
+  `[harness.settings."<package>"]` for that agent only, and only for a profile of your own
+  `<config>/agents/` or a built-in one; a plugin's or project's is ignored with a notice. A profile
+  from a plugin or a project (or a pack) may name only a package of its own source
+  (`plugin:<its plugin>/<name>`, `project:<name>`) or one `harness.offered` lists; any other
+  `harness` is refused when it is selected. The
+  built-in profiles are named after the packages Imperium ships (`emperor`, `consul`, `aedile`,
+  `apparitor`, `quaestor`), each `harness: ratio:user:<name>`; a file of yours of the same name
+  that sets a `harness` replaces one, and one that does not (a plain subagent) cannot: those names
+  are reserved, so it never turns `--harness consul` into a native run. A selected profile's
+  `model`, `tools` and body apply to the session's root as they do to a subagent
+  ([03](03-agent-engine.md#ratio-harness-selection-implemented)). A file spawned as a subagent
+  (`spawn_agent`'s `agent`) runs its `harness` too, as that agent, with the tools it lists and
+  never more authority than its parent (RatioHost stage 6,
+  [03](03-agent-engine.md#subagents-on-a-ratio-harness-implemented-in-part)): your own file
+  names any package and configures it with `harness_settings`; a plugin's, a project's or a
+  workflow pack's names only a package `harness.offered` lists, and its `harness_settings` are
+  ignored. An `aedile-code` file of yours (`harness: ratio:user:aedile`) picks Aedile's `code`
+  craft by its name. For example:
+
+  ```markdown
+  ---
+  name: careful-consul
+  description: Consul with two methods.
+  harness: ratio:user:consul
+  harness_settings:
+    methods: "warrant,defeater"
+  ---
+  ```
+
 - **Fields.** `name` (required, kebab-case) and `description` (required: when to use it) must be
   set, and the body must not be empty, or the file is skipped with a notice. `tools` is a comma
-  list or a YAML list; `model` is a model id or spec, or `inherit`. Any other key (`color`,
-  `skills`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
+  list or a YAML list; `model` is a model id or spec, or `inherit`; `tier` is `economy`,
+  `specialist` or `frontier` (see below); `skills` is a comma list or a
+  YAML list of skill names, each loaded through the skill loader when the agent starts (see
+  below). Any other key (`color`, `hooks`, ...) is ignored with one notice per file. The front matter is read as the YAML subset
   these files use (plain, quoted and block scalars, block and inline lists); malformed YAML skips
   the file with a notice.
 - **Sources, lowest precedence first, by name:** plugins' `agents/`, the user's
   `<config>/agents/`, the project's `.claude/agents/`, the project's `.imperium/agents/` (a
   later source replaces an earlier agent of the same name; two files of one folder with one name
   keep the first by path). Files are found up to three folders deep, `.md` only, at most 64 KiB.
+- **Workflow packs' agents are namespaced.** A pack's `agents/` folder (origin `pack:<name>`,
+  lowest precedence of all) is an agent source whose agents are named like its skills: with the
+  manifest's `skills_prefix` they are `<prefix>:<name>` (Imperium Doctrine's 14 agents:
+  `doctrine:critic`, `doctrine:implementer`, ...). `spawn_agent` accepts the full name, and the
+  bare name while exactly one agent has it: a user's or project's `critic` wins `critic` and
+  leaves `doctrine:critic` reachable by its full name; a bare name shared by several namespaced
+  agents finds none. The root's index lists full names. A pack without a prefix has bare names.
+- **`skills` are preloaded.** Each skill an agent file lists is loaded when the session loads
+  the agent (a pack's skills through the pack's skill loader, served as the `leaf` role is
+  served, so what is for the root agent only is refused) and its text follows the file's body
+  under `## Preloaded skill: <name>`, so it is in the agent's first request. A skill that cannot
+  be loaded is left out with a notice.
 - **Project files are repository content.** A project's agent files are read only when the
   project is in `mcp.trusted_projects`, the same trust that starts a project's `.mcp.json`
   servers ([10](10-configuration.md)); otherwise one notice per folder says how many files
@@ -524,6 +575,16 @@ You review code. Report only problems you can point to ...
   floor, plan mode, the agent's permission profile and MCP and plugin allowlists are applied to
   every call of a named agent exactly as to any subagent's: the file's tool list is only a
   further filter in front of them.
+- **`tier`.** The capability tier the agent wants: `economy`, `specialist` or `frontier` (any
+  case; they are the routing tiers basic, standard and frontier). The task is routed to the best
+  available model of at least that tier, on top of the call's own tier, location and rules. It
+  wins over `model` in the same file. Like `model` it is a preference: when no model of the tier
+  is available, or the value is not one of the three, the task is routed normally and a notice
+  says why; the spawn never fails. A `model` on the call overrides both.
+- **Claude aliases.** For agent files written for Claude Code, with no `tier`, a `model` of
+  `haiku`, `sonnet` or `opus` (or a `claude-` id with one of them in its name, such as
+  `claude-sonnet-4-5` or the older `claude-3-5-sonnet-20241022`; any case) stands for the economy, specialist or frontier tier. A model table row with exactly
+  that id still routes by name.
 - **`model`.** A preference, never an override. `inherit` is the delegating agent's model; a model
   id or spec goes through the same routing as `spawn_agent`'s `model`. The file's choice applies
   only when it satisfies the location the task is confined to (the call's `location`, else a
@@ -532,7 +593,187 @@ You review code. Report only problems you can point to ...
   with neither, ordinary routing applies.
 - **Clients.** `mcp.list` results carry `agents` (name, description, origin, path, tools, model)
   for the user's and enabled plugins' agents (protocol 0.42); a project's are loaded per session, for
-  trusted projects only. `imperium agents list` prints them. The desktop shows none yet.
+  trusted projects only. `imperium agents list` prints them. The desktop's Connectors window has an
+  *Agents* tab to list, view, create, edit and delete the user's and a project's files ([07](07-desktop-ui.md#connectors-implemented)),
+  through `agent_files.list`, `agent_files.save` and `agent_files.delete` (protocol 0.84). Listing is open to every
+  client but a paired phone, as `mcp.list` is, and shows a project's files with `loaded` false until the folder is in
+  `mcp.trusted_projects`, so the app can say that sessions skip them. Saving and deleting are the user's own
+  calls (`-32005` to an agent's command, a mod's page, a paired phone or a plain token holder, and to
+  everyone on a server, where nobody makes grants): an agent file shapes what a subagent is told and may use. A save is checked as a session would read
+  the file (front matter, kebab-case name, description, instructions, at most 64 KiB, no other file of the
+  folder with the name) and answers `saved: false` with the problems, writing nothing; the write is a sibling
+  file renamed over the target. Only the user's `agents` folder and a project's `.claude/agents` and
+  `.imperium/agents` can be written, file names are plain (up to three folders deep, ending in `.md`), and
+  nothing is listed, written or removed through a symbolic link or over anything but a regular file (a symlinked
+  agent file in the user's own `agents` folder still loads in sessions, but is not listed, so the app cannot
+  edit or delete it). The temporary file of a save has a unique name and is created without following a link.
+  Windows device names (`con`, `nul`, `com1`, ...) and names ending in a dot are refused for writing; a file
+  already so named is listed with `editable: false`. Editing a project's file does not trust the folder.
+
+### Skill front matter and bundled files
+
+A skill's `SKILL.md` front matter is read as the YAML subset skills use: top-level `key: value`
+lines whose value is a plain, quoted (with escapes) or block scalar (`|`, `>`, such as
+`description: >-`), a block list (`- item`) or a one-line inline list (`[a, b]`, split on commas).
+It is not full YAML: an indented mapping under a key is read as one text, and anchors, tags and
+multiple documents are not understood. A list is joined into one text with a comma and a space between items, and a `name`,
+`description` or `when_to_use` that starts with `[` is kept as written (`description: [WIP] foo`).
+If a skill's front matter is not that subset the loader falls back to reading flat `key: value`
+lines, so one odd line never drops a skill. Claude Code is the reference for what each field means. A field Imperium does not act on is
+reported once per skill (`front matter field(s) ... are not supported and ignored`).
+
+| Field | Status |
+| ----- | ------ |
+| `name` (defaults to the folder name), `description` (required), `when_to_use` | Supported: shown in the skill index |
+| `license`, `compatibility`, `metadata`, `version` | Read and ignored without a report: they only describe the skill |
+| `allowed-tools` (a list, or a string separated by commas or spaces) | Supported, as a limit: while the skill is active the agent may use only the tools it lists ([invoking skills](#invoking-skills-and-their-tool-limits-implemented)) |
+| `disable-model-invocation: true` | Supported: the skill is left out of the model's index, and its instructions are not in the system prompt even when it is eager (`extensions.eager`, or `extensions.lazy = false`); `load_skill` refuses it; the user may still invoke it as `/<skill>` |
+| `user-invocable: false` | Supported: the skill is not offered or run as `/<skill>`; the model may still load it |
+| `argument-hint` | Supported: shown when the desktop composer completes `/<skill>` |
+| `model`, `context`, `agent`, `hooks` | Reported and not honoured |
+
+A flag that is neither `true` nor `false` keeps its default and is reported.
+
+Other behaviour, each covered by the conformance tests in `crates/imperium-extensions/tests`
+(`skill_conformance.rs`, over the Imperium Doctrine plugin's skills and synthetic skills that use
+the layout of public skills):
+
+- A plugin's skill is `<plugin>:<skill>` and its bare name works while no other skill has it; a
+  clash by full name keeps the first and reports the folder and origin that won. This applies to
+  user, project and plugin skills alike; the same folder reached through two sources is not a
+  clash. A skill an agent carries (its own skill folder) also yields to any skill that has its
+  bare name, whatever that skill's namespace.
+- `${CLAUDE_PLUGIN_ROOT}` (plugin and pack skills only) and `${CLAUDE_SKILL_DIR}` expand in the
+  body and in every text resource file.
+- Bundled files are listed after the instructions up to three folders deep (hidden entries and
+  symbolic links left out, at most 60 entries and then a count of the rest, "or more" once the
+  walk stopped at 600 entries) and every file inside the skill folder loads with `load_skill`'s
+  `file`; a file that is not text says so and gives its path, so a script can use it.
+- A symbolic link is never followed: `SKILL.md` or a bundled file that is a link, or that is
+  reached through a linked folder (a junction on Windows) leading outside the skill folder, is
+  refused, so a project skill cannot read `~/.ssh` or another file on the machine through a link.
+- Public skills whose licence does not allow copying are not stored in the repository: the
+  `Skill corpus (network)` workflow clones the public skills repository and runs the same loader
+  checks over it.
+
+### Invoking skills and their tool limits (implemented)
+
+A skill is invoked by name, with Claude Code's semantics as the reference:
+
+- **By the model**, with `load_skill` (see [lazy skills](#lazy-skills-and-plugins-implemented)). A
+  skill with `disable-model-invocation: true` is not in the model's index and its instructions
+  are not in the system prompt, in every loading mode (eager or lazy), and `load_skill` refuses
+  it (`invoked only by the user`) unless the user already invoked it in that conversation.
+- **By the user**, by sending `/<skill> [arguments]` (or `/<plugin>:<skill>`; a plugin skill's
+  bare name works while no other skill has it) as a message that starts a turn: in
+  `imperium chat`, in a headless `imperium run` (its `--task`; the run has only the skills of
+  its `--plugin-dir` folders, see [03](03-agent-engine.md#running-evals-through-the-harness-implemented)),
+  and in the desktop composer, where `/` completes the built-in commands and the session's skills
+  (`session.skills`). The daemon replaces the message with the line the user typed, then the
+  skill's instructions with the arguments filled in: `$ARGUMENTS` is everything after the name,
+  `$ARGUMENTS[N]` and its shorthand `$N` the N-th argument from 0 (quotes group words, as in a
+  shell), an indexed placeholder with no argument stays as written, and when no placeholder took
+  the arguments they follow as `ARGUMENTS: <arguments>`. The skill then counts as loaded in the
+  root agent's conversation. A skill with `user-invocable: false` is not offered, and its
+  `/<skill>` is sent as written. A skill comes before a command file (`commands/<name>.md`) of the
+  same name. A `/<skill>` steered into a running turn is plain text: it is expanded only when it
+  starts a turn (the desktop composer always queues one).
+- **Only the user's own message.** A `/<skill>` or `/<command>` is expanded only in a message
+  the user typed: `session.send` with `typed: true`, which `imperium chat`, the desktop composer
+  and a headless run's `--task` set; a paired phone client may set it when a person typed the
+  text. `session.compare` takes the same `typed` for the message it sends to every branch
+  (`imperium chat`'s `/compare` and the desktop set it); `session.branch` sends no message (the
+  branch's prompt comes back to the client, which sends it with `session.send`). Text an agent
+  or the daemon wrote reaches the model as written, even when it starts with `/`: the brief of
+  a session an agent starts (`start_session`), an initiative suggestion, a message to a
+  persistent or project agent, the prompt of `imperium mcp-serve`'s `start_session` and
+  `send_message`, a built-in command's prompt, and any `session.send` or `session.compare`
+  without `typed`. Clients older than protocol 0.87 send no `typed`, so their `/<command>` and
+  `/<skill>` messages reach the model as written. Such a message invokes no skill, marks none loaded and brings
+  no limit, so an agent cannot reach a user-only skill by writing its name. The flag travels with
+  the queued message (`user_typed`), so a message that waits in the queue, or across a restart,
+  keeps its origin.
+- **Built-in commands keep their names.** A slash command Imperium's clients run themselves
+  (`/init`, `/code-review`, `/security-review`, and `imperium chat`'s `/model`, `/compact`,
+  `/diff` and the others) is never a skill: a skill with that bare name is reached only as
+  `/<plugin>:<skill>`, and is not offered for completion. This differs from Claude Code, where
+  a user's skill replaces a built-in command of its name.
+
+**`allowed-tools` only narrows.** Claude Code uses a skill's `allowed-tools` to let the listed
+tools run without asking; Imperium never lets a skill's own file grant a permission, so it uses
+the list the other way round. While the skill is active, a tool it does not list is refused
+(`<tool> is not allowed while the skill <skill> is active (its allowed-tools: ...)`); a tool it
+lists is still judged like any other call, by the agent's permission profile, the permission
+rules, the safety floor and approval.
+
+- **Active** means what it does for Claude Code's grant: from the moment the skill is invoked (by
+  `load_skill`, including a second call for a skill already loaded, or by the user's `/<skill>`)
+  until the end of that turn. The next turn starts with every tool available. The limit belongs
+  to the agent that invoked the skill; a subagent it starts has its own tools. An eager skill is
+  never invoked and limits nothing.
+- **Several skills** active in one turn each narrow: a call must be allowed by every one of
+  them, so loading another skill never widens the list. `load_skill` itself is never refused.
+- **Names.** Claude Code's tool names map to Imperium's (`Bash` is `run_command`,
+  `command_output` and `command_stop`; `Read` is `read_file`; `Write`, `Edit`, `Glob`, `Grep`,
+  `LS`, `WebFetch`, `WebSearch`, `Task`, `TodoWrite`, `AskUserQuestion`), and Imperium's own names
+  and `*` patterns (`mcp__docs_*`) work as written.
+- **Patterns.** `Bash(git diff *)` (or the older `Bash(git diff:*)`) allows only the commands it
+  matches: `*` stands for any text and a pattern ending in a space and `*` also matches its prefix alone.
+  The line is split and judged as the permission rules split and judge it: every command of a
+  compound line must match, and a line with command substitution or output redirection into a
+  file matches nothing. Only a redirect that merges or discards output (`2>&1`, `>/dev/null`,
+  `2>nul`, `>NUL`) and stands as a whole token is ignored; `git status >nul.txt` or
+  `git status >/dev/null/../x` writes a file and matches nothing. A path pattern (`Read(./src/**)`, `Edit(docs/*.md)`) is matched
+  as a permission rule's pattern is. A pattern on a tool whose call has no command or path to
+  check (`WebFetch(domain:...)`, or `Grep(...)` with no path) allows nothing.
+
+### MCP prompts as slash commands (implemented)
+
+A connected MCP server that offers prompts makes each one a slash command, with Claude Code as
+the reference: `/mcp__<server>__<prompt> [arguments]` (the server and prompt names with
+characters a model API rejects replaced by `_`, the whole name cut at 64 characters).
+
+- **Listing.** When a server connects, its `prompts/list` is read page by page (at most 20 pages,
+  200 prompts per server, 32 arguments per prompt, descriptions cut at 300 characters); a prompt
+  with no name, or whose command name an earlier prompt has, is left out, as is one that would
+  lose a required argument (to an unusable name or the 32-argument cap), and a listing that fails
+  costs the commands, not the server. The list is read once per session start, so a server that
+  changes its prompts needs a reconnect. `session.skills` returns them beside the skills, each
+  with `kind: "mcp_prompt"`, `origin: "mcp:<server>"` and the declared arguments as its hint
+  (`<required> [optional]`); the desktop `/` picker shows them after
+  the skills, found by the full name or by the prompt's own name (`rev` finds
+  `mcp__docs__review`).
+- **Invoking.** The message is sent as written, as for a skill, and as for a skill only a message
+  the user typed (`session.send` with `typed: true`) invokes a prompt: a message an agent or the
+  daemon wrote that starts with `/mcp__...` reaches the model as written, and the server is not
+  asked for anything. The words after the name (quotes
+  group words, as in a shell) fill the prompt's declared arguments in order, then the daemon calls
+  `prompts/get`. A missing required argument, more words than the prompt declares, or an argument
+  over 10,000 characters is refused with a notice that names the argument and the usage
+  (`/mcp__docs__review <path> [depth]`) before anything is sent to the server or the model. The
+  messages `prompts/get` returns become the user's turn: the line the user typed, then the server's
+  text. When the server refuses, the notice shows its error cut to 500 characters, and no turn
+  starts.
+- **Untrusted.** What the server returns is data from outside, framed like everything else an MCP
+  server returns (the same `<mcp-prompt server=... name=...>` frame, a closing tag inside the text
+  cannot end it, at most 60,000 characters). The frame's header says the user chose to run the
+  prompt, so it describes the task, but it is the server's text, not the user's: it cannot
+  approve a tool call, change a permission or speak for the user. An embedded resource is labelled
+  as server content; an image or audio block is described, not shown. Nothing in the prompt runs
+  by itself: a tool it names is called only if the model calls it, through the usual permission
+  profile, rules, safety floor and approval. A `prompt.submit` hook sees the framed turn and may
+  rewrite or block it like any other.
+- **Precedence.** A built-in slash command keeps its name, then a skill the user may invoke (a
+  skill named `mcp__docs__review` is invoked instead of that prompt, which is then not offered;
+  one marked `user-invocable: false` is passed over, and the prompt keeps the name), then the
+  prompt, then a command file. When two servers' prompts end up with one command name after
+  cleaning and the cut (`a.b` and `a_b`), the first server's keeps it and the other is not
+  offered.
+- **Names.** A prompt or argument whose name is over 128 characters is left out, not cut, and
+  listing stops asking for pages once 200 prompts are held.
+
+Not built: prompts that change while a server is connected (`notifications/prompts/list_changed`),
+`name=value` arguments, and completion of an argument's value (`completion/complete`).
 
 ### Lazy skills and plugins (implemented)
 
@@ -567,7 +808,7 @@ when an agent first uses it, keeping context and start-up cost low.
   must see every call, and hooks cost no context and run nothing until their event.
   Slash commands are expanded by the daemon, never shown to the model, so they need no index.
 - **Eager loading.** `extensions.eager` names skills and plugins to load up front (an eager
-  skill's instructions are in the system prompt; an eager plugin's servers start with the
+  skill's instructions are in the system prompt, except a `disable-model-invocation` skill's; an eager plugin's servers start with the
   session); `extensions.lazy = false` makes everything eager ([10](10-configuration.md)).
 - **Cost.** Context breakdowns count the index as `system_skills` ("Skill and plugin index"),
   loaded skill instructions (eager ones and `load_skill` results) as `skills_loaded`, and
@@ -663,7 +904,7 @@ it does not count as the desktop app's approval, so it is kept apart from the ne
 
 **What an agent installs is withheld until the desktop app approves it.** A plugin or skill an
 agent installs is recorded with `origin = agent` and no approval, and the load-time gate (below)
-withholds it from every session, with or without hooks or servers, until the user approves it in
+withholds it from every session, with or without hooks, servers or harnesses, until the user approves it in
 the Imperium desktop app (Plugins, Installed) from the preview of its folder
 (`plugins.inspect_folder`, with `kind: "skill"` for a skill) through the same identity-checked
 challenge as any plugin approval. The install question and the desktop approval are two steps on
@@ -711,7 +952,7 @@ journalled with the session, and the agent is told when the plugin is withheld. 
 approve: that needs the desktop app's native dialog and the OS presence check ([who may
 approve](plans/plugin-marketplace.md#who-may-approve)).
 
-**A plugin with hooks or MCP servers installs turned off.** Its hooks are active from a session's
+**A plugin with hooks, MCP servers or Ratio harnesses installs turned off.** Its hooks are active from a session's
 start, and an agent's `activate_plugin` would start its servers: downloaded code running as the
 user with no approval, which is the same as the install running it. So the install adds the
 plugin to `extensions.disabled_plugins` and tells the agent so. A disabled plugin is not offered
@@ -816,17 +1057,19 @@ headers = { Authorization = "Bearer ${secret:hook-token}" }
 
 ### Hook payloads
 
-Every hook gets a JSON object with `hook_event` (the Imperium name) and the fields below;
+Every hook gets a JSON object with `hook_event` (the Imperium name) and the fields below.
+`harness` is what the root agent runs: `native`, or the qualified name of the pinned Ratio
+package (`user:consul`); the tool events do not carry it yet;
 tool events also get `tool_name`, and a hook's `matcher` filters tool events and
 `permission.requested` by tool.
 
 | Event | Fields |
 | --- | --- |
-| `session.start` | `session_id`, `project_dir` |
-| `session.end` | `session_id`, `reason` (`closed`: every handle was dropped, or `stopped`) |
+| `session.start` | `session_id`, `project_dir`, `harness` |
+| `session.end` | `session_id`, `reason` (`closed`: every handle was dropped, or `stopped`), `harness` |
 | `prompt.submit` | `prompt` (can block) |
-| `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks) |
-| `turn.end` | `session_id` (after the turn's messages are saved) |
+| `turn.start` | `session_id`, `prompt` (after commands and `prompt.submit` hooks), `harness` |
+| `turn.end` | `session_id` (after the turn's messages are saved), `harness` |
 | `tool.before` | `tool_input` (can block); `agent_id` and `agent_type` when a subagent makes the call, neither for the main agent, as in Claude Code |
 | `tool.after` | `tool_input`, `ok`, `tool_output` (cut to 8,000 characters; can replace the result); `agent_id` and `agent_type` as for `tool.before` |
 | `permission.requested` | `tool`, `summary` (the request is shown to the user at the same time); `agent_id` and `agent_type` as for `tool.before` |
@@ -942,8 +1185,36 @@ until turned off, as installed mods are. That section also lists each mod's vers
 permissions, panels, and load problems. A panel's `slot` picks the column it docks in:
 `sidebar.left` or `sidebar.right` (the default).
 An example lives in
-`examples/mods/tokens-per-dollar/`. Other contribution points and trusted main-context mods are
-later work.
+`examples/mods/tokens-per-dollar/`. Commands are the second contribution point
+([below](#palette-commands-implemented)); trusted mods can run in the app's own window
+([trusted main-context mods](#trusted-main-context-mods-implemented)). The other contribution
+points listed at the end of this section are later work.
+
+### Palette commands (implemented)
+
+Of the contribution points below, commands are the one built besides panels: the smallest that
+is useful to every mod, sandboxed or not, needs no new permission, and widens nothing a frame
+can reach. Status-bar items, settings pages, themes and layout presets each need a host surface
+or a policy of their own first, and are later work.
+
+- **Declared in `mod.json`.** `contributes.commands` is a list of `{ "id", "title" }`: at most 32,
+  each `id` 1 to 64 letters, digits, `.`, `_` or `-` and unique in the mod, each `title` one
+  line of 1 to 80 characters. The daemon checks them when it lists the mod (`mods.list` reports
+  them as `commands`; a bad one is a load problem, and the mod is not listed) and `mods.inspect`
+  shows them before an install (`imperium mods install` prints them, as does the desktop's
+  install dialog).
+- **Offered while the mod runs.** The palette lists each command as `mod:<mod>:<id>` under
+  Actions, titled `Mod <mod name>: <title>` with the mod's id beside it (a title is the mod's
+  free text, and no built-in command's title starts with "Mod" and a space, so a mod cannot pose as one).
+  The name is cleaned for display, not refused at load (that would stop existing mods): control
+  characters, newlines and bidirectional controls become spaces, and it is cut to 80 characters
+  (`modDisplayName` in `apps/desktop/src/mods/modCommands.ts`). Offered while the mod is on and something of it is running:
+  one of its panels' frames, or the mod itself in the app's window. A command a mod declares
+  but whose panels are all closed is not offered.
+- **Run where the mod runs.** `ctx.commands.onRun(id, handler)` registers the handler (no
+  permission). For a sandboxed mod the app posts the request to the mod's frames and the
+  handler runs there, in each of its open panels (each frame is its own activation); a trusted
+  mod in the app's window runs it directly. Picking a command passes no data in either case.
 
 ### WebAssembly pet behaviours (implemented)
 
@@ -1065,6 +1336,12 @@ is the user's approval:
    (with its own `--yes`) would approve its own code, so the person decides each time
    ([05](05-tools-and-isolation.md#permissions)). Paired phones cannot call `mods.*`.
 
+The desktop app's install dialog (Settings → Mods → **Install a mod…**,
+[07](07-desktop-ui.md#installing-a-mod-implemented)) is the same flow: it inspects the source,
+shows the id, the source and commit, the staged hash and what the mod requests (permissions,
+panels, commands, the app's window), and installs exactly that content through the app's own
+connection on the local socket, which counts as an approval given at a prompt.
+
 A mod's permissions only decide which data its frame may ask the desktop app for (above). They
 are not agent tool permissions: a mod cannot call tools, widen a permission profile, or lower
 the safety floor, and the user's approval at install does not change either. A mod installed this
@@ -1142,7 +1419,7 @@ model, the transcript and the tool's finish event carry. The rules:
 - A hook that answers nothing, fails or times out leaves the result as it was. A `tool.after`
   hook cannot block: the call has run.
 
-### Trusted main-context mods (trust implemented, loader not built)
+### Trusted main-context mods (implemented)
 
 A mod may ask, in its `mod.json`, to run in the app's own window instead of a sandboxed frame
 (`"main_context": true`), for speed or to extend the app itself. That is the one thing a
@@ -1152,7 +1429,9 @@ sandbox exists to stop, so the manifest alone never grants it:
   the warning below, naming the content hash, and checks that it is running at a terminal and
   that the user **types** `trust <id>`; `--yes`, a missing terminal, or any other answer
   installs the mod in its sandbox. It is separate from the permission prompt and no flag
-  answers it.
+  answers it. The desktop's install dialog ([07](07-desktop-ui.md#installing-a-mod-implemented))
+  grants it the same way: **Trust and install** after the same warning. Either way the
+  daemon then raises the operating system's own confirmation ([below](#who-may-grant-trust-and-approval-implemented)).
 - **What enforces that.** The terminal check and the typed answer are made by the CLI, which
   tells the daemon (`mods.install` with `trusted`). The daemon does not take its word: it grants
   trust only to a caller [it can tell is the user's own process](#who-may-grant-trust-and-approval-implemented).
@@ -1171,25 +1450,52 @@ sandbox exists to stop, so the manifest alone never grants it:
   `mods.list` reports `main_context` (what the manifest asks) and `trusted`
   (what the user confirmed for these files, checked intact). A mod whose update newly asks for
   `main_context` is installed sandboxed: trusting it takes a fresh install.
-- It is revocable: turning the mod off in Settings → Mods stops it, and installing it afresh
-  without confirming returns it to the sandbox. The app's gate is `mayRunInMainContext`
+- It is revocable: turning the mod off in Settings → Mods stops it (its panels, its commands and
+  what it subscribed to through its context; a timer it started itself runs until the window
+  reloads, since code in the window cannot be unloaded), and installing it again without
+  confirming (afresh, or as an update of the same content) returns it to the sandbox. That
+  reinstall, like an uninstall, an undo of either, or an agent's install of the same id, also
+  forgets any confirmation the user gave for the id earlier in the daemon's run, so a trust
+  record then written into the approvals file still needs the user's own confirmation to load. The app's first gate is `mayRunInMainContext`
   (`apps/desktop/src/settings/modTrust.ts`): asked, trusted, intact, and on.
 - The warning says, in plain words: it runs inside the app's own window, where it can read and
   change everything the app can, including the daemon connection and its token, and act as
   the user; trust it only after reading its code; the confirmation is for exactly this content;
   a new version asks again.
-- **Not built, and why:** the desktop loader that actually runs a trusted mod in the app's own
-  window. The app's content security policy is `default-src 'self'` with no `script-src`, so a
-  main-window script must come from the app's own origin. Loading a mod's module needs either a
-  `script-src` that names the `imperium-mod:` protocol (which would let every mod's page run
-  scripts in the main window unless that handler, in `src-tauri`, refuses all but a trusted mod
-  whose files still hash to the trusted content), or a per-mod nonce or hash. Either is a change
-  to the one policy that keeps untrusted code out of the main window, and whether it holds
-  (the protocol handler's checks, the frame's own policy, `frame-src`) can only be seen in a
-  running app, which this work could not launch. It stays the next step: build the serving
-  check first, then the policy scoped to it. Until then every mod, trusted or not, stays in its
-  sandboxed frame, and `trusted` has no effect beyond being recorded and shown. The daemon-side
-  check that only the user can grant it, which had to come first, is below.
+- **The loader.** The app (`apps/desktop/src/mods/mainContext.ts`) loads a mod in its own window
+  only when that gate holds, and only after the daemon vouches for it again **at load**:
+  1. The app's native side (`mod_load_trusted`, in `src-tauri`, callable only from the app's own
+     windows, for the daemon on this computer's local socket) calls `mods.load_trusted` with the
+     id and the content hash `mods.list` reported (`sha256`, listed only while the files still
+     have the approved hash). The daemon answers it only to the installed desktop app (an agent's
+     command, a mod's page, a phone or a plain token holder get `permission denied`; a server
+     `-32010`, `terminal_grant`).
+  2. The daemon checks, from scratch and not from the listing: the approval record trusts this
+     content with a confirmation the build honours (`os` in a release); the hash asked for is
+     that content; `mods/<id>` still holds a mod of that id that asks for the main window; and
+     the folder still hashes to it, reading the entry in the same pass. Then it raises the
+     **operating system's prompt** for the id and hash, unless the user confirmed this content
+     earlier in the same run of the daemon (at install, or at an earlier load) and the mod has
+     not been installed, updated, uninstalled or restored since. If that happens while the
+     prompt waits (each forget bumps a per-id generation the load captured before reading the
+     record), the load is refused and nothing is remembered. Any failure is
+     an error starting with `trust was not granted`, and nothing loads.
+  3. It answers the entry module's source, the bytes it hashed. The native side keeps it and
+     serves it on the `imperium-mod:` protocol at `/trusted/<id>/<sha256>.js`, for exactly that
+     hash, until a later check of that mod fails or is refused, which drops it; every other path under `/trusted/` is a 404. The app's content security policy names
+     only that path besides its own origin (`script-src 'self' imperium-mod://localhost/trusted/`
+     and the `http(s)://imperium-mod.localhost/trusted/` form Windows uses), so a mod page on the
+     protocol still cannot run in the window, and the module is shared (CORS) only with the app's
+     own origin, so a sandboxed frame, whose origin is opaque, cannot fetch it.
+  4. The app imports it, checks that it defines this mod's id, and activates it with the same
+     context a frame gets (the same permission checks), answered directly; behaviours stay in
+     frames (the window allows no `wasm-unsafe-eval`). It renders into its panels in the window.
+
+  A trusted mod the daemon refuses at load does not run at all, in the window or in a frame,
+  and Settings → Mods says why; mods that are not trusted keep running sandboxed, as before. A
+  main-context mod's entry must be **self-contained**: the window has no import map, so bundle
+  `@imperium/mod-sdk` into it (its `defineMod` behaves the same). The modules a window imported
+  stay loaded until it reloads; each load is still checked again.
 
 ### Who may grant trust and approval (implemented)
 
@@ -1264,23 +1570,30 @@ asking**, using what the operating system says about the caller.
 - **How it was confirmed is recorded.** The approval keeps `confirmed: "os" | "dev"`. A release
   daemon honours only `os`; a record from before the field, or `dev`, is untrusted there, so the
   user is asked again.
-- **Residual risk.** The approvals file (`mod-approvals.json`) is the user's own data: a process
-  running as the same user can edit it directly and write `trusted` and `confirmed: "os"` itself,
-  without any prompt. The check protects the grant path, not the file. Follow-up before the
-  loader ships: re-confirm at load time (an OS prompt when a trusted mod is first loaded in a
-  session), or keep the record in OS-protected storage the user's other processes cannot write.
-  Also open: same-user input automation that clicks the prompt (a secure desktop or an
-  input-authenticity check), and a Windows job object (breakaway disallowed) or Linux
-  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above. The loader still waits on the
-  policy work under
-  [trusted main-context mods](#trusted-main-context-mods-trust-implemented-loader-not-built).
+- **Residual risk, and how the loader closes it.** The approvals file (`mod-approvals.json`) is
+  the user's own data: a process running as the same user can edit it directly and write
+  `trusted` and `confirmed: "os"` itself, without any prompt, and `mods.list` then reports the
+  mod as trusted. The grant check protects the grant path, not the file, so the loader does not
+  rely on the file: `mods.load_trusted` re-checks the record and the folder's hash at load and
+  raises the operating system's prompt again before the first load of each mod and content in a
+  run of the daemon ([the loader](#trusted-main-context-mods-implemented)). A forged record
+  therefore still needs the user's own confirmation, for that id and hash, before anything of
+  the mod runs in the window; this holds after a reinstall too, since every install, update,
+  uninstall or undo of the id forgets what the run remembered for it, and only a confirmed
+  install remembers again. What remains: the confirmation is remembered in the daemon's
+  memory for the rest of its run (while that install stands), so a mod confirmed once and then edited is caught by the hash
+  check, not by a new prompt; the prompt shows no details under polkit; same-user input
+  automation could click the prompt (a secure desktop or an input-authenticity check would
+  close that); and a Windows job object (breakaway disallowed) or Linux
+  `PR_SET_CHILD_SUBREAPER` for the detached-process gap above is still open.
 
 Contribution points: new panels, modules placeable inside any panel
 ([layout](07-desktop-ui.md#modules-inside-panels)), extensions to any panel's slots, panel wrappers and
 replacements ([panels](07-desktop-ui.md#panels)), status-bar items, message renderers (custom
-rendering per content type), command-palette commands, settings pages, themes (CSS tokens),
-and layout presets. Trusted mods may opt into running in the main webview context for
-performance, with a prominent warning at install time.
+rendering per content type), command-palette commands
+([implemented](#palette-commands-implemented)), settings pages, themes (CSS tokens), and layout
+presets. Trusted mods may opt into running in the main webview context for performance, with a
+prominent warning at install time ([implemented](#trusted-main-context-mods-implemented)).
 
 ## Telemetry API
 

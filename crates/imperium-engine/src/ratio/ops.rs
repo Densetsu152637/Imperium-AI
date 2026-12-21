@@ -1,8 +1,9 @@
 //! The engine operations a Ratio program makes (`Host::operate`), by family. Stage 1 answers every operation in Consul's prepared program: the main
 //! conversation (`context.main`, `context.append_turn`, `context.append_assistant`), the run
 //! (`eval.task`, `eval.label`, `eval.metric`, `eval.is_headless`), `tools.has`, `model.window`
-//! and `meta.setting`. Any other built-in is `Unsupported`, naming it. Tool calls are not
-//! operations: they reach `call_tool`, which answers `Unsupported` until stage 3.
+//! and `meta.setting`; stage 3 adds `tools.refuse`, `session.info`, `session.plan` and
+//! `context.pending`. Any other built-in is `Unsupported`, naming it. Tool calls are not
+//! operations: they reach `call_tool` (`gate.rs`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -54,6 +55,18 @@ pub struct RunRecord {
     pub metrics: Vec<(String, f64, BTreeMap<String, String>)>,
     /// `eval.label`: key and value (a later value for a key replaces the earlier one).
     pub labels: BTreeMap<String, String>,
+}
+
+/// A plan step's status by its name in Ratio's `StepStatus`.
+fn step_status(status: &imperium_protocol::session::StepStatus) -> &'static str {
+    use imperium_protocol::session::StepStatus;
+    match status {
+        StepStatus::Pending => "pending",
+        StepStatus::InProgress => "in_progress",
+        StepStatus::Done => "done",
+        StepStatus::Blocked => "blocked",
+        StepStatus::Skipped => "skipped",
+    }
 }
 
 /// The most metrics one turn records.
@@ -114,7 +127,8 @@ impl RatioHost {
                 let id = self.main_arg(op)?;
                 self.once_per_turn(op)?;
                 let turn = arg(op, "turn").ok_or_else(|| invalid("`turn` is missing"))?;
-                self.append_main("user", turn_text(turn), turn.scan());
+                let (text, _) = self.preamble.message(turn_text(turn));
+                self.append_main("user", text, turn.scan());
                 debug_assert_eq!(id, MAIN_CONVERSATION);
                 Ok(Value::unit())
             }
@@ -126,11 +140,10 @@ impl RatioHost {
                     .field("brief")
                     .and_then(|b| b.as_text().map(str::to_owned))
                     .unwrap_or_default();
-                self.append_main(
-                    "user",
-                    imperium_api::framing::ratio::frame_task(&brief),
-                    task.scan(),
-                );
+                let (text, _) = self
+                    .preamble
+                    .message(imperium_api::framing::ratio::frame_task(&brief));
+                self.append_main("user", text, task.scan());
                 Ok(Value::unit())
             }
             "context.append_assistant" => {
@@ -143,7 +156,8 @@ impl RatioHost {
                     .unwrap_or_default();
                 // A reply written by the program after a secret is labelled like any other.
                 let labels = value.map_or(Labels::NONE, Value::scan);
-                self.convs.append_reply(&owner, id, text, labels)?;
+                self.convs
+                    .append_reply(&owner, id, text, Vec::new(), labels)?;
                 self.note_labelled(id);
                 Ok(Value::unit())
             }
@@ -226,6 +240,22 @@ impl RatioHost {
             // A task's `raw` is a `Json` value, which a host cannot build through Ratio's public
             // API at the pin: the run's task is not given (Consul then takes its defaults).
             "eval.task" => Ok(Value::none()),
+            // Fixtures, scripted models and tools are the testing host's alone: no session acts on them.
+            "eval.fixture" | "eval.script_model" | "eval.script_tool" => Err(HostError::Invalid {
+                message: format!(
+                    "`{}` is for Ratio's testing host only; a session never scripts a model or a                      tool",
+                    op.builtin
+                ),
+            }),
+            "tools.refuse" => self.refuse(frame, op),
+            "session.info" => self.session_info(frame),
+            "session.plan" => Ok(self.session_plan()),
+            // What the next safe point would take. Ratio gives a host no way to build the
+            // `PendingKind` its records hold, so nothing is reported pending: steering that
+            // arrives while the model writes its last reply joins at the next turn's first
+            // safe point, never lost.
+            "context.pending" => Value::list(Vec::new())
+                .map_err(|fault| invalid(&format!("`context.pending`: {fault:?}"))),
             "eval.is_headless" => Ok(Value::bool(self.headless)),
             "eval.label" => {
                 let key = text_arg(op, "key").unwrap_or_default();
@@ -255,15 +285,21 @@ impl RatioHost {
                 }
                 Ok(Value::unit())
             }
-            // `call_tool` answers `Unsupported` until dispatch: the only tool had is the turn's
-            // change set, when the session has one and the frame's scope allows it.
+            // A tool the agent has (or the turn's change set, when the session has one) that
+            // the frame's scope, as Imperium recorded it, allows. A call to it may still be
+            // asked or refused.
             "tools.has" => {
                 let named = text_arg(op, "name").unwrap_or_default();
-                Ok(Value::bool(
-                    named == crate::turn_changes::TOOL
-                        && self.has_changes()
-                        && frame.scope.tools.allows(&named),
-                ))
+                let allowed = self
+                    .frames
+                    .scope_of(&frame.path)
+                    .is_some_and(|scope| scope.tools.allows(&named));
+                let had = if named == crate::turn_changes::TOOL {
+                    self.has_changes()
+                } else {
+                    self.dispatcher.is_some() && self.tool_specs.iter().any(|t| t.name == named)
+                };
+                Ok(Value::bool(allowed && had))
             }
             "model.window" => {
                 let named = arg(op, "model")
@@ -331,9 +367,112 @@ impl RatioHost {
         }
     }
 
+    /// `tools.refuse`: answers a pending call without running it. The model is shown
+    /// `Not run: <reason>`, the program a result whose outcome is `refused { reason }`.
+    fn refuse(&self, frame: &FrameCtx, op: &Operation) -> Result<Value, HostError> {
+        let id = self.conv_arg(op)?;
+        let call = ::ratio::host::tool_calls_in(&op.args)?
+            .pop()
+            .ok_or_else(|| invalid("`call` is missing"))?;
+        let reason = arg(op, "reason").cloned().unwrap_or_default();
+        let labels = reason.scan();
+        let reason = reason.as_text().unwrap_or_default().to_owned();
+        let text = format!("Not run: {reason}");
+        let owner = self.owner_of(frame, id);
+        if !self
+            .convs
+            .pending_calls(id)?
+            .iter()
+            .any(|p| *p.id == *call.id && *p.name == *call.name)
+        {
+            return Err(invalid(&format!(
+                "the call `{}` to `{}` is not pending on conversation {id}",
+                call.id, call.name
+            )));
+        }
+        self.convs
+            .answer_call(&owner, id, &call.id, text.clone(), labels)?;
+        self.note_labelled(id);
+        Ok(::ratio::host::ToolResult::refused(
+            &call,
+            &reason,
+            ::ratio::host::Labelled::new(text, labels),
+        )
+        .into_value())
+    }
+
+    /// `session.info`. Ratio gives a host no way to build an enum value, so `mode` is the
+    /// mode's name as text and `effort` is none; every other field is as the type says.
+    fn session_info(&self, frame: &FrameCtx) -> Result<Value, HostError> {
+        let info = &self.info;
+        let texts = |items: &[String]| {
+            Value::list(items.iter().map(|t| Value::text(t)).collect())
+                .map_err(|fault| invalid(&format!("`session.info`: {fault:?}")))
+        };
+        let mode = self
+            .frames
+            .scope_of(&frame.path)
+            .map_or(self.scope.mode, |s| s.mode);
+        Value::record(vec![
+            ("id", Value::text(&info.id)),
+            ("title", Value::text(&info.title)),
+            ("environment", Value::text(&info.environment)),
+            ("folders", texts(&info.folders)?),
+            ("model", Value::text(&info.model)),
+            ("effort", Value::none()),
+            ("mode", Value::text(mode.name())),
+            ("attended", Value::bool(self.scope.attended)),
+            ("package", Value::text(&self.entry_package)),
+            ("turn_index", Value::int(info.turn_index)),
+            ("max_steps", Value::int(i64::from(info.max_steps))),
+        ])
+        .map_err(|fault| invalid(&format!("`session.info`: {fault:?}")))
+    }
+
+    /// `session.plan`: the agent's latest plan, or none. A step's `status` is its name as text
+    /// (Ratio gives a host no way to build a `StepStatus`).
+    fn session_plan(&self) -> Value {
+        let Some(plan) = self.plan.as_ref().and_then(|p| super::lock(p).clone()) else {
+            return Value::none();
+        };
+        let texts = |items: &[String]| {
+            Value::list(items.iter().map(|t| Value::text(t)).collect()).unwrap_or_default()
+        };
+        let steps = plan
+            .steps
+            .iter()
+            .filter_map(|step| {
+                let mut fields = vec![
+                    ("title", Value::text(&step.title)),
+                    ("status", Value::text(step_status(&step.status))),
+                    ("depends_on", texts(&step.depends_on)),
+                    (
+                        "owner",
+                        step.owner.as_deref().map_or_else(Value::none, Value::text),
+                    ),
+                    (
+                        "acceptance",
+                        step.acceptance
+                            .as_deref()
+                            .map_or_else(Value::none, Value::text),
+                    ),
+                ];
+                fields.sort_by(|a, b| a.0.cmp(b.0));
+                Value::record(fields).ok()
+            })
+            .collect();
+        Value::record(vec![
+            ("goal", Value::text(&plan.goal)),
+            ("steps", Value::list(steps).unwrap_or_default()),
+            ("assumptions", texts(&plan.assumptions)),
+            ("open_questions", texts(&plan.open_questions)),
+        ])
+        .unwrap_or_default()
+    }
+
     /// The frame that writes to `id`: the main conversation is written by the entry, any
     /// other by the frame's owner (a block's nearest non-block ancestor).
-    fn owner_of(&self, frame: &FrameCtx, id: i64) -> String {
+    pub(super) fn owner_of(&self, frame: &FrameCtx, id: i64) -> String {
         if id == MAIN_CONVERSATION {
             String::new()
         } else {

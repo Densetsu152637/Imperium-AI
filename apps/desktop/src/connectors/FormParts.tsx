@@ -2,7 +2,7 @@
 
 import { ArrowLeft } from "lucide-react";
 import type { FormEvent, ReactNode } from "react";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Spinner } from "../components/LoadingState";
 import { ConnectorIcon } from "./connectorIcons";
 

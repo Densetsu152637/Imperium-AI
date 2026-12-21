@@ -9,6 +9,7 @@ import type { LocalDraft, TableDraft } from "./modelConfigDrafts.ts";
 /** What a setting changes, shown as a small tag beside its explanation. */
 export type Aspect = "availability" | "memory" | "speed" | "quality" | "routing" | "cost" | "naming" | "reliability";
 
+/** The lower-case name of each aspect, as shown in the settings table. */
 export const ASPECT_LABELS: Record<Aspect, string> = {
   availability: "availability",
   memory: "memory",
@@ -20,6 +21,7 @@ export const ASPECT_LABELS: Record<Aspect, string> = {
   reliability: "reliability",
 };
 
+/** One setting row: its key, label, group, the aspects it affects, and its help text. */
 export type SettingSpec<K extends string> = {
   key: K;
   label: string;
@@ -33,6 +35,7 @@ export type SettingSpec<K extends string> = {
   llamacppOnly?: boolean;
 };
 
+/** A titled table of settings. */
 export type SettingGroup = {
   id: string;
   title: string;
@@ -42,8 +45,10 @@ export type SettingGroup = {
 
 /** The settings that are not form fields: the on/off switch, which the daemon keeps apart. */
 export type LocalKey = keyof LocalDraft | "enabled";
+/** The keys of a table (cloud) model's settings: its form draft's fields. */
 export type TableKey = keyof TableDraft;
 
+/** The groups a local model's settings are drawn in, in order. */
 export const LOCAL_GROUPS: readonly SettingGroup[] = [
   { id: "identity", title: "Identity and availability" },
   { id: "memory", title: "Context and memory", note: "Bigger context and a fuller KV pool take more memory; the estimate above follows your changes." },
@@ -52,12 +57,14 @@ export const LOCAL_GROUPS: readonly SettingGroup[] = [
   { id: "advanced", title: "Advanced" },
 ];
 
+/** The groups a table model's settings are drawn in, in order. */
 export const TABLE_GROUPS: readonly SettingGroup[] = [
   { id: "identity", title: "Identity and availability" },
   { id: "routing", title: "Routing", note: "How routing and agents decide when to use this model." },
   { id: "cost", title: "Context and cost" },
 ];
 
+/** Every setting of a local model, grouped by `LOCAL_GROUPS`. */
 export const LOCAL_SETTINGS: readonly SettingSpec<LocalKey>[] = [
   {
     key: "enabled",
@@ -134,6 +141,14 @@ export const LOCAL_SETTINGS: readonly SettingSpec<LocalKey>[] = [
     llamacppOnly: true,
   },
   {
+    key: "cpu_moe_layers",
+    label: "Experts in RAM",
+    group: "memory",
+    affects: ["memory", "speed"],
+    help: "Mixture-of-experts models only: the layers whose expert tensors stay in system RAM (llama.cpp --n-cpu-moe) so every layer and the KV pool fit on the graphics card. Auto, the default, keeps the fewest there that fit and moves them as the KV pool grows or shrinks; Off keeps every expert on the GPU (layers move to the CPU instead when memory is short); a number fixes it. Experts in RAM are slower than on the GPU but much faster than whole layers on the CPU.",
+    llamacppOnly: true,
+  },
+  {
     key: "draft_model",
     label: "Draft model",
     group: "speed",
@@ -188,6 +203,7 @@ export const LOCAL_SETTINGS: readonly SettingSpec<LocalKey>[] = [
   },
 ];
 
+/** Every setting of a table model, grouped by `TABLE_GROUPS`. */
 export const TABLE_SETTINGS: readonly SettingSpec<TableKey>[] = [
   {
     key: "enabled",
@@ -275,12 +291,18 @@ export const ESTIMATE_ROWS = [
     help: "The memory that holds the conversations the model is working on, worked out for the pool at its largest: the max context (times the slots when several agents share the pool), or the fixed pool. A pool you leave empty starts smaller and grows only as agents need it, so this is the most it may reserve, not what it takes at first. Lowering the context, the pool, or the cache precision is the quickest way to cut memory.",
   },
   {
+    key: "experts",
+    label: "Experts in RAM",
+    help: "Mixture-of-experts models: the layers whose expert tensors the planner keeps in system RAM with these settings (Experts in RAM below), so the rest fits on the graphics card. Their memory is in the RAM figure above. Shown only for a model with experts.",
+  },
+  {
     key: "placement",
     label: "Where it runs",
     help: "How the model would load on this computer if nothing else were loaded: entirely on the graphics card, split with the CPU (slower), on the CPU only, or too large to load.",
   },
 ] as const;
 
+/** The key of one row of the memory estimate. */
 export type EstimateKey = (typeof ESTIMATE_ROWS)[number]["key"];
 
 /** The settings of a group, in table order; for a vLLM model the llama.cpp-only ones stay listed. */

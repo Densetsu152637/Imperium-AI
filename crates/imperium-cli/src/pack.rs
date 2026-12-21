@@ -80,26 +80,40 @@ pub fn add_source(name: String, url: String, revision: Option<String>) -> anyhow
     // A pack's name prefixes its references (`<name>:<path>`), so a source may not share the
     // name of a pack already listed in workflow.packs.
     let settings = imperium_config::load(&paths, None, std::env::vars())?.settings()?;
-    for root in &settings.workflow.packs {
-        let listed = imperium_workflow::Pack::load(root)
-            .map(|pack| pack.name)
-            .unwrap_or_else(|_| {
-                root.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-        if listed == name {
-            bail!(
-                "{} in workflow.packs is already called {name}; pick another source name",
-                root.display()
-            );
-        }
+    if let Some(root) = listed_pack_called(&settings.workflow.packs, &name) {
+        bail!(
+            "{} in workflow.packs is already called {name}; pick another source name",
+            root.display()
+        );
     }
     let mut sources = Sources::load(paths.config_dir())?;
     sources.add(&name, Source { url, revision })?;
     sources.save(paths.config_dir())?;
     println!("Added pack source {name}. Fetch it with: imperium pack check {name}");
     Ok(())
+}
+
+/// The entry of `workflow.packs` whose pack is already called `name`. A `builtin:` entry is the
+/// bundled pack, which is called by its own name, and the Imperium adapter pack beside it.
+fn listed_pack_called<'a>(packs: &'a [PathBuf], name: &str) -> Option<&'a PathBuf> {
+    packs.iter().find(|root| {
+        let listed = match imperium_policy::packs::builtin_pack_name(root) {
+            Some(bundled) => {
+                if name == imperium_workflow::pack::ADAPTER {
+                    return true;
+                }
+                bundled.to_string()
+            }
+            None => imperium_workflow::Pack::load(root)
+                .map(|pack| pack.name)
+                .unwrap_or_else(|_| {
+                    root.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                }),
+        };
+        listed == name
+    })
 }
 
 pub fn remove_source(name: String) -> anyhow::Result<()> {
@@ -193,7 +207,7 @@ fn check_one(store: &PackStore, name: &str, source: &Source) -> anyhow::Result<(
 /// The pinned version to compare with and, when there is none, what that means for the review.
 fn baseline(store: &PackStore, name: &str) -> (Option<PinnedSnapshot>, Option<String>) {
     let bundled = if store.pins().map(|pins| pins.is_empty()).unwrap_or(true) {
-        " With no folders in workflow.packs, the bundled Agent-Custom-Workflow snapshot also \
+        " With no folders in workflow.packs, the bundled Imperium Doctrine snapshot also \
          stops loading once this is the first pack pinned."
     } else {
         ""
@@ -440,4 +454,27 @@ fn git(args: &[&str], dir: Option<&Path>, hooks: &Path) -> anyhow::Result<String
         bail!("git {} failed: {}", args[0], stderr.trim());
     }
     Ok(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_cannot_take_the_name_of_the_bundled_pack() {
+        for entry in ["builtin:imperium-doctrine", "builtin:agent-custom-workflow"] {
+            let packs = [PathBuf::from(entry)];
+            assert_eq!(
+                listed_pack_called(&packs, "imperium-doctrine"),
+                Some(&packs[0]),
+                "{entry}"
+            );
+            assert_eq!(
+                listed_pack_called(&packs, "imperium-adapter"),
+                Some(&packs[0]),
+                "{entry}"
+            );
+            assert_eq!(listed_pack_called(&packs, "other"), None, "{entry}");
+        }
+    }
 }

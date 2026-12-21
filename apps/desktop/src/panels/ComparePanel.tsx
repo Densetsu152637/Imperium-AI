@@ -5,8 +5,6 @@
 
 import { ArrowLeft, Check } from "lucide-react";
 import { useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 
 import type { LocalModelRow, ModelRow } from "@imperium/protocol";
 
@@ -19,7 +17,7 @@ import {
   type BranchRun,
 } from "../sessions/branches";
 import { ModelName } from "../components/ModelName";
-import { Notice } from "../components/Notice";
+import { Markdown, Notice } from "@imperium/ui";
 import { formatCost, formatTokens, formatElapsed } from "@imperium/client";
 
 /** The models a comparison can use: enabled table rows, then local models found in the model folders. */
@@ -118,13 +116,18 @@ export function CompareForm({
   );
 }
 
-export type CompareColumn = BranchRun & { title: string };
+export type CompareColumn = BranchRun & {
+  title: string;
+  /** The branch has a worktree of its own, so its files can be merged back (`session.merge`). */
+  worktree?: boolean;
+};
 
 export function ComparePanel({
   message,
   columns,
   open,
   onKeep,
+  onKeepAndMerge,
   onOpen,
   onBack,
 }: {
@@ -135,6 +138,8 @@ export function ComparePanel({
   open: boolean;
   /** Keeps a branch and archives the others (`session.compare_pick`). */
   onKeep: (sessionId: string) => void;
+  /** Keeps a branch, then offers to merge its files into the session it was compared from (`session.merge`). */
+  onKeepAndMerge?: (sessionId: string) => void;
   /** Opens a branch as an ordinary session. */
   onOpen: (sessionId: string) => void;
   onBack: () => void;
@@ -182,7 +187,7 @@ export function ComparePanel({
                   {column.error ?? "The turn failed."}
                 </Notice>
               ) : column.text ? (
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{column.text}</ReactMarkdown>
+                <Markdown>{column.text}</Markdown>
               ) : (
                 <p className="muted">{column.state === "done" ? "No reply." : "Working…"}</p>
               )}
@@ -201,6 +206,17 @@ export function ComparePanel({
                   >
                     <Check aria-hidden="true" /> Keep this one
                   </button>
+                  {onKeepAndMerge && column.worktree && (
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={!open || column.state === "running" || column.state === "waiting"}
+                      onClick={() => onKeepAndMerge(column.sessionId)}
+                      title="Keep this branch, archive the others, and merge its files back"
+                    >
+                      Pick and merge
+                    </button>
+                  )}
                   <button type="button" className="ghost" onClick={() => onOpen(column.sessionId)}>
                     Open
                   </button>

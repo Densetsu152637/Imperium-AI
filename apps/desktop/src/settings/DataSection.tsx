@@ -36,7 +36,7 @@ export function DataSection({
           Reset
         </button>
       </Row>
-      <Row label="Reset layout" description="Reopen every panel and restore the default sizes.">
+      <Row label="Reset layout" description="Restore the default panels (Files starts closed) and sizes.">
         <button onClick={onResetLayout}>Reset</button>
       </Row>
     </>

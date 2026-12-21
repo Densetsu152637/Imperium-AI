@@ -8,10 +8,11 @@ import { useState } from "react";
 import type { EnvironmentRuntime, RuntimeTestResult } from "@imperium/protocol";
 
 import { Field } from "../components/Field";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Row } from "../components/SettingsRow";
 import { Switch } from "../components/Switch";
+import { WORKTREE_LABELS, remoteWorktreeNotice, worktreeOverridePlaceholder } from "../environments/environmentSections";
 
 type Kind = EnvironmentRuntime["kind"];
 
@@ -102,6 +103,7 @@ export function EnvironmentRuntimeFields({
   onProjectWorktrees,
   worktreeDir,
   onWorktreeDir,
+  inheritedWorktreePath,
   disabled,
   fixedLocal = false,
   testBlocked,
@@ -112,9 +114,11 @@ export function EnvironmentRuntimeFields({
   /** Whether sessions also get the git worktrees of the folders' repositories. */
   projectWorktrees: boolean;
   onProjectWorktrees: (on: boolean) => void;
-  /** This environment's own folder for its sessions' git worktrees; empty uses Settings → Sessions. */
+  /** This environment's override of where its sessions' git worktrees go; empty uses Settings → Worktrees. */
   worktreeDir: string;
   onWorktreeDir: (dir: string) => void;
+  /** Where worktrees go without the override (`worktrees.location`), for the placeholder; null while unknown. */
+  inheritedWorktreePath?: string | null;
   disabled?: boolean;
   /** The runtime cannot be chosen: it is this machine (the built-in Home environment). */
   fixedLocal?: boolean;
@@ -123,6 +127,7 @@ export function EnvironmentRuntimeFields({
   onTest: () => Promise<RuntimeTestResult>;
 }) {
   const [result, setResult] = useState<RuntimeTestResult | null>(null);
+  const remoteNotice = remoteWorktreeNotice(isRemote(draft), worktreeDir);
   const [testing, setTesting] = useState(false);
   const field = (key: keyof Omit<RuntimeDraft, "kind">, label: string, placeholder: string) => (
     <Field label={label}>
@@ -196,30 +201,25 @@ export function EnvironmentRuntimeFields({
         </button>
       </Row>
       {result && <Notice tone={result.ok ? "ok" : "danger"}>{result.message}</Notice>}
-      <Row
-        label="Project worktrees"
-        description="Sessions can also use the git worktrees of the folders' repositories (the ones git worktree list shows, including new ones), as they use the folders. Local folders only; a session started in its own worktree keeps to it."
-      >
+      <Row label={WORKTREE_LABELS.projectWorktrees} description={WORKTREE_LABELS.projectWorktreesHint}>
         <Switch
-          label="Project worktrees"
+          label={WORKTREE_LABELS.projectWorktrees}
           checked={projectWorktrees}
           disabled={disabled || isRemote(draft)}
           onChange={onProjectWorktrees}
         />
       </Row>
-      <Field
-        label="Worktrees folder"
-        hint="Where sessions of this environment started in a worktree put it, as <folder>/<repo>/<branch>, and where its writer subagents' worktrees go. Empty: the Worktree folder in Settings → Sessions. Applies to sessions started afterwards. Local folders only."
-      >
+      <Field label={WORKTREE_LABELS.override} hint={WORKTREE_LABELS.overrideHint}>
         <input
           type="text"
-          aria-label="Worktrees folder"
+          aria-label={WORKTREE_LABELS.override}
           value={worktreeDir}
-          placeholder="Use the Settings → Sessions folder"
-          disabled={disabled || isRemote(draft)}
+          placeholder={worktreeOverridePlaceholder(inheritedWorktreePath)}
+          disabled={disabled || (isRemote(draft) && !worktreeDir)}
           onChange={(event) => onWorktreeDir(event.target.value)}
         />
       </Field>
+      {remoteNotice && <Notice tone="warn">{remoteNotice}</Notice>}
     </>
   );
 }

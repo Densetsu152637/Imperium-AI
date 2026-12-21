@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Tests check-ratio-pin.sh on copies of this repository's pin files: the real ones pass, and a
 # `branch`, a `[patch]`, a Cargo tag other than the release, a lock from another commit and a
-# RATIO_REV that is not the release's commit each fail. Offline (RATIO_TAG_COMMIT stands for the
-# release's commit). Run by ci.yml's deny job, and runnable locally from the repository root.
+# RATIO_REV that is not the release's commit each fail. The tag cases run as `main` on a tree
+# converted to the release-tag form. The rev cases cover the experimental rule: a rev pin passes
+# only on `experimental`, and only when it is RATIO_REV. Offline (RATIO_TAG_COMMIT stands for the
+# release's commit, RATIO_EXPERIMENTAL_CONTAINS=1 for the experimental-branch reachability check). Run by ci.yml's deny job, and runnable locally from the repository root.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -14,18 +16,36 @@ trap 'rm -rf "$work"' EXIT
 rev="$(tr -d '[:space:]' <"$source_root/harnesses/RATIO_REV")"
 other="0000000000000000000000000000000000000001"
 
-# A tree with the files the check reads.
-fresh() {
+# Each run unsets GITHUB_BASE_REF and GITHUB_REF_NAME (the script falls back to them when RATIO_PIN_BRANCH is empty), so CI and a local run behave alike.
+# The branch the check runs for (RATIO_PIN_BRANCH); `fresh` trees are in the release-tag form.
+BR=main
+export RATIO_EXPERIMENTAL_CONTAINS=1
+# Use the locked crate version as the release tag in the synthetic tag fixture.
+tagname="$(awk -F '"' '$0 == "name = \"ratio-lang\"" { getline; print "v" $2; exit }' "$source_root/Cargo.lock")"
+
+# A tree with the files the check reads, in the rev form of the repository's pin.
+freshrev() {
   rm -rf "$work/t"
   mkdir -p "$work/t/harnesses/driver" "$work/t/crates/imperium-engine"
   cp "$source_root/Cargo.toml" "$source_root/Cargo.lock" "$work/t/"
   cp "$source_root/harnesses/RATIO_REV" "$work/t/harnesses/"
   cp "$source_root/harnesses/driver/Cargo.toml" "$work/t/harnesses/driver/"
   cp "$source_root/crates/imperium-engine/Cargo.toml" "$work/t/crates/imperium-engine/"
+  # If the checkout uses a tag, convert only Ratio entries to the rev form.
+  sed -i.bak -E "/^ratio-lang = /s/tag = \"v[0-9]+\.[0-9]+\.[0-9]+\"/rev = \"$rev\"/" "$work/t/crates/imperium-engine/Cargo.toml"
+  sed -i.bak -E "s|(git\+https://github\.com/Densetsu152637/Ratio)\?tag=v[0-9]+\.[0-9]+\.[0-9]+#|\1?rev=$rev#|" "$work/t/Cargo.lock"
+}
+
+# The same tree in the release-tag form: `tag = "$tagname"` and a lock from that tag.
+fresh() {
+  freshrev
+  sed -i.bak -E "s/rev = \"$rev\"/tag = \"$tagname\"/" "$work/t/crates/imperium-engine/Cargo.toml"
+  sed -i.bak "s/?rev=$rev#/?tag=$tagname#/" "$work/t/Cargo.lock"
+  BR=main
 }
 
 passes() {
-  if ! RATIO_TAG_COMMIT="${2:-$rev}" bash "$check" "$work/t" >/dev/null 2>"$work/err"; then
+  if ! env -u GITHUB_BASE_REF -u GITHUB_REF_NAME RATIO_PIN_BRANCH="$BR" RATIO_TAG_COMMIT="${2:-$rev}" bash "$check" "$work/t" >/dev/null 2>"$work/err"; then
     echo "FAIL: $1 should pass:" >&2
     cat "$work/err" >&2
     exit 1
@@ -34,7 +54,7 @@ passes() {
 }
 
 fails() {
-  if RATIO_TAG_COMMIT="${2:-$rev}" bash "$check" "$work/t" >/dev/null 2>"$work/err"; then
+  if env -u GITHUB_BASE_REF -u GITHUB_REF_NAME RATIO_PIN_BRANCH="$BR" RATIO_TAG_COMMIT="${2:-$rev}" bash "$check" "$work/t" >/dev/null 2>"$work/err"; then
     echo "FAIL: $1 should fail" >&2
     exit 1
   fi
@@ -43,8 +63,35 @@ fails() {
 
 engine="$work/t/crates/imperium-engine/Cargo.toml"
 
+freshrev
+BR=experimental
+passes "the repository's own rev pin on experimental"
+BR=main
+fails "the repository's own rev pin on main"
+BR=feature
+fails "a rev pin for another base"
+BR=
+fails "a rev pin with no branch known"
+BR=experimental
+sed -i.bak -E "s/rev = \"$rev\"/rev = \"$other\"/" "$engine"
+fails "a manifest rev that is not RATIO_REV, on experimental"
+freshrev
+BR=experimental
+sed -i.bak -E '0,/^ratio-lang = /s/rev = "([^"]+)"/tag = "'"$tagname"'", rev = "\1"/' "$engine"
+fails "a tag beside the rev on experimental"
+freshrev
+BR=experimental
+sed -i.bak -E '0,/^ratio-lang = /s/rev = "[^"]+"/branch = "experimental"/' "$engine"
+fails "a branch on experimental"
+freshrev
+BR=experimental
+sed -i.bak "s/#$rev/#$other/" "$work/t/Cargo.lock"
+fails "a rev pin whose lock is from another commit"
 fresh
-passes "the repository's own pin"
+passes "the repository's pin in the release-tag form on main"
+BR=experimental
+passes "the release-tag form on experimental"
+BR=main
 
 fresh
 sed -i.bak -E '0,/^ratio-lang = /s/tag = "[^"]+"/branch = "main"/' "$engine"
@@ -92,7 +139,7 @@ manifest() {
   mkdir -p "$(dirname "$extra")"
   printf '[package]\nname = "extra"\n\n%s\n' "$1" >"$extra"
 }
-good="git = \"https://github.com/Densetsu152637/Ratio\", tag = \"$(sed -nE '0,/^ratio-lang = /s/.*tag = "([^"]+)".*/\1/p' "$source_root/crates/imperium-engine/Cargo.toml")\""
+good="git = \"https://github.com/Densetsu152637/Ratio\", tag = \"$tagname\""
 
 fresh
 manifest "[dependencies]
@@ -141,11 +188,7 @@ printf '\n[ patch."https://github.com/Densetsu152637/Ratio" ]\nratio-eval = { pa
 fails "a [ patch ] header with spaces"
 
 fresh
-awk -v rev="$rev" '
-  /^name = "ratio-syntax"$/ { print; skip = 1; next }
-  skip && /^source = / { skip = 0; next }
-  { print }
-' "$source_root/Cargo.lock" >"$work/t/Cargo.lock"
+sed -i.bak '/^name = "ratio-syntax"$/,+2 { /^source = /d; }' "$work/t/Cargo.lock"
 fails "a Ratio crate in the lock with no source"
 
 fresh

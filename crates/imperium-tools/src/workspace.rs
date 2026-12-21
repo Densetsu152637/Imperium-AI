@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::caps::CapScope;
 use crate::processes::Processes;
@@ -119,6 +119,9 @@ pub(crate) struct RemoteFolders {
     pub target: Remote,
     pub folders: Vec<String>,
     pub runner: Arc<dyn Runner>,
+    /// What the runtime has installed (`rg`, `git`, ...), found by the first search or
+    /// background command and shared by every copy of the workspace.
+    pub probed: Arc<Mutex<Option<crate::remote_files::Tools>>>,
 }
 
 impl PartialEq for RemoteFolders {
@@ -191,6 +194,7 @@ impl Workspace {
                 target,
                 folders: checked,
                 runner,
+                probed: Arc::default(),
             }),
             permissions: Permissions::default(),
             worktrees: None,
@@ -478,6 +482,11 @@ impl Workspace {
             ..self.clone()
         };
         moved = moved.with_folders(rest)?;
+        // Rules and the read-only command set resolve in the new working directory.
+        moved.permissions = moved
+            .permissions
+            .clone()
+            .with_working_dir(&moved.root_display(), moved.remote.is_none());
         Ok(moved)
     }
 
@@ -492,6 +501,11 @@ impl Workspace {
             {
                 moved.path_map.push((tree, parent));
             }
+        }
+        // Rules see the worktree as the delegator's folder; commands still run in the worktree.
+        if let Ok(root) = moved.root.canonicalize() {
+            let seen = plain(&moved.parent_equivalent(&root));
+            moved.permissions = moved.permissions.clone().with_rules_dir(&seen);
         }
         Ok(moved)
     }
@@ -552,6 +566,7 @@ impl Workspace {
             cap_scope: CapScope {
                 session,
                 environment,
+                server: None,
             },
             ..self
         }
@@ -603,8 +618,14 @@ impl Workspace {
         self.read_only
     }
 
-    /// The same workspace with calls checked against `permissions`.
+    /// The same workspace with calls checked against `permissions`, resolved in this workspace's
+    /// first folder unless they name a working directory of their own.
     pub fn with_permissions(self, permissions: Permissions) -> Self {
+        let permissions = if permissions.has_working_dir() {
+            permissions
+        } else {
+            permissions.with_working_dir(&self.root_display(), self.remote.is_none())
+        };
         Workspace {
             permissions,
             ..self

@@ -1170,3 +1170,170 @@ pub(super) async fn a_server_refuses_every_terminal() {
     assert_eq!(code(&outcome), Some(FORBIDDEN), "{outcome:?}");
     assert!(fixture.state.terminals().ids().is_empty());
 }
+
+/// Installs cap units for terminals in this process (a daemon's `limits` state), with or
+/// without the units themselves; the guard puts the process back as it was.
+struct Caps;
+
+impl Caps {
+    fn install(
+        fixture: &Fixture,
+        units: bool,
+    ) -> (Self, Option<Arc<imperium_core::limits::LimitsState>>) {
+        let paths = imperium_config::Paths::under(fixture.home());
+        // The host's own mechanism without a cgroup: `bootstrap` would look for (and may move
+        // this process into) a delegated subtree, which a runner may not allow, leaving no units.
+        let outcome = imperium_limits::delegation::Outcome {
+            mechanism: if cfg!(windows) {
+                imperium_limits::Mechanism::Job
+            } else if cfg!(target_os = "linux") {
+                imperium_limits::Mechanism::RlimitPoll
+            } else {
+                imperium_limits::Mechanism::Poll
+            },
+            root: None,
+            via: None,
+            reasons: Vec::new(),
+        };
+        let state = if units {
+            imperium_core::limits::LimitsState::start(&paths, outcome)
+        } else {
+            imperium_core::limits::LimitsState::start_without_units(&paths, outcome)
+        };
+        imperium_core::limits::set_state_for_tests(state.clone());
+        (Self, state)
+    }
+}
+
+impl Drop for Caps {
+    fn drop(&mut self) {
+        imperium_core::limits::set_state_for_tests(None);
+    }
+}
+
+/// L13 (stage 7): a terminal opened through a gate that is not the desktop's runs under the
+/// `command` caps from the start, is listed as a capped unit of its session, and one reached
+/// only by typing is capped at the first input; a terminal of the desktop gate stays uncapped.
+pub(super) async fn a_terminal_reached_outside_the_gate_gets_command_caps() {
+    let fixture = fixture(&known_shell());
+    let (_caps, state) = Caps::install(&fixture, true);
+    let state = state.expect("the daemon's caps");
+    let limits = state.terminal_unit("x").expect("units").limits;
+    let session = fixture.session();
+    // The desktop's own connection: uncapped (S2).
+    let mut desktop = connect(
+        Connection::new(Arc::clone(&fixture.state)).as_desktop_app_for_tests(),
+        "desktop",
+    )
+    .await;
+    let gated = open(&mut desktop, &fixture.state, &session).await;
+    let gated_unit = fixture
+        .state
+        .terminals()
+        .get(&gated)
+        .unwrap()
+        .pty()
+        .unit()
+        .expect("a unit");
+    assert!(!gated_unit.is_capped());
+    assert!(limits.adopted_capped(&session).is_empty());
+    // Opened outside the gate: capped at once, and counted for its session.
+    let mut outside = admitted(&fixture.state).await;
+    let capped = open(&mut outside, &fixture.state, &session).await;
+    let capped_unit = fixture
+        .state
+        .terminals()
+        .get(&capped)
+        .unwrap()
+        .pty()
+        .unit()
+        .expect("a unit");
+    assert!(capped_unit.is_capped());
+    assert_eq!(limits.adopted_capped(&session).len(), 1);
+    // Typing into the desktop's terminal from outside the gate caps it too, and it stays capped.
+    ok(
+        &mut outside,
+        "terminal.attach",
+        json!({"terminal_id": gated}),
+    )
+    .await;
+    ok(
+        &mut outside,
+        "terminal.input",
+        json!({"terminal_id": gated, "data": input("echo hi")}),
+    )
+    .await;
+    assert!(gated_unit.is_capped());
+    assert_eq!(limits.adopted_capped(&session).len(), 2);
+    fixture.state.stop_terminals(BOUND).await;
+}
+
+/// L13, fail closed: in `enforce` mode a terminal that cannot be capped (no unit) is refused at
+/// open, and input from outside the gate to an uncapped one is refused and not written.
+pub(super) async fn a_terminal_that_cannot_be_capped_is_refused_outside_the_gate() {
+    let fixture = fixture(&known_shell());
+    let (_caps, _state) = Caps::install(&fixture, false);
+    let session = fixture.session();
+    let mut outside = admitted(&fixture.state).await;
+    let refused = call(
+        &mut outside,
+        "terminal.open",
+        json!({"session_id": session, "cols": 80, "rows": 24}),
+    )
+    .await;
+    assert!(code(&refused).is_some(), "{refused:?}");
+    assert!(fixture.state.terminals().list(&session).is_empty());
+    // A desktop terminal (no unit either: the daemon has none) is typed into from outside.
+    let mut desktop = connect(
+        Connection::new(Arc::clone(&fixture.state)).as_desktop_app_for_tests(),
+        "desktop",
+    )
+    .await;
+    let id = open(&mut desktop, &fixture.state, &session).await;
+    ok(&mut outside, "terminal.attach", json!({"terminal_id": id})).await;
+    let refused = call(
+        &mut outside,
+        "terminal.input",
+        json!({"terminal_id": id, "data": input("echo hi")}),
+    )
+    .await;
+    assert!(code(&refused).is_some(), "{refused:?}");
+    fixture.state.stop_terminals(BOUND).await;
+}
+
+/// L13, fail closed: the settings say `enforce` but the daemon has no cap state at all (its
+/// bootstrap failed): a terminal reached from outside the gate is refused the same way.
+pub(super) async fn enforce_with_no_cap_state_refuses_a_terminal_outside_the_gate() {
+    let fixture = fixture(&format!(
+        "{}[limits]
+mode = \"enforce\"
+",
+        known_shell()
+    ));
+    imperium_core::limits::set_state_for_tests(None);
+    let session = fixture.session();
+    let mut outside = admitted(&fixture.state).await;
+    let refused = call(
+        &mut outside,
+        "terminal.open",
+        json!({"session_id": session, "cols": 80, "rows": 24}),
+    )
+    .await;
+    assert!(code(&refused).is_some(), "{refused:?}");
+    assert!(fixture.state.terminals().list(&session).is_empty());
+    let mut desktop = connect(
+        Connection::new(Arc::clone(&fixture.state)).as_desktop_app_for_tests(),
+        "desktop",
+    )
+    .await;
+    let id = open(&mut desktop, &fixture.state, &session).await;
+    ok(&mut outside, "terminal.attach", json!({"terminal_id": id})).await;
+    let refused = call(
+        &mut outside,
+        "terminal.input",
+        json!({"terminal_id": id, "data": input("echo hi")}),
+    )
+    .await;
+    assert!(code(&refused).is_some(), "{refused:?}");
+    fixture.state.stop_terminals(BOUND).await;
+}

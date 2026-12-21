@@ -15,7 +15,7 @@ import type { ApiSetParams, ApiStatus, ApiTokenResult } from "@imperium/protocol
 import type { DaemonClient } from "@imperium/client";
 import { userCaller } from "../daemon/userCall";
 import { LoadingState } from "./LoadingState";
-import { Notice } from "./Notice";
+import { Notice, useConfirm } from "@imperium/ui";
 import { Row, RowNote } from "./SettingsRow";
 import { Switch } from "./Switch";
 
@@ -39,6 +39,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
   const [copied, setCopied] = useState<string | null>(null);
   const [port, setPort] = useState("");
   const [bind, setBind] = useState("");
+  const [confirmDialog, confirm] = useConfirm();
 
   const adopt = useCallback((next: ApiStatus) => {
     setStatus(next);
@@ -147,11 +148,14 @@ export function ApiSection({ client }: { client: DaemonClient }) {
             <button
               type="button"
               disabled={busy}
-              onClick={() => {
-                if (window.confirm("Rotate the API token? Tools using the old one stop working until you update them.")) {
-                  void fetchToken(true);
-                }
-              }}
+              onClick={() =>
+                void confirm({
+                  title: "Rotate the API token?",
+                  body: "Tools using the old token stop working until you give them the new one.",
+                  confirmLabel: "Rotate token",
+                  tone: "danger",
+                }).then((yes) => (yes ? fetchToken(true) : undefined))
+              }
             >
               Rotate
             </button>
@@ -256,6 +260,7 @@ export function ApiSection({ client }: { client: DaemonClient }) {
           {error}
         </Notice>
       )}
+      {confirmDialog}
     </>
   );
 }

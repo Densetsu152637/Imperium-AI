@@ -1,0 +1,75 @@
+// The panels on the right by default: the open session's agents, review, preview, browser and
+// files, and the daemon's models, telemetry, resources, usage and worktrees.
+
+import { filesMenu } from "../../files/menu.ts";
+import type { PanelSpec } from "../../layout/Columns";
+import { localEnabled } from "../../models/localModels";
+import { AgentsPanel } from "../../panels/AgentsPanel";
+import { ApprovalsPanel } from "../../panels/ApprovalsPanel";
+import { BrowserPanel } from "../../panels/BrowserPanel";
+import { FilesPanel } from "../../panels/FilesPanel";
+import { ModelsPanel } from "../../panels/ModelsPanel";
+import { PreviewPanel } from "../../panels/PreviewPanel";
+import { ResourcesPanel } from "../../panels/ResourcesPanel";
+import { ReviewPanel } from "../../panels/ReviewPanel";
+import { TelemetryPanel } from "../../panels/TelemetryPanel";
+import { UsagePanel } from "../../panels/UsagePanel";
+import { WorktreesPanel } from "../../panels/WorktreesPanel";
+import type { PanelCtx } from "./context";
+
+/** The approvals waiting for the user's answer. */
+export const approvalsPanel = ({ state, workspace }: PanelCtx): PanelSpec => ({
+  id: "approvals",
+  title: `Approvals (${state.data.approvals.length})`,
+  body: <ApprovalsPanel approvals={state.data.approvals} onRespond={workspace.respondToApproval} />,
+});
+
+/** The open session's subagents. */
+const agentsPanel = ({ state, actions }: PanelCtx): PanelSpec => {
+  const { client } = state;
+  const { session, selected, openAgent, viewedTask } = state.store;
+  const { showAgent, resumeAgent, cancelAgent, keepAgent } = actions;
+  return {
+    id: "agents",
+    title: "Agents",
+    body: (
+      <AgentsPanel
+        session={session}
+        openAgent={viewedTask ? openAgent : null}
+        onOpen={selected ? (agentId) => showAgent(agentId === openAgent ? null : agentId) : undefined}
+        onResume={client && selected ? resumeAgent : undefined}
+        onCancel={client && selected ? cancelAgent : undefined}
+        onRetire={client && selected ? (agentId) => keepAgent(agentId, null) : undefined}
+      />
+    ),
+  };
+};
+
+/** The panels about models and the machine. */
+const daemonPanels = ({ state, actions }: PanelCtx): PanelSpec[] => {
+  const { client, envs, overlays } = state;
+  const { modelTable, localModels } = state.data;
+  const { setModelDialog, setCloudPicker } = overlays;
+  return [
+    { id: "models", title: "Models", body: <ModelsPanel table={modelTable} localOn={localEnabled(localModels)} onConfigure={() => setModelDialog({ tab: "table" })} onAddCloudModel={client ? () => setCloudPicker(true) : undefined} /> },
+    { id: "telemetry", title: "Telemetry", body: <TelemetryPanel sessions={state.store.allSessions} models={modelTable?.models ?? []} /> },
+    { id: "resources", title: "Resources", body: <ResourcesPanel client={client} /> },
+    { id: "usage", title: "Usage", body: <UsagePanel client={client} /> },
+    { id: "worktrees", title: "Worktrees", body: <WorktreesPanel client={client} environmentId={envs.envView ? envs.envId : null} onOpen={actions.openWorktree} /> },
+  ];
+};
+
+/** The right-hand panels, without the mods' own. */
+export const sidePanels = (ctx: PanelCtx): PanelSpec[] => {
+  const { client } = ctx.state;
+  const { session } = ctx.state.store;
+  const { files } = ctx;
+  return [
+    agentsPanel(ctx),
+    { id: "review", title: "Review", body: <ReviewPanel session={session} client={client} onOpenSession={ctx.actions.selectSession} /> },
+    ...daemonPanels(ctx),
+    { id: "preview", title: "Preview", body: <PreviewPanel session={session} /> },
+    { id: "browser", title: "Browser", body: <BrowserPanel session={session} client={client} /> },
+    { id: "files", title: "Files", body: <FilesPanel model={files} client={client} onNewSession={ctx.actions.newSessionView} />, menu: filesMenu(files) },
+  ];
+};

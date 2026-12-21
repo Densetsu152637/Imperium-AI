@@ -191,6 +191,7 @@ fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
         instructions: None,
         personality: None,
         max_steps: 8,
+        loop_guard: Default::default(),
         auto_compact: false,
         auto_compact_at: None,
         attended: true,
@@ -314,12 +315,14 @@ async fn messages_sent_during_a_turn_wait_and_run_in_order() {
                 text: "first".into(),
                 steer: false,
                 attachments: Vec::new(),
+                user_typed: false,
             },
             QueuedMessage {
                 id: second.clone(),
                 text: "second, edited".into(),
                 steer: false,
                 attachments: Vec::new(),
+                user_typed: false,
             },
         ]
     );

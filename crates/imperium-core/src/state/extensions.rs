@@ -36,6 +36,90 @@ pub(crate) fn plugin_switch(
     Switch { on, decided_by }
 }
 
+/// `index` with its packs' skills served through the extension skill loader: each pack's
+/// `skills/` folder is registered as a skill source (origin `pack:<name>`, namespaced by the
+/// pack's prefix), and `skill:` references, and stubs that moved to a skill, are served from it.
+/// These skills are not added to the session's skill index: they are reached only through
+/// `context_load`, which keeps what is for the root agent only from every other role. Also logs
+/// the packs' load warnings (a Doctrine-shaped pack that yields no triggers) for the daemon.
+pub(super) fn with_pack_skills(
+    index: Arc<ContextIndex>,
+    notices: &mut Vec<String>,
+) -> Arc<ContextIndex> {
+    for pack in index.packs() {
+        for warning in &pack.warnings {
+            tracing::warn!("{warning}");
+        }
+    }
+    let sources: Vec<imperium_extensions::SkillSource> = index
+        .packs()
+        .iter()
+        .filter(|pack| !pack.skills.is_empty())
+        .map(|pack| {
+            imperium_extensions::SkillSource::pack(
+                pack.root.join("skills"),
+                &pack.name,
+                &pack.root,
+                pack.skills_prefix.as_deref(),
+            )
+        })
+        .collect();
+    if sources.is_empty() {
+        return index;
+    }
+    let (skills, problems) = imperium_extensions::skills::discover_sources(&sources, &[], &[]);
+    notices.extend(problems);
+    let loader: imperium_workflow::SkillLoader = Arc::new(
+        move |name: &str, file: Option<&str>| -> Result<String, String> {
+            let skill = imperium_extensions::skills::find(&skills, name)?;
+            imperium_extensions::skills::load(skill, file)
+        },
+    );
+    Arc::new(ContextIndex::clone(&index).with_skills(loader))
+}
+
+/// Adds the agents of `index`'s packs (each pack's `agents/`, namespaced by its prefix: the
+/// pack's `doctrine:critic`, with the bare name `critic` while no other agent has it) to
+/// `extensions`. An agent file's `skills` are loaded through the pack's own skill loader as the
+/// `leaf` role would be served them, so what is for the root agent only is refused and the agent
+/// is told so.
+pub(super) fn with_pack_agents(
+    extensions: &mut imperium_extensions::Extensions,
+    index: &ContextIndex,
+) {
+    let folders: Vec<imperium_extensions::AgentFolder> = index
+        .packs()
+        .iter()
+        .map(|pack| {
+            imperium_extensions::AgentFolder::pack(
+                pack.root.join("agents"),
+                &pack.name,
+                pack.skills_prefix.as_deref(),
+            )
+        })
+        .collect();
+    if folders.is_empty() {
+        return;
+    }
+    let load = |name: &str| -> Result<String, String> {
+        let mut last = format!("no skill named {name:?}");
+        let given = format!("skill:{name}");
+        if let Ok(text) = index.load_as("leaf", &given) {
+            return Ok(text);
+        }
+        for pack in index.packs() {
+            for candidate in [name.to_string(), pack.skill_full_name(name)] {
+                match index.load_as("leaf", &format!("skill:{candidate}")) {
+                    Ok(text) => return Ok(text),
+                    Err(error) => last = error.to_string(),
+                }
+            }
+        }
+        Err(last)
+    };
+    extensions.add_pack_agents(&folders, &load);
+}
+
 impl DaemonState {
     /// What the user's own list, a trusted repository's file and the environment's lists say
     /// about plugins: `(user, repository, environment)`. `merged` is the session's
@@ -102,7 +186,7 @@ impl DaemonState {
         }
         let resolved = packs::resolve(&self.pack_inputs(&settings.workflow), project_dir);
         notices.extend(resolved.notices);
-        resolved.index
+        resolved.index.map(|index| with_pack_skills(index, notices))
     }
 
     /// Where personalities are looked up: `<config>/personalities/`, the workflow folders,
@@ -121,7 +205,7 @@ impl DaemonState {
             default_pack: workflow.default_pack,
             data_dir: self.paths.data_dir(),
             config_dir: self.paths.config_dir(),
-            bundled: bundled_pack(),
+            bundled: bundled_packs(),
         }
     }
 

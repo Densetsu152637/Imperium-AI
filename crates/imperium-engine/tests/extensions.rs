@@ -128,6 +128,7 @@ async fn skills_commands_and_hooks_shape_a_turn() {
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
@@ -144,7 +145,8 @@ async fn skills_commands_and_hooks_shape_a_turn() {
     })
     .unwrap();
     let mut events = session.subscribe();
-    session.send("/greet Ada".into()).unwrap();
+    // The user typed it, so the command file expands it.
+    session.send_typed("/greet Ada".into()).unwrap();
     let mut started = None;
     let mut finished = Vec::new();
     loop {
@@ -292,6 +294,7 @@ async fn lifecycle_events_reach_http_hooks_with_their_payloads() {
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,
@@ -463,6 +466,7 @@ async fn hooked_turn(event: &str, answer: Value) -> Rewrite {
         instructions: None,
         personality: None,
         max_steps: 5,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

@@ -1,3 +1,6 @@
+method agent_files.delete
+method agent_files.list
+method agent_files.save
 method api.get
 method api.set
 method api.token
@@ -6,6 +9,8 @@ method approvals.respond
 method budgets.get
 method budgets.set
 method budgets.usage
+method cloud.add_model
+method cloud.catalogue
 method cloud.open_top_up
 method cloud.set_limits
 method cloud.sign_in_poll
@@ -27,12 +32,21 @@ method environments.create
 method environments.delete
 method environments.list
 method environments.remove_folder
+method environments.request_folder
+method environments.request_memory
 method environments.test_runtime
 method environments.update
 method events.subscribe
 method events.unsubscribe
+method files.baseline
+method files.list
+method files.locate
 method files.read
 method files.roots
+method files.stat
+method harnesses.check
+method harnesses.list
+method harnesses.source
 method initiative.dismiss
 method initiative.get
 method initiative.review
@@ -55,9 +69,13 @@ method models.config
 method models.download
 method models.download_cancel
 method models.downloads
+method models.hf_card
 method models.hf_files
+method models.hf_search
 method models.list
 method models.local
+method models.recommend
+method models.remove
 method models.remove_folder
 method models.rescan
 method models.set_config
@@ -67,6 +85,7 @@ method models.use
 method mods.inspect
 method mods.install
 method mods.list
+method mods.load_trusted
 method permissions.add_rule
 method permissions.get
 method permissions.set
@@ -135,6 +154,7 @@ method session.export
 method session.files
 method session.init
 method session.list
+method session.merge
 method session.prompt_preview
 method session.queue
 method session.respond
@@ -146,6 +166,7 @@ method session.rewind
 method session.run_tool
 method session.search
 method session.send
+method session.skills
 method session.subscribe
 method session.suggestion_respond
 method session.tool_result
@@ -168,6 +189,11 @@ method voice.transcribe
 method workspaces.move
 method workspaces.open
 method workspaces.where
+method worktrees.list
+method worktrees.location
+method worktrees.merge
+method worktrees.remove
+method worktrees.sync
 notification approval.requested
 notification autofix.event
 notification budgets.alert

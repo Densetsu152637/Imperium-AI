@@ -5,4 +5,17 @@ export type PhonePairResult = { pairing: PairingCode,
 /**
  * Where the phone app is served, when the phone listener is on.
  */
-url: string | null, };
+url: string | null, 
+/**
+ * The SHA-256 fingerprint of the listener's certificate (uppercase hex pairs joined by
+ * colons), when it serves TLS. The user compares it with the browser's certificate details
+ * before accepting the warning.
+ */
+fingerprint?: string, 
+/**
+ * The SHA-256 of the certificate's SubjectPublicKeyInfo (lowercase hex, no separators),
+ * when it serves TLS: what a phone pins. It stays the same when the certificate is made
+ * again (on expiry, for new names, or when its file is damaged) and changes only with
+ * `new_certificate` or when the key file can no longer be read.
+ */
+spki_sha256?: string, };

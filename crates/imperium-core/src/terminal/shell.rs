@@ -71,9 +71,8 @@ impl ShellSources {
         }
         #[cfg(windows)]
         {
-            use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_Windows};
-            sources.program_files = dirs_sys::known_folder(FOLDERID_ProgramFiles);
-            sources.windows_dir = dirs_sys::known_folder(FOLDERID_Windows);
+            sources.program_files = imperium_pty::known_folder::program_files_dir();
+            sources.windows_dir = imperium_pty::known_folder::windows_dir();
             sources.app_paths_pwsh = app_paths_pwsh();
         }
         sources

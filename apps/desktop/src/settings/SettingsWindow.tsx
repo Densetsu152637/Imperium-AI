@@ -10,10 +10,9 @@ import type { ConfigDescribeResult, ConfigEntry, ConfigSetResult, ModListResult 
 import { ApiSection } from "../components/ApiSection";
 import { BenchmarkSection } from "../components/BenchmarkSection";
 import { BudgetsSection } from "../components/BudgetsEditor";
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Notice } from "@imperium/ui";
 import { LoadingState } from "../components/LoadingState";
 import { Menu } from "../components/Menu";
-import { Notice } from "../components/Notice";
 import { matches, DialogNavGroup, DialogNavItem, Dialog } from "../components/Dialog";
 import { Row } from "../components/SettingsRow";
 import { ShortcutsSection } from "../components/ShortcutsSection";
@@ -27,9 +26,11 @@ import { shortcutHolding } from "./shortcuts";
 import { type Updates, UpdateSettings } from "../shared/UpdateControl";
 import { LayoutRows, type LayoutControls } from "./LayoutRows";
 import { FIELDS, type Field } from "./fields";
-import { CONFIG_SECTIONS, APP_SECTIONS, PERMISSIONS_SECTION, BUDGETS_SECTION, API_SECTION, AGENT_CHANGES_SECTION, TAIL_SECTIONS, SECTION_ICONS, type Section } from "./sections";
+import { CONFIG_SECTIONS, APP_SECTIONS, PERMISSIONS_SECTION, BUDGETS_SECTION, API_SECTION, AGENT_CHANGES_SECTION, TAIL_SECTIONS, SECTION_ICONS, OWN_CONTROL_PANES, paneEntries, paneOf, searchEntries, type Section } from "./sections";
+import { WorktreeLocationNotice } from "./WorktreeLocationNotice";
 import { FieldRow } from "./FieldRow";
 import { WorkspacesRootRow } from "./WorkspacesRootRow";
+import { DefaultProfileRow } from "./DefaultProfileRow";
 import { PersonalityRow } from "./PersonalityRow";
 import { ConfigRow } from "./ConfigRow";
 import { userOnlySetting } from "./userOnlySettings";
@@ -65,6 +66,8 @@ type Props = {
   onStartTour: () => void;
   /** The model folders changed: refresh the model lists. */
   onModelsChanged?: () => void;
+  /** The install dialog installed a mod: list the mods again. */
+  onModsChanged?: () => void;
   onResetLayout: () => void;
   onClose: () => void;
   /** A section to show, as asked for (by the command palette); each new request switches to it. */
@@ -108,9 +111,9 @@ export function SettingsWindow(props: Props) {
   };
 
   const configSections: Section[] = useMemo(() => {
-    const present = new Set((config?.entries ?? []).map((entry) => entry.section));
+    const present = new Set((config?.entries ?? []).map(paneOf));
     return Object.entries(CONFIG_SECTIONS)
-      .filter(([id]) => present.has(id) || !config)
+      .filter(([id]) => present.has(`config:${id}`) || !config)
       .map(([id, label]) => ({ id: `config:${id}`, label, group: "Agent and daemon" }));
   }, [config]);
   const sections = [...APP_SECTIONS, ...configSections, PERMISSIONS_SECTION, BUDGETS_SECTION, API_SECTION, AGENT_CHANGES_SECTION, ...TAIL_SECTIONS];
@@ -133,8 +136,7 @@ export function SettingsWindow(props: Props) {
     if (!client) return;
     setConfigError(null);
     try {
-      // The phone listener, API, terminal and runtime settings and the trusted projects are the
-      // user's own to change: the daemon
+      // Every setting but the few an agent may set is the user's own to change: the daemon
       // answers them only on the app's own connection (`runtime_user_call`), not the webview's.
       const result = userOnlySetting(key)
         ? await userCaller.call<ConfigSetResult>("config.set", { key, value })
@@ -165,6 +167,8 @@ export function SettingsWindow(props: Props) {
     entries.map((entry) =>
       entry.key === "policy.personality" && client ? (
         <PersonalityRow key={entry.key} entry={entry} client={client} onSet={setConfigValue} />
+      ) : entry.key === "harness.select" && client ? (
+        <DefaultProfileRow key={entry.key} entry={entry} client={client} onSet={setConfigValue} />
       ) : entry.key === "workspaces.root" && client ? (
         <WorkspacesRootRow key={entry.key} entry={entry} client={client} onSet={setConfigValue} />
       ) : (
@@ -172,12 +176,13 @@ export function SettingsWindow(props: Props) {
       ),
     );
 
+  /** The daemon settings a pane with controls of its own shows below them. */
+  const paneRows = (pane: string) => (config && !OWN_CONTROL_PANES.has(pane) ? configRows(paneEntries(config.entries, pane)) : null);
+
   const body = (): ReactNode => {
     if (query.trim()) {
       const fields = FIELDS.filter((field) => matches(query, field.label, field.description, field.section));
-      const entries = (config?.entries ?? []).filter((entry) =>
-        matches(query, entry.label, entry.description, entry.key, CONFIG_SECTIONS[entry.section] ?? entry.section),
-      );
+      const entries = searchEntries(config?.entries ?? [], query);
       if (fields.length + entries.length === 0) return <EmptyState title={`No settings match “${query}”.`} />;
       return (
         <>
@@ -190,8 +195,15 @@ export function SettingsWindow(props: Props) {
       const id = section.slice("config:".length);
       if (!client) return <EmptyState title="Connect to imperium-core to change these settings." />;
       if (!config) return <LoadingState />;
-      const rows = configRows(config.entries.filter((entry) => entry.section === id));
-      if (id !== "models" && id !== "runtime") return rows;
+      const rows = configRows(paneEntries(config.entries, section));
+      if (id === "worktrees")
+        return (
+          <>
+            <WorktreeLocationNotice client={client} onMoved={loadConfig} />
+            {rows}
+          </>
+        );
+      if (id !== "models") return rows;
       return (
         <>
           <Row
@@ -237,20 +249,26 @@ export function SettingsWindow(props: Props) {
               </Row>
             ))}
             <LayoutRows controls={props.layoutControls} />
-            <Row label="Reset layout" description="Reopen every panel and restore the default sizes.">
+            <Row label="Reset layout" description="Restore the default panels (Files starts closed) and sizes.">
               <button onClick={props.onResetLayout}>Reset</button>
             </Row>
           </>
         );
       case "mods":
-        return <ModsSection mods={props.mods} settings={settings} onChange={onChange} />;
+        return <ModsSection mods={props.mods} settings={settings} onChange={onChange} client={client} onInstalled={props.onModsChanged} />;
       case "shortcuts":
         return <ShortcutsSection settings={settings} onChange={onChange} />;
       case "daemon":
-        return props.daemon ? (
-          <DaemonSettings daemon={props.daemon} />
-        ) : (
-          <EmptyState title="The daemon is managed here only in the desktop app." />
+        return (
+          <>
+            {fieldRows(FIELDS.filter((field) => field.section === "daemon"))}
+            {props.daemon ? (
+              <DaemonSettings daemon={props.daemon} />
+            ) : (
+              <EmptyState title="The daemon is managed here only in the desktop app." />
+            )}
+            {paneRows("daemon")}
+          </>
         );
       case "updates":
         return props.updates ? (
@@ -274,11 +292,18 @@ export function SettingsWindow(props: Props) {
                 <Puzzle aria-hidden="true" /> Open plugins
               </button>
             </Row>
-            {config && configRows(config.entries.filter((entry) => entry.section === "mcp" || entry.section === "extensions"))}
+            {paneRows("connectors")}
           </>
         );
       case "permissions":
-        return client ? <PermissionsSection client={client} /> : <EmptyState title="Connect to imperium-core to change permissions." />;
+        return client ? (
+          <>
+            <PermissionsSection client={client} />
+            {paneRows("permissions")}
+          </>
+        ) : (
+          <EmptyState title="Connect to imperium-core to change permissions." />
+        );
       case "budgets":
         return client ? <BudgetsSection client={client} /> : <EmptyState title="Connect to imperium-core to manage budgets." />;
       case "api":
@@ -290,7 +315,12 @@ export function SettingsWindow(props: Props) {
           <EmptyState title="Connect to imperium-core to see what agents changed." />
         );
       case "data":
-        return <DataSection userFile={config?.user_file ?? null} settings={settings} onChange={onChange} onResetLayout={props.onResetLayout} />;
+        return (
+          <>
+            <DataSection userFile={config?.user_file ?? null} settings={settings} onChange={onChange} onResetLayout={props.onResetLayout} />
+            {paneRows("data")}
+          </>
+        );
       case "about":
         return <AboutSection updates={props.updates} client={client} onStartTour={props.onStartTour} />;
       default: {

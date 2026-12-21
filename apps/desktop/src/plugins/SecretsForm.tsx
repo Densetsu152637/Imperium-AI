@@ -5,7 +5,7 @@
 import { KeyRound } from "lucide-react";
 import { useState } from "react";
 import type { InstalledPlugin } from "@imperium/protocol";
-import { Badge } from "../components/Badge";
+import { Badge } from "@imperium/ui";
 import { Field } from "../components/Field";
 import { plain } from "./model";
 

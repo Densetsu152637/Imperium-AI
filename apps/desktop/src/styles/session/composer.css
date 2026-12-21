@@ -1,0 +1,190 @@
+/* ---- Composer: one well on the sunken surface, the tools and send button inside it; attachment
+   chips and the push-to-talk status sit above it. ---- */
+.composer-area {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  border-radius: var(--radius-lg);
+}
+
+.composer-area[hidden] {
+  display: none;
+}
+
+.composer-area.dragging .composer {
+  border-color: var(--accent-strong);
+  border-style: dashed;
+}
+
+.composer {
+  position: relative;
+  display: flex;
+  gap: var(--sp-1);
+  align-items: flex-end;
+  padding: var(--sp-2);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-lg);
+  transition: border-color var(--dur-fast) var(--ease-standard);
+}
+
+.composer:hover {
+  border-color: var(--text-subtle);
+}
+
+/* The well is the field: typing in it draws the one focus ring on its edge. */
+.composer:has(textarea:focus-visible) {
+  border-color: var(--focus);
+  outline: 2px solid var(--focus);
+  outline-offset: 0;
+}
+
+.composer textarea {
+  flex: 1;
+  align-self: stretch;
+  min-height: var(--control-h-lg);
+  max-height: 14rem;
+  padding: calc((var(--control-h-lg) - 1lh) / 2) var(--sp-2);
+  resize: none;
+  field-sizing: content;
+  font-size: var(--fs-prose);
+  line-height: 1.5;
+  background: transparent;
+  border: 0;
+}
+
+/* The ring above is this field's focus indicator; the transparent outline still shows in forced colours. */
+.composer textarea:focus-visible {
+  outline: 2px solid transparent;
+}
+
+/* Without content sizing the field cannot grow, so it starts taller and can be dragged. */
+@supports not (field-sizing: content) {
+  .composer textarea {
+    min-height: 4.5em;
+    resize: vertical;
+  }
+}
+
+/* The 30 px tools centre on the 40 px send button. */
+.composer .composer-tool {
+  flex: none;
+  margin-block: calc((var(--control-h-lg) - var(--control-h)) / 2);
+}
+
+.composer .send {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--control-h-lg);
+  height: var(--control-h-lg);
+  padding: 0;
+  border-radius: var(--radius-full);
+}
+
+.composer .send:disabled {
+  opacity: 1;
+  background: var(--surface-active);
+  color: var(--text-muted);
+}
+
+.composer button.icon-only .lucide {
+  width: var(--icon);
+  height: var(--icon);
+}
+
+.composer .send .lucide {
+  stroke-width: var(--stroke-bold);
+}
+
+/* Steering: a user message that joined a running turn, marked with an accent edge and label */
+.message.user.steer {
+  box-shadow: inset 2px 0 0 var(--accent-strong);
+}
+
+.steer-label {
+  display: block;
+  margin-bottom: var(--sp-1);
+  color: var(--accent-text);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+}
+
+/* Messages waiting for the agent, stacked just above the composer */
+.queue {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  margin-top: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.queue li {
+  /* A queued message arrives as the transcript's entries do. */
+  animation: rise-in var(--dur-base) var(--ease-enter);
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  min-height: var(--control-h);
+  padding: var(--sp-1) var(--sp-1) var(--sp-1) var(--sp-3);
+  background: var(--surface-sunken);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius);
+  font-size: var(--fs-md);
+}
+
+.queue li.steer {
+  border-color: color-mix(in srgb, var(--accent-strong) 45%, transparent);
+}
+
+.queue-kind {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--tracking-caps);
+  text-transform: uppercase;
+}
+
+.queue li.steer .queue-kind {
+  color: var(--accent-text);
+}
+
+/* Pending: dimmed and italic until the agent reads it */
+.queue-text {
+  color: var(--text-muted);
+  font-style: italic;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.queue input {
+  flex: 1;
+  min-width: 0;
+}
+
+.queue .buttons {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+.queue button.steer {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  color: var(--accent-text);
+}
+
+.queue button.steer svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}

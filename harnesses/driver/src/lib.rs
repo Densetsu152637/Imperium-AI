@@ -20,6 +20,8 @@ pub struct Ran {
     pub outcome: Result<String, String>,
     /// Each model call's full system prompt, in call order.
     pub systems: Vec<String>,
+    /// Each model call's whole request text (the system prompt, then every message), in call order.
+    pub requests: Vec<String>,
     /// Each `eval.metric` call's name and value, in call order.
     pub metrics: Vec<(String, f64)>,
 }
@@ -110,6 +112,7 @@ fn run_scripted(func: &str, replies: Vec<Scripted>) -> Ran {
                 local: true,
                 structured: Structured::None,
                 logprobs: false,
+                thinking_cap: false,
             },
         });
     }
@@ -140,6 +143,7 @@ fn run_scripted(func: &str, replies: Vec<Scripted>) -> Ran {
         Outcome::Raised(e) => Err(format!("{} {}", e.kind(&prepared), e.message().unwrap_or_default())),
     };
     let systems = host.model_calls().iter().map(|m| m.rendered.system_text().to_string()).collect();
+    let requests = host.model_calls().iter().map(|m| m.rendered.all_text()).collect();
     let metrics = host
         .ops_seen()
         .iter()
@@ -150,5 +154,5 @@ fn run_scripted(func: &str, replies: Vec<Scripted>) -> Ran {
             Some((name.to_string(), value))
         })
         .collect();
-    Ran { outcome, systems, metrics }
+    Ran { outcome, systems, requests, metrics }
 }

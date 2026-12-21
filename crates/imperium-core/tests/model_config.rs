@@ -25,8 +25,11 @@ fn gguf() -> Vec<u8> {
     bytes
 }
 
-/// A daemon with one local model (`tiny`) and one hosted row (`coder`).
+/// A daemon with one local model (`tiny`) and one hosted row (`coder`). The test client over
+/// loopback TCP stands in for the user's own process: saved model settings and `models.default`
+/// are the user's own to change (no test in this file is about who may).
 async fn start_daemon(home: &Path) -> (Socket, Arc<imperium_core::DaemonState>) {
+    imperium_core::treat_every_caller_as_the_user_for_tests(true);
     let models = home.join("models");
     std::fs::create_dir_all(&models).unwrap();
     std::fs::write(models.join("tiny.gguf"), gguf()).unwrap();
@@ -702,4 +705,201 @@ async fn an_off_model_cannot_be_written_as_the_default_by_spec_or_row_id() {
     )
     .await
     .unwrap();
+}
+
+/// A hand edit of `models.toml` applies while the daemon runs, as a save from the app does (the
+/// pilot's edit waited for a restart); an edit that does not load changes nothing.
+#[tokio::test]
+async fn a_hand_edit_of_the_app_file_applies_without_a_restart() {
+    let home = tempfile::tempdir().unwrap();
+    let (_socket, daemon) = start_daemon(home.path()).await;
+    let file = Paths::under(home.path()).app_models_file();
+    imperium_core::watch_models_file(Arc::clone(&daemon));
+    assert_eq!(daemon.settings().launch_of("tiny").slots, 16);
+
+    std::fs::write(
+        &file,
+        "[runtime.llamacpp.models.tiny]\nslots = 2\npool_tokens = 65536\n",
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while daemon.settings().launch_of("tiny").slots != 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edit was not applied"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(daemon.settings().launch_of("tiny").pool_tokens, 65_536);
+
+    // Not valid TOML, or a value that does not load: what is in effect stays.
+    std::fs::write(&file, "[runtime.llamacpp.models.tiny\nslots = 3\n").unwrap();
+    assert!(imperium_core::reload_models_file(&daemon).is_err());
+    std::fs::write(&file, "[runtime.llamacpp.models.tiny]\nslots = 0\n").unwrap();
+    let _ = imperium_core::reload_models_file(&daemon);
+    assert_eq!(daemon.settings().launch_of("tiny").slots, 2);
+    // Unchanged, nothing is applied again.
+    std::fs::write(
+        &file,
+        "[runtime.llamacpp.models.tiny]\nslots = 2\npool_tokens = 65536\n",
+    )
+    .unwrap();
+    let _ = imperium_core::reload_models_file(&daemon);
+    assert_eq!(imperium_core::reload_models_file(&daemon), Ok(false));
+}
+
+/// An editor that truncates the file before writing it must not clear the model settings: an
+/// empty read is never applied, and what was in effect stays until a real edit is read twice.
+#[tokio::test]
+async fn an_emptied_app_file_does_not_clear_the_live_model_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let (_socket, daemon) = start_daemon(home.path()).await;
+    let file = Paths::under(home.path()).app_models_file();
+    std::fs::write(
+        &file,
+        "[runtime.llamacpp.models.tiny]
+slots = 2
+",
+    )
+    .unwrap();
+    imperium_core::watch_models_file(Arc::clone(&daemon));
+    imperium_core::reload_models_file(&daemon).unwrap();
+    assert_eq!(daemon.settings().launch_of("tiny").slots, 2);
+
+    std::fs::write(&file, "").unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert_eq!(daemon.settings().launch_of("tiny").slots, 2);
+
+    std::fs::write(
+        &file,
+        "[runtime.llamacpp.models.tiny]
+slots = 3
+",
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while daemon.settings().launch_of("tiny").slots != 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edit was not applied"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// `config.set` and `config explain` take a local model's own keys,
+/// `runtime.llamacpp.models."<id>".<setting>`: saved in the app file and applied at once. The
+/// pilot's `config set` refused them as unknown settings.
+#[tokio::test]
+async fn config_set_takes_a_local_models_own_setting() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut socket, daemon) = start_daemon(home.path()).await;
+    let paths = Paths::under(home.path());
+
+    let set = |key: &str, value: Value| json!({"key": key, "value": value});
+    let result = call(
+        &mut socket,
+        "config.set",
+        set(r#"runtime.llamacpp.models."tiny".slots"#, json!(2)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["entry"]["value"], 2, "{result}");
+    assert_eq!(result["restart"], false);
+    assert_eq!(
+        daemon.settings().launch_of("tiny").slots,
+        2,
+        "applied at once"
+    );
+    call(
+        &mut socket,
+        "config.set",
+        set("runtime.llamacpp.models.tiny.context", json!(8192)),
+    )
+    .await
+    .unwrap();
+    let config = imperium_config::load(&paths, None, []).unwrap();
+    let explained = config
+        .explain(r#"runtime.llamacpp.models."tiny".slots"#)
+        .unwrap();
+    assert_eq!(explained.value, &toml::Value::Integer(2));
+    assert_eq!(explained.source.map(|source| source.kind()), Some("app"));
+    assert_eq!(config.settings().unwrap().launch_of("tiny").context, 8192);
+
+    // A setting a local model does not have, or a value that does not load, is refused and
+    // nothing changes.
+    let before = std::fs::read_to_string(paths.app_models_file()).unwrap();
+    for (key, value) in [
+        ("runtime.llamacpp.models.tiny.nonsense", json!(1)),
+        ("runtime.llamacpp.models.tiny.slots", json!(0)),
+        ("runtime.llamacpp.models.tiny.slots", json!("many")),
+    ] {
+        let error = call(&mut socket, "config.set", set(key, value))
+            .await
+            .unwrap_err();
+        assert_eq!(error["code"], -32602, "{key}: {error}");
+        assert_eq!(
+            std::fs::read_to_string(paths.app_models_file()).unwrap(),
+            before
+        );
+    }
+    assert_eq!(daemon.settings().launch_of("tiny").slots, 2);
+
+    // Null removes it: the default applies again.
+    call(
+        &mut socket,
+        "config.set",
+        set("runtime.llamacpp.models.tiny.slots", Value::Null),
+    )
+    .await
+    .unwrap();
+    assert_eq!(daemon.settings().launch_of("tiny").slots, 16);
+}
+
+/// `config.set models.default` stores a spec: a bare local id is qualified, a model-table id
+/// becomes its row's spec, and a typo is refused at set time with the form or the ids that work.
+#[tokio::test]
+async fn config_set_default_qualifies_a_bare_id_and_refuses_what_a_session_could_not_start() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut socket, daemon) = start_daemon(home.path()).await;
+    call(
+        &mut socket,
+        "config.set",
+        json!({"key": "models.local.enabled", "value": true}),
+    )
+    .await
+    .unwrap();
+    let mut set = async |value: &str| {
+        call(
+            &mut socket,
+            "config.set",
+            json!({"key": "models.default", "value": value}),
+        )
+        .await
+    };
+    set("tiny").await.unwrap();
+    assert_eq!(
+        daemon.settings().models.default.as_deref(),
+        Some("llamacpp:tiny")
+    );
+    set("coder").await.unwrap();
+    assert_eq!(
+        daemon.settings().models.default.as_deref(),
+        Some("cloud:coder-1")
+    );
+    set("llamacpp:tiny").await.unwrap();
+    for (value, expect) in [
+        ("llamacpp:Typo", "available: tiny"),
+        ("nope", "must be written as <endpoint>:<model>"),
+        ("ghost:model", "endpoint \"ghost\" is not configured"),
+    ] {
+        let refused = set(value).await.unwrap_err();
+        let message = refused["message"].as_str().unwrap();
+        assert!(message.contains(expect), "{value}: {message}");
+    }
+    // Nothing was saved by the refusals.
+    assert_eq!(
+        daemon.settings().models.default.as_deref(),
+        Some("llamacpp:tiny")
+    );
 }

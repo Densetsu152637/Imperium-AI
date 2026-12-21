@@ -45,7 +45,7 @@ impl Connection {
                 match self.peer {
                     None => call::<ModelSetConfig>(c.params.take(), |_: ModelSetConfigParams| {
                         Err(ErrorObject::new(
-                            codes::INVALID_PARAMS,
+                            codes::USER_ONLY_SETTING,
                             super::config::USER_ONLY,
                         ))
                     }),
@@ -60,7 +60,7 @@ impl Connection {
                                     .await
                                 {
                                     return Err(ErrorObject::new(
-                                        codes::INVALID_PARAMS,
+                                        codes::USER_ONLY_SETTING,
                                         super::config::USER_ONLY,
                                     ));
                                 }
@@ -78,35 +78,80 @@ impl Connection {
                     ),
                 }
             }
+            // Every other saved model setting is the user's too: the model a session runs on
+            // and what it may use (`hidden`, `disabled`, a row's endpoint, context and launch
+            // settings) are what `models.*` settings say, which only the user changes. A dry run
+            // saves nothing and stays open. Model cards are the exception: an agent writes them
+            // with its `set_model_card` tool (recorded, and undone with `config.undo`), which does
+            // not come through here.
             ModelSetConfig::NAME => {
                 call::<ModelSetConfig>(c.params.take(), |params: ModelSetConfigParams| {
+                    if !params.dry_run {
+                        self.user_only_setting_gate("save model settings")?;
+                    }
                     crate::model_config::set_config(&self.state, params)
                         .map_err(|message| ErrorObject::new(codes::INVALID_PARAMS, message))
                 })
             }
-            LocalModelList::NAME => {
-                call::<LocalModelList>(c.params.take(), |_: LocalModelListParams| {
-                    Ok(self.state.local_models())
-                })
-            }
+            // The listing, with the free space of the download drive (a disk query, so off the
+            // connection's task).
+            LocalModelList::NAME => call_later::<LocalModelList, _>(
+                c.params.take(),
+                c.later,
+                |_: LocalModelListParams| {
+                    let state = Arc::clone(&self.state);
+                    async move {
+                        let mut listing = state.local_models();
+                        if let Some(hardware) = listing.hardware.as_mut() {
+                            let dir = state.settings().models.download_dir(state.data_dir());
+                            hardware.download_dir_free_bytes =
+                                tokio::task::spawn_blocking(move || {
+                                    imperium_local::hardware::free_bytes_at(&dir)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                        }
+                        Ok(listing)
+                    }
+                },
+            ),
+            // `models.add_folder`, `models.remove_folder` and `models.use` write `models.folders`
+            // and `models.default`, settings only the user changes: the same gate as
+            // `config.set` of them (`-32013`).
             ModelFolderAdd::NAME => {
+                let admitted = self.user_only_setting_gate("change models.folders");
                 call_later::<ModelFolderAdd, _>(c.params.take(), c.later, |params| {
-                    crate::onboarding::add_folder(Arc::clone(&self.state), params)
+                    let work = crate::onboarding::add_folder(Arc::clone(&self.state), params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             ModelFolderRemove::NAME => {
+                let admitted = self.user_only_setting_gate("change models.folders");
                 call_later::<ModelFolderRemove, _>(c.params.take(), c.later, |params| {
-                    crate::onboarding::remove_folder(Arc::clone(&self.state), params)
+                    let work = crate::onboarding::remove_folder(Arc::clone(&self.state), params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             ModelRescan::NAME => call_later::<ModelRescan, _>(c.params.take(), c.later, |_| {
                 crate::onboarding::rescan_models(Arc::clone(&self.state))
             }),
             ModelUse::NAME => call::<ModelUse>(c.params.take(), |params: ModelUseParams| {
+                self.user_only_setting_gate("change models.default")?;
                 crate::onboarding::use_model(&self.state, params)
             }),
+            // Adding an endpoint writes the user's settings whether or not it becomes the
+            // default (`models.default`): an endpoint of the same name has its `base_url` and its
+            // `<id>-api-key` secret replaced, which would send the user's work and key elsewhere.
             ModelAddEndpoint::NAME => {
                 call::<ModelAddEndpoint>(c.params.take(), |params: ModelAddEndpointParams| {
+                    self.user_only_setting_gate("add or change a model endpoint")?;
                     crate::onboarding::add_endpoint(&self.state, params)
                 })
             }
@@ -145,7 +190,14 @@ impl Connection {
                             "installing the llama.cpp runtime",
                         )?;
                         local_user(&state, peer, daemon_pid, "installing llama.cpp").await?;
-                        crate::onboarding::install_runtime(state, params.release, params.pack).await
+                        crate::onboarding::install_runtime(
+                            state,
+                            params.release,
+                            params.pack,
+                            params.rollback,
+                            params.exact,
+                        )
+                        .await
                     }
                 },
             ),
@@ -169,7 +221,7 @@ impl Connection {
                             "updating the llama.cpp runtime",
                         )?;
                         local_user(&state, peer, daemon_pid, "updating llama.cpp").await?;
-                        crate::llama_runtime::update(state, params.release).await
+                        crate::llama_runtime::update(state, params.release, params.exact).await
                     }
                 },
             ),
@@ -196,6 +248,29 @@ impl Connection {
             ModelDownload::NAME => {
                 call_later::<ModelDownload, _>(c.params.take(), c.later, |params| {
                     crate::downloads::start(Arc::clone(&self.state), params)
+                })
+            }
+            HfSearch::NAME => call_later::<HfSearch, _>(c.params.take(), c.later, |params| {
+                crate::downloads::search(Arc::clone(&self.state), params)
+            }),
+            HfCard::NAME => call_later::<HfCard, _>(c.params.take(), c.later, |params| {
+                crate::downloads::card(Arc::clone(&self.state), params)
+            }),
+            ModelRecommend::NAME => {
+                call_later::<ModelRecommend, _>(c.params.take(), c.later, |params| {
+                    crate::downloads::recommend(Arc::clone(&self.state), params)
+                })
+            }
+            // Deleting files is the user's own call, as reading a session's files is: never a
+            // paired phone, a command an agent ran, or a plain token holder over TCP.
+            ModelRemove::NAME => {
+                let admitted = self.user_only_widening(false, "remove a downloaded model");
+                call_later::<ModelRemove, _>(c.params.take(), c.later, |params| {
+                    let work = crate::downloads::remove(Arc::clone(&self.state), params);
+                    async move {
+                        admitted?;
+                        work.await
+                    }
                 })
             }
             ModelDownloads::NAME => {

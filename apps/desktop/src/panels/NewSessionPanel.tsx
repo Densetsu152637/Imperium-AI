@@ -1,6 +1,7 @@
 // The middle panel while no session is open (and after New session): a composer for the first
 // message with the new session's options under it — its environment (the selected one), its
-// model (the configured default, or none), whether it is narrowed to one subfolder or mounted
+// model (the configured default, or none), its Ratio profile (`harness.select`, or native; for
+// this session only), whether it is narrowed to one subfolder or mounted
 // read-only, and, for an environment with a git folder, whether it starts on worktrees. Sending
 // creates the session with those options and sends the message.
 
@@ -10,7 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ConfigDescribeResult, EnvironmentInfo, LocalModelRow, ModelRow } from "@imperium/protocol";
 
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
 import type { DaemonClient } from "@imperium/client";
@@ -21,6 +22,9 @@ import { HouseModelCard } from "./HouseModelCard";
 import { modelIsOff } from "../models/modelAvailability";
 import { asSpec, modelOptions } from "./ModelSelect";
 import { ModelSetup } from "./ModelSetup";
+import { WORKTREE_LABELS } from "../environments/environmentSections";
+import { harnessToSend, shownProfile } from "../sessions/profiles";
+import { ProfileSelect, useProfileChoices } from "./ProfileSelect";
 
 export type NewSessionOptions = {
   environmentId: string;
@@ -31,6 +35,8 @@ export type NewSessionOptions = {
   subfolder: string;
   /** Mount the session's folders read-only. */
   readOnly: boolean;
+  /** The Ratio profile to create it with (`session.create` `harness`); null sends none (untouched picker, Ratio off, or a daemon without profiles). */
+  profile: string | null;
   text: string;
 };
 
@@ -54,8 +60,10 @@ type Props = {
   onCreate: (options: NewSessionOptions) => Promise<void>;
   /** Refreshes the model lists after the setup added a folder or an endpoint. */
   onModelsChanged: () => void;
-  /** Opens the Local models panel (for its Hugging Face download form). */
+  /** Opens the model dialog's Local models page (for its Hugging Face download form). */
   onOpenLocalModels: () => void;
+  /** Opens Settings on the Agents pane (where Ratio profiles are turned on). */
+  onOpenAgentSettings?: () => void;
 };
 
 /** `models.default` from the daemon's configuration, or null when unset. */
@@ -92,6 +100,7 @@ export function NewSessionPanel({
   onCreate,
   onModelsChanged,
   onOpenLocalModels,
+  onOpenAgentSettings,
 }: Props) {
   const settings = useSettings();
   const changeSettings = useChangeSettings();
@@ -105,6 +114,10 @@ export function NewSessionPanel({
   const [error, setError] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   const defaults = useDefaultModel(client);
+  const profiles = useProfileChoices(client);
+  // Null until the user picks: then `harness.select` applies. Never written back to the setting.
+  const [pickedProfile, setPickedProfile] = useState<string | null>(null);
+  const profile = shownProfile(profiles, pickedProfile);
 
   useEffect(() => field.current?.focus(), []);
 
@@ -148,7 +161,7 @@ export function NewSessionPanel({
     ...modelOptions(models, localModels, model || null, settings.modelMarks),
   ];
   const blocker = !client
-    ? "Not connected to imperium-core"
+    ? "Imperium Core is not connected. Reconnect from the bar at the top of the window."
     : !environment
       ? environments.length === 0
         ? "Create an environment first (Environments → + New environment)"
@@ -168,6 +181,7 @@ export function NewSessionPanel({
       worktree: hasGit && worktree && !narrowed,
       subfolder: narrowable ? subfolder.trim() : "",
       readOnly: narrowable && readOnly,
+      profile: harnessToSend(profiles, pickedProfile),
       text,
     }).catch((reason: unknown) => {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -270,6 +284,7 @@ export function NewSessionPanel({
             </small>
           )}
         </span>
+        <ProfileSelect choices={profiles} value={profile} onChange={setPickedProfile} onOpenSettings={onOpenAgentSettings} />
         {narrowable && (
           <>
             <input
@@ -291,13 +306,13 @@ export function NewSessionPanel({
           </>
         )}
         {hasGit && (
-          <label className="option-row new-session-worktree" title="Start on a new git worktree and branch">
-            <Switch checked={worktree && !narrowed} onChange={setWorktree} label="Start in a worktree" disabled={narrowed} />
-            Start in a worktree
+          <label className="option-row new-session-worktree" title={WORKTREE_LABELS.newSessionHint}>
+            <Switch checked={worktree && !narrowed} onChange={setWorktree} label={WORKTREE_LABELS.newSession} disabled={narrowed} />
+            {WORKTREE_LABELS.newSession}
           </label>
         )}
         <span className="session-footer-spacer" />
-        {blocker && client && <span className="muted new-session-blocker">{blocker}</span>}
+        {blocker && <span className="muted new-session-blocker">{blocker}</span>}
       </div>
     </div>
   );

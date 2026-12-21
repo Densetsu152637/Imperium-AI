@@ -80,12 +80,18 @@ use imperium_protocol::methods::{
 use imperium_protocol::methods::{
     EnvironmentAddFolder, EnvironmentConfigGet, EnvironmentCreate, EnvironmentCreateParams,
     EnvironmentDelete, EnvironmentFolderParams, EnvironmentList, EnvironmentListParams,
-    EnvironmentRef, EnvironmentRemoveFolder, EnvironmentTestRuntime, EnvironmentUpdate,
-    EnvironmentUpdateParams,
+    EnvironmentRef, EnvironmentRemoveFolder, EnvironmentRequestFolder, EnvironmentRequestMemory,
+    EnvironmentTestRuntime, EnvironmentUpdate, EnvironmentUpdateParams,
 };
 use imperium_protocol::methods::{
-    HfFiles, ModelDownload, ModelDownloadCancel, ModelDownloadCancelParams,
+    HfCard, HfFiles, HfSearch, ModelDownload, ModelDownloadCancel, ModelDownloadCancelParams,
     ModelDownloadCancelResult, ModelDownloads, ModelDownloadsParams, ModelDownloadsResult,
+    ModelRecommend, ModelRemove,
+};
+use imperium_protocol::methods::{
+    LegacyWorktreeDir, WorktreesList, WorktreesListParams, WorktreesLocation,
+    WorktreesLocationParams, WorktreesLocationResult, WorktreesMerge, WorktreesMergeParams,
+    WorktreesRemove, WorktreesRemoveParams, WorktreesSync, WorktreesSyncParams,
 };
 use imperium_protocol::methods::{
     McpCatalog, McpCatalogParams, McpInstall, McpList, McpListParams, McpLogin, McpLogout,
@@ -117,7 +123,8 @@ use imperium_protocol::methods::{
 };
 use imperium_protocol::methods::{
     SessionBranch, SessionBranchParams, SessionBrowserAct, SessionBrowserControl, SessionCompare,
-    SessionCompareParams, SessionComparePick, SessionComparePickParams, SessionSuggestionRespond,
+    SessionCompareParams, SessionComparePick, SessionComparePickParams, SessionMerge,
+    SessionMergeParams, SessionSuggestionRespond,
 };
 use imperium_protocol::methods::{
     SessionCheckpoints, SessionCheckpointsParams, SessionReview, SessionReviewCommit,
@@ -133,6 +140,9 @@ use imperium_protocol::workspaces::{
 };
 
 mod access;
+mod agent_files;
+#[cfg(test)]
+mod caller_key_tests;
 mod cloud;
 #[cfg(any(test, feature = "testing"))]
 pub use access::treat_every_caller_as_the_user_for_tests;
@@ -142,6 +152,7 @@ mod connectors;
 mod environments;
 pub(crate) mod errors;
 mod files;
+mod harnesses;
 mod models;
 mod pets;
 mod policy;
@@ -149,6 +160,7 @@ mod pull_requests;
 mod sessions;
 mod system;
 mod terminal;
+mod worktrees;
 use errors::*;
 #[cfg(feature = "testing")]
 pub use terminal::testing as terminal_gate_testing;
@@ -262,6 +274,9 @@ pub struct Connection {
     /// The Imperium Cloud sign-ins this connection started: only it may answer them, and they
     /// are declined (any key revoked) when it ends.
     cloud_owned: Arc<std::sync::Mutex<cloud::OwnedSignIns>>,
+    /// Names this connection to the sessions that are released when it ends
+    /// (`session.create` `release_on_idle`).
+    release_id: u64,
 }
 
 impl Connection {
@@ -290,6 +305,7 @@ impl Connection {
             lease: None,
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
+            release_id: next_release_id(),
         }
     }
 
@@ -368,6 +384,7 @@ impl Connection {
             lease: None,
             terminal: terminal::TerminalLink::new(),
             cloud_owned: Arc::default(),
+            release_id: next_release_id(),
         }
     }
 
@@ -535,6 +552,12 @@ impl Connection {
         if let Some(outcome) = self.dispatch_config(&mut c) {
             return outcome;
         }
+        if let Some(outcome) = self.dispatch_agent_files(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_harnesses(&mut c) {
+            return outcome;
+        }
         if let Some(outcome) = self.dispatch_connectors(&mut c) {
             return outcome;
         }
@@ -551,6 +574,9 @@ impl Connection {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_pull_requests(&mut c) {
+            return outcome;
+        }
+        if let Some(outcome) = self.dispatch_worktrees(&mut c) {
             return outcome;
         }
         if let Some(outcome) = self.dispatch_files(&mut c) {
@@ -582,12 +608,20 @@ impl Connection {
     }
 }
 
+/// A number for each connection, in the order they were made.
+fn next_release_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Drop for Connection {
     /// The evaluation sessions this connection made go with it, so a client that vanishes
     /// leaves no session running (or the model's key held); and it is detached from every
     /// terminal, so a terminal nothing else watches ends after the hour unattached.
     fn drop(&mut self) {
         self.eval_sessions.close(&self.state);
+        // The sessions it started for a task are released once idle, as it ended.
+        self.state.connection_ended(self.release_id);
         self.terminal.close(&self.state);
         // Closing the connection closes its sign-in dialog: declined, any key revoked.
         let owned = cloud::close_owned(&self.cloud_owned);
@@ -655,7 +689,7 @@ impl EvalSessions {
 /// `error` with any Imperium key in its message masked: an error can quote what
 /// a caller sent or a tool printed.
 fn masked_error(mut error: ErrorObject) -> ErrorObject {
-    if let std::borrow::Cow::Owned(message) = imperium_cloud_api::key::redact(&error.message) {
+    if let std::borrow::Cow::Owned(message) = imperium_cloud_client::key::redact(&error.message) {
         error.message = message;
     }
     error
@@ -1216,6 +1250,11 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": "github.autofix.push", "value": "auto"}),
             ),
+            // The escalation binding: which profile takes over a rejected task.
+            (
+                ConfigSet::NAME,
+                json!({"key": "escalation.profile", "value": "consul"}),
+            ),
             // Caps on every process Imperium starts: a raised cap, the mode and the watchdog.
             (
                 ConfigSet::NAME,
@@ -1285,7 +1324,7 @@ mod tests {
             assert!(
                 matches!(
                     error_code(&handled),
-                    Some(codes::INVALID_PARAMS | codes::FORBIDDEN)
+                    Some(codes::USER_ONLY_SETTING | codes::FORBIDDEN)
                 ),
                 "{who}: {:?}",
                 handled.response
@@ -1528,9 +1567,9 @@ mod tests {
 
     /// `session.compare` branches a session, copying its environment, agent and starter, and
     /// sends the message into every branch; `session.queue` `edit` and `steer` rewrite or promote
-    /// a turn's text. In a session that reaches further than a plain one each is the user's own
-    /// call like `session.send`: a token holder gets `-32005` and no branch is made. In a plain
-    /// session they stay open.
+    /// a turn's text; `session.merge` writes a branch's files into its source. In a session that
+    /// reaches further than a plain one each is the user's own call like `session.send`: a token
+    /// holder gets `-32005` and no branch is made. In a plain session they stay open.
     #[tokio::test]
     async fn comparing_and_queue_steering_in_a_wider_session_are_the_users_own() {
         let mut user = handshaken().as_desktop_app_for_tests();
@@ -1577,6 +1616,7 @@ mod tests {
                 SessionQueue::NAME,
                 json!({"session_id": session, "action": "steer", "id": "q1"}),
             ),
+            (SessionMerge::NAME, json!({"session_id": session})),
         ]) {
             let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
             assert_eq!(
@@ -1600,6 +1640,7 @@ mod tests {
                 SessionQueue::NAME,
                 json!({"session_id": plain, "action": "steer", "id": "q1"}),
             ),
+            (SessionMerge::NAME, json!({"session_id": plain})),
         ]) {
             let handled = settle(loopback.handle_text(&request(id, method, params.clone()))).await;
             assert_ne!(
@@ -1839,6 +1880,16 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": "api.openai_compatible.enabled", "value": null}),
             ),
+            // The Worktrees pane's calls list and write the user's own files.
+            (WorktreesList::NAME, json!({})),
+            (
+                WorktreesRemove::NAME,
+                json!({"path": "/nowhere/worktree", "force": true}),
+            ),
+            (WorktreesMerge::NAME, json!({"path": "/nowhere/worktree"})),
+            (WorktreesSync::NAME, json!({"path": "/nowhere/worktree"})),
+            (WorktreesLocation::NAME, json!({})),
+            (WorktreesLocation::NAME, json!({"move_legacy": true})),
         ]
     }
 
@@ -1862,6 +1913,71 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
         assert!(connection.state.devices().list().is_empty(), "{who}");
         assert!(!crate::openai::status(&connection.state).enabled, "{who}");
+    }
+
+    /// Binding, changing or unbinding escalation (`escalation.*`, set or unset with a null value)
+    /// is the user's own call: a paired phone (even one whose scopes name `config.set`), a token
+    /// holder that is not the user (a mod's page, a forwarded client, loopback TCP) and a process
+    /// an agent ran are refused, and nothing is written. (A daemon in server mode cannot tell
+    /// callers apart and leaves every widening setting to its token holders.)
+    #[tokio::test]
+    async fn escalation_is_bound_only_by_the_users_own_process() {
+        let calls = [
+            ("escalation.profile", json!("consul")),
+            ("escalation.profile", json!(null)),
+            ("escalation.kinds", json!(["tool_failed"])),
+            ("escalation.threshold", json!(1)),
+            ("escalation", json!({"profile": "consul"})),
+        ];
+        let check = |connection: &mut Connection, who: &'static str| {
+            let file = connection.state.paths().user_config_file();
+            let before = std::fs::read_to_string(&file).ok();
+            let codes: Vec<Option<i32>> = (10..)
+                .zip(calls.iter())
+                .map(|(id, (key, value))| {
+                    let handled = connection.handle_text(&request(
+                        id,
+                        ConfigSet::NAME,
+                        json!({"key": key, "value": value}),
+                    ));
+                    error_code(&handled)
+                })
+                .collect();
+            assert!(
+                codes
+                    .iter()
+                    .all(|code| matches!(code, Some(codes::FORBIDDEN | codes::USER_ONLY_SETTING))),
+                "{who}: {codes:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).ok(), before, "{who}");
+        };
+        // A token holder that is not the user's own process (a mod's page, loopback TCP).
+        let mut token_holder = handshaken();
+        check(&mut token_holder, "token holder");
+        // A paired phone whose scopes name config.set.
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Paths::under(home.path()), settings, None);
+        let mut phone = Connection::restricted(state, vec![Handshake::NAME, ConfigSet::NAME]);
+        phone.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        check(&mut phone, "paired device");
+        // The user's own process binds it and the daemon applies it.
+        let mut user = handshaken().as_desktop_app_for_tests();
+        let bound = user.handle_text(&request(
+            3,
+            ConfigSet::NAME,
+            json!({"key": "escalation.profile", "value": "consul"}),
+        ));
+        assert_eq!(error_code(&bound), None, "{:?}", bound.response);
+        let written = std::fs::read_to_string(user.state.paths().user_config_file()).unwrap();
+        assert!(
+            written.contains("profile") && written.contains("consul"),
+            "{written}"
+        );
     }
 
     /// Pairing a phone, unpairing one, listing them, and the OpenAI-compatible API's settings and
@@ -1937,6 +2053,7 @@ mod tests {
         let mut user = handshaken().as_desktop_app_for_tests();
         let paired = result(user.handle_text(&request(2, PhonePair::NAME, json!({}))));
         assert!(paired["pairing"]["code"].is_string(), "{paired}");
+        assert!(paired["fingerprint"].is_null(), "no TLS here: {paired}");
         let listed = result(user.handle_text(&request(3, PhoneDevices::NAME, json!({}))));
         assert_eq!(listed["devices"], json!([]));
     }
@@ -1948,12 +2065,30 @@ mod tests {
     /// `session.run_tool`.
     #[tokio::test]
     async fn file_reads_are_answered_only_to_the_users_own_process() {
-        use imperium_protocol::methods::{FilesRead, FilesRoots};
+        use imperium_protocol::methods::{
+            FilesBaseline, FilesList, FilesLocate, FilesRead, FilesRoots, FilesStat,
+        };
         let calls = || {
             [
                 (FilesRoots::NAME, json!({"session_id": "no-such-session"})),
                 (
+                    FilesList::NAME,
+                    json!({"session_id": "no-such-session", "root": 0}),
+                ),
+                (
                     FilesRead::NAME,
+                    json!({"session_id": "no-such-session", "root": 0, "path": "a.txt"}),
+                ),
+                (
+                    FilesLocate::NAME,
+                    json!({"session_id": "no-such-session", "path": "a.txt"}),
+                ),
+                (
+                    FilesStat::NAME,
+                    json!({"session_id": "no-such-session", "files": []}),
+                ),
+                (
+                    FilesBaseline::NAME,
                     json!({"session_id": "no-such-session", "root": 0, "path": "a.txt"}),
                 ),
             ]
@@ -2279,7 +2414,93 @@ mod tests {
             ConfigSet::NAME,
             json!({"key": "endpoints.x.base_url", "value": "u"}),
         ));
-        assert_eq!(error_code(&unknown), Some(codes::INVALID_PARAMS));
+        // A key no agent may set (an unknown one fails closed) is refused before it is looked
+        // up, with its own code, to a caller that is not the user.
+        assert_eq!(error_code(&unknown), Some(codes::USER_ONLY_SETTING));
+    }
+
+    /// Choosing the loop a session runs is the user's own call: an agent's command, a mod's page,
+    /// a paired phone or any caller that is not the user's own process cannot pick a harness at
+    /// creation, switch one, or read a package's source; listing stays open. (`imperium mcp
+    /// serve` is the user's own local-socket process and passes this check; its `start_session`
+    /// limits `harness` to profiles and offered packages itself.)
+    #[tokio::test]
+    async fn only_the_user_selects_a_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = Paths::under(home.path());
+        let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
+        let mut connection = Connection::new(DaemonState::new(paths.clone(), settings, None));
+        connection.handle_text(&request(
+            1,
+            Handshake::NAME,
+            handshake_params(PROTOCOL_VERSION.major),
+        ));
+        let project = home.path().join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let created = connection.handle_text(&request(
+            2,
+            "session.create",
+            json!({"project_dir": project.to_string_lossy(), "harness": "consul"}),
+        ));
+        assert_eq!(
+            error_code(&created),
+            Some(codes::FORBIDDEN),
+            "{:?}",
+            created.response
+        );
+        let switched = settle(connection.handle_text(&request(
+            3,
+            "session.control",
+            json!({"session_id": "s", "action": "set_harness", "harness": "consul"}),
+        )))
+        .await;
+        assert!(
+            matches!(error_code(&switched), Some(codes::FORBIDDEN)),
+            "{:?}",
+            switched.response
+        );
+        let source = connection.handle_text(&request(
+            4,
+            "harnesses.source",
+            json!({"harness": "user:consul"}),
+        ));
+        assert_eq!(error_code(&source), Some(codes::FORBIDDEN));
+        let tested = connection.handle_text(&request(
+            5,
+            "harnesses.check",
+            json!({"harness": "user:consul", "test": true}),
+        ));
+        assert_eq!(error_code(&tested), Some(codes::FORBIDDEN));
+        // Which harness runs and what it may do: `config.set` of a `ratio` or `harness` key is
+        // refused too (a widening setting, so `-32005` before the user-only class).
+        for (id, key) in [
+            (20, "ratio.enabled"),
+            (21, "ratio.trust"),
+            (22, "ratio.limits.steps"),
+            (23, "harness.select"),
+            (24, "harness.offered"),
+            (25, "harness.settings"),
+        ] {
+            let refused = connection.handle_text(&request(
+                id,
+                ConfigSet::NAME,
+                json!({"key": key, "value": true}),
+            ));
+            assert!(
+                matches!(
+                    error_code(&refused),
+                    Some(codes::FORBIDDEN | codes::USER_ONLY_SETTING)
+                ),
+                "{key}: {:?}",
+                refused.response
+            );
+        }
+        assert!(!paths.user_config_file().exists());
+        let listed = connection.handle_text(&request(6, "harnesses.list", json!({})));
+        assert_eq!(error_code(&listed), None, "{:?}", listed.response);
+        let checked =
+            connection.handle_text(&request(7, "harnesses.check", json!({"harness": "consul"})));
+        assert_eq!(error_code(&checked), None, "{:?}", checked.response);
     }
 
     #[test]
@@ -2316,16 +2537,60 @@ mod tests {
                 ConfigSet::NAME,
                 json!({"key": key, "value": value}),
             ));
-            assert_eq!(error_code(&refused), Some(codes::INVALID_PARAMS), "{key}");
+            assert_eq!(
+                error_code(&refused),
+                Some(codes::USER_ONLY_SETTING),
+                "{key}"
+            );
         }
         assert!(!paths.user_config_file().exists());
-        // An ordinary runtime setting is not held back.
+        // Every other runtime setting is the user's too, and so is a key nobody has classified.
+        for (id, key) in [
+            (13, "runtime.llamacpp.idle_unload_s"),
+            (14, "web.search"),
+            (15, "hooks"),
+            (16, "mcp.servers"),
+            (17, "browser.cookies"),
+            (18, "extensions.lazy"),
+            (19, "models.local.enabled"),
+            (20, "daemon.port"),
+            (21, "something.new"),
+            // Spelt another way, a key is not the one an agent may set.
+            (22, "Pets.fidget"),
+            (23, "pets.fidget "),
+            // Where files go, which model runs, what agents remember and run unattended.
+            (24, "sessions.worktree_dir"),
+            (25, "models.default"),
+            (26, "models.folders"),
+            (27, "routing.prefer"),
+            (28, "memory.write.global"),
+            (29, "workflow.enforce"),
+            (30, "github.autofix.enabled"),
+            (31, "agents.max_steps"),
+            (32, "resume.mode"),
+            (33, "media.image.endpoint"),
+            (34, "worktrees.mode"),
+            (35, "worktrees.custom_path"),
+        ] {
+            let refused = connection.handle_text(&request(
+                id,
+                ConfigSet::NAME,
+                json!({"key": key, "value": null}),
+            ));
+            assert_eq!(
+                error_code(&refused),
+                Some(codes::USER_ONLY_SETTING),
+                "{key}"
+            );
+        }
+        assert!(!paths.user_config_file().exists());
+        // A setting named as one an agent may set (a display preference) is not held back.
         let set = result(connection.handle_text(&request(
             8,
             ConfigSet::NAME,
-            json!({"key": "runtime.llamacpp.idle_unload_s", "value": 60}),
+            json!({"key": "pets.fidget", "value": false}),
         )));
-        assert_eq!(set["entry"]["value"], 60);
+        assert_eq!(set["entry"]["value"], false);
     }
 
     /// Whether the immediate reply is the refusal of a call only the user's own process may make.
@@ -2386,19 +2651,68 @@ mod tests {
                 }),
             )
         };
-        assert!(refused_as_not_the_users(
-            &connection.handle_text(&save(3, false))
-        ));
-        // A dry run saves nothing, and settings without `extra_args` are not held back.
+        let saved = connection.handle_text(&save(3, false));
+        assert!(refused_as_not_the_users(&saved));
+        assert_eq!(error_code(&saved), Some(codes::USER_ONLY_SETTING));
+        // A dry run saves nothing and is not held back.
         assert!(!refused_as_not_the_users(
             &connection.handle_text(&save(4, true))
         ));
+        // Every other saved model setting is the user's too (the gate of every user-only
+        // setting), dry runs aside.
         let plain = connection.handle_text(&request(
             5,
             ModelSetConfig::NAME,
             json!({"local": [], "table": [], "hidden": ["a:b"]}),
         ));
-        assert!(!refused_as_not_the_users(&plain));
+        assert_eq!(error_code(&plain), Some(codes::USER_ONLY_SETTING));
+        let dry = connection.handle_text(&request(
+            6,
+            ModelSetConfig::NAME,
+            json!({"local": [], "table": [], "hidden": ["a:b"], "dry_run": true}),
+        ));
+        assert_ne!(error_code(&dry), Some(codes::USER_ONLY_SETTING));
+        // The calls that write `models.default` or `models.folders` take the same gate.
+        let used = connection.handle_text(&request(7, ModelUse::NAME, json!({"model": "a:b"})));
+        assert_eq!(error_code(&used), Some(codes::USER_ONLY_SETTING));
+        let endpoint = |id: i64, make_default: bool| {
+            request(
+                id,
+                ModelAddEndpoint::NAME,
+                json!({"id": "e", "base_url": "https://example.invalid/v1", "model": "m",
+                       "make_default": make_default}),
+            )
+        };
+        assert_eq!(
+            error_code(&connection.handle_text(&endpoint(8, true))),
+            Some(codes::USER_ONLY_SETTING)
+        );
+        // Not the default, it still replaces an endpoint of the same name and its key.
+        assert_eq!(
+            error_code(&connection.handle_text(&endpoint(9, false))),
+            Some(codes::USER_ONLY_SETTING)
+        );
+        let folder = tempfile::tempdir().unwrap();
+        for (id, method) in [(10, ModelFolderAdd::NAME), (11, ModelFolderRemove::NAME)] {
+            let handled = connection.handle_text(&request(
+                id,
+                method,
+                json!({"path": folder.path().display().to_string()}),
+            ));
+            match handled.deferred.expect("a deferred reply").await.outcome {
+                Outcome::Error(error) => {
+                    assert_eq!(error.code, codes::USER_ONLY_SETTING, "{method}");
+                }
+                other => panic!("{method}: expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(
+            !Paths::under(home.path()).user_config_file().exists()
+                || !std::fs::read_to_string(Paths::under(home.path()).user_config_file())
+                    .unwrap()
+                    .contains("folders"),
+            "no folder was saved"
+        );
     }
 
     #[tokio::test]

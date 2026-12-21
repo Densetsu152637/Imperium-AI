@@ -10,7 +10,9 @@ use axum::Router;
 use axum::routing::post;
 use imperium_engine::{ResolvedModel, Session, SessionConfig};
 use imperium_models::Endpoint;
-use imperium_protocol::session::{AgentEvent, AgentStatus, SendMode, SessionEvent, SessionStatus};
+use imperium_protocol::session::{
+    AgentEvent, AgentStatus, PermissionDecision, SendMode, SessionEvent, SessionStatus,
+};
 use imperium_tools::Workspace;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -78,6 +80,7 @@ async fn answer(body: &Value) -> String {
         ("user", "delegate") => call("spawn", "spawn_agent", json!({"brief": "sub work"})),
         ("tool", said) if said.starts_with("started t1") => call("await", "await_tasks", json!({})),
         ("tool", said) if said.contains("## t1") => text("all done"),
+        ("user", "write") => call("w", "write_file", json!({"path": "b.txt", "content": "x"})),
         ("user", "slow") => {
             pause().await;
             text("done slowly")
@@ -137,6 +140,7 @@ fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
         instructions: None,
         personality: None,
         max_steps: 8,
+        loop_guard: Default::default(),
         auto_compact: false,
         auto_compact_at: None,
         attended: true,
@@ -355,4 +359,132 @@ async fn a_message_sent_right_after_stopping_an_idle_session_waits() {
         SessionEvent::TurnStarted { text, .. } if text == "right after"
     )));
     assert_eq!(fake.requests().len(), 1);
+}
+
+/// A stop while the agent waits for a permission answer halts the turn there: the request is
+/// taken back (not denied: the model is not told the user refused), the session shows as
+/// stopped rather than asking, nothing runs, and on resume the same call is asked again. The
+/// pilot's stop left the request pending, so the turn never reached a safe point and the
+/// session went on counting as working.
+#[tokio::test]
+async fn a_stop_during_a_permission_wait_withdraws_the_request_and_asks_again_on_resume() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&url, dir.path(), false);
+    let mut events = session.subscribe();
+
+    session.send("write".into()).unwrap();
+    let asked = until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::PermissionRequested { .. })
+    })
+    .await;
+    let SessionEvent::PermissionRequested { request_id, .. } = asked.last().unwrap().event else {
+        unreachable!()
+    };
+    session.stop();
+    let stopped = until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::PermissionWithdrawn { request_id: id, .. } if *id == request_id)
+    })
+    .await;
+    assert!(
+        !stopped
+            .iter()
+            .any(|event| matches!(event.event, SessionEvent::ToolFinished { .. })),
+        "{stopped:?}"
+    );
+    assert_eq!(
+        session.status(),
+        (SessionStatus::Paused, Some("stopped".into()))
+    );
+    // A late answer to the withdrawn request runs nothing.
+    session
+        .respond(request_id, PermissionDecision::Allow)
+        .unwrap();
+    let quiet = drain(&mut events, Duration::from_millis(800)).await;
+    assert!(!quiet.iter().any(|event| matches!(
+        event.event,
+        SessionEvent::ToolStarted { .. } | SessionEvent::PermissionRequested { .. }
+    )));
+    assert_eq!(fake.requests().len(), 1);
+    assert!(!dir.path().join("b.txt").exists());
+
+    // Resumed: the call is asked again, and runs once allowed.
+    session.resume_work();
+    let again = until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::PermissionRequested { .. })
+    })
+    .await;
+    let SessionEvent::PermissionRequested {
+        request_id: again, ..
+    } = again.last().unwrap().event
+    else {
+        unreachable!()
+    };
+    assert_ne!(again, request_id);
+    session.respond(again, PermissionDecision::Allow).unwrap();
+    let turn = until(&mut events, "root", root_turn_ended).await;
+    assert!(
+        matches!(
+            turn.last().unwrap().event,
+            SessionEvent::TurnCompleted { .. }
+        ),
+        "{turn:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("b.txt")).unwrap(),
+        "x"
+    );
+    assert_eq!(
+        fake.requests().len(),
+        2,
+        "the model was not asked again meanwhile"
+    );
+}
+
+/// The pilot's state at its daemon restart: stopped while a permission request waited. After the
+/// restart the session is still stopped, its cut-off turn is reported, and nothing runs or asks
+/// until it is resumed.
+#[tokio::test]
+async fn a_session_stopped_during_a_permission_wait_stays_stopped_across_a_restart() {
+    let fake = Arc::new(Fake::default());
+    let url = serve(Arc::clone(&fake)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let session = start(&url, dir.path(), false);
+    let mut events = session.subscribe();
+    session.send("write".into()).unwrap();
+    until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::PermissionRequested { .. })
+    })
+    .await;
+    session.stop();
+    until(&mut events, "root", |event| {
+        matches!(event, SessionEvent::PermissionWithdrawn { .. })
+    })
+    .await;
+    drop(session);
+    drop(events);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let requests = fake.requests().len();
+
+    let resumed = start(&url, dir.path(), true);
+    assert!(resumed.is_stopped());
+    assert_eq!(
+        resumed.status(),
+        (SessionStatus::Paused, Some("stopped".into()))
+    );
+    let mut events = resumed.subscribe();
+    let quiet = drain(&mut events, Duration::from_millis(1_000)).await;
+    assert!(!quiet.iter().any(|event| matches!(
+        event.event,
+        SessionEvent::TurnStarted { .. }
+            | SessionEvent::PermissionRequested { .. }
+            | SessionEvent::ToolStarted { .. }
+    )));
+    assert_eq!(
+        fake.requests().len(),
+        requests,
+        "nothing ran after the restart"
+    );
+    assert!(!dir.path().join("b.txt").exists());
 }

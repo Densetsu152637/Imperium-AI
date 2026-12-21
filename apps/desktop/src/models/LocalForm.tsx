@@ -5,7 +5,7 @@ import type { LocalModelConfig, ModelConfigResult } from "@imperium/protocol";
 import { FLASH, MAX_ALIAS_CHARS, MAX_CARD_CHARS, type LocalDraft } from "./modelConfigDrafts";
 import { localEstimate, poolHint } from "./modelMemory";
 import { groupedSettings, LOCAL_GROUPS, LOCAL_SETTINGS } from "./modelSettingsTable";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { GroupTable, SettingRow, MemoryTable, UseRow } from "./ConfigParts";
 
@@ -83,6 +83,58 @@ export function LocalForm({
     );
   };
   const draftOff = vllm || draft.draft_model.trim() === "";
+  /**
+   * Experts in RAM (`cpu_moe_layers`): default, Off, Auto or a number of layers, the number typed
+   * beside the choice. Only a mixture-of-experts llama.cpp model has experts to move.
+   */
+  const expertsRow = () => {
+    const setting = spec("cpu_moe_layers");
+    const dense = !vllm && model.expert_layers == null;
+    const mode = draft.cpu_moe_layers === "" || draft.cpu_moe_layers === "off" || draft.cpu_moe_layers === "auto" ? draft.cpu_moe_layers : "layers";
+    const inEffect = eff.cpu_moe_layers ?? "auto";
+    const resolved = (preview ?? model).cpu_moe_layers;
+    return (
+      <SettingRow
+        key="cpu_moe_layers"
+        spec={setting}
+        filled={draft.cpu_moe_layers !== ""}
+        onReset={() => onChange({ cpu_moe_layers: "" })}
+        unavailable={noVllm("cpu_moe_layers") ?? (dense ? "A dense model: it has no experts to keep in RAM." : undefined)}
+        hint={
+          dense || vllm
+            ? undefined
+            : `${model.expert_layers} layers have experts.${resolved != null ? ` With these settings the first ${resolved} keep theirs in RAM.` : ""}`
+        }
+      >
+        <Select
+          aria-label={setting.label}
+          className="setting-select"
+          value={mode}
+          disabled={vllm || dense}
+          onChange={(value) =>
+            onChange({ cpu_moe_layers: value === "layers" ? String(typeof inEffect === "number" && inEffect > 0 ? inEffect : (resolved ?? 1)) : value })
+          }
+          options={[
+            { value: "", label: `default (${inEffect})` },
+            { value: "auto", label: "Auto", description: "The fewest that let the rest fit the GPU, moved as the pool changes" },
+            { value: "off", label: "Off", description: "Every expert on the GPU" },
+            { value: "layers", label: "A number of layers" },
+          ]}
+        />
+        {mode === "layers" && (
+          <input
+            className="field"
+            type="text"
+            inputMode="numeric"
+            aria-label={`${setting.label}: layers`}
+            value={draft.cpu_moe_layers}
+            disabled={vllm || dense}
+            onChange={(e) => onChange({ cpu_moe_layers: e.target.value })}
+          />
+        )}
+      </SettingRow>
+    );
+  };
   const rows: Record<string, ReactNode> = {
     enabled: <UseRow key="enabled" spec={spec("enabled")} on={on} onSwitch={onSwitch} defaultChoice={defaultChoice} />,
     alias: (
@@ -155,6 +207,7 @@ export function LocalForm({
     cache_type_v: select("cache_type_v", cacheTypes, defaults.cache_type_v),
     flash_attn: select("flash_attn", FLASH, defaults.flash_attn),
     max_gpu_layers: text("max_gpu_layers", eff.max_gpu_layers),
+    cpu_moe_layers: expertsRow(),
     draft_model: (
       <SettingRow
         key="draft_model"

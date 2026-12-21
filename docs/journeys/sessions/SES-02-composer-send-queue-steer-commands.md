@@ -1,0 +1,52 @@
+# SES-02: Composer: send, queue, steer, slash commands and file mentions
+
+Persona: developer mid-task who types ahead while the agent works. Keyboard-centred.
+Goal: send messages, queue and steer while a turn runs, run built-in slash commands, and mention files.
+Entry state: an open session (model set), idle; then busy. Settings -> Chat "Send with" = Enter.
+Preconditions: a model that replies slowly enough to catch a running turn (or the e2e fake daemon `live(sessionId)`).
+Replaces: none.
+
+Steps
+| # | Intent | Action | Expected visible result |
+| 1 | Send a message | Type in "Message", press Enter | Message appears right-aligned (pending style until acknowledged); box clears; send button ("Send") turns busy; status badge "Working"; "Working..." line or WaitLine appears |
+| 2 | Insert a newline | Shift+Enter | New line in the box, nothing sent |
+| 3 | Queue while busy | While Working, type and press Enter | Button label is "Queue" (tooltip "Queue for after this turn (Enter)", or "(Ctrl+Enter)" when Settings -> Chat "Send with" is Ctrl+Enter); panel "Queued messages" lists it; it runs after the turn |
+| 4 | Steer | In the queue row click the steer button (aria "Steer the running turn with this message"; title "Steer: the agent reads it after its current step, instead of after the turn") or press Ctrl+Shift+Enter in the box | Entry moves into the conversation marked "Steered: joined the running turn here" |
+| 5 | Edit or remove queued | Queue row: "Edit queued message" / "Remove queued message" | Text becomes editable / row disappears |
+| 6 | Slash commands | Type "/" | Listbox "Commands, skills and MCP prompts" with /init, /code-review, /security-review (each with its description), then skills and MCP prompts (kinds shown as Skill, MCP prompt); Up/Down move; Tab or Enter completes; Esc dismisses |
+| 7 | Run one | Choose /code-review, add "main", Enter | The command runs as a built-in review turn; conversation shows it; no raw "/code-review" sent as plain text |
+| 8 | Mention a file | Type "@src" | Picker lists matching files, "Keep typing to narrow the list" when truncated; Enter/Tab picks; chip appears; mentioned directory is named, not uploaded |
+| 9 | Comment on a reply | Select text in an assistant reply | "Comment on selection" popover with textarea placeholder "Comment on this..."; saved comment shows above the composer and leaves with the next message |
+| 10 | Jump to latest | Scroll up during output | "Jump to latest" button (title "Jump to latest and follow new output") appears; click returns and re-follows |
+
+Success criteria
+
+- Queued messages run in order after the turn; steered ones appear inside the turn; nothing typed is lost on a failed send (draft and chips restored).
+- Slash/mention pickers close on Esc and never swallow a plain Enter when no option is highlighted.
+
+Edge and error branches
+| Step | Condition | Expected result and recovery |
+| 1 | Offline | Send disabled, tooltip "Imperium Core is not connected" |
+| 1 | Send fails | Draft and attachment chips are restored; failure toast |
+| 1 | Settings "Send with" = Ctrl+Enter | Enter inserts newline; Ctrl+Enter sends; placeholder follows (suspected S-03: send button tooltip still says "(Enter)") |
+| 3 | Session stopped | Message waits in the queue; banner "Stopped..." |
+| 3 | Session archived | Composer hidden; note "This session is archived" with Unarchive |
+| 6 | No skills/prompts | Only the three built-ins listed |
+| 8 | No matches | Empty list / no picker |
+| 10 | "Follow new output" setting off | Output does not auto-scroll at all; button still appears |
+
+Accessibility per step
+| Step | Keyboard only | Screen reader announcement | Contrast | Focus |
+| 1 | Whole flow keyboard-only | Textarea "Message"; new messages in `aria-live=polite` conversation | placeholder 4.5:1 | stays in box after send |
+| 6, 8 | Arrow keys, Tab/Enter, Esc | Box becomes `combobox` with aria-activedescendant; options announced by name and kind | selected option highlight not colour-only | stays in textarea |
+| 4 | Steer button reachable by Tab | Name announced as above | icon 3:1 | stays on row |
+
+Variants
+
+- Width 560 and 1440; Message text 50%-300%; Line length 50-200ch; Message font Serif/Mono.
+- Light/dark; reduced motion (no smooth scroll).
+
+What changed
+
+- 2026-12-20 UX-JOURNEYS/map-1: journey created; not yet walked.
+- 2026-12-20 UX-REWORK/shell-1: the Send and Queue tooltips name the key chosen in Settings -> Chat (S-03); step 3 and the Offline branch changed.

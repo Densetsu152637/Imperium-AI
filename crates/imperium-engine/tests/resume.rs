@@ -70,6 +70,7 @@ fn start(url: &str, dir: &std::path::Path, resume: bool) -> Session {
         instructions: None,
         personality: None,
         max_steps: 3,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: None,

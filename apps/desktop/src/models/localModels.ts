@@ -1,6 +1,6 @@
 // Local models are off by default (`models.local.enabled`); the models, runtimes and house-model
 // choices stay listed, shown as "off", and can be set up before the switch is turned on. This
-// holds the wording and the daemon calls of that part of the Local models panel, and the Rescan
+// holds the wording and the daemon calls of that part of the Local models page, and the Rescan
 // button's flow, as pure functions over an injected `call`, so tests drive them without a window
 // (test/localModels.test.ts).
 
@@ -31,7 +31,7 @@ export const rowIsOff = (listing: LocalModelListResult, row: LocalModelRow): boo
 
 /** Why a model is off, for its tooltip; null when it is on. */
 export function offReason(listing: LocalModelListResult, row: LocalModelRow): string | null {
-  if (!localEnabled(listing)) return "Local models are off (Settings → Local models): it is never routed to, offered or started";
+  if (!localEnabled(listing)) return "Local models are off (turn them on in Local models): it is never routed to, offered or started";
   if (!row.own_enabled) return "Switched off for this model: never routed to, offered or chosen";
   return null;
 }
@@ -118,7 +118,9 @@ export function downloadSummary(check: RuntimeUpdateCheck | null | undefined): s
   let text = `${parts.join(", ")}.`;
   const digests = check?.digests ?? [];
   if (digests.length > 0) text += ` SHA-256 of each file: ${digests.join("; ")}.`;
-  if (check?.target === "beside" && check.target_dir) {
+  if (check?.target === "machine" && check.target_dir) {
+    text += ` It goes machine-wide in ${check.target_dir}, for every user of this computer: Windows (or your system) then asks for an administrator's approval to install ${check.latest ? `llama.cpp ${check.latest}` : "llama.cpp"} there. If that is declined, or the machine-wide build is newer than this release (rolling it back for every user takes \`imperium runtime install --rollback\`), it is installed for you only.`;
+  } else if (check?.target === "beside" && check.target_dir) {
     text += ` It goes in a new folder beside yours (${check.target_dir}); your folder is left as it is.`;
   } else if (check?.target_dir) {
     text += ` It goes in ${check.target_dir}; the build in use is kept for rollback.`;

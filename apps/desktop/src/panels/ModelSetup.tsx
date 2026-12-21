@@ -1,5 +1,5 @@
 // The first-run path to a usable model, shown while none is set up (the new-session composer and
-// the Local models panel's empty state): add a folder of models already on disk, download one
+// the model dialog's Local models page when nothing is set up): add a folder of models already on disk, download one
 // from Hugging Face, or connect a hosted API endpoint. Nothing here needs a config file edit or a
 // daemon restart.
 
@@ -9,10 +9,11 @@ import { useId, useState, type FormEvent, type ReactNode } from "react";
 import type { LocalModelListResult, ModelAddEndpointResult } from "@imperium/protocol";
 
 import { Field } from "../components/Field";
-import { Notice } from "../components/Notice";
+import { Notice } from "@imperium/ui";
 import { Spinner } from "../components/LoadingState";
 import type { DaemonClient } from "@imperium/client";
 import { pickFolder } from "../daemon/connection";
+import { callAsUser } from "../daemon/userCall";
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -20,7 +21,8 @@ const message = (error: unknown): string => (error instanceof Error ? error.mess
 export async function addModelFolder(client: DaemonClient): Promise<LocalModelListResult | null> {
   const path = await pickFolder("Add a model folder");
   if (!path) return null;
-  return client.call<LocalModelListResult>("models.add_folder", { path });
+  // `models.folders` is the user's own setting: the app's own connection.
+  return callAsUser<LocalModelListResult>(client, "models.add_folder", { path });
 }
 
 export function ModelSetup({
@@ -159,7 +161,9 @@ function EndpointForm({ client, onAdded }: { client: DaemonClient; onAdded: (res
     setBusy(true);
     setError(null);
     try {
-      const result = await client.call<ModelAddEndpointResult>("models.add_endpoint", {
+      // An endpoint (its URL and key, and maybe `models.default`) is the user's own to change:
+      // the app's own connection.
+      const result = await callAsUser<ModelAddEndpointResult>(client, "models.add_endpoint", {
         id: id.trim(),
         base_url: baseUrl.trim(),
         api_key: apiKey || null,

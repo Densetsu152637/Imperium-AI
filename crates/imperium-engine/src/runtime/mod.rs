@@ -1,0 +1,364 @@
+//! The model runtime: how one model call reaches its model, whoever makes it.
+//!
+//! [`ModelRuntime`] picks a backend from the [`ResolvedModel`] and hands back a [`CallTicket`]:
+//!
+//! - local (`ResolvedModel::local`): a lease on the supervised llama.cpp runtime
+//!   ([`LocalModels::acquire_with`]), taken per call, which queues, loads or swaps the model as
+//!   needed and reserves its KV room; the client is built on the lease's URL;
+//! - endpoint: the configured endpoint and client kind, with no lease.
+//!
+//! The native loop makes its calls through it; it also owns what comes after a call (the
+//! telemetry event and measured speed, the booking of a charged failure) and the lease-free
+//! questions about a model (its seam support, window and token counts).
+
+mod endpoint;
+mod estimate;
+mod holders;
+mod local;
+mod telemetry;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use imperium_api::{LocalLease, LocalModels, Priority, Usage};
+use imperium_models::{ChatClient, ChatClients, ModelError, SeamSupport};
+use imperium_protocol::session::SessionEvent;
+
+use crate::ResolvedModel;
+
+pub(crate) use estimate::{message_tokens, prompt_tokens, text_tokens, whole};
+pub(crate) use holders::{Held, Route, TurnHolders};
+#[cfg(test)]
+use telemetry::generation_speed;
+pub(crate) use telemetry::{currency_of, millis, token_usage};
+
+/// What one model call asks of the runtime.
+pub(crate) struct CallSpec<'a> {
+    /// The model to call.
+    pub model: &'a ResolvedModel,
+    /// The caller's name to a local model; the runtime keys slots and cached prompts by it.
+    pub holder: &'a str,
+    /// The call's estimated prompt, for a local model's reservation; `None` reserves the whole
+    /// context (a summary or a measurement outside the turn loop).
+    pub prompt_tokens: Option<u32>,
+    /// Reserve the whole context and send no `max_tokens`: the retry of a reply that a
+    /// reservation cut short.
+    pub uncapped: bool,
+    /// Where the call ranks in a local model's queue.
+    pub priority: Priority,
+    /// The agent id events about the call carry.
+    pub agent: &'a str,
+}
+
+/// Why a call could not get its client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallError(pub(crate) String);
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<CallError> for String {
+    fn from(error: CallError) -> String {
+        error.0
+    }
+}
+
+/// The right to make one model call: its client, and for a local model the slot it holds.
+/// Dropping the ticket frees the slot, so a caller holds it for the one request and no longer.
+pub(crate) struct CallTicket {
+    /// The client that makes the call.
+    pub client: Arc<dyn ChatClient>,
+    lease: Option<LocalLease>,
+}
+
+impl CallTicket {
+    /// The server slot the call is pinned to, for a local model that addresses slots.
+    pub(crate) fn slot(&self) -> Option<u32> {
+        self.lease.as_ref().and_then(|lease| lease.slot)
+    }
+
+    /// The reply room the reservation left (`max_tokens` to send), `None` when uncapped.
+    pub(crate) fn max_tokens(&self) -> Option<u32> {
+        self.lease.as_ref().and_then(|lease| lease.max_tokens)
+    }
+
+    /// Whether the lease reserved less reply room than the request's own cap `asked`: the call
+    /// then has to be opened again uncapped before anything is sent.
+    pub(crate) fn reservation_short(&self, asked: Option<u64>) -> bool {
+        matches!((self.max_tokens(), asked), (Some(room), Some(asked)) if u64::from(room) < asked)
+    }
+
+    /// How long the call waited for a slot or room; `None` for an endpoint, which has no queue.
+    pub(crate) fn queue_wait(&self) -> Option<Duration> {
+        self.lease.as_ref().map(|lease| lease.waited)
+    }
+}
+
+/// Makes the session's model calls: local ones through the supervised runtime, the rest to their
+/// endpoints.
+pub struct ModelRuntime {
+    clients: ChatClients,
+    http: reqwest::Client,
+    local: Option<Arc<dyn LocalModels>>,
+    /// The session's cap on one model's concurrent Ratio calls, made when a turn first uses
+    /// the model.
+    caps: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// The holders of Ratio turns' pools, whose saved slots go when the session ends.
+    pooled: Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl ModelRuntime {
+    /// A runtime that builds clients with `clients` over `http`, and runs local models on
+    /// `local` (none: a local model's call fails).
+    pub fn new(
+        clients: ChatClients,
+        http: reqwest::Client,
+        local: Option<Arc<dyn LocalModels>>,
+    ) -> Self {
+        ModelRuntime {
+            clients,
+            http,
+            local,
+            caps: Mutex::default(),
+            pooled: Mutex::default(),
+        }
+    }
+
+    /// Where to send one call and the slot to hold while it runs. For a local model it waits for
+    /// a slot when every one is busy, and loads the model first if it is not loaded; `emit`
+    /// hears why it waits. Dropping the future withdraws the request.
+    pub(crate) async fn open(
+        &self,
+        spec: CallSpec<'_>,
+        emit: &(dyn Fn(SessionEvent) + Send + Sync),
+    ) -> Result<CallTicket, CallError> {
+        let model = spec.model;
+        if !model.local {
+            let client = endpoint::client(
+                &self.clients,
+                &self.http,
+                &model.kind,
+                model.endpoint.clone(),
+            )?;
+            return Ok(CallTicket {
+                client,
+                lease: None,
+            });
+        }
+        let local = self.local.as_deref().ok_or_else(|| {
+            CallError("local models are not available: no llama.cpp runtime is configured".into())
+        })?;
+        let lease = local::acquire(local, &spec, emit).await?;
+        let endpoint = imperium_models::Endpoint {
+            base_url: lease.base_url.clone(),
+            api_key: None,
+        };
+        let client = endpoint::client(&self.clients, &self.http, &model.kind, endpoint)?;
+        Ok(CallTicket {
+            client,
+            lease: Some(lease),
+        })
+    }
+
+    /// The holders of `agent_holder`'s turn on `model`, when it runs on the local runtime; see
+    /// [`TurnHolders`]; `own` is whether it is the agent's own model. The session's cap on the model's concurrent calls is `k = max(1,
+    /// slots / 2)`, and the pool has `k` holders; `k` is 1 while the runtime cannot say how many
+    /// slots the model has.
+    pub(crate) fn turn(
+        &self,
+        model: &ResolvedModel,
+        agent_holder: &str,
+        own: bool,
+    ) -> Option<Arc<TurnHolders>> {
+        if !model.local {
+            return None;
+        }
+        let local = Arc::clone(self.local.as_ref()?);
+        let k = local
+            .slots(&model.model)
+            .map_or(1, |slots| (slots / 2).max(1)) as usize;
+        let cap = Arc::clone(
+            self.caps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(model.model.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(k))),
+        );
+        // The agent's own model is called under the agent's own holder, attached for the turn.
+        // Another model (an alias) gets holders named after it, attached at its first call: the
+        // runtime keeps one model per holder name, so sharing the agent's would re-point the
+        // agent's mid-turn claim at the other model.
+        let (base, attach_main) = if own {
+            (agent_holder.to_owned(), true)
+        } else {
+            (format!("{agent_holder}/{}", model.model), false)
+        };
+        let turn = TurnHolders::new(
+            local,
+            &model.model,
+            &base,
+            attach_main,
+            k,
+            cap,
+            holders::IDLE_STEP_ASIDE,
+        );
+        self.pooled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(turn.pooled_names());
+        Some(turn)
+    }
+
+    /// Drops the saved slots of every pool holder a Ratio turn used. Subagents can be resumed
+    /// after they finish, so a pool lives until the session ends; saved slots are bounded by the
+    /// runtime's cache and trimmed oldest first, which this spares them from.
+    pub(crate) fn drop_saved_pools(&self) {
+        let Some(local) = self.local.as_deref() else {
+            return;
+        };
+        let names = std::mem::take(
+            &mut *self
+                .pooled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for name in names {
+            local.drop_saved(&name);
+        }
+    }
+
+    /// Whether a local `model` can be called at all: the runtime is there and knows the model.
+    pub(crate) fn local_available(&self, model: &ResolvedModel) -> Result<(), String> {
+        let Some(local) = self.local.as_deref() else {
+            return Err("no llama.cpp runtime is configured".to_owned());
+        };
+        if local.has_model(&model.model) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the local model {} is not installed on this machine",
+                model.model
+            ))
+        }
+    }
+
+    /// The `ModelCallCompleted` event for a finished call to `model`, with the measured speed
+    /// recorded for a local model.
+    pub(crate) fn completed(
+        &self,
+        model: &ResolvedModel,
+        usage: &Usage,
+        started: Instant,
+        first_token: Option<Instant>,
+        queue_wait: Option<Duration>,
+    ) -> SessionEvent {
+        telemetry::completed(
+            self.local.as_deref(),
+            model,
+            usage,
+            started,
+            first_token,
+            queue_wait,
+        )
+    }
+
+    /// The events that book what the gateway charged for a call to `spec` that failed anyway.
+    /// Empty for a failure that carried no charge.
+    pub(crate) fn failed(&self, spec: &str, error: &ModelError) -> Vec<SessionEvent> {
+        telemetry::failed(spec, error)
+    }
+
+    /// What the model's client does with a request seam, known from its kind alone: no lease is
+    /// taken and nothing is loaded.
+    pub(crate) fn seam_support(&self, model: &ResolvedModel) -> SeamSupport {
+        endpoint::client(
+            &self.clients,
+            &self.http,
+            &model.kind,
+            model.endpoint.clone(),
+        )
+        .map(|client| client.seam_support())
+        .unwrap_or_default()
+    }
+
+    /// The window to plan `model`'s calls with. A hosted model's is the table's; a local
+    /// model's is the one its launch settings plan (nothing is loaded and no slot is taken);
+    /// `hosted_reported` is what a hosted endpoint's server said, for a model with no table
+    /// value; the default when none is known.
+    pub(crate) fn window(&self, model: &ResolvedModel, hosted_reported: Option<u64>) -> u64 {
+        let reported = if model.local {
+            self.local
+                .as_deref()
+                .and_then(|local| local.planned_context(&model.model))
+        } else {
+            hosted_reported
+        };
+        effective_window(model.context_window, model.local, reported)
+    }
+
+    /// The tokens an endpoint model's own tokenizer counts in `text`; `None` for a local model
+    /// (counting would take a slot, so callers estimate) and for an endpoint with no tokenizer.
+    pub(crate) async fn count_tokens(&self, model: &ResolvedModel, text: &str) -> Option<u64> {
+        if model.local {
+            return None;
+        }
+        let client = endpoint::client(
+            &self.clients,
+            &self.http,
+            &model.kind,
+            model.endpoint.clone(),
+        )
+        .ok()?;
+        client.tokenizer()?.count_tokens(text).await.ok()
+    }
+
+    /// A client for `model`'s endpoint with no lease, to ask a hosted server about itself.
+    pub(crate) fn endpoint_client(
+        &self,
+        model: &ResolvedModel,
+    ) -> Result<Arc<dyn ChatClient>, CallError> {
+        endpoint::client(
+            &self.clients,
+            &self.http,
+            &model.kind,
+            model.endpoint.clone(),
+        )
+    }
+
+    /// The local runtime, when `model` runs on it.
+    pub(crate) fn local_for(&self, model: &ResolvedModel) -> Option<&dyn LocalModels> {
+        self.local.as_deref().filter(|_| model.local)
+    }
+}
+
+/// The window to plan with when no model says: the least a model is assumed to read.
+pub(crate) const DEFAULT_WINDOW_TOKENS: u64 = 32_768;
+
+/// The window to plan with: a hosted model's table value, else what its server reported; a
+/// local model's [`local_first_window`]; the default when nothing is known.
+pub(crate) fn effective_window(table: Option<u64>, local: bool, reported: Option<u64>) -> u64 {
+    let known = if local {
+        local_first_window(table, reported)
+    } else {
+        table.or(reported)
+    };
+    known.unwrap_or(DEFAULT_WINDOW_TOKENS)
+}
+
+/// The one window rule for a local model: the one it is served or planned with (`planned`), or
+/// the table's `table` when that is smaller (the user's own limit). A table value larger than
+/// what the server holds is not believed: compaction and guarding would plan past the real
+/// limit. Compaction (an agent's known window) and input and result guarding
+/// ([`Runtime::window`]) both use it.
+pub(crate) fn local_first_window(table: Option<u64>, planned: Option<u64>) -> Option<u64> {
+    match (table, planned) {
+        (Some(table), Some(planned)) => Some(table.min(planned)),
+        (table, planned) => planned.or(table),
+    }
+}
+
+#[cfg(test)]
+mod tests;

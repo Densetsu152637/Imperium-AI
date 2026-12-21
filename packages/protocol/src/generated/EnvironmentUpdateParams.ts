@@ -28,7 +28,12 @@ permissions?: PermissionSet,
 project_worktrees?: boolean, 
 /**
  * Sets the folder this environment's sessions put their git worktrees in, for sessions
- * started afterwards; an empty path clears it, so the global `sessions.worktree_dir`
- * applies again.
+ * started afterwards (an override of the global `worktrees.*`); an empty path clears it,
+ * so `worktrees.*` (Settings → Worktrees) applies again.
  */
-worktree_dir?: string, };
+worktree_dir?: string, 
+/**
+ * `false` keeps a temporary environment for good (`EnvironmentInfo.temporary`); `true` is
+ * refused, so no environment of the user's can be made deletable. Added in 0.110.
+ */
+temporary?: boolean, };

@@ -102,8 +102,9 @@ export function useFollowScroll({ count, activity, enabled, resetKey }: Options)
     snap();
   }, [resetKey, dispatch, snap]);
 
-  // After every render: pinned views stay at the end; others keep their place.
-  useLayoutEffect(settle);
+  // When the items, the output, the setting or the follow state change: pinned views stay at the
+  // end; others keep their place. Growth without a render is the size observer's (below).
+  useLayoutEffect(settle, [settle, count, activity, enabled, state]);
 
   // New output while not following lights the button's marker.
   const lastActivity = useRef(activity);

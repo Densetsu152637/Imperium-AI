@@ -1,0 +1,205 @@
+/* The review pane: changed files as quiet unified diffs. Hunk and file tools are row tools,
+   shown on hover or focus; added and removed lines are tinted, context stays plain. Every row
+   wraps instead of scrolling sideways; the panel is the container. */
+.review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+
+.review-bar,
+.review-actions,
+.review-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.review-since {
+  display: flex;
+  flex: 1 1 10rem;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+  color: var(--text-muted);
+}
+
+.review-since button.select {
+  flex: 1;
+  min-width: 0;
+}
+
+.review-bar-tools {
+  display: inline-flex;
+  flex: none;
+  gap: var(--sp-1);
+}
+
+.review-commit button.select {
+  width: 100%;
+  min-width: 0;
+}
+
+.review-confirm > span {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+/* Under 22 rem the label sits over its control. */
+@container (max-width: 22rem) {
+  .review-since {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--sp-1);
+  }
+}
+
+.review-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.review-file summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  cursor: pointer;
+  padding: var(--sp-1) 0;
+}
+
+.review-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-code);
+}
+
+.review-repo,
+.review-counts {
+  color: var(--text-muted);
+}
+
+.review-counts {
+  flex: none;
+}
+
+.review-status {
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  width: 1ch;
+}
+
+.review-added,
+.review-add {
+  color: var(--ok);
+}
+
+.review-deleted,
+.review-del {
+  color: var(--danger);
+}
+
+.review-tools {
+  display: inline-flex;
+  flex: none;
+  gap: var(--sp-1);
+}
+
+.review-file summary:hover button.row-tool,
+.review-file summary:focus-within button.row-tool,
+.review-hunk-header:hover button.row-tool,
+.review-hunk-header:focus-within button.row-tool {
+  opacity: 1;
+}
+
+.review-hunk {
+  margin: var(--sp-1) 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+
+.review-hunk-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-2);
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+}
+
+.review-hunk-header code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.review-lines {
+  margin: 0;
+  padding: var(--sp-1) 0;
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
+}
+
+.review-line {
+  display: block;
+  /* Hanging indent: the sign takes the first character, so a wrapped line sits under the text. */
+  padding: 0 var(--sp-2);
+  padding-inline-start: calc(var(--sp-2) + 1ch);
+  text-indent: -1ch;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.review-line-add {
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+
+.review-line-del {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.review-commit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.review-commit textarea {
+  min-width: 0;
+  font-family: var(--font-code);
+  font-size: var(--fs-sm);
+  resize: vertical;
+}
+
+.review-command {
+  margin: 0;
+  padding: var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+
+@media (hover: none) {
+  .review button.icon-only.row-tool {
+    opacity: 1;
+  }
+}

@@ -19,6 +19,7 @@ import { getDoc, setDoc } from "../shared/store";
 import behaviourSource from "./behaviour.js?raw";
 import { Gate } from "./clientGate";
 import { recordFault } from "./faults";
+import { modCommands } from "./modCommands";
 
 type Listener = (params: SessionEventParams) => void;
 
@@ -98,9 +99,12 @@ globalThis.__imperiumDefine = (definition) => {
       get: (key) => request("storage.get", { key }),
       set: (key, value) => request("storage.set", { key, value }),
     },
+    commands: { onRun: (id, handler) => on("command:" + id, () => handler()) },
     panel: (id) => ({
       render: (content) => {
         if (id !== config.panelId) return;
+        // A string is markup the mod itself wrote, set in the mod's own sandboxed frame (no
+        // same-origin, no network): it runs with no privilege the mod's code does not already have.
         if (typeof content === "string") document.body.innerHTML = content;
         else document.body.replaceChildren(content);
       },
@@ -116,7 +120,7 @@ const THEME_TOKENS = ["--bg", "--panel", "--fg", "--muted", "--border", "--accen
 /**
  * The app's theme as `dark` or `light`, for the frame's `color-scheme`: native controls (selects,
  * checkboxes, scrollbars) then match the app, not the operating system. Read from the root's
- * resolved `color-scheme` (tokens.css sets it with the theme), else from `data-theme`. Fixed when
+ * resolved `color-scheme` (packages/ui styles/tokens.css sets it with the theme), else from `data-theme`. Fixed when
  * the frame is built, like the tokens.
  */
 function frameScheme(): "dark" | "light" {
@@ -151,7 +155,7 @@ function frameDocument(mod: ModInfo, panelId: string): string {
 }
 
 /** The messages a mod may receive for one session event, given its permissions. */
-function messagesFor(mod: ModInfo, { session_id, agent_id, event }: SessionEventParams) {
+export function messagesFor(mod: ModInfo, { session_id, agent_id, event }: SessionEventParams) {
   const messages: { kind: string; payload: unknown }[] = [];
   if (mod.permissions.includes("sessions:read")) {
     messages.push({ kind: "session", payload: { sessionId: session_id, agentId: agent_id, event } });
@@ -176,7 +180,7 @@ function messagesFor(mod: ModInfo, { session_id, agent_id, event }: SessionEvent
 }
 
 /** What a frame may ask for, and the permission each request needs. */
-const REQUEST_PERMISSION: Record<string, string> = {
+export const REQUEST_PERMISSION: Record<string, string> = {
   "sessions.list": "sessions:read",
   "sessions.selected": "sessions:read",
   "pets.list": "pets:read",
@@ -195,9 +199,9 @@ const PUSH_INTERVAL_MS = 250;
 type ModStorage = Record<string, Record<string, unknown>>;
 
 /** What a mod has stored, by key (own properties only, so a key like `__proto__` is just a key). */
-const storedFor = (modId: string): Record<string, unknown> => getDoc<ModStorage>("mods")?.[modId] ?? {};
+export const storedFor = (modId: string): Record<string, unknown> => getDoc<ModStorage>("mods")?.[modId] ?? {};
 
-function storageSet(modId: string, params: Record<string, unknown>): void {
+export function storageSet(modId: string, params: Record<string, unknown>): void {
   const { key, value } = params;
   if (typeof key !== "string" || key.length === 0 || key.length > MAX_KEY_LENGTH) {
     throw new Error(`a storage key is a string of 1-${MAX_KEY_LENGTH} characters`);
@@ -219,7 +223,7 @@ function storageSet(modId: string, params: Record<string, unknown>): void {
 /** Strips by pet and animation; pet packages do not change while the app runs. */
 const stripCache = new Map<string, string>();
 
-async function petStrip(client: DaemonClient, params: Record<string, unknown>): Promise<string> {
+export async function petStrip(client: DaemonClient, params: Record<string, unknown>): Promise<string> {
   const { petId, animation } = params;
   if (typeof petId !== "string" || typeof animation !== "string") throw new Error("pets.strip needs a pet id and an animation");
   const cached = stripCache.get(`${petId}\n${animation}`);
@@ -230,7 +234,7 @@ async function petStrip(client: DaemonClient, params: Record<string, unknown>): 
   return url;
 }
 
-async function petList(client: DaemonClient): Promise<PetPackage[]> {
+export async function petList(client: DaemonClient): Promise<PetPackage[]> {
   const { pets } = await client.call<PetListResult>("pet.list");
   return pets.map((pet) => ({
     id: pet.id,
@@ -351,6 +355,18 @@ export function ModFrame({ mod, panelId, bus, host }: { mod: ModInfo; panelId: s
     },
     [],
   );
+
+  // The mod's palette commands run in this frame too (each of its open panels runs them).
+  useEffect(() => {
+    const detach = modCommands.attach(mod.id);
+    const stops = (mod.commands ?? []).map((command) =>
+      modCommands.on(mod.id, command.id, () => frame.current?.contentWindow?.postMessage({ kind: `command:${command.id}`, payload: null }, "*")),
+    );
+    return () => {
+      detach();
+      stops.forEach((stop) => stop());
+    };
+  }, [mod]);
 
   useEffect(
     () =>

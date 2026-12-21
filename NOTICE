@@ -1,0 +1,54 @@
+Imperium reference lookup packs: notices
+========================================
+
+Imperium's own code is licensed as stated in LICENSE. The lookup packs below are data built
+from third-party sources by `tools/lookup-packs`. They are separate from the code: a pack's
+licence applies to the pack, and the code licence is unaffected. Every pack ships its licence
+text (a `LICENSE` file next to `pack.db`, taken from the upstream archive), and every lookup
+result carries the pack's attribution line.
+
+This file lists each pack's licence, source and changes. A pack that is not yet released is
+marked HELD and is neither built into a release nor installable.
+
+WordNet 3.1 (pack `wordnet`)
+  Licence: the WordNet licence (permissive, notice required),
+    https://wordnet.princeton.edu/license-and-commercial-use
+  Source: https://wordnet.princeton.edu/ (WordNet 3.1 database files)
+  Notice: WordNet 3.1 Copyright 2011 by Princeton University. All rights reserved.
+  Changes: re-indexed, with generated word forms.
+
+Rust standard library documentation (pack `rust-std`)
+  Licence: MIT OR Apache-2.0, https://www.rust-lang.org/policies/licenses
+  Source: rustdoc JSON of a pinned nightly (https://static.rust-lang.org/dist/)
+  Notice: (c) The Rust Project Developers.
+  Changes: extracted from rustdoc JSON, stable public items only, re-indexed.
+
+Python documentation (pack `python-docs`)
+  Licence: Python-2.0, https://docs.python.org/3/license.html
+  Source: https://www.python.org/ftp/python/doc/ (plain-text documentation)
+  Notice: (c) Python Software Foundation.
+  Changes: signatures and leading paragraphs extracted, re-indexed.
+
+MDN Web Docs content (pack `mdn`)  [HELD until licence clearance LIC-69]
+  Licence: the prose is CC-BY-SA 2.5 (Creative Commons Attribution-ShareAlike 2.5),
+    https://creativecommons.org/licenses/by-sa/2.5/ . Code examples are CC0 1.0
+    (http://creativecommons.org/publicdomain/zero/1.0/); examples added before 20 August 2010
+    are MIT. The upstream LICENSE.md, which holds the full texts, is shipped with the pack.
+  Source: https://github.com/mdn/content at commit 7e96a92b2cc0e21df7df4e8b76d2fcffed9f98bf
+    (https://github.com/mdn/content/blob/7e96a92b2cc0e21df7df4e8b76d2fcffed9f98bf/LICENSE.md)
+  Attribution: MDN Web Docs content, (c) Mozilla and individual contributors, CC-BY-SA 2.5
+    (code examples CC0 or MIT as stated). Original page URLs are given in each entry.
+  Share-alike: this pack is an adaptation of the prose and is released under the same licence,
+    CC-BY-SA 2.5.
+  Changes (as `lookup-packs changes mdn` prints it): Adapted from the MDN Web Docs content
+    repository: only the English pages of the JavaScript, CSS, HTML, Web API and HTTP reference
+    are kept; page Markdown is reduced to plain text (content macros replaced by the name they
+    refer to or removed, links reduced to their text); the live examples, examples,
+    specifications, browser compatibility, see-also and polyfill sections are dropped; text is
+    trimmed to 4,000 characters per page and re-indexed for search.
+
+English Wiktionary (pack `wiktionary-en`)  [HELD, no source pinned, no lock entry]
+  Licence: CC-BY-SA 4.0 (Wiktionary text is also available under the GFDL; which of the two
+    Imperium follows is part of LIC-69).
+  Source: English Wiktionary via wiktextract. The source file is not pinned yet (owner decision).
+  Changes: see `lookup-packs changes wiktionary-en`; recorded here when the pack is built.

@@ -61,6 +61,9 @@ pub enum TerminalError {
     Spawn(#[from] SpawnError),
     #[error("the terminal could not start: {0}")]
     Join(String),
+    /// A terminal reached from outside the desktop gate could not be put under caps (L13).
+    #[error("a terminal reached from outside the desktop gate could not be capped: {0}")]
+    Uncapped(String),
 }
 
 /// What a terminal is, for lists.
@@ -95,9 +98,57 @@ pub struct Terminal {
     size: Mutex<(u16, u16)>,
     attachments: Mutex<Attachments>,
     pty: Pty,
+    /// Set once the terminal runs under `command` caps (L13).
+    capped: std::sync::atomic::AtomicBool,
+}
+
+/// How a terminal was reached: through the desktop gate, or not (L13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// The installed desktop app, run by a person: the terminal is uncapped (S2).
+    Gated,
+    /// Anything else (a stub gate, a future client): the terminal gets the `command` caps.
+    Outside,
 }
 
 impl Terminal {
+    /// Puts the terminal under the `command` caps where it is (L13), once. A terminal created
+    /// or typed into from outside the gate stays capped until it closes.
+    ///
+    /// Fails closed in `enforce` mode: a terminal with no unit, or with no command caps to set,
+    /// or whose unit refuses them, is an error, and the caller must not let the input through.
+    /// In `warn` or `off` mode the terminal is only
+    /// flagged and logged once; raising the mode later applies to terminals reached afterwards.
+    pub fn reach_outside_gate(&self, configured: imperium_config::LimitMode) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        if self.capped.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match crate::limits::current() {
+            Some(state) if state.enforcing() => {
+                let caps = state
+                    .terminal_command_caps()
+                    .ok_or_else(|| "there are no command caps to set".to_owned())?;
+                match self.pty.set_caps(caps) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("the terminal has no unit to cap".to_owned()),
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            // The settings say `enforce` but there is no cap state (the bootstrap failed): the
+            // mode cannot be honoured, so the terminal is refused like one with no unit.
+            None if configured == imperium_config::LimitMode::Enforce => {
+                return Err("the daemon has no cap state to enforce with".to_owned());
+            }
+            _ => tracing::warn!(
+                terminal = %self.id,
+                "a terminal reached from outside the desktop gate runs uncapped: caps are off or                  only warn, or the daemon has no cap units"
+            ),
+        }
+        self.capped.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -255,6 +306,18 @@ impl DaemonState {
         cols: u16,
         rows: u16,
     ) -> Result<TerminalInfo, TerminalError> {
+        self.open_terminal_from(session_id, cols, rows, Origin::Gated)
+            .await
+    }
+
+    /// [`DaemonState::open_terminal`] for a connection with the given [`Origin`].
+    pub async fn open_terminal_from(
+        &self,
+        session_id: &str,
+        cols: u16,
+        rows: u16,
+        origin: Origin,
+    ) -> Result<TerminalInfo, TerminalError> {
         let settings = self.terminal_settings();
         if !settings.enabled {
             return Err(TerminalError::Disabled);
@@ -305,6 +368,9 @@ impl DaemonState {
         spec.env = shell_env(std::env::vars_os(), session_id, &cwd);
         spec.cols = cols;
         spec.rows = rows;
+        // The shell runs in a `terminal` unit with no caps (S2); where the daemon has none,
+        // the terminal keeps its own job or supervisor.
+        spec.limits = crate::limits::current().and_then(|state| state.terminal_unit(session_id));
         // `spec.supervisor` and `spec.daemon` stay `None`: the Linux supervisor is this very
         // executable (`/proc/self/exe pty-supervisor`) watching this very process. They are
         // never taken from a caller.
@@ -330,7 +396,14 @@ impl DaemonState {
                 since: None,
             }),
             pty,
+            capped: std::sync::atomic::AtomicBool::new(false),
         });
+        if origin == Origin::Outside
+            && let Err(error) = terminal.reach_outside_gate(self.settings().limits.mode)
+        {
+            end_in_background(vec![terminal]);
+            return Err(TerminalError::Uncapped(error));
+        }
         let info = terminal.info();
         // Inserted first, then checked: archive and delete take the session out of the map
         // before they end its terminals, and shutdown sets `closing` before it takes them all,

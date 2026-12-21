@@ -1,0 +1,86 @@
+# The Imperium daemon as a long-lived server (docs/15-mobile-and-remote.md, "Running on a server").
+#
+# This file publishes nothing: the daemon's WebSocket stays on 127.0.0.1 inside the container. Reach
+# it over SSH (the socket folder below) or add docker-compose.tls.yml for the opt-in TLS listener.
+# Secrets are Docker secrets files (secrets/README.md), never environment variables.
+# `python3 deploy/server/check-compose.py` fails when this file or an override loosens any of that.
+name: imperium-server
+
+x-image: &image ghcr.io/densetsu152637/imperium-server:${IMPERIUM_IMAGE_TAG:-latest}
+
+services:
+  # A one-shot, root-with-three-capabilities service that hands the volumes to IMPERIUM_UID. Its
+  # shape is fixed (check-compose.py): the same image, no network, no secret, one script.
+  prepare:
+    image: *image
+    user: "0:0"
+    entrypoint: ["/usr/local/lib/imperium/prepare-volumes"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, FOWNER, DAC_OVERRIDE]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      disable: true
+    restart: "no"
+    environment:
+      IMPERIUM_UID: ${IMPERIUM_UID:-10001}
+      IMPERIUM_GID: ${IMPERIUM_GID:-10001}
+    volumes:
+      - imperium-config:/var/lib/imperium/config
+      - imperium-data:/var/lib/imperium/data
+      - imperium-cache:/var/lib/imperium/cache
+      - imperium-workspaces:/workspaces
+      - imperium-models:/models
+      - imperium-home:/home/imperium
+      - type: bind
+        source: ${IMPERIUM_SOCKET_DIR:-./run}
+        target: /run/imperium
+        bind:
+          create_host_path: true
+
+  imperium:
+    image: *image
+    # The SSH path needs the host account that owns the socket: set IMPERIUM_UID and IMPERIUM_GID
+    # to it (`id -u`, `id -g`). The default is the image's own user.
+    user: "${IMPERIUM_UID:-10001}:${IMPERIUM_GID:-10001}"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    depends_on:
+      prepare:
+        condition: service_completed_successfully
+    networks: [default]
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    healthcheck:
+      test: ["CMD", "imperium", "ping"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    volumes:
+      - imperium-config:/var/lib/imperium/config
+      - imperium-data:/var/lib/imperium/data
+      - imperium-cache:/var/lib/imperium/cache
+      - imperium-workspaces:/workspaces
+      - imperium-models:/models
+      - imperium-home:/home/imperium
+      # The only bind mount: the socket folder `imperium remote connect --server-dir` reads. The
+      # parent of this folder (the stack's own folder) must not be writable by other users.
+      - type: bind
+        source: ${IMPERIUM_SOCKET_DIR:-./run}
+        target: /run/imperium
+        bind:
+          create_host_path: true
+
+volumes:
+  imperium-config:
+  imperium-data:
+  imperium-cache:
+  imperium-workspaces:
+  imperium-models:
+  imperium-home:

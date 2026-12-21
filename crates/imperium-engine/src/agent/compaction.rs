@@ -50,7 +50,7 @@ impl Agent {
         let Some(window) = self.known_window(&self.model) else {
             return;
         };
-        let trigger = compact::trigger_tokens(window, at);
+        let trigger = compact::trigger_tokens(window, at, self.reply_headroom());
         let tokens = self.context_tokens(tools);
         if tokens < trigger {
             return;
@@ -104,8 +104,102 @@ impl Agent {
                 self.emit(SessionEvent::Notice {
                     message: format!("the conversation could not be compacted: {error}"),
                 });
+                // Without a summary the conversation still has to fit: old tool results give
+                // way, oldest first.
+                self.trim_to(tokens, trigger * compact::BELOW_TRIGGER_PERCENT / 100);
             }
         }
+    }
+
+    /// The deterministic fallback when a summary cannot be had: replaces old tool results of any
+    /// tool with stubs, oldest first, until the conversation of `tokens` is estimated at or
+    /// under `target` (or none is left to trim). The system prompt, the brief, the calls and the
+    /// recent turns stay. Returns the tokens freed.
+    pub(super) fn trim_to(&mut self, tokens: u64, target: u64) -> u64 {
+        let need = tokens.saturating_sub(target);
+        if need == 0 {
+            return 0;
+        }
+        let keep = self.shared.harness.clear_after_turns.max(1) as usize;
+        let mut trimmed = compact::trim_results(&self.messages, keep, need, &|content| {
+            self.already_ejected(content)
+        });
+        let mut freed: u64 = trimmed.iter().map(|result| result.freed_tokens).sum();
+        if freed < need && keep > 1 {
+            // Not enough outside the usual recent turns: only the newest turn is kept whole.
+            trimmed = compact::trim_results(&self.messages, 1, need, &|content| {
+                self.already_ejected(content)
+            });
+            freed = trimmed.iter().map(|result| result.freed_tokens).sum();
+        }
+        if trimmed.is_empty() {
+            return 0;
+        }
+        for result in &trimmed {
+            if let ChatMessage::Tool { content, .. } = &mut self.messages[result.index] {
+                *content = result.stub.clone();
+            }
+        }
+        // The reported size still stands, less what was freed: the next estimate is not left to
+        // the heuristic, which would count the whole conversation again.
+        self.last_reported = reported_after_trim(self.last_reported, freed);
+        self.last_call = None;
+        self.checkpoint();
+        self.emit(SessionEvent::Notice {
+            message: format!(
+                "trimmed {} old tool results (about {freed} tokens) so the conversation fits the context window; the calls stay",
+                trimmed.len()
+            ),
+        });
+        freed
+    }
+
+    /// Cuts the required part of `manifest` to a share of this model's window
+    /// ([`CONTEXT_SHARE_PERCENT`]), so a small model keeps room to work, and tells the user what
+    /// was demoted to suggested or skipped.
+    pub(super) fn fit_manifest(&self, manifest: &mut imperium_workflow::LoadManifest) {
+        let window = self.tool_window().unwrap_or(DEFAULT_WINDOW_TOKENS);
+        manifest.fit(context_budget(window));
+        if !manifest.skipped.is_empty() || !manifest.demoted.is_empty() {
+            self.emit(SessionEvent::Notice {
+                message: manifest_notice(manifest, window),
+            });
+        }
+    }
+
+    /// Ends the turn with [`Self::refuse_oversized`]'s reason when the conversation cannot fit
+    /// the window: the outcome to return, or None to go on.
+    pub(super) fn fail_if_oversized(
+        &mut self,
+        tools: &[(Category, String)],
+        total: Usage,
+    ) -> Option<TurnOutcome> {
+        let message = self.refuse_oversized(tools)?;
+        self.emit(SessionEvent::TurnFailed {
+            message: message.clone(),
+        });
+        Some(self.outcome(message, false, total))
+    }
+
+    /// Never sends a request known to exceed the window: past 90% of the model's known window
+    /// the oldest tool results are trimmed down to 80%; when the conversation still would not
+    /// fit, the reason, for a turn that fails with it instead of a rejected request.
+    pub(super) fn refuse_oversized(&mut self, tools: &[(Category, String)]) -> Option<String> {
+        let window = self.known_window(&self.model)?;
+        let mut tokens = self.context_tokens(tools);
+        if tokens <= window * 90 / 100 {
+            return None;
+        }
+        if self.trim_to(tokens, window * 80 / 100) > 0 {
+            tokens = self.context_tokens(tools);
+        }
+        (tokens > window).then(|| {
+            format!(
+                "the conversation (about {tokens} tokens) does not fit this model's {window}-token \
+                 context window, and nothing more can be trimmed; start a new session or use a \
+                 model with a larger window"
+            )
+        })
     }
 
     /// Replaces the results of repeatable tools from older turns with stubs
@@ -119,7 +213,9 @@ impl Agent {
             return false;
         }
         let keep = self.shared.harness.clear_after_turns.max(1) as usize;
-        let stale = compact::stale_results(&self.messages, keep);
+        let stale = compact::stale_results(&self.messages, keep, &|content| {
+            self.already_ejected(content)
+        });
         let freed: u64 = stale.iter().map(|result| result.freed_tokens).sum();
         let after = tokens.saturating_sub(freed);
         if stale.is_empty() || after >= trigger * compact::BELOW_TRIGGER_PERCENT / 100 {
@@ -369,7 +465,9 @@ impl Agent {
         });
         let (mut summary, mut summary_model) = self.summarise(target, cut, allowance).await?;
         for _ in 0..compact::MAX_ATTEMPTS {
-            let block = compact::summary_block(&summary, &loaded);
+            // The summary is written from the conversation's material: it may not pose as a
+            // scope's summary, stub or index either.
+            let block = compact::summary_block(&self.defang_incoming(summary.clone()), &loaded);
             let pinned = compact::pinned_context(&self.messages, &self.spans, cut);
             let (mut messages, mut spans) =
                 compact::rebuild(&self.messages, &self.spans, cut, &block, &pinned);
@@ -377,16 +475,20 @@ impl Agent {
                 reattach_state(&mut messages, &mut spans, &self.state);
             }
             crate::plan::reattach(&mut messages, &mut spans, lock(&self.plan).as_ref());
+            if self.scopes.enabled() {
+                crate::scope_eject::reattach_index(&mut messages, &mut spans, self.scopes.index());
+            }
             let after = self
                 .measure_for(target, &messages, &spans, &tools, scale)
                 .await?;
             let after_tokens = after.total();
             if after_tokens <= budget {
                 let summarised_messages = u32::try_from(cut - 1).unwrap_or(u32::MAX);
+                let merged = compact::merges(&self.messages, cut);
                 self.messages = messages;
                 self.spans = spans;
                 // The tags were by message index, which the rebuild moved.
-                self.scopes.truncate(0);
+                self.scopes.rebuilt(cut, merged);
                 self.last_reported = None;
                 self.last_call = None;
                 // The earlier `tool_search` results are gone: parameters are advised again.
@@ -473,7 +575,6 @@ impl Agent {
             candidates.push(target);
         }
         let mut failures = Vec::new();
-        let holder = self.holder();
         for model in candidates {
             // A conversation holding labelled (secret) data is never read by a hosted model,
             // to summarise it included.
@@ -485,65 +586,77 @@ impl Agent {
                 ));
                 continue;
             }
-            if let Some(message) = self.budget_stop_for(&model.spec).await {
-                failures.push(format!("{}: {message}", model.spec));
-                continue;
-            }
-            let (client, lease) = match self
-                .until_stopped(self.client_for(model, &holder, None, false))
-                .await?
-            {
-                Ok(client) => client,
-                Err(error) => {
-                    failures.push(format!("{}: {error}", model.spec));
-                    continue;
-                }
-            };
-            let mut ignore = |_: &str| {};
-            let started = Instant::now();
-            let completion = self
-                .until_stopped(client.stream(
-                    ChatRequest {
-                        model: &model.model,
-                        messages: &request,
-                        tools: &[],
-                        slot: lease.as_ref().and_then(|lease| lease.slot),
-                        max_tokens: lease.as_ref().and_then(|lease| lease.max_tokens),
-                        // A summary needs no deliberation: no reasoning control is sent.
-                        effort: None,
-                    },
-                    &mut ignore,
-                ))
-                .await;
-            drop(lease);
-            let completion = completion?;
-            if let Err(error) = &completion {
-                self.book_failed_call(error, &model.spec);
-            }
-            // The summary was a paid call: it counts toward budgets like any other.
-            if let Ok(done) = &completion
-                && let Some(usage) = &done.usage
-            {
-                self.emit(SessionEvent::ModelCallCompleted {
-                    model: model.spec.clone(),
-                    usage: token_usage(usage),
-                    duration_ms: millis(started.elapsed()),
-                    queue_wait_ms: None,
-                    time_to_first_token_ms: None,
-                    tokens_per_sec: None,
-                    cost_usd: usage.cost(model.pricing.as_ref()),
-                    cost_currency: currency_of(usage),
-                });
-            }
-            match completion {
-                Ok(completion) if !completion.text.trim().is_empty() => {
-                    return Ok((completion.text.trim().to_string(), model.spec.clone()));
-                }
-                Ok(_) => failures.push(format!("{} wrote no summary", model.spec)),
+            match self.complete_summary(model, &request).await? {
+                Ok(summary) => return Ok((summary, model.spec.clone())),
                 Err(error) => failures.push(format!("{}: {error}", model.spec)),
             }
         }
         Err(SwitchError::Summary(failures.join("; ")))
+    }
+
+    /// One summary call: `request` to `model`, with no tools and no reasoning control. The
+    /// summary, or why there is none (a budget stop, an unreachable model, a failed call, an
+    /// empty reply). The call counts toward budgets like any other. Fails only when the user
+    /// stops the session.
+    pub(super) async fn complete_summary(
+        &self,
+        model: &ResolvedModel,
+        request: &[ChatMessage],
+    ) -> Result<Result<String, String>, SwitchError> {
+        if let Some(message) = self.budget_stop_for(&model.spec).await {
+            return Ok(Err(message));
+        }
+        let holder = self.holder();
+        let ticket = match self
+            .until_stopped(self.client_for(model, &holder, None, false))
+            .await?
+        {
+            Ok(ticket) => ticket,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let mut ignore = |_: &str| {};
+        let started = Instant::now();
+        let completion = self
+            .until_stopped(ticket.client.stream(
+                ChatRequest {
+                    model: &model.model,
+                    messages: request,
+                    tools: &[],
+                    slot: ticket.slot(),
+                    max_tokens: ticket.max_tokens(),
+                    // A summary needs no deliberation: no reasoning control is sent.
+                    effort: None,
+                },
+                &mut ignore,
+            ))
+            .await;
+        drop(ticket);
+        let completion = completion?;
+        if let Err(error) = &completion {
+            self.book_failed_call(error, &model.spec);
+        }
+        // The summary was a paid call: it counts toward budgets like any other.
+        if let Ok(done) = &completion
+            && let Some(usage) = &done.usage
+        {
+            self.emit(SessionEvent::ModelCallCompleted {
+                model: model.spec.clone(),
+                usage: token_usage(usage),
+                duration_ms: millis(started.elapsed()),
+                queue_wait_ms: None,
+                time_to_first_token_ms: None,
+                tokens_per_sec: None,
+                cost_usd: usage.cost(model.pricing.as_ref()),
+                cost_currency: currency_of(usage),
+            });
+        }
+        Ok(match completion {
+            Ok(completion) if !completion.text.trim().is_empty() => {
+                Ok(completion.text.trim().to_string())
+            }
+            Ok(_) => Err("wrote no summary".to_string()),
+            Err(error) => Err(error.to_string()),
+        })
     }
 
     /// Measures `messages` as `model` would read them.
@@ -555,7 +668,7 @@ impl Agent {
         tools: &[(Category, String)],
         scale: Option<f64>,
     ) -> Result<Measured, SwitchError> {
-        let (client, _lease) = self
+        let ticket = self
             .until_stopped(self.client_for(model, &self.holder(), None, false))
             .await?
             .map_err(SwitchError::Unavailable)?;
@@ -564,11 +677,12 @@ impl Agent {
             spans,
             tools,
         };
-        self.until_stopped(
-            self.shared
-                .tokens
-                .measure(client.as_ref(), model, &request, scale),
-        )
+        self.until_stopped(self.shared.tokens.measure(
+            ticket.client.as_ref(),
+            model,
+            &request,
+            scale,
+        ))
         .await
     }
 
@@ -597,5 +711,67 @@ impl Agent {
         };
         let estimate = request.estimate();
         (estimate > 0).then(|| (prompt_tokens as f64 / estimate as f64).clamp(0.5, 3.0))
+    }
+}
+
+/// The last reported prompt size after `freed` tokens of results became stubs: the messages it
+/// covers keep their positions, so it stays valid, less what was freed. None stays None.
+fn reported_after_trim(reported: Option<(usize, u64)>, freed: u64) -> Option<(usize, u64)> {
+    reported.map(|(covered, prompt)| (covered, prompt.saturating_sub(freed)))
+}
+
+/// Share of the model's window, in percent, that required workflow context may take; the rest
+/// of what the workflow names is suggested.
+const CONTEXT_SHARE_PERCENT: u64 = 25;
+
+/// The tokens of required workflow context a session may be made to load: a share of its
+/// window ([`CONTEXT_SHARE_PERCENT`]).
+fn context_budget(window: u64) -> u32 {
+    u32::try_from(window * CONTEXT_SHARE_PERCENT / 100).unwrap_or(u32::MAX)
+}
+
+/// The notice for a manifest that was cut to fit, or had stale entries left out.
+fn manifest_notice(manifest: &imperium_workflow::LoadManifest, window: u64) -> String {
+    let mut parts = Vec::new();
+    if !manifest.demoted.is_empty() {
+        parts.push(format!(
+            "required context over {CONTEXT_SHARE_PERCENT}% of the {window}-token window is only suggested: {}",
+            manifest.demoted.join(", ")
+        ));
+    }
+    if !manifest.skipped.is_empty() {
+        parts.push(format!(
+            "not found in the workflow pack, so skipped: {}",
+            manifest.skipped.join(", ")
+        ));
+    }
+    format!("Workflow context: {}", parts.join("; "))
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::reported_after_trim;
+
+    #[test]
+    fn a_trim_lowers_the_reported_size_by_what_it_freed_instead_of_dropping_it() {
+        assert_eq!(
+            reported_after_trim(Some((12, 9_000)), 2_500),
+            Some((12, 6_500))
+        );
+        assert_eq!(reported_after_trim(Some((12, 1_000)), 2_500), Some((12, 0)));
+        assert_eq!(reported_after_trim(None, 2_500), None);
+    }
+
+    #[test]
+    fn the_manifest_notice_is_one_sentence_per_part() {
+        let manifest = imperium_workflow::LoadManifest {
+            demoted: vec!["a.md".into(), "b.md".into()],
+            skipped: vec!["gone.md".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::manifest_notice(&manifest, 8_192),
+            "Workflow context: required context over 25% of the 8192-token window is only suggested: a.md, b.md; not found in the workflow pack, so skipped: gone.md"
+        );
     }
 }

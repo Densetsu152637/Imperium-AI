@@ -104,6 +104,7 @@ async fn a_chat_turn_streams_events_to_the_client() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();
@@ -176,6 +177,7 @@ async fn a_topic_choice_stops_and_restores_session_events() {
         agent_id: None,
         confirm_budget: None,
         attachments: Vec::new(),
+        typed: false,
     };
 
     // Subscribed to the session, then narrowed to another topic: its events stop.

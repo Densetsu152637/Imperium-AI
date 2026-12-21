@@ -10,6 +10,7 @@ description = "The Imperium Workflow Contract: workflow packs, context retrieval
 [dependencies]
 imperium-api = { version = "0.2.0", path = "../imperium-api" }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 sha2 = "0.11.1"
 thiserror = "2.0.21"
 toml = "1.2.1"

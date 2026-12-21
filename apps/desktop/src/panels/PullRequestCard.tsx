@@ -14,11 +14,9 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import type { ConfigDescribeResult, PrMergeMethod, PrStatus, PullRequestsChangedParams } from "@imperium/protocol";
 
-import { Badge } from "../components/Badge";
-import { Notice } from "../components/Notice";
+import { Badge, Notice, ToolState } from "@imperium/ui";
 import { Select } from "../components/Select";
 import { Switch } from "../components/Switch";
-import { ToolState } from "../components/ToolState";
 import type { DaemonClient } from "@imperium/client";
 import { withAttachedDaemon } from "../daemon/userCall";
 import { message } from "../shared/plainText";

@@ -8,9 +8,8 @@ import { useState } from "react";
 
 import type { DownloadJob, HfFilesResult } from "@imperium/protocol";
 
-import { Badge } from "../components/Badge";
+import { Badge, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
 import type { DaemonClient } from "@imperium/client";
 import { approxSize, downloadable, type HouseModel } from "../models/houseModels";
 

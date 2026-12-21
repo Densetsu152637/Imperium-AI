@@ -14,6 +14,12 @@
 // This file is plain JavaScript on purpose: the app embeds it, as text, into every mod frame (the
 // frame runs it where the module runs), and `behaviour.test.ts` runs the very same file in Node.
 // Keep it ASCII and free of imports.
+//
+// Large switches on purpose: `check` (one arm per WebAssembly opcode) and `readBody` (one arm per
+// section id) are the binary-format parser the bound proof rests on. Each arm is the module
+// format's own rule, in the format's order, so the validator reads like the specification; arms
+// share the reader `r` and the running `count`, and splitting them into a handler table would
+// scatter the proof across functions without removing any branch.
 
 /** Hard limits. The module's own declarations are checked against these before it is compiled. */
 export const LIMITS = Object.freeze({

@@ -17,6 +17,9 @@ const SHAPE: LayoutShape = {
   modules: { agents: ["mod:nursery:pets"] },
 };
 
+/** What importing makes of a shape that never placed the Files panel: it is closed. */
+const withFilesClosed = (shape: LayoutShape): LayoutShape => ({ ...shape, hidden: [...shape.hidden, "files"] });
+
 const valid = () => JSON.parse(presetText(makePreset(SHAPE, "Wide review"))) as Record<string, unknown>;
 const refused = (data: unknown) => {
   const result = parsePreset(typeof data === "string" ? data : JSON.stringify(data));
@@ -30,8 +33,8 @@ test("an exported preset imports as the same layout, with the mods it needs list
   assert.deepEqual(preset.mods, ["clock", "nursery"]);
   const result = parsePreset(presetText(preset));
   assert.ok(result.ok);
-  assert.deepEqual(result.preset.shape, SHAPE);
-  assert.deepEqual(result.preset, preset);
+  assert.deepEqual(result.preset.shape, withFilesClosed(SHAPE));
+  assert.deepEqual(result.preset, { ...preset, shape: withFilesClosed(preset.shape) });
 });
 
 test("a preset is plain data: version 1, no code, a readable file name", () => {
@@ -94,7 +97,7 @@ test("importing never changes what it reads: the parsed layout owns its data", (
   const second = parsePreset(text);
   assert.ok(first.ok && second.ok);
   first.preset.shape.hidden.push("models");
-  assert.deepEqual(second.preset.shape.hidden, SHAPE.hidden);
+  assert.deepEqual(second.preset.shape.hidden, withFilesClosed(SHAPE).hidden);
 });
 
 test("a preset lists the mods it needs, and missing ones are found against the installed list", () => {
@@ -123,6 +126,19 @@ test("odd mod and panel ids (spaces, slashes, colons, long) survive export and i
   assert.deepEqual(preset.mods, ["long", "my mod/é@1:a"], "a mod id with a colon is not truncated when the installed mods are known");
   const result = parsePreset(presetText(preset));
   assert.ok(result.ok);
-  assert.deepEqual(result.preset, preset);
+  assert.deepEqual(result.preset, { ...preset, shape: withFilesClosed(preset.shape) });
   assert.equal(modOf(odd, ["my mod/é@1:a"]), "my mod/é@1:a");
+});
+
+test("a preset that never placed the Files panel leaves it closed; one that places or closes it is kept", () => {
+  const closed = (data: Record<string, unknown>) => {
+    const result = parsePreset(JSON.stringify(data));
+    assert.ok(result.ok);
+    return result.ok ? result.preset.shape.hidden : [];
+  };
+  assert.deepEqual(closed(valid()), ["usage", "mod:clock:tick", "files"]);
+  assert.deepEqual(closed({ ...valid(), arrangement: null, hidden: [] }), ["files"]);
+  assert.deepEqual(closed({ ...valid(), hidden: ["files"] }), ["files"]);
+  const placed = { ...valid(), arrangement: [{ id: "main", panels: ["session", "files"] }], hidden: [] };
+  assert.deepEqual(closed(placed), []);
 });

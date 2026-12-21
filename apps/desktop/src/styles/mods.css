@@ -10,6 +10,43 @@
   background: transparent;
 }
 
+/* A trusted mod's panel in the app's own window, and why it is not running. */
+.mod-main {
+  min-height: 6rem;
+  padding: var(--space);
+}
+
+.mod-main-status {
+  margin: 0;
+  padding: var(--space);
+  color: var(--muted);
+  font-size: var(--fs-xs);
+}
+
+/* Install dialog */
+.mod-install {
+  display: grid;
+  gap: var(--space);
+  margin-bottom: var(--space);
+}
+
+.mod-install-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: calc(var(--space) * 0.5) var(--space);
+  margin: 0;
+}
+
+.mod-install-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.mod-install-hash {
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
+}
+
 /* Pet */
 .pet {
   display: flex;

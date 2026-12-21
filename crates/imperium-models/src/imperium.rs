@@ -30,10 +30,10 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use imperium_api::cloud_host;
 use imperium_api::{BillingCurrency, Charged, Usage};
-use imperium_cloud_api::currency::Currency;
-use imperium_cloud_api::error::{Charge, ErrorBody, ErrorCode};
-use imperium_cloud_api::key::ApiKey;
-use imperium_cloud_api::policy::{DATA_POLICY_HEADER, DataPolicy, REQUEST_ID_HEADER, RequestId};
+use imperium_cloud_client::currency::Currency;
+use imperium_cloud_client::error::{Charge, ErrorBody, ErrorCode};
+use imperium_cloud_client::key::ApiKey;
+use imperium_cloud_client::policy::{DATA_POLICY_HEADER, DataPolicy, REQUEST_ID_HEADER, RequestId};
 use reqwest::header::AUTHORIZATION;
 
 use crate::DataLines;

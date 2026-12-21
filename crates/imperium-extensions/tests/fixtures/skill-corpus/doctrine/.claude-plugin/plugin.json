@@ -1,0 +1,28 @@
+{
+  "name": "doctrine",
+  "displayName": "Imperium Doctrine",
+  "version": "0.3.2",
+  "description": "Imperium Doctrine agent workflow for Claude Code: enforcement hooks (git guards, leaf-only push and spawn denial, structured result gate, lesson capture), session-start workflow loading and root-only personality injection.",
+  "author": {
+    "name": "Nicholas Bisset"
+  },
+  "homepage": "https://github.com/Densetsu152637/Imperium-Doctrine",
+  "repository": "https://github.com/Densetsu152637/Imperium-Doctrine",
+  "license": "MIT",
+  "keywords": ["workflow", "agents", "hooks", "git-guard"],
+  "workflows": [],
+  "userConfig": {
+    "personality": {
+      "type": "string",
+      "title": "Root personality",
+      "description": "Optional personality file name from personalities/ (for example luxion.md). Applied to the main session only. Leave empty for none.",
+      "default": ""
+    },
+    "workflowDir": {
+      "type": "string",
+      "title": "Workflow directory",
+      "description": "Optional absolute path of a local Imperium Doctrine checkout whose workflows/AGENTS.root.md and CLAUDE.md are loaded at session start, so edits apply without a plugin update. Leave empty to use the installed plugin.",
+      "default": ""
+    }
+  }
+}

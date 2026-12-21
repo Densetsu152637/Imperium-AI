@@ -1,0 +1,46 @@
+#!/bin/bash
+# The one-shot `prepare` service's fixed script. Named volumes are created owned by the image's
+# user (10001); with IMPERIUM_UID and IMPERIUM_GID set to another account they must be handed to
+# it before the daemon starts. For each mounted root it compares the owner of the root with
+# IMPERIUM_UID:IMPERIUM_GID and runs a recursive `chown -R -P -h` (never following a symbolic
+# link) only when the owner differs, so an ordinary start walks nothing. It then sets the socket
+# folder to 0700. It runs no Imperium code and is given no network and no secrets.
+set -eu
+
+uid="${IMPERIUM_UID:-10001}"
+gid="${IMPERIUM_GID:-10001}"
+case "$uid$gid" in
+  '' | *[!0-9]*)
+    echo "prepare-volumes: IMPERIUM_UID and IMPERIUM_GID must be numbers" >&2
+    exit 1
+    ;;
+esac
+if [ "$uid" = 0 ] || [ "$gid" = 0 ]; then
+  echo "prepare-volumes: the daemon must not run as root; set IMPERIUM_UID and IMPERIUM_GID" >&2
+  exit 1
+fi
+
+roots=(
+  /var/lib/imperium/config
+  /var/lib/imperium/data
+  /var/lib/imperium/cache
+  /workspaces
+  /models
+  /home/imperium
+  /run/imperium
+)
+
+for root in "${roots[@]}"; do
+  # A mount that is not there (a service that does not use it) or a link is skipped.
+  if [ -L "$root" ] || [ ! -d "$root" ]; then continue; fi
+  owner="$(stat -c '%u:%g' -- "$root")"
+  if [ "$owner" != "$uid:$gid" ]; then
+    echo "prepare-volumes: $root is owned by $owner; handing it to $uid:$gid"
+    chown -R -P -h "$uid:$gid" -- "$root"
+  fi
+done
+
+# The socket folder: 0700, and the SSH account (or the daemon) must own it.
+if [ -d /run/imperium ] && [ ! -L /run/imperium ]; then
+  chmod 0700 -- /run/imperium
+fi

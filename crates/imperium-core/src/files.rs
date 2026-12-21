@@ -21,9 +21,14 @@
 //! answered only to the user's own process (`rpc/files.rs`), because the files a session can
 //! reach are not all files its agents may read.
 
+mod baseline;
+mod judge;
+mod list;
+mod locate;
 mod names;
 mod open;
 mod read;
+mod stat;
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -34,7 +39,9 @@ use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
 use imperium_protocol::methods::{
-    FileContent, FileRoot, FileRootKind, FilesReadParams, SessionWorktree,
+    FILES_STAT_MAX, FileContent, FileRoot, FileRootKind, FilesBaselineParams, FilesBaselineResult,
+    FilesListParams, FilesListResult, FilesLocateParams, FilesLocateResult, FilesReadParams,
+    FilesStatParams, FilesStatResult, SessionWorktree,
 };
 use imperium_tools::Workspace;
 use serde::{Deserialize, Serialize};
@@ -42,7 +49,8 @@ use serde::{Deserialize, Serialize};
 use crate::state::DaemonState;
 use open::OpenError;
 
-pub use read::{MAX_IMAGE, MAX_TEXT};
+pub use list::MAX_ENTRIES;
+pub use read::{MAX_EDITABLE, MAX_IMAGE, MAX_TEXT};
 
 /// Holds the file roots of some sessions shut (see [`FileService::pause`]) until dropped.
 #[derive(Debug)]
@@ -101,6 +109,8 @@ pub enum FilesError {
     Io(io::Error),
     #[error("the read could not run: {0}")]
     Join(String),
+    #[error("{0} files were named; at most 50 are answered at once")]
+    TooMany(usize),
 }
 
 /// A root as the session record keeps it: the folder as the workspace names it, the canonical
@@ -163,6 +173,8 @@ struct Root {
     label: String,
     kind: FileRootKind,
     state: Mutex<RootState>,
+    /// The identities of the git folders of the repository the root is in (found once).
+    git_ids: std::sync::OnceLock<Vec<String>>,
 }
 
 impl Root {
@@ -200,6 +212,19 @@ impl SessionFiles {
     fn records(&self) -> Vec<RecordedRoot> {
         self.roots.iter().filter_map(Root::record).collect()
     }
+
+    /// The canonical path each root was recorded with, by index.
+    fn canonicals(&self) -> Vec<Option<PathBuf>> {
+        self.roots
+            .iter()
+            .map(
+                |root| match &*root.state.lock().unwrap_or_else(PoisonError::into_inner) {
+                    RootState::Recorded { canonical, .. } => Some(canonical.clone()),
+                    RootState::Unrecorded(_) => None,
+                },
+            )
+            .collect()
+    }
 }
 
 type Key = (String, u32);
@@ -233,6 +258,8 @@ impl Handles {
 pub struct FileService {
     sessions: Mutex<HashMap<String, Arc<SessionFiles>>>,
     handles: Mutex<Handles>,
+    /// The daemon's own folders, by identity, for the guarded-target judgement.
+    folders: judge::DaemonFolders,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -278,6 +305,7 @@ impl FileService {
                 folder,
                 kind: spec.kind,
                 state: Mutex::new(state),
+                git_ids: std::sync::OnceLock::new(),
             });
         }
         let files = Arc::new(SessionFiles {
@@ -438,6 +466,46 @@ impl FileService {
     }
 }
 
+impl FileService {
+    /// Notes the daemon's folders: the ones no session's file may be below (`refused`) and the
+    /// sessions' folders inside them (`allowed`). A folder not there yet is noted when it is.
+    pub(crate) fn record_daemon_folders(&self, refused: &[PathBuf], allowed: &[PathBuf]) {
+        self.folders.record(refused, allowed);
+    }
+
+    /// [`Self::with_root`] for work that judges what it opens: it also gets the root's recorded
+    /// path and what the judgement needs.
+    fn with_root_judged<T>(
+        &self,
+        files: &SessionFiles,
+        index: u32,
+        work: impl FnOnce(&Dir, &judge::Context<'_>) -> Result<T, FilesError>,
+    ) -> Result<(T, bool), FilesError> {
+        self.with_root(files, index, |dir| {
+            let root = files
+                .roots
+                .get(index as usize)
+                .ok_or(FilesError::NoRoot(index))?;
+            let canonical = files
+                .canonicals()
+                .get(index as usize)
+                .cloned()
+                .flatten()
+                .ok_or(FilesError::NoRoot(index))?;
+            let plain = imperium_tools::file_locks::plain(&canonical);
+            let git_ids = root.git_ids.get_or_init(|| judge::git_folder_ids(&plain));
+            work(
+                dir,
+                &judge::Context {
+                    folders: &self.folders,
+                    git_ids,
+                    root: &plain,
+                },
+            )
+        })
+    }
+}
+
 /// Canonicalises a root and records its identity, or says why it could not be.
 fn identify(path: &Path) -> RootState {
     let unrecorded = |why: String| RootState::Unrecorded(why);
@@ -507,16 +575,50 @@ impl DaemonState {
             .collect())
     }
 
-    /// `files.read`: one read of a file below one of the session's roots.
+    /// Notes the daemon's folders for the guarded-target judgement: `<data>` and `<config>`, and
+    /// the folders of sessions inside them (`workspaces.root`, the worktree folders).
+    fn record_daemon_folders(&self) {
+        let data = self.paths().data_dir().to_path_buf();
+        let mut allowed = vec![
+            self.settings().workspaces.root(self.paths()),
+            data.join("worktrees"),
+        ];
+        allowed.extend(
+            self.environments()
+                .list()
+                .into_iter()
+                .filter_map(|env| env.worktree_dir)
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from),
+        );
+        self.files
+            .record_daemon_folders(&[data, self.paths().config_dir().to_path_buf()], &allowed);
+    }
+
+    /// `files.read`: one read of a file below one of the session's roots. A read with neither
+    /// `offset` nor `length` of a text file of at most 4 MiB is the editable read (the whole
+    /// file, from one handle, with its hash and whether a save would be accepted); any other is
+    /// a page.
     pub async fn files_read(&self, params: FilesReadParams) -> Result<FileContent, FilesError> {
         let files = self.session_files(&params.session_id)?;
         // Spelling first: a refused path never reaches the file system.
         names::components(&params.path)?;
+        self.record_daemon_folders();
         let service = Arc::clone(&self.files);
         let work = {
             let files = Arc::clone(&files);
             move || {
                 let names = names::components(&params.path)?;
+                if params.offset.is_none() && params.length.is_none() {
+                    return service.with_root_judged(&files, params.root, |dir, context| {
+                        let opened = judge::open(dir, context.root, &names)?;
+                        if opened.file.is_none() {
+                            return Err(FilesError::Missing);
+                        }
+                        let verdict = judge::judge(&opened, context);
+                        read::read_whole(opened, &verdict)
+                    });
+                }
                 let (offset, length) = (
                     params.offset.unwrap_or(0),
                     params.length.unwrap_or(MAX_TEXT),
@@ -533,6 +635,141 @@ impl DaemonState {
             self.record_root_ids(&files.id, &files.records());
         }
         Ok(content)
+    }
+
+    /// `files.stat`: whether up to 50 files exist and what identifies them now.
+    pub async fn files_stat(&self, params: FilesStatParams) -> Result<FilesStatResult, FilesError> {
+        let files = self.session_files(&params.session_id)?;
+        if params.files.len() > FILES_STAT_MAX {
+            return Err(FilesError::TooMany(params.files.len()));
+        }
+        for file in &params.files {
+            names::components(&file.path)?;
+        }
+        self.record_daemon_folders();
+        let service = Arc::clone(&self.files);
+        let work = {
+            let files = Arc::clone(&files);
+            move || {
+                let mut rerecorded = false;
+                let mut found = Vec::with_capacity(params.files.len());
+                for file in &params.files {
+                    let names = names::components(&file.path)?;
+                    let (mut stat, again) =
+                        service.with_root_judged(&files, file.root, |dir, context| {
+                            stat::stat_one(dir, context.root, &names, params.with_hash)
+                        })?;
+                    stat.root = file.root;
+                    stat.path.clone_from(&file.path);
+                    rerecorded |= again;
+                    found.push(stat);
+                }
+                Ok::<_, FilesError>((FilesStatResult { files: found }, rerecorded))
+            }
+        };
+        let (result, rerecorded) = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| FilesError::Join(error.to_string()))??;
+        if rerecorded {
+            self.record_root_ids(&files.id, &files.records());
+        }
+        Ok(result)
+    }
+
+    /// `files.baseline`: the file as it was at the session's last checkpoint (or `HEAD`).
+    pub async fn files_baseline(
+        &self,
+        params: FilesBaselineParams,
+    ) -> Result<FilesBaselineResult, FilesError> {
+        let files = self.session_files(&params.session_id)?;
+        names::components(&params.path)?;
+        self.record_daemon_folders();
+        let service = Arc::clone(&self.files);
+        let state = self
+            .this()
+            .ok_or_else(|| FilesError::Unavailable("the daemon is stopping".to_owned()))?;
+        let work = {
+            let files = Arc::clone(&files);
+            move || {
+                let names = names::components(&params.path)?;
+                let (final_path, rerecorded) =
+                    service.with_root_judged(&files, params.root, |dir, context| {
+                        match judge::open(dir, context.root, &names) {
+                            Ok(opened) => Ok(Some(opened.final_path)),
+                            // A new file, even in a folder that is not there yet, has no baseline.
+                            Err(FilesError::Missing) => Ok(None),
+                            Err(error) => Err(error),
+                        }
+                    })?;
+                let found = match final_path {
+                    Some(path) => baseline::baseline(&state, &files.id, &path),
+                    None => FilesBaselineResult {
+                        source: imperium_protocol::methods::BaselineSource::None,
+                        text: None,
+                        agent_changed_this_session: false,
+                    },
+                };
+                Ok::<_, FilesError>((found, rerecorded))
+            }
+        };
+        let (result, rerecorded) = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| FilesError::Join(error.to_string()))??;
+        if rerecorded {
+            self.record_root_ids(&files.id, &files.records());
+        }
+        Ok(result)
+    }
+
+    /// `files.list`: the entries of one folder below one of the session's roots.
+    pub async fn files_list(&self, params: FilesListParams) -> Result<FilesListResult, FilesError> {
+        let files = self.session_files(&params.session_id)?;
+        let path = params.path.unwrap_or_default();
+        let show_ignored = params.show_ignored;
+        names::components(&path)?;
+        let service = Arc::clone(&self.files);
+        let work = {
+            let files = Arc::clone(&files);
+            move || {
+                let names = names::components(&path)?;
+                service.with_root(&files, params.root, |dir| {
+                    let root = files
+                        .canonicals()
+                        .into_iter()
+                        .nth(params.root as usize)
+                        .flatten();
+                    list::list(dir, root.as_deref(), &names, show_ignored)
+                })
+            }
+        };
+        let (listed, rerecorded) = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| FilesError::Join(error.to_string()))??;
+        if rerecorded {
+            self.record_root_ids(&files.id, &files.records());
+        }
+        Ok(listed)
+    }
+
+    /// `files.locate`: the `{root, path}` of an absolute path, or one relative to the working
+    /// folder, when it lies inside one of the session's roots.
+    pub async fn files_locate(
+        &self,
+        params: FilesLocateParams,
+    ) -> Result<FilesLocateResult, FilesError> {
+        let files = self.session_files(&params.session_id)?;
+        let service = Arc::clone(&self.files);
+        let work = {
+            let files = Arc::clone(&files);
+            move || locate::locate(&service, &files, &params.path)
+        };
+        let (located, rerecorded) = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|error| FilesError::Join(error.to_string()))??;
+        if rerecorded {
+            self.record_root_ids(&files.id, &files.records());
+        }
+        Ok(located)
     }
 
     fn session_files(&self, session_id: &str) -> Result<Arc<SessionFiles>, FilesError> {

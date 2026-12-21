@@ -198,10 +198,14 @@ pub struct SessionControlParams {
     /// empty title lets the session be titled automatically again), `archive` (stop the session and keep its journal; announced with `session.updated`),
     /// `unarchive` (resume an archived session), `stop` (halt the root and every subagent at
     /// their next safe point; queued messages wait; kept across restarts; see `work_stopped`),
-    /// or `resume` (continue a stopped session; not to be confused with `resume_now`, which ends
-    /// a usage-limit wait).
+    /// `resume` (continue a stopped session; not to be confused with `resume_now`, which ends
+    /// a usage-limit wait), or `set_harness` (with `harness`: `native`, a profile, a package or
+    /// a `.ratio` file; takes effect at the next turn, refused while a turn runs with `-32006`,
+    /// the user's own call; added in 0.103), or `release_on_idle` (the calling connection takes
+    /// the session over as its task, as `session.create` `release_on_idle` does: for a client
+    /// that connected again; added in 0.110).
     #[ts(
-        type = "\"set_resume_policy\" | \"resume_now\" | \"watch\" | \"unwatch\" | \"set_model\" | \"set_effort\" | \"set_permission_mode\" | \"compact\" | \"set_pinned\" | \"rename\" | \"archive\" | \"unarchive\" | \"stop\" | \"resume\""
+        type = "\"set_resume_policy\" | \"resume_now\" | \"watch\" | \"unwatch\" | \"set_model\" | \"set_effort\" | \"set_permission_mode\" | \"compact\" | \"set_pinned\" | \"rename\" | \"archive\" | \"unarchive\" | \"stop\" | \"resume\" | \"set_harness\" | \"release_on_idle\""
     )]
     pub action: String,
     #[serde(default)]
@@ -233,6 +237,10 @@ pub struct SessionControlParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub title: Option<String>,
+    /// For `set_harness`: what the root agent runs from its next turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -241,6 +249,14 @@ pub struct SessionControlResult {
     /// For `set_model` and `compact`: the session's model afterwards.
     #[serde(default)]
     pub model: Option<String>,
+    /// For `set_harness`: what the root agent runs from its next turn, and what it ran before
+    /// (the re-selection's diff of name, version and hashes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub harness: Option<super::HarnessInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub previous_harness: Option<super::HarnessInfo>,
     /// For `set_effort`: the session's effort afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "\"low\" | \"medium\" | \"high\" | \"max\"")]

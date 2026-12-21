@@ -2,7 +2,7 @@
 
 import { Info } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { Badge } from "../components/Badge";
+import { Badge } from "@imperium/ui";
 import { Switch } from "../components/Switch";
 import { Tooltip } from "../components/Tooltip";
 import { estimateValue, kvLabel, type MemoryEstimate } from "./modelMemory";
@@ -184,7 +184,7 @@ export function MemoryTable({
     <table className={`table model-table model-memory${updating || failed ? " updating" : ""}`}>
       {caption}
       <tbody>
-        {ESTIMATE_ROWS.map((row) => {
+        {ESTIMATE_ROWS.filter((row) => row.key !== "experts" || estimate.expertLayers !== null).map((row) => {
           const label = row.key === "kv" ? kvLabel(estimate) : row.label;
           return (
             <tr key={row.key} className={`model-setting-row${estimate.fits ? "" : " warn"}`}>

@@ -16,8 +16,7 @@ import {
   type SessionState,
   type TaskState,
 } from "@imperium/client";
-import { Badge } from "../components/Badge";
-import { EmptyState } from "../components/EmptyState";
+import { Badge, EmptyState } from "@imperium/ui";
 import { Menu, type MenuItem } from "../components/Menu";
 import { modelName, useModelNames } from "../models/modelNames";
 import type { KnowledgeCard } from "@imperium/protocol";
@@ -141,7 +140,7 @@ function AgentRow({
           <span className={`status-dot task-${status}`} role="img" aria-label={status} />
           <span className="name">{task.title}</span>
           {note && (
-            <Badge tone="accent" className="knowledge" title={note.title}>
+            <Badge tone="accent" className="knowledge" title={note.title} focusable={false}>
               {note.badge}
             </Badge>
           )}

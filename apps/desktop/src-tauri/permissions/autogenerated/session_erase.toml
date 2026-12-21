@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-session-erase"
+description = "Enables the session_erase command without any pre-configured scope."
+commands.allow = ["session_erase"]
+
+[[permission]]
+identifier = "deny-session-erase"
+description = "Denies the session_erase command without any pre-configured scope."
+commands.deny = ["session_erase"]

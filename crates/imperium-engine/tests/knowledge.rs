@@ -351,6 +351,10 @@ struct Options {
     pricing: Option<Pricing>,
     /// `harness.tool_loading` for the session; unset leaves the default.
     loading: Option<imperium_config::HarnessMode>,
+    /// The runner of `run_script` programs; code mode is on when it is set.
+    script: Option<imperium_script::FakeRunner>,
+    /// `harness.code_mode`; unset is on with a runner and off without one.
+    code_mode: Option<imperium_config::HarnessMode>,
 }
 
 fn model(url: &str, spec: &str, name: &str, window: Option<u64>) -> ResolvedModel {
@@ -370,65 +374,81 @@ fn model(url: &str, spec: &str, name: &str, window: Option<u64>) -> ResolvedMode
 }
 
 fn start(url: &str, dir: &std::path::Path, options: Options) -> Session {
-    Session::spawn(SessionConfig {
-        id: "s".into(),
-        workspace: Workspace::new(dir).unwrap(),
-        model: Some(if options.local.is_some() {
-            ResolvedModel {
-                spec: "llamacpp:q".into(),
-                endpoint: Endpoint {
-                    base_url: String::new(),
-                    api_key: None,
-                },
-                model: "q".into(),
-                pricing: None,
-                local: true,
-                context_window: options.window,
-                kind: "llamacpp".into(),
-                reasoning: None,
-            }
-        } else {
-            ResolvedModel {
-                pricing: options.pricing,
-                ..model(url, "fake:m", "m", options.window)
-            }
-        }),
-        catalog: options.catalog,
-        routing: imperium_config::RoutingSettings::default(),
-        clients: Default::default(),
-        local: options.local,
-        tools: options.tools,
-        notices: Vec::new(),
-        extensions: Default::default(),
-        memory: None,
-        context: None,
-        enforce: imperium_config::Enforce::Warn,
-        pre_approved: Vec::new(),
-        launcher: None,
-        resume: options.resume,
-        resume_policy: imperium_engine::default_resume_policy(),
-        instructions: None,
-        personality: None,
-        max_steps: 8,
-        auto_compact: false,
-        auto_compact_at: None,
-        attended: true,
-        attachments: Default::default(),
-        auto_permissions: Default::default(),
-        harness: imperium_config::HarnessSettings {
-            tool_loading: options
-                .loading
-                .unwrap_or(imperium_config::HarnessSettings::default().tool_loading),
-            ..Default::default()
+    let script = options
+        .script
+        .clone()
+        .map(|runner| Arc::new(runner) as Arc<dyn imperium_script::ScriptRunner>);
+    Session::spawn_with(
+        SessionConfig {
+            id: "s".into(),
+            workspace: Workspace::new(dir).unwrap(),
+            model: Some(if options.local.is_some() {
+                ResolvedModel {
+                    spec: "llamacpp:q".into(),
+                    endpoint: Endpoint {
+                        base_url: String::new(),
+                        api_key: None,
+                    },
+                    model: "q".into(),
+                    pricing: None,
+                    local: true,
+                    context_window: options.window,
+                    kind: "llamacpp".into(),
+                    reasoning: None,
+                }
+            } else {
+                ResolvedModel {
+                    pricing: options.pricing,
+                    ..model(url, "fake:m", "m", options.window)
+                }
+            }),
+            catalog: options.catalog,
+            routing: imperium_config::RoutingSettings::default(),
+            clients: Default::default(),
+            local: options.local,
+            tools: options.tools,
+            notices: Vec::new(),
+            extensions: Default::default(),
+            memory: None,
+            context: None,
+            enforce: imperium_config::Enforce::Warn,
+            pre_approved: Vec::new(),
+            launcher: None,
+            resume: options.resume,
+            resume_policy: imperium_engine::default_resume_policy(),
+            instructions: None,
+            personality: None,
+            max_steps: 8,
+            loop_guard: Default::default(),
+            auto_compact: false,
+            auto_compact_at: None,
+            attended: true,
+            attachments: Default::default(),
+            auto_permissions: Default::default(),
+            harness: imperium_config::HarnessSettings {
+                tool_loading: options
+                    .loading
+                    .unwrap_or(imperium_config::HarnessSettings::default().tool_loading),
+                code_mode: options.code_mode.unwrap_or(if script.is_some() {
+                    imperium_config::HarnessMode::On
+                } else {
+                    imperium_config::HarnessMode::Off
+                }),
+                ..Default::default()
+            },
+            keep_agent_state: true,
+            background: None,
+            checkpoints: None,
+            budget_gate: options.gate,
+            effort: Default::default(),
+            knowledge: options.knowledge,
+            journal_path: dir.join(".sessions/s.jsonl"),
         },
-        keep_agent_state: true,
-        background: None,
-        checkpoints: None,
-        budget_gate: options.gate,
-        effort: Default::default(),
-        knowledge: options.knowledge,
-        journal_path: dir.join(".sessions/s.jsonl"),
-    })
+        imperium_engine::SessionOptions {
+            script,
+            ..imperium_engine::SessionOptions::default()
+        },
+    )
     .unwrap()
 }
 
@@ -1266,7 +1286,15 @@ async fn a_conversation_that_does_not_leave_room_for_answers_is_not_kept() {
         &url,
         dir.path(),
         Options {
-            window: Some(400),
+            window: Some(7_000),
+            // The window holds the conversation, but not the reserve an answer needs on top of it.
+            knowledge: KnowledgeConfig {
+                settings: imperium_config::KnowledgeSettings {
+                    answer_reserve: 0.9,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
             ..Options::default()
         },
     );
@@ -1288,7 +1316,10 @@ async fn a_conversation_that_does_not_leave_room_for_answers_is_not_kept() {
     .await;
     let output = tool_output(&session, "root", "keep_as_knowledge").unwrap();
     assert!(
-        output.contains("takes about") && output.contains("never compacted"),
+        output.contains("takes about")
+            && output.contains("answer_reserve, 6300 tokens")
+            && output.contains("window of 7000")
+            && output.contains("never compacted"),
         "{output}"
     );
     assert!(card(&session, "t1").is_none());
@@ -2139,4 +2170,215 @@ async fn a_labelled_root_asks_no_knowledge_agent_on_a_hosted_model() {
     let output = tool_output(&resumed, "root", "ask_agent").unwrap();
     assert!(output.contains("labelled"), "{output}");
     assert_eq!(lab.forks().len(), forks_before, "no fork ran");
+}
+
+fn program_call(function: &str, kwargs: &[(&str, &str)]) -> imperium_script::FakeStep {
+    imperium_script::FakeStep::Call(imperium_script::Call {
+        function: function.into(),
+        args: Vec::new(),
+        kwargs: kwargs
+            .iter()
+            .map(|(key, value)| {
+                (
+                    imperium_script::MontyObject::string(*key),
+                    imperium_script::MontyObject::string(*value),
+                )
+            })
+            .collect(),
+    })
+}
+
+#[tokio::test]
+async fn a_forks_program_reads_and_is_refused_everything_else() {
+    use imperium_script::FakeAnswer;
+    let lab = Arc::new(Lab::default());
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    let runner = imperium_script::FakeRunner::new().script(vec![
+        program_call("read_file", &[("path", "a.txt")]),
+        program_call("write_file", &[("path", "x.txt"), ("content", "hacked")]),
+        program_call("run_command", &[("command", "echo hacked")]),
+    ]);
+    let session = start(
+        &url,
+        dir.path(),
+        Options {
+            script: Some(runner.clone()),
+            ..Options::default()
+        },
+    );
+    let mut events = session.subscribe();
+    research(&session, &mut events, "research the alpha module").await;
+    // The source was offered run_script, so its frozen list (and the fork's) carries it.
+    let source = lab
+        .all()
+        .into_iter()
+        .rfind(|body| is_subagent(body) && !is_fork(body))
+        .unwrap();
+    assert!(source["tools"].to_string().contains("\"run_script\""));
+
+    say(
+        &session,
+        &mut events,
+        &ask("t1", r#"tool run_script {"code": "print(1)"}"#),
+    )
+    .await;
+    assert_eq!(runner.started().len(), 1);
+    let answers = runner.answers();
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert!(
+        matches!(answers[0], FakeAnswer::Value(_)),
+        "{:?}",
+        answers[0]
+    );
+    for refused in &answers[1..] {
+        let FakeAnswer::Error(message) = refused else {
+            panic!("expected a refusal, got {refused:?}");
+        };
+        assert!(
+            message.contains("is not available while you answer"),
+            "{message}"
+        );
+    }
+    assert!(!dir.path().join("x.txt").exists());
+}
+
+#[tokio::test]
+async fn a_fork_whose_source_was_not_offered_run_script_cannot_run_a_program() {
+    let lab = Arc::new(Lab::default());
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    // A runner exists, but `auto` is off for the hosted model: the source was not offered
+    // run_script, so its fork has none.
+    let runner = imperium_script::FakeRunner::new()
+        .script(vec![program_call("read_file", &[("path", "a.txt")])]);
+    let session = start(
+        &url,
+        dir.path(),
+        Options {
+            script: Some(runner.clone()),
+            code_mode: Some(imperium_config::HarnessMode::Auto),
+            ..Options::default()
+        },
+    );
+    let mut events = session.subscribe();
+    research(&session, &mut events, "research the alpha module").await;
+    say(
+        &session,
+        &mut events,
+        &ask("t1", r#"tool run_script {"code": "print(1)"}"#),
+    )
+    .await;
+    let answer = tool_output(&session, "root", "ask_agent").unwrap();
+    assert!(
+        answer.contains("run_script is not one of your tools"),
+        "{answer}"
+    );
+    assert!(runner.started().is_empty());
+}
+
+/// A catalog holding the session's model, so a question can be answered after a restart.
+fn catalog_with_session_model(url: &str) -> Vec<CatalogModel> {
+    vec![CatalogModel {
+        id: "m".into(),
+        model: model(url, "fake:m", "m", None),
+        tier: imperium_config::Tier::Standard,
+        location: imperium_config::Location::Cloud,
+        tags: Vec::new(),
+        named_only: false,
+        cpu_lane: false,
+    }]
+}
+
+#[tokio::test]
+async fn a_frozen_list_with_run_script_does_not_let_a_fork_run_programs_once_code_mode_is_off() {
+    let lab = Arc::new(Lab::default());
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    {
+        let session = start(
+            &url,
+            dir.path(),
+            Options {
+                script: Some(imperium_script::FakeRunner::new()),
+                ..Options::default()
+            },
+        );
+        let mut events = session.subscribe();
+        research(&session, &mut events, "research the alpha module").await;
+    }
+    // After a restart with code mode off, the kept list still names run_script.
+    let runner = imperium_script::FakeRunner::new();
+    let resumed = start(
+        &url,
+        dir.path(),
+        Options {
+            resume: true,
+            catalog: catalog_with_session_model(&url),
+            script: Some(runner.clone()),
+            code_mode: Some(imperium_config::HarnessMode::Off),
+            ..Options::default()
+        },
+    );
+    let mut events = resumed.subscribe();
+    say(
+        &resumed,
+        &mut events,
+        &ask("t1", r#"tool run_script {"code": "print(1)"}"#),
+    )
+    .await;
+    let fork = lab.forks().pop().expect("the fork ran");
+    assert!(fork["tools"].to_string().contains("\"run_script\""));
+    let answer = tool_output(&resumed, "root", "ask_agent").unwrap();
+    assert!(
+        answer.contains("run_script is not one of your tools"),
+        "{answer}"
+    );
+    assert!(runner.started().is_empty());
+}
+
+#[tokio::test]
+async fn a_list_frozen_without_run_script_stays_without_it_when_code_mode_is_turned_on() {
+    let lab = Arc::new(Lab::default());
+    let url = serve(Arc::clone(&lab)).await;
+    let dir = tempfile::tempdir().unwrap();
+    files(dir.path());
+    {
+        // Code mode off: the source's frozen list has no run_script.
+        let session = start(&url, dir.path(), Options::default());
+        let mut events = session.subscribe();
+        research(&session, &mut events, "research the alpha module").await;
+    }
+    // After a restart with code mode on (and a runner), the fork still has no run_script.
+    let runner = imperium_script::FakeRunner::new()
+        .script(vec![program_call("read_file", &[("path", "a.txt")])]);
+    let resumed = start(
+        &url,
+        dir.path(),
+        Options {
+            resume: true,
+            catalog: catalog_with_session_model(&url),
+            script: Some(runner.clone()),
+            code_mode: Some(imperium_config::HarnessMode::On),
+            ..Options::default()
+        },
+    );
+    let mut events = resumed.subscribe();
+    say(
+        &resumed,
+        &mut events,
+        &ask("t1", r#"tool run_script {"code": "print(1)"}"#),
+    )
+    .await;
+    let fork = lab.forks().pop().expect("the fork ran");
+    assert!(!fork["tools"].to_string().contains("\"run_script\""));
+    let answer = tool_output(&resumed, "root", "ask_agent").unwrap();
+    assert!(
+        answer.contains("run_script is not one of your tools"),
+        "{answer}"
+    );
+    assert!(runner.started().is_empty());
 }

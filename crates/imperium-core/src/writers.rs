@@ -57,6 +57,18 @@ struct Tree {
     base: String,
 }
 
+/// A writer's worktree as recorded, as the Worktrees pane lists it.
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedWriter {
+    pub(crate) task: String,
+    /// The worktree's top folder, as recorded.
+    pub(crate) root: String,
+    /// The delegator's checkout the writer's branch merges into.
+    pub(crate) repo: String,
+    /// The commit the branch was made from.
+    pub(crate) base: String,
+}
+
 /// Where the worktrees every session records are listed, asked afresh for each writer.
 #[derive(Clone)]
 pub struct RecordedPaths(std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>);
@@ -314,6 +326,38 @@ impl GitWriterTrees {
         total
     }
 
+    /// The writers' worktrees recorded beside `journal`, for the Worktrees pane.
+    pub(crate) fn listed(journal: &Path) -> Vec<RecordedWriter> {
+        load(&registry_path(journal))
+            .into_iter()
+            .flat_map(|entry| {
+                let Entry { task, trees, .. } = entry;
+                trees.into_iter().map(move |tree| RecordedWriter {
+                    task: task.clone(),
+                    root: tree.root,
+                    repo: tree.repo,
+                    base: tree.base,
+                })
+            })
+            .collect()
+    }
+
+    /// Drops the worktree whose recorded folder is `root` from the record beside `journal` (it
+    /// was removed from the Worktrees pane); a writer left with no worktree goes with it.
+    pub(crate) fn forget_tree(journal: &Path, root: &str) {
+        let registry = registry_path(journal);
+        let mut entries = load(&registry);
+        for entry in &mut entries {
+            entry.trees.retain(|tree| tree.root != root);
+        }
+        entries.retain(|entry| !entry.trees.is_empty());
+        if entries.is_empty() {
+            Self::forget(journal);
+        } else if let Err(error) = save_entries(&registry, &entries) {
+            tracing::warn!(path = %registry.display(), %error, "could not cut down the writers' worktree record");
+        }
+    }
+
     /// Forgets the record beside `journal` (the session was deleted).
     pub fn forget(journal: &Path) {
         let registry = registry_path(journal);
@@ -332,16 +376,14 @@ enum Merge {
 /// Merges `theirs` into `ours` in memory (`git merge-tree`, both commits): no checkout, index or
 /// ref is touched, so the answer costs nobody anything.
 fn merge_check(repo: &Path, ours: &str, theirs: &str) -> Merge {
-    let output = safe_git::command(repo)
-        .args([
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            ours,
-            theirs,
-        ])
-        .output();
+    let output = safe_git::output(safe_git::command(repo).args([
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        ours,
+        theirs,
+    ]));
     match output {
         Ok(out) if out.status.success() => Merge::Clean,
         Ok(out) if out.status.code() == Some(1) => {
@@ -381,33 +423,15 @@ fn merge_driver_refusal(drivers: &[String]) -> String {
 
 /// Runs `command` for at most `seconds`; it is killed when it takes longer.
 fn run_for(command: &mut Command, seconds: u64) -> Result<(), String> {
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("could not run git: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("git did not finish within {seconds} seconds"));
+    safe_git::run_until(command, None, Instant::now() + Duration::from_secs(seconds))
+        .map(|_| ())
+        .map_err(|error| {
+            if error.contains("did not finish") {
+                format!("git did not finish within {seconds} seconds")
+            } else {
+                error
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| error.to_string())?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "git commit failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-    }
+        })
 }
 
 /// Commits everything changed in the worktree at `root` on its branch `branch` (nothing when
@@ -456,16 +480,14 @@ fn commit_all(root: &Path, task: &str, branch: &str) -> Result<(String, Vec<Stri
         reset.args(["reset", "-q", "HEAD", "--"]).args(&held);
         safe_git::run(&mut reset)?;
     }
-    let staged = safe_git::command(root)
-        .args([
-            "diff",
-            "--cached",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-        ])
-        .output()
-        .map_err(|error| error.to_string())?;
+    let staged = safe_git::output(safe_git::command(root).args([
+        "diff",
+        "--cached",
+        "--quiet",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]))
+    .map_err(|error| error.to_string())?;
     if staged.status.code() == Some(1) {
         let message = format!("Writer subagent {task}");
         let mut commit = safe_git::command(root);

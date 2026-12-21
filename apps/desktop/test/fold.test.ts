@@ -2,10 +2,9 @@
 // and one column at a time below 600 px. Run with `pnpm test`.
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 
+import { readTokens } from "./tokensSource.ts";
 import { classifyColumns, COLUMN_MIN, dragShares, foldColumns, isNarrow, knownWidth, NARROW_BELOW, type FoldColumn } from "../src/layout/fold.ts";
 
 const col = (id: string, span = false) => ({ id, span });
@@ -98,8 +97,8 @@ test("no columns, and a width that is not a number, are handled", () => {
   assert.deepEqual(foldColumns(Number.NaN, DEFAULT), { narrow: false, shown: ["left", "main", "right"], folded: [] });
 });
 
-test("styles/tokens.css repeats the minimums as the columns' min-width", () => {
-  const css = readFileSync(fileURLToPath(new URL("../src/styles/tokens.css", import.meta.url)), "utf8");
+test("packages/ui styles/tokens.css repeats the minimums as the columns' min-width", () => {
+  const css = readTokens();
   for (const [kind, min] of Object.entries(COLUMN_MIN)) {
     assert.match(css, new RegExp(`--col-min-${kind}:\\s*calc\\(${min} \\* var\\(--px\\)\\)`), `--col-min-${kind} is ${min}`);
   }

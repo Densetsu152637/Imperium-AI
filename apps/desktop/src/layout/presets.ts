@@ -10,7 +10,8 @@
 //     "hidden": ["usage"], "modules": { "agents": ["mod:nursery:pets"] },
 //     "mods": ["nursery"] }
 
-import { isPanelId, readArrangement, readModules, type LayoutShape } from "./shapes.ts";
+import { shapeWithoutRemoved } from "./removedPanels.ts";
+import { DEFAULT_CLOSED, isPanelId, readArrangement, readModules, type LayoutShape } from "./shapes.ts";
 
 export const PRESET_FORMAT = "imperium-layout-preset";
 /** The only version this app writes and reads. A different one is refused, never guessed at. */
@@ -97,6 +98,17 @@ export function presetFileName(preset: LayoutPreset): string {
 const refuse = (error: string): PresetResult => ({ ok: false, error });
 
 /**
+ * A preset or repository layout that never placed a panel that starts closed (the Files panel
+ * did not exist when it was made) leaves it closed, as the saved layouts do (`introduceClosed`).
+ * A panel the file places in a column, or lists as closed, is left as it says.
+ */
+function closedByDefault(shape: LayoutShape): LayoutShape {
+  const placed = new Set((shape.arrangement ?? []).flatMap((column) => column.panels));
+  const fresh = DEFAULT_CLOSED.filter((id) => !placed.has(id) && !shape.hidden.includes(id));
+  return fresh.length === 0 ? shape : { ...shape, hidden: [...shape.hidden, ...fresh] };
+}
+
+/**
  * Reads a preset file. Refuses, with a reason, anything that is not valid JSON, is too large, is
  * not this format, has a version other than the one this app knows, has keys beyond the format's,
  * or whose arrangement, closed panels, modules or mod list are malformed.
@@ -140,7 +152,8 @@ export function parsePreset(text: string): PresetResult {
       format: PRESET_FORMAT,
       version: PRESET_VERSION,
       name: data.name.trim(),
-      shape: { arrangement, hidden: [...(data.hidden as string[])], modules },
+      // A preset (or a repository's layout file) made before a built-in panel was removed still opens, without it.
+      shape: closedByDefault(shapeWithoutRemoved({ arrangement, hidden: [...(data.hidden as string[])], modules })),
       mods: [...(data.mods as string[])].sort(),
     },
   };

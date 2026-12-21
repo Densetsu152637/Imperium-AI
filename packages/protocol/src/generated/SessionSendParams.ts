@@ -20,4 +20,12 @@ confirm_budget?: boolean,
  * the session's attachments folder or inside its folders and grants) and sets `vision`
  * from the session's model. A message with attachments may have empty text.
  */
-attachments?: Array<Attachment>, };
+attachments?: Array<Attachment>, 
+/**
+ * A person typed this text in one of their own clients (the chat, the desktop composer and
+ * a headless run's task set it; a paired phone client may set it when a person typed the
+ * text). Only such a message to the root agent has a
+ * leading `/<skill>` or `/<command>` expanded; without it (the default) the text reaches
+ * the model as written, as for a message another agent or tool wrote.
+ */
+typed?: boolean, };

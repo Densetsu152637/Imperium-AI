@@ -272,7 +272,8 @@ async fn changing_the_root_moves_the_folders_and_a_target_that_is_not_empty_is_r
     )
     .unwrap();
 
-    let mut connection = Connection::new(Arc::clone(&state));
+    // The user's own process: the working folders' place is a setting only the user changes.
+    let mut connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
     handshake(&mut connection);
 
     // A folder that is not empty is refused: nothing moves and the setting is not written.
@@ -352,6 +353,70 @@ async fn changing_the_root_moves_the_folders_and_a_target_that_is_not_empty_is_r
             .join(second.id())
             .is_dir()
     );
+}
+
+/// `workspaces.root` and `workspaces.move` are the user's own: any other caller (here a
+/// connection off the local socket, as an agent's command over TCP) is refused with
+/// `USER_ONLY_SETTING` and nothing moves. The user is refused a place inside, or holding, the
+/// configuration or data folder.
+#[tokio::test]
+async fn only_the_user_moves_the_folders_and_never_into_the_own_folders() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let state = daemon(home.path(), "http://127.0.0.1:9/v1");
+    let env = environment(&state, "Work", project.path());
+    let (session, _events) = state
+        .create_in_environment(&env, None, SessionOptions::default())
+        .unwrap();
+    let id = session.id().to_string();
+    drop(session);
+    seed_session_files(home.path(), &env, &id);
+    let config_file = home.path().join("config").join("config.toml");
+    let before = std::fs::read_to_string(&config_file).ok();
+
+    let target = elsewhere.path().join("moved");
+    let mut agent = Connection::new(Arc::clone(&state));
+    handshake(&mut agent);
+    let refused = set_root(&mut agent, 2, json!(target.display().to_string()))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, -32013, "{}", refused.message);
+    let frame = json!({"jsonrpc": "2.0", "id": 3, "method": "workspaces.move",
+        "params": {"path": target.display().to_string()}});
+    let handled = agent.handle_text(&frame.to_string());
+    let outcome = match handled.response {
+        Some(Response { outcome, .. }) => outcome,
+        None => handled.deferred.expect("a reply").await.outcome,
+    };
+    match outcome {
+        Outcome::Error(error) => assert_eq!(error.code, -32013, "{}", error.message),
+        Outcome::Result(value) => panic!("moved for another caller: {value}"),
+    }
+    assert!(!target.exists(), "nothing moved");
+    assert!(scratch(home.path(), &env, &id).join("notes.txt").is_file());
+    assert_eq!(std::fs::read_to_string(&config_file).ok(), before);
+
+    let mut user = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
+    handshake(&mut user);
+    for (id_, inside) in [
+        (4, home.path().join("config").join("x")),
+        (5, home.path().join("config")),
+        (6, home.path().join("data").join("other")),
+        (7, home.path().to_path_buf()),
+    ] {
+        let refused = set_root(&mut user, id_, json!(inside.display().to_string()))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("Imperium's"),
+            "{}: {}",
+            inside.display(),
+            refused.message
+        );
+    }
+    assert!(scratch(home.path(), &env, &id).join("notes.txt").is_file());
+    assert_eq!(std::fs::read_to_string(&config_file).ok(), before);
 }
 
 #[tokio::test]

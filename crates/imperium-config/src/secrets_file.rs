@@ -32,6 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::paths::Paths;
 use crate::secrets::{KeychainSecrets, SecretError, SecretName, SecretStore, Unguarded};
+use crate::secrets_bounded::BoundedSecrets;
 
 /// The environment variable naming a file that holds the passphrase, which selects passphrase
 /// mode. The variable holds a path, never the passphrase itself: a passphrase in the
@@ -727,7 +728,10 @@ pub struct MigrationReport {
 /// and the CLI follows the record; it is made only on Linux (the only
 /// platform where a keychain can be missing); everywhere else the keychain is the only store.
 /// When the daemon finds a keychain at a later start, secrets left in the file move into it
-/// ([`AutoSecrets::migrate`]); until then a copy still in the file is the one read.
+/// ([`AutoSecrets::migrate`]); until then a copy still in the file is the one read. On macOS
+/// the keychain stays the only store, but each call to it is time-limited ([`BoundedSecrets`]) and
+/// a call that times out fails as an unavailable keychain, so a daemon with no GUI session cannot
+/// hang on it.
 pub struct AutoSecrets {
     keychain: Arc<dyn SecretStore>,
     file: FileSecrets,
@@ -838,6 +842,18 @@ pub fn forget_directory_backend(paths: &Paths) {
     }
 }
 
+/// The OS keychain. On macOS every call is bounded in time ([`BoundedSecrets`]): a daemon under
+/// launchd with no logged-in GUI session would otherwise block forever on the login keychain, and
+/// with it every Ratio session start. A timeout reports the store unavailable, so Ratio keeps its
+/// state in memory. Elsewhere the keychain is used directly, as before.
+fn os_keychain() -> Arc<dyn SecretStore> {
+    if cfg!(target_os = "macos") {
+        Arc::new(BoundedSecrets::new(Arc::new(KeychainSecrets)))
+    } else {
+        Arc::new(KeychainSecrets)
+    }
+}
+
 impl AutoSecrets {
     /// For the daemon: decides the backend now, records it in the data folder (`secrets.backend`)
     /// for the CLI to follow, and keeps it. Fails when passphrase mode is asked for and the
@@ -853,7 +869,7 @@ impl AutoSecrets {
     }
 
     fn open_as(paths: &Paths, opener: Opener) -> Result<Self, SecretError> {
-        let keychain = Arc::new(KeychainSecrets);
+        let keychain = os_keychain();
         let detected = detect_backend(keychain.as_ref());
         let record_path = paths.data_dir().join("secrets.backend");
         // Only Linux can lack a keychain, so only Linux has anything to record or follow.

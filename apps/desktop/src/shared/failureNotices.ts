@@ -57,6 +57,8 @@ export function failureNotice(
   }
   memory.set(key, now);
   const quiet = memory.lastNoticeAt !== undefined && now - memory.lastNoticeAt < NOTICE_MIN_GAP_MS;
+  // The caller owns `memory` and hands it over to be updated (see FailureMemory).
+  // eslint-disable-next-line no-param-reassign
   if (!quiet) memory.lastNoticeAt = now;
   return {
     toast: { id: `${now}:${key}`, title, body },

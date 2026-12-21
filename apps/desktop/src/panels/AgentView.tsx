@@ -14,8 +14,7 @@ import type { Attachment, PermissionDecision, PermissionRule, RuntimeInstallJob,
 import { JumpToLatest } from "../components/JumpToLatest";
 import { ModelName } from "../components/ModelName";
 import { Menu } from "../components/Menu";
-import { Notice } from "../components/Notice";
-import { ToolGroup } from "../components/ToolGroup";
+import { Notice, ToolGroup } from "@imperium/ui";
 import { WaitLine } from "../components/WaitLine";
 import {
   type DaemonClient,
@@ -40,7 +39,8 @@ import { modelName, useModelNames } from "../models/modelNames";
 import { useNow } from "./AgentsPanel";
 import { Composer } from "./Composer";
 import { KnowledgeSection } from "./KnowledgeSection";
-import { EntryView, PlanView, QueueView } from "./SessionPanel";
+import { QueueView } from "./QueueView";
+import { EntryView, PlanView } from "./SessionEntries";
 
 type Props = {
   session: SessionState;

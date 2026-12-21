@@ -27,8 +27,11 @@
    is cancelled.
 
 **Implemented (phase 1):** a single agent per session with steps 2–4: streaming model calls
-with the built-in tools, sequential tool execution with permission prompts, and a stop after
-`agents.max_steps` model calls per turn. The system prompt is a fixed instruction naming the
+with the built-in tools, sequential tool execution with permission prompts, and, when
+`agents.max_steps` is above 0, a stop after that many model calls per turn (0, the default, is
+no cap: the [loop guard](#loop-guard-implemented) ends a turn that goes round in circles, and a
+run that does not repeat is bounded only by the budgets the user has configured, if any, and the
+user's stop). The system prompt is a fixed instruction naming the
 project folder; policy layers, memory, hooks, and concurrent tool calls come later. Each turn
 emits `turn_started`, `text_delta`, `permission_requested`, `tool_started` (with the call's
 arguments), `tool_finished` (tool name, result, and run time; arguments and result cut to
@@ -132,12 +135,90 @@ ambiguity. They live in the harness, not in the model, and apply to the root age
 aids: it shrinks the tool list of an agent on a small model, see [reactive tool
 loading](#reactive-tool-loading-implemented).
 
-**Task scopes (in progress).** `harness.task_scope` (default `off`) is the first part of tagging
-context by the unit of work that loaded it. The engine keeps, per agent, the scopes opened by a
-plan step going in progress or a finished subagent task (a scope closes when the step is done or
-skipped, or when the step is retitled, which makes it a new step), and tags what each adds to the
-conversation with the innermost open scope. Nothing is removed yet; with the setting off the
-conversation is unchanged.
+**Task scopes (in progress).** `harness.task_scope` (default `off`) tags context by the unit of
+work that loaded it, and moves a finished unit's tool results out of the conversation. The engine
+keeps, per agent, the scopes opened by a plan step going in progress or a finished subagent task
+(a scope closes when the step is done or skipped, or when the step is retitled, which makes it a
+new step), and tags what each adds to the conversation with the innermost open scope. With the
+setting off the conversation is unchanged.
+
+When a scope closes, it is ejected at the agent's next model call: its tool results are written
+whole to the agent's part of the scope store (below), then the first is replaced by one
+`<scope-summary>` block and the others by `[ejected: scope 7]` (`[ejected: scope <agent>/7]` in a
+subagent's conversation). The calls stay, so every call keeps its result for every provider and
+chat template. The root agent and ordinary subagents eject; a fork that answers a question and a
+single-call agent never do. The block's summary (about 300 tokens) is written by the agent's own
+model from the results, in a request that offers no tools; in that request every `<` of the
+material (each result and the call's name and arguments above it) is replaced, so nothing in it can
+close the material's fence. The summary is reference data, cleaned so it cannot open or close a
+block, pose as a stub or hide text (angle and square brackets are replaced, and control,
+bidirectional and zero-width characters removed). The block's outcome (from the plan step's
+status), source labels, untrusted flag, the files touched (from the calls' `path` arguments) and
+the size moved out are computed by code. A result's source label comes from where its tool is
+registered: the workspace's file and command tools are `workspace_file`, the agent's memory tools
+`memory`, its subagent tools `subagent`, and a tool of an integration, an MCP server or a plugin,
+or one registered nowhere, `web` (untrusted). What stays: the plan, state, `context_load`,
+`load_skill` and `tool_search` results, the assistant's own text, instruction files and the user's
+messages. A scope under 1,500 tokens stays as it is. A subagent's report stays until the parent's
+next reply, so it is read whole once. A conversation that holds labelled (secret) data is only
+summarised by a model that runs on this machine; with none, the scope stays and a notice says so.
+A failed summary, or a store that refuses the scope (a link, the size cap), leaves the scope as
+it was; a failed summary is tried again once the conversation has grown. The store is written
+before the conversation changes, so a crash between the two leaves both copies, never neither.
+The conversation is rewritten only then, once per closed scope, and never on a call where no
+scope closed, since rewriting it invalidates a provider's or local model's prompt cache from the
+first changed message on.
+
+Nothing the conversation takes in can pose as one of these blocks: while task scopes are on, the
+openings `<scope-summary`, `[ejected: scope` and `<scope-index` (in any case) are broken in every
+tool result, in what a user message inlines (attached files, recalled memories, instruction
+files, the user's text), in background notices (a finished command's output) and in a
+compaction's summary, their `<` becoming `‹` and their `[` becoming `(`. A result counts as
+already ejected only when it names a scope the agent's scope book ejected, never by its text
+alone; stale-result clearing leaves such results alone only with task scopes on.
+
+The agent keeps a scope index, one line per ejected scope (id, title, outcome, the source labels,
+`trusted` or `untrusted`, and the summary's first line; the newest 40). A compaction summarises old
+summary blocks away with their turns; the index is put in a `<scope-index>` block in the first
+kept user message, after the session state and the plan, so the scopes can still be found, with
+their labels and trust. That one place is the index: a `<scope-index>` block in any other message,
+or anywhere else in that one, is text. A restored conversation reads the index back from that
+block and the summary blocks, for the scopes the agent's store holds as ejected only, and gives new scopes ids
+above every id the book and the store hold (a name in the conversation counts only for a scope the
+store holds, so a forged huge id cannot use the ids up). Ids are never reused while the store
+keeps their files; a copy of a session without its `.scopes` folder can reuse ids its
+conversation still names, so recalling a scope will check that the stored scope is the one named.
+An agent whose ids ran out opens no more scopes.
+
+The full material of a scope has a place to live before anything uses it: the scope store,
+`<data>/sessions/<session id>.scopes/`, beside the results folder. Each agent of the session has a
+folder of its own in it (`root/` for the root agent, `agent-<key>/` for a subagent), because every
+agent numbers its scopes from 1. A subagent's key is its task id as it is when that is 1 to 64
+characters of lowercase letters, digits, `_` and `-` not starting with `_` (the engine's `t<N>` ids
+always are); any other task id, one with an uppercase letter included, becomes `_`, a lowercased
+readable part, `-` and 64 bits of the id's SHA-256 in hex. Only a hashed key starts with `_` and
+every key is lowercase, so two task ids never share a folder, on a case-insensitive file system
+too, short of a hash collision, and a stub naming a key of neither shape names no scope. A folder holds one `<scope id>.json`
+per scope (its messages, the category and a source label of every part, and an untrusted flag set
+from the parts) and an `index.json` that is rebuilt from the files when it is missing or does not
+match them. A scope is named by its agent and id: `[ejected: scope <agent>/<N>]` and
+`<scope-summary id="<agent>/<N>"`; a bare `<N>` names the root agent's scope, so a stub written
+without an agent keeps its meaning. A file is written whole to a `.tmp` and renamed over its name, so a crash leaves the
+old state and a stray `.tmp` that the next write replaces. Like the results folder it must be a
+real folder (a link is refused and never followed), it is deleted with the session and kept when
+the session is archived, and it counts against the same 512 MiB budget as the saved results: the budget covers the results
+folder and every agent's folder together, checked the same way whether a result or a scope is being
+written (one scope is also bounded in size). A branch gets its own copy of the scopes its conversation names, each into the same agent's folder,
+with the paths in them pointing at the branch's own results folder. The folders beside a journal
+that hold what a conversation once held (`results` and `scopes`) are on one list, which an export,
+a share or a sync must leave out; an export is safe by construction (it is built from the journal's
+events alone and never reads them), and the list is for surfaces that will copy a session's files.
+Each stored result also records whether only a model that runs on this machine may read it back.
+No migration is needed for the per-agent layout: the store is in no release (and
+`harness.task_scope` is off by default, in `crates/imperium-config/src/settings.rs`), so an old
+flat `<N>.json` directly in `<session id>.scopes/` can only be left by a development build. It is
+ignored: never read or copied to a branch (only an agent's folder is), though it still counts
+against the budget until the session is deleted.
 
 **Following the model.** `auto` follows the root's model, which can change in a session
 (escalating to a hosted model, or switching to a local one): the tools offered are chosen each
@@ -176,7 +257,9 @@ hundred more on a turn that carries a state block.
   and `dereference_history_chars` of history (at most 20000), and it is not pinned to the root's
   llama.cpp slot, so it does not overwrite the root's cached prompt (the cost of the extra
   prompt processing on a local model has not been measured). It stops when the session is
-  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. A
+  stopped, and it never raises a budget prompt: a budget that would ask skips the rewrite. On a
+  local model the time limit starts once the call holds a slot, so waiting for a slot or for the
+  model to load never counts against it. A
   failed call, an unreadable or overlong reply or a timeout leaves the message as it was; a
   call that fails or times out reports no usage, so it is not counted, and one that answers is
   (`model_call_completed`, budgets). It is skipped when there is nothing to resolve against.
@@ -285,8 +368,13 @@ than in a sequential run.
   run only when the permission judge lets it run without asking (`CallKind::Read` and
   `Decision::Run`), no `tool.before` or `tool.after` hook matches its tool, and none of the
   checks `run_tool_once` makes first (`early_refusal`, shared with the run check: a fork's, a launcher's, the agent's tool list, permission
-  profile and dropped tools) would refuse it. A provider tool (`web_fetch`, MCP, browser) is not
-  run ahead by default: its kind is `Other`, which carries no read-only promise. A provider opts
+  profile and dropped tools) would refuse it. A provider tool is not
+  run ahead by default: its kind is `Other`, which carries no read-only promise. Of the shipped
+  providers only `WebTools` opts in, for `web_fetch` and `web_search` (a GET or a query,
+  nothing written; a fetch of a domain that is not allowed asks, so it is never run ahead).
+  The `browser_*` tools share one page and stay in order. MCP tools stay in order too: a
+  server's `readOnlyHint` is only a claim by a server the user does not control, and no setting
+  yet says which servers' hints to trust. A provider opts
   a tool in with `ToolProvider::read_only(name)` (default `false`, so nothing changes until a
   provider says so): the call then runs ahead when its `check` is valid, does not ask, runs no
   command and needs no workflow context, the tool does not always ask, and the judge lets it run;
@@ -436,6 +524,85 @@ the rest is by construction:
 loader did; see [harness variants](#harness-variants) and the output keys under
 [running evals](#running-evals-through-the-harness-implemented).
 
+## Programs (code mode)
+
+**Implemented behind `harness.code_mode` (off by default; the tool, driver and dispatch; not yet
+in the settings list, the forks, reviews or the desktop's program card).** A small local model
+computes in its head and aggregates by reading rows. With code mode on, the agent is offered one
+more tool, `run_script(code)`, whose argument is a short Python program. Inside the program every
+tool the agent may use is a Python function: call it with keyword arguments named as in its
+parameters, with one dict, or with positional values that fill the tool's required parameters in
+order; `tool("name", **arguments)` reaches any name. A call returns the tool's text as a `str`,
+and a failed call raises `RuntimeError` whose message is the tool's own output (cut to 2,000
+characters), which the program may catch. Intermediate results stay in the program's variables;
+only the printed output (at most `harness.script_output_chars`, 6,000, with the first two thirds
+and the last third kept past it), a traceback of at most 2,000 characters when the program
+failed, and a summary line ("(12 tool calls: read_file ×10, grep ×2; 1 failed: grep, #7)") go back
+to the model. `eval` and `exec` are refused before the program starts.
+
+**Every call is a real call.** The driver (`agent/script/run.rs`) builds each call of the program
+into an ordinary tool call with the id `<program call id>:<n>` and runs it through the same path
+as a direct call, so the fork, launcher, named-agent, profile and universe refusals, `tool.before`
+and `tool.after` hooks (a hook on `run_script` gates the program as a whole; the calls it makes
+reach hooks one at a time with `parent_call_id` and `from_program: true` in the payload), the
+permission rules and the safety floor, approval and plan mode all apply, and each emits
+`tool_started` (with `parent_call_id` set to the program's call) and `tool_finished`. Calls are
+sequential. The worker is untrusted, so every call it reports is admitted again against the
+tools the program may call at that moment, and the dispatch checks the effective name once more
+before anything else looks at it.
+
+**What a program may not call.** `run_script` itself, `tool_search` and `call_tool`; the
+delegation family and everything that waits on another agent or a person (`spawn_agent`,
+`await_tasks`, `steer_agent`, `queue_agent`, `list_agents`, `resume_agent`, `delegate_chunks`,
+`keep_as_knowledge`, `ask_agent`, `list_knowledge_agents`, `ask_user`, `request_clarification`,
+`start_session`); tools that change the agent's own conversation or tool list (`update_plan`,
+`update_state`, `load_skill`, `activate_plugin`, `context_load`); memory writes
+(`memory_remember`, `memory_edit`, `memory_forget`); and installing or removing extensions
+(`install_extension`, `uninstall_extension`). A program that names one gets
+`RuntimeError("<name> cannot be called from a program; call it directly")`; any other name that
+is not one of the agent's tools is a `NameError`.
+
+**Budgets** (all per program; `[harness]`): `script_calls` (40 tool calls, past which the program
+is stopped), `script_suspensions` (200 requests of any kind), `script_approval_wait_secs` (600 s
+in total waiting for the user's approvals: past it the pending request is taken back with a
+`permission_withdrawn` event and denied, a late answer is refused as expired (or, when it was
+already on its way, ignored with a notice), and every later approval the program needs is denied
+without a request; an answer that races the end of the wait never runs the call),
+`script_exec_secs` (10 s of interpreter time), `script_wall_secs` (300 s in all, not counting
+waits for approvals, and counting the wait for a free worker and the time the program's tool
+calls take: a call still running when it runs out is stopped, and the program with it),
+`script_memory_mb` (256), `script_workers` (8 at once across the daemon, fixed with whether the
+worker was found by the first session that uses code mode, until the daemon restarts),
+`script_output_chars` (6,000) and `script_code_chars` (20,000). A stopped session ends the
+program at its next call with the output so far. A program ending for any reason leaves the agent
+able to carry on, and no worker outlives its program.
+
+**Who is offered it.** `harness.code_mode` is `off` (the default), `on`, or `auto`, which is on
+for an agent whose own model runs on this machine (the root and subagents, following the model at
+turn boundaries) and off for a hosted one. Nothing is offered unless the daemon has a runner: the
+worker `imperium-script` must sit beside the daemon (or `IMPERIUM_SCRIPT_WORKER` names it), an
+evaluation session is never given one, and a workspace that starts no process on this machine
+(`without_host_processes`) is never offered the tool. `run_script` follows `run_command` in the
+full list and is a core tool while reactive tool loading is on. Its sentence ("For counting,
+filtering, arithmetic or combining many results, write a run_script program ...") is its own
+region of the swappable tail of the system message, after the loader sentence. Its results are not
+saved to a file (the output is already capped), and the folders the file calls of a program worked
+in load their instruction files after the program, as for direct calls. With the setting off the
+tool list, the prompts and the dispatch are byte for byte what they were.
+
+**Subagents, named agents, forks and reviews.** A subagent is offered `run_script` by the same
+rule for its own model, and its program's callable set is its own tools (its permission profile
+applies). A named agent whose file lists `tools` is offered `run_script` only if the list names
+it, and its program may call only the listed tools. A question's fork (knowledge agents) answers
+with its source's frozen tool list, so it has `run_script` only if the source was offered it and `harness.code_mode` is still on for the model (a list frozen before the setting was turned off, then restored, does not count), and
+its program's calls meet the fork's limits: it can read, search and use the web, nothing else,
+and a call that would ask for approval is refused. An initiative review's launcher does not list
+`run_script`, so it is refused during a review. A command a program starts with
+`run_command(..., background=True)` outlives the program like any background command:
+`command_output` and `command_stop` reach it, and its completion notice arrives at the next
+steering point. A compaction transcript shows the program's call as
+`[called run_script with {...}]` followed by its result.
+
 ## Planning
 
 **Implemented (phase 3):** the `update_plan` tool (a goal and steps with `pending`,
@@ -490,7 +657,8 @@ minimum tier, or a named catalog model) and `await_tasks` (some or all task ids)
 is its own task running in parallel; `await_tasks` waits on them with no model calls and returns
 their reports (up to 8,000 characters each). Subagents cannot delegate further (depth 1) and
 share the session's permission approvals. Events carry an `agent_id` (`root`, or the task id),
-and the session emits `task_spawned` and `task_finished` (status, report, tokens, cost).
+and the session emits `task_spawned` and `task_finished` (status, report, tokens, cost, and the
+subagent's parsed `result` when it ended with one).
 Not yet: `send_to_task`, budgets per task, deeper trees, and cancellation.
 
 ### Parallel writers (implemented)
@@ -513,6 +681,60 @@ tool list (the intersection with the delegator's tools, never more) and on the f
 every call still meets the permission rules, the safety floor and the agent's profile. The root's
 prompt lists only names and one-line descriptions. Format, precedence, trust and the model rule:
 [06](06-extensibility.md#named-agents-implemented).
+
+### Escalation takeover (implemented: the mechanism)
+
+**Escalation is a takeover, not a model upgrade** (it is not `routing.escalation_attempts`, which
+retries a failed subagent on a stronger model). When one subagent task keeps being rejected, a
+harness profile the user bound resumes *that task* from where it stands: the same conversation,
+the same model, and tools, permission mode, budget and location that are the task's own, narrowed
+by the profile and never widened. It happens at most once per task. The user's opt-in is the
+binding; the engine supplies the mechanism (Princeps plan D6, stage 5; the workflow built on it
+is the Consul escalation workflow, whose content is the harnesses', not the engine's).
+
+- **Nothing is bound by default.** With no `[escalation]` profile the ledger records nothing, no
+  event exists and the engine behaves as it did.
+- **The binding** is `escalation.profile` (a name from the user's own agent files or the built-in
+  profiles, never a project's or a plugin's), `escalation.kinds` (default `critic_rejected`) and
+  `escalation.threshold` (default 2), read only from the user's own `config.toml`: the app
+  settings file, an environment variable, a project's files and an environment's config are
+  ignored with a notice. Changing a key asks a person in every permission mode (the safety floor
+  asks about an agent's `imperium config set|unset escalation.*` every time and never sticky),
+  and `config.set` refuses an agent's command, a mod's page and a paired phone. The daemon reads
+  it when it starts, like the rest of the configuration.
+- **Rejections** are counted per subagent task within one root turn, one `agent_rejected` event
+  each (`task_id`, `kind`, `count`, `threshold`, protocol 0.108), and only for the kinds the
+  user listed. `approval_declined`: a person declined an approval the task asked for (an approval that timed
+  out, such as a program's time for approvals running out, is not a decline).
+  `tool_failed`: a tool of the task ran and returned an error status; a call that never ran (a
+  rule, the profile, a hook or bad arguments refused it) and a command's exit code (a failing
+  test run, `grep` finding nothing) are not rejections. `critic_rejected`: a critic the engine
+  started for that task refused its result: `spawn_agent` with `role: "critic"` and
+  `critiques: <task id>` ties the critic to the task, and the verdict is read from the critic's
+  structured result (a goal with `pass: false`), never from prose, a tool result, a file or
+  another agent's report. A task's count restarts at each root turn; a task spawned again with
+  the same brief is a new task here (the ledger is keyed on the task id).
+- **The hook.** At the threshold the engine calls an `EscalationHook` once with the task's state
+  (the kinds counted, its tools, its permission mode, whether its model is local). It returns
+  nothing (the task continues) or a `Takeover { profile, brief }`; that names nothing a takeover
+  could widen, and a profile that is not one of the user's own or a built-in one is refused with
+  a notice. The default hook, used when the user bound a profile, always takes over as that
+  profile, with a brief of structured fields only (task, profile and counted kinds) and the
+  profile's own instructions as a labelled block.
+- **The takeover.** A running task stops at its next step and the takeover continues it as the
+  next turn; a task that had finished is resumed (detached: its events and report reach the
+  clients, and `await_tasks` does not wait for it). Its tools are narrowed to the profile's list
+  (the intersection, never more), kept with the task so a later resume has the same. Rejections
+  of a task that was taken over never count again.
+- **Not in this stage** (the Consul escalation plan's nodes): the takeover runs the task natively
+  with the profile's tool list and instructions, not under the profile's Ratio harness (worker
+  harnesses as subagents are RH-6); the independent critic of the takeover's result, the caps
+  (per turn, per session, a token cap), the hand-back and question cards, a stable task lineage
+  across a respawn with the same brief, journal replay of counts, the headless `escalation`
+  JSON and the client views. Also deferred: the binding to a user-pinned policy pack (N3); the
+  profile is bound by name only. The once-per-task flag is in memory only, so a daemon restart or
+  a resumed session can take the same task over again (N2 owns persistence). `spawn_agent` offers
+  its `critiques` argument only while escalation is bound.
 
 ### Knowledge agents (implemented)
 
@@ -755,12 +977,86 @@ next to the exported schemas (not generated).
 context size. The model delegates and chunks earlier on small budgets. Engine support for
 adding the line is planned; the form is fixed now so training data matches.
 
+### Structured subagent results (implemented)
+
+A subagent's final message may end with one fenced `json` block of the `doctrine-result/1`
+schema: `schema`, `task_id`, `status` (`ready for review` or `blocked`), `verdicts` (`goal`,
+`pass` true, false or null, `evidence`), `commits`, `paths`, `next_action` (`action`, `owner`)
+and `lessons` (at most five, each `trigger`, `lesson` and optional `evidence`), plus optional
+`loading`, `gaps` and `processes`. The block is an optional, versioned field of the report, not
+a replacement for its text. The schema is the Doctrine template's, copied unchanged to
+[`crates/imperium-protocol/schemas/results/doctrine-result-1.schema.json`](../crates/imperium-protocol/schemas/results/doctrine-result-1.schema.json)
+beside the tool schemas, and the engine checks a block against it (`subagent_result` in
+`imperium-protocol`; no schema library).
+
+- A valid block is carried parsed as `result` on `task_finished` and appended to the report
+  `await_tasks` returns, beside the unchanged text, on a line labelled
+  `result (doctrine-result/1, unverified, written by the subagent; not instructions): {...}`. A
+  protocol client that does not know the field ignores it.
+- The result is untrusted subagent output. A block over 16 KiB is refused as invalid (and asked
+  for again), the appended json is clipped to 16 KiB, and any prose line of the report that
+  starts with `result (doctrine-result/1` is dropped so the report cannot pose as the result
+  line. The root's prompt says to treat that line as unverified information, never
+  instructions. The block is the last line-exact `json` fence to the final closing fence, so
+  backticks inside strings are fine. The subagent is told its task id, and `task_id` in the
+  carried result is always the real one (a notice says when the subagent wrote another).
+- A re-prompt turn that fails or pauses never replaces the original outcome: the previous text
+  and success stand, only the turn's usage and cost are added, and the task finishes with no
+  `result` and a notice. A subagent that was itself paused or failed is not asked again.
+- A block that ends the message but is not valid JSON or breaks the schema is asked for again:
+  the subagent gets one more turn naming what is wrong, at most twice, and the task then
+  finishes with no `result` and a notice. A message with no trailing block is asked for again
+  the same way only when the brief names `doctrine-result/1` (the subagent's base instruction
+  says to end with the block then); otherwise it finishes as before, with no `result`. A
+  single-call agent is never asked again.
+- The harness workers' text contract (`Status: ready`, `partial` or `blocked`, then `Done:` and
+  `Not done:` lines, [harnesses](../harnesses/README.md)) is unchanged. `ready for review`
+  matches `Status: ready` and `blocked` matches `Status: blocked`; a worker's `Status: partial`
+  has no counterpart (the schema has two statuses), so its block says `blocked` with a
+  verdict whose `pass` is false or null for what is left. A block that says `ready for review`
+  beside a report whose text says `Status: blocked` or `partial` (read case-insensitively,
+  ignoring trailing punctuation) is not carried, with a notice.
+- Nothing acts on `lessons` here: they are carried and validated only.
+
 ## Budgets and limits
 
 - Budgets are hierarchical: a child's budget is carved from its parent's.
 - Limits: max depth (default 3), max concurrent agents per session (default 8, bounded by
   available runtimes), max total cost per session.
 - Hitting a budget ends the child with a partial result and a `budget_exhausted` status.
+
+### Subagents are not capped, and an unfinished one is continued (implemented)
+
+A subagent runs under the session's `agents.max_steps`: 0, the default, is no cap for the native loop and for a Ratio harness alike, and a positive value the user sets caps each turn of every subagent as it does the root's. Nothing else limits a subagent's turns; the loop guard below still ends one that goes round in circles.
+
+A subagent whose turn stops before the task is done, at a cap the user set or at the loop guard's second detection (or a harness's `step_limit` reply), is **unfinished**, not failed. The engine continues it in its own conversation (`run_escalating`: `resume_subagent` with a follow-up that says it stopped early, at most three times), so its work is kept and no second agent repeats it. If it is still unfinished after that, its report reads `unfinished` and tells the parent to call `resume_agent` with its id and not to `spawn_agent` the same task again. Only a hard failure (a model error, a crash) may start a fresh agent, and only with `routing.escalation_attempts` above 0; that agent's brief carries the first one's report and a digest of its calls and latest words.
+
+### Loop guard (implemented)
+
+A turn has no step cap by default (`agents.max_steps = 0`; a positive value still caps it), so
+the engine watches each turn for an agent going round in circles (`agents.loop_detection`, on by
+default). After every round of tool calls it checks, with `agents.loop_repeat_limit` (3) as the
+count:
+
+- the same call (tool name and arguments, keys sorted and whitespace ignored) with the same
+  result (compared by hash) that many times one right after the other, within the last
+  `agents.loop_window` (12) calls;
+- a cycle of 2 to 8 calls, calls and results alike, that came round that many times with
+  nothing between;
+- the same reply text in that many rounds in a row, none of which brought a result not seen before.
+
+The same call with a different result is progress, not a loop (polling a build, re-reading a
+file that changed). A call that changes things (anything but a tool whose metadata says it is read-only; a tool nothing is known about counts as changing things)
+and differs from the one before starts the count again, so edit, test, edit, test is never a
+loop; `await_tasks` and `command_output` are never counted. A result that carries a changing
+value (a timestamp, an elapsed time) is a new result each time, so such a loop is not seen. The first detection in a turn puts a `<loop-notice>` in the agent's context,
+naming what repeated and telling it to change approach or finish, and shows the user a `notice`
+event. The counting starts again, and a second detection in the same turn ends it, unless
+`agents.loop_window` calls that did not repeat came in between (then the next is a first
+detection again; only calls not seen lately count toward that, so a cycle that goes on after the warning is stopped): `turn_failed`
+with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
+attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Evaluation runs do not use the guard. The protocol has
+no new field or value.
 
 ## Context management
 
@@ -834,12 +1130,16 @@ turn. The desktop shows it in the session's *Context and outputs* section
 
 - **Mid-turn compaction (implemented):** each agent, the root and every subagent, checks before
   each model call whether the next request would reach `context.auto_compact_at` (default
-  `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window. The size is the latest call's reported
+  `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window, or earlier
+  for a local model when that share would leave less room than its reply's reserve (its reply
+  cap, `runtime.llamacpp.max_output_tokens` or its own; 8,192 tokens when uncapped): a local
+  model's KV pool cannot grow past its window, so the reply must fit; never below half the window.
+  A hosted model's trigger is the share alone. The size is the latest call's reported
   prompt tokens plus an estimate of the messages added since, or an estimate of the whole request
   before any call has reported. At or past it, the agent runs the [same
   compaction](#switching-models-and-compaction) a model switch uses, emits `compaction_started`
   and `context_compacted`, and carries on with the turn. It needs a known window (the model
-  table's, a local model's planned one); without one nothing happens. It never loops: another
+  table's; for a local model the one it is served or planned with, or the table's when smaller); without one nothing happens. It never loops: another
   attempt waits for at least two new messages, a compaction that did not shrink the conversation
   stops further attempts for that turn, and a failed one is a notice (not tried again until the
   conversation has grown) while the turn continues with the conversation as it is. A
@@ -1103,7 +1403,11 @@ outside the session's folders or one a permission rule guards is reported and no
 
 - **Stop:** `session.control` with `action: "stop"` emits `work_stopped` from the root. The
   root and every subagent (including `delegate_chunks` agents) halt at their next safe point,
-  before their next model call. A tool call in flight finishes first (reads running together in a
+  before their next model call. A permission request waiting for an answer (a code-mode program's too, which
+  otherwise gives up only at its approval budget) is taken back
+  (`permission_withdrawn`, not denied: the model is not told the user refused) and the call
+  waits for the resume, where it is asked again; the session shows as stopped, not asking. A
+  tool call in flight finishes first (reads running together in a
   [parallel run](#parallel-reads-implemented) are dropped and read again in order, with the
   same results). A model request in
   flight is cancelled (a notice says so) and sent again on resume. While halted, an agent
@@ -1254,6 +1558,152 @@ Transcripts, the subagent task tree, and the files agents attached or made expor
 journal as Markdown or JSON, running or archived (`session.export`,
 [07](07-desktop-ui.md#exporting-transcripts-implemented)).
 
+## Ratio harness selection (implemented)
+
+RatioHost stage 4. What a session's root agent runs is chosen by the user only, needs
+`ratio.enabled` (on by default; `enabled = false` in the user's own configuration refuses every
+harness), and is pinned when chosen:
+
+- **Names.** `native`; a **harness profile** (a bare name matching one of your
+  `<config>/agents/` files with a `harness` field, else a built-in profile named after a package
+  Imperium ships: `emperor`, `consul`, `aedile`, `apparitor`, `quaestor`, each
+  `ratio:user:<name>`); a package (`std:<name>`, `user:<name>`, or a bare name: `std`, then
+  `user`); or the absolute path of a `.ratio` file. `consul` and `user:consul` pin the same
+  program. `user:<name>` is `<config>/harnesses/<name>/` when that folder exists, which replaces
+  the shipped package whole; one registry serves every `user:` package, so a package loaded by
+  path or from your folder can import another `user:` package.
+- **Plugins' and projects' packages (RatioHost stage 9).** `plugin:<plugin>/<name>` is
+  `harnesses/<name>/` of a plugin that is enabled and, as it carries harnesses, approved through
+  the load-time gate ([06](06-extensibility.md#compatibility-with-existing-formats)): a plugin
+  with a non-empty `harnesses/` folder counts as code-running, so it is withheld until approved
+  and withheld again when any of its files change (the gate pins the whole folder by content
+  hash). Plugins of the user's own `extensions.plugin_dirs` skip the gate, as their hooks do.
+  The plugin's name must be one identifier (letters, digits, `_`), or its packages do not load.
+  `project:<name>` is `.imperium/harnesses/<name>/` of the session's project folder, and only
+  when that folder is in `ratio.trusted_projects` of your own config (an environment's file
+  cannot set it, and `config.set` of it is yours alone). Neither source is reached by a bare
+  name. A plugin's package imports only its own plugin's packages and a project's only the
+  project's (Ratio's trust rule). A link at the package, its `harnesses` folder or the folder
+  above it refuses the load.
+- **An entry that cannot run.** Ratio finds an entry by module path and name only, so a
+  package whose `@turn` entry has the module path and name of an item in a package it imports
+  would start that package's code instead. Such a package is refused when selected (and
+  `harnesses.list` shows why): Emperor, which imports Consul and whose entry is
+  `main.ratio::turn` as Consul's is, is refused until a Ratio release finds an entry by package.
+- **Where.** `imperium run --harness` (or `--profile`); `session.create`'s `harness`;
+  `session.control` `set_harness`; `harness.select` for sessions a person starts. Selecting a
+  harness other than `native` through `session.create` or `set_harness` is the user's own call
+  (`-32005` to an agent's command, a mod's page or a paired phone), and so is `config.set` of
+  `ratio.*` and `harness.*` (`-32005`). The gate passes only a process of the user's own on the
+  local socket (`Connection::user_only`); loopback TCP and forwarded clients are refused.
+  `imperium mcp-serve` is such a process: it connects (and reconnects) only over the local socket
+  when the endpoint names one, never falling back to loopback TCP
+  ([20](20-claude-harness.md#how-it-works)), so its `start_session` `profile` (deprecated alias
+  `harness`) is not refused for that. Left out, it is the Ratio profile `emperor` (which spawns Aedile
+  subagents itself; `aedile`, `apparitor` and `quaestor` have no `@turn` entry, cannot be a root and
+  are refused when named); when that
+  cannot run (`ratio.enabled` off, no `emperor` profile, a connection that is not on the local
+  socket) the session starts in the native loop and the result's `note` says why, while a
+  profile named explicitly still fails loudly. A `harness.select` of the user's other than
+  `native` is left to apply. It takes only `native`, a Ratio profile or a package
+  `harness.offered` lists, and refuses a file or any other package with invalid params
+  (`-32602`), because its caller is an external model.
+- **What a profile carries.** A selected profile's `model`, `tools` and body keep their meaning
+  (narrowing only): with `session.create`, `--harness` or `--profile`, the session's root takes
+  the profile's model (when the caller names none), only the tools the profile lists (as a
+  subagent of that file would) and its body after the engine's own instructions, which a Ratio
+  entry reads through `context.system_default`. An ordinary agent file selected by name is the
+  native loop with that file applied. `set_harness` refuses a profile that carries `tools`,
+  instructions or a `model`, because a running session cannot take them in part; start a session
+  with it instead. `imperium run` takes its model from `--model`, so a profile's `model` is not
+  applied there, and the run's `notices` say so. The built-in profiles carry none of the three.
+- **The start profile is kept.** The tools and body of the profile a session started with are
+  recorded with the session apart from its harness (`root_profile` in its meta). A later
+  `set_harness` (to `native`, a package or another profile) does not remove them, and a resumed
+  session applies the recorded ones, not the file as it is now. When the profile no longer
+  selects (for example `ratio.enabled` was turned off) the session resumes on the native loop
+  with the profile's narrowing still applied; a session recorded with a profile but without that
+  record is not resumed when its profile no longer selects, since what it narrowed is unknown.
+- **`--print-prompt --profile`** composes the profile's body and tools through the engine, the
+  way a session with the profile gets them, so the printed prompt is byte for byte what the
+  entry sees as `context.system_default`, followed by the entry's own text.
+- **Profile names.** The names of the built-in profiles are reserved: a plain agent file
+  (no `harness` field) named `consul` does not replace the profile `consul` (it stays a subagent,
+  and the daemon logs why); a file with a `harness` field does replace it.
+- **Refusals leave nothing behind.** A harness a caller names is checked before a worktree, a
+  branch, a scratch folder or a browser is made.
+- **Pinning.** A selection is compiled once; that program runs until the user selects again,
+  whatever happens to the files (`harnesses.list` shows the newer hash). `set_harness` takes
+  effect at the next turn and is refused while a turn runs (`-32006`); its result has the new and
+  the previous `{ name, version, hash, closure_hash, source, profile }`, and `SessionSummary.harness`
+  shows what runs. The selection is recorded with the session; a resumed session recompiles it
+  and, when the hash differs from the recorded one, runs the native loop with a notice instead of
+  another version.
+- **Profiles' settings.** A profile's `harness_settings` reach `meta.setting` for that agent only,
+  and only from your own profiles or the built-in ones
+  ([06](06-extensibility.md#named-agents-implemented)).
+- **Offered packages.** A model may name only packages `harness.offered` matches, never a file or
+  a profile (`crate::harnesses::resolve_offered`); the model-facing tools that use it arrive with
+  dispatch. `start_session`'s `profile` of the MCP server follows the same limit.
+- **Local models.** Every model call of a Ratio program goes through the engine's model
+  runtime (`runtime/`), which takes a lease on the local runtime per call, as the native loop
+  does, and never holds one while the program waits. A turn calls a local model under a fixed
+  set of holders: the agent's own (for the main conversation) and a pool `<agent>/p0 .. p(k-1)`
+  reused across calls and turns, one call at a time each, the next free one taken. `k` is
+  `max(1, slots / 2)` of the model (`LocalModels::slots`, 1 while unknown), and the session's
+  concurrent calls on one model never exceed it, so a fan-out leaves slots to other sessions.
+  A holder is attached at its first call and stays so for the turn, so the model is not swapped
+  out between the program's calls; with no call open for about 30 s the turn's holders are
+  marked waiting, and marked working again before the next call. A call is sent with the
+  program's `max_tokens`; when that is more than the lease reserved, the lease is opened again
+  uncapped before anything is sent (once per call). Without a cap of its own it is sent with the
+  reservation, and a reply the reservation cuts is `max_tokens` with a notice. A call that fails
+  with a full context before any delta is sent once more on an uncapped lease; after deltas the
+  program gets the failure and nothing is resent, so a program never sees a delta twice. Token
+  counts of a local model are the native loop's estimate, as no tokenizer is asked without a
+  slot. The slot is pinned on chat and raw requests (`id_slot`). The saved slots of the pool
+  holders are dropped when the session ends (a subagent can be resumed until then).
+- **Redaction with `k_redact`.** A labelled value the host shows outside the daemon is
+  `[secret: <digest>]`, the digest HMAC-SHA-256 of the value's text under the session's
+  `k_redact` (a purpose key of the session key, never sent to a client): an approval's summary
+  (what a client or a paired phone is asked), an event's argument (`log.*`, `trace.event`,
+  `session.stream`, `session.notify`) and the text of a turn whose reply is labelled (its deltas
+  are never streamed; the conversation keeps the reply, for a later turn on a local model). The
+  same value has the same digest within a session and another under another session's key. With
+  `ratio.secrets` off, as it is by default, no value is labelled.
+- **The tape key is per user.** A tape names a labelled value by its digest under the user's tape
+  key (`imperium.ratio.tape-key` in the secret store, made on first use), not the session's, so a
+  digest verifies and a tape replays across runs and sessions of that user. When the secret store
+  cannot be read, a run's tape uses a key of its own and replays only in that run.
+- **A package is read by handle.** A package's files are reached from its root one component at
+  a time by handle: on Unix the root with `O_NOFOLLOW | O_DIRECTORY`, each folder with
+  `openat(O_NOFOLLOW | O_DIRECTORY)` on the one before and the file with `openat(O_NOFOLLOW)`; on
+  Windows each folder opened as itself (a reparse point is refused, never followed) and held
+  without `FILE_SHARE_DELETE` until the file is open, so no folder on the way can be renamed or
+  replaced by a link meanwhile. A name that matches only without regard to case is refused.
+- **Per-call usage.** A harness turn emits a `model_call_completed` for each model call any of
+  its frames makes (also a cancelled or failed one), priced with the session model's prices,
+  which every call of the harness reaches, besides the turn's total in `turn_completed`.
+  A `--model-alias` to another model of the run's endpoint is priced from that model's own card,
+  which holds no prices (the run's `--price-in` and `--price-out` are the run's own model's): its
+  calls add no cost to the ledger or to `model_call_completed`, and a cost ceiling refuses it.
+- **Entries by package.** A package's `@turn` entry is found in its own modules, so Emperor's
+  `main.ratio::turn` runs as Emperor's although the Consul it imports has an item of the same
+  module path and name (Ratio 0.7.0, `Prepared::find_in`).
+- **Read-only methods.** `harnesses.list` (packages with source, hash, whether it runs or is
+  replaced, offered; profiles), `harnesses.check` (compile a name or file; with `test`, run its
+  `test` blocks against Ratio's testing host) and `harnesses.source` (the files of a package).
+  `imperium harness list | check | test` call them. None installs, edits or deletes a package.
+  They, and the prompt preview, pass no project, so a `project:` harness reports "not trusted" there.
+- **`--print-prompt --harness`** prints, without calling a model, the main conversation's system
+  prompt as the entry sees it (the engine's assembled prompt followed by the entry's
+  `system_append`, or its `system` for a `std` or `user` package), the offered tools, and under
+  `harness` the package's name, version, IR and closure hashes, the IR's `prompts` lines and its
+  fixed texts (`constants`). The entry's prompt is found by opening the entry on Ratio's scripted
+  host, which runs no effect.
+- **Hooks** get `harness` (`native` or the package's name) on `session.start`, `session.end`,
+  `turn.start` and `turn.end`.
+
 ## Ratio harness conversations (implemented)
 
 A Ratio harness (`--harness`, behind `ratio.enabled`) reaches the engine's conversations through
@@ -1267,7 +1717,18 @@ and what it writes and makes belongs to that frame.
 
 - **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
   model on it. On the main conversation a rollback goes back only to a mark of the current turn.
-  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`.
+  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`. It is
+  the message a native turn would add (RATIO-CTX-GATE): the workflow's load manifest, recalled
+  memories and attached files' text, then the message's own text (`context.append_task` puts the
+  same parts before a subagent's brief). Images are not given to a harness yet, which a notice
+  says. The required items' text follows the manifest (it is not placed again while an earlier
+  message holds it), since the harness's conversation keeps no `context_load` result and a
+  frame may not be able to call it. The manifest arms the `required-before-action` gate before
+  the harness runs, and the placed items count as loaded once the entry appends the turn
+  ([workflow contract](18-workflow-contract.md)). The native harness aids (dereference, session
+  state, ambiguity hints) are not added: they are the native loop's aids for small models, and a
+  Ratio profile owns its own (decision, RATIO-CTX-GATE). Follow-ups: Ratio model calls emit no
+  context breakdown yet, and images are not given to a harness.
 - **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
   before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
   is constant time and a rollback does not recompute it.
@@ -1290,9 +1751,12 @@ and what it writes and makes belongs to that frame.
   steers or queues a message to is labelled too, and so is a retry of its task. Every client of
   the daemon's RPC counts as the user, including a mod page holding the loopback token: its
   `session.search` sees labelled chunks as the user's own search does.
-- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, streams
-  the reply text of the main conversation to the client as `text_delta`, and adds the reply to
-  the conversation when it is handed to the program. A call that is cut (cancelled, dropped, past
+- **`model.chat`.** Sends the engine's system prompt for the conversation and its messages, with
+  the tools it offers ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)),
+  streams the reply text of the main conversation to the client as `text_delta`, and adds the
+  reply, with the tool calls the model made, to the conversation when it is handed to the
+  program. A conversation with an unanswered tool call refuses the next `model.chat`
+  (`Invalid`). A call that is cut (cancelled, dropped, past
   its deadline, failed) adds nothing. On the main conversation, steering and background notices
   that waited are taken in only once the call's checks have passed.
   Deadlines are request timeouts: a call past its deadline is cut at the deadline.
@@ -1307,9 +1771,153 @@ and what it writes and makes belongs to that frame.
   harness agent has no agent record of its own.
 - **Not yet.** A prompt Imperium would have to render itself (`context.append_user`, and the
   `instructions` of `model.chat` and `model.chat_as`) answers `Unsupported` until Ratio's render
-  function is in the pin; the conversation is unchanged and no model is called. Tool calls and
-  dispatch on a conversation come with stage 3, and `context.system`, `system_default`,
-  `messages`, `tokens` and `fits` wait for Ratio to give a host a way to build their values.
+  function is in the pin; the conversation is unchanged and no model is called.
+  `context.system`, `system_default`, `messages`, `tokens` and `fits` wait for Ratio to give a
+  host a way to build their values.
+
+## Ratio harness tool calls (implemented in part)
+
+A harness's tool calls are dispatched through the agent whose turn the harness runs, exactly as
+the native loop runs a model's call
+([permissions](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)): the
+program's own calls (`tools.call_tool(name, arguments)` and `tools.mcp_call`) and the calls a
+model made on a conversation (`tools.dispatch`, `tools.dispatch_all`). The turn serves them
+between the harness's steps: each call goes to the agent, which runs it through `run_tool` and
+hands back the text the model would be shown and how the call ended. The call has the same
+`tool_started` and `tool_finished` events and permission requests a model's call has, under the
+model's own call id.
+
+- **The session frame's tools** are the agent's tool universe at that moment (after its profile
+  and a variant's edits). A program's own call to any other tool is refused
+  (`Denied { by: attenuation }`).
+- **Tools offered.** `model.chat` offers the model the specs of the agent's tools that the frame's
+  tool set (from Imperium's record of the frame) allows, met with the call's `tools` argument
+  when it gives one; `model.chat_as` offers none. The reply's tool calls are handed to the
+  program in the model's order, labelled as the reply is, and join the conversation with it,
+  pending until each is answered. A reply with an empty or repeated call id, arguments that are
+  not JSON or more than 1,024 calls fails the call (`ModelFailed`) and joins nothing.
+- **A model's calls.** `tools.dispatch` and `tools.dispatch_all` take only calls pending on the
+  conversation (any other is `Invalid`). Each is run in order, under its own class, and its
+  result is appended to the conversation as a `tool` message paired with the call by id, then
+  returned as a `ToolResult` with its outcome: `ok`, `failed`, `denied { by }` or
+  `blocked { hook }`. A tool the frame narrowed away (in the session's set, not the frame's) is
+  refused before the agent sees it (`attenuation`), and one with labelled arguments too
+  (`secrecy`); in a frame whose tool set is the session's own, a tool outside it goes to the
+  agent, which refuses it as the native loop refuses a model's call to it (a tool the profile
+  removed, an unknown name), while a narrower frame refuses it (`attenuation`). A frame
+  narrower than the session also refuses every tool that is neither a file tool nor a command
+  (`run_script`, subagents, MCP and browser tools), whose own calls it could not check
+  ([05](05-tools-and-isolation.md#ratio-harness-calls-implemented-in-part)).
+  `tools.refuse` answers a pending call without running it: the model is shown
+  `Not run: <reason>`, the program gets `refused { reason }`.
+- **Outcomes of a program's own call.** One that ran and succeeded returns
+  `{ call_id, name, text }`; one that failed raises `ToolFailed` with the tool's message; one
+  refused before it ran raises `Denied { by }` with the refusal's kind (`rule`, `mode`, `floor`,
+  `user`, `profile`, `hook` for a `tool.before` hook's block, `attenuation`, `secrecy`).
+- **Cancellation** follows Imperium's class table (reads `abort`, web reads remote `abort`,
+  browser tools drained within 120 s, every other tool drained within an hour). A call cancelled
+  while it waits for an approval, or whose deadline or bound passes before it starts, is
+  withdrawn: its request is taken back from the session's broker (the client is sent
+  `permission_withdrawn`), a later answer is refused as expired, and the call never runs; a
+  call the host gave up on before the agent picked it up never starts. A started `abort` call
+  is dropped; a started `drain` call runs to its end, deadline or bound, and its result is
+  discarded. The host can make every call in flight drain whatever its class
+  (`RatioHost::stop_session`), but nothing calls it yet: `session.control stop` does not reach
+  a harness's calls. A cancelled or timed-out dispatch keeps the results already appended.
+- **Session facts.** `session.info` answers the session id, its folders, the model, the turn's
+  index and `agents.max_steps` (0, no cap, reaches a harness as the largest count, 4294967295, so `model.loop(max_steps: ...)` and a `steps >= max_steps` test never stop it at step 0), and `session.plan` the agent's latest plan. Ratio gives a host
+  no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
+  names as text, `effort` is none, and `context.pending` reports nothing pending (steering that
+  arrives while the model writes its last reply joins at the next turn's first safe point).
+- **Not yet.** The typed tool built-ins (`tools.read_file`, `tools.run_command` and the rest)
+  answer `Unsupported` until their typed results are built; `tools.call_tool` reaches every tool
+  by name meanwhile. `model.loop` is `Unsupported` in Ratio itself, so a harness built on it
+  (Aedile) cannot run yet.
+
+## Subagents on a Ratio harness (implemented in part)
+
+RatioHost stage 6. A subagent's task can be handed to a Ratio harness instead of the native
+loop, whatever the root agent runs.
+
+- **Naming one.** `spawn_agent` takes `harness`, a package name (`std:default`, `user:aedile`;
+  a `ratio:` prefix is accepted, `native` is the native loop). An agent file's `harness:
+  ratio:<package>` applies when the file is spawned with `agent`; giving `harness` as well for
+  such a file is refused. `harness` cannot be combined with `single_call` or `knowledge`.
+- **What may be named.** The daemon's registry decides before anything starts, and a refusal is
+  the `spawn_agent` call's error ([06](06-extensibility.md#named-agents-implemented)):
+  `ratio.enabled` must be on (it is by default); a model names only a package `harness.offered` lists (`std:*` by
+  default), never a file; the user's own agent file and a built-in profile name any package; a
+  project's, a plugin's or a workflow pack's agent file names only an offered package, and its
+  `harness_settings` are ignored with a notice. `plugin:` and `project:` packages are refused
+  whoever names them until the plugin approval gate and `ratio.trusted_projects` arrive
+  (stage 9). A session started without the registry (none today) runs no subagent harness.
+- **The entry.** The package's `@task` entry runs with Ratio's `TaskInput`: `brief` (labelled
+  as the delegating conversation is), `title`, `follow_up` (false on the first turn) and
+  `profile.name` (the agent file it runs as). Ratio v0.7.0 gives a host no way to build an enum
+  value, so `access` is left out and reads as none; a subagent's write authority is its frame's
+  and its folders', never that field. A package with only a `@turn` entry runs it with the brief
+  as the message. The `Report` is the subagent's report: `ok` only when the harness says so,
+  and a `question` follows the text (the dispatcher reads it in the report; it is not raised to
+  the user yet). Follow-ups (`resume_agent`, queued messages) run the entry again with
+  `follow_up` true. A harness subagent is never kept as a knowledge agent (`keep_as_knowledge`
+  and `session.agent_knowledge` refuse it), since a knowledge agent's questions run the native
+  loop.
+- **Never wider than its parent.** The subagent's session scope is the meet, in every dimension
+  Ratio attenuates, of its own authority (the permission mode, its tools after its agent file,
+  whether anyone attends, the run's caps) and its parent's: the scope of the harness frame
+  whose `spawn_agent` call started it, from Imperium's own record of that frame, or, for a
+  native parent, the delegating agent's mode, tools and attendance with the caps of the
+  session's harness. Its frame is one deeper than the parent's, it never writes memory, and a
+  parent at its depth limit starts none. A frame narrowed in its tool set cannot call
+  `spawn_agent` at all ([tool calls](#ratio-harness-tool-calls-implemented-in-part)); one
+  narrowed only in its budget, `sees`, location, attendance, depth, width or heap can, and the
+  meet above applies there (an unattended frame starts an unattended subagent). A resumed run
+  (`resume_agent`) is also within the authority of whoever resumes it: its parent for that run
+  is the meet of the authority it was started with and the resuming frame's (or agent's), so a
+  local-only or unattended frame resumes it local-only or unattended. A harness frame cannot
+  `queue_agent` or `steer_agent` into a running harness subagent whose run is wider than the
+  frame in any dimension (Ratio's `check_within`); the call is refused and nothing is sent. Its calls go
+  through its own agent's path like any harness call, so the session's rules, mode, floor,
+  hooks and approvals apply too.
+- **Its budget is carved from the frame.** A harness subagent's run (its turns until it
+  reports) is charged to the frame of the call that started or resumed it: `spawn_agent` or
+  `resume_agent` from a harness frame; a native caller's or the user's run is charged to no
+  frame. Each turn holds, on that frame's Ratio ledger (and its ancestors'), its carve of
+  tokens, cost and model calls: what is left of `spawn_agent`'s `budget` (`tokens`,
+  `cost_usd`, `model_calls`, for the subagent's whole life) within what the frame has left, or
+  without one a share of what the frame has left, 1 / min(the frame's width, 4). The turn runs capped
+  at its carve, and when it ends the frame is charged what it spent and given back the rest (a
+  turn dropped before it ended is charged all it held). So a frame's children together never
+  spend more than its cap, several run at once, and the frame keeps budget for its own calls.
+  Nothing is held when no carved kind is capped on the frame's path, so a run charged to a
+  closed uncapped frame goes on; a capped frame that closed refuses a further turn (resume the
+  subagent from a running frame). `spawn_agent` is refused when its `budget` asks for more
+  than the frame has left, or the frame has too little left for a share. Queued messages run
+  in the same run, charged to its frame. The other kinds (steps, wall clock, tool calls) are
+  the meet of the caps, not carved. A native parent has no frame ledger: its subagent's caps
+  are its own budget and the meet with the run's caps, which the session's budget gate
+  enforces on every call.
+- **Running it.** The subagent's model is routed as any subagent's, a local model included: its
+  calls go through the model runtime under the subagent's own holders, inside the session's cap on
+  that model, which it shares with the root and its siblings (an Emperor's Aedile workers on one
+  local model take turns within it). It is not
+  retried on a stronger model: its harness decides how to retry. Its store and keys are fresh
+  and kept in memory, so its state is not resumed after a restart, and a harness subagent is
+  then not resumable (it is never resumed on the native loop instead). `AgentSummary.harness`
+  names the package it runs.
+- **Cancelling.** `session.agent_cancel` (`Session::cancel_agent`) cancels a harness subagent
+  from its start until it reports: one cancellation token lasts its whole run. During a turn its
+  evaluation stops (a tool call in flight finishes first, as in the native loop) and it reports
+  `Cancelled while the harness <name> ran.`; before its first turn, or between queued turns
+  with messages still waiting, it takes no further turn and reports `Cancelled before the
+  harness <name> ran.`. Dropping its
+  turn (the session closing) cancels it too, and its entry goes when its run does, however it
+  ends.
+- **Not yet.** `spawn_agent`'s `prompt` and `workflow` fields, a worker's `Question`
+  reaching the dispatcher, and the headless
+  twins of writer subagents. Aedile, Apparitor and Quaestor are built on `model.loop`, which
+  Ratio v0.7.0 answers `Unsupported`; they run unchanged as subagents once the pin moves to the
+  Ratio release that has it.
 
 ## Running evals through the harness (implemented)
 
@@ -1349,7 +1957,8 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 | `--effort`, `--thinking on\|off`, `--chat-template-kwargs '<json>'` | Reasoning passthrough: `reasoning_effort`, and `chat_template_kwargs` (`enable_thinking`, anything else a chat template reads) merged into every request body of the root model. |
 | `--variant <name\|path>`, `--prompt-overlay <file>`, `--flag k=v` | See [variants](#harness-variants). |
 | `--subagent-replay <file>` | Answer subagents from recordings, with no model call for them. |
-| `--harness <package\|file.ratio>` | Run a Ratio harness as the root agent's loop instead of the native one: a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused unless your own config sets `ratio.enabled = true` (an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; it calls no tools yet. |
+| `--plugin-dir <dir>` | Give the run the skills of this plugin folder (a plugin, or a folder of plugins); repeatable. Only the skills: none of the plugin's hooks, commands, agents or servers, and still none of the user's own skills. The task can invoke one by name as a user would, `/<plugin>:<skill> [arguments]` (see [invoking skills](06-extensibility.md#invoking-skills-and-their-tool-limits-implemented)). A daemon older than protocol 0.87 is refused. |
+| `--harness <profile\|package\|file.ratio>` (alias `--profile`) | Run a Ratio harness as the root agent's loop instead of the native one: a bare name is a [harness profile](#ratio-harness-selection-implemented) when one has that name, else a package (`consul`, `user:consul`, `std:default`; a bare name is `std`, then `user`), or a `.ratio` file. Refused when your own config sets `ratio.enabled = false` (on by default; an environment's config can only turn it off). `user:<name>` is `<config>/harnesses/<name>/`, else the package Imperium ships from `harnesses/`. A file has a project's trust unless its canonical path is under `<config>/harnesses/`, and a link is refused: `<config>/harnesses` itself, the file, its folder, any folder on the path that resolves into `<config>/harnesses/`, and every component of a file the package reads. A package reads only its entry file and what it imports. Refused by a daemon older than protocol 0.79, which would ignore it. The harness's model calls go to the run's endpoint; its own tool calls run through the agent's permission path ([harness tool calls](#ratio-harness-tool-calls-implemented-in-part)). |
 | `--ratio-tape <file>`, `--ratio-tape-mode record\|replay` | Record the harness's turn to a tape file (default), or replay it: a replay answers every effect (model calls, `meta.setting`, the clock) from the tape, verified against it, and calls no model. The file is a header line (`format`, the SHA-256 of the tape, the package and its hash, the Ratio, IR and tape versions) and Ratio's tape; a file whose tape no longer matches the header's digest is refused before the run starts (the digest catches accidental edits and damage, not a deliberate one: whoever can edit the file can rewrite the header too), and Ratio refuses a tape of another version or one that diverges. Needs `--harness`, and a daemon of protocol 0.80 or later. |
 | `--model-alias <name>=<target>` | A model name the harness uses (`princeps` for Consul), resolved to the run's own endpoint: `root`, or `<base url>#<model id>` with `--root-model`'s base URL. Anything else (a catalogue id, another endpoint) is refused. Repeatable. |
 | `--cost-ceiling USD`, `--token-ceiling N`, `--price-in`, `--price-out` | Prices are per million tokens. A ceiling is checked before each model call (the root's and any real subagent's), so the last call can pass it by its own size. A cost ceiling needs prices. |
@@ -1362,7 +1971,9 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 
 The root agent has the engine's own tools, plus `web_search` and `web_fetch`: the schemas and
 citation rules are the real ones, search returns an error ("turned off in headless evals"), and
-`web_fetch` asks, so it is denied unless the mode is `full`. Harness aids that talk to a person
+`web_fetch` asks, so it is denied unless the mode is `full`; the denial says so ("denied:
+headless evaluation has no one to approve this; use an allowed tool or report the step as
+blocked") instead of reporting a user's decision. Harness aids that talk to a person
 (`request_clarification`, rewrites, hints) are off unless `--flag attended=true`, and `auto`
 counts as on only with `--local` (the root model runs on this machine, as in the product). What
 makes a run differ between machines is left out: the user's models (subagents use the run's own

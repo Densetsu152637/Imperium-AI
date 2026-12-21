@@ -256,6 +256,7 @@ mod tests {
             tool: tool.into(),
             summary: String::new(),
             arguments: Some(arguments.into()),
+            parent_call_id: None,
         }
     }
 

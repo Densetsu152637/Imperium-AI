@@ -1,0 +1,19 @@
+/* Design tokens (docs/07-desktop-ui.md, Theming). Every length derives from one unit, --px (one CSS pixel
+   at 100 % UI scale), so --ui-scale zooms everything; spacing, row and control heights also
+   multiply by --space-scale (density). Pixel values in comments are at 100 % and comfortable
+   density. Colours are semantic: components never use a raw value. UI mods inherit --bg, --panel,
+   --fg, --muted, --border, --accent, --ok, --danger, --space and --radius (see mods/ModFrame.tsx),
+   so those names stay, with opaque values. Accents are defined per theme at the end of the file and selected with
+   data-accent on the root element (settings.ts). Every custom property set at :root lives in this file;
+   a rule may still set its own local ones (a row's --branch-depth, a swatch's --swatch).
+
+   This file is only the list of its parts, in cascade order: rules of equal weight are decided
+   by this order (a palette after its theme, reduced transparency after every palette, the
+   accents last), so keep it. Tests read the parts through it (apps/desktop/test/tokensSource.ts). */
+
+@import "./tokens/base.css";
+@import "./tokens/palettes-dark.css";
+@import "./tokens/palettes-light.css";
+@import "./tokens/transparency.css";
+@import "./tokens/accents-dark.css";
+@import "./tokens/accents-light.css";

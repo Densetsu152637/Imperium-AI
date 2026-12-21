@@ -54,7 +54,13 @@ impl Daemon {
         ])
         .settings()
         .unwrap();
-        let state = DaemonState::new(Paths::under(data.path()), settings, None);
+        // An in-memory secret store: the real OS keychain blocks on a headless macOS runner.
+        let state = DaemonState::with_secrets(
+            Paths::under(data.path()),
+            settings,
+            None,
+            Arc::new(imperium_config::MemorySecrets::new()),
+        );
         // The tests reach the daemon over loopback TCP; the command uses the local socket.
         state.allow_eval_over_tcp();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -888,6 +894,7 @@ fn eval_params(workspace: &std::path::Path) -> SessionEvalCreateParams {
             harness: None,
             model_aliases: Vec::new(),
             ratio_tape: None,
+            plugin_dirs: Vec::new(),
         },
     }
 }
@@ -1064,7 +1071,10 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
         ]}"#,
     );
     let mut input = String::new();
-    for row in 0..200 {
+    // Large enough to be stored as an artefact (past 75% of the window) while the fixed
+    // prompt and tools still fit the window, which a request is never sent past. 1300 rows of
+    // 40 chars is about 13000 tokens, clear of the strict 12000 threshold of a 16000 window.
+    for row in 0..1300 {
         input.push_str(&format!("NEEDLE row {row:06} lorem ipsum dolor sit\n"));
     }
     let (url, _) = endpoint_with(|index, body| match index {
@@ -1078,7 +1088,7 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
                 .to_string();
             tool_call_body(
                 "delegate_chunks",
-                &json!({"artefact_id": id, "chunk_tokens": 100,
+                &json!({"artefact_id": id, "chunk_tokens": 600,
                     "brief": "list the rows", "reduce": "merge the lists"}),
             )
         }
@@ -1091,7 +1101,12 @@ async fn delegate_chunks_agents_are_answered_by_the_calls_bare_brief() {
             &input,
             workspace.path(),
             &url,
-            &["--context-tokens", "1000", "--subagent-replay", &recordings],
+            &[
+                "--context-tokens",
+                "16000",
+                "--subagent-replay",
+                &recordings,
+            ],
         ))
         .await;
     let out = &outcome.json;
@@ -1197,6 +1212,7 @@ async fn a_run_leaves_no_environment_and_no_listed_session_behind() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();
@@ -1259,6 +1275,7 @@ async fn the_daemon_stops_a_session_at_its_deadline() {
             agent_id: None,
             confirm_budget: None,
             attachments: Vec::new(),
+            typed: false,
         })
         .await
         .unwrap();
@@ -2148,6 +2165,7 @@ async fn an_evaluation_in_a_remote_runtime_is_refused_up_front() {
 
 /// The user's configuration that lets a run take a Ratio harness.
 const RATIO_ON: &str = "[ratio]\nenabled = true";
+const RATIO_OFF: &str = "[ratio]\nenabled = false";
 
 fn harnesses_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../harnesses")
@@ -2166,6 +2184,87 @@ fn consul_reply(body: &Value) -> String {
         r#"{"findings": []}"#
     };
     text_body(reply)
+}
+
+/// The tool results the model was sent in a request, by call id.
+fn paired_results(body: &Value) -> Vec<(String, String)> {
+    body["messages"]
+        .as_array()
+        .map(|m| {
+            m.iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| {
+                    (
+                        m["tool_call_id"].as_str().unwrap_or_default().to_owned(),
+                        m["content"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `imperium run --headless --harness emperor` runs Emperor's loop on the scripted endpoint:
+/// the model is offered the agent's tools, its calls are dispatched through the agent's own
+/// path (a read runs; a command is denied, with no throwaway sandbox for a headless run), each
+/// result goes back paired with its call, and the turn ends with the model's answer.
+#[tokio::test]
+async fn ratio_emperor_runs_a_real_loop_headless() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let (url, seen) = endpoint_with(|_, body| {
+        let offered = body["tools"].as_array().is_some_and(|t| !t.is_empty());
+        if !offered {
+            // Consul's reviews (on their own conversations, with no tools).
+            return consul_reply(body);
+        }
+        match paired_results(body).len() {
+            0 => tool_call_body("read_file", &json!({"path": "notes.txt"})),
+            1 => tool_call_body("run_command", &json!({"command": "echo hi"})),
+            _ => text_body("The notes say hello."),
+        }
+    })
+    .await;
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("notes.txt"), "hello from the notes\n").unwrap();
+    let outcome = daemon
+        .run(&run_args(
+            "What do the notes say?",
+            workspace.path(),
+            &url,
+            &[
+                "--json",
+                "--context-tokens",
+                "32768",
+                "--harness",
+                "emperor",
+                "--model-alias",
+                "princeps=root",
+            ],
+        ))
+        .await;
+    let out = &outcome.json;
+    assert_eq!(outcome.code, 0, "{out:#}");
+    assert_eq!(out["harness"]["name"], "user:emperor", "{out:#}");
+    assert_eq!(out["exit_reason"], "completed", "{out:#}");
+    let reply = out["final_reply"].as_str().unwrap_or_default();
+    assert!(reply.starts_with("The notes say hello."), "{reply}");
+    let seen = seen.lock().unwrap();
+    let main: Vec<&Value> = seen
+        .iter()
+        .filter(|b| b["tools"].as_array().is_some_and(|t| !t.is_empty()))
+        .collect();
+    assert_eq!(main.len(), 3, "three model calls on the main conversation");
+    let offered = tool_names(main[0]);
+    assert!(offered.iter().any(|n| n == "read_file"), "{offered:?}");
+    let results = paired_results(main[2]);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[0].0, "call-read_file");
+    assert!(results[0].1.contains("hello from the notes"), "{results:?}");
+    assert_eq!(results[1].0, "call-run_command");
+    assert!(
+        !results[1].1.contains("\nhi") && !results[1].1.starts_with("hi"),
+        "the command did not run: {results:?}"
+    );
 }
 
 /// `imperium run` with `list` as its arguments, its error kept.
@@ -2233,7 +2332,7 @@ async fn a_harness_needs_ratio_enabled_in_the_users_own_configuration() {
             "{message}"
         );
     };
-    let off = Daemon::start("").await;
+    let off = Daemon::start(RATIO_OFF).await;
     let workspace = tempfile::tempdir().unwrap();
     let list = run_args(
         "Review this.",
@@ -2314,6 +2413,48 @@ pub harness turn(turn: Turn) -> Reply
   { text: said, status: ReplyStatus.done }
 }
 "#;
+
+/// A `--model-alias` to another model of the endpoint is priced from that model's own card, not
+/// the run's: the run's prices apply to its own model only.
+#[tokio::test]
+async fn a_model_alias_to_another_model_is_not_priced_as_the_runs_model() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("probe.ratio");
+    std::fs::write(&file, PROBE).unwrap();
+    let file_arg = file.display().to_string();
+    let cost_with = |target: String| {
+        let (daemon, file_arg) = (&daemon, file_arg.clone());
+        async move {
+            let (url, _) = endpoint(vec![text_body("yes")]).await;
+            let alias = format!("princeps={}", target.replace("{url}", &url));
+            let workspace = tempfile::tempdir().unwrap();
+            let list = run_args(
+                "Is it on?",
+                workspace.path(),
+                &url,
+                &[
+                    "--json",
+                    "--harness",
+                    &file_arg,
+                    "--model-alias",
+                    &alias,
+                    "--price-in",
+                    "1",
+                    "--price-out",
+                    "2",
+                ],
+            );
+            let out = try_run(daemon, &list).await.expect("runs").json;
+            assert_eq!(out["final_reply"], "yes", "{out:#}");
+            out["ledger"]["total"]["cost_usd"].as_f64().unwrap()
+        }
+    };
+    let own = cost_with("root".to_owned()).await;
+    assert!(own > 0.0, "the run's own model is priced: {own}");
+    let other = cost_with("{url}-other".to_owned()).await;
+    assert_eq!(other, 0.0, "another model has no price of the run's");
+}
 
 /// Runs the harness file `path` and returns the run's JSON.
 async fn run_file(daemon: &Daemon, url: &str, path: &std::path::Path) -> anyhow::Result<Value> {
@@ -2531,4 +2672,260 @@ async fn meta_setting_comes_from_the_users_config_and_replays_from_the_tape() {
         .json;
     assert_eq!(out["final_reply"], "yes hi", "{out:#}");
     assert!(asked.lock().unwrap().is_empty(), "a replay calls no model");
+}
+
+/// The Imperium Doctrine plugin as the skill conformance corpus holds it.
+fn doctrine_plugin() -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../imperium-extensions/tests/fixtures/skill-corpus/doctrine")
+        .display()
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_headless_task_invokes_a_plugin_skill_by_name() {
+    let daemon = Daemon::start("").await;
+    let workspace = tempfile::tempdir().unwrap();
+    let (url, seen) = endpoint(vec![text_body("Reproduced it.")]).await;
+    let plugin = doctrine_plugin();
+    let outcome = daemon
+        .run(&run_args(
+            "/doctrine:debugging the parser test fails on empty input",
+            workspace.path(),
+            &url,
+            &["--json", "--plugin-dir", &plugin],
+        ))
+        .await;
+    assert_eq!(outcome.code, 0, "{:#}", outcome.json);
+    let first = seen.lock().unwrap()[0].clone();
+    let messages = first["messages"].as_array().unwrap();
+    // The plugin's skills are in the index, under the plugin's name.
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("- doctrine:debugging: Use when investigating"),
+        "{system}"
+    );
+    // The task's `/doctrine:debugging` became the skill's instructions, with the plugin root
+    // filled in and the arguments after them (the skill has no placeholder for them).
+    let user = messages.last().unwrap()["content"].to_string();
+    for expected in [
+        "/doctrine:debugging the parser test fails on empty input",
+        "# Skill: doctrine:debugging",
+        "Debugging and Incident Investigation Workflow",
+        "ARGUMENTS: the parser test fails on empty input",
+    ] {
+        assert!(user.contains(expected), "{expected} in {user}");
+    }
+    assert!(!user.contains("${CLAUDE_PLUGIN_ROOT}"), "{user}");
+
+    // Without the folder the run has no skills, and the task is plain text.
+    let (url, seen) = endpoint(vec![text_body("Done.")]).await;
+    let outcome = daemon
+        .run(&run_args(
+            "/doctrine:debugging the parser test fails",
+            workspace.path(),
+            &url,
+            &["--json"],
+        ))
+        .await;
+    assert_eq!(outcome.code, 0, "{:#}", outcome.json);
+    let first = seen.lock().unwrap()[0].clone();
+    let user = first["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(!user.contains("# Skill:"), "{user}");
+
+    // A folder that does not exist is refused before the session starts.
+    let missing = workspace
+        .path()
+        .join("no-such-plugin")
+        .display()
+        .to_string();
+    let refused = Wrap::try_parse_from(["run".to_string()].into_iter().chain(run_args(
+        "x",
+        workspace.path(),
+        &url,
+        &["--plugin-dir", &missing],
+    )))
+    .unwrap();
+    let mut client = daemon.client().await;
+    let error = run(&mut client, refused.args).await.unwrap_err();
+    assert!(error.to_string().contains("is not a folder"), "{error:#}");
+}
+
+/// A user package whose `@turn` entry appends `ROLE` to the engine's system prompt.
+const APPENDER: &str = r#"meta {
+  name: "greeter",
+  version: "1.0.0",
+  description: "A test entry that appends to the main system prompt",
+}
+
+pub const ROLE = "You greet the user before anything else."
+
+@turn
+pub harness turn(turn: Turn) -> Reply
+  with { context: main, system_append: prompt { system ROLE } }
+{
+  let conv = context.main()
+  context.append_turn(conv, turn)
+  { text: "hi", status: ReplyStatus.done }
+}
+"#;
+
+/// `imperium run --profile` runs on `--model`: a profile that sets its own model says, in the
+/// run's notices, that it was not applied.
+#[tokio::test]
+async fn a_run_with_a_profile_that_sets_a_model_says_it_is_not_applied() {
+    let (url, _) = endpoint(vec![text_body("unused")]).await;
+    let daemon = Daemon::start(RATIO_ON).await;
+    let folder = daemon.config_dir().join("harnesses").join("greeter");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("main.ratio"), APPENDER).unwrap();
+    let agents = daemon.config_dir().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("pinned.md"),
+        "---\nname: pinned\ndescription: d\nmodel: other:big\nharness: ratio:user:greeter\n---\n\
+         Be brief.\n",
+    )
+    .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let out = try_run(
+        &daemon,
+        &run_args("Hello.", workspace.path(), &url, &["--profile", "pinned"]),
+    )
+    .await
+    .expect("runs")
+    .json;
+    assert_eq!(out["final_reply"], "hi", "{out:#}");
+    let notices = out["notices"].to_string();
+    assert!(
+        notices.contains(
+            "The profile pinned sets the model other:big, which a run does not apply: it runs on the model --model names"
+        ),
+        "{notices}"
+    );
+}
+
+/// N3 of the stage's second review: `--print-prompt --profile` prints the profile's body and
+/// tools composed by the engine exactly as a session with the profile gets them (the same text,
+/// separator and place as `--agent` gives), then the entry's own text.
+#[tokio::test]
+async fn print_prompt_with_a_profile_composes_its_body_as_the_engine_does() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let folder = daemon.config_dir().join("harnesses").join("greeter");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("main.ratio"), APPENDER).unwrap();
+    let agents = daemon.config_dir().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("polite.md"),
+        "---\nname: polite\ndescription: d\ntools: Read\nharness: ratio:user:greeter\n---\n\
+         POLITE-BODY-MARKER: be polite.\n",
+    )
+    .unwrap();
+    let as_agent = daemon
+        .print_prompt(&["--context-tokens", "32768", "--agent", "polite"])
+        .await;
+    assert_eq!(as_agent.code, 0, "{:#}", as_agent.json);
+    let profile = daemon
+        .print_prompt(&["--context-tokens", "32768", "--profile", "polite"])
+        .await;
+    assert_eq!(profile.code, 0, "{:#}", profile.json);
+    let engine = as_agent.json["system_prompt"].as_str().unwrap();
+    assert!(engine.contains("POLITE-BODY-MARKER"), "{engine}");
+    let printed = profile.json["system_prompt"].as_str().unwrap();
+    assert!(
+        printed.starts_with(engine),
+        "the engine's composition, byte for byte:\n{printed}\n---\n{engine}"
+    );
+    let appended = profile.json["harness"]["main_system_text"]
+        .as_str()
+        .unwrap();
+    assert!(printed.ends_with(appended), "{printed}");
+    assert_eq!(
+        printed.matches("POLITE-BODY-MARKER").count(),
+        1,
+        "the body once"
+    );
+    assert_eq!(tool_names(&profile.json), tool_names(&as_agent.json));
+    assert_eq!(tool_names(&profile.json), ["read_file"]);
+}
+
+/// `--print-prompt --harness <package>` prints the engine's assembled prompt followed by the
+/// entry's `system_append` text, the offered tools, the IR and closure hashes, the `prompts`
+/// lines and the package's fixed texts, and calls no model (no endpoint is given at all).
+/// `--profile` is the same flag, and without `ratio.enabled` it is refused.
+#[tokio::test]
+async fn print_prompt_with_a_harness_shows_its_entry_and_pins() {
+    let daemon = Daemon::start(RATIO_ON).await;
+    let folder = daemon.config_dir().join("harnesses").join("greeter");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("main.ratio"), APPENDER).unwrap();
+    let native = daemon.print_prompt(&["--context-tokens", "32768"]).await;
+    let outcome = daemon
+        .print_prompt(&["--context-tokens", "32768", "--harness", "user:greeter"])
+        .await;
+    assert_eq!(outcome.code, 0, "{:#}", outcome.json);
+    let out = &outcome.json;
+    let harness = &out["harness"];
+    assert_eq!(harness["harness"]["name"], "user:greeter");
+    let registry = imperium_core::harnesses::resolve("user:greeter", &daemon.config_dir())
+        .expect("the registry resolves the package");
+    assert_eq!(harness["harness"]["hash"], registry.program.hash.as_str());
+    assert_eq!(
+        harness["harness"]["closure_hash"],
+        registry.program.closure_hash.as_str()
+    );
+    assert_eq!(harness["main_system"], "append");
+    let appended = harness["main_system_text"]
+        .as_str()
+        .expect("the entry's text");
+    assert!(appended.contains("You greet the user"), "{appended}");
+    let prompt = out["system_prompt"].as_str().unwrap();
+    let base = native.json["system_prompt"].as_str().unwrap();
+    assert!(prompt.starts_with(base), "the engine's prompt comes first");
+    assert!(prompt.ends_with(appended), "the entry's text follows it");
+    assert_ne!(out["prompt_hash"], native.json["prompt_hash"]);
+    assert!(
+        harness["prompts"].as_array().is_some_and(|lines| lines
+            .iter()
+            .all(|l| l.as_str().unwrap().starts_with("prompts "))),
+        "{harness:#}"
+    );
+    assert!(
+        harness["constants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "main.ratio::ROLE"),
+        "{harness:#}"
+    );
+    assert!(!tool_names(out).is_empty(), "the offered tools are printed");
+    let alias = daemon
+        .print_prompt(&["--context-tokens", "32768", "--profile", "user:greeter"])
+        .await;
+    assert_eq!(alias.json["system_prompt"], out["system_prompt"]);
+    // A profile: Consul's entry sets no system prompt, so the engine's prints unchanged.
+    let consul = daemon
+        .print_prompt(&["--context-tokens", "32768", "--harness", "consul"])
+        .await;
+    assert_eq!(consul.code, 0, "{:#}", consul.json);
+    assert_eq!(consul.json["harness"]["harness"]["profile"], "consul");
+    assert_eq!(consul.json["harness"]["main_system"], "none");
+    assert_eq!(consul.json["system_prompt"], native.json["system_prompt"]);
+    // Emperor's `@turn` entry has the module path and name of Consul's, which it imports: it is
+    // found in Emperor's own package, so Emperor's `system_append` is what prints.
+    let emperor = daemon
+        .print_prompt(&["--context-tokens", "32768", "--harness", "emperor"])
+        .await;
+    assert_eq!(emperor.code, 0, "{:#}", emperor.json);
+    assert_eq!(
+        emperor.json["harness"]["main_system"], "append",
+        "{:#}",
+        emperor.json
+    );
+    let off = Daemon::start(RATIO_OFF).await;
+    let mut list = strings(&["--print-prompt", "--harness", "consul"]);
+    list.extend(strings(&["--context-tokens", "32768"]));
+    let error = try_run(&off, &list).await.expect_err("refused");
+    assert!(format!("{error:#}").contains("ratio.enabled"), "{error:#}");
 }

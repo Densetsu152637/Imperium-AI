@@ -89,6 +89,11 @@ pub struct PromptPreview {
     /// How tools are offered (the mode, the core and the deferred names).
     #[serde(default)]
     pub tool_loading: Option<EvalToolLoading>,
+    /// With `options.harness` (`--print-prompt --harness`, 0.103): the harness's entry, its
+    /// pinned identity and texts; `system_prompt` is then the main conversation's prompt as the
+    /// entry sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<super::HarnessPromptPreview>,
 }
 
 /// Everything an evaluation session is set up with.
@@ -126,8 +131,8 @@ pub struct EvalOptions {
     pub sandbox: EvalSandboxMode,
     /// The Ratio harness the root agent's turns run instead of the native loop
     /// (`imperium run --harness`): a package (`consul`, `user:consul`,
-    /// `std:default`) or the path of a `.ratio` file. Unset, the native loop runs. Refused unless
-    /// the user's own configuration sets `ratio.enabled = true`. Added in protocol 0.79; an
+    /// `std:default`) or the path of a `.ratio` file. Unset, the native loop runs. Refused when
+    /// the user's own configuration sets `ratio.enabled = false`. Added in protocol 0.79; an
     /// older daemon ignores it.
     #[serde(default)]
     pub harness: Option<String>,
@@ -142,6 +147,13 @@ pub struct EvalOptions {
     /// it, so the CLI refuses one.
     #[serde(default)]
     pub ratio_tape: Option<EvalRatioTape>,
+    /// Plugin folders whose skills the session has (`imperium run --plugin-dir`), each a plugin
+    /// or a folder of plugins, as absolute paths: only their skills, none of their hooks,
+    /// commands, agents or servers, and none of the user's own skills. The task can then invoke
+    /// one as `/<plugin>:<skill>`. Added in 0.87; an older daemon ignores it, so the CLI refuses
+    /// one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugin_dirs: Vec<String>,
 }
 
 /// `--ratio-tape`: what the harness's turn does with a tape.
@@ -268,6 +280,18 @@ pub const EVAL_TAPE_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
 /// Whether a daemon speaking `protocol` records and replays an evaluation's Ratio tape.
 pub fn records_eval_tapes(protocol: crate::ProtocolVersion) -> bool {
     protocol.major == EVAL_TAPE_PROTOCOL.major && protocol.minor >= EVAL_TAPE_PROTOCOL.minor
+}
+
+/// The first protocol whose daemon reads `EvalOptions::plugin_dirs`.
+pub const EVAL_PLUGIN_DIRS_PROTOCOL: crate::ProtocolVersion = crate::ProtocolVersion {
+    major: 0,
+    minor: 87,
+};
+
+/// Whether a daemon speaking `protocol` gives an evaluation session its plugin folders' skills.
+pub fn reads_eval_plugin_dirs(protocol: crate::ProtocolVersion) -> bool {
+    protocol.major == EVAL_PLUGIN_DIRS_PROTOCOL.major
+        && protocol.minor >= EVAL_PLUGIN_DIRS_PROTOCOL.minor
 }
 
 /// Whether a daemon speaking `protocol` runs an evaluation's Ratio harness.

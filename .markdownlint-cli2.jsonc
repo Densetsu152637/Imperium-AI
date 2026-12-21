@@ -4,5 +4,17 @@
     "MD033": false,
     "MD060": false
   },
-  "ignores": ["**/node_modules/**", "target/**", "policy/**"]
+  "ignores": ["**/node_modules/**", "target/**", "policy/**", "**/skill-corpus/**"],
+  "overrides": [
+    {
+      // Changelog fragments use section-only front matter and forbid headings.
+      "filter": ["changelog.d/[a-z0-9-]*.md"],
+      "config": {
+        "MD041": {
+          "front_matter_title": "^section:\\s*\\S"
+        }
+      },
+      "combine": "merge"
+    }
+  ]
 }

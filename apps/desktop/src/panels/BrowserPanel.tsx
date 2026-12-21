@@ -12,9 +12,8 @@ import { type FormEvent, type KeyboardEvent, type MouseEvent, useCallback, useEf
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { BrowserAction } from "@imperium/protocol";
 
-import { EmptyState } from "../components/EmptyState";
+import { EmptyState, Notice } from "@imperium/ui";
 import { IconButton } from "../components/IconButton";
-import { Notice } from "../components/Notice";
 import { type TabItem, Tabs, tabPanelProps } from "../components/Tabs";
 import { type DaemonClient, browserAddress, clickFraction, keyAction, shownTab, type SessionState } from "@imperium/client";
 import { withAttachedDaemon } from "../daemon/userCall";

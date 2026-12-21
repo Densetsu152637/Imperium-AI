@@ -79,3 +79,16 @@ test("drafts round-trip saved settings", () => {
   const row = tableSettings({ ...EMPTY_TABLE, tier: "strong" });
   assert.equal(tableDraft(row).tier, "strong");
 });
+
+test("Experts in RAM reads off, auto or a number of layers, and leaves it unset when empty", () => {
+  assert.equal(localSettings(EMPTY_LOCAL, llama).cpu_moe_layers, undefined);
+  assert.equal(localSettings({ ...EMPTY_LOCAL, cpu_moe_layers: "Auto" }, llama).cpu_moe_layers, "auto");
+  assert.equal(localSettings({ ...EMPTY_LOCAL, cpu_moe_layers: "off" }, llama).cpu_moe_layers, "off");
+  assert.equal(localSettings({ ...EMPTY_LOCAL, cpu_moe_layers: " 12 " }, llama).cpu_moe_layers, 12);
+  assert.throws(() => localSettings({ ...EMPTY_LOCAL, cpu_moe_layers: "many" }, llama), /Experts in RAM/);
+  assert.equal(localSettings({ ...EMPTY_LOCAL, cpu_moe_layers: "auto" }, vllm).cpu_moe_layers, undefined, "vLLM has no --n-cpu-moe");
+  // Saved values come back into the field as typed.
+  assert.equal(localDraft({ ...localSettings(EMPTY_LOCAL, llama), cpu_moe_layers: 7 }).cpu_moe_layers, "7");
+  assert.equal(localDraft({ ...localSettings(EMPTY_LOCAL, llama), cpu_moe_layers: "off" }).cpu_moe_layers, "off");
+  assert.equal(localDraft(localSettings(EMPTY_LOCAL, llama)).cpu_moe_layers, "");
+});

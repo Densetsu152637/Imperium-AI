@@ -174,6 +174,7 @@ fn start_with(endpoint: Endpoint, dir: &std::path::Path, options: Options) -> Se
         instructions: None,
         personality: None,
         max_steps: 8,
+        loop_guard: Default::default(),
         background: None,
         checkpoints: None,
         budget_gate: options.gate,

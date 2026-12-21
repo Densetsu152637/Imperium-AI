@@ -11,4 +11,15 @@ release: string,
  * The one build to install, such as `windows-x64-vulkan` (`imperium runtime install
  * --pack`); left out, the builds of `runtime.llamacpp.backend` are tried, best first.
  */
-pack?: string, };
+pack?: string, 
+/**
+ * The user asked to roll the machine-wide llama.cpp back for every user of the computer
+ * (`imperium runtime install --rollback`). Without it, a release older than the
+ * machine-wide build in use is installed for this user only.
+ */
+rollback?: boolean, 
+/**
+ * The user chose `release` by tag (`imperium runtime install --tag`): exactly that build
+ * is read and installed, whether or not it is the latest or the pinned one.
+ */
+exact?: boolean, };
