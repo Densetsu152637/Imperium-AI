@@ -129,7 +129,8 @@ only that working folder and no extra writable grants beyond session scratch. A 
 needs both its exact line in `commands` and its verb in `git_actions`.
 
 The daemon returns a `permission_envelope_id` and journals each approval with that ID.
-An envelope expires at the requested time and applies only to the creating session's root
+An envelope expires at the requested time, which can be at most 24 hours ahead: a later
+`expires_at_ms` is refused. It applies only to the creating session's root
 agent. Bridged calls, delegated agents, child sessions, and resumed sessions use their ordinary
 permissions. Denials, the safety floor, ask-every-time rules, plan mode, and workspace limits
 still take precedence. Out-of-scope actions follow the session's ordinary permission policy.

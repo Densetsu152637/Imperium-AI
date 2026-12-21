@@ -34,7 +34,9 @@ pub(crate) fn run(project_dir: &Path, file: &Path) -> anyhow::Result<()> {
     );
 
     let project_dir = canonical_project_dir(project_dir)?;
-    let permission_envelope = parse_envelope(open_envelope(file)?, imperium_api::time::unix_ms())?;
+    let now_ms = imperium_api::time::unix_ms();
+    let permission_envelope = parse_envelope(open_envelope(file)?, now_ms)?;
+    let lifetime = remaining_lifetime(permission_envelope.expires_at_ms, now_ms);
     let params = SessionPrepareEnvelopeParams {
         project_dir,
         permission_envelope,
@@ -42,6 +44,7 @@ pub(crate) fn run(project_dir: &Path, file: &Path) -> anyhow::Result<()> {
     let review = escaped_review(&params)?;
     let mut prompt = stderr.lock();
     writeln!(prompt, "Review this permission envelope:\n{review}")?;
+    writeln!(prompt, "It expires in {lifetime}.")?;
     writeln!(
         prompt,
         "Type {APPROVAL_WORD} and press Enter to approve. Press Enter alone to decline."
@@ -114,6 +117,17 @@ fn parse_envelope(reader: impl Read, now_ms: u64) -> anyhow::Result<PermissionEn
         serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("{invalid_file}"))?;
     envelope.validate(now_ms).map_err(anyhow::Error::msg)?;
     Ok(envelope)
+}
+
+/// The time left before the grant lapses, rounded down to whole seconds.
+fn remaining_lifetime(expires_at_ms: u64, now_ms: u64) -> String {
+    let seconds = expires_at_ms.saturating_sub(now_ms) / 1000;
+    format!(
+        "{}h {}m {}s",
+        seconds / 3600,
+        seconds % 3600 / 60,
+        seconds % 60
+    )
 }
 
 fn escaped_review(params: &SessionPrepareEnvelopeParams) -> anyhow::Result<String> {
@@ -208,6 +222,12 @@ mod tests {
         ] {
             assert!(!confirmed(answer.as_bytes()).unwrap());
         }
+    }
+
+    #[test]
+    fn shows_the_time_left_in_readable_units() {
+        assert_eq!(remaining_lifetime(3_723_999, 0), "1h 2m 3s");
+        assert_eq!(remaining_lifetime(100, 200), "0h 0m 0s");
     }
 
     #[test]

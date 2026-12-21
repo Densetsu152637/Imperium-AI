@@ -2,6 +2,8 @@ use std::path::{Component, Path};
 
 use super::PermissionEnvelope;
 
+/// The longest an envelope may still have to run, counted from when it is checked.
+const MAX_LIFETIME_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_ENTRIES: usize = 64;
 const MAX_LINE_BYTES: usize = 4096;
 const GIT_ACTIONS: &[&str] = &["add", "commit", "diff", "log", "show", "status"];
@@ -11,10 +13,16 @@ impl PermissionEnvelope {
     ///
     /// # Errors
     ///
-    /// Returns the reason an envelope is expired or malformed.
+    /// Returns the reason an envelope is expired, lasts more than 24 hours or is malformed.
     pub fn validate(&self, now_ms: u64) -> Result<(), String> {
         if self.expires_at_ms <= now_ms {
             return Err("the permission envelope has expired".into());
+        }
+        if self.expires_at_ms - now_ms > MAX_LIFETIME_MS {
+            return Err(
+                "a permission envelope can expire at most 24 hours from now (expires_at_ms is in Unix milliseconds)"
+                    .into(),
+            );
         }
         if self.paths.len() + self.commands.len() + self.git_actions.len() > MAX_ENTRIES {
             return Err(
@@ -69,7 +77,7 @@ fn valid_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::PermissionEnvelope;
+    use super::{MAX_LIFETIME_MS, PermissionEnvelope};
 
     const NOW_MS: u64 = 1_000;
 
@@ -89,6 +97,18 @@ mod tests {
         assert!(envelope.validate(NOW_MS).is_ok());
         assert!(envelope.validate(NOW_MS + 1).is_err());
         assert!(envelope.validate(NOW_MS + 2).is_err());
+    }
+
+    #[test]
+    fn caps_the_lifetime_from_now() {
+        let mut envelope = valid_envelope();
+
+        envelope.expires_at_ms = NOW_MS + MAX_LIFETIME_MS;
+        assert!(envelope.validate(NOW_MS).is_ok());
+        envelope.expires_at_ms += 1;
+        assert!(envelope.validate(NOW_MS).is_err());
+        envelope.expires_at_ms = u64::MAX;
+        assert!(envelope.validate(NOW_MS).is_err());
     }
 
     #[test]

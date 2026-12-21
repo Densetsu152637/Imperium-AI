@@ -244,6 +244,30 @@ mod tests {
     }
 
     #[test]
+    fn an_approval_cannot_outlast_the_maximum_lifetime() {
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let state = daemon(home.path());
+        let canonical = project.path().canonicalize().unwrap();
+        let project_dir = canonical.to_str().unwrap();
+        let lasting = |lifetime_ms: u64| PermissionEnvelope {
+            expires_at_ms: unix_ms() + lifetime_ms,
+            ..approval()
+        };
+
+        assert!(
+            state
+                .prepare_permission_envelope(project_dir, lasting(DAY_MS + 60_000))
+                .is_err()
+        );
+        let id = state
+            .prepare_permission_envelope(project_dir, lasting(DAY_MS - 60_000))
+            .unwrap();
+        assert!(!format!("{:?}", state.envelope_approvals).contains(&id));
+    }
+
+    #[test]
     fn preparing_an_approval_at_capacity_preserves_existing_approvals() {
         let home = tempdir().unwrap();
         let project = tempdir().unwrap();
