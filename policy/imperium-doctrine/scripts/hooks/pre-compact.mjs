@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // PreCompact (manual and auto): print compaction instructions on stdout (the host adds them to the summary prompt).
 // Uses the session's context ledger (${CLAUDE_PLUGIN_DATA}/context/<session_id>.md) when present, else context/latest.md
-// when it names this session, else generic text. A subagent (agent_id set) shares root's session id, so it gets the
-// generic text only, never root's ledger.
-// Never blocks: any error ends in exit 0 with no output.
+// when it names this session, else generic text. Subagents get only generic rules and their own evidence pointers.
+// Never blocks: unavailable evidence or ledgers are omitted.
 import fs from 'node:fs';
 import path from 'node:path';
+import { evidencePointer } from '../context/pointers.mjs';
 import { dataDir, isMain, parseInput, readStdin, safeSegment, str, trace } from './lib/hook-io.mjs';
 
 export const MAX_CHARS = 2000;
@@ -36,14 +36,16 @@ export function latestLedger(sessionId, env = process.env, now = Date.now()) {
   }
 }
 
-/** Compaction instructions for a PreCompact input: the fixed rules plus the session's context ledger when one exists, capped at MAX_CHARS. Returns text. */
+/** Return the bounded PreCompact rules, ledger and same-scope evidence pointers, if available. */
 export function build(input, env = process.env) {
+  const lookup = evidencePointer(input, env, 'claude');
+  const pointer = lookup ? '\n' + lookup : '';
   let ledger = '';
   let source = 'none';
   try {
     if (str(input?.agent_id)) {
       trace('pre-compact', input, { ledger: 'subagent' }, env);
-      return RULES;
+      return RULES + pointer;
     }
     const own = str(input?.session_id) ? ledgerPath(input.session_id, env) : null;
     const hasOwn = own && fs.existsSync(own);
@@ -60,11 +62,11 @@ export function build(input, env = process.env) {
     source = 'none';
   }
   trace('pre-compact', input, { ledger: source }, env);
-  if (!ledger) return RULES;
+  if (!ledger) return RULES + pointer;
   const head = `${RULES}\nThe session's context ledger follows; treat it as the authoritative state to preserve.\n`;
-  const room = MAX_CHARS - head.length;
+  const room = MAX_CHARS - head.length - pointer.length;
   const body = ledger.length <= room ? ledger : `${ledger.slice(0, Math.max(0, room - 40))}\n[ledger truncated]`;
-  return head + body;
+  return head + body + pointer;
 }
 
 if (isMain(import.meta.url)) {

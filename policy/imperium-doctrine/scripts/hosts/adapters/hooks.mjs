@@ -12,6 +12,13 @@ export function hookFiles(host) {
   if (codex) {
     const edit = { type: 'command', command: launcher('owner-edit-gate', 'runOwnerEditGate()'), timeout: 10 };
     hooks.PreToolUse.push({ matcher: '^apply_patch$', hooks: [edit] });
+    const matcher = '^(Bash|PowerShell|mcp__filesystem__(read_file|read_text_file|list_directory|search_files))$';
+    const hint = { type: 'command', command: launcher('context-hint', "runContextHint('codex')"), timeout: 10 };
+    const output = { type: 'command', command: launcher('context-output', "runContextHook('codex')"), timeout: 10 };
+    hooks.PreToolUse.push({ matcher, hooks: [hint] });
+    hooks.PostToolUse = [{ matcher, hooks: [output] }];
+    const restore = { type: 'command', command: launcher('context-restore', "runContextRestore('codex')"), timeout: 10 };
+    hooks.SessionStart = [{ matcher: '^compact$', hooks: [restore] }];
     const stop = { type: 'command', command: launcher('codex-stop', 'runResultGate()'), timeout: 20 };
     hooks.SubagentStop = [{ matcher: '^doctrine-[a-z0-9-]+$', hooks: [stop] }];
   }

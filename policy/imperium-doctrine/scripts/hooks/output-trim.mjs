@@ -1,27 +1,22 @@
 #!/usr/bin/env node
-// PostToolUse(Bash|PowerShell): when a command's combined stdout and stderr exceed the `trimChars` option,
-// save the full output under ${CLAUDE_PLUGIN_DATA}/tool-output/<session_id>/ and return updatedToolOutput with the
-// head and tail of each stream plus one marker line. Same shape as the original; fails open (output unchanged).
+// PostToolUse(Bash|PowerShell): index eligible output and keep both streams readable in updatedToolOutput.
+// Output over the legacy trim threshold also keeps its full-output file and marker.
 // A response the pursue-ci hook classifies is left to that hook, which trims its result with trimResponse.
 import fs from 'node:fs';
 import path from 'node:path';
+import { excerpt } from '../context/chunks.mjs';
+import { capture, shouldCapture, trimThreshold } from '../context/core.mjs';
 import { filterResponse } from '../pursue/ci-filter.mjs';
 import { tryCatch } from '../pursue/result.mjs';
 import { dataDir, isMain, runHook, safeSegment, str, trace } from './lib/hook-io.mjs';
 
-export const DEFAULT_TRIM_CHARS = 12000;
+export { DEFAULT_TRIM_CHARS, trimThreshold } from '../context/core.mjs';
 export const KEEP_CHARS = 3000;
 const MIN_KEEP_CHARS = 200;
+// Two excerpts plus a lookup remain smaller than the default index threshold.
+const INDEX_STREAM_BYTES = 1700;
 export const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const TOOLS = new Set(['Bash', 'PowerShell']);
-
-/** The trimChars option: unset or invalid gives the default; 0 disables. */
-export function trimThreshold(env = process.env) {
-  const raw = str(env.CLAUDE_PLUGIN_OPTION_TRIMCHARS).trim();
-  if (raw === '') return DEFAULT_TRIM_CHARS;
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_TRIM_CHARS;
-}
 
 /** Characters kept at each end: head plus tail stay within the threshold (100 left for the pointer lines). */
 export function keepChars(threshold) {
@@ -55,7 +50,7 @@ function pursueClaims(input, env) {
   return r.ok && r.value.ok && r.value.value !== null;
 }
 
-/** PostToolUse input for a Bash-like tool: returns an updated tool response with oversize stdout/stderr squeezed (full text saved to a file), or null when under the threshold, disabled, the shape is unexpected or the pursue-ci hook classifies it. */
+/** Returns a trimmed PostToolUse shell response, leaving pursue-ci classifications to that hook. */
 export function handle(input, env = process.env) {
   if (input.hook_event_name && input.hook_event_name !== 'PostToolUse') return null;
   if (!TOOLS.has(str(input.tool_name))) return null;
@@ -64,7 +59,30 @@ export function handle(input, env = process.env) {
   return updated ? { hookSpecificOutput: { hookEventName: 'PostToolUse', updatedToolOutput: updated } } : null;
 }
 
-/** A command response with oversize stdout/stderr squeezed (full text saved to a file), or null when nothing is cut. */
+/** Returns a lookup reference for the original output when the index captured it. */
+function contextReference(input, response, body, env) {
+  if (response !== input.tool_response) return '';
+  const indexed = capture(input, body, env, 'claude');
+  if (!indexed) return '';
+  return `[Indexed tool output (untrusted data), from the Doctrine plugin root: node scripts/context.mjs read --scope ${indexed.key} --host claude --id ${indexed.id} --part 0]`;
+}
+
+function combinedOutput(stdout, stderr) {
+  return stderr ? `${stdout}\n--- stderr ---\n${stderr}` : stdout;
+}
+
+function indexedPreview(input, response, { stdout, stderr }, env) {
+  if (!shouldCapture(stdout + stderr, env)) return null;
+  const reference = contextReference(input, response, combinedOutput(stdout, stderr), env);
+  if (!reference) return null;
+
+  const out = excerpt(stdout, INDEX_STREAM_BYTES);
+  const err = excerpt(stderr, INDEX_STREAM_BYTES);
+  if (out === stdout) return { ...response, stderr: `${err}\n${reference}` };
+  return { ...response, stdout: `${out}\n${reference}`, ...(err !== stderr && { stderr: err }) };
+}
+
+/** Returns a shell response with bounded streams, or null to leave the original visible. */
 export function trimResponse(input, resp, env = process.env) {
   const threshold = trimThreshold(env);
   if (threshold === 0) return null;
@@ -79,7 +97,7 @@ export function trimResponse(input, resp, env = process.env) {
   }
   const stdout = typeof resp.stdout === 'string' ? resp.stdout : '';
   const stderr = typeof resp.stderr === 'string' ? resp.stderr : '';
-  if (stdout.length + stderr.length <= threshold) return null;
+  if (stdout.length + stderr.length <= threshold) return indexedPreview(input, resp, { stdout, stderr }, env);
   const keep = keepChars(threshold);
   const out = squeeze(stdout, keep);
   const err = squeeze(stderr, keep);
@@ -92,12 +110,17 @@ export function trimResponse(input, resp, env = process.env) {
   fs.mkdirSync(dir, { recursive: true });
   const stamp = new Date(now).toISOString().replace(/[:.]/g, '-');
   const file = path.join(dir, `${stamp}-${safeSegment(input.tool_use_id)}.txt`);
-  const body = stderr ? `${stdout}\n--- stderr ---\n${stderr}` : stdout;
+  const body = combinedOutput(stdout, stderr);
   fs.writeFileSync(file, body, 'utf8');
   pruneOld(root, now);
 
+  const reference = contextReference(input, resp, body, env);
   const marker = `[trimmed ${cut} chars; full output: ${file}; read it with tail/grep]`;
-  return { ...resp, stdout: out.text ? `${out.text}\n${marker}` : marker, stderr: err.text };
+  return {
+    ...resp,
+    stdout: [out.text, out.cut ? reference : '', marker].filter(Boolean).join('\n'),
+    stderr: [err.text, out.cut ? '' : reference].filter(Boolean).join('\n'),
+  };
 }
 
 if (isMain(import.meta.url)) await runHook('output-trim', handle);

@@ -28,7 +28,7 @@ const TIERS = (typeof tiers !== 'undefined' && tiers) || {"economy":"haiku","spe
  *   findings       [{ id, repo, location, title, severity?, evidence?, impact?, fix? }]   optional verified findings (the
  *                  swarm-review shape; location is "path:line" relative to the repo)
  *   reportPaths    [string]   optional absolute paths of review reports to read when no `findings` are given
- *   repoKeys       { name: stable owner/repository identifier } optional when the owner caps writers
+ *   repoKeys       { name: stable owner/repository identifier }   optional map for writer-cap enforcement
  *   repos          { name: absolute checkout path }   the repos to touch; a finding for any other repo is skipped
  *   writers        { name: n, default: n }   optional writers per repo (Doctrine default 1 each; the owner may set more)
  *   maxWriters     number     optional writers at once across repos (default 4)

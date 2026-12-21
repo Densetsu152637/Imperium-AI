@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Plan tool: a plan or roadmap kept as data (one JSON file per node) instead of one huge Markdown file.
 //
-//   node scripts/plan.mjs <command> --plan <dir> [--json] ...
+//   node scripts/plan.mjs <command> --plan <dir> [--json] [--if-revision <revision>] ...
+//   revision                                  pass this fingerprint to each decision read and the resulting edit
 //   init --title <t>                          start a plan in <dir>
 //   add <ID> --title <t> [--group g --kind k --size s --status s --repo r --path p --depends A,B --accept text
 //                         --security --reason r --notes n]    (--repo, --path and --accept repeat)
@@ -28,11 +29,11 @@ import { renderPlan } from './plan/render.mjs';
 import { attempt, err, idCompare, ok, usageErr } from './plan/result.mjs';
 import { isEcosystemRoadmap, parseEcosystemRoadmap } from './plan/roadmap-import.mjs';
 import { SCHEMA_VERSION } from './plan/schema.mjs';
-import { cloneState, commitChanges, loadPlan, planPaths, readPlanDir, saveState, sortKeys, stringify, withLock } from './plan/store.mjs';
+import { cloneState, commitChanges, loadPlan, planPaths, planRevision, readPlanDir, saveState, sortKeys, stringify, withLock } from './plan/store.mjs';
 
-const USAGE = 'usage: plan.mjs init|add|set|dep|merge|split|move-to-issue|gate|show|list|ready|oversplit|check|render|import-md --plan <dir> [--json] (see the header of scripts/plan.mjs)';
+const USAGE = 'usage: plan.mjs init|add|set|dep|merge|split|move-to-issue|gate|revision|show|list|ready|oversplit|check|render|import-md --plan <dir> [--json] [--if-revision <revision>] (see the header of scripts/plan.mjs)';
 const BOOL_FLAGS = new Set(['json', 'security', 'strict', 'help']);
-const VALUE_FLAGS = new Set(['plan', 'title', 'group', 'kind', 'size', 'status', 'repo', 'path', 'depends', 'accept', 'notes', 'note', 'reason', 'pr', 'issue', 'check', 'uncheck', 'as', 'part', 'part-title', 'out', 'node', 'source-ref', 'alias-map']);
+const VALUE_FLAGS = new Set(['if-revision', 'plan', 'title', 'group', 'kind', 'size', 'status', 'repo', 'path', 'depends', 'accept', 'notes', 'note', 'reason', 'pr', 'issue', 'check', 'uncheck', 'as', 'part', 'part-title', 'out', 'node', 'source-ref', 'alias-map']);
 
 /** Split argv into positionals and flags; a value flag collects every value given (always a list). */
 export function parseArgv(argv) {
@@ -44,7 +45,7 @@ export function parseArgv(argv) {
     const name = a.slice(2);
     if (BOOL_FLAGS.has(name)) flags[name] = true;
     else if (VALUE_FLAGS.has(name)) {
-      if (i + 1 >= argv.length) return usageErr(`--${name} needs a value`);
+      if (i + 1 >= argv.length || /^--if-revision(?:=|$)/.test(argv[i + 1])) return usageErr(`--${name} needs a value`);
       (flags[name] ??= []).push(argv[++i]);
     } else return usageErr(`unknown flag ${a}`);
   }
@@ -59,16 +60,25 @@ const pad = (rows) => {
 };
 const nodeLine = (n) => [n.id, n.status, n.group, n.kind, n.size ?? '-', n.security ? 'security' : '', n.title];
 
-/** Run a read-only command against the loaded plan. */
-const reading = (ctx, fn) => {
-  const s = loadPlan(ctx.dir);
-  return s.ok ? fn(s.value) : s;
-};
+/** Keep the snapshot stable through the last render rename. Check also needs malformed records. */
+function reading(ctx, fn, load = loadSnapshot) {
+  return withLock(ctx.dir, () => {
+    const state = load(ctx);
+    return state.ok ? fn(state.value) : state;
+  }, ctx);
+}
+
+/** Compare under the lock before using the snapshot for either a decision or an edit. */
+function loadSnapshot(ctx) {
+  const state = loadPlan(ctx.dir);
+  if (!state.ok || ctx.expected === undefined) return state;
+  return planRevision(state.value) === ctx.expected ? state : err('stale revision: read the plan again before editing');
+}
 
 /** Run an edit under the lock: load, apply to a clone, save only the difference, all or nothing. */
 function editing(ctx, fn) {
   return withLock(ctx.dir, () => {
-    const before = loadPlan(ctx.dir);
+    const before = loadSnapshot(ctx);
     if (!before.ok) return before;
     const after = cloneState(before.value);
     const done = fn(after);
@@ -79,6 +89,10 @@ function editing(ctx, fn) {
 }
 
 const COMMANDS = {
+  revision: (ctx) => reading(ctx, (state) => {
+    const revision = planRevision(state);
+    return ok({ text: revision, data: { revision } });
+  }),
   init(ctx, pos, f) {
     const title = one(f, 'title');
     if (!title?.trim()) return usageErr('init needs --title');
@@ -165,14 +179,12 @@ const COMMANDS = {
     const text = proposals.length ? proposals.map((p) => `${p.group}: ${p.nodes.join(', ')}  ->  plan.mjs ${p.command}`).join('\n') : 'no oversplit chains';
     return ok({ text, data: { proposals } });
   }),
-  check(ctx, _pos, f) {
-    const read = readPlanDir(ctx.dir);
-    if (!read.ok) return read;
-    const findings = checkPlan(read.value);
+  check: (ctx, _pos, f) => reading(ctx, (state) => {
+    const findings = checkPlan(state);
     const errors = findings.filter((x) => x.level === 'error').length;
     const failed = errors > 0 || (f.strict === true && findings.length > 0);
-    return ok({ text: formatFindings(findings, read.value.nodes.length), data: { ok: !failed, errors, warnings: findings.length - errors, findings }, code: failed ? 1 : 0 });
-  },
+    return ok({ text: formatFindings(findings, state.nodes.length), data: { ok: !failed, errors, warnings: findings.length - errors, findings }, code: failed ? 1 : 0 });
+  }, ({ dir }) => readPlanDir(dir)),
   render: (ctx, _pos, f) => reading(ctx, ({ plan, nodes }) => {
     const out = path.resolve(one(f, 'out') ?? path.join(ctx.dir, 'render'));
     const files = renderPlan(plan, [...nodes.values()]);
@@ -192,11 +204,14 @@ const COMMANDS = {
       ? parseEcosystemRoadmap(text.value, { sourceRef: one(flags, 'source-ref') ?? path.basename(file), aliasMap: aliasMap.value })
       : parseStagedPlan(text.value);
     if (!parsed.ok) return parsed;
-    const made = attempt(() => fs.mkdirSync(planPaths(ctx.dir).nodes, { recursive: true }));
-    if (!made.ok) return made;
+    if (ctx.expected === undefined) {
+      const made = attempt(() => fs.mkdirSync(planPaths(ctx.dir).nodes, { recursive: true }));
+      if (!made.ok) return made;
+    }
     return withLock(ctx.dir, () => {
       const exists = fs.existsSync(planPaths(ctx.dir).plan);
-      const before = exists ? loadPlan(ctx.dir) : ok({ plan: { schema: SCHEMA_VERSION, title: parsed.value.title, groups: [], gates: [], revisions: [], moves: [] }, nodes: new Map() });
+      if (!exists && ctx.expected !== undefined) return err('stale revision: no existing plan to import into');
+      const before = exists ? loadSnapshot(ctx) : ok({ plan: { schema: SCHEMA_VERSION, title: parsed.value.title, groups: [], gates: [], revisions: [], moves: [] }, nodes: new Map() });
       if (!before.ok) return before;
       const after = cloneState(before.value);
       if (after.plan.source && parsed.value.source) return err('the plan already has a roadmap source; nothing was imported');
@@ -243,7 +258,14 @@ export function run(argv, opts = {}) {
   const dir = one(flags, 'plan') ?? env.DOCTRINE_PLAN_DIR;
   if (!dir) return usageErr('give --plan <dir> (or set DOCTRINE_PLAN_DIR)');
   const now = opts.now ?? new Date(env.DOCTRINE_PLAN_NOW || Date.now());
-  const ctx = { dir: path.resolve(dir), now, io: opts.io, lockWaitMs: opts.lockWaitMs ?? (env.DOCTRINE_PLAN_LOCK_WAIT_MS ? Number(env.DOCTRINE_PLAN_LOCK_WAIT_MS) : undefined) };
+  const expected = one(flags, 'if-revision');
+  if (flags['if-revision'] && (flags['if-revision'].length !== 1 || !/^[0-9a-f]{64}$/.test(expected))) {
+    return usageErr('--if-revision needs exactly one revision from the revision command');
+  }
+  if (expected !== undefined && ['init', 'revision', 'check'].includes(cmd)) {
+    return usageErr(`--if-revision is not supported by ${cmd}`);
+  }
+  const ctx = { expected, dir: path.resolve(dir), now, io: opts.io, lockWaitMs: opts.lockWaitMs ?? (env.DOCTRINE_PLAN_LOCK_WAIT_MS ? Number(env.DOCTRINE_PLAN_LOCK_WAIT_MS) : undefined) };
   if (['add', 'set', 'show', 'move-to-issue', 'split', 'dep'].includes(cmd) && !pos[1]) return usageErr(`${cmd} needs a node ID`);
   const r = COMMANDS[cmd](ctx, pos, flags);
   if (!r.ok) return r;

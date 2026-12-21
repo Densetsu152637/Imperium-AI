@@ -50,6 +50,12 @@
         "hooks": [
           { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/skill-guard.mjs"], "timeout": 10 }
         ]
+      },
+      {
+        "matcher": "^(Bash|PowerShell|Read|mcp__filesystem__(read_file|read_text_file|list_directory|search_files))$",
+        "hooks": [
+          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/context-hint.mjs", "--host", "claude"], "timeout": 10 }
+        ]
       }
     ],
     "PostToolUse": [
@@ -81,6 +87,12 @@
         "matcher": "SubagentHandback",
         "hooks": [
           { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/lesson-capture.mjs"], "timeout": 10 }
+        ]
+      },
+      {
+        "matcher": "^mcp__filesystem__(read_file|read_text_file|list_directory|search_files)$",
+        "hooks": [
+          { "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/hooks/context-output.mjs", "--host", "claude"], "timeout": 10 }
         ]
       }
     ],

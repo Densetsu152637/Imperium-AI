@@ -79,7 +79,7 @@ The top-level root can use one conversational personality. Select it with the `p
 
 ## Changelog
 
-See [CHANGELOG-0.15.md](CHANGELOG-0.15.md), which also links every earlier changelog.
+See [CHANGELOG-0.16.md](CHANGELOG-0.16.md) for the 0.16.0 train and earlier releases. The eight [Ratio workflow adapters](orchestrations/README.md#ratio-packages) are experimental. Exact trace parity and live integration with the Imperium pack loader remain unverified.
 
 ## Licence
 
