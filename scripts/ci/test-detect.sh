@@ -423,25 +423,48 @@ git mv crates/imperium-limits/src/lib.rs docs/old-limits.md
 git commit -qm "move a security path"
 expect "moving a security path still requires full CI" true "$(train_output security "$before" release/0.2.545 node false)"
 
+# One case per sensitive area, then ordinary files of the mixed crates, which stay light.
 for path in \
   crates/imperium-policy/src/floor.rs crates/imperium-engine/src/agent/auto.rs \
   crates/imperium-engine/src/ratio/gate.rs crates/imperium-engine/src/ratio/approvals.rs \
+  crates/imperium-sandbox/src/new.rs crates/imperium-limits/src/confine.rs \
   crates/imperium-core/src/rpc.rs crates/imperium-core/src/rpc/access.rs crates/imperium-core/src/server.rs \
   crates/imperium-config/src/permissions.rs crates/imperium-config/src/secrets_file.rs \
-  crates/imperium-mcp/src/oauth/token.rs crates/imperium-extensions/src/hooks/run.rs \
-  crates/imperium-sandbox/src/new.rs crates/imperium-cli/src/commands/permissions.rs \
-  crates/imperium-api/src/permissions.rs crates/imperium-cloud-client/src/oauth.rs \
-  crates/imperium-phone-link/src/pairing.rs crates/imperium-web/src/browser/proxy/route.rs \
-  crates/imperium-new/src/lib.rs harnesses/emperor/guard.ratio scripts/limited.sh \
-  sidecars/cas/src/imperium_cas/guard.py deploy/server/entrypoint.sh runtimes/monty.env \
-  packages/client/src/transport.ts apps/desktop/src-tauri/src/mod_frames.rs \
-  apps/desktop/src/mods/ModFrame.tsx apps/desktop/src/settings/PermissionsSection.tsx \
-  apps/desktop/src/panels/ApprovalsPanel.tsx packs/lookup.lock packages/ui/src/components/ApprovalCard.tsx; do
+  crates/imperium-mcp/src/oauth/token.rs crates/imperium-phone-link/src/pairing.rs \
+  crates/imperium-extensions/src/hooks/run.rs crates/imperium-extensions/src/plugins/load.rs \
+  crates/imperium-cli/src/mcp_serve/workspace.rs crates/imperium-local/src/runtime_update.rs \
+  crates/imperium-new/src/permission_store.rs apps/desktop/src-tauri/src/update.rs \
+  apps/desktop/src/mods/ModFrame.tsx apps/desktop/src/panels/ApprovalsPanel.tsx \
+  harnesses/emperor/guard.ratio harnesses/RATIO_REV sidecars/cas/src/imperium_cas/guard.py \
+  .github/actions/setup/action.yml scripts/ci/gate.sh deny.toml runtimes/monty.env; do
   change "$path" sensitive
   expect "$path requires security checks" true "$(train_output security "$before" release/0.2.545 node false)"
 done
-change crates/imperium-pets/src/lib.rs ordinary
-expect "an ordinary crate edit stays light" true "$(train_output light "$before" release/0.2.545 node false)"
+for path in \
+  crates/imperium-engine/src/agent/prompts.rs crates/imperium-engine/src/agent/delegation.rs \
+  crates/imperium-core/src/pets.rs crates/imperium-config/src/budgets.rs \
+  crates/imperium-extensions/src/skills.rs crates/imperium-mcp/src/sampling.rs \
+  crates/imperium-local/src/planner.rs crates/imperium-workflow/src/lib.rs \
+  crates/imperium-cloud-fake/src/world.rs crates/imperium-core/tests/permission_mode.rs \
+  packages/ui/src/styles/tokens/base.css docs/journeys/policy/rules.md; do
+  change "$path" ordinary
+  expect "$path stays light" true "$(train_output light "$before" release/0.2.545 node false)"
+done
+
+# The train's own pull request runs the full suites: ci.yml must keep that wired, without regard to
+# the changed paths or the security label. test-gate-any-os.sh covers what then gates.
+ci="$here/../../.github/workflows/ci.yml"
+wired() {
+  if grep -qF -- "$1" "$ci"; then echo true; else echo false; fi
+}
+full="steps.train.outputs.full == 'true' || "
+expect "a release branch into experimental or main is marked full" true \
+  "$(wired '[[ ( "$BASE_REF" == experimental || "$BASE_REF" == main ) && "$HEAD_REF" == release/* ]]')"
+expect "a full train runs the code jobs" true "$(wired "code: \${{ $full")"
+expect "a full train runs the Windows legs" true "$(wired "windows: \${{ $full")"
+expect "a full train that is not a draft runs the heavy jobs" true "$(wired "&& ($full")"
+expect "the experimental gate is told of a full train" true \
+  "$(wired "FULL_TRAIN: \${{ needs.detect.outputs.full_train == 'true' && needs.detect.outputs.draft != 'true' }}")"
 
 train_base="$(git rev-parse HEAD)"
 printf '\nMerge train fixture.\n' >> docs/notes.md

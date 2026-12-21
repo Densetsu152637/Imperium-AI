@@ -10,23 +10,40 @@ fi
 
 if [[ "$train" == true || ( "${BASE_REF:-}" == experimental && "${HEAD_REF:-}" == release/* ) ]]; then
   # Match the checked-out merge result against the base, including deletions and both sides of
-  # renames. Cargo.lock on its own is routine; security-critical source, policy and CI are not.
-  # Whole directories are listed, so that new files are covered without an edit here.
-  sensitive='^(\.github/(workflows|actions)/|\.cargo/|policy/|harnesses/|scripts/|sidecars/|deploy/|runtimes/'
-  sensitive+='|build-support/|tools/|packs/|packages/(client|mod-sdk)/|Cargo\.toml$|deny\.toml$|rust-toolchain\.toml$'
-  sensitive+='|apps/desktop/(src-tauri/|index\.html$)'
-  sensitive+='|apps/desktop/src/(connectors|daemon|mods|plugins|editor/preview)/'
-  sensitive+='|apps/desktop/src/(panels/PreviewPanel|shared/panelWindows|settings/ModsSection|components/ApiSection)'
-  # Interface files named after what they guard.
-  sensitive+='|(apps/desktop|packages/ui)/src/.*([Pp]ermission|[Aa]pproval|[Tt]rust|[Ss]ecret|[Aa]uth|[Tt]akeover'
-  sensitive+='|[Pp]airing|[Mm]odInstall|[Uu]serOnly|[Uu]serCall|[Oo]penExternal|[Aa]nswers))'
-  # Every Rust crate is sensitive, new ones included, except those listed here.
-  ordinary_crates='^crates/imperium-(automation|pets|phone-harness|cloud-fake|github-fake|relay-fake)/'
+  # renames. Only code that decides or enforces authority is sensitive; the train's own pull request
+  # into experimental runs the full suites whatever changed (gate-any-os.sh).
+  # Build, CI, pins and deny configuration.
+  sensitive='^(\.github/(workflows|actions)/|\.cargo/|policy/|scripts/ci/|scripts/(check-rust|limited)\.sh$'
+  sensitive+='|deny\.toml$|rust-toolchain\.toml$|harnesses/RATIO_REV$|packs/lookup\.lock$'
+  sensitive+='|runtimes/([^/]+\.env|searxng/requirements\.lock)$|sidecars/cas/'
+  # Crates that are wholly policy, containment, IPC or pairing.
+  sensitive+='|crates/imperium-(policy|sandbox|limits|pty|tools|script|script-worker|ipc|remote-proto|phone-link)/'
+  # Mixed crates: the files that hold authority.
+  sensitive+='|crates/imperium-core/src/((rpc|server|peer|tls_listener|remote_tls|token|github_token|safe_git'
+  sensitive+='|phone|connectors|harnesses|mod_install|extension_install|plugin_install|plugin_records'
+  sensitive+='|environment_access|app_identity)(\.rs$|/)|cloud/sign_in\.rs$'
+  sensitive+='|state/(caller_keys|protect|config_access|extensions|create)\.rs$)'
+  sensitive+='|crates/imperium-engine/src/(agent/(auto|tools)\.rs$|ratio/harness/scope\.rs$)'
+  sensitive+='|crates/imperium-config/src/(environment|mcp_servers|marketplaces)\.rs$'
+  sensitive+='|crates/imperium-extensions/src/(hooks|plugins|marketplace)(\.rs$|/)'
+  sensitive+='|crates/imperium-mcp/src/(oauth/|mcp_json\.rs$|servers/spawn\.rs$)'
+  sensitive+='|crates/imperium-cli/src/((mcp_serve|remote)(\.rs$|/)|mcp_(bridge|login)\.rs$)'
+  sensitive+='|crates/imperium-(cloud-client/src/key|client/src/tls|github/src/secret)\.rs$'
+  sensitive+='|crates/imperium-web/src/browser/proxy/'
+  sensitive+='|crates/imperium-local/src/(runtime_shared/|runtime_update\.rs$|runtime/download\.rs$)'
+  sensitive+='|apps/desktop/src-tauri/(capabilities/|permissions/|linux/|tauri\.conf\.json$|entitlements\.plist$'
+  sensitive+='|src/(main|update|plugin_approval|mod_frames|runtime_call)\.rs$)'
+  sensitive+='|apps/desktop/src/(mods/|daemon/userCall\.ts$|editor/preview/sanitize\.ts$|shared/openExternal\.ts$))'
+  # Source files named after what they guard, so that new ones are caught. Tests are left out.
+  named='([Pp]ermission|[Pp]olic(y|ies)|[Aa]pproval|[Ss]andbox|[Cc]onfine|[Ss]ecret|[Cc]redential|[Tt]rust'
+  named+='|[Oo][Aa]uth|[Pp]airing|Auth|Access|(Gate|Guard)([^a-z]|$)|[/_]token\.(rs|ts|py)$'
+  named+='|[/_.-](auth([_./-]|[A-Z]|oriz|enticat)|access|(gate|guard|signature)s?([_./-]|[A-Z])))'
 
   if ! [[ "${DIFF_BASE:-}" =~ ^[0-9a-f]{40}$ ]] ||
     ! changed="$(git -c core.quotePath=false diff --name-only --no-renames "$DIFF_BASE" HEAD)" ||
     [[ -z "$changed" ]] || grep -qE "$sensitive" <<< "$changed" || grep -q '^"' <<< "$changed" ||
-    [[ -n "$(grep '^crates/' <<< "$changed" | grep -vE "$ordinary_crates")" ]]; then
+    [[ -n "$(grep -E '^(crates|apps|packages|harnesses|sidecars|deploy|mods)/' <<< "$changed" |
+      grep -vE '/(tests?|e2e)/' | grep -E "$named")" ]]; then
     security=true
   fi
 fi

@@ -143,6 +143,10 @@ security PRs by hand after the OS checks and critic review pass. Recheck the ver
 label change, which reruns CI. The bundle check also runs for security-labelled nodes when its
 existing path filters match.
 
+A release train's own pull request (`release/*` into `experimental`) does not take the one-OS rule below:
+whatever paths changed and with or without the `security` label, `rust`, `script-worker` and `limits` need Linux
+and Windows green, and `deny`, `confine (ubuntu-24.04)`, `sandbox-noble` and `limits-dbus` gate.
+
 ### Merge rule on a pull request into `experimental`
 
 The owner's rule (2026-12-20): a pull request into `experimental` merges when the **standardised tests**
