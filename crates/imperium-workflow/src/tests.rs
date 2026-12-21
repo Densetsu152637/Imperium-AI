@@ -1097,7 +1097,11 @@ fn nested_pack_owns_its_files_through_every_reference() {
     );
     write(&inner, "AGENTS.md", "# Inner\n");
     write(&inner, "IMPERIUM.md", "# Inner host\n@guide.md\n");
-    write(&inner, "CLAUDE.md", "# Hidden host\n\n## Details\nsecret rules\n");
+    write(
+        &inner,
+        "CLAUDE.md",
+        "# Hidden host\n\n## Details\nsecret rules\n",
+    );
     write(&inner, "guide.md", "# Inner guide\n");
     write(&inner, "private.md", "# Private\n\nRole: root\n");
     let definition = "[Guide](../guide.md)";
