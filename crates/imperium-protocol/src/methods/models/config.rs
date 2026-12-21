@@ -262,6 +262,11 @@ pub struct LocalLaunchEffective {
     /// A setting fixes the pool, so it never grows.
     #[serde(default)]
     pub pool_fixed: bool,
+    /// The pool no setting fixes starts at the context ceiling (`runtime.llamacpp.initial_pool`
+    /// is `auto`), so one agent's calls never restart the model to grow it; only several agents
+    /// filling it together may, up to `pool_max`. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pool_start_auto: bool,
     /// The fixed pool did not fit beside the weights on the GPU and was cut to `pool_tokens`,
     /// so the layers stay on the GPU.
     #[serde(default)]

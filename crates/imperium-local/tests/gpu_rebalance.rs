@@ -153,6 +153,7 @@ fn settings(gpu_rebalance: bool, swap_cache_mb: u64) -> LlamaCppSettings {
         cache_type: "f16".into(),
         slots: None,
         pool_tokens: None,
+        initial_pool: imperium_config::ContextLimit::Tokens(imperium_config::INITIAL_POOL_TOKENS),
         flash_attn: "auto".into(),
         max_output_tokens: 256,
         models: BTreeMap::new(),

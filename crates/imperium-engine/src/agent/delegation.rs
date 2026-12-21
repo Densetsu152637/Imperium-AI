@@ -773,16 +773,32 @@ impl Agent {
         Ok(())
     }
 
-    /// `model`'s context window without loading it: the table's, or for a local model the
-    /// one its launch settings plan.
+    /// `model`'s context window without loading it: a hosted model's table value; for a local
+    /// model the one it is served or planned with, or the table's when that is smaller (a table
+    /// value larger than what the server holds would put compaction past the real limit).
     pub(super) fn known_window(&self, model: &ResolvedModel) -> Option<u64> {
-        model.context_window.or_else(|| {
-            self.shared
-                .local
-                .as_deref()
-                .filter(|_| model.local)
-                .and_then(|local| local.planned_context(&model.model))
-        })
+        let planned = self
+            .shared
+            .local
+            .as_deref()
+            .filter(|_| model.local)
+            .and_then(|local| local.planned_context(&model.model));
+        crate::runtime::local_first_window(model.context_window, planned)
+    }
+
+    /// Tokens of reply a mid-turn compaction leaves free on this agent's model: a local model's
+    /// reply reserve (its configurable reply cap), or [`compact::REPLY_HEADROOM_TOKENS`] when the
+    /// runtime cannot tell; none for a hosted model, whose window is the provider's to manage
+    /// (its trigger stays the configured share).
+    pub(super) fn reply_headroom(&self) -> u64 {
+        if !self.model.local {
+            return 0;
+        }
+        self.shared
+            .local
+            .as_deref()
+            .and_then(|local| local.reply_reserve(&self.model.model))
+            .unwrap_or(compact::REPLY_HEADROOM_TOKENS)
     }
 
     /// The window of this agent's current model to guard against: the table's for a hosted
@@ -2373,5 +2389,24 @@ mod label_tests {
         assert!(stopped_on_cancel(done(), Some("user:worker"), true, false).ok);
         assert!(stopped_on_cancel(done(), None, true, true).ok);
         assert!(stopped_on_cancel(done(), Some("user:worker"), false, false).ok);
+    }
+
+    #[test]
+    fn a_local_window_is_never_larger_than_what_the_server_holds() {
+        use crate::runtime::local_first_window;
+        // A table value larger than the planned context is not believed for a local model.
+        assert_eq!(
+            local_first_window(Some(262_144), Some(188_370)),
+            Some(188_370)
+        );
+        // A smaller table value is the user's own limit and stays.
+        assert_eq!(
+            local_first_window(Some(32_768), Some(188_370)),
+            Some(32_768)
+        );
+        assert_eq!(local_first_window(None, Some(65_536)), Some(65_536));
+        // A hosted model (nothing planned) keeps its table value.
+        assert_eq!(local_first_window(Some(200_000), None), Some(200_000));
+        assert_eq!(local_first_window(None, None), None);
     }
 }

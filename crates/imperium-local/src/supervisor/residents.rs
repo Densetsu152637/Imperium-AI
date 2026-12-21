@@ -110,7 +110,10 @@ impl Supervisor {
             .launch_with(lock(&self.model_settings).get(id), lane);
         let sized = self.sized(&model, &configured);
         // `sized` takes the pool the model's calls grew it to; its starting pool is the
-        // configured one within the ceiling that fits.
+        // ceiling for an `auto` start, else the configured one within the ceiling that fits.
+        if configured.pool_start_auto {
+            return sized.context.clamp(1, sized.pool_max.max(1));
+        }
         configured.pool_tokens.clamp(1, sized.pool_max.max(1))
     }
 

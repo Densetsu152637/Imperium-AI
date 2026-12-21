@@ -104,8 +104,9 @@ pub(super) struct SlotPool {
     /// Most tokens a reply may generate before it is retried uncapped; 0 = no cap. Only
     /// reservations use it, so a settings change applies without a restart.
     pub(super) max_output_tokens: AtomicU32,
-    /// One permit per token of the pool, queueing waiters first-come, first-served. Only for
-    /// runtimes that address slots (llama.cpp): vLLM manages its own paged KV cache.
+    /// One permit per token of the pool, taken whole or not at all: a waiting call never holds
+    /// part of its tokens. Only for runtimes that address slots (llama.cpp): vLLM manages its
+    /// own paged KV cache.
     pub(super) tokens: Option<Arc<Semaphore>>,
     /// One permit per free slot; the semaphore queues waiters first-come, first-served.
     pub(super) permits: Arc<Semaphore>,
