@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use imperium_engine::{ReportInbox, ReportRead};
-use imperium_protocol::methods::{FileRootKind, FilesReadParams};
-use imperium_protocol::subagent_result::MAX_REPORT_BYTES;
+use imperium_protocol::methods::FileRootKind;
 
 use crate::files::RootSpec;
 use crate::state::DaemonState;
@@ -49,25 +48,9 @@ impl ReportInbox for ScratchInbox {
                 .into_iter()
                 .find(|root| root.kind == FileRootKind::Scratch && root.path == shown)
                 .ok_or("the session scratch folder is no longer registered")?;
-            let content = daemon
-                .files_read(FilesReadParams {
-                    session_id: self.session.clone(),
-                    root: root.index,
-                    path: name.into(),
-                    offset: Some(0),
-                    length: Some(MAX_REPORT_BYTES),
-                })
+            daemon
+                .read_scratch_report(&self.session, root.index, name)
                 .await
-                .map_err(|error| error.to_string())?;
-            if content.size > MAX_REPORT_BYTES || content.next_offset.is_some() {
-                return Err("the referenced result file exceeds 64 KiB".into());
-            }
-            if content.encoding.as_deref() != Some("utf-8") || content.note.is_some() {
-                return Err("the referenced result file must be valid UTF-8".into());
-            }
-            content
-                .text
-                .ok_or_else(|| "the referenced result file is not text".into())
         })
     }
 }
