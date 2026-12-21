@@ -2809,8 +2809,8 @@ no delegated cgroup, which also sets `RLIMIT_DATA`). The crate is `imperium-limi
 
 **Implemented so far:** the settings, the daemon's cgroup setup, the change record, the
 standalone launcher, **commands**, and **MCP servers, hooks, the browser (Linux and macOS) and
-the daemon's git and `gh` helpers** (below). Not yet applied: the `models` caps (local model
-servers, stage 5), the terminal caps (stage 7), the `browser` caps on **Windows** (the browser
+the daemon's git and `gh` helpers**, and **local model servers** (below). Not yet applied: the
+terminal caps (stage 7), the `browser` caps on **Windows** (the browser
 there has only a kill-on-close job; it follows in node 68/4b, once the `adopt` call of the
 terminal stage exists) and the CAS sidecar's caps (with node 62/5). Those caps are resolved and
 reported, not applied.
@@ -2862,6 +2862,12 @@ reported, not applied.
   both change a count and fail the test; code in a trailing `#[cfg(test)] mod` is not counted.
   It matches on names, so a process started through a path none of them names (a re-export, a
   macro) still needs a reviewer.
+- **Model servers.** llama.cpp, `ncm-server`, whisper and vLLM (native, Docker or WSL2) follow
+  `limits.models.mode` (default `warn`), not `limits.mode`, and their units sit outside the total.
+  The memory cap is one and a half times the planner's estimate plus `limits.models.margin_mb`, at
+  most the machine's memory less the watchdog's reserve. `enforce` does not start a server without
+  cap units or an estimate; a container or WSL2 server the cap cannot be put on is polled against
+  it and a crossing is reported. `warn` enforces nothing and reports a crossing once.
 - **Commands.** A foreground or background `run_command`, a scheduled command and an
   environment runtime's client (`docker exec`, `wsl.exe`, `ssh`) start inside a unit with the
   `commands` caps (or the environment's own, `limits.environments."<id>".commands.*`), nested

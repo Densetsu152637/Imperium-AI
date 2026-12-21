@@ -9,7 +9,8 @@
 //! - `enforce`: the unit carries the caps, a container gets `--memory`, `--memory-swap` and
 //!   `--pids-limit`, and vLLM in WSL2 runs under `systemd-run --user --scope -p MemoryMax=` when
 //!   its distribution runs systemd (otherwise only the VM's own bound applies, and the notice
-//!   says so). A server stopped at its cap is reported to the residency controller as crashed,
+//!   says so). A container or WSL2 server the cap cannot be put on is polled against it, and a
+//!   crossing is reported `warned`. A server stopped at its cap is reported to the residency controller as crashed,
 //!   with the cap in the detail, so its reload backoff applies. **Enforce fails closed**: with no
 //!   cap units to put the server in, or no estimate to size the cap from, it does not start.
 //! - `warn` (the default for models): nothing is enforced anywhere, no job or cgroup limit, no
@@ -276,6 +277,8 @@ pub(crate) struct Setup {
     /// The memory cap, in `enforce` and `warn` modes.
     cap: Option<u64>,
     enforce: bool,
+    /// `enforce` could not put the cap on what holds the server's memory ([`Setup::gap`]).
+    unenforced: bool,
     report: Report,
 }
 
@@ -305,6 +308,7 @@ impl Setup {
             kind: Kind::Plain(Command::new(program)),
             cap,
             enforce: false,
+            unenforced: false,
             report: report.clone(),
         };
         let refuse = |message: String| {
@@ -327,6 +331,7 @@ impl Setup {
                         kind: Kind::Unit(command),
                         cap: Some(cap),
                         enforce: false,
+                        unenforced: false,
                         report,
                     }),
                     Err(error) => {
@@ -352,6 +357,7 @@ impl Setup {
                         kind: Kind::Unit(command),
                         cap: Some(cap),
                         enforce: true,
+                        unenforced: false,
                         report,
                     }),
                     Err(error) => Err(refuse(format!(
@@ -375,8 +381,10 @@ impl Setup {
         self.cap.filter(|_| self.enforce)
     }
 
-    /// Reports `message` as something the cap cannot cover for this server.
-    pub(crate) fn gap(&self, message: String) {
+    /// Reports `message` as something the cap cannot cover for this server, which is then
+    /// polled against it ([`Process::poll`]) in `enforce` mode too.
+    pub(crate) fn gap(&mut self, message: String) {
+        self.unenforced = true;
         self.report
             .notice(Limit::Memory, self.cap.unwrap_or(0), 0, "warned", message);
     }
@@ -390,12 +398,14 @@ impl Setup {
             kind,
             cap,
             enforce,
+            unenforced,
             report,
         } = self;
         match kind {
             Kind::Plain(mut command) => Ok(Process {
                 kind: ProcessKind::Plain(Box::new(command.spawn()?)),
                 cap: None,
+                enforce,
                 report,
                 watchers: Vec::new(),
             }),
@@ -420,7 +430,8 @@ impl Setup {
                         end,
                         _task: AbortOnDrop(task),
                     }),
-                    cap: cap.filter(|_| !enforce),
+                    cap: cap.filter(|_| !enforce || unenforced),
+                    enforce,
                     report,
                     watchers: Vec::new(),
                 })
@@ -455,8 +466,10 @@ enum ProcessKind {
 /// A running model server: a plain child, or a unit's main process.
 pub(crate) struct Process {
     kind: ProcessKind,
-    /// The cap a container or the WSL2 VM is compared with in `warn` mode.
+    /// The cap a container or the WSL2 VM is compared with: in `warn` mode, and in `enforce`
+    /// mode when the cap could not be put on it.
     cap: Option<u64>,
+    enforce: bool,
     report: Report,
     watchers: Vec<AbortOnDrop>,
 }
@@ -500,14 +513,20 @@ impl Process {
         }
     }
 
-    /// In `warn` mode, polls what a container or the WSL2 VM holds (`read`, every 10 s) against
-    /// the cap and reports one `warned` notice past it; nothing is stopped. Not in other modes.
+    /// Polls what a container or the WSL2 VM holds (`read`, every 10 s) against the cap and
+    /// reports one `warned` notice past it; nothing is stopped. Only in `warn` mode, or in
+    /// `enforce` mode after [`Setup::gap`].
     pub(crate) fn poll<F>(&mut self, what_is_read: &'static str, read: F)
     where
         F: Fn() -> Pin<Box<dyn Future<Output = Option<u64>> + Send>> + Send + 'static,
     {
         let Some(cap) = self.cap else { return };
         let report = self.report.clone();
+        let why = if self.enforce {
+            "the cap could not be enforced on it"
+        } else {
+            "limits.models.mode is \"warn\""
+        };
         self.watchers.push(AbortOnDrop(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(STATS_POLL).await;
@@ -519,7 +538,7 @@ impl Process {
                         used,
                         "warned",
                         format!(
-                            "{}; limits.models.mode is \"warn\", so nothing was stopped ({what_is_read}).",
+                            "{}; {why}, so nothing was stopped ({what_is_read}).",
                             what(Limit::Memory, cap, used)
                         ),
                     );
@@ -1228,5 +1247,28 @@ mod tests {
             .expect("a stopped notice");
         assert_eq!(stopped.limit, "memory");
         assert_eq!(stopped.value, 96 * MIB);
+    }
+
+    /// What `process.rs` does for a runtime that does not enforce limits: `gap`, then `poll`.
+    #[tokio::test(start_paused = true)]
+    async fn enforce_still_polls_a_server_its_cap_could_not_be_put_on() {
+        let source = source(LimitMode::Enforce, Some(units()));
+        let dyn_source: Arc<dyn ModelCapSource> = source.clone();
+        let exe = std::env::current_exe().expect("test binary");
+        let mut setup = Setup::with(Some(&dyn_source), &exe, "m", 4 * GIB).expect("setup");
+        setup.gap("the runtime does not enforce limits".into());
+        // The test binary only lists its tests: the reader below is what is measured.
+        setup.command().arg("--list").stdout(Stdio::null());
+        let mut process = setup.spawn().expect("spawn");
+        process.poll("docker stats", || Box::pin(async { Some(64 * GIB) }));
+        tokio::time::sleep(STATS_POLL * 2).await;
+        let notices = lock(&source.notices).clone();
+        assert!(
+            notices.iter().any(|notice| notice.action == "warned"
+                && notice.peak == 64 * GIB
+                && notice.message.contains("could not be enforced")),
+            "{notices:?}"
+        );
+        process.kill().await;
     }
 }

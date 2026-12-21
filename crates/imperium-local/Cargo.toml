@@ -36,6 +36,11 @@ imperium-ipc = { version = "0.2.0", path = "../imperium-ipc" }
 [lints]
 workspace = true
 
+# Its own `main` also plays the Linux launcher of the cap unit it starts.
+[[test]]
+name = "held_exec"
+harness = false
+
 [dev-dependencies]
 axum = "0.8.9"
 imperium-engine = { path = "../imperium-engine" }
