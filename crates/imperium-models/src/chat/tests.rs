@@ -35,6 +35,9 @@ fn llama_cpp_context_overflow_is_told_from_other_refusals() {
     );
     assert_eq!(status(400, "invalid request").context_limit(), None);
     assert!(!status(400, "invalid request").is_context_overflow());
+    // A mention of the window that is not a refusal over it is not an overflow.
+    assert!(!status(400, "invalid n_ctx value").is_context_overflow());
+    assert_eq!(status(400, "invalid n_ctx value").context_limit(), None);
     assert!(!status(429, "slow down").is_context_overflow());
     assert!(!ModelError::Decode("bad frame".into()).is_context_overflow());
 }

@@ -281,6 +281,10 @@ impl Agent {
     /// sending again.
     async fn shrink_to_server(&mut self, run: &TurnRun, error: &ModelError) -> bool {
         if let Some(limit) = error.context_limit() {
+            // The runtime keeps it too, so the next agent on this model starts with it.
+            if let Some(local) = self.shared.local.as_deref().filter(|_| self.model.local) {
+                local.note_context_limit(&self.model.model, limit);
+            }
             let current = self.learned_for(&self.model);
             if current.is_none_or(|current| limit < current) {
                 self.learned_window = Some((
