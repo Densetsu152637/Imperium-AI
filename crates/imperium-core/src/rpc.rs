@@ -2373,12 +2373,9 @@ mod tests {
         let paths = Paths::under(home.path());
         let settings = Config::from_layers([Layer::defaults()]).settings().unwrap();
         let state = DaemonState::new(paths.clone(), settings, None);
-        // `policy.voice_strength` is user-only: the change must come from this test process on
-        // the local socket. The connection is accepted now, so the peer must not have started
-        // after it (`peer::may_grant`), hence the current time and not 0.
-        let now = imperium_api::time::unix_ms() / 1000;
-        let mut connection =
-            Connection::new(Arc::clone(&state)).with_peer(Some((std::process::id(), now)));
+        // `policy.voice_strength` stays user-only; this connection stands in for the desktop app
+        // so the test process is not mistaken for the daemon itself (its peer is that process).
+        let mut connection = Connection::new(Arc::clone(&state)).as_desktop_app_for_tests();
         connection.handle_text(&request(
             1,
             Handshake::NAME,
