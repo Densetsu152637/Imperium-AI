@@ -1,6 +1,6 @@
 // Plan edits. Each function takes a state ({ plan, nodes: Map }) that the caller cloned, changes it in place and
 // returns a Result of { text, data }; on an error the caller discards the clone, so nothing is half-applied.
-import { findCycle } from './graph.mjs';
+import { findCycle, findGateCycle } from './graph.mjs';
 import { err, idCompare, ok, uniqSorted } from './result.mjs';
 import { GROUP_RE, ID_RE, KINDS, REF_RE, SIZES, STATUSES, newNode } from './schema.mjs';
 import { isReservedSlug, slug } from './store.mjs';
@@ -37,7 +37,7 @@ const item = (text, origin) => ({ text, done: false, origin });
 
 /** Add a node. f: id, title, group, kind, status, size, security, reason, repos, paths, depends, accept, notes. */
 export function addNode(state, f) {
-  if (!ID_RE.test(f.id ?? '')) return err('give a node ID (letters, digits, . _ / -; at most 60 characters)');
+  if (!ID_RE.test(f.id ?? '')) return err('give a node ID (letters, digits, . _ / - and an optional #number suffix; at most 60 characters)');
   const taken = idTaken(state, f.id);
   if (taken) return err(taken);
   if (!f.title?.trim()) return err('add needs --title');
@@ -136,7 +136,7 @@ export function editDeps(state, action, id, deps) {
       n.depends = n.depends.filter((x) => x !== d);
     }
   }
-  const c = action === 'add' ? findCycle(state.nodes) : null;
+  const c = action === 'add' ? findCycle(state.nodes) ?? findGateCycle(state.nodes, state.plan.gates) : null;
   if (c) return err(`that would make a cycle: ${cyc(c)}`);
   return ok({ text: `${id} depends on: ${uniqSorted(n.depends).join(', ') || 'nothing'}`, data: { id, depends: uniqSorted(n.depends) } });
 }
@@ -159,7 +159,6 @@ export function mergeNodes(state, ids, as, now) {
   const flagged = members.filter((m) => m.security);
   if (flagged.length && flagged.length < members.length) return err(`cannot merge: ${flagged.map((m) => m.id).join(', ')} is security-flagged and must not mix with other nodes`);
   if (new Set(members.map((m) => m.kind)).size > 1) return err('cannot merge nodes of different kinds');
-  const hadCycle = findCycle(state.nodes);
   const target = state.nodes.get(as);
   const ordered = [target, ...members.filter((m) => m !== target)];
   const merged = {
@@ -179,12 +178,13 @@ export function mergeNodes(state, ids, as, now) {
   state.nodes.set(as, merged);
   for (const g of state.plan.gates) {
     if (g.nodes.some((x) => set.has(x))) g.nodes = uniqSorted(g.nodes.map((x) => (set.has(x) ? as : x)));
+    if (g.dependsOnNodes?.some((x) => set.has(x))) g.dependsOnNodes = uniqSorted(g.dependsOnNodes.map((x) => (set.has(x) ? as : x)));
   }
   for (const n of state.nodes.values()) {
     if (n.id !== as && n.depends.some((d) => set.has(d))) n.depends = uniqSorted(n.depends.map((d) => (set.has(d) ? as : d)));
   }
-  const c = findCycle(state.nodes);
-  if (c && !hadCycle) return err(`the merge would make a cycle: ${cyc(c)}`);
+  const c = findCycle(state.nodes) ?? findGateCycle(state.nodes, state.plan.gates);
+  if (c) return err(`the merge would leave a cycle: ${cyc(c)}`);
   const from = ids.filter((i) => i !== as);
   logRevision(state, now, 'merge', `merged ${from.join(', ')} into ${as}`, { into: as, from });
   return ok({ text: `merged ${from.join(', ')} into ${as} (${merged.acceptance.length} acceptance items kept)`, data: { into: as, from, node: merged } });
@@ -226,9 +226,7 @@ export function splitNode(state, id, parts, now) {
   }
   for (const g of state.plan.gates) {
     if (g.nodes.includes(id)) g.nodes = uniqSorted([...g.nodes, ...newIds]);
-  }
-  for (const g of state.plan.gates) {
-    if (g.nodes.includes(id)) g.nodes = uniqSorted([...g.nodes, ...newIds]);
+    if (g.dependsOnNodes?.includes(id)) g.dependsOnNodes = uniqSorted([...g.dependsOnNodes, ...newIds]);
   }
   logRevision(state, now, 'split', `split ${newIds.join(', ')} out of ${id}`, { from: id, into: newIds });
   return ok({ text: `split ${newIds.join(', ')} out of ${id}`, data: { from: id, parts: newIds } });
@@ -240,6 +238,8 @@ export function moveToIssue(state, id, ref, now) {
   if (!n) return err(`no node ${id}`);
   if (!REF_RE.test(ref ?? '')) return err(`${ref ?? '(none)'} is not an issue reference (owner/repo#N)`);
   if (!['pending', 'blocked', 'owner-deferred'].includes(n.status)) return err(`cannot move ${id}: its status is ${n.status} (only pending, blocked or owner-deferred nodes move)`);
+  const gate = state.plan.gates.find((g) => g.dependsOnNodes?.includes(id));
+  if (gate) return err(`cannot move ${id}: gate ${gate.id} requires it`);
   state.nodes.delete(id);
   for (const g of state.plan.gates) g.nodes = g.nodes.filter((x) => x !== id);
   const dependents = [];
@@ -265,6 +265,12 @@ export function editGate(state, action, id, f, now) {
     state.plan.gates.push({ id, title: f.title || id, open: true, groups: uniqSorted(f.groups ?? []), nodes: uniqSorted(f.nodes ?? []) });
   } else {
     if (!g) return err(`no gate ${id}`);
+    if (action === 'close') {
+      const unfinished = (g.dependsOnNodes ?? []).filter((nodeId) => state.nodes.get(nodeId)?.status !== 'done');
+      const open = (g.dependsOnGates ?? []).filter((gateId) => state.plan.gates.find((other) => other.id === gateId)?.open !== false);
+      const unmet = [...unfinished, ...open.map((gateId) => `gate ${gateId}`)];
+      if (unmet.length) return err(`gate ${id} still needs ${unmet.join(', ')}`);
+    }
     g.open = action === 'open';
   }
   logRevision(state, now, `gate-${action}`, `gate ${id} ${action === 'add' ? 'added' : action === 'open' ? 'opened' : 'closed'}`);

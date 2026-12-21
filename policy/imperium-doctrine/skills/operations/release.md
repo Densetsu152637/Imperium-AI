@@ -2,7 +2,7 @@
 
 Role: shared. Lane: core. Load when: versioning, tagging or publishing a package or artifact.
 
-Apply the [operations shared rules](${CLAUDE_PLUGIN_ROOT}/skills/operations/SKILL.md#shared-rules). A leaf prepares the release and reports. Root runs a tag push or publish only after the user authorizes it (gate 5) or under [release autonomy](#release-autonomy); the [git guard](${CLAUDE_PLUGIN_ROOT}/hooks/README.md#rules) denies subagents the commands listed under its `publish` rule and does not prompt root, so root checks the authorization itself for every publish command.
+Apply the [operations shared rules](${CLAUDE_PLUGIN_ROOT}/skills/operations/SKILL.md#shared-rules). A leaf prepares the release and reports. Root runs a tag push or publish only after the user authorizes it (gate 5) or under [release autonomy](#release-autonomy); the host git guard, where available, denies subagents the commands listed under its `publish` rule and does not prompt root, so root checks the authorization itself for every publish command.
 
 <a id="release-autonomy"></a>Release autonomy: for an important feature, agents may bump a 0.x.y version (minor or patch) and root may push that release's tag without asking, reporting each such bump (version, tag, reason) to the user; this is the standing authorization for gate 5 in that case, and the other gates still apply where relevant. Version 1.0 or any later major version, a deploy, a publish to production or to a package registry, and a public launch always need the user's authorization.
 

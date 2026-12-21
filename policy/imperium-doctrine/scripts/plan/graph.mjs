@@ -31,6 +31,19 @@ export function findCycle(nodes) {
 /** True when an open gate names the node or its group. */
 export const isGated = (plan, node) => plan.gates.some((g) => g.open && (g.nodes.includes(node.id) || g.groups.includes(node.group)));
 
+/** Check the combined node and gate schedule, independently of the hard-edge graph. */
+export function findGateCycle(nodes, gates) {
+  const gateKey = (id) => `gate ${id}`;
+  const schedule = new Map([...nodes].map(([id, node]) => [id, {
+    depends: [...node.depends, ...gates.filter((gate) => gate.nodes.includes(id) || gate.groups.includes(node.group)).map((gate) => gateKey(gate.id))],
+  }]));
+  for (const gate of gates) schedule.set(gateKey(gate.id), {
+    depends: [...(gate.dependsOnNodes ?? []), ...(gate.dependsOnGates ?? []).map(gateKey)],
+  });
+  const cycle = findCycle(schedule);
+  return cycle?.some((id) => id.startsWith('gate ')) ? cycle : null;
+}
+
 /** Pending nodes whose dependencies are all done and that no open gate holds, in ID order. Unrefined items are not ready. */
 export function readyNodes(plan, nodes) {
   return [...nodes.values()]

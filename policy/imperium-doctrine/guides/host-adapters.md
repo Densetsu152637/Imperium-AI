@@ -38,6 +38,14 @@ Moved: see this section of `hosts/claude-code.md`.
 
 Moved: see this section of `hosts/claude-code.md`.
 
+### Leaf
+
+Moved: see this section of `hosts/claude-code.md`.
+
+### Results
+
+Moved: see this section of `hosts/claude-code.md`.
+
 ### Additional folders
 
 Moved: see this section of `hosts/claude-code.md`.

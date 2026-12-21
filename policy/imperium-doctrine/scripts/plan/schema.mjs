@@ -6,16 +6,18 @@ export const SCHEMA_VERSION = 1;
 export const STATUSES = ['pending', 'in progress', 'in review', 'blocked', 'done', 'owner-deferred'];
 export const KINDS = ['pr', 'decision', 'input', 'review', 'task', 'unrefined'];
 export const SIZES = ['minor-set', 'few-medium', 'large'];
-export const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,59}$/;
+export const ID_RE = /^(?=.{1,60}$)[A-Za-z0-9][A-Za-z0-9._/-]*(?:#[1-9][0-9]*)?$/;
 export const GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,59}$/;
 /** A pull request or issue reference: owner/repo#N. */
 export const REF_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/;
 
 const NODE_KEYS = ['id', 'title', 'group', 'kind', 'status', 'size', 'security', 'securityReason', 'blockedReason', 'repos', 'paths', 'depends', 'acceptance', 'aliases', 'issues', 'prs', 'notes'];
+const OPTIONAL_NODE_KEYS = ['owner', 'source'];
 const SET_KEYS = ['repos', 'paths', 'depends', 'aliases', 'issues', 'prs'];
 const isStr = (v) => typeof v === 'string';
 const strList = (v) => Array.isArray(v) && v.every(isStr);
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isAcceptance = (a) => isObj(a) && isStr(a.text) && Boolean(a.text.trim()) && typeof a.done === 'boolean' && isStr(a.origin) && ID_RE.test(a.origin);
 
 /** A node with every field present; `fields` overrides the defaults. */
 export function newNode(fields) {
@@ -31,10 +33,10 @@ export function newNode(fields) {
 export function validateNode(n) {
   if (!isObj(n)) return ['node must be an object'];
   const m = [];
-  for (const k of Object.keys(n)) if (!NODE_KEYS.includes(k)) m.push(`unknown field ${k}`);
+  for (const k of Object.keys(n)) if (!NODE_KEYS.includes(k) && !OPTIONAL_NODE_KEYS.includes(k)) m.push(`unknown field ${k}`);
   for (const k of NODE_KEYS) if (!(k in n)) m.push(`missing field ${k}`);
   if (m.length) return m;
-  if (!isStr(n.id) || !ID_RE.test(n.id)) m.push('id must be 1 to 60 characters: letters, digits, . _ / - (starting with a letter or digit)');
+  if (!isStr(n.id) || !ID_RE.test(n.id)) m.push('id must be 1 to 60 characters: letters, digits, . _ / - and an optional #number suffix');
   if (!isStr(n.title) || !n.title.trim()) m.push('title must be a non-empty string');
   if (!isStr(n.group) || !GROUP_RE.test(n.group)) m.push('group must be 1 to 60 characters: letters, digits, spaces, . _ / -');
   if (!KINDS.includes(n.kind)) m.push(`kind must be one of ${KINDS.join(', ')}`);
@@ -50,12 +52,16 @@ export function validateNode(n) {
   if (!Array.isArray(n.acceptance)) m.push('acceptance must be a list');
   else {
     n.acceptance.forEach((a, i) => {
-      if (!isObj(a) || !isStr(a.text) || !a.text.trim() || typeof a.done !== 'boolean' || !isStr(a.origin) || !ID_RE.test(a.origin)) {
+      if (!isAcceptance(a)) {
         m.push(`acceptance item ${i + 1} must be { text, done, origin } with a non-empty text and a valid origin ID`);
       }
     });
   }
   if (!isStr(n.notes)) m.push('notes must be a string');
+  if ('owner' in n && !isStr(n.owner)) m.push('owner must be a string');
+  if ('source' in n && (!isObj(n.source) || !isStr(n.source.ref) || !isStr(n.source.status) || !Number.isInteger(n.source.rowLine) || !Number.isInteger(n.source.bodyLine))) {
+    m.push('source must have ref, status, rowLine and bodyLine');
+  }
   if (n.depends?.includes?.(n.id)) m.push('a node cannot depend on itself');
   return m;
 }
@@ -68,6 +74,7 @@ export function validatePlanDoc(p) {
   else if (p.schema > SCHEMA_VERSION) m.push(`schema ${p.schema} is newer than this tool understands (${SCHEMA_VERSION}); update Doctrine`);
   else if (p.schema !== SCHEMA_VERSION) m.push(`schema ${p.schema} is not supported (expected ${SCHEMA_VERSION})`);
   if (!isStr(p.title) || !p.title.trim()) m.push('title must be a non-empty string');
+  if ('source' in p && (!isObj(p.source) || !isStr(p.source.ref) || !isStr(p.source.revision))) m.push('source must have ref and revision');
   const list = (key, each) => {
     if (!Array.isArray(p[key])) { m.push(`${key} must be a list`); return; }
     const seen = new Set();
@@ -86,12 +93,18 @@ export function validatePlanDoc(p) {
     if (!isStr(g.title)) m.push(`${at}: title must be a string`);
     if (typeof g.open !== 'boolean') m.push(`${at}: open must be true or false`);
     if (!strList(g.groups) || !strList(g.nodes)) m.push(`${at}: groups and nodes must be lists of strings`);
+    for (const key of ['dependsOnNodes', 'dependsOnGates', 'rollupGroups']) {
+      if (key in g && !strList(g[key])) m.push(`${at}: ${key} must be a list of strings`);
+    }
+    if ('acceptance' in g && (!Array.isArray(g.acceptance) || !g.acceptance.every(isAcceptance))) m.push(`${at}: acceptance must be a checklist with text, done and origin`);
   });
   list('revisions', (r, at) => {
     if (!Number.isInteger(r.rev) || !isStr(r.date) || !isStr(r.op) || !isStr(r.note)) m.push(`${at}: needs rev (integer), date, op and note`);
   });
   list('moves', (v, at) => {
     if (!isStr(v.id) || !isStr(v.ref) || !isStr(v.title)) m.push(`${at}: needs id, title and ref`);
+    if ('aliases' in v && (!strList(v.aliases) || !v.aliases.every((id) => ID_RE.test(id)))) m.push(`${at}: aliases must be valid IDs`);
+    if ('acceptance' in v && (!Array.isArray(v.acceptance) || !v.acceptance.every(isAcceptance))) m.push(`${at}: acceptance must be a checklist with text, done and origin`);
   });
   return m;
 }

@@ -29,7 +29,7 @@ Each domain profile pre-binds one workflow (or modality set) to a recurring assi
 | Review threats and vulnerabilities | [Auditor](../agents/auditor.md) | skill `doctrine:security-assessment` | Substantiated findings and coverage |
 | Drive real user journeys | [Navigator](../agents/navigator.md) | skill `doctrine:browser-verification` | Per-journey verdicts with evidence |
 | Inspect actual visual, audio, or video media | [Inspector](../agents/inspector.md) | skill `doctrine:media-analysis` | Per-artifact verdicts with coverage |
-| Probe hardware, rank and benchmark local models | [Model scout](../agents/model-scout.md) | [local models](../skills/dispatch/local-models.md) | Ranked choice, benchmarks, download proposals |
+| Probe hardware, rank and benchmark local models | [Model scout](../agents/model-scout.md) | Host entry’s local-model route | Ranked choice, benchmarks, download proposals |
 
 Follow an Innovator with a critic, which may re-tier its ideas, and optionally an architect to decide among the Strong ones; it never certifies its own ideas. When the owner says "innovation loop", alternate the same Innovator and a fresh-context critic until they converge, per [innovation loop](../skills/review-gates/critic-rounds.md#innovation-loop).
 

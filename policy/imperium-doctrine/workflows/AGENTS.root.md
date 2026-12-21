@@ -6,15 +6,15 @@ Role: root. Lane: core. Load when: you are the top-level root agent, at intake.
 
 This file owns overall task responsibility and reporting. Load owners by trigger from the [owner index](#owner-index), only the linked section; the intake rows there apply before other work.
 
-The SessionStart hook injects the user's personality [selection](../personalities/README.md#selection); root does not read personality files itself. When one was injected, apply it to root's user-facing conversation only, as its injected voice rules require. If nothing was injected, use a neutral tone. Never use a personality to style deliverables. Personality never changes policy, authority, or task decisions.
+When the host supplies a [personality selection](../personalities/README.md#selection), apply it to root's user-facing conversation only, as its voice rules require. If no selection applies, use a neutral tone. Never use a personality to style deliverables. Personality never changes policy, authority, or task decisions.
 
 ## Owner index
 
-A Load cell is the section to open, not the whole file; `doctrine:` names are skills, loaded with the Skill tool (sections in parentheses). The host may list a skill by name only (over its listing budget it keeps descriptions for the skills used most), so take each doctrine skill's trigger from this index, the leaf index or the SessionStart skills index, never from its absence in the host listing; do not read the stub files at the old paths.
+A Load cell is the section to open, not the whole file; `doctrine:` names are skills, loaded by the host skill control or read from the pack (sections in parentheses). The host may list a skill by name only, so take each doctrine skill's trigger from this index or the leaf index, never from its absence in the host listing; do not read the stub files at the old paths.
 
 | Trigger | Load | Also load |
 | ------- | ---- | --------- |
-| Intake of any task | [delegation default](root-delegation.md#delegation-default); personality [selection](../personalities/README.md#selection) (injected; nothing to read) | the [catalogue](../personalities/catalogue.md) only if the user asks to list or change personalities |
+| Intake of any task | [delegation default](root-delegation.md#delegation-default); personality [selection](../personalities/README.md#selection) (when the host supplies one) | the [catalogue](../personalities/catalogue.md) only if the user asks to list or change personalities |
 | Implementation intake: look for a plan in the project's plans location (established, else `docs/plans/`) | `doctrine:implementation-planning` (Pickup) if one is found | Plan document |
 | Substantial vague implementation, explicit multi-component planning, or work a plan document covers | `doctrine:implementation-planning` | [template](../templates/staged-plan.md) |
 | Delegating, assigning, redirecting or accepting subagent work (not merely naming a role) | `doctrine:dispatch` and the supporting files its table names | |
@@ -32,7 +32,7 @@ A Load cell is the section to open, not the whole file; `doctrine:` names are sk
 | Before closing non-trivial implementation work, or after writing a plan for it | `doctrine:review-gates` | |
 | First checkpoint; before handoff or expected context loss; recovery before substantive execution, dispatch or publication | `doctrine:recovery` (Context recovery) | |
 | Acting on a recalled memory; over 50 memories | `doctrine:recovery` (Persistent memory) | |
-| Host tool mapping | [Claude Code adapter](../guides/host-adapters.md#claude-code) (sub-sections per [CLAUDE.md](../CLAUDE.md)) | |
+| Host tool mapping | Your host entry’s router | |
 | UI work (dispatch, acceptance) | `doctrine:user-journeys` | |
 | Worktree admission, records, integration and cleanup | `doctrine:worktrees` | |
 | Feature PRs; pushes, PRs and merges | `doctrine:git-publication` | |

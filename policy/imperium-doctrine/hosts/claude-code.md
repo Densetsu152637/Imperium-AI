@@ -11,10 +11,20 @@ Adapters change no policy, authority, or priority; host system instructions and 
 - `CLAUDE.md` imports [AGENTS.md](../AGENTS.md) with `@AGENTS.md`. Imports are eager; companion links are not. Resolve links relative to the containing file.
 - For use in every project, `~/.claude/CLAUDE.md` imports this repository's `CLAUDE.md` by absolute path, escaping spaces (`@D:/Git\ Repositories/Imperium-Doctrine/CLAUDE.md`).
 - Root's personality comes from the plugin option described under personality selection, not from this file.
-- The doctrine plugin's SessionStart hook loads this workflow into the main session (never subagents) on `startup`, `clear`, `compact`, `resume` and `fork`: the root workflow (`workflows/AGENTS.root.md`) with a short "read the intake owners before acting" directive, plus a skills index (one line per doctrine skill from its `SKILL.md` frontmatter, because over its listing budget the host shows unused skills by name only) and a pointer-only instructions part: no `CLAUDE.md` text is injected, because the host loads `CLAUDE.md` itself and reloads it after `clear`, `compact`, `resume` and `fork`, so a copy would only duplicate it. On resume the host does not re-send a hook entry identical to one already in the transcript; the earlier copy stays in context. On `startup` it is silent when `~/.claude/CLAUDE.md` reaches this repository's `CLAUDE.md` through its `@` imports, else a pointer to `CLAUDE.md` and `AGENTS.md`; on the other sources it is a short note that summaries are pointers, not rules, and that the user's `CLAUDE.md` and its imports are the rules again. The plugin option `workflowDir` points it at a local checkout so edits apply without a plugin update; empty uses the installed plugin. Details are in [hooks/README.md](../hooks/README.md#session-start-loader). The doctrine plugin owns all of this loading; no other plugin is needed.
-- Coding standards (with coding conventions and pattern guides), Git usage, environment configuration and build output are skills (`doctrine:coding`, `doctrine:git-usage`, `doctrine:environment-configuration`, and `doctrine:ci-and-hardware` section Build output), loaded with the `Skill` tool on the trigger in the leaf index; their old `guides/` paths are stubs that keep each heading so existing anchors resolve.
+- The [SessionStart hook](../hooks/README.md#session-start-loader) loads the root workflow, startup guidance and skills index under the plugin or `workflowDir` checkout. Claude loads the user's `CLAUDE.md` through its own imports.
+- Load a skill through the Skill tool when its owner-index or leaf-index trigger applies.
 - Subagents load `CLAUDE.md`, so they receive [AGENTS.md](../AGENTS.md), which routes them to the [leaf entrance](../workflows/AGENTS.leaf.md); only the top-level conversation agent is root. Built-in `Explore` and `Plan` agents skip `CLAUDE.md`; use them only for routing discovery that needs no manifest.
 - Checkpoints: write the root checkpoint (`doctrine:recovery`, Context recovery), and a leaf's long-goal state note when it has no assigned record, to the session scratchpad from the system prompt's environment. The doctrine plugin's SessionStart hook re-injects the root workflow on `compact`, `resume` and `fork` and points root at the reloaded `CLAUDE.md` (see above); `CLAUDE.md` memory reloads for subagents too.
+
+### Root
+
+Use the Skill tool for the owner index triggers. SessionStart supplies the root workflow, skills index and any selected personality. Load only the triggered owner.
+
+### Leaf
+
+The SubagentStart hook injects this section and the leaf workflow. Load skills with the Skill tool when a brief or leaf-index trigger applies. Resolve agent-body links against the installed plugin root.
+
+- Heavy hardware runs: your commands are locked per agent automatically; call `hardware_lock` only for what your commands need and release before returning, leaving no heavy job running past it; never `/hwlock break` or message sessions; never hold a lease while waiting on another; a denial naming your own agent means you hold the lease: release or run inside it. Denial naming your main loop: report to root at once; any other: do other ready work, retry when told, wait at most the brief's bound (else about 10 min), then report the run unverified and rely on CI ([shared hardware tests](../guides/validation.md#shared-hardware-tests)).
 
 ### Dispatch and agents
 
@@ -32,7 +42,7 @@ Adapters change no policy, authority, or priority; host system instructions and 
 | Routing checkpoint / progress | Inline text; the desktop app's task list (`update_plan`) tracks root progress. |
 | Wait for a free agent-pool slot | Completion notifications from `Agent`; do not poll. |
 | Completion celebration | None available; skip it. |
-| Report inbox | `${CLAUDE_PLUGIN_DATA}/inbox/<session_id>/` (fallback `~/.claude/plugins/data/doctrine-imperium-doctrine/inbox/<session_id>/`). SubagentStart names it to every `doctrine:` leaf; SessionStart names it to root with the rollup command `node <plugin root>/scripts/inbox.mjs --session <id>` (`--open`, `--since`, `--peek`, `--json`, `--findings`). The result gate checks a pointer's file (inside the inbox, named for its task, valid block, matching line) and denies a bad one up to three times, then writes an INVALID stub the rollup shows and asks for the `INVALID ` prefix; a valid inline report is saved there and denied once with the exact pointer to resend. Lesson capture reads the file. See [hooks/report-inbox.md](../hooks/report-inbox.md). |
+| Report inbox | See [Results](#results). |
 | Context flush | `/doctrine:flush` (`commands/flush.md`) writes the session ledger to `${CLAUDE_PLUGIN_DATA}/context/<session_id>.md`; the user then runs `/compact` (a plugin cannot compact or edit earlier messages), and the PreCompact hook `pre-compact.mjs` prints the ledger as compaction instructions. The PostToolUse hook `output-trim.mjs` trims oversized Bash and PowerShell output to head and tail, saving the full text under `${CLAUDE_PLUGIN_DATA}/tool-output/` (option `trimChars`). See hooks/README.md. |
 
 ### Model and effort
@@ -78,6 +88,12 @@ Managed worktrees (where available; verify against the live tool list). Policy, 
 ### Local-model agents (Claude lane)
 
 Policy: skill `doctrine:dispatch`, agent pool (local agent leases, environment and permissions). With the Imperium MCP, root calls `mcp__hardware-lock__hardware_lock` `acquire` for `gpu` and `vram` before `mcp__imperium__start_session` (whose `environment` is the one the user designates), and `release` after the session ends or is stopped. It answers the session's permission requests with `mcp__imperium__respond_permission` after vetting each one.
+
+### Results
+
+`${CLAUDE_PLUGIN_DATA}/inbox/<session_id>/` (fallback `~/.claude/plugins/data/doctrine-imperium-doctrine/inbox/<session_id>/`). SubagentStart names it to every `doctrine:` leaf; SessionStart names it to root with the rollup command `node <plugin root>/scripts/inbox.mjs --session <id>`. The result gate checks a pointer's file (inside the inbox, named for its task, valid block, matching line) and denies a bad one up to three times, then writes an INVALID stub the rollup shows and asks for the `INVALID ` prefix; a valid inline report is saved there and denied once with the exact pointer to resend. Lesson capture reads the file. See [hooks/report-inbox.md](../hooks/report-inbox.md).
+
+For findings, run `node scripts/inbox.mjs --session <id> --findings <task-id> --pointer "<pointer line>"`. The command verifies consistency between the pointer and the stored result. Check the rollup status before accepting a leaf.
 
 ### Additional folders
 

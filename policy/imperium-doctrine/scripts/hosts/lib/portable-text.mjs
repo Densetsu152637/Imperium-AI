@@ -7,7 +7,7 @@ const selection = 'There is no default personality. Only root may load a user-se
 function roleInstructions(text, adapter) {
   return text
     .replace(/^The SessionStart hook .*?Never use/m, "Apply the user's [personality selection](../personalities/README.md#selection) only to root's conversation. Never use")
-    .replace(/loaded with the Skill tool/g, 'loaded from the installed skill or by reading `skills/<name>/SKILL.md` in the Doctrine package')
+    .replace(/loaded by the host skill control or read from the pack/g, 'loaded from the installed skill or by reading `skills/<name>/SKILL.md` in the Doctrine package')
     .replace('this index, the leaf index or the SessionStart skills index', 'this index or the leaf index')
     .replace('(injected; nothing to read)', '(only when explicitly selected)')
     .replace(/ \(over its listing budget .*?\)/, '')

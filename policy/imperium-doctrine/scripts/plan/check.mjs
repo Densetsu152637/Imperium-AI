@@ -1,6 +1,6 @@
 // plan check: schema, unknown dependencies, cycles, duplicate IDs, alias completeness and size sanity.
 // Findings are { level: 'error' | 'warning', code, id?, message }; errors make the command exit 1.
-import { findCycle } from './graph.mjs';
+import { findCycle, findGateCycle } from './graph.mjs';
 import { idCompare } from './result.mjs';
 
 /** How many acceptance items a minor set may carry before it reads as a larger node. */
@@ -12,6 +12,8 @@ export function checkPlan({ plan, nodes, problems }) {
   const add = (level, code, message, id) => out.push({ level, code, message, ...(id ? { id } : {}) });
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const groups = new Set((plan.groups ?? []).map((g) => g.id));
+  const gates = plan.gates ?? [];
+  const gateIds = new Set(gates.map((g) => g.id));
   const moves = plan.moves ?? [];
   const moved = new Map(moves.flatMap((m) => [m.id, ...(m.aliases ?? [])].map((x) => [x, m.ref])));
   const aliasOwner = new Map();
@@ -43,12 +45,18 @@ export function checkPlan({ plan, nodes, problems }) {
       if (!byId.has(from) && !aliasOwner.has(from) && !moved.has(from)) add('error', 'alias', `merge ${r.rev} retired ${from}, but no node lists it as an alias`);
     }
   }
-  for (const g of plan.gates ?? []) {
+  for (const g of gates) {
+    if (byId.has(g.id) || aliasOwner.has(g.id) || moved.has(g.id)) add('error', 'gate-id', `gate ${g.id} conflicts with a node, alias or moved issue`);
     for (const x of g.groups) if (!groups.has(x)) add('error', 'unknown-gate-target', `gate ${g.id} names unknown group ${x}`);
     for (const x of g.nodes) if (!byId.has(x)) add('error', 'unknown-gate-target', `gate ${g.id} names unknown node ${x}`);
+    for (const x of g.dependsOnNodes ?? []) if (!byId.has(x)) add('error', 'unknown-gate-input', `gate ${g.id} depends on unknown node ${x}`);
+    for (const x of g.dependsOnGates ?? []) if (!gateIds.has(x)) add('error', 'unknown-gate-input', `gate ${g.id} depends on unknown gate ${x}`);
+    for (const x of g.rollupGroups ?? []) if (!groups.has(x)) add('error', 'unknown-gate-target', `gate ${g.id} names unknown rollup group ${x}`);
   }
   const cycle = findCycle(byId);
   if (cycle) add('error', 'cycle', `dependency cycle: ${cycle.join(' -> ')}`);
+  const gateCycle = !cycle && findGateCycle(byId, gates);
+  if (gateCycle) add('error', 'gate-cycle', `gate dependency cycle: ${gateCycle.join(' -> ')}`);
   return out.sort((a, b) => (a.level === b.level ? idCompare(a.id ?? '', b.id ?? '') || (a.message < b.message ? -1 : a.message > b.message ? 1 : 0) : a.level === 'error' ? -1 : 1));
 }
 

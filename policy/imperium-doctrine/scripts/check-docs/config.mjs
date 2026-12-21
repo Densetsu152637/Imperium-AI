@@ -73,8 +73,8 @@ export const CONFIG = {
   // draft PR rule (about 175 characters); leafStartup to 17,060, then 17,140 for the train merge (peer-messaging line plus the restored reuse line and implementer push row).
   // 0.15.0 (DCT-GUIDE2WF/1): one owner-index row for the procedure workflows and one skills-index line naming the saved
   // workflows, split into routine procedure and feature-swarm lines; rootStartup to 24,377, the planned after-state.
-  // DCT-LANES S2 measures Claude root/leaf at 24,404/17,164, and Imperium leaf/floor at 18,104/5,858.
-  budgets: { rootStartup: 24450, leafStartup: 17200, imperiumLeafStartup: 18200, imperiumFloor: 5900, hostEntry: 1700, skillDescriptionsTotal: 3600, agentDescriptionsTotal: 2000 },
+  // DCT-LANES S5/S6 measure Claude root/leaf at 24,290/17,625 and Imperium leaf/floor at 17,575/5,858.
+  budgets: { rootStartup: 24400, leafStartup: 17700, imperiumLeafStartup: 17650, imperiumFloor: 5900, hostEntry: 1700, skillDescriptionsTotal: 3600, agentDescriptionsTotal: 2000 },
   sessionStartHook: 'scripts/hooks/session-start.mjs',
   personalitiesDir: 'personalities',
   // Plugin data directory used for the measurement (the persona part names a path in it); a typical install path.
@@ -87,7 +87,7 @@ export const CONFIG = {
 
   // Rules reachability.
   rulesBaseline: 'tests/rules-baseline.json',
-  ruleEntrances: ['CLAUDE.md', 'AGENTS.md'],
+  ruleEntrances: ['CLAUDE.md', 'AGENTS.md', 'IMPERIUM.md'],
   normative: /\b(never|must|only|always|do not)\b/i,
 
   // Lanes (rules 14 and 15). A file's lane is the Lane tag of its Role line, else the first matching path default
@@ -105,7 +105,8 @@ export const CONFIG = {
     hostTokens: [
       { text: 'subagent_type' }, { text: 'SendMessage' }, { text: 'SubagentHandback' }, { text: 'TaskStop' }, { text: 'mcp__' },
       { text: 'hardware_lock' }, { text: '/hwlock' }, { text: 'Skill tool', ignoreCase: true }, { text: 'plugin hook', ignoreCase: true },
-      { text: '${CLAUDE_PLUGIN_ROOT}' }, { text: 'spawn_agent' }, { text: 'context_load' }, { text: 'respond_permission' }, { text: 'wait_for_turn' },
+      // A5 retains the pack-root placeholder until both hosts have verified relative-link resolution.
+      { text: 'spawn_agent' }, { text: 'context_load' }, { text: 'respond_permission' }, { text: 'wait_for_turn' },
     ],
     sectionSuffix: /\((?:Claude|Imperium) lane\)\s*$/,
     baseline: 'tests/lanes-baseline.json',

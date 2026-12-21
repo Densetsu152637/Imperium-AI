@@ -40,9 +40,6 @@
       "ignoreCase": true
     },
     {
-      "text": "${CLAUDE_PLUGIN_ROOT}"
-    },
-    {
       "text": "spawn_agent"
     },
     {

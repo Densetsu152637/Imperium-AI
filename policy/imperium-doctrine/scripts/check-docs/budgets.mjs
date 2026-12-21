@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { CONFIG } from './config.mjs';
 import { toPosix } from './files.mjs';
 import { section } from './markdown.mjs';
+import { claudeLeafControls } from '../hooks/subagent-start.mjs';
 
 /**
  * Root startup: the four SessionStart parts with the largest personality, plus CLAUDE.md and AGENTS.md. The
@@ -43,7 +44,7 @@ function checkLeafStartup(repo, chars, largestAgentBody) {
   const compact = repo.has(CONFIG.resultTemplate) ? section(repo.read(CONFIG.resultTemplate), CONFIG.resultCompactHeading) : null;
   const core = chars('AGENTS.md');
   const leafBody = chars(CONFIG.leafEntrance) + largestBody + (compact?.lines.join('\n').length ?? 0);
-  const leaf = chars('CLAUDE.md') + core + leafBody;
+  const leaf = chars('CLAUDE.md') + core + leafBody + claudeLeafControls(repo.root).length;
   const imperium = CONFIG.lanes.floorEntry;
   if (repo.has(imperium)) {
     const floor = core + chars(imperium);

@@ -10,10 +10,10 @@
 //   merge <A> <B>... --as <A>                 union the nodes into one (pending nodes only; refuses cycles and security mixes)
 //   split <ID> --part <NEW>=<n,n> [--part-title <NEW>=<title>]...
 //   move-to-issue <ID> <owner/repo#N>         the node becomes an issue; dependents get a note
-//   gate add <ID> [--title t --group g --node n]... | gate open|close <ID>
+//   gate add <ID> [--title t --group g --node n]... | gate show|open|close <ID>
 //   show <ID> | list [--status s --group g --kind k --security] | ready | oversplit | check [--strict]
 //   render [--out <dir>]                      plan.md, plan.mmd and plan.dot (default <plan>/render)
-//   import-md <plan.md>                       read the node table of the Doctrine plan template into the plan
+//   import-md <plan.md> [--source-ref ref --alias-map <file>]   import a staged plan or ecosystem roadmap
 //
 // Exit 0 on success, 1 on an error or a failed check, 2 on a usage error. No error escapes as a throw. The library is in
 // scripts/plan/; the guide is guides/plan-tool.md.
@@ -26,12 +26,13 @@ import { parseStagedPlan } from './plan/importmd.mjs';
 import { addNode, editDeps, editGate, logRevision, mergeNodes, moveToIssue, setFields, splitNode } from './plan/ops.mjs';
 import { renderPlan } from './plan/render.mjs';
 import { attempt, err, idCompare, ok, usageErr } from './plan/result.mjs';
+import { isEcosystemRoadmap, parseEcosystemRoadmap } from './plan/roadmap-import.mjs';
 import { SCHEMA_VERSION } from './plan/schema.mjs';
 import { cloneState, commitChanges, loadPlan, planPaths, readPlanDir, saveState, sortKeys, stringify, withLock } from './plan/store.mjs';
 
 const USAGE = 'usage: plan.mjs init|add|set|dep|merge|split|move-to-issue|gate|show|list|ready|oversplit|check|render|import-md --plan <dir> [--json] (see the header of scripts/plan.mjs)';
 const BOOL_FLAGS = new Set(['json', 'security', 'strict', 'help']);
-const VALUE_FLAGS = new Set(['plan', 'title', 'group', 'kind', 'size', 'status', 'repo', 'path', 'depends', 'accept', 'notes', 'note', 'reason', 'pr', 'issue', 'check', 'uncheck', 'as', 'part', 'part-title', 'out', 'node']);
+const VALUE_FLAGS = new Set(['plan', 'title', 'group', 'kind', 'size', 'status', 'repo', 'path', 'depends', 'accept', 'notes', 'note', 'reason', 'pr', 'issue', 'check', 'uncheck', 'as', 'part', 'part-title', 'out', 'node', 'source-ref', 'alias-map']);
 
 /** Split argv into positionals and flags; a value flag collects every value given (always a list). */
 export function parseArgv(argv) {
@@ -120,11 +121,24 @@ const COMMANDS = {
   },
   'move-to-issue': (ctx, [, id, ref]) => editing(ctx, (s) => moveToIssue(s, id, ref, ctx.now)),
   gate(ctx, [, action, id], f) {
-    if (!['add', 'open', 'close'].includes(action)) return usageErr('usage: gate add|open|close <ID>');
+    if (action === 'show') return reading(ctx, ({ plan }) => {
+      const gate = plan.gates.find((item) => item.id === id);
+      if (!gate) return err(`no gate ${id}`);
+      const lines = [`${gate.id}: ${gate.title} (${gate.open ? 'open' : 'closed'})`,
+        `held groups: ${gate.groups.join(', ') || 'none'}`, `held nodes: ${gate.nodes.join(', ') || 'none'}`,
+        `prerequisites: ${[...(gate.dependsOnNodes ?? []), ...(gate.dependsOnGates ?? []).map((key) => `gate ${key}`)].join(', ') || 'none'}`,
+        ...(gate.acceptance ?? []).map((item) => `- [${item.done ? 'x' : ' '}] ${item.text}`)];
+      return ok({ text: lines.join('\n'), data: gate });
+    });
+    if (!['add', 'open', 'close'].includes(action)) return usageErr('usage: gate add|show|open|close <ID>');
     return editing(ctx, (s) => editGate(s, action, id, { title: one(f, 'title'), groups: f.group, nodes: f.node }, ctx.now));
   },
-  show: (ctx, [, id]) => reading(ctx, ({ nodes }) => {
-    const n = nodes.get(id);
+  show: (ctx, [, id]) => reading(ctx, ({ nodes, plan }) => {
+    const n = nodes.get(id) ?? (plan.source && [...nodes.values()].find((node) => node.aliases.includes(id)));
+    if (!n && plan.source) {
+      const move = plan.moves.find((item) => item.id === id || item.aliases?.includes(id));
+      if (move) return ok({ text: `${move.id} moved to ${move.ref}`, data: move });
+    }
     if (!n) return err(`no node ${id}`);
     const text = [`${n.id}: ${n.title}`, `status ${n.status}${n.blockedReason ? ` (${n.blockedReason})` : ''}, group ${n.group}, kind ${n.kind}, size ${n.size ?? 'unset'}${n.security ? `, security: ${n.securityReason}` : ''}`,
       `depends on: ${n.depends.join(', ') || 'none'}`, n.aliases.length ? `aliases: ${n.aliases.join(', ')}` : '', n.repos.length ? `repos: ${n.repos.join(', ')}` : '', n.paths.length ? `paths: ${n.paths.join(', ')}` : '',
@@ -165,11 +179,18 @@ const COMMANDS = {
     const saved = commitChanges(Object.entries(files).map(([name, content]) => ({ file: path.join(out, name), content })), ctx.io);
     return saved.ok ? ok({ text: `rendered ${Object.keys(files).join(', ')} to ${out}`, data: { out, files: Object.keys(files) } }) : saved;
   }),
-  'import-md'(ctx, [, file]) {
+  'import-md'(ctx, [, file], flags) {
     if (!file) return usageErr('import-md needs the path of a plan Markdown file');
     const text = attempt(() => fs.readFileSync(file, 'utf8'));
     if (!text.ok) return err(`cannot read ${file}: ${text.error}`);
-    const parsed = parseStagedPlan(text.value);
+    const roadmap = isEcosystemRoadmap(text.value);
+    const aliasFile = one(flags, 'alias-map');
+    if (!roadmap && (aliasFile || one(flags, 'source-ref'))) return usageErr('--source-ref and --alias-map apply to ecosystem roadmap import');
+    const aliasMap = aliasFile ? attempt(() => fs.readFileSync(aliasFile, 'utf8')) : ok(undefined);
+    if (!aliasMap.ok) return err(`cannot read ${aliasFile}: ${aliasMap.error}`);
+    const parsed = roadmap
+      ? parseEcosystemRoadmap(text.value, { sourceRef: one(flags, 'source-ref') ?? path.basename(file), aliasMap: aliasMap.value })
+      : parseStagedPlan(text.value);
     if (!parsed.ok) return parsed;
     const made = attempt(() => fs.mkdirSync(planPaths(ctx.dir).nodes, { recursive: true }));
     if (!made.ok) return made;
@@ -178,17 +199,30 @@ const COMMANDS = {
       const before = exists ? loadPlan(ctx.dir) : ok({ plan: { schema: SCHEMA_VERSION, title: parsed.value.title, groups: [], gates: [], revisions: [], moves: [] }, nodes: new Map() });
       if (!before.ok) return before;
       const after = cloneState(before.value);
+      if (after.plan.source && parsed.value.source) return err('the plan already has a roadmap source; nothing was imported');
+      if (parsed.value.source) after.plan.source = parsed.value.source;
       for (const n of parsed.value.nodes) {
         if (after.nodes.has(n.id)) return err(`node ${n.id} already exists in the plan; nothing was imported`);
         after.nodes.set(n.id, n);
       }
       for (const g of parsed.value.groups) if (!after.plan.groups.some((x) => x.id === g.id)) after.plan.groups.push(g);
+      for (const key of ['gates', 'moves']) {
+        for (const item of parsed.value[key] ?? []) {
+          if (after.plan[key].some((existing) => existing.id === item.id)) return err(`${item.id} already exists in ${key}; nothing was imported`);
+          after.plan[key].push(item);
+        }
+      }
       const check = checkPlan({ plan: after.plan, nodes: [...after.nodes.values()], problems: [] }).filter((x) => x.level === 'error');
       if (check.length) return err(`the imported plan is not valid: ${check[0].message}; nothing was imported`);
       logRevision(after, ctx.now, 'import-md', `imported ${parsed.value.nodes.length} node(s) from ${path.basename(file)}`);
       const saved = saveState(ctx.dir, before.value, after, ctx.io);
       const n = parsed.value.nodes.length;
-      return saved.ok ? ok({ text: `imported ${n} node(s) into ${ctx.dir}`, data: { imported: n, ids: parsed.value.nodes.map((x) => x.id).sort(idCompare) } }) : saved;
+      const summary = parsed.value.source ? {
+        edges: parsed.value.nodes.reduce((total, node) => total + node.depends.length, 0),
+        groups: parsed.value.groups.length, gates: parsed.value.gates.length, moves: parsed.value.moves.length,
+        source: parsed.value.source,
+      } : {};
+      return saved.ok ? ok({ text: `imported ${n} node(s) into ${ctx.dir}`, data: { imported: n, ids: parsed.value.nodes.map((x) => x.id).sort(idCompare), ...summary } }) : saved;
     }, ctx);
   },
 };

@@ -17,7 +17,10 @@ This file holds delegation, context handoff, dispatch and acceptance, and root's
 | [budgets](${CLAUDE_PLUGIN_ROOT}/skills/dispatch/budgets.md) | Budgets and scheduling | Setting allowances, concurrency, scheduling or stop conditions before dispatch |
 | [coordination](${CLAUDE_PLUGIN_ROOT}/skills/dispatch/coordination.md) | Assignment and result contracts; Instruction manifest; Context lifecycle | Writing a brief or instruction manifest, or reusing a worker |
 | [usage](${CLAUDE_PLUGIN_ROOT}/skills/dispatch/usage.md) | Usage accounting; Root timing and token report; Close-time cost review; End-of-week cleanup | Metrics or numeric budgets, the timing and token report, close-time cost review, or a binding weekly window at 95% or more |
-| [local models](${CLAUDE_PLUGIN_ROOT}/skills/dispatch/local-models.md) | Local models | A local model might serve a read-only, low-risk text assignment, or the user asks to set one up |
+
+## Local session routing (Claude lane)
+
+Load [Imperium sessions from Claude Code](${CLAUDE_PLUGIN_ROOT}/skills/dispatch/imperium.md) to start, steer or accept an Imperium session, or when considering a local model.
 
 ## Single-layer delegation
 
@@ -92,8 +95,6 @@ Root's context is the session's coordination memory; spend it on decisions, not 
 
 ### Hand-back intake
 
-- A leaf hands back one [pointer line](${CLAUDE_PLUGIN_ROOT}/templates/subagent-result.md#pointer-hand-back): task ID, status, pass count, result file, and an `open:` excerpt when a verdict is false or null or the leaf is blocked. The pointer is the report. Open the result file only when a decision needs it: a false or null verdict, `blocked`, gaps or processes that bear on acceptance, or a task on the critical path to a merge. In the file, read the block's verdicts and evidence locators first; open its `details` file only when a verdict, gap or acceptance check needs it.
-- Never accept a task whose hand-back starts with `INVALID` or that the inbox rollup shows as INVALID: its claims have no valid result file behind them. Check the rollup line of each task before accepting it; re-dispatch or inspect the artifact instead.
-- For the state of all leaves, run the inbox rollup (host adapter, Report inbox) instead of rereading hand-backs; checkpoints and the context ledger name the inbox rather than copy results.
-- To list a leaf's findings, run `node scripts/inbox.mjs --session <id> --findings <task-id> --pointer "<pointer line>"` (exit 1 when the pointer does not match the file). If no runner is available, read the file's last fenced json block: its findings array, else each verdict with pass false or null; a file with no block lists its `F<n>`, `D<n>` or `R<n>` headings. Accepting a finding stays with root.
+- When the host accepts result pointers, a leaf hands back one [pointer line](${CLAUDE_PLUGIN_ROOT}/templates/subagent-result.md#pointer-hand-back): task ID, status, pass count, result file, and an `open:` excerpt when a verdict is false or null or the leaf is blocked. The pointer is the report. Open the result file only when a decision needs it: a false or null verdict, `blocked`, gaps or processes that bear on acceptance, or a task on the critical path to a merge. In the file, read the block's verdicts and evidence locators first; open its `details` file only when a verdict, gap or acceptance check needs it.
+- When the host accepts inline hand-backs, validate the result against the compact schema before use. Never accept a task marked `INVALID`. For rollup and result controls, use the host entry. Accepting a finding stays with root.
 - Acceptance still checks the artifact itself (step 4 of [dispatch and acceptance](#dispatch-and-acceptance)); a short report never replaces that check.

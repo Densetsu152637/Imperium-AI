@@ -39,11 +39,45 @@ function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+function deadLockOwner(lock) {
+  const token = fs.readFileSync(lock, 'utf8');
+  const owner = /^(\d+)(?:-[a-z0-9]+)?\n?$/.exec(token);
+  if (!owner || Date.now() - fs.statSync(lock).mtimeMs <= LOCK_STALE_MS) return false;
+  const pid = Number(owner[1]);
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    // A holder can release its lock while exiting. After confirming it is gone, ensure the path still names its token.
+    return e.code === 'ESRCH' && fs.readFileSync(lock, 'utf8') === token;
+  }
+}
+
+function reclaimStaleLock(lock) {
+  const recovery = `${lock}.reap`;
+  const stale = attempt(() => deadLockOwner(lock));
+  if (!stale.ok || !stale.value) return false;
+  const guard = attempt(() => fs.openSync(recovery, 'wx'));
+  if (!guard.ok) return false;
+  try {
+    // Recheck under exclusive recovery ownership. A competing writer may have already replaced the stale lock.
+    const removed = attempt(() => {
+      if (!deadLockOwner(lock)) return false;
+      fs.unlinkSync(lock);
+      return true;
+    });
+    return removed.ok && removed.value;
+  } finally {
+    fs.closeSync(guard.value);
+    fs.unlinkSync(recovery);
+  }
+}
+
 /**
  * Run fn (which returns a Result) while holding the plan lock, a file created exclusively in the plan directory.
- * A lock older than 30 s is a dead holder's and is taken over by renaming it aside (one waiter wins, and a live lock
- * grabbed by mistake is put back). The lock holds a unique token and is removed only by the process whose token it holds,
- * when fn ends and on normal process exit; after SIGINT or SIGTERM it stays until it goes stale.
+ * A lock older than 30 s is recovered only after confirming its holder is dead under an exclusive recovery guard.
+ * A live lock holds a unique token and is removed only by its owner when fn ends or on normal process exit.
  * opts.lockWaitMs: how long to wait for a busy lock (default 5 s).
  */
 export function withLock(dir, fn, opts = {}) {
@@ -55,30 +89,11 @@ export function withLock(dir, fn, opts = {}) {
     const start = Date.now();
     for (;;) {
       try {
-        const fd = fs.openSync(lock, 'wx');
-        fs.writeSync(fd, token);
-        fs.closeSync(fd);
+        fs.writeFileSync(lock, token, { flag: 'wx' });
         return;
       } catch (e) {
         if (!['EEXIST', 'EPERM', 'EACCES'].includes(e.code)) throw e;
-        try {
-          if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) {
-            const aside = `${lock}.stale-${token.trim()}`;
-            fs.renameSync(lock, aside);
-            if (Date.now() - fs.statSync(aside).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(aside);
-            else {
-              try {
-                fs.linkSync(aside, lock); // we grabbed a live lock by mistake: put it back
-              } catch {
-                /* a newer lock already exists */
-              }
-              fs.unlinkSync(aside);
-            }
-            continue;
-          }
-        } catch {
-          continue; // released between the open and the stat: try again
-        }
+        if (reclaimStaleLock(lock)) continue;
         if (Date.now() - start >= waitMs) throw new Error(`another writer holds ${lock}; try again, or delete the file if no plan command is running`);
         sleep(15 + Math.floor(Math.random() * 25));
       }
