@@ -106,7 +106,8 @@ impl ChatClient for Script {
             Ok(Completion {
                 text: reply.into(),
                 usage: Some(Usage {
-                    prompt_tokens: 100,
+                    // What a real server reports: the engine sizes the context from it.
+                    prompt_tokens: u64::try_from(text.len() / 4).unwrap_or(0),
                     completion_tokens: 1,
                     cached_tokens: 0,
                     charged: None,
