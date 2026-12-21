@@ -955,7 +955,10 @@ fn claude_lane_is_withheld_from_every_role_and_import_path() {
         assert!(refs.contains(&"sample:mixed.md#shared"), "{role}: {refs:?}");
         assert!(refs.contains(&"skill:test:demo"), "{role}: {refs:?}");
         let host = index.load_as(role, "sample:IMPERIUM.md").unwrap();
-        assert!(host.contains("[Shared guide](skill:test:demo#shared)"), "{host}");
+        assert!(
+            host.contains("[Shared guide](skill:test:demo#shared)"),
+            "{host}"
+        );
         assert!(
             host.contains("[Hidden guide](skill:test:demo#descendant)"),
             "{host}"
@@ -1054,7 +1057,10 @@ fn lane_classification_follows_registered_files_through_project_references() {
             ] {
                 let reference = format!("{prefix}{path}");
                 assert!(
-                    matches!(index.load_as(role, &reference), Err(LoadError::ClaudeOnly(_))),
+                    matches!(
+                        index.load_as(role, &reference),
+                        Err(LoadError::ClaudeOnly(_))
+                    ),
                     "{role}: {reference}"
                 );
             }

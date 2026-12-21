@@ -495,8 +495,9 @@ impl ContextIndex {
         text: &str,
     ) -> Result<String, String> {
         if let Ok(file) = std::fs::canonicalize(path)
-            && let Some((pack, relative)) =
-                self.registered_owner(&file).map_err(|err| err.to_string())?
+            && let Some((pack, relative)) = self
+                .registered_owner(&file)
+                .map_err(|err| err.to_string())?
         {
             return serve_instruction(pack, role, &relative, text);
         }
@@ -641,20 +642,18 @@ impl ContextIndex {
                 .filter(|name| *name != path)
                 .map(|name| root.join(name))
                 .collect();
-            let filter = |imported: &Path, text: &str| {
-                match self
-                    .registered_owner(imported)
-                    .map_err(|err| err.to_string())?
-                {
-                    Some((owner, base)) => serve_instruction(owner, role, &base, text),
-                    None if pack.is_some() && role != ROOT && text::root_file(text) => {
-                        Err("it is for the root agent only".into())
-                    }
-                    None if pack.is_some() && role != ROOT => {
-                        Ok(text::redact(text, text::root_section))
-                    }
-                    None => Ok(text.to_string()),
+            let filter = |imported: &Path, text: &str| match self
+                .registered_owner(imported)
+                .map_err(|err| err.to_string())?
+            {
+                Some((owner, base)) => serve_instruction(owner, role, &base, text),
+                None if pack.is_some() && role != ROOT && text::root_file(text) => {
+                    Err("it is for the root agent only".into())
                 }
+                None if pack.is_some() && role != ROOT => {
+                    Ok(text::redact(text, text::root_section))
+                }
+                None => Ok(text.to_string()),
             };
             let mut allowed = vec![root.clone()];
             if pack.is_none() {
