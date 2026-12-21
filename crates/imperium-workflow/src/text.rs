@@ -16,32 +16,40 @@ pub(crate) struct Link {
 /// Inline `[text](target)` links in `line`. Images and links without a target are skipped.
 pub(crate) fn links(line: &str) -> Vec<Link> {
     let mut found = Vec::new();
-    let mut rest = line;
     let mut lead_start = 0;
     let code = code_spans(line);
-    let mut consumed = 0;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find("](") else { break };
-        let target_part = &after[close + 2..];
-        let Some(end) = target_part.find(')') else {
+    let mut cursor = 0;
+    while let Some(open) = line[cursor..].find('[') {
+        let open = cursor + open;
+        if let Some(span) = code.iter().find(|span| span.contains(&open)) {
+            cursor = span.end;
+            continue;
+        }
+        let label_start = open + 1;
+        let mut closes = line[label_start..].match_indices("](");
+        let Some((close, _)) = closes.find(|&(offset, _)| {
+            let at = label_start + offset;
+            !code.iter().any(|span| span.contains(&at))
+        }) else {
             break;
         };
-        let is_image = open > 0 && rest.as_bytes()[open - 1] == b'!';
-        let absolute_open = consumed + open;
-        let target_start = absolute_open + 1 + close + 2;
-        if !is_image && !code.iter().any(|span| span.contains(&absolute_open)) {
+        let label_end = label_start + close;
+        let target_start = label_end + 2;
+        let Some(end) = line[target_start..].find(')') else {
+            break;
+        };
+        let target_end = target_start + end;
+        let is_image = open > 0 && line.as_bytes()[open - 1] == b'!';
+        if !is_image {
             found.push(Link {
-                lead: line[lead_start..absolute_open].to_string(),
-                text: after[..close].to_string(),
-                target: target_part[..end].trim().to_string(),
-                target_range: target_start..target_start + end,
+                lead: line[lead_start..open].to_string(),
+                text: line[label_start..label_end].to_string(),
+                target: line[target_start..target_end].trim().to_string(),
+                target_range: target_start..target_end,
             });
         }
-        let advance = open + 1 + close + 2 + end + 1;
-        consumed += advance;
-        lead_start = consumed;
-        rest = &rest[advance..];
+        cursor = target_end + 1;
+        lead_start = cursor;
     }
     found
 }
@@ -524,6 +532,17 @@ pub(crate) fn tokens(text: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_keep_code_in_the_lead_and_the_label() {
+        let line = "Use `[label]` then [Guide `](x)`]( ../guide.md ) and ![logo](logo.png).";
+        let found = links(line);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].lead, "Use `[label]` then ");
+        assert_eq!(found[0].text, "Guide `](x)`");
+        assert_eq!(found[0].target, "../guide.md");
+        assert_eq!(&line[found[0].target_range.clone()], " ../guide.md ");
+    }
 
     #[test]
     fn links_keep_the_words_before_them() {
