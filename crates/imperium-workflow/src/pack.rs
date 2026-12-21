@@ -79,6 +79,7 @@ pub struct Pack {
     pub entry: String,
     /// The Imperium host entry, when the pack specifies one or ships the legacy companion.
     pub host_entry: Option<String>,
+    claude_entry: Option<String>,
     /// Files every agent in a role must load.
     pub roles: BTreeMap<String, Vec<String>>,
     /// The files and sections the index offers beyond what each role must load.
@@ -117,6 +118,9 @@ struct Manifest {
 #[derive(Deserialize)]
 struct Hosts {
     imperium: Option<String>,
+    claude: Option<String>,
+    #[serde(rename = "claude-code")]
+    claude_code: Option<String>,
 }
 
 /// Why a folder is not a loadable pack.
@@ -194,16 +198,19 @@ impl Pack {
         let index = tree
             .read(&entry)
             .ok_or_else(|| PackError::NoEntry(root.display().to_string(), entry.clone()))?;
-        let host_entry = match manifest.hosts {
-            Some(hosts) => hosts.imperium,
-            None => tree.is_file("CLAUDE.md").then(|| "CLAUDE.md".into()),
-        }
-        .filter(|host| host != &entry);
+        let (host_entry, claude_entry) = match manifest.hosts {
+            Some(hosts) => (hosts.imperium, hosts.claude_code.or(hosts.claude)),
+            None => (tree.is_file("CLAUDE.md").then(|| "CLAUDE.md".into()), None),
+        };
+        let host_entry = host_entry.filter(|host| host != &entry);
+        let claude_entry =
+            claude_entry.filter(|claude| claude != &entry && host_entry.as_ref() != Some(claude));
         let mut pack = Pack {
             name: manifest.name.unwrap_or(default_name),
             root: root.to_path_buf(),
             entry: entry.clone(),
             host_entry,
+            claude_entry,
             roles: manifest.roles,
             candidates: Vec::new(),
             trusted: false,
@@ -540,6 +547,12 @@ impl Pack {
         }
     }
 
+    pub(crate) fn claude_entry(&self, path: &str) -> bool {
+        self.claude_entry
+            .as_deref()
+            .is_some_and(|entry| path.eq_ignore_ascii_case(entry))
+    }
+
     /// Converts a skill reference into the path of its actual file in the pack.
     pub(crate) fn reference_path(&self, reference: &str) -> Option<String> {
         let Some(rest) = reference.strip_prefix("skill:") else {
@@ -559,6 +572,11 @@ impl Pack {
             return content;
         };
         text::rewrite_links(&content, |target| {
+            if let Some(rooted) = target.strip_prefix(&local) {
+                let resolved = text::resolve_link("", &file, rooted)?;
+                let normalised = self.normalise(&resolved);
+                return normalised.starts_with("skill:").then_some(normalised);
+            }
             let path = target.split_once('#').map_or(target, |(path, _)| path);
             if target.is_empty() || path.contains(':') || path.starts_with('/') {
                 return None;
