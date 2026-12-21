@@ -6,6 +6,9 @@ use std::ops::ControlFlow;
 use super::ratio_events::RatioEvents;
 use super::*;
 
+/// What a profile's report says when its loop stopped at the step cap (`agents.max_steps`).
+const STEP_LIMIT_NOTE: &str = "stopped at the step limit";
+
 impl Agent {
     /// One turn of the session's Ratio harness: the message goes to its `@turn` entry, which
     /// makes the turn's model calls through a [`crate::ratio::RatioHost`] built from this agent's
@@ -15,17 +18,21 @@ impl Agent {
     /// A subagent's harness (`sub`) runs its `@task` entry with the message as the brief when
     /// the package has one (its `@turn` entry otherwise), in a session scope narrowed to the
     /// authority of whoever started it, and can be cancelled while it runs.
+    ///
+    /// The turn's message is built as a native turn's is (RATIO-CTX-GATE): the load manifest,
+    /// recalled memories (`context`) and attached files go before it, and the manifest arms the
+    /// context gate before the harness runs, whether or not its entry appends the turn.
     pub(super) async fn run_ratio_turn(
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
         text: String,
         attachments: Vec<Attachment>,
-        recalled: bool,
+        context: Option<String>,
     ) -> TurnOutcome {
         let shown = self.shown.take().unwrap_or_else(|| text.clone());
         self.note_user_request(&text);
-        let attached = !attachments.is_empty();
+        let rendered = self.render_attachments(&attachments).await;
         self.emit(SessionEvent::TurnStarted {
             text: shown,
             attachments,
@@ -48,11 +55,19 @@ impl Agent {
             )
         });
         if let ControlFlow::Break(outcome) = self
-            .ratio_preflight(harness, sub, &cancel, attached, recalled)
+            .ratio_preflight(harness, sub, &cancel, !rendered.images.is_empty())
             .await
         {
             return outcome;
         }
+        // Before anything of the harness runs: the gate is armed here, not by its entry, against
+        // the conversation the harness is seeded with, and the required context goes in the
+        // message itself.
+        lock(&self.inline_pending).clear();
+        let history: Vec<String> = self.ratio_history().1.into_iter().map(|m| m.text).collect();
+        let serving = super::run::Serving::Inline { history: &history };
+        let parts = self.turn_parts(&text, context, rendered.text, serving);
+        let preamble = self.preamble(parts);
         let model = self.model.clone();
         let index = self
             .messages
@@ -62,24 +77,49 @@ impl Agent {
         // The program's tool calls come back here and run through this agent's own path,
         // between the harness's steps.
         let (calls, mut jobs) = tokio::sync::mpsc::unbounded_channel();
-        let side = self.ratio_side(harness, sub, &text, &model, &cancel, index, calls);
+        let (turn_cancel, forward) = turn_token(&cancel);
+        let watch = Arc::new(RatioLoopWatch::new(
+            self.shared.loop_guard,
+            turn_cancel.clone(),
+        ));
+        let mut side = self.ratio_side(
+            harness,
+            sub,
+            &text,
+            &model,
+            &turn_cancel,
+            index,
+            calls,
+            preamble.clone(),
+        );
+        side.safe_points = Some(Arc::clone(&watch) as Arc<dyn crate::ratio::SafePoints>);
         let (turn, usage) = self
-            .drive_ratio(harness, side, &text, index, &mut jobs)
+            .drive_ratio(harness, side, &text, index, &mut jobs, &watch)
             .await;
+        forward.abort();
+        // A turn the loop guard ended says so, and was not cancelled by anyone.
+        let stopped = watch.stopped();
         let cancelled = cancel.is_cancelled();
-        self.settle_ratio(harness, sub, text, turn, usage, cancelled)
+        self.settle_ratio(
+            harness,
+            sub,
+            preamble.message(text),
+            turn,
+            usage,
+            cancelled,
+            stopped,
+        )
     }
 
     /// The checks before a harness turn runs, each ending it as a failed turn: a cancellation
-    /// that came first, a used-up budget. Notes what the harness is not given
-    /// yet.
+    /// that came first, a used-up budget. Notes what the harness is not given yet: images, which
+    /// its conversations do not carry (their descriptions and every file's text are given).
     async fn ratio_preflight(
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
         cancel: &::ratio::CancelToken,
-        attached: bool,
-        recalled: bool,
+        images: bool,
     ) -> ControlFlow<TurnOutcome> {
         if sub.is_some() && cancel.is_cancelled() {
             self.cancelled = true;
@@ -88,17 +128,10 @@ impl Agent {
                 Usage::default(),
             ));
         }
-        if attached {
+        if images {
             self.emit(SessionEvent::Notice {
-                message: "files attached to the message are not given to a Ratio harness yet; \
-                          it read the message's text"
-                    .into(),
-            });
-        }
-        if recalled {
-            self.emit(SessionEvent::Notice {
-                message: "memories recalled for this message are not given to a Ratio harness \
-                          yet; it read the message's text"
+                message: "images attached to the message are not given to a Ratio harness yet; \
+                          it read the message's text and the other attached files"
                     .into(),
             });
         }
@@ -152,6 +185,7 @@ impl Agent {
         cancel: &::ratio::CancelToken,
         index: usize,
         calls: tokio::sync::mpsc::UnboundedSender<crate::ratio::DispatchJob>,
+        preamble: crate::turn_message::TurnPreamble,
     ) -> crate::ratio::AgentSide {
         let bridge = Arc::new(RatioEvents::new(Arc::clone(&self.shared), self.id.clone()));
         let shared = Arc::clone(&self.shared);
@@ -170,7 +204,13 @@ impl Agent {
                 .collect(),
             model: model.spec.clone(),
             turn_index: i64::try_from(index).unwrap_or(0),
-            max_steps: self.shared.max_steps,
+            // 0 is no cap (`agents.max_steps`), but a harness reads this as a count: Ratio's
+            // `model.loop` refuses 0 and `steps >= max_steps` would stop at once. No cap is the
+            // largest count, which a turn never reaches.
+            max_steps: match self.shared.max_steps {
+                0 => u32::MAX,
+                capped => capped,
+            },
         };
         let task = sub
             .filter(|_| harness.program.has_task())
@@ -218,6 +258,9 @@ impl Agent {
                 Arc::clone(&self.shared),
                 self.workspace.clone(),
             ))),
+            preamble,
+            // Set by the turn, which owns the loop watch.
+            safe_points: None,
         }
     }
 
@@ -244,6 +287,7 @@ impl Agent {
         text: &str,
         index: usize,
         jobs: &mut tokio::sync::mpsc::UnboundedReceiver<crate::ratio::DispatchJob>,
+        watch: &RatioLoopWatch,
     ) -> (crate::ratio::HarnessTurn, Usage) {
         let turn =
             crate::ratio::run_harness_turn(harness, side, text, i64::try_from(index).unwrap_or(0));
@@ -251,28 +295,32 @@ impl Agent {
         loop {
             tokio::select! {
                 done = &mut turn => break done,
-                Some(job) = jobs.recv() => self.serve_dispatch(job).await,
+                Some(job) = jobs.recv() => self.serve_dispatch(job, watch).await,
             }
         }
     }
 
     /// Takes the harness's finished turn into the conversation and ends the turn: its notices,
-    /// the message and the reply (or the failure), and the labels it left on the conversation.
+    /// the message (`message`, as built for a native turn, with its parts' spans) and the reply
+    /// (or the failure), and the labels it left on the conversation.
+    #[allow(clippy::too_many_arguments)]
     fn settle_ratio(
         &mut self,
         harness: &crate::ratio::Harness,
         sub: Option<&SubagentRatio>,
-        text: String,
+        message: (String, crate::breakdown::Spans),
         turn: crate::ratio::HarnessTurn,
         usage: Usage,
         cancelled: bool,
+        stopped: Option<String>,
     ) -> TurnOutcome {
         self.cancelled |= cancelled;
         for message in turn.notices {
             self.emit(SessionEvent::Notice { message });
         }
-        let text = self.defang_incoming(text);
-        self.messages.push(ChatMessage::user(text));
+        let (content, spans) = message;
+        self.spans.insert(self.messages.len(), spans);
+        self.messages.push(ChatMessage::user(content));
         let labelled = !turn.labels.is_empty();
         if labelled {
             self.labelled |= turn.labels.bits();
@@ -295,6 +343,15 @@ impl Agent {
                 // A subagent's report succeeded only when its harness said so (`Report.ok`, or
                 // a `done` reply); the root's turn completed whatever its status.
                 let ok = sub.is_none() || reply.status == "done";
+                // A profile that ran out of steps is unfinished, however it words its report:
+                // it said `step_limit` (Emperor), or it failed saying it "stopped at the step
+                // limit" (Aedile, Quaestor, Apparitor: their `model.loop` or count ended at the
+                // user's `agents.max_steps` and the report has `ok: false`). The parent
+                // continues it; it never reads "failed" and starts the same task over.
+                let unfinished = sub.is_some()
+                    && !cancelled
+                    && (reply.status == "step_limit"
+                        || (!ok && reply.text.to_lowercase().contains(STEP_LIMIT_NOTE)));
                 // A labelled reply stays whole in the conversation (a later turn on a local
                 // model reads it) but leaves the daemon only as its `k_redact` digest: its
                 // deltas were never streamed, and the turn's text is the placeholder.
@@ -303,11 +360,18 @@ impl Agent {
                 } else {
                     crate::ratio::redacted(&harness.keys.redact(), &reply.text)
                 };
-                self.outcome(text, ok, usage)
+                TurnOutcome {
+                    unfinished,
+                    ..self.outcome(text, ok, usage)
+                }
             }
             Err((kind, message)) => {
                 if labelled {
                     self.emit_labelled();
+                }
+                if let Some(message) = stopped {
+                    // Ended by the loop guard, as the native loop ends a looping turn.
+                    return self.fail_unfinished(message, usage);
                 }
                 let message = if cancelled {
                     format!("Cancelled while the harness {} ran.", harness.program.name)

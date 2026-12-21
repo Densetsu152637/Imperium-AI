@@ -17,4 +17,9 @@ pack?: string,
  * (`imperium runtime install --rollback`). Without it, a release older than the
  * machine-wide build in use is installed for this user only.
  */
-rollback?: boolean, };
+rollback?: boolean, 
+/**
+ * The user chose `release` by tag (`imperium runtime install --tag`): exactly that build
+ * is read and installed, whether or not it is the latest or the pinned one.
+ */
+exact?: boolean, };

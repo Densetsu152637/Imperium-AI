@@ -70,10 +70,11 @@ import {
   isPttRelease,
   microphoneError,
   pttStep,
+  transcribeError,
   type PttEvent,
   type PttState,
 } from "../sessions/voice";
-import { canSend as canSendComposer, restoreAfterFailure, shouldClearDraft } from "./composerSend";
+import { canSend as canSendComposer, restoreAfterFailure, sendKeyLabel, shouldClearDraft } from "./composerSend";
 import { sequence } from "../shared/cell.ts";
 
 /** The most a browser uploads in one `session.attach` (the daemon connection takes about 16 MiB per message). */
@@ -370,7 +371,7 @@ export function Composer({
       });
       dispatch({ type: "done" });
     } catch (error) {
-      dispatch({ type: "failed", message: message(error) });
+      dispatch({ type: "failed", message: transcribeError(error) });
     }
     // `dispatch` (declared below) reads only refs, so this need not change with it.
   }, [client]);
@@ -684,7 +685,7 @@ export function Composer({
           type="submit"
           icon={busy ? ListPlus : ArrowUp}
           label={busy ? "Queue" : "Send"}
-          tooltip={offline ? "Not connected to imperium-core" : busy ? "Queue for after this turn (Enter)" : "Send (Enter)"}
+          tooltip={offline ? "Imperium Core is not connected" : `${busy ? "Queue for after this turn" : "Send"} (${sendKeyLabel(settings.sendKey)})`}
           variant="primary"
           className="send"
           disabled={!ready || offline}

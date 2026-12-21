@@ -59,7 +59,9 @@ button:active:not(:disabled) {
   background: var(--surface-active);
 }
 
-button:disabled {
+/* aria-disabled: off but still focusable, so its reason can be read (the narrow window's Edit layout). */
+button:disabled,
+button[aria-disabled="true"] {
   opacity: var(--opacity-disabled);
   cursor: default;
 }
@@ -132,7 +134,7 @@ textarea:focus-visible {
 input[type="checkbox"],
 input[type="radio"],
 input[type="range"] {
-  accent-color: var(--accent);
+  accent-color: var(--accent-strong);
 }
 
 /* A slider's track is 16 px; its row is the target, so it is as tall as the smallest control. */

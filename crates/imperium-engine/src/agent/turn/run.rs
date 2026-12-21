@@ -27,6 +27,30 @@ pub(super) struct TurnRun {
     pub(super) guard: crate::loop_guard::LoopGuard,
 }
 
+/// How a turn's required context reaches its conversation (RATIO-CTX-GATE).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Serving<'a> {
+    /// The model loads it with `context_load`. What this agent loaded in an earlier turn is
+    /// still in its conversation: the native loop keeps tool results, and a compaction keeps
+    /// loaded context.
+    OnRequest,
+    /// Placed in the turn's message (a Ratio turn). A harness's main conversation is seeded
+    /// each turn from the user messages and replies only (`history`, their texts), so an earlier
+    /// `context_load` result is not in it; and a harness frame may be unable to call
+    /// `context_load` at all (Apparitor's `Tools:` line, a frame narrower than the session), so
+    /// asking for it would leave the gate closed for good.
+    Inline { history: &'a [String] },
+}
+
+/// The message part that carries required references served inline.
+fn inline_text(blocks: &[String]) -> String {
+    format!(
+        "The required references above are loaded here (or earlier in this conversation); do not \
+         call context_load for them.\n{}",
+        blocks.concat()
+    )
+}
+
 /// What a model call's answer led to, once recorded.
 struct Recorded {
     /// The answer's tool calls, whatever the agent does with them.
@@ -60,13 +84,11 @@ impl Agent {
         // A budget stop belongs to the turn it ended.
         self.budget_stopped = false;
         self.turn_cost = TurnCost::default();
-        let (text, attachments) = match self
-            .choose_driver(text, attachments, context.is_some())
-            .await
-        {
-            ControlFlow::Break(outcome) => return outcome,
-            ControlFlow::Continue(kept) => kept,
-        };
+        let (text, attachments, context) =
+            match self.choose_driver(text, attachments, context).await {
+                ControlFlow::Break(outcome) => return outcome,
+                ControlFlow::Continue(kept) => kept,
+            };
         self.start_native_turn(text, attachments, context).await;
         let mut run = self.begin_run();
         // 0 is no cap: the turn runs until the model ends it, a budget stops it, or the loop
@@ -78,10 +100,20 @@ impl Agent {
                 return outcome;
             }
         }
-        self.fail_turn(
+        self.fail_unfinished(
             format!("stopped after {max_steps} model calls (agents.max_steps)"),
             run.total,
         )
+    }
+
+    /// [`fail_turn`](Self::fail_turn) for a turn that stopped before its task was done with its
+    /// conversation intact (a step cap, the loop guard): the outcome says it is unfinished, so
+    /// the agent is continued rather than replaced.
+    pub(super) fn fail_unfinished(&self, message: String, usage: Usage) -> TurnOutcome {
+        TurnOutcome {
+            unfinished: true,
+            ..self.fail_turn(message, usage)
+        }
     }
 
     /// Ends the turn as failed: says so, and returns the outcome with `usage`.
@@ -102,8 +134,8 @@ impl Agent {
         &mut self,
         text: String,
         attachments: Vec<Attachment>,
-        recalled: bool,
-    ) -> ControlFlow<TurnOutcome, (String, Vec<Attachment>)> {
+        context: Option<String>,
+    ) -> ControlFlow<TurnOutcome, (String, Vec<Attachment>, Option<String>)> {
         // A message queued from a labelled conversation labels this agent.
         self.labelled |= self.shared.labels_of(&self.id);
         if self.labelled != 0 && !self.model.local {
@@ -121,17 +153,17 @@ impl Agent {
             && let Some(harness) = ratio_harness
         {
             return ControlFlow::Break(
-                self.run_ratio_turn(&harness, None, text, attachments, recalled)
+                self.run_ratio_turn(&harness, None, text, attachments, context)
                     .await,
             );
         }
         if let Some(sub) = self.ratio.clone() {
             return ControlFlow::Break(
-                self.run_ratio_turn(&sub.harness, Some(&sub), text, attachments, recalled)
+                self.run_ratio_turn(&sub.harness, Some(&sub), text, attachments, context)
                     .await,
             );
         }
-        ControlFlow::Continue((text, attachments))
+        ControlFlow::Continue((text, attachments, context))
     }
 
     /// Opens a native turn: the message, with what goes before it (the harness's aids, the
@@ -158,15 +190,8 @@ impl Agent {
             attachments,
         });
         let (mut parts, user_text) = self.harness_aids(&text).await;
-        parts.extend(self.manifest_part(&text));
-        // What is inlined from outside (recalled memories, attached files) and the user's text
-        // may not pose as a scope's summary, stub or index.
-        parts.extend(context.map(|memories| (Category::Memories, self.defang_incoming(memories))));
-        if !rendered.text.is_empty() {
-            parts.push((Category::Attachments, self.defang_incoming(rendered.text)));
-        }
-        parts.push((Category::User, self.defang_incoming(user_text)));
-        let (content, spans) = join_parts(parts);
+        parts.extend(self.turn_parts(&text, context, rendered.text, Serving::OnRequest));
+        let (content, spans) = self.preamble(parts).message(user_text);
         self.spans.insert(self.messages.len(), spans);
         self.messages.push(ChatMessage::User {
             content,
@@ -226,21 +251,59 @@ impl Agent {
         (parts, user_text)
     }
 
-    /// The load manifest for the message, when the session has a context index and the
-    /// manifest names anything. Notes what it requires as unloaded.
-    fn manifest_part(&self, text: &str) -> Option<(Category, String)> {
-        if self.single_call {
-            return None;
+    /// The parts every turn's message carries before its text, whoever drives the turn (the
+    /// native loop or a Ratio harness, RATIO-CTX-GATE): the load manifest, which arms the context
+    /// gate ([`Self::manifest_part`]), then recalled memories and attached files' text. What is
+    /// inlined from outside may not pose as a scope's summary, stub or index.
+    pub(super) fn turn_parts(
+        &self,
+        text: &str,
+        context: Option<String>,
+        attached: String,
+        serving: Serving<'_>,
+    ) -> Vec<(Category, String)> {
+        let mut parts = self.manifest_part(text, serving);
+        parts.extend(context.map(|memories| (Category::Memories, self.defang_incoming(memories))));
+        if !attached.is_empty() {
+            parts.push((Category::Attachments, self.defang_incoming(attached)));
         }
-        let index = self.shared.context.as_ref()?;
+        parts
+    }
+
+    /// `parts` as the preamble of a turn's message, whose text is defanged as
+    /// [`Self::defang_incoming`] does.
+    pub(super) fn preamble(
+        &self,
+        parts: Vec<(Category, String)>,
+    ) -> crate::turn_message::TurnPreamble {
+        crate::turn_message::TurnPreamble {
+            parts,
+            defang: self.scopes.enabled(),
+        }
+    }
+
+    /// The load manifest for the message, when the session has a context index and the
+    /// manifest names anything, and with [`Serving::Inline`] the required references' text the
+    /// conversation does not hold yet. Notes what it requires and has not loaded yet as unloaded.
+    fn manifest_part(&self, text: &str, serving: Serving<'_>) -> Vec<(Category, String)> {
+        let Some(index) = self.shared.context.as_ref().filter(|_| !self.single_call) else {
+            return Vec::new();
+        };
         let mut manifest = index.resolve(&self.role, text);
         self.fit_manifest(&mut manifest);
         if manifest.is_empty() {
-            return None;
+            return Vec::new();
         }
-        *lock(&self.unloaded) = manifest.required().map(str::to_string).collect();
+        let mut parts = vec![(Category::Manifest, manifest.render())];
+        if let Serving::Inline { history } = serving {
+            let blocks = self.serve_inline(manifest.required(), history);
+            if !blocks.is_empty() {
+                parts.push((Category::Manifest, inline_text(&blocks)));
+            }
+        }
+        self.arm_gate(manifest.required());
         self.emit(manifest_event(&manifest));
-        Some((Category::Manifest, manifest.render()))
+        parts
     }
 
     /// The state a turn's steps share, set up as the turn's first model call is about to be

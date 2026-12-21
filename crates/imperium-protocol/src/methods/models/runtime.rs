@@ -212,6 +212,12 @@ pub struct RuntimeUpdateParams {
     /// an empty value is refused.
     #[serde(default)]
     pub release: String,
+    /// The user chose `release` by tag (`imperium runtime update --tag`) rather than being
+    /// offered the latest: exactly that build is read and installed, whether or not it is the
+    /// latest, and it need not be newer than the build in use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub exact: bool,
 }
 
 /// How the `llama-server` in use can be brought up to date.
@@ -308,6 +314,11 @@ pub struct RuntimeInstallParams {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub rollback: bool,
+    /// The user chose `release` by tag (`imperium runtime install --tag`): exactly that build
+    /// is read and installed, whether or not it is the latest or the pinned one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub exact: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

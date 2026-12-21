@@ -232,7 +232,7 @@ export const J15: Journey = {
     await expect(header.getByText("imperium-core 0.0.0-fake")).toBeVisible();
 
     daemon.drop();
-    const banner = page.getByRole("status").filter({ hasText: "imperium-core is not connected." });
+    const banner = page.getByRole("status").filter({ hasText: "Imperium Core is not connected." });
     await expect(banner).toBeVisible();
     await expect(banner).toContainText("Showing what was last known.");
     await expect(header.getByText("Disconnected")).toBeVisible();

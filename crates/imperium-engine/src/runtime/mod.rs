@@ -337,12 +337,26 @@ impl ModelRuntime {
 /// The window to plan with when no model says: the least a model is assumed to read.
 pub(crate) const DEFAULT_WINDOW_TOKENS: u64 = 32_768;
 
-/// The window to plan with: a hosted model's table value; a local model's planned value; the
-/// default when neither is known.
+/// The window to plan with: a hosted model's table value, else what its server reported; a
+/// local model's [`local_first_window`]; the default when nothing is known.
 pub(crate) fn effective_window(table: Option<u64>, local: bool, reported: Option<u64>) -> u64 {
-    match table {
-        Some(window) if !local => window,
-        _ => reported.or(table).unwrap_or(DEFAULT_WINDOW_TOKENS),
+    let known = if local {
+        local_first_window(table, reported)
+    } else {
+        table.or(reported)
+    };
+    known.unwrap_or(DEFAULT_WINDOW_TOKENS)
+}
+
+/// The one window rule for a local model: the one it is served or planned with (`planned`), or
+/// the table's `table` when that is smaller (the user's own limit). A table value larger than
+/// what the server holds is not believed: compaction and guarding would plan past the real
+/// limit. Compaction (an agent's known window) and input and result guarding
+/// ([`Runtime::window`]) both use it.
+pub(crate) fn local_first_window(table: Option<u64>, planned: Option<u64>) -> Option<u64> {
+    match (table, planned) {
+        (Some(table), Some(planned)) => Some(table.min(planned)),
+        (table, planned) => planned.or(table),
     }
 }
 

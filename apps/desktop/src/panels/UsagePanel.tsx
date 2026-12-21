@@ -62,7 +62,7 @@ export function UsagePanel({ client }: { client: DaemonClient | null }) {
     };
   }, [client, scope]);
 
-  if (!client) return <EmptyState className="compact" title="Not connected" body="Usage appears once imperium-core is connected." />;
+  if (!client) return <EmptyState className="compact" title="Not connected" body="Usage appears once Imperium Core is connected." />;
   if (!report) return error ? <Notice tone="danger">{error}</Notice> : <LoadingState label="Reading usage…" />;
   const statuses = budgets?.status ?? [];
   const picked = statuses.find((status) => status.budget.id === scope) ?? null;
@@ -78,7 +78,7 @@ export function UsagePanel({ client }: { client: DaemonClient | null }) {
           <Gauge aria-hidden={true} /> Budgets
         </h3>
         {statuses.length === 0 ? (
-          <EmptyState className="compact" title="No budgets" body="Add them in Settings → Budgets." />
+          <p className="muted usage-empty">No budgets yet. Add them in Settings → Budgets.</p>
         ) : (
           <ul className="budget-list">
             {statuses.map((status) => (

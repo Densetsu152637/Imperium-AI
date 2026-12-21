@@ -106,17 +106,22 @@ prefer_user_build = false
 idle_unload_s = 900
 # Most tokens one agent may use on a local model: "auto" (what the model was trained for, capped
 # to what fits in free memory beside its weights) or a number of tokens (per-model override:
-# [runtime.llamacpp.models."<id>"]). The KV pool starts small and grows on demand up to it.
+# [runtime.llamacpp.models."<id>"]). The KV pool starts at its ceiling (see initial_pool).
 context = "auto"
-# Deprecated: with a fixed context, the starting KV pool is context x parallel (at most 16384).
+# Deprecated: with a fixed context and a numeric initial_pool, the starting KV pool is
+# context x parallel (at most initial_pool).
 # Slots (calls decoded at once; also written max_slots) are set by `slots` (default: the larger
 # of 16 and parallel). They share one KV pool and reserve none of their own; no number of sessions is
 # capped.
 parallel = 2
 # slots = 16
-# Fixes the tokens of KV cache all slots of a model share, so it never grows (default: start at
-# 16384 and grow on demand).
+# Fixes the tokens of KV cache all slots of a model share, so it never grows (default: see
+# initial_pool).
 # pool_tokens = 65536
+# The KV pool a model starts with when pool_tokens does not fix it: "auto" (the context ceiling,
+# the most one agent may use, so no agent's call restarts the model to grow it) or a number of
+# tokens to start at and grow from on demand, by restarting the model between calls.
+initial_pool = "auto"
 # KV cache type of keys and values: f32, f16, bf16, q8_0, q4_0, q4_1, iq4_nl, q5_0, or q5_1.
 cache_type = "f16"
 # Flash attention: auto, on, or off.

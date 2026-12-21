@@ -100,7 +100,7 @@
 .files-tree-row[aria-selected="true"] {
   font-weight: var(--fw-medium);
   background: var(--accent-soft);
-  box-shadow: inset calc(2 * var(--px)) 0 0 var(--accent);
+  box-shadow: inset calc(2 * var(--px)) 0 0 var(--accent-strong);
 }
 
 .files-tree-row[aria-selected="true"]:hover {

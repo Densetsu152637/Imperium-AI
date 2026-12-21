@@ -57,8 +57,8 @@ pub use limits::{
 pub use local_models::{
     CACHE_TYPES, CPU_LANE_MAX_WAIT_S, CPU_LANE_SLOTS, ContextLimit, CpuMoeLayers, DEFAULT_SLOTS,
     DraftLaunch, INITIAL_POOL_TOKENS, LaneRow, LocalModelSettings, MAX_ALIAS_CHARS, MAX_CARD_CHARS,
-    MAX_SLOTS, ModelLaunch, NO_CONTEXT_LIMIT, TableOverride, check_alias, check_card, check_launch,
-    check_local_model,
+    MAX_SLOTS, ModelLaunch, MoeContextPolicy, NO_CONTEXT_LIMIT, TableOverride, check_alias,
+    check_card, check_launch, check_local_model,
 };
 pub use marketplaces::{
     remove_marketplace, save_marketplace, set_marketplace_enabled, valid_marketplace_name,

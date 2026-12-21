@@ -1203,6 +1203,8 @@ impl DaemonState {
                     .map(|eval| eval.run.tool_edits())
                     .unwrap_or_default(),
                 tool_watch: eval.as_ref().map(|eval| eval.run.tool_watch()),
+                // An evaluation answers every permission request with a deny (nobody is there).
+                headless: eval.is_some(),
                 ratio_harness,
                 // Escalation, bound only by the user's own config (nothing by default); an
                 // evaluation run is unbound.
@@ -1303,6 +1305,7 @@ impl DaemonState {
                 titles::watch(&me, id.clone(), session.subscribe());
             }
             crate::resources::watch_session(&me, id.clone(), session.subscribe());
+            me.watch_release(id.clone(), session.subscribe());
             crate::budgets::watch_session(
                 &me,
                 id.clone(),
@@ -1347,6 +1350,18 @@ impl DaemonState {
         model: Option<&str>,
         options: SessionOptions,
     ) -> Result<(Arc<Session>, broadcast::Receiver<AgentEvent>), CreateError> {
+        // For a temporary environment the lookup and the session's registration are one step
+        // against its sweep ([`Self::sweep_temporary_environment`]). The hold covers only this
+        // synchronous start, never a wait on a model.
+        let _temporary_guard = self
+            .environments
+            .get(environment_id)
+            .is_some_and(|env| env.temporary)
+            .then(|| {
+                self.temporary_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+            });
         let env = self
             .environments
             .get(environment_id)
@@ -1475,6 +1490,12 @@ impl DaemonState {
             let layout = self.worktree_layout_for(Some(&env.id), &id);
             let (used, made) = crate::worktrees::create(&folders, branch.trim(), &layout)
                 .map_err(CreateError::Worktree)?;
+            if options.worktree_required && made.is_empty() {
+                return Err(CreateError::Worktree(format!(
+                    "a worktree was asked for but no folder of the environment is in a git repository ({}), so there is nothing to make one of",
+                    folders.join(", ")
+                )));
+            }
             folders = used;
             options.worktrees = made;
             options.id = Some(id);

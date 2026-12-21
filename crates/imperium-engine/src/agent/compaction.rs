@@ -50,7 +50,7 @@ impl Agent {
         let Some(window) = self.known_window(&self.model) else {
             return;
         };
-        let trigger = compact::trigger_tokens(window, at);
+        let trigger = compact::trigger_tokens(window, at, self.reply_headroom());
         let tokens = self.context_tokens(tools);
         if tokens < trigger {
             return;

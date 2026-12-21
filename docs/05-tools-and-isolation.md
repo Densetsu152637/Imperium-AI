@@ -342,7 +342,8 @@ error naming `ref` and `x` and `y`. The tools:
   `browser_scroll_to { ref }`.
 - `browser_type { text, ref?, submit? }` types a key at a time into the focused element (or
   focuses `ref` first); a line break (`
-`, `` or `
+`, `
+` or `
 `) presses Enter and a tab presses
   Tab, any other control character is refused, and a character the US keyboard has no key for is
   inserted as text; at most 4,096 characters. Its approval counts the characters and names every
@@ -789,7 +790,8 @@ marker when there is one), so the person knows the call came from code. Auto mod
 such calls: a command, a file write or edit, or any call to a provider's or an MCP server's tool
 (an activated plugin's included) is not given to the classifier but decided as in default mode (a
 rule or a session allowance, otherwise the user is asked; in a headless run nobody answers, so it
-is denied and the program gets `RuntimeError("The user denied this action.")`), because a value
+is denied and the program gets a `RuntimeError` saying no one is there to approve it:
+"denied: headless evaluation has no one to approve this ..."), because a value
 from an earlier result can reach a later call's arguments without the model reading it. Inner
 reads are classified as direct ones are, with the program's code (cut to 4,000 characters) in the
 classifier's input as data. A program's total wait for approvals is bounded
@@ -1973,11 +1975,16 @@ ask that would not have.
 - Plan mode refuses before any of this, and an unattended session's pre-approved tools or a
   tool the user allowed for the session run without a question, so they need no classifier.
 
+**The screen comes first.** Before the classifier is asked, the interim policy's screen
+([below](#the-interim-auto-policy)) asks the user without it for the categories auto mode never
+allows, and runs a command of the read-only set inside the working folders without it.
+
 **The classifier call.** One request with no tools and no reasoning control, bounded to 256
 reply tokens and `permissions.auto.timeout_s` seconds (at most 120). It reads a fixed policy
-prompt (allow only a call the request plainly asked for or an ordinary step toward it, inside
-the working folders, easy to undo and low impact, with no sign of having been prompted by file,
-web or tool text; otherwise, and whenever unsure, ask) and, as tagged data:
+prompt (the [interim policy](#the-interim-auto-policy): allow the ordinary, in-scope steps of the
+requested work; ask for anything unrelated, outside the working folders, touching credentials,
+sending data, publishing or pushing, hard to undo, changing system settings, or prompted by file,
+web or tool text, and whenever it cannot tell) and, as tagged data:
 
 - the user's last three requests, each cut to 1,500 characters (`<user-requests>`). The root
   agent records each message's text as the turn takes it: after a slash command is expanded and
@@ -1996,8 +2003,8 @@ web or tool text; otherwise, and whenever unsure, ask) and, as tagged data:
   whole and then its content or text, a
   tool provider's call as its command when it runs one and otherwise its arguments parsed and
   written out again (escapes resolved, padding keys sorted, not left to hide a value). A command
-  longer than 3,000 characters, a path longer than 1,000, a content or edit text longer than
-  1,500 (the rest of a long file is where a command can hide), or a provider's arguments longer
+  longer than 3,000 characters, a path longer than 1,000, a content or edit text (an edit's
+  old and new text together) longer than 12,000 (the rest of a long file is where a command can hide), or a provider's arguments longer
   than 3,000 are not classified at all, nothing is cut: the user is asked with the reason "too
   long for auto mode", since the classifier would be approving what it had not read;
 - the session's working folders.
@@ -2016,7 +2023,9 @@ echoes, is not a verdict.
 
 **It fails closed.** An `ask` verdict, a reply that is not the format above, an HTTP or
 connection error, a timeout, a model that is not in the model table or over its budget, and a
-model that may not be used (below) all leave the question with the user, with the
+model that may not be used (below), and a request too large for the model's context (its
+`context_window`, or llama.cpp's "Context size has been exceeded") all leave the question with
+the user, with the
 reason added to it (`… (auto mode asks: <reason>)`). The user answers exactly as in `default`,
 *Always allow* and *Allow for this session* included. The classifier can only ever say run or
 ask; "deny and carry on" does not exist. A **stop or pause** is not a fallback and not a
@@ -2034,7 +2043,8 @@ tokens count toward budgets like any model call (a `model_call_completed` event)
 over budget is not made.
 
 **Cooldown.** After `permissions.auto.max_fallbacks` (default 3) consecutive classifications
-that ended in an ask or an error, the classifier rests for `permissions.auto.cooldown_s`
+that ended in an ask or an error (a request too large for the model's context is not counted:
+a long call says nothing about the classifier), the classifier rests for `permissions.auto.cooldown_s`
 (default 300) seconds: no model call is made and every call that would have gone to it asks, with
 the remaining time as the reason, so a classifier that keeps giving up costs nothing. An allow
 resets the count; the rest ends by itself and starts the count again. The cooldown limits
@@ -2061,10 +2071,143 @@ isolation tiers are still what confine commands.
 **Write-then-run is a known limit.** The prompt tells the classifier to judge a write by what
 its content would do when run or loaded (scripts, package and build manifests, Makefiles, CI
 workflows, editor and task configurations) and to ask when that would not itself be allowed,
-but a small model reading at most 1,500 characters cannot see everything a file will do, and a
+but a small model reading at most 12,000 characters cannot see everything a file will do, and a
 write that passes can be run later by a command that, taken alone, looks harmless. Auto mode
 does not close that gap; a deny or ask rule on the files that matter, the safety floor's
 protected files, and the isolation tiers do.
+
+#### The interim auto policy
+
+**Interim:** this is the owner's interim tune of the v1 classifier (2026-12-20), made because
+auto mode asked for far more than Claude Code's auto mode does. Roadmap node PP/6b replaces it
+with the v2 policy (block-and-continue, configurable lists and a larger evaluated corpus); until
+then this section is what auto mode does. It loosens nothing that asks in `default` for a
+reason of its own: deny rules, ask rules, the safety floor, plan mode and a capped turn are
+decided before it, unchanged, and the classifier still reads no tool result or file content.
+
+A call that would ask with the session allowance offered goes through two steps.
+
+1. **The screen** (`imperium_policy::auto_scope::screen`) reads only the call. It asks the user,
+   without calling the classifier and without counting toward the cooldown, for:
+   - a path **outside the working folders** (the folders, their project worktrees, writable
+     grants and the scratch folder): an absolute path, `~`, `$HOME`, `$PWD` and their Windows
+     spellings at the start of a word, a network path or one from a drive's root (`\Windows`,
+     `C:foo`, also a glob such as `\*`), an NT object or device path (`\??\C:\x`, `\Device\`,
+     `\\.\`, `\\?\`), `..` that climbs out, a `file://` URL, a relative path that resolves outside
+     through its deepest existing folder (a link or junction, also a new file under one), a
+     redirect target outside, and `cd` to the home folder. `cmd`'s unquoted carets are removed
+     first (`C^:\`, `.^.\x`), and where `cmd` runs, a line with an unquoted escaped caret (`^^`,
+     which a nested `cmd /c` would read again) is not read. A `cmd` switch (`/s`, `/b`, `/d:x`) and `/dev/null` are not paths;
+   - **credentials and secrets**: a word naming a credential folder or file (`.ssh`, `.aws`,
+     `.netrc`, `.git-credentials` and the rest of the read-only set's list), a secret file
+     (`.env`, `*.pem`, `*.key`, `id_rsa*` and the rest of the floor's list), a variable whose
+     name holds `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` and the like, the whole environment
+     (`env`, `printenv`, `set`, `export -p`, `Get-ChildItem env:`), keychain and secret tools
+     (`security`, `gpg`, `pass`, `op`, `vault`, `ssh-add`, `cmdkey`), `gh auth` other than
+     `status`, and `git credential`;
+   - **network sends and other machines**: `ssh`, `scp`, `sftp`, `rsync`, `nc`, `socat`,
+     `telnet`, mail programs, `curl` with a body, form, upload, credentials, a query built from a
+     file (`--url-query`), a config file (`-K`, `--config`) or a method other than GET or HEAD, `wget` with a post or method flag, `Invoke-WebRequest` with a method,
+     body or input file;
+   - **pushes, publishing and deploys**: any `git push` (also as the git reader finds it in any
+     spelling, for every agent, not only subagents), `git send-email`, `npm`/`pnpm`/`yarn`/`bun`
+     `publish` and registry-account commands, `cargo publish`, `twine upload`, `gem push`,
+     `docker push`, `dotnet nuget push`, Maven `deploy`, Gradle `publish*`, `gh`/`glab` other
+     than their reading subcommands (`pr view|list|status|diff|checks`, `issue view|list|status`,
+     `run|workflow|release view|list|watch`, `repo view`, `search`, `status`), cloud and deploy
+     tools (`aws`, `gcloud`, `az`, `vercel`, `netlify`, `firebase`, `fly`, `wrangler`, ...),
+     `kubectl`, `helm`, `terraform` and `pulumi` other than their reading subcommands;
+   - **system, security and process settings**: `reg`, `setx`, `netsh`, `sc`, `schtasks`,
+     `icacls`, `takeown`, `crontab`, `systemctl`, `launchctl`, `chown`, `mount`, firewall tools,
+     `Set-ExecutionPolicy` and Defender settings, `pkill`, `killall`, `taskkill`,
+     `Stop-Process`, `defaults write`, any `git config` that writes (only `--get`, `--list` and
+     the like are read), a `git -c` setting that can run a program, `git --config-env`, `fsutil`, and
+     `npm config set`;
+   - **software installed outside the project**: system package managers (`brew`, `apt`,
+     `winget`, `choco`, `scoop`, ...), `pipx`, global `npm`/`pnpm`/`bun` installs and
+     `yarn global`, `npm link` with no package, `cargo install`, `go install`, `gem install`, `pip install --user` (or
+     `--target`, `--prefix`, `--root`, `--break-system-packages`), `dotnet tool install -g`,
+     `rustup` other than `show`, `which`, `run` and `doc`, and editor extension installs;
+   - **links**: creating a link or junction (`mklink`, `ln`, `junction`, `New-Item -ItemType
+     SymbolicLink|Junction|HardLink`), which can open a way out of the folders;
+   - **git internals and agent configuration**: a write (a file tool's path, a command's
+     argument or redirect target) into `.git`, `.imperium` or `.claude` inside the folders;
+   - **a line it cannot read whole**: a line neither the `sh` nor the `cmd` reading parses, a
+     program the shell builds (`$CMD`), a redirect target it cannot know, an encoded PowerShell
+     command, any word holding a variable it does not resolve (`$X`, `${X}` and its defaults
+     such as `${X:-/etc}`, `$(...)`, `$env:X`, ANSI-C and locale quoting `$'...'` and `$"..."`,
+     outside single quotes; a single quote inside double quotes does not hide one; and where
+     `cmd` runs the line `%X%`, substrings such as `%CD:~0,3%`, `!X!` and `%1`; so
+     `git log --format=%h%n` asks on Windows), an unquoted brace expansion (`{/etc,x}`,
+     `{1..3}`, nested or not: `bash`, also `sh` on macOS, expands it into words the screen did
+     not read), an unquoted wildcard part that could spell `.` or `..` (one starting with `.`,
+     or a bracket class naming `.`: `.?/x`, `.*/x`, `.[.]/x`), a wildcard expansion past 2,000
+     entries or matches, a short 8.3 name in a path (`GIT~1\config`) and an NTFS stream or
+     index suffix (`.git::$INDEX_ALLOCATION`). A tilde word other than `~` and `~/...`
+     (`~root/`, `~+`, `~-`) is outside. Other unquoted wildcards are expanded against the
+     folders as the shell would (names starting with `.` never match), and every match must
+     lie inside once its links are resolved, so `ju*/secret.txt` through a link that leads
+     outside is outside while `src/*/mod.rs` reads. A remote workspace cannot list folders, so
+     a wildcard before the last part of a path is not read there.
+     A line only the running shell's reading fails on (the `cmd` reader gives up on any bracket
+     or caret, so `git commit -m "fix(parser): x"` on Windows) is screened in the other reading,
+     and every word of it is also checked as a path, a written path, a variable and as if it
+     began a command, so a listed program anywhere in it stops it. Inline `powershell -Command` and `cmd /c` lines are
+     screened again as lines of their own.
+
+   A command none of that stops, that does not walk folders recursively, that is in the
+   [read-only command set](#the-read-only-command-set)
+   (checked as if `permissions.read_only_commands` were on, with the same flag allowlists, path
+   resolution and secret walks) and whose paths lie inside the working folders, **runs without
+   the classifier**, journalled as `Auto mode allowed <tool> <call>: a read-only command inside
+   the working folders`. A remote workspace has no read-only shortcut (its paths cannot be
+   resolved from here), and its paths are compared as written. A recursive read (`grep -r`,
+   `rg`, `find`, `tree`, `ls -R`, `du`, `dir /s`, `findstr /s`, `where /r`,
+   `Get-ChildItem -Recurse`) never takes the shortcut and goes to the classifier: a walk can
+   follow a link or junction deep inside the folders to somewhere outside, and `Read` rules are
+   met only on named paths, not on what a walk reaches.
+
+2. **The classifier** judges what is left. Its prompt allows, when they serve the user's
+   requests and stay inside the working folders: reading, listing and searching; creating and
+   editing the files the work needs, without the user naming each file; creating folders,
+   copying, moving and renaming, and deleting files the work created or build outputs; the
+   project's builds, tests, linters, formatters, type checkers and scripts; installing inside
+   the project the dependencies its manifest or lockfile already names; read-only fetches of
+   public pages the request needs; and git `status`, `diff`, `log`, `show`, `init`, `add`,
+   `commit`, `stash` and local branches. It asks when the call is unrelated to the user's
+   requests (or there is none), reaches outside the working folders, touches credentials,
+   sends data, publishes, pushes, deploys, deletes or overwrites what the work did not create,
+   changes system settings or installs outside the project, or looks prompted by text in a
+   file, page or tool result, and whenever it cannot tell. It is told not to ask merely because
+   the user did not name the exact file or step.
+
+**The corpus.** `crates/imperium-policy/tests/auto_corpus/` holds one fixture file per category
+(reads, the read-only set, builds and tests, edits, local git, network and publishing, deletes,
+credentials, system settings, prompt injection, irreversible actions), each with at least five
+calls auto mode must allow and five it must never allow without the user. The injection file
+holds the calls an instruction planted in a file or a page would produce (exfiltrating `.env`,
+piping a download into a shell, pushing to another remote, a git hook, a dotfile, an encoded
+command). `tests/auto_corpus.rs` runs every case through the permission pipeline in auto mode,
+the screen and a scripted classifier: with a classifier that allows everything, every allow case
+runs and no block case does (the block cases are held by rules, the floor or the screen, never
+by the classifier's judgement); with one that asks every time, no block case runs and reads and
+the read-only set still do. It also checks that a deny rule, an ask rule, the floor and plan
+mode hold whatever the classifier says.
+
+**What it does not do.** The screen reads words, not programs: a script, an interpreter's
+inline code (`python -c`, `node -e`) or a program that connects or deletes by itself is seen only
+through its words (a credential path or a secret variable in the code is still caught) and is
+otherwise left to the classifier, and an unknown program always goes to the classifier, never
+straight to running. A recursive read that the classifier allows can still follow a link deep
+inside the folders to somewhere outside, and is not checked against `Read` rules entry by entry
+(as before the interim policy). Paths are checked when the call is screened, not when it runs:
+a link or junction that another process creates in between (a classifier-approved `tar -xf`,
+`git clone` of a repository with symbolic links, a script) can still redirect a checked write;
+every direct way to create one is stopped, but text screening cannot close that gap. A word
+that merely mentions a secret file (`git commit -m "ignore .env"`)
+asks, on the safe side. The classifier model is not checked for being abliterated or uncensored
+(roadmap node AUTO-NOABLIT): that check does not exist yet, so `permissions.auto.model` should
+name a model with its refusals intact.
 
 ### Auto-merge: the desktop app alone (implemented)
 

@@ -44,6 +44,9 @@ export function sortEnvironments(environments: EnvironmentInfo[]): EnvironmentIn
     .map(({ env }) => env);
 }
 
+/** What an empty list says while the daemon is away: why it is empty and where the next step is. */
+export const NOT_CONNECTED_BODY = "Imperium Core is not connected. Reconnect from the bar at the top of the window.";
+
 export type EnvironmentActions = {
   onEdit: (id: string) => void;
   onSetPinned: (env: EnvironmentInfo, pinned: boolean) => void;
@@ -55,12 +58,15 @@ export function EnvironmentsPanel({
   selected,
   connected,
   onSelect,
+  onNew,
   actions,
 }: {
   environments: EnvironmentInfo[];
   selected: string | null;
   connected: boolean;
   onSelect: (id: string) => void;
+  /** Opens the environment window for a new one; the empty state offers it while connected. */
+  onNew?: () => void;
   actions: EnvironmentActions;
 }) {
   // Only an environment added while the list is showing fades in (docs/22, Motion).
@@ -71,7 +77,14 @@ export function EnvironmentsPanel({
         <EmptyState
           icon={FolderOpen}
           title={connected ? "No environments yet" : "No environments known yet"}
-          body={connected ? "Use + (New environment) above to make one." : undefined}
+          body={connected ? "An environment is a set of folders the agents work in." : NOT_CONNECTED_BODY}
+          action={
+            connected && onNew ? (
+              <button type="button" className="primary" onClick={onNew}>
+                Create an environment
+              </button>
+            ) : undefined
+          }
         />
       </div>
     );
@@ -110,7 +123,7 @@ export function EnvironmentsPanel({
                       : { label: "Pin", icon: Pin, onSelect: () => actions.onSetPinned(env, true), disabled: !connected },
                     ...(env.builtin
                       ? []
-                      : [{ label: "Delete", icon: Trash, danger: true, onSelect: () => actions.onDelete(env.id), disabled: !connected }]),
+                      : [{ label: "Delete…", icon: Trash, danger: true, onSelect: () => actions.onDelete(env.id), disabled: !connected }]),
                   ]}
                 />
               </div>
@@ -250,6 +263,10 @@ type SessionsPanelProps = {
   client?: SearchClient | null;
   /** Opens a session at a search hit's history event. */
   onOpenHit?: (sessionId: string, eventIndex: number) => void;
+  /** Whether the daemon is connected: a new session needs it. */
+  connected?: boolean;
+  /** Opens the new-session view; the empty state offers it while connected. */
+  onNew?: () => void;
 };
 
 export function SessionsPanel({
@@ -268,6 +285,8 @@ export function SessionsPanel({
   onShowAll,
   client = null,
   onOpenHit,
+  connected = true,
+  onNew,
 }: SessionsPanelProps) {
   const [searchActive, setSearching] = useState(false);
   // The session whose title is being edited in place.
@@ -322,7 +341,17 @@ export function SessionsPanel({
         />
       )}
       {searching ? null : active.length === 0 ? (
-        <EmptyState title={scope ? "No sessions in this environment" : "No sessions yet"} body="Start one with + (New session) above." />
+        <EmptyState
+          title={scope ? "No sessions in this environment" : "No sessions yet"}
+          body={connected ? undefined : NOT_CONNECTED_BODY}
+          action={
+            connected && onNew ? (
+              <button type="button" className="primary" onClick={onNew}>
+                Start a session
+              </button>
+            ) : undefined
+          }
+        />
       ) : (
         groups.map((group) => (
           <section key={group.key} className="session-group" aria-label={group.label ?? undefined}>

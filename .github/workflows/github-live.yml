@@ -3,12 +3,10 @@ name: GitHub live check
 # A read-only check of imperium-github's client against the real GitHub API
 # (crates/imperium-github/tests/live.rs, `--ignored`), documented in docs/11-ci-cd.md
 # ("GitHub live check"). It needs the network and GitHub's own answers, so it does not gate merges:
-# it runs on pushes to experimental, weekly, by hand, and on a pull request from this repository
-# only when the check itself changes. It never runs on a pull request from a fork, and the token
-# it gets is read-only.
+# it runs weekly, by hand, and on a pull request from this repository only when the check itself
+# changes (not on each push to experimental: the weekly run and the pull request path cover it).
+# It never runs on a pull request from a fork, and the token it gets is read-only.
 on:
-  push:
-    branches: [experimental]
   schedule:
     - cron: "41 4 * * 2"
   workflow_dispatch:

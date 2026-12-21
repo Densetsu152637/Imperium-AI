@@ -1025,6 +1025,12 @@ beside the tool schemas, and the engine checks a block against it (`subagent_res
   available runtimes), max total cost per session.
 - Hitting a budget ends the child with a partial result and a `budget_exhausted` status.
 
+### Subagents are not capped, and an unfinished one is continued (implemented)
+
+A subagent runs under the session's `agents.max_steps`: 0, the default, is no cap for the native loop and for a Ratio harness alike, and a positive value the user sets caps each turn of every subagent as it does the root's. Nothing else limits a subagent's turns; the loop guard below still ends one that goes round in circles.
+
+A subagent whose turn stops before the task is done, at a cap the user set or at the loop guard's second detection (or a harness's `step_limit` reply), is **unfinished**, not failed. The engine continues it in its own conversation (`run_escalating`: `resume_subagent` with a follow-up that says it stopped early, at most three times), so its work is kept and no second agent repeats it. If it is still unfinished after that, its report reads `unfinished` and tells the parent to call `resume_agent` with its id and not to `spawn_agent` the same task again. Only a hard failure (a model error, a crash) may start a fresh agent, and only with `routing.escalation_attempts` above 0; that agent's brief carries the first one's report and a digest of its calls and latest words.
+
 ### Loop guard (implemented)
 
 A turn has no step cap by default (`agents.max_steps = 0`; a positive value still caps it), so
@@ -1035,7 +1041,7 @@ count:
 - the same call (tool name and arguments, keys sorted and whitespace ignored) with the same
   result (compared by hash) that many times one right after the other, within the last
   `agents.loop_window` (12) calls;
-- a cycle of 2 to 4 calls, calls and results alike, that came round that many times with
+- a cycle of 2 to 8 calls, calls and results alike, that came round that many times with
   nothing between;
 - the same reply text in that many rounds in a row, none of which brought a result not seen before.
 
@@ -1047,9 +1053,9 @@ value (a timestamp, an elapsed time) is a new result each time, so such a loop i
 naming what repeated and telling it to change approach or finish, and shows the user a `notice`
 event. The counting starts again, and a second detection in the same turn ends it, unless
 `agents.loop_window` calls that did not repeat came in between (then the next is a first
-detection again): `turn_failed`
+detection again; only calls not seen lately count toward that, so a cycle that goes on after the warning is stopped): `turn_failed`
 with "stopped: loop detected (...)", the same outcome the step cap gives, so the session needs
-attention and `wait_for_turn` reports it. Evaluation runs do not use the guard. The protocol has
+attention and `wait_for_turn` reports it. A Ratio harness's turn (root or subagent) is watched the same way: each call the harness dispatches is counted, a round ends at each safe point before a model call on the main conversation, a first detection reaches the model as a background notice, and a second cancels the turn with the same "stopped: loop detected" message. Evaluation runs do not use the guard. The protocol has
 no new field or value.
 
 ## Context management
@@ -1124,12 +1130,16 @@ turn. The desktop shows it in the session's *Context and outputs* section
 
 - **Mid-turn compaction (implemented):** each agent, the root and every subagent, checks before
   each model call whether the next request would reach `context.auto_compact_at` (default
-  `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window. The size is the latest call's reported
+  `0.85`, never taken below `0.5`; `0` turns it off) of its model's context window, or earlier
+  for a local model when that share would leave less room than its reply's reserve (its reply
+  cap, `runtime.llamacpp.max_output_tokens` or its own; 8,192 tokens when uncapped): a local
+  model's KV pool cannot grow past its window, so the reply must fit; never below half the window.
+  A hosted model's trigger is the share alone. The size is the latest call's reported
   prompt tokens plus an estimate of the messages added since, or an estimate of the whole request
   before any call has reported. At or past it, the agent runs the [same
   compaction](#switching-models-and-compaction) a model switch uses, emits `compaction_started`
   and `context_compacted`, and carries on with the turn. It needs a known window (the model
-  table's, a local model's planned one); without one nothing happens. It never loops: another
+  table's; for a local model the one it is served or planned with, or the table's when smaller); without one nothing happens. It never loops: another
   attempt waits for at least two new messages, a compaction that did not shrink the conversation
   stops further attempts for that turn, and a failed one is a notice (not tried again until the
   conversation has grown) while the turn continues with the conversation as it is. A
@@ -1707,7 +1717,18 @@ and what it writes and makes belongs to that frame.
 
 - **One writer.** Only the frame that made a conversation appends to it, rolls it back or runs a
   model on it. On the main conversation a rollback goes back only to a mark of the current turn.
-  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`.
+  The turn's message (`context.append_turn`) goes in once, before the first `model.chat`. It is
+  the message a native turn would add (RATIO-CTX-GATE): the workflow's load manifest, recalled
+  memories and attached files' text, then the message's own text (`context.append_task` puts the
+  same parts before a subagent's brief). Images are not given to a harness yet, which a notice
+  says. The required items' text follows the manifest (it is not placed again while an earlier
+  message holds it), since the harness's conversation keeps no `context_load` result and a
+  frame may not be able to call it. The manifest arms the `required-before-action` gate before
+  the harness runs, and the placed items count as loaded once the entry appends the turn
+  ([workflow contract](18-workflow-contract.md)). The native harness aids (dereference, session
+  state, ambiguity hints) are not added: they are the native loop's aids for small models, and a
+  Ratio profile owns its own (decision, RATIO-CTX-GATE). Follow-ups: Ratio model calls emit no
+  context breakdown yet, and images are not given to a harness.
 - **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
   before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
   is constant time and a rollback does not recompute it.
@@ -1804,7 +1825,7 @@ model's own call id.
   (`RatioHost::stop_session`), but nothing calls it yet: `session.control stop` does not reach
   a harness's calls. A cancelled or timed-out dispatch keeps the results already appended.
 - **Session facts.** `session.info` answers the session id, its folders, the model, the turn's
-  index and `agents.max_steps`, and `session.plan` the agent's latest plan. Ratio gives a host
+  index and `agents.max_steps` (0, no cap, reaches a harness as the largest count, 4294967295, so `model.loop(max_steps: ...)` and a `steps >= max_steps` test never stop it at step 0), and `session.plan` the agent's latest plan. Ratio gives a host
   no way to build an enum value, so `session.info`'s `mode` and a plan step's `status` are their
   names as text, `effort` is none, and `context.pending` reports nothing pending (steering that
   arrives while the model writes its last reply joins at the next turn's first safe point).
@@ -1950,7 +1971,9 @@ imperium run --print-prompt --variant lean --context-tokens 32768 > prompt.json
 
 The root agent has the engine's own tools, plus `web_search` and `web_fetch`: the schemas and
 citation rules are the real ones, search returns an error ("turned off in headless evals"), and
-`web_fetch` asks, so it is denied unless the mode is `full`. Harness aids that talk to a person
+`web_fetch` asks, so it is denied unless the mode is `full`; the denial says so ("denied:
+headless evaluation has no one to approve this; use an allowed tool or report the step as
+blocked") instead of reporting a user's decision. Harness aids that talk to a person
 (`request_clarification`, rewrites, hints) are off unless `--flag attended=true`, and `auto`
 counts as on only with `--local` (the root model runs on this machine, as in the product). What
 makes a run differ between machines is left out: the user's models (subagents use the run's own

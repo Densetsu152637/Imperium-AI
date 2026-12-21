@@ -131,6 +131,10 @@ pub(crate) struct TurnOutcome {
     /// The turn stopped early because the user steered the root agent; `text` says how far
     /// it got.
     pub paused: bool,
+    /// The turn stopped before the task was done, with its conversation intact and the model
+    /// at no fault: a step cap (`agents.max_steps`, when the user set one) or the loop guard.
+    /// The agent is continued, never replaced by a fresh one.
+    pub unfinished: bool,
     pub usage: Usage,
     pub cost_usd: Option<f64>,
 }
@@ -141,6 +145,12 @@ pub(crate) struct TaskReport {
     /// Paused for a steering message to the root: `report` is its progress so far.
     paused: bool,
     report: String,
+    /// It stopped before it was done and can be continued with `resume_agent`
+    /// ([`TurnOutcome::unfinished`]); `ok` is false.
+    unfinished: bool,
+    /// What it did so far (its tool calls and latest words), so a fresh agent started after a
+    /// hard failure does not begin from nothing. Empty when nothing ran.
+    transcript: String,
     /// It failed because the Imperium Cloud balance or a cap is used up (`402`): a budget stop,
     /// never a reason to retry the task on another, stronger paid route.
     budget_stopped: bool,
@@ -153,15 +163,27 @@ impl TaskReport {
             "paused"
         } else if self.ok {
             "finished"
+        } else if self.unfinished {
+            "unfinished"
         } else {
             "failed"
         };
-        format!(
+        let mut text = format!(
             "## {} ({}, {state})\n{}",
             self.task_id,
             self.model,
             clip(&self.report, cap)
-        )
+        );
+        if self.unfinished {
+            text.push_str(&format!(
+                "\n\n{id} stopped before it finished; nothing is lost: its conversation is kept. \
+                 Continue it with resume_agent (agent_id {id}, a follow-up saying what to do \
+                 next). Do not spawn_agent the same task again: a new agent starts from nothing \
+                 and repeats its work.",
+                id = self.task_id
+            ));
+        }
+        text
     }
 }
 
@@ -194,6 +216,13 @@ pub(crate) struct Agent {
     role: String,
     /// Required references from the latest manifest that are not loaded yet.
     unloaded: Mutex<Vec<String>>,
+    /// References this agent loaded with `context_load`. A later turn's manifest asks again only
+    /// for the ones not in here: a compaction keeps what was loaded verbatim (`compact::
+    /// pinned_context`), so what the agent has read stays read for the agent's life.
+    loaded: Mutex<HashSet<String>>,
+    /// Required references a Ratio turn placed in its message, counted as loaded once the
+    /// harness has appended that message (RATIO-CTX-GATE).
+    inline_pending: Mutex<Vec<String>>,
     /// The latest local call's exact prompt plus completion tokens, and the number of messages
     /// (its reply included) they cover; the next call's prompt estimate starts from it.
     last_call: Option<(u64, usize)>,
@@ -572,6 +601,8 @@ impl Agent {
             pause: None,
             role: "leaf".into(),
             unloaded: Mutex::new(Vec::new()),
+            loaded: Mutex::new(HashSet::new()),
+            inline_pending: Mutex::new(Vec::new()),
             last_call: None,
             last_reported: None,
             single_call: false,
@@ -933,6 +964,38 @@ mod tests {
     }
 
     #[test]
+    fn an_unfinished_report_tells_the_parent_to_resume_not_respawn() {
+        let report = |ok, unfinished| TaskReport {
+            task_id: "t4".into(),
+            model: "m".into(),
+            ok,
+            paused: false,
+            report: "stopped after 3 model calls".into(),
+            unfinished,
+            transcript: String::new(),
+            budget_stopped: false,
+        };
+        let text = report(false, true).render(1000);
+        assert!(text.contains("(m, unfinished)"), "{text}");
+        assert!(text.contains("resume_agent"), "{text}");
+        assert!(
+            text.contains("Do not spawn_agent the same task again"),
+            "{text}"
+        );
+        assert!(!needs_escalation_unless_unfinished(&report(false, true)));
+        let failed = report(false, false).render(1000);
+        assert!(
+            failed.contains("failed") && !failed.contains("resume_agent"),
+            "{failed}"
+        );
+    }
+
+    /// An unfinished report is continued by the engine, never sent to a fresh agent.
+    fn needs_escalation_unless_unfinished(report: &TaskReport) -> bool {
+        !report.unfinished && needs_escalation(report)
+    }
+
+    #[test]
     fn failed_or_unsure_reports_call_for_a_stronger_route() {
         let report = |ok, paused, text: &str| TaskReport {
             task_id: "t1".into(),
@@ -940,6 +1003,8 @@ mod tests {
             ok,
             paused,
             report: text.into(),
+            unfinished: false,
+            transcript: String::new(),
             budget_stopped: false,
         };
         assert!(needs_escalation(&report(false, false, "it broke")));

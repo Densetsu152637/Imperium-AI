@@ -113,6 +113,7 @@ impl Agent {
             text,
             ok,
             paused: false,
+            unfinished: false,
             cost_usd: self.cost(&usage),
             usage,
         }

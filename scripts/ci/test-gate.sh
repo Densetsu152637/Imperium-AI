@@ -5,7 +5,7 @@
 set -euo pipefail
 
 gate="$(cd "$(dirname "$0")" && pwd)/gate.sh"
-heavy='rust deny script-worker limits limits-dbus confine-24 sandbox-noble web python python-cas harnesses presence-e2e server remote-proto-fuzz'
+heavy='rust deny script-worker limits limits-dbus confine-24 sandbox-noble web web-e2e python python-cas harnesses presence-e2e server remote-proto-fuzz'
 
 # needs code docs_only base_green heavy-result [job=result...]: a needs object with every heavy job
 # at heavy-result, every component present, presence true, and the overrides applied.
@@ -17,7 +17,7 @@ needs() {
       python_cas: "true", harnesses: "true", presence: "true", server: "true", remote_proto: "true", code: $code, docs_only: $d,
       base_green: $b}},
     docs: {result: "success", outputs: {}}, workflows: {result: "success", outputs: {}},
-    source: {result: "success", outputs: {}}}')"
+    source: {result: "success", outputs: {}}, lint: {result: "success", outputs: {}}}')"
   for job in $heavy; do
     json="$(jq --arg j "$job" --arg r "$heavy_result" '.[$j] = {result: $r, outputs: {}}' <<< "$json")"
   done
@@ -36,7 +36,7 @@ needs() {
 expect() {
   local what="$1" want="$2" got
   shift 2
-  if OS_FAMILIES="${OS_FAMILIES:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
+  if OS_FAMILIES="${OS_FAMILIES:-}" INFORMATIONAL="${INFORMATIONAL:-}" NEEDS="$(needs "$@")" bash "$gate" > /dev/null 2>&1; then got=pass; else got=fail; fi
   if [ "$got" != "$want" ]; then
     echo "FAILED: $what: got $got, expected $want" >&2
     exit 1
@@ -61,6 +61,18 @@ expect "code, no relay protocol change skips the fuzz job" pass true false false
 expect "code, the fuzz job ran without a relay protocol change" fail true false false success \
   output:remote_proto=false
 expect "code, the fuzz job failed" fail true false false success remote-proto-fuzz=failure
+expect "lint skipped (a push)" pass true false false success lint=skipped
+expect "lint failed" fail true false false success lint=failure
+expect "lint cancelled" fail true false false success lint=cancelled
+expect "no lint result at all" fail true false false success lint=missing
+# A draft pull request runs detect, lint, docs and the source check; the build and test jobs skip.
+expect "draft, the heavy jobs skipped" pass true false false skipped output:heavy=false output:draft=true
+expect "draft, a heavy job ran anyway" fail true false false skipped output:heavy=false output:draft=true rust=success
+expect "draft, lint failed" fail true false false skipped output:heavy=false output:draft=true lint=failure
+expect "draft, docs failed" fail true false false skipped output:heavy=false output:draft=true docs=failure
+expect "no heavy jobs without a draft" fail true false false skipped output:heavy=false output:draft=false
+expect "ready for review, the heavy jobs ran" pass true false false success output:heavy=true output:draft=false
+expect "ready for review, a heavy job skipped" fail true false false success output:heavy=true output:draft=false rust=skipped
 expect "fast path, everything heavy skipped" pass false true true skipped
 expect "fast path, a heavy job ran anyway" fail false true true skipped rust=success
 expect "code=false without docs_only" fail false false true skipped
@@ -87,6 +99,20 @@ OS_FAMILIES="$fam" expect "experimental PR, docs failed" fail true false false s
 OS_FAMILIES="$fam" expect "experimental PR, fast path" pass false true true skipped
 expect "main PR, an OS family job failed" fail true false false success limits=failure
 
+# The same pull request's informational jobs (supply chain, limits and sandbox jobs, the end-to-end
+# journeys, the relay fuzz, the server image) report but do not gate; the standardised tests, lint,
+# docs and the workflow check still do.
+info='deny remote-proto-fuzz limits-dbus confine-24 sandbox-noble web-e2e server'
+INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "informational jobs failed (not gating)" pass true false false success   deny=failure remote-proto-fuzz=failure limits-dbus=failure confine-24=failure sandbox-noble=failure web-e2e=failure server=failure
+INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "informational jobs missing from needs" pass true false false success   deny=missing web-e2e=missing server=missing
+INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "web (unit tests) still gates" fail true false false success web=failure
+INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "python (sidecar tests) still gates" fail true false false success python=failure
+INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "harnesses (tests) still gate" fail true false false success harnesses=failure
+INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "lint still gates" fail true false false success lint=failure
+INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "the workflow check still gates" fail true false false success workflows=failure
+INFORMATIONAL="$info" OS_FAMILIES="$fam" expect "a draft needs no standardised test" pass true false false skipped   output:heavy=false output:draft=true
+expect "a push still gates on the informational jobs" fail true false false success web-e2e=failure
+
 # gate.sh's list of build and test jobs matches ci.yml: every job whose `if:` asks for
 # needs.detect.outputs.code == 'true' is listed, with the other detect output its `if:` asks for.
 # A pull request that adds such a job without listing it fails here, by name.
@@ -94,12 +120,14 @@ ci="$(cd "$(dirname "$0")/../.." && pwd)/.github/workflows/ci.yml"
 from_ci="$(awk '
   /^jobs:/ { in_jobs = 1; next }
   in_jobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job = $1; sub(/:$/, "", job); next }
+  # lint is not a build or test job: gate.sh checks it by name (success or skipped).
+  in_jobs && job == "lint" { next }
   in_jobs && /^    if:/ && /needs\.detect\.outputs\.code == .true./ {
     line = $0; outputs = ""
     while (match(line, /needs\.detect\.outputs\.[a-z_]+ == .true./)) {
       name = substr(line, RSTART + 21, RLENGTH - 21)
       sub(/ == .true.$/, "", name)
-      if (name != "code") outputs = outputs (outputs == "" ? "" : ",") name
+      if (name != "code" && name != "heavy") outputs = outputs (outputs == "" ? "" : ",") name
       line = substr(line, RSTART + RLENGTH)
     }
     print job ":" outputs

@@ -9,8 +9,17 @@ use imperium_protocol::session::RejectionKind;
 use super::*;
 use crate::escalation::{Offered, Takeover, TaskState, narrowed_tools};
 
-/// What a declined approval tells the model.
-pub(super) const DENIED: &str = "The user denied this action.";
+/// What a declined approval tells the model. It starts as the knowledge agents' check for a
+/// refused call expects (`knowledge::failed_result`).
+pub(super) const DENIED: &str = "The user denied this action. Do not repeat this call; ask the user what to do instead, or choose another approach.";
+
+/// What a denial tells the model in a session nobody can answer (a headless evaluation: the host
+/// denies every request on purpose).
+pub(super) const DENIED_HEADLESS: &str = "denied: headless evaluation has no one to approve this; use an allowed tool or report the step as blocked.";
+
+/// What the model is told when no one answered an approval request (a program's time for
+/// approvals ran out, or the session stopped or lost its clients).
+pub(super) const UNANSWERED: &str = "No one answered the approval request, so this action was denied and did not run. Do not repeat this call; choose another approach, or report the step as blocked.";
 
 impl Agent {
     /// A tool call of this agent ended. A subagent's call counts as a rejection when the user
@@ -195,6 +204,7 @@ impl Agent {
             ),
             ok: true,
             paused: false,
+            unfinished: false,
             cost_usd: self.turn_cost.total(self.cost(&usage)),
             usage,
         }
