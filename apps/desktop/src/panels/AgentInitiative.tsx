@@ -18,7 +18,7 @@ import { Field } from "../components/Field";
 import { Notice } from "@imperium/ui";
 import { Select } from "../components/Select";
 import type { DaemonClient } from "@imperium/client";
-import { userCaller } from "../daemon/userCall";
+import { userCaller, callGated } from "../daemon/userCall";
 
 type Props = {
   environmentId: string;
@@ -109,7 +109,7 @@ export function AgentInitiative({ environmentId, agent, client, disabled, onOpen
             type="button"
             disabled={disabled || busy || !client || !!state?.reviewing}
             title="Ask the agent to review the environment now, without waiting for idle time"
-            onClick={() => void attempt((c) => c.call("initiative.review", ref))}
+            onClick={() => void attempt((c) => callGated(c, "initiative.review", ref))}
           >
             Review now
           </button>

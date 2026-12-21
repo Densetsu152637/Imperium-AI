@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { callAsUser, turnCallerFor, withAttachedDaemon } from "../src/daemon/userCall.ts";
+import { attachToSession, callAsUser, callGated, turnCallerFor, withAttachedDaemon } from "../src/daemon/userCall.ts";
 
 test("inside the app a settings call goes through the native command, not the daemon connection", async () => {
   const sent: Array<[string, Record<string, unknown>]> = [];
@@ -143,4 +143,46 @@ test("the app's other own commands name the daemon the window is attached to, or
     ["session_erase", { session: "s1", daemon: "launch-token" }],
     ["browser_control", { session: "s1", user: true, daemon: "" }],
   ]);
+});
+
+/** A webview connection and an app bridge that record which of them took each call. */
+function routes(refusal?: string) {
+  const webview: string[] = [];
+  const own: string[] = [];
+  return {
+    webview,
+    own,
+    client: {
+      call: async <Result,>(method: string) => {
+        webview.push(method);
+        return {} as Result;
+      },
+    },
+    bridge: {
+      inside: true,
+      invoke: async (_command: string, args: Record<string, unknown>) => {
+        own.push(String(args.method));
+        if (refusal) throw refusal;
+        return {};
+      },
+    },
+  };
+}
+
+test("a plain path is attached on the app's own connection; mentions and uploads are not", async () => {
+  const { webview, own, client, bridge } = routes();
+  await attachToSession(client, { session_id: "s", name: "a.txt", path: "/downloads/a.txt" }, bridge, "launch-token");
+  assert.deepEqual([own, webview], [["session.attach"], []]);
+  await attachToSession(client, { session_id: "s", name: "a.txt", path: "a.txt", mention: true }, bridge, "launch-token");
+  await attachToSession(client, { session_id: "s", name: "a.png", data: "AA==" }, bridge, "launch-token");
+  assert.deepEqual([own, webview], [["session.attach"], ["session.attach", "session.attach"]]);
+});
+
+test("a gated call for another daemon goes to that daemon; its other refusals stay errors", async () => {
+  const elsewhere = routes("this window is attached to another imperium-core than the one on this computer's local socket");
+  await callGated(elsewhere.client, "models.unload", { model: "m" }, elsewhere.bridge, "remote-token");
+  assert.deepEqual([elsewhere.own, elsewhere.webview], [["models.unload"], ["models.unload"]]);
+  const refused = routes("imperium-core returned error -32005: refused");
+  await assert.rejects(async () => callGated(refused.client, "models.unload", { model: "m" }, refused.bridge, "launch-token"));
+  assert.deepEqual(refused.webview, []);
 });

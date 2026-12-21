@@ -1,7 +1,8 @@
 // The daemon calls it answers only to a process of the user's own on its local socket (pairing,
 // the API, connectors, plugin secrets, runtime downloads and the choice of llama-server, a
 // model's saved `extra_args`, approvals and permission answers, permission modes and rules, the
-// Worktrees panel's `worktrees.*` calls, and `config.set` of the user-only keys; docs/05-tools-and-isolation.md): the webview's own
+// Worktrees panel's `worktrees.*` calls, `config.set` of the user-only keys, and the `GATED_METHODS`
+// below; docs/05-tools-and-isolation.md): the webview's own
 // connection is the loopback socket with the token, which a mod's page could open too, so inside
 // the desktop app these go through the app's own connection, the `runtime_user_call` command
 // (src-tauri/src/runtime_call.rs), which makes only those calls. Anywhere else (a browser
@@ -60,6 +61,70 @@ export const userCaller = {
     return invoke<Result>("runtime_user_call", { method, params, daemon });
   },
 };
+
+/**
+ * The daemon methods the app makes through `callGated`, because the daemon answers them (some only
+ * in one of their forms) to the user's own process alone. `runtime_call.rs` must list each of them
+ * in `METHODS`, which a test there checks against this list.
+ */
+export const GATED_METHODS = [
+  "environments.add_folder",
+  "environments.remove_folder",
+  "environments.delete",
+  "environments.agent_delete",
+  "plugins.set_enabled",
+  "plugins.update",
+  "plugins.uninstall",
+  "plugins.marketplace_add",
+  "plugins.marketplace_remove",
+  "models.download",
+  "models.test",
+  "models.bench",
+  "models.unload",
+  "initiative.review",
+  "session.attach",
+  "session.control",
+  "session.rewind",
+  "session.review_hunk",
+  "pull_requests.set_monitor",
+] as const;
+
+export type GatedMethod = (typeof GATED_METHODS)[number];
+
+/** The app's refusal, sending nothing, of a window attached to another daemon than the local one. */
+const attachedElsewhere = (error: unknown): boolean => /attached to another imperium-core/.test(String(error));
+
+/**
+ * `callAsUser` for a `GatedMethod`. A daemon in server mode leaves these open to its token
+ * holders, and the app's own connection reaches only the local daemon: when the app says the
+ * window is attached to another one, the call goes on the webview's connection, and that daemon
+ * decides.
+ */
+export function callGated<Result>(
+  client: Caller,
+  method: GatedMethod,
+  params: unknown,
+  bridge: Bridge = appBridge(),
+  daemon: string | null = attached.get()?.token ?? null,
+): Promise<Result> {
+  return callAsUser<Result>(client, method, params, bridge, daemon).catch((error: unknown) =>
+    attachedElsewhere(error) ? client.call<Result>(method, params) : Promise.reject(error),
+  );
+}
+
+/**
+ * `session.attach`. A plain path (not a mention) is copied into the session's store only for the
+ * user; mentions and uploaded bytes stay on the webview's connection.
+ */
+export const attachToSession = <Result,>(
+  client: Caller,
+  params: { session_id: string | null; name: string; path?: string; data?: string; mention?: boolean },
+  bridge: Bridge = appBridge(),
+  daemon: string | null = attached.get()?.token ?? null,
+): Promise<Result> =>
+  params.path !== undefined && !params.mention
+    ? callGated<Result>(client, "session.attach", params, bridge, daemon)
+    : client.call<Result>("session.attach", params);
 
 /**
  * Whether an environment's own permissions allow more than the user's rules alone (a path grant
