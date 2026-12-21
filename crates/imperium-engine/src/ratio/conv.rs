@@ -116,6 +116,7 @@ struct Conversation {
     /// The frame that made it; `None` for the main conversation.
     owner: Option<String>,
     system: String,
+    system_spans: Spans,
     messages: Vec<ConvMessage>,
     /// Prompt categories supplied by the engine, indexed into `messages`.
     spans: HashMap<usize, Spans>,
@@ -132,6 +133,7 @@ impl Conversation {
         Conversation {
             owner,
             system,
+            system_spans: Vec::new(),
             messages: Vec::new(),
             spans: HashMap::new(),
             heads: Vec::new(),
@@ -161,6 +163,7 @@ impl Conversation {
 
     fn copy_for(&self, owner: &str, upto: usize) -> Conversation {
         let mut copy = Conversation::new(Some(owner.to_owned()), self.system.clone());
+        copy.system_spans.clone_from(&self.system_spans);
         for m in &self.messages[..upto] {
             copy.push(m.clone());
         }
@@ -275,13 +278,17 @@ fn invalid(message: impl Into<String>) -> HostError {
 impl Conversations {
     /// The session's, with an empty main conversation holding `system`.
     pub fn new(system: String) -> Conversations {
+        Self::new_with_system_spans(system, Vec::new())
+    }
+
+    pub(super) fn new_with_system_spans(system: String, system_spans: Spans) -> Conversations {
         let mut table = Table {
             next: MAIN_CONVERSATION + 1,
             ..Table::default()
         };
-        table
-            .convs
-            .insert(MAIN_CONVERSATION, Conversation::new(None, system));
+        let mut main = Conversation::new(None, system);
+        main.system_spans = system_spans;
+        table.convs.insert(MAIN_CONVERSATION, main);
         Conversations {
             inner: Mutex::new(table),
         }
@@ -347,10 +354,15 @@ impl Conversations {
         }
     }
 
-    /// Sets the main conversation's system prompt (the entry's `system` or `system_append`).
+    /// Replaces the main conversation's system prompt and clears earlier categories.
     pub fn set_main_system(&self, system: String) {
+        self.set_main_system_with_spans(system, Vec::new());
+    }
+
+    pub(super) fn set_main_system_with_spans(&self, system: String, spans: Spans) {
         if let Some(main) = self.table().convs.get_mut(&MAIN_CONVERSATION) {
             main.system = system;
+            main.system_spans = spans;
         }
     }
 
@@ -603,7 +615,8 @@ impl Conversations {
         Ok(conv.view())
     }
 
-    /// A request snapshot with its matching engine-supplied prompt categories.
+    /// A request snapshot with categories indexed into the chat request, including its
+    /// leading system message when present.
     pub(super) fn view_with_spans(
         &self,
         frame: &str,
@@ -611,7 +624,16 @@ impl Conversations {
     ) -> Result<(ConvView, HashMap<usize, Spans>), HostError> {
         let mut table = self.table();
         let conv = Self::writable(&mut table, frame, id)?;
-        Ok((conv.view(), conv.spans.clone()))
+        let system_offset = usize::from(!conv.system.is_empty());
+        let mut spans: HashMap<_, _> = conv
+            .spans
+            .iter()
+            .map(|(&index, spans)| (index + system_offset, spans.clone()))
+            .collect();
+        if system_offset != 0 && !conv.system_spans.is_empty() {
+            spans.insert(0, conv.system_spans.clone());
+        }
+        Ok((conv.view(), spans))
     }
 
     /// A read-only view for counting and digests (any frame).

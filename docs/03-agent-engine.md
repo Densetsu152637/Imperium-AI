@@ -1730,7 +1730,11 @@ and what it writes and makes belongs to that frame.
   Ratio profile owns its own (decision, RATIO-CTX-GATE). Completed Ratio conversation calls
   report a context breakdown for the messages and tools sent. The `manifest` category counts
   workflow context carried in those messages. Ratio estimates the categories and calibrates
-  them when the provider reports a prompt token total. Images are not given to a harness.
+  them when the provider reports a prompt token total. `system_append` keeps the categories
+  of the engine's system prompt and counts the harness's addition under `system_base`. A
+  `system` replacement counts entirely under `system_base`. After a restore, Ratio counts
+  earlier user messages without recorded spans under `user`, even when their text contains
+  manifest-like tags. Images are not given to a harness.
 - **A chained digest.** Each message has a digest of its role, text and labels, chained to the one
   before (`d(k) = H(d(k-1), H(message k))`); the head is kept after every message, so reading it
   is constant time and a rollback does not recompute it.

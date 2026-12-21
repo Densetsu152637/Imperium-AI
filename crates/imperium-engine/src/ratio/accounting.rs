@@ -27,18 +27,13 @@ impl ContextAccounting {
         }
     }
 
-    /// Maps conversation indices onto the chat request, which may prepend a system prompt.
+    /// Uses the recorded chat request categories and counts unannotated user messages as user text.
     pub(super) fn request(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolSpec],
-        spans: HashMap<usize, Spans>,
-        system_offset: usize,
+        mut spans: HashMap<usize, Spans>,
     ) -> RequestContext {
-        let mut spans: HashMap<usize, Spans> = spans
-            .into_iter()
-            .map(|(index, spans)| (index + system_offset, spans))
-            .collect();
         // Use only categories recorded by the engine. A harness can write arbitrary text to
         // the conversation, including text that resembles a context manifest.
         for (index, message) in messages.iter().enumerate() {

@@ -289,14 +289,10 @@ impl RatioHost {
             (view, spans)
         };
         let (messages, input_estimate) = request_messages(&view, &tools);
-        let context = self.context_accounting.as_ref().map(|accounting| {
-            accounting.request(
-                &messages,
-                &tools,
-                spans,
-                usize::from(!view.system.is_empty()),
-            )
-        });
+        let context = self
+            .context_accounting
+            .as_ref()
+            .map(|accounting| accounting.request(&messages, &tools, spans));
         let remote = entry.location != Location::Local;
         let prompt_tokens = entry.model.local.then(|| {
             crate::runtime::whole(crate::runtime::prompt_tokens(

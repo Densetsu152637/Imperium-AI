@@ -12,6 +12,7 @@ const STEP_LIMIT_NOTE: &str = "stopped at the step limit";
 
 struct RatioHistory {
     system: String,
+    system_spans: crate::breakdown::Spans,
     messages: Vec<crate::ratio::ConvMessage>,
     spans: HashMap<usize, crate::breakdown::Spans>,
 }
@@ -156,9 +157,12 @@ impl Agent {
     /// turns left carries the labels the conversation holds: a secret an earlier turn read keeps
     /// the whole conversation from a hosted model.
     fn ratio_history(&self) -> RatioHistory {
-        let system = match self.messages.first() {
-            Some(ChatMessage::System { content }) => content.clone(),
-            _ => String::new(),
+        let (system, system_spans) = match self.messages.first() {
+            Some(ChatMessage::System { content }) => (
+                content.clone(),
+                self.spans.get(&0).cloned().unwrap_or_default(),
+            ),
+            _ => (String::new(), Vec::new()),
         };
         let labels = ::ratio::Labels::from_bits(self.labelled);
         let mut messages = Vec::new();
@@ -179,6 +183,7 @@ impl Agent {
         }
         RatioHistory {
             system,
+            system_spans,
             messages,
             spans,
         }
@@ -251,6 +256,7 @@ impl Agent {
             plan: Some(Arc::clone(&self.plan)),
             dispatcher: Some(Arc::new(crate::ratio::AgentDispatch(calls))),
             system: history.system,
+            system_spans: history.system_spans,
             history: history.messages,
             history_spans: history.spans,
             context_accounting,

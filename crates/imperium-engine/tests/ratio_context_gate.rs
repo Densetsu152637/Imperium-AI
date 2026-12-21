@@ -134,11 +134,15 @@ fn compile_one(name: &str, source: String) -> Program {
 /// `std:default`'s shape: the turn appended to the main conversation, then model calls with the
 /// agent's tools until the model answers without any.
 fn model_loop() -> Program {
+    model_loop_with_system("")
+}
+
+fn model_loop_with_system(setting: &str) -> Program {
     let source = r#"meta { name: "ctx_loop", version: "0.1.0", description: "RATIO-CTX-GATE test loop" }
 
 @turn
 pub harness turn(turn: Turn) -> Reply
-  with { context: main }
+  with { context: mainSYSTEM_SETTING }
 {
   let conv = context.main()
   context.append_turn(conv, turn)
@@ -156,7 +160,7 @@ pub harness turn(turn: Turn) -> Reply
   }
 }
 "#;
-    compile_one("ctx_loop", source.to_owned())
+    compile_one("ctx_loop", source.replace("SYSTEM_SETTING", setting))
 }
 
 /// One `tools.call_tool` writing `a.txt`, after appending the turn when `append`; the reply says
@@ -223,6 +227,7 @@ struct Setup {
     pack: tempfile::TempDir,
     project: tempfile::TempDir,
     journal: tempfile::TempDir,
+    instructions: Option<String>,
 }
 
 impl Setup {
@@ -235,6 +240,7 @@ impl Setup {
             pack,
             project,
             journal: tempfile::tempdir().unwrap(),
+            instructions: None,
         }
     }
 
@@ -286,7 +292,7 @@ impl Setup {
             launcher: None,
             resume: false,
             resume_policy: imperium_engine::default_resume_policy(),
-            instructions: None,
+            instructions: self.instructions.clone(),
             personality: None,
             max_steps: 6,
             loop_guard: Default::default(),
@@ -491,6 +497,61 @@ async fn a_ratio_turn_reports_the_manifest_in_the_model_calls_context_breakdown(
             .any(|part| part.key == "manifest" && part.tokens > 0),
         "{seen:?}"
     );
+}
+
+const PROJECT_INSTRUCTIONS: &str = "These project rules belong to the engine's prompt.";
+const HARNESS_ROLE: &str = "Keep fixture replies brief.";
+
+async fn system_call(setting: &str) -> (String, Vec<ContextCategory>) {
+    let setup = Setup {
+        instructions: Some(PROJECT_INSTRUCTIONS.into()),
+        ..Setup::new()
+    };
+    let (url, bodies) = serve(|_| text("done")).await;
+    let setting = format!(", {setting}: prompt {{ system \"{HARNESS_ROLE}\" }}");
+    let session = setup.session(&url, Some(harness(model_loop_with_system(&setting))));
+    let mut events = session.subscribe();
+    session.send("go".into()).unwrap();
+    let seen = turn(&session, &mut events).await;
+    session.stop();
+
+    let bodies = lock(&bodies);
+    assert_eq!(bodies.len(), 1);
+    let system = &bodies[0]["messages"][0];
+    assert_eq!(system["role"], "system");
+    assert_eq!(seen.breakdowns.len(), 1, "{seen:?}");
+    (
+        system["content"].as_str().expect("the system prompt").into(),
+        seen.breakdowns.into_iter().next().unwrap().1,
+    )
+}
+
+#[tokio::test]
+async fn system_append_keeps_the_engine_system_categories_in_ratio_calls() {
+    let (sent, categories) = system_call("system_append").await;
+    assert!(sent.contains(PROJECT_INSTRUCTIONS), "{sent}");
+    assert!(sent.ends_with(&format!("\n\n{HARNESS_ROLE}")), "{sent}");
+    assert!(
+        categories
+            .iter()
+            .any(|part| part.key == "system_project" && part.tokens > 0),
+        "{categories:?}"
+    );
+}
+
+#[tokio::test]
+async fn system_replacement_clears_the_engine_system_categories_in_ratio_calls() {
+    let (sent, categories) = system_call("system").await;
+    assert_eq!(sent, HARNESS_ROLE);
+    let system_categories: Vec<_> = categories
+        .iter()
+        .filter(|part| part.key.starts_with("system_"))
+        .collect();
+    let [base] = system_categories.as_slice() else {
+        panic!("expected only the base system category: {categories:?}");
+    };
+    assert_eq!(base.key, "system_base");
+    assert!(base.tokens > 0, "{categories:?}");
 }
 
 #[tokio::test]

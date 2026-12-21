@@ -134,6 +134,8 @@ pub struct HostConfig {
     pub changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
     /// The engine's assembled system prompt for the agent's role (`context.system_default`).
     pub system_default: String,
+    /// Categories for the bytes of `system_default`.
+    pub(crate) system_default_spans: crate::breakdown::Spans,
     /// What earlier turns left in the main conversation.
     pub history: Vec<ConvMessage>,
     /// Categories recorded by the session, indexed into `history`.
@@ -201,6 +203,7 @@ impl HostConfig {
             harness_settings: BTreeMap::new(),
             changes: None,
             system_default: String::new(),
+            system_default_spans: Vec::new(),
             history: Vec::new(),
             history_spans: HashMap::new(),
             context_accounting: None,
@@ -240,7 +243,7 @@ pub struct RatioHost {
     dropped: Mutex<std::collections::BTreeSet<&'static str>>,
     record: Mutex<RunRecord>,
     convs: Conversations,
-    system_default: String,
+    system_default: (String, crate::breakdown::Spans),
     entry_package: String,
     entry_may_replace: bool,
     /// Whether this turn's message was appended to the main conversation.
@@ -356,7 +359,10 @@ impl RatioHost {
     }
 
     pub fn new(config: HostConfig) -> Arc<RatioHost> {
-        let convs = Conversations::new(config.system_default.clone());
+        let convs = Conversations::new_with_system_spans(
+            config.system_default.clone(),
+            config.system_default_spans.clone(),
+        );
         convs.seed_main_with_spans(config.history, config.history_spans);
         Arc::new(RatioHost {
             runtime: config.runtime,
@@ -376,7 +382,7 @@ impl RatioHost {
             dropped: Mutex::new(std::collections::BTreeSet::new()),
             record: Mutex::new(RunRecord::default()),
             convs,
-            system_default: config.system_default,
+            system_default: (config.system_default, config.system_default_spans),
             entry_package: config.entry_package,
             entry_may_replace: config.entry_may_replace,
             turn_appended: Mutex::new(false),

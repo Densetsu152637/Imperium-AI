@@ -136,6 +136,8 @@ pub(crate) struct AgentSide {
     pub(crate) changes: Option<Arc<dyn crate::turn_changes::ChangeSource>>,
     /// The engine's assembled system prompt for this agent (`context.system_default`).
     pub(crate) system: String,
+    /// Categories for the bytes of the engine's assembled system prompt.
+    pub(crate) system_spans: crate::breakdown::Spans,
     /// The user and assistant messages earlier turns left in the conversation.
     pub(crate) history: Vec<ConvMessage>,
     pub(crate) history_spans: HashMap<usize, crate::breakdown::Spans>,
