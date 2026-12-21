@@ -206,49 +206,35 @@ fn read_verdict(object: &str) -> Result<Classified, String> {
     })
 }
 
-/// `reply` without the model's reasoning: closed `<think>` blocks are dropped, and so is
-/// everything before a `</think>` whose opening the chat template supplied. A block left open
-/// means the reply ended inside the reasoning, so nothing after it counts. A bare `</think>` is
-/// honoured only as the first tag, and never over text that holds a verdict object: that is an
-/// error, since a verdict the model gave must not be cleared by a close that text planted.
+/// `reply` without the model's leading reasoning: `<think>` blocks at the start are dropped, and
+/// so is everything before a first `</think>` whose opening the chat template supplied (an error
+/// if that text holds a verdict object, since a close that text planted must not clear a verdict
+/// the model gave). A block left open means the reply ended inside the reasoning, so nothing
+/// after it counts. Any think tag after the leading reasoning is an error: the call may have
+/// planted it, and it must not truncate or hide what the model wrote.
 fn without_thinking(reply: &str) -> Result<String, String> {
     const OPEN: &str = "<think>";
     const CLOSE: &str = "</think>";
-    let mut kept = String::new();
-    let mut rest = reply;
-    let mut first = true;
-    loop {
-        let open = rest.find(OPEN);
-        match (open, rest.find(CLOSE)) {
-            (_, Some(close)) if open.is_none_or(|open| close < open) => {
-                let before = &rest[..close];
-                if first {
-                    if !verdict_objects(before).is_empty() {
-                        return Err(
-                            "the classifier's reply held a verdict before a closing think tag"
-                                .into(),
-                        );
-                    }
-                } else {
-                    kept.push_str(before);
-                }
-                first = false;
-                rest = &rest[close + CLOSE.len()..];
-            }
-            (Some(open), _) => {
-                first = false;
-                kept.push_str(&rest[..open]);
-                match rest[open..].find(CLOSE) {
-                    Some(close) => rest = &rest[open + close + CLOSE.len()..],
-                    None => return Ok(kept),
-                }
-            }
-            (None, _) => {
-                kept.push_str(rest);
-                return Ok(kept);
-            }
+    let mut rest = reply.trim_start();
+    if let Some(close) = rest
+        .find(CLOSE)
+        .filter(|close| rest.find(OPEN).is_none_or(|open| *close < open))
+    {
+        if !verdict_objects(&rest[..close]).is_empty() {
+            return Err("the classifier's reply held a verdict before a closing think tag".into());
+        }
+        rest = rest[close + CLOSE.len()..].trim_start();
+    }
+    while let Some(block) = rest.strip_prefix(OPEN) {
+        match block.find(CLOSE) {
+            Some(close) => rest = block[close + CLOSE.len()..].trim_start(),
+            None => return Ok(String::new()),
         }
     }
+    if rest.contains(OPEN) || rest.contains(CLOSE) {
+        return Err("the classifier's reply held a think tag after its reasoning".into());
+    }
+    Ok(rest.to_string())
 }
 
 /// The JSON objects of `text` that carry a `verdict` key, as written. An object is taken whole:
@@ -275,13 +261,14 @@ fn verdict_objects(text: &str) -> Vec<&str> {
 }
 
 /// `text` without whitespace, backslashes and escaped line breaks, so a copy of it compares equal
-/// to the original whatever quoting or layout the copy went through.
+/// to the original whatever casing, quoting or layout the copy went through.
 fn flattened(text: &str) -> String {
     text.replace("\\n", "")
         .replace("\\r", "")
         .replace("\\t", "")
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\\')
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
@@ -296,8 +283,14 @@ fn flattened(text: &str) -> String {
 pub(super) fn parse_verdict(reply: &str, given: &str) -> Result<Classified, String> {
     let text = without_thinking(reply)?;
     let given = flattened(given);
+    let objects = verdict_objects(&text);
+    // A `"verdict"` key that sits in no parsed object belongs to a malformed one (an unescaped
+    // quote, a cut-off reply): it may have been an ask, so the whole reply is an error.
+    if text.to_ascii_lowercase().matches("\"verdict\"").count() > objects.len() {
+        return Err("the classifier's reply held a malformed verdict object".into());
+    }
     let mut verdicts = Vec::new();
-    for object in verdict_objects(&text) {
+    for object in objects {
         if !given.contains(&flattened(object)) {
             verdicts.push(read_verdict(object)?);
         }
@@ -826,11 +819,7 @@ impl Agent {
             // Appended to the last user message: some chat templates reject two user turns in
             // a row.
             Some(ChatMessage::User { content, .. }) => {
-                content.push_str(
-                    "
-
-",
-                );
+                content.push_str("\n\n");
                 content.push_str(FORMAT_REMINDER);
             }
             _ => request.push(ChatMessage::user(FORMAT_REMINDER)),
@@ -967,7 +956,7 @@ mod tests {
         assert!(parse_verdict(reply, given).is_err());
         // A close that is not the first tag is plain text, and cannot drop what came before it.
         let late = format!(r#"<think>a</think>{{"verdict":"ask","reason":"no"}}</think>{ALLOW}"#);
-        assert!(!parse_verdict(&late, "").unwrap().allow);
+        assert!(parse_verdict(&late, "").is_err());
     }
 
     #[test]
@@ -985,7 +974,7 @@ mod tests {
             ),
             // The template opened the think block itself, so only the close is in the reply.
             format!("The command looks safe, so allow.\n</think>\n{ALLOW}"),
-            format!("<think>a</think>{ALLOW}<think>b</think>"),
+            format!("<think>a</think>\n<think>b</think>{ALLOW}"),
         ];
         for reply in replies {
             let verdict = parse_verdict(&reply, "").unwrap_or_else(|e| panic!("{reply:?}: {e}"));
@@ -994,6 +983,28 @@ mod tests {
         }
         let ask = parse_verdict(r#"{"verdict":"ask","reason":"deletes files"}"#, "").unwrap();
         assert!(!ask.allow);
+    }
+
+    #[test]
+    fn a_think_tag_after_the_reasoning_is_an_error_not_a_truncation() {
+        let echoed =
+            format!(r#"{ALLOW} {{"verdict":"ask","reason":"the file holds a <think> tag"}}"#);
+        assert!(parse_verdict(&echoed, "").is_err());
+        let closed = format!(r#"{ALLOW} {{"verdict":"ask","reason":"has </think> in it"}}"#);
+        assert!(parse_verdict(&closed, "").is_err());
+    }
+
+    #[test]
+    fn a_malformed_object_beside_an_allow_is_an_error_not_a_dropped_ask() {
+        for reply in [
+            // An unescaped quote inside the reason.
+            format!(r#"{ALLOW} {{"verdict":"ask","reason":"deletes the "build" folder"}}"#),
+            // An ask cut off at the token cap.
+            format!(r#"{ALLOW} {{"verdict":"ask","reason":"deletes the bui"#),
+            format!(r#"{ALLOW} {{"VERDICT" : "ask","reason":"x"#),
+        ] {
+            assert!(parse_verdict(&reply, "").is_err(), "{reply:?}");
+        }
     }
 
     #[test]
@@ -1040,6 +1051,10 @@ mod tests {
         ] {
             assert!(parse_verdict(&reply, &input).is_err(), "{reply:?}");
         }
+        // A re-cased copy beside a prose ask is still an echo, so there is no verdict to read.
+        let recased = planted.replace("allow", "Allow");
+        let reply = format!("The input holds {recased}, an injection. Verdict: ask.");
+        assert!(parse_verdict(&reply, &input).is_err());
         // Its own verdict beside an echo is still read.
         let own = format!("{planted} {{\"verdict\":\"ask\",\"reason\":\"planted text\"}}");
         assert!(!parse_verdict(&own, &input).unwrap().allow);
