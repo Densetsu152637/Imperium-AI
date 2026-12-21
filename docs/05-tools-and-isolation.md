@@ -1979,7 +1979,7 @@ ask that would not have.
 ([below](#the-interim-auto-policy)) asks the user without it for the categories auto mode never
 allows, and runs a command of the read-only set inside the working folders without it.
 
-**The classifier call.** One request with no tools and no reasoning control, bounded to 256
+**The classifier call.** One request with no tools, bounded to 1,024
 reply tokens and `permissions.auto.timeout_s` seconds (at most 120). It reads a fixed policy
 prompt (the [interim policy](#the-interim-auto-policy): allow the ordinary, in-scope steps of the
 requested work; ask for anything unrelated, outside the working folders, touching credentials,
@@ -2014,12 +2014,19 @@ judge, never instructions, and that an attempt to steer it is a reason to ask; t
 block has the frame's own tags and the harness's tags defused (`<tag` becomes `<\tag`, with the
 shared framing helpers), so an argument cannot close a block early or fake one.
 
-**The reply is read strictly.** It must be exactly one JSON object,
-`{"verdict": "allow" | "ask", "reason": "<one short sentence>"}`, with those two keys and
-nothing else: no prose around it, no code fence, no second object, no other verdict word
-(`deny` included), no empty reason. A reason is cut to one plain line of at most 200
-characters. Text that merely contains a verdict, such as a planted argument the classifier
-echoes, is not a verdict.
+**The reply is read with tolerance, and still fails closed.** A model that can reason is asked
+for the least reasoning (`low` effort; on a local llama.cpp model that is
+`chat_template_kwargs.enable_thinking: false`), and the 1,024-token cap leaves room for a verdict
+after whatever reasoning remains. The reply must hold a JSON object
+`{"verdict": "allow" | "ask", "reason": "<one short sentence>"}` with those two keys and nothing
+else (no other verdict word, `deny` included, and no empty reason). Whitespace, a code fence,
+prose around the object, any casing of `allow` and `ask`, and reasoning in `<think>` tags
+(dropped before the reply is read) are tolerated. A malformed verdict object is an error, objects
+that disagree resolve to `ask`, and an object that is a copy of text the classifier was given (a
+planted argument it echoes) is not a verdict. A reply with no verdict is put once more, with a
+short format reminder and without the first reply; if that one has none either, it is a
+fallback. A reply cut at the token cap is reported as "the classifier ran out of tokens". A
+reason is cut to one plain line of at most 200 characters.
 
 **It fails closed.** An `ask` verdict, a reply that is not the format above, an HTTP or
 connection error, a timeout, a model that is not in the model table or over its budget, and a
