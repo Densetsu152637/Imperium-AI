@@ -53,6 +53,7 @@ mod archive;
 mod branch;
 mod caller_keys;
 mod create;
+mod envelopes;
 mod environments;
 mod eval;
 mod extensions;
@@ -104,6 +105,8 @@ pub struct SessionOptions {
     pub pre_approved: Vec<String>,
     /// Explicitly granted by a local session's creator; never read from resumed state.
     pub permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
+    /// The frozen canonical workspace of a claimed approval, when using an approval reference.
+    pub permission_envelope_root: Option<PathBuf>,
     pub launcher: Option<Arc<dyn imperium_engine::SessionLauncher>>,
     pub instructions: Option<String>,
     /// Started by a schedule or a project agent: it gives way to the user's own sessions.
@@ -248,6 +251,7 @@ pub struct DaemonState {
     harness_infos: Mutex<HashMap<String, imperium_protocol::methods::HarnessInfo>>,
     /// The digests of the sessions' caller keys ([`caller_keys`]).
     caller_keys: caller_keys::CallerKeys,
+    envelope_approvals: envelopes::EnvelopeApprovals,
     /// The sessions released when idle once their connection is gone ([`release`]).
     releases: release::Releases,
     /// Held by the sweep of a temporary environment across its check and delete, and by a
@@ -451,6 +455,7 @@ impl DaemonState {
             placements: Mutex::new(HashMap::new()),
             harness_infos: Mutex::new(HashMap::new()),
             caller_keys: caller_keys::CallerKeys::default(),
+            envelope_approvals: envelopes::EnvelopeApprovals::default(),
             releases: release::Releases::default(),
             temporary_lock: Mutex::new(()),
             evals: Mutex::new(HashMap::new()),
