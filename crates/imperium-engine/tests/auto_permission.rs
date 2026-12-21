@@ -220,10 +220,19 @@ fn start_with_envelope(
     setup: Setup,
     permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
 ) -> Session {
+    start_with_configured_workspace(dir, setup, permission_envelope, |workspace| workspace)
+}
+
+fn start_with_configured_workspace(
+    dir: &std::path::Path,
+    setup: Setup,
+    permission_envelope: Option<imperium_protocol::methods::PermissionEnvelope>,
+    configure: impl FnOnce(Workspace) -> Workspace,
+) -> Session {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let number = COUNT.fetch_add(1, Ordering::Relaxed);
     let permissions = Permissions::new(SharedRules::new(setup.rules), SharedRules::default());
-    let workspace = Workspace::new(dir).unwrap().with_permissions(permissions);
+    let workspace = configure(Workspace::new(dir).unwrap().with_permissions(permissions));
     let session = Session::spawn_with(
         SessionConfig {
             id: format!("auto-{number}"),
@@ -1274,6 +1283,77 @@ async fn an_envelope_only_approves_a_matching_session_call_and_keeps_normal_refu
         );
         session.stop();
     }
+}
+
+#[tokio::test]
+async fn an_envelope_approves_only_the_exact_foreground_command() {
+    let command = "echo envelope-fixture";
+    check_enveloped_command(command, command, &[], true).await;
+    check_enveloped_command(command, "echo envelope-fixture extra", &[], false).await;
+}
+
+#[tokio::test]
+async fn an_exact_git_command_also_needs_its_verb_in_the_envelope() {
+    let command = "git status";
+    check_enveloped_command(command, command, &["status"], true).await;
+    check_enveloped_command(command, command, &[], false).await;
+}
+
+async fn check_enveloped_command(
+    command: &str,
+    approved_command: &str,
+    git_actions: &[&str],
+    approved: bool,
+) {
+    use imperium_protocol::methods::PermissionEnvelope;
+    use imperium_tools::Sandbox;
+
+    let arguments = json!({"command": command, "background": false}).to_string();
+    let server = fake(
+        vec![tool_call("run_command", &arguments), sse("done")],
+        verdict(false, "this call needs permission"),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut setup = Setup::hosted(&server);
+    setup.mode = PermissionMode::Default;
+    let envelope = PermissionEnvelope {
+        paths: Vec::new(),
+        commands: vec![approved_command.into()],
+        git_actions: git_actions.iter().map(|&action| action.into()).collect(),
+        expires_at_ms: imperium_api::time::unix_ms() + 60_000,
+    };
+    let session = start_with_configured_workspace(dir.path(), setup, Some(envelope), |workspace| {
+        // Exercise permission handling while keeping the command from starting any process.
+        workspace
+            .with_sandbox(Sandbox::Os { network: false })
+            .without_host_processes()
+    });
+    let turn = run(&session, "check the fixture", PermissionDecision::Deny).await;
+    let grant = format!(
+        "Permission envelope {}:envelope approved run_command",
+        session.id()
+    );
+    assert_eq!(turn.notices().contains(&grant), approved, "{command}");
+    let [(ok, output)] = turn.finished.as_slice() else {
+        panic!("expected one command result: {:?}", turn.finished);
+    };
+    assert!(!*ok, "{output}");
+    if approved {
+        assert!(turn.asked.is_empty(), "{:?}", turn.asked);
+        assert!(
+            output.contains(&imperium_tools::no_host_processes_message()),
+            "{output}"
+        );
+    } else {
+        assert!(
+            matches!(turn.asked.as_slice(), [(tool, summary)]
+                if tool == "run_command" && summary.contains(command)),
+            "{:?}",
+            turn.asked
+        );
+    }
+    session.stop();
 }
 
 #[tokio::test]
