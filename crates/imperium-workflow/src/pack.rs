@@ -545,6 +545,11 @@ impl Pack {
             return content;
         };
         text::rewrite_links(&content, |target| {
+            if let Some(rooted) = target.strip_prefix(&local) {
+                let resolved = text::resolve_link("", &file, rooted)?;
+                let normalised = self.normalise(&resolved);
+                return normalised.starts_with("skill:").then_some(normalised);
+            }
             let path = target.split_once('#').map_or(target, |(path, _)| path);
             if target.is_empty() || path.contains(':') || path.starts_with('/') {
                 return None;
