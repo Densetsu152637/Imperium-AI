@@ -9,12 +9,14 @@
 //! answers one on its own. The token never appears in a tool result.
 //!
 //! The caller answers the requests of the sessions it started, as a subagent's caller does, and
-//! no others. `start_session` asks the daemon for the session's caller key (protocol 0.109,
+//! no others. An ordinary `start_session` asks for the session's caller key (protocol 0.109,
 //! `imperium-core`'s `state::caller_keys`), which the daemon gives only when this process is the
 //! user's own on its local socket (not one an Imperium agent ran, not on a server); the harness
 //! keeps it in memory and presents it with every allowing answer, so the right survives a
 //! reconnection and a daemon restart. Allowing a request in any other session is refused here;
-//! a request only the user may answer is refused here and by the daemon.
+//! a request only the user may answer is refused here and by the daemon. A start using a local
+//! operator's permission envelope reference receives no caller key. The daemon checks the
+//! approved scope and continues to prompt the user for decisions outside it.
 //!
 //! The command connects (and connects again) only over the daemon's local socket when the
 //! endpoint names one (`Route::Socket` in imperium-client), never falling back to loopback TCP:
@@ -43,6 +45,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod access;
+mod envelope;
 mod models;
 mod profile;
 mod workspace;
@@ -1099,11 +1102,7 @@ fn session_row(session: &Value) -> Value {
     )
 }
 
-async fn start_session(
-    hub: &Hub,
-    args: &Value,
-    progress: Option<&Progress>,
-) -> Result<Value, String> {
+async fn create_ordinary_session(hub: &Hub, args: &Value) -> Result<profile::Created, String> {
     let mut params = Map::new();
     match (text_arg(args, "environment"), text_arg(args, "project_dir")) {
         (Some(_), Some(_)) => return Err("give environment or project_dir, not both".into()),
@@ -1147,11 +1146,26 @@ async fn start_session(
     // connection is gone, if it is in a temporary environment (a session in the user's own
     // environment is never touched).
     params.insert("release_on_idle".into(), json!(true));
+    profile::create(hub, params, profile::requested(args)?).await
+}
+
+async fn start_session(
+    hub: &Hub,
+    args: &Value,
+    progress: Option<&Progress>,
+) -> Result<Value, String> {
+    let (created, envelope_id) = match envelope::Request::from_args(args)? {
+        Some(request) => {
+            let (created, id) = request.create(hub).await?;
+            (created, Some(id))
+        }
+        None => (create_ordinary_session(hub, args).await?, None),
+    };
     let profile::Created {
         reply: created,
         profile,
         note,
-    } = profile::create(hub, params, profile::requested(args)?).await?;
+    } = created;
     let session_id = created["session_id"]
         .as_str()
         .ok_or("the daemon did not return a session id")?
@@ -1182,6 +1196,9 @@ async fn start_session(
         "cursor": 0,
     });
     started["profile"] = json!(profile);
+    if let Some(id) = envelope_id {
+        started["permission_envelope_id"] = json!(id);
+    }
     if let Some(note) = note {
         started["note"] = json!(note);
     }
@@ -2134,10 +2151,11 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "start_session",
-            "Start an Imperium agent session in an environment (or a project folder) and optionally give it a first prompt. The agent runs under the daemon's own permission rules: anything it needs approval for waits for respond_permission.",
+            "Start an Imperium agent session in an environment (or a project folder) and optionally give it a first prompt. Ordinary sessions wait for respond_permission when they need approval. With a local operator's permission envelope reference, requests outside the approved scope wait for the user.",
             json!({
                 "environment": {"type": "string", "description": "Environment name or id; where the agent works. Give this or project_dir; with neither, the Home environment."},
                 "project_dir": {"type": "string", "description": "Absolute folder to work in. When no environment has it, a temporary one is made, deleted by end_session; an existing environment is used as it is and kept."},
+                "permission_envelope": {"type": "string", "description": "Single-use approval reference from a local operator. Requires the approved absolute project_dir and a native session. Omit environment, subfolder, worktree, read_only, and model."},
                 "prompt": {"type": "string", "description": "The first message; the agent starts on it at once."},
                 "model": {"type": "string", "description": "A model table id or <endpoint>:<model>; the daemon's default when left out. The runtime is the environment's."},
                 "subfolder": {"type": "string", "description": "Narrow the session to this folder inside the environment."},
